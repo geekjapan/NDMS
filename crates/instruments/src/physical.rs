@@ -10,14 +10,13 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Key, Stage, Sustain, exp_map,
-    expression_coeff, pitch_ratio, steps, subtractive_env, velocity, wheel, xorshift32,
+    expression_coeff, pitch_ratio, steps, subtractive_env, velocity, xorshift32,
 };
+use crate::units::physical::{CONTACT, DECAY, MODES, NOISE_HZ, NOTE_OFF, TUNE_SEMITONES, VOICES};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 const SEED: u32 = 0x2545_F491;
 const RELEASE_FLOOR: f32 = 1e-10;
-const MODES: usize = 16;
-const VOICES: usize = 8;
 
 const PARAMETERS: [Parameter; 41] = [
     Parameter {
@@ -271,7 +270,7 @@ impl Body {
         ]: [f32; 8],
     ) -> Self {
         let kind = steps(kind, 5.0);
-        let decay = exp_map(decay, 0.04, 18.0);
+        let decay = DECAY.display(f64::from(decay));
         let material = exp_map(material, 1.0, 0.45);
         let brightness = exp_map(bright, 0.55, 1.0);
         let stretch = f64::from(inharmonic) * 0.04;
@@ -483,7 +482,7 @@ impl Physical {
             ),
             noise_env_depth: f64::from((params[5] - 0.5) * 2.0) * 3.0,
             noise_mode: [1, 3, 2][steps(params[6], 2.0)],
-            noise_cutoff: exp_map(params[7], 60.0, 12000.0),
+            noise_cutoff: NOISE_HZ.display(f64::from(params[7])),
             noise_resonance: (2.0 - 1.9 * f64::from(params[8])).clamp(0.05, 2.0),
             expression: [0.0; 3],
             expression_coeff: expression_coeff(rate),
@@ -522,11 +521,12 @@ impl Physical {
                     .0
             });
         let p = &self.params;
-        let tune = (f64::from(p[31]) - 0.5) * 48.0 + (f64::from(p[32]) - 0.5) * 2.0;
+        let tune =
+            (f64::from(p[31]) - 0.5) * (2. * TUNE_SEMITONES) + (f64::from(p[32]) - 0.5) * 2.0;
         let fundamental = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0 + tune);
         self.last_voice = Some(index);
         self.fundamental = fundamental as f32;
-        let contact = exp_map(1. - p[1], 0.0004, 0.010) * self.rate;
+        let contact = CONTACT.display(f64::from(1. - p[1])) * self.rate;
         let mut strike = |index: usize, base: usize| {
             self.bodies[index]
                 .get_or_insert_with(|| Body::new(std::array::from_fn(|i| p[base + i])))
@@ -613,7 +613,7 @@ impl VoiceEngine for Physical {
         match index {
             5 => self.noise_env_depth = f64::from((value - 0.5) * 2.) * 3.,
             6 => self.noise_mode = [1, 3, 2][steps(value, 2.0)],
-            7 => self.noise_cutoff = exp_map(value, 60., 12000.),
+            7 => self.noise_cutoff = NOISE_HZ.display(f64::from(value)),
             8 => self.noise_resonance = (2. - 1.9 * f64::from(value)).clamp(0.05, 2.),
             9..=12 => self.burst.set_subtractive(index - 9, value, self.rate),
             13..=20 => self.bodies[0] = None,
@@ -661,7 +661,7 @@ impl VoiceEngine for Physical {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -678,9 +678,10 @@ impl VoiceEngine for Physical {
                 pitch,
                 velocity,
             } => self.note_on(key(note_id, pitch), velocity),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 // Instrument has already combined the pedal sources across channels.
                 self.sustain.pedal(0, value);
@@ -688,17 +689,26 @@ impl VoiceEngine for Physical {
                     self.release(released);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }
             | MidiEventKind::AllNotesOff => self.stop(),
-            MidiEventKind::PitchBend { value } => self.expression[0] = wheel(value) * 2.0,
-            MidiEventKind::ChannelPressure { value } => self.expression[1] = velocity(value),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.expression[0] = value * 2.0,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.expression[1] = value,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.expression[2] = velocity(value) - 0.5,
+                ..
+            } => self.expression[2] = value - 0.5,
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
                     if voice.strike == Strike::Held
@@ -873,7 +883,7 @@ fn coefficient(seconds: f64, rate: f64) -> f32 {
 }
 
 fn release_coefficient(off: f32, rate: f64) -> f32 {
-    coefficient(exp_map(1.0 - off, 0.006, 4.0), rate)
+    coefficient(NOTE_OFF.display(f64::from(1.0 - off)), rate)
 }
 
 pub(super) fn longest_release(rate: f64) -> u64 {

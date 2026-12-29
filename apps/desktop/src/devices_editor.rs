@@ -284,6 +284,7 @@ struct InstrumentValues {
     values: Option<Result<Vec<f32>, String>>,
 }
 
+#[derive(Default)]
 struct CardLayout {
     dock: Option<window::DockControls>,
     in_window: bool,
@@ -618,6 +619,9 @@ impl DeviceEditor {
         self.plugins.rack_approved = session.map_or_else(Default::default, |session| {
             playback.rack_hosted_approvals(session)
         });
+        self.plugins.rack_parameters = session.map_or_else(Default::default, |session| {
+            playback.rack_hosted_parameters(session)
+        });
     }
 
     #[cfg(any(
@@ -791,8 +795,8 @@ impl DeviceEditor {
     ) {
         let stamp = session.stamp();
         let node = track
-            .and_then(|track| session.track_index(track))
-            .map(|index| &session.document().manifest()["tracks"][index]);
+            .and_then(|track| device_owner(session, track))
+            .map(|(node, _)| node);
         if !self
             .instrument_values
             .as_ref()
@@ -1778,7 +1782,7 @@ impl DeviceEditor {
             && !compact_effect
             && !expanded_eq
             && kind(card).is_some_and(|kind| {
-                !matches!(kind, 10 | 19 | 27) && DeviceKind::builtin_sidechain(kind)
+                !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
             })
         {
             let label = ui.label(theme::secondary("Sidechain source"));
@@ -2124,7 +2128,7 @@ impl DeviceEditor {
                     || (card.stage == DeviceKind::Audio
                         && matches!(
                             kind(card),
-                            Some(1 | 3 | 6 | 8 | 9 | 11 | 12 | 16 | 19 | 23..=25 | 27)
+                            Some(1..=3 | 6..=9 | 11 | 12 | 16 | 17 | 19..=27 | 29)
                         ))
                     || matches!(
                         instrument_kind,
@@ -2350,6 +2354,17 @@ pub(crate) fn builtin_kind(stage: DeviceKind, value: &Value) -> Option<i32> {
 
 fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Master holds devices without a row in the track array.
+fn device_owner(session: &ProjectSession, track: TrackId) -> Option<(&Value, String)> {
+    let manifest = session.document().manifest();
+    if track == TrackId::MASTER {
+        return Some((&manifest["master"], "Master".into()));
+    }
+    let index = session.track_index(track)?;
+    let node = manifest["tracks"].get(index)?;
+    Some((node, track_name(node, index)))
 }
 
 fn track_name(track: &Value, index: usize) -> String {

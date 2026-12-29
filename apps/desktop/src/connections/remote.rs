@@ -2,23 +2,29 @@
 
 use std::{
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_remote::{
-    Access, ApprovedBinding, ArticulationSelection, Client, Device, HostCapabilities, LocalAddress,
+    Access, ApprovedBinding, ArticulationSelection, Client, HostCapabilities, LocalAddress,
     LocalAddressKind, LocalBinding, LocalInterfaces, PrivateNetwork, RemoteEvent, RemoteHub,
-    local_interfaces,
+    TRUST_LIFETIME, TrustedDevice, local_interfaces,
 };
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
 
+use super::port_in_use;
 use crate::{
-    Workspace, playback::Playback, record::RemoteSlotTake, settings::SessionGridOrientation,
-    studio::SessionSelection, theme,
+    Workspace,
+    playback::Playback,
+    record::RemoteSlotTake,
+    settings::{RemoteListenerPreferences, SessionGridOrientation},
+    studio::SessionSelection,
+    theme,
 };
 
 #[cfg(all(
@@ -28,6 +34,13 @@ use crate::{
 mod browser;
 mod presentation;
 mod qr;
+#[cfg(test)]
+mod restart_tests;
+mod trust;
+#[cfg(test)]
+mod trust_tests;
+
+const DAY: u64 = 24 * 60 * 60;
 
 pub(crate) struct RemoteSessionPresentation<'a> {
     pub(crate) selection: Option<SessionSelection>,
@@ -59,8 +72,10 @@ pub(crate) struct RemotePanel {
     error: Option<String>,
     drain: bool,
     listen: ListenSettings,
+    last_port: Option<u16>,
     network_interrupted: bool,
     presentation: presentation::Presentation,
+    trust: trust::Trust,
 }
 
 #[derive(Default)]
@@ -367,7 +382,7 @@ impl ListenSettings {
         }
         let port = self.port();
         if let Err(message) = port {
-            ui.colored_label(theme::DANGER, message);
+            ui.colored_label(theme::color(theme::DANGER), message);
         }
         if let Ok(port) = port
             && ui
@@ -378,10 +393,11 @@ impl ListenSettings {
             return Some(Intent::StartLoopback(port));
         }
         ui.label(theme::secondary(
-            "Use a fixed port for a local USB forward.",
+            "It stays on for each project you open and starts with NDMS until you stop it. \
+             Use a fixed port for a local USB forward.",
         ));
         let private = ui.collapsing("Private network · unencrypted HTTP", |ui| {
-            ui.colored_label(theme::DANGER, "Plaintext HTTP and WebSocket");
+            ui.colored_label(theme::color(theme::DANGER), "Plaintext HTTP and WebSocket");
             ui.label(
                 "Someone who can observe or interfere with this network can read pairing codes, \
                  session tokens, project data and control messages. Start only on a network you \
@@ -403,7 +419,7 @@ impl ListenSettings {
             if let Err(message) = &network
                 && !(self.private_ip.is_empty() && self.client_ips.is_empty())
             {
-                ui.colored_label(theme::DANGER, message);
+                ui.colored_label(theme::color(theme::DANGER), message);
             }
             ui.add_enabled_ui(has_project && network.is_ok() && port.is_ok(), |ui| {
                 ui.checkbox(
@@ -433,7 +449,7 @@ impl ListenSettings {
             }
             if self.address_changed {
                 ui.colored_label(
-                    theme::DANGER,
+                    theme::color(theme::DANGER),
                     "The selected address changed or is unavailable. Check it and confirm again.",
                 );
             }
@@ -447,6 +463,16 @@ impl ListenSettings {
 }
 
 impl RemotePanel {
+    /// Paired devices are kept in `state_root`. Without one they are forgotten on exit.
+    pub(crate) fn new(state_root: Option<&Path>) -> Self {
+        let mut panel = Self {
+            trust: trust::Trust::new(state_root),
+            ..Self::default()
+        };
+        panel.trust.open(&panel.hub, false);
+        panel
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.hub.address().is_some()
     }
@@ -534,6 +560,11 @@ impl RemotePanel {
             self.hub.stop();
             self.drain = true;
         }
+        self.save_devices();
+    }
+
+    pub(crate) fn save_devices(&mut self) {
+        self.trust.save(&self.hub);
     }
 
     pub(crate) fn poll_network(&mut self) -> bool {
@@ -554,15 +585,69 @@ impl RemotePanel {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.save_devices();
         let choice = self.listen.address_choice;
+        let port = std::mem::take(&mut self.listen.port);
+        let last_port = self.last_port;
+        let trust = std::mem::take(&mut self.trust);
         *self = Self::default();
         self.listen.address_choice = choice;
+        self.listen.port = port;
+        self.last_port = last_port;
+        self.trust = trust;
+        self.trust.attach(&self.hub);
+    }
+
+    /// Use the saved ports. Zero leaves the field automatic.
+    pub(crate) fn set_ports(&mut self, saved: RemoteListenerPreferences) {
+        self.listen.port = if saved.port == 0 {
+            String::new()
+        } else {
+            saved.port.to_string()
+        };
+        self.last_port = saved.last;
+    }
+
+    /// Start again on loopback if the user left Remote on.
+    pub(crate) fn restore(&mut self, saved: RemoteListenerPreferences) -> Result<(), String> {
+        let Some(port) = saved.keep_on.filter(|_| !self.running()) else {
+            return Ok(());
+        };
+        // A phone that is refused forgets its pairing, so wait for an NDMS that is still closing.
+        let started = if self.trust.open(&self.hub, true) {
+            self.handle(Intent::StartLoopback(port))
+        } else {
+            Err("Another NDMS is using the saved clients.".into())
+        };
+        self.error = started.as_ref().err().cloned();
+        started
+    }
+
+    /// Start listening. An automatic port is the one used before if it is free, because a phone
+    /// keeps its pairing for that address and port.
+    fn listen(
+        &mut self,
+        port: u16,
+        start: impl Fn(&mut RemoteHub, u16) -> io::Result<SocketAddr>,
+    ) -> io::Result<()> {
+        self.trust.open(&self.hub, true);
+        let first = if port == 0 { self.last_port } else { None };
+        let address = match start(&mut self.hub, first.unwrap_or(port)) {
+            Err(error) if first.is_some() && error.kind() == io::ErrorKind::AddrInUse => {
+                start(&mut self.hub, port)
+            }
+            started => started,
+        }?;
+        self.last_port = Some(address.port());
+        self.network_interrupted = false;
+        Ok(())
     }
 
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         session: Option<&ProjectSession>,
+        saved: RemoteListenerPreferences,
     ) -> Option<RemoteAction> {
         let mut action = None;
         theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
@@ -570,14 +655,14 @@ impl RemotePanel {
             if let Some(address) = self.hub.address() {
                 if self.hub.is_private() {
                     ui.colored_label(
-                        theme::DANGER,
+                        theme::color(theme::DANGER),
                         "Private network active · pairing and control traffic are unencrypted",
                     );
                 } else {
                     ui.label(theme::secondary("Loopback only"));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(theme::GREEN, format!("Listening · {}", self.hub.host_name()));
+                    ui.colored_label(theme::color(theme::GREEN), format!("Listening · {}", self.hub.host_name()));
                     ui.hyperlink_to(
                         format!("Open client at {address}"),
                         format!("http://{address}/"),
@@ -618,7 +703,7 @@ impl RemotePanel {
             } else {
                 if self.network_interrupted {
                     ui.colored_label(
-                        theme::DANGER,
+                        theme::color(theme::DANGER),
                         "Remote stopped because the private network changed or could not be verified. \
                          Review the address and allowed clients, then confirm before restarting.",
                     );
@@ -628,7 +713,17 @@ impl RemotePanel {
                     ui.ctx().request_repaint_after(Duration::from_millis(33));
                     return;
                 }
-                action = self.listen.controls(ui, session.is_some(), local_interfaces);
+                if saved.keep_on.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Remote is set to start with NDMS, but it is not running.");
+                        if ui.add(theme::quiet_button("Turn off Remote")).clicked() {
+                            action = Some(Intent::Stop);
+                        }
+                    });
+                }
+                action = action
+                    .take()
+                    .or(self.listen.controls(ui, session.is_some(), local_interfaces));
                 self.listen.refresh_suggestions(ui.ctx());
                 if session.is_none() {
                     ui.label(theme::secondary("Open a project first."));
@@ -641,7 +736,17 @@ impl RemotePanel {
             ));
         }
         ui.label(theme::strong("Paired clients", 14.0));
-        let devices = self.hub.devices();
+        if self.trust.remembers() {
+            ui.label(theme::secondary(format!(
+                "Clients reconnect without a code until you revoke access or they stay away for {} \
+                 days.",
+                TRUST_LIFETIME.as_secs() / DAY
+            )));
+        }
+        if let Some(note) = self.trust.note() {
+            ui.colored_label(theme::color(theme::DANGER), note);
+        }
+        let devices = self.hub.trusted();
         let clients = if self.running() {
             self.hub.active_clients()
         } else {
@@ -657,16 +762,18 @@ impl RemotePanel {
                 .id_salt("remote-clients")
                 .max_height(215.0)
                 .show(ui, |ui| {
-                    for device in devices {
-                        let client = clients.iter().find(|client| client.device.id == device.id);
-                        if let Some(intent) = device_row(ui, &device, client) {
+                    for trusted in devices {
+                        let client = clients
+                            .iter()
+                            .find(|client| client.device.id == trusted.device.id);
+                        if let Some(intent) = device_row(ui, &trusted, client) {
                             action = Some(intent);
                         }
                     }
                 });
         }
         if let Some(error) = &self.error {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::color(theme::DANGER), error);
         }
         action.map(|intent| RemoteAction {
             generation: session.map(|session| session.stamp().generation),
@@ -674,7 +781,13 @@ impl RemotePanel {
         })
     }
 
-    pub(crate) fn dispatch(&mut self, action: RemoteAction, session: Option<&ProjectSession>) {
+    /// Run the action. `saved` keeps the user's choice for the next project and launch.
+    pub(crate) fn dispatch(
+        &mut self,
+        action: RemoteAction,
+        session: Option<&ProjectSession>,
+        saved: &mut RemoteListenerPreferences,
+    ) {
         self.error = None;
         let generation = session.map(|project| project.stamp().generation);
         if !matches!(&action.intent, Intent::Stop)
@@ -688,8 +801,17 @@ impl RemotePanel {
             self.error = Some("Open the project and try the Remote action again.".into());
             return;
         }
+        let stopping = matches!(action.intent, Intent::Stop);
+        let starting = match action.intent {
+            Intent::StartLoopback(port) | Intent::StartPrivate(_, port, _) => Some(port),
+            _ => None,
+        };
         if let Err(error) = self.handle(action.intent) {
             self.error = Some(error);
+        } else if stopping {
+            saved.keep_on = None;
+        } else if let (Some(port), Some(address)) = (starting, self.hub.address()) {
+            *saved = RemoteListenerPreferences::started(port, address);
         }
     }
 
@@ -700,21 +822,24 @@ impl RemotePanel {
         }
         match intent {
             Intent::StartLoopback(port) => {
-                self.hub.start(port).map_err(|error| {
-                    format!("Could not start Remote on loopback · {}.", error.kind())
+                self.listen(port, RemoteHub::start).map_err(|error| {
+                    port_in_use(port, &error).unwrap_or_else(|| {
+                        format!("Could not start Remote on loopback · {}.", error.kind())
+                    })
                 })?;
-                self.network_interrupted = false;
             }
             Intent::StartPrivate(network, port, approved) => {
-                self.hub
-                    .start_private_with_binding(network, port, approved)
-                    .map_err(|error| {
+                self.listen(port, |hub, port| {
+                    hub.start_private_with_binding(network.clone(), port, approved)
+                })
+                .map_err(|error| {
+                    port_in_use(port, &error).unwrap_or_else(|| {
                         format!(
                             "Could not start Remote on the private network · {}.",
                             error.kind()
                         )
-                    })?;
-                self.network_interrupted = false;
+                    })
+                })?;
             }
             Intent::Stop => self.stop(),
             Intent::NewCode => {
@@ -754,6 +879,7 @@ impl RemotePanel {
                 }
             }
         }
+        self.save_devices();
         Ok(())
     }
 
@@ -781,7 +907,22 @@ impl RemotePanel {
     }
 }
 
-fn device_row(ui: &mut Ui, device: &Device, client: Option<&Client>) -> Option<Intent> {
+/// When a client that is away last connected, and where when that was not this computer.
+fn last_connected(trusted: &TrustedDevice) -> String {
+    let day = match trusted.unused_for().as_secs() / DAY {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        days => format!("{days} days ago"),
+    };
+    if trusted.address.is_loopback() {
+        format!("Last connected {day}")
+    } else {
+        format!("Last connected {day} at {}", trusted.address)
+    }
+}
+
+fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> Option<Intent> {
+    let device = &trusted.device;
     ui.push_id(&device.id, |ui| {
         theme::panel(theme::PANEL, 8, 4)
             .show(ui, |ui| {
@@ -789,9 +930,12 @@ fn device_row(ui: &mut Ui, device: &Device, client: Option<&Client>) -> Option<I
                     let active = client.is_some();
                     ui.add(egui::Label::new(theme::strong(&device.name, 13.0)).truncate());
                     ui.colored_label(
-                        if active { theme::GREEN } else { theme::MUTED },
+                        theme::color(if active { theme::GREEN } else { theme::MUTED }),
                         if active { "Connected" } else { "Disconnected" },
                     );
+                    if !active {
+                        ui.label(theme::secondary(last_connected(trusted)));
+                    }
                 });
                 ui.horizontal(|ui| {
                     let mut access = device.access;
@@ -1207,6 +1351,7 @@ mod tests {
                     intent,
                 },
                 Some(session),
+                &mut Default::default(),
             );
         };
         let mut session = ProjectSession::new(ProjectDocument::new());
@@ -1264,7 +1409,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        assert!(panel.show(ui, Some(&session)).is_none());
+                        assert!(panel.show(ui, Some(&session), Default::default()).is_none());
                     });
                 },
             )
@@ -1304,6 +1449,7 @@ mod tests {
                 intent: Intent::StartLoopback(0),
             },
             Some(&replacement),
+            &mut Default::default(),
         );
         assert!(!panel.running());
         assert!(panel.error.is_some());

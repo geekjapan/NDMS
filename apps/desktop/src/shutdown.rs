@@ -57,13 +57,21 @@ impl Failures {
 
     fn append(root: &Path, file: &mut Option<File>, entry: &str) -> io::Result<()> {
         if file.is_none() {
+            let logs = root.join(crate::settings::storage::LOGS);
             if !root.symlink_metadata()?.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
+            }
+            match std::fs::create_dir(&logs) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ if !logs.symlink_metadata()?.is_dir() => {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                _ => {}
             }
             let log = tempfile::Builder::new()
                 .prefix("shutdown-")
                 .suffix(".log")
-                .tempfile_in(root)?;
+                .tempfile_in(logs)?;
             *file = Some(log.keep()?.0);
         }
         let log = file.as_mut().expect("opened log");

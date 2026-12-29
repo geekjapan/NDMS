@@ -20,6 +20,7 @@ pub struct MixerMeterReader {
     shared: Arc<Shared>,
     channels: Vec<ChannelReader>,
     coefficients: TruePeakCoeffs,
+    cue: Option<MixerLevel>,
 }
 
 pub(crate) struct MixerMeterTap {
@@ -31,6 +32,7 @@ pub(crate) struct MixerMeterTap {
 struct Shared {
     visibility: AtomicU32,
     request: RoutingActivityRequest,
+    cue_request: RoutingActivityRequest,
     channels: Vec<Pcm>,
 }
 
@@ -52,7 +54,8 @@ const EPOCH_MARKER: u32 = f32::NAN.to_bits();
 impl Renderer {
     /// Capture bounded post-fader PCM. True peak is computed by the reader.
     pub fn observe_mixer_levels(&mut self) -> Result<MixerMeterReader, RenderError> {
-        let count = self.tracks.len() + 1;
+        // Track order, then Master and the private Cue bus.
+        let count = self.tracks.len() + 2;
         let capacity =
             (self.sample_rate.clamp(8_000.0, 384_000.0) as usize / 10).next_power_of_two();
         let mut channels = Vec::new();
@@ -75,6 +78,7 @@ impl Renderer {
         let shared = Arc::new(Shared {
             visibility: AtomicU32::new(0),
             request: RoutingActivityRequest::default(),
+            cue_request: RoutingActivityRequest::default(),
             channels,
         });
         self.mixer_meter = Some(MixerMeterTap {
@@ -86,7 +90,25 @@ impl Renderer {
             shared,
             channels: (0..count).map(|_| ChannelReader::default()).collect(),
             coefficients: true_peak_coeffs(),
+            cue: None,
         })
+    }
+
+    pub fn cue_gain(&self) -> f32 {
+        self.mixer.cue_gain()
+    }
+
+    /// The device adds count-in and stopped clicks after the track and Master taps.
+    pub fn observe_device_cue(&mut self, frames: &[Frame]) {
+        if let Some(tap) = &mut self.mixer_meter {
+            let channel = tap.epochs.len() - 1;
+            let epoch = tap.shared.visibility.load(Ordering::Relaxed);
+            if epoch & 1 != 0 && tap.shared.cue_request.begin(frames.len(), self.sample_rate) {
+                tap.push(channel, frames, epoch);
+            } else {
+                tap.epochs[channel] = 0;
+            }
+        }
     }
 }
 
@@ -104,16 +126,20 @@ impl MixerMeterTap {
         if let Some(epoch) = self.active {
             let channel = match node {
                 NodeId::Track(index) => index,
-                NodeId::Master => self.epochs.len() - 1,
+                NodeId::Master => self.epochs.len() - 2,
             };
-            let pcm = &self.shared.channels[channel];
-            let previous_epoch = &mut self.epochs[channel];
-            let marker = *previous_epoch != epoch;
-            if pcm.push(frames, marker.then_some(epoch)) {
-                *previous_epoch = epoch;
-            } else {
-                *previous_epoch = 0;
-            }
+            self.push(channel, frames, epoch);
+        }
+    }
+
+    fn push(&mut self, channel: usize, frames: &[Frame], epoch: u32) {
+        let pcm = &self.shared.channels[channel];
+        let previous_epoch = &mut self.epochs[channel];
+        let marker = *previous_epoch != epoch;
+        if pcm.push(frames, marker.then_some(epoch)) {
+            *previous_epoch = epoch;
+        } else {
+            *previous_epoch = 0;
         }
     }
 }
@@ -212,6 +238,7 @@ impl MixerMeterReader {
     pub fn set_visible(&mut self, visible: bool) {
         let epoch = self.shared.visibility.load(Ordering::Relaxed);
         if epoch & 1 != u32::from(visible) {
+            self.cue = None;
             self.shared
                 .visibility
                 .store(epoch.wrapping_add(1), Ordering::Relaxed);
@@ -224,6 +251,7 @@ impl MixerMeterReader {
         let epoch = self.shared.visibility.load(Ordering::Relaxed);
         if epoch & 1 != 0 {
             self.shared.request.request();
+            self.shared.cue_request.request();
         }
         tracks.clear();
         tracks.extend(
@@ -233,6 +261,12 @@ impl MixerMeterReader {
                 .zip(&mut self.channels)
                 .map(|(pcm, reader)| pcm.drain(reader, epoch, &self.coefficients)),
         );
+        self.cue = tracks.pop().flatten();
         tracks.pop().flatten()
+    }
+
+    /// The last poll's Cue bus, before the device folds a mono output.
+    pub fn cue_level(&self) -> Option<MixerLevel> {
+        self.cue
     }
 }

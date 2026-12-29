@@ -6,8 +6,10 @@ use std::collections::VecDeque;
 use eframe::egui::{self, Color32, Id, Painter, Rect, Shape, Stroke, Ui};
 
 use super::{
-    CURVE, Panel, choices, mark, message, note, on, read, sample, text, toggle, x_at, x_fraction,
+    CURVE, Controls, Linear, Log, PERCENT, Panel, choices, mark, message, note, on, read, sample,
+    text, x_at, x_fraction,
 };
+use crate::devices_editor::sidechain;
 use crate::theme::{GRID, INK, LINE, MUTED, TRACKS};
 
 const RAW_MAX: usize = 16_384;
@@ -15,43 +17,93 @@ const SYNC_HEADER: usize = 8;
 const SYNC_COLUMNS: usize = 1024;
 const KEY: Color32 = TRACKS[0];
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id) {
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, controls: &Controls) {
     let synced = on(panel, 37);
-    let cursors = on(panel, 25);
+    let cursors = !synced && on(panel, 25);
     ui.horizontal_wrapped(|ui| {
-        toggle(ui, panel, 37, "Sync");
+        controls.toggle(ui, panel, 37, "Sync");
         if synced {
             choices(
                 ui,
                 panel,
+                controls,
                 38,
                 &[
                     "¼ beat", "½ beat", "1 beat", "2 beats", "1 bar", "2 bars", "4 bars",
                 ],
             );
         } else {
-            choices(ui, panel, 17, &["Auto", "Normal", "Single"]);
-            choices(ui, panel, 18, &["Rising", "Falling"]);
+            choices(ui, panel, controls, 17, &["Auto", "Normal", "Single"]);
+            choices(ui, panel, controls, 18, &["Rising", "Falling"]);
         }
     });
     ui.horizontal_wrapped(|ui| {
-        toggle(ui, panel, 39, "Key");
-        if on(panel, 39) {
-            choices(ui, panel, 41, &["Overlay", "Stacked"]);
-        }
+        controls.toggle(ui, panel, 21, "Afterglow");
         if !synced {
-            toggle(ui, panel, 21, "Afterglow");
-            toggle(ui, panel, 25, "Cursors");
-            if cursors {
-                toggle(ui, panel, 28, "Snap to peaks");
-            }
+            controls.toggle(ui, panel, 25, "Cursors");
+        }
+        choices(ui, panel, controls, 41, &["Overlay", "Stacked"]);
+        if cursors {
+            controls.toggle(ui, panel, 28, "Snap to peaks");
+        } else {
+            controls.toggle(ui, panel, 39, "Key");
         }
     });
     if synced {
-        draw_synced(ui, panel);
+        draw_synced(ui, panel, height);
     } else {
-        draw_triggered(ui, panel, id, cursors);
+        draw_triggered(ui, panel, id, cursors, height);
     }
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(!synced, |ui| {
+            controls.number(ui, panel, 15, ("Time/Div ms", "ms"), Log(0.02, 20.), 3);
+        });
+        controls.number(ui, panel, 16, ("Volt/Div", ""), Log(0.02, 2.), 2);
+        ui.add_enabled_ui(!synced, |ui| {
+            controls.number(ui, panel, 19, ("Trig level", ""), Linear(2., -1.), 2);
+        });
+    });
+    if cursors {
+        let span = Linear(span_ms(panel), 0.);
+        ui.horizontal_wrapped(|ui| {
+            controls.number(ui, panel, 26, ("A pos ms", "ms"), span, 3);
+            controls.number(ui, panel, 27, ("B pos ms", "ms"), span, 3);
+        });
+    } else {
+        if let Some(track) = controls.track {
+            let label = ui.label("Key source");
+            // Lens draws a whole track. The AUX and carrier menus also offer individual parts.
+            if let Some(change) = sidechain::picker(
+                ui,
+                panel.session,
+                track,
+                sidechain::Route::track(panel.card.value),
+                (label.id, "No key"),
+                false,
+                false,
+            ) {
+                panel
+                    .commands
+                    .push(ndms_session::Command::SetDeviceSidechain {
+                        device: panel.card.id,
+                        source: change.source,
+                    });
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            controls.number(ui, panel, 40, ("Key gain dB", "db"), Linear(48., -24.), 1);
+            if !synced {
+                controls.number(ui, panel, 20, ("Holdoff ms", "ms"), Linear(200., 0.), 0);
+                controls.number(ui, panel, 22, ("Persist s", "s"), Log(0.05, 2.), 2);
+                controls.number(ui, panel, 23, ("Traces", ""), Linear(7., 1.), 0);
+                controls.number(ui, panel, 24, ("Bright %", "%"), PERCENT, 0);
+            }
+        });
+    }
+}
+
+fn span_ms(panel: &Panel<'_>) -> f64 {
+    8. * 0.02 * 1000_f64.powf(panel.value(15))
 }
 
 #[derive(Clone, Default)]
@@ -93,22 +145,6 @@ fn draw_trace(painter: &Painter, lane: Rect, trace: &[f32], volts: f32, stroke: 
     ));
 }
 
-fn display_trace(samples: &[f32]) -> [f32; CURVE] {
-    std::array::from_fn(|i| {
-        if samples.len() <= CURVE {
-            sample(samples, i as f32 / (CURVE - 1) as f32)
-        } else {
-            let start = i * samples.len() / CURVE;
-            let end = (i + 1) * samples.len() / CURVE;
-            samples[start..end]
-                .iter()
-                .copied()
-                .max_by(|a, b| a.abs().total_cmp(&b.abs()))
-                .unwrap_or(samples[start])
-        }
-    })
-}
-
 fn snap(values: &[f32], position: f32) -> f32 {
     if values.len() < 3 {
         return position;
@@ -139,10 +175,10 @@ fn scale(panel: &Panel<'_>) -> (f32, f32) {
     (volts, key_gain)
 }
 
-fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool) {
+fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, height: f32) {
     let Some(plot) = panel.plot(
         ui,
-        154.0,
+        height,
         "Lens scope · Drag the trigger level or A/B cursors",
     ) else {
         return;
@@ -161,6 +197,9 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool) {
             && rate < u32::MAX as f32
             && samples.iter().all(|sample| sample.is_finite())
     });
+    let mut trace = [0.; CURVE];
+    let capture = capture
+        .filter(|_| read(panel, 2, &mut trace) == CURVE && trace.iter().all(|p| p.is_finite()));
     let key = capture.is_some()
         && on(panel, 39)
         && panel.scope.get(20).is_some_and(|value| *value >= 0.5);
@@ -176,7 +215,7 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool) {
         if cursors && da.min(db) <= 6.0 {
             let position = x_fraction(rect, g.at.x);
             let position = if on(panel, 28) {
-                capture.map_or(position, |samples| snap(samples, position))
+                capture.map_or(position, |_| snap(&trace, position))
             } else {
                 position
             };
@@ -211,8 +250,7 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool) {
         }
     }
 
-    let hz = if let Some(samples) = capture {
-        let trace = display_trace(samples);
+    let hz = if capture.is_some() {
         let held = panel.scope[19] >= 0.5;
         let history = id.with("afterglow");
         if on(panel, 21) {
@@ -270,9 +308,6 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool) {
                 );
             }
         }
-        let span_ms = (samples.len() - 1) as f32 * 1000.0 / rate;
-        let peak_to_peak = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max)
-            - samples.iter().copied().fold(f32::INFINITY, f32::min);
         let status = if held {
             "Held"
         } else if panel.scope[7] >= 0.5 {
@@ -281,16 +316,17 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool) {
             "Free-run"
         };
         ui.label(format!(
-            "{status} · {span_ms:.3} ms · Vpp {peak_to_peak:.3}"
+            "{status} · {:.3} ms · Vpp {:.3} · RMS {:.3}",
+            panel.scope[12], panel.scope[10], panel.scope[11]
         ));
         if cursors {
-            let delta_ms = (b - a).abs() * span_ms;
+            let delta_ms = (b - a).abs() * span_ms(panel) as f32;
             let hz = if delta_ms > 0.0 {
                 1000.0 / delta_ms
             } else {
                 0.0
             };
-            let delta_v = sample(samples, b) - sample(samples, a);
+            let delta_v = sample(&trace, b) - sample(&trace, a);
             ui.label(format!(
                 "Δt {delta_ms:.3} ms · {hz:.1} Hz · ΔV {delta_v:+.3} · {}",
                 note(hz)
@@ -346,8 +382,8 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool) {
     }
 }
 
-fn draw_synced(ui: &mut Ui, panel: &Panel<'_>) {
-    let Some(plot) = panel.plot(ui, 154.0, "Lens beat-synced scope") else {
+fn draw_synced(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
+    let Some(plot) = panel.plot(ui, height, "Lens beat-synced scope") else {
         return;
     };
     let rect = plot.rect.shrink(4.0);

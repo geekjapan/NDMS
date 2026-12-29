@@ -469,7 +469,16 @@ impl Downloads {
         if let Some(kind) = public_kind {
             ui.horizontal_wrapped(|ui| {
                 for &(label, category) in Category::for_registry(kind) {
-                    ui.selectable_value(&mut self.category, category, label);
+                    let count = catalog
+                        .search("", Some(kind))
+                        .filter(|package| category.matches(package, &self.installed))
+                        .count();
+                    let count = egui::RichText::new(count.to_string()).small();
+                    let button =
+                        egui::Button::selectable(self.category == category, (label, count));
+                    if ui.add(button).clicked() {
+                        self.category = category;
+                    }
                 }
             });
         }
@@ -487,7 +496,9 @@ impl Downloads {
             })
             .collect();
         found.sort_by_cached_key(|package| unavailable(package).is_some());
-        let count = found.len();
+        let available = found.partition_point(|package| unavailable(package).is_none());
+        let heading = public_kind == Some(Kind::Plugin) && available < found.len();
+        let count = found.len() + usize::from(heading);
         if count == 0 {
             ui.label("No matching packages.");
         }
@@ -495,7 +506,13 @@ impl Downloads {
             .id_salt("catalog-results")
             .max_height(248.0)
             .show_rows(ui, 25.0, count, |ui, range| {
-                for package in &found[range] {
+                for row in range {
+                    if heading && row == available {
+                        let count = found.len() - available;
+                        ui.weak(format!("Not available for this computer ({count})"));
+                        continue;
+                    }
+                    let package = found[row - usize::from(heading && row > available)];
                     let installed = self.installed.iter().find(|item| item.key == package.key);
                     let unavailable = unavailable(package);
                     let update;
@@ -1509,7 +1526,7 @@ mod tests {
             vec![[1. / 32768.; 2]; 48]
         );
         app.downloads_visible = false;
-        wait(&mut app, "0 files");
+        wait(&mut app, "2 items");
         assert!(app.browser.in_approved_folder(&samples));
         assert!(app.browser.locate_clip_file(audio).is_err());
     }
@@ -1582,6 +1599,12 @@ mod tests {
         ];
 
         let mut check = |kind, label, query: &str, expected: &[&str]| {
+            let count = downloads
+                .catalog
+                .as_ref()
+                .unwrap()
+                .search("", Some(kind))
+                .count();
             downloads.query = query.into();
             downloads.category = Category::All;
             let output = click_labels(&[label], |ctx| {
@@ -1601,6 +1624,22 @@ mod tests {
                 })
                 .collect();
             assert_eq!(rows, expected.iter().copied().collect(), "{kind:?} {label}");
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            let shown = |label: &str| {
+                let at = texts.iter().position(|text| *text == label).unwrap();
+                texts[at + 1].parse::<usize>().unwrap()
+            };
+            assert_eq!(shown("All"), count, "{kind:?}");
+            if query.is_empty() {
+                assert_eq!(shown(label), expected.len(), "{kind:?} {label}");
+            }
         };
         check(Kind::Plugin, "Instruments", "", &["Fixture synth"]);
         check(
@@ -1643,6 +1682,69 @@ mod tests {
         assert!(labels.contains("All types"));
         assert!(labels.contains("Fixture delay") && labels.contains("Fixture device guide"));
         assert!(!labels.contains("Effects"));
+    }
+
+    #[test]
+    fn f1687_unavailable_plugins_follow_a_counted_heading() {
+        use egui::epaint::Shape;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.json");
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", _) => "macos-universal",
+            ("linux", "aarch64") => "linux-arm64",
+            ("linux", _) => "linux-x64",
+            ("windows", "aarch64") => "windows-arm64",
+            _ => "windows-x64",
+        };
+        let entry = |id: &str, platform: &str| {
+            serde_json::json!({
+                "id": id, "name": format!("Fixture {id}"), "developer": "Example",
+                "license": "MIT", "repo": "https://example.invalid/fixture",
+                "provides": [{"format": "VST3", "name": id}],
+                "versions": [{"version": "1.0", "assets": {(platform): {
+                    "url": "fixture.tar.gz", "size": 1, "sha256": "00".repeat(32),
+                    "bundles": ["Test.vst3"]
+                }}}]
+            })
+        };
+        let plugins = [
+            entry("a", "other"),
+            entry("b", platform),
+            entry("c", "other"),
+        ];
+        fs::write(
+            &path,
+            serde_json::json!({"schema": 1, "plugins": plugins}).to_string(),
+        )
+        .unwrap();
+        let mut downloads = Downloads::new(Some(root.path()));
+        let store = downloads.store.clone().unwrap();
+        downloads.catalog =
+            Some(Catalog::load(Source::file(&path).unwrap(), &Cancellation::default()).unwrap());
+        let mut rows = |query: &str| {
+            downloads.query = query.into();
+            click_labels(&[], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    downloads.show_catalog(ui, ctx, store.clone(), Some(Kind::Plugin));
+                });
+            })
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .filter(|text| text.starts_with("Fixture ") || text.starts_with("Not available"))
+            .collect::<Vec<_>>()
+        };
+        let heading = |count| format!("Not available for this computer ({count})");
+        assert_eq!(
+            rows(""),
+            ["Fixture b", &heading(2), "Fixture a", "Fixture c"]
+        );
+        assert_eq!(rows("fixture-none"), [""; 0]);
+        assert_eq!(rows("b"), ["Fixture b"]);
+        downloads.query.clear();
     }
 
     #[test]

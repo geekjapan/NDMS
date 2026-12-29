@@ -1221,7 +1221,12 @@ impl McpServer {
 
     /// Publish playback controls after the owner has installed a working transport callback.
     pub fn enable_transport_commands(&mut self, enabled: bool) {
-        self.transport_allowed.store(enabled, Ordering::Release);
+        // A stop under review was offered with the earlier grant.
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|_| self.transport_allowed.swap(enabled, Ordering::AcqRel) != enabled);
     }
 
     /// Dispatches queued requests against the owner thread's project. Returns true after an edit.
@@ -1367,6 +1372,23 @@ impl McpServer {
         );
     }
 
+    /// Only the owner thread knows that a take is live, so this is where `stop` turns into a
+    /// request to stop playback and finish the recording.
+    fn review_take_stop(&self, target: &mut Target) {
+        let catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        if let Target::Builtin(tool) = *target
+            && stops_transport(target)
+            && catalogs.host.enabled(tool.name)
+            && self.transport_allowed.load(Ordering::Acquire)
+        {
+            *target = Target::Host {
+                tool,
+                action: HostAction::Recorder(crate::RecorderAction::StopTransport),
+                version: catalogs.host.version,
+            };
+        }
+    }
+
     fn poll_owner(
         &mut self,
         session: &mut ProjectSession,
@@ -1454,6 +1476,9 @@ impl McpServer {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
+                if recording == Recording::Session {
+                    self.review_take_stop(&mut pending.call.target);
+                }
                 if recording == Recording::Session
                     && !allowed_during_session_recording(&pending.call.target)
                 {
@@ -1662,6 +1687,11 @@ impl McpServer {
     }
 }
 
+fn stops_transport(target: &Target) -> bool {
+    matches!(target, Target::Builtin(tool)
+        if tool.access == crate::tools::Access::Transport && tool.name == "stop")
+}
+
 fn allowed_during_session_recording(target: &Target) -> bool {
     use crate::tools::Access;
     match target {
@@ -1690,6 +1720,7 @@ fn allowed_during_session_recording(target: &Target) -> bool {
                     crate::RecorderAction::RecordSlot { .. }
                     | crate::RecorderAction::Stop
                     | crate::RecorderAction::StopSlot { .. }
+                    | crate::RecorderAction::StopTransport
                     | crate::RecorderAction::RetryTake
                     | crate::RecorderAction::SetLoopRecordMode { .. },
                 ),
@@ -1714,7 +1745,7 @@ fn valid_recorder_action(session: &ProjectSession, action: crate::RecorderAction
         RecordScene { scene: target } => scene(target),
         CaptureScene { at } => tools::launcher::can_insert_scene(session.document().manifest(), at),
         StopSlot { track } => session.track_index(track).is_some(),
-        Stop | RetryTake | SetLoopRecordMode { .. } => true,
+        Stop | StopTransport | RetryTake | SetLoopRecordMode { .. } => true,
     }
 }
 
@@ -2027,6 +2058,11 @@ async fn queue_call(
     } else {
         None
     };
+    let take_stop = stops_transport(&call.target).then(|| {
+        let catalogs = state.catalogs.lock().expect("MCP catalog lock");
+        let host = &catalogs.host;
+        ("stop", host.version, host.enabled("stop"))
+    });
     let expected = call.expected.or(observed);
     let (reply, mut response) = oneshot::channel();
     let claimed = Arc::new(AtomicBool::new(false));
@@ -2048,7 +2084,7 @@ async fn queue_call(
         return value.unwrap_or_else(|_| protocol::error(id, -32000, "Project owner stopped"));
     }
     if claimed.swap(true, Ordering::AcqRel) {
-        if let Some((tool, version, approval)) = host {
+        if let Some((tool, version, approval)) = host.or(take_stop.filter(|stop| stop.2)) {
             return wait_for_host(&state, id, response, tool, version, expected, approval).await;
         }
         return timeout(STANDARD_FINISH_DEADLINE, response)

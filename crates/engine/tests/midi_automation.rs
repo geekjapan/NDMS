@@ -89,6 +89,59 @@ fn match_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
 }
 
 #[test]
+fn rolling_device_preview_uses_the_prepared_midi_stage_and_named_instrument() {
+    use ndms_engine::{MidiPreview, NodeId};
+
+    let project = ProjectDocument::new();
+    let scale = json!([{"kind":2,"params":[0,0,0]}]);
+    let mut manifest = fixture(&project, scale, automation(2, 0., false), 57)
+        .manifest()
+        .clone();
+    manifest["tracks"][0]["instrument"]["kind"] = json!(5);
+    manifest["tracks"][0]["automation"].as_array_mut().unwrap().push(
+        json!({"target":3,"deviceIndex":-1,"pluginParamId":"bend","points":[{"beat":0,"value":0.5}]})
+    );
+    let base = project.with_manifest(manifest.clone()).unwrap();
+    for (index, parameter, value) in [(0, 2, 12.), (1, 144, 0.75)] {
+        let mut changed = manifest.clone();
+        changed["tracks"][0]["automation"][index]["points"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!(value);
+        let changed = project.with_manifest(changed).unwrap();
+        let mut preview = MidiPreview::prepare_device_automation(
+            &changed,
+            48_000.,
+            NodeId::Track(0),
+            index,
+            parameter,
+        )
+        .unwrap();
+        let expected = render(&changed, 128);
+        let plain = render(&base, 128);
+        assert_ne!(expected, plain);
+        for restore in [false, true] {
+            let mut renderer = Renderer::prepare(&base, 48_000).unwrap();
+            let mut actual = vec![[0.; 2]; 8192];
+            HEAP_OPS.set(Some(0));
+            assert!(renderer.swap_midi_preview(&mut preview));
+            if restore {
+                assert!(renderer.swap_midi_preview(&mut preview));
+            }
+            for block in actual.chunks_mut(128) {
+                renderer.process(block);
+            }
+            if !restore {
+                assert!(renderer.swap_midi_preview(&mut preview));
+            }
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            match_pcm(&actual, if restore { &plain } else { &expected });
+        }
+    }
+}
+
+#[test]
 fn raw_scale_curve_changes_the_following_note_and_keeps_its_old_note_off() {
     let doc = ProjectDocument::new();
     let reference = fixture(&doc, json!([]), json!([]), 69);
@@ -673,5 +726,36 @@ fn automated_arp_rate_and_gate_match_nota_0641_note_edges() {
     assert!(reference[6100..6500].iter().any(|f| f[0].abs() > 0.01));
     for block in [23, 128, 257] {
         match_pcm(&render(&automated, block), &reference);
+    }
+}
+
+#[test]
+fn synth_hears_pitch_and_pressure_changes_smaller_than_a_midi_step() {
+    let doc = ProjectDocument::new();
+    for (ctl, low, high) in [(128, 0.5, 0.50002), (129, 0.749, 0.751)] {
+        for automation in [false, true] {
+            let project = |value: f32| {
+                let mut track = json!({"type":1,"instrument":{"kind":0},
+                    "midiClips":[{"lengthBeats":1,"notes":[
+                        {"pitch":60,"start":0.01,"length":0.25,"velocity":1.0}
+                    ]}]
+                });
+                if automation {
+                    track["automation"] = json!([{"target":7,"paramIndex":ctl,
+                        "points":[{"beat":0.005,"value":value}]}]);
+                } else {
+                    track["midiClips"][0]["controllers"] =
+                        json!([{"ctl":ctl,"beats":[0.005],"values":[value]}]);
+                }
+                doc.with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},
+                    "tracks":[track]}))
+                    .unwrap()
+            };
+            let a = render(&project(low), 128);
+            let b = render(&project(high), 128);
+            assert!(a.iter().flatten().any(|s| s.abs() > 0.01));
+            assert!(a != b, "ctl {ctl}, automation {automation}");
+            match_pcm(&render(&project(high), 23), &b);
+        }
     }
 }

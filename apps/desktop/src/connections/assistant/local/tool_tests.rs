@@ -25,6 +25,7 @@ pub(super) struct Fixture {
     pub session: ProjectSession,
     scripts: ScriptPanel,
     scripts_visible: bool,
+    meters: Option<crate::playback::DeviceMeters>,
     ctx: egui::Context,
 }
 
@@ -47,6 +48,7 @@ impl Fixture {
             session,
             scripts: Default::default(),
             scripts_visible: false,
+            meters: None,
         }
     }
 
@@ -84,6 +86,7 @@ impl Fixture {
             (&self.scripts, self.scripts_visible),
             recording,
             Default::default(),
+            self.meters.as_ref(),
         )
     }
 
@@ -763,4 +766,42 @@ fn rejected_arguments_can_be_reviewed_but_three_failures_stop_the_request() {
     assert!(control(&view, "Continue with result").is_none());
     assert!(control(&view, "Stopped after three consecutive tool errors.").is_some());
     assert_no_request(&listener);
+}
+
+#[test]
+fn f2204_approved_pendulum_restart_reaches_the_playing_instrument() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":8}}]}))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let stamp = f.session.stamp();
+    let track = f.session.track_id(0).unwrap();
+    let mut renderer = ndms_engine::Renderer::prepare(f.session.document(), 48_000).unwrap();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    f.meters = crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    let phase = |f: &Fixture| {
+        let (snapshot, _) = f.meters.as_ref().unwrap().pendulum(&f.session, track);
+        snapshot.unwrap().balls[0].phase
+    };
+    renderer.process(&mut [[0.; 2]; 128]);
+    let first = phase(&f);
+    renderer.process(&mut [[0.; 2]; 1024]);
+    assert!(phase(&f) > first);
+    f.click("Target device");
+    f.click("Instrument · pendulum");
+    f.propose(
+        "Restart the balls",
+        "set_device_params",
+        json!({"device":{"track":track,"chain":"instrument"},"values":{"restart":true}}),
+    );
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    f.click("Apply as one edit");
+    f.settle();
+    assert_eq!(f.session.stamp(), stamp);
+    renderer.process(&mut [[0.; 2]; 128]);
+    assert_eq!(phase(&f), first);
 }

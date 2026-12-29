@@ -27,6 +27,8 @@ fn fixture(ctx: &Context, root: &Path) -> Desktop {
     app.recording.use_test_recording_input(root);
     app.recording.set_test_count_in(0);
     app.mcp.host.session = true;
+    let server = app.mcp.server.as_mut().unwrap();
+    server.enable_transport_commands(true);
     app
 }
 
@@ -319,6 +321,72 @@ fn f2228_session_controls_during_an_approved_fixed_take_preserve_the_recording_a
     assert_eq!(session.document().manifest(), &after);
 }
 
+#[test]
+fn f2228_session_controls_accepted_as_a_take_ends_are_answered_before_it_lands() {
+    for (tool, args) in [
+        ("launch_slot", json!({"trackId":0,"scene":0})),
+        ("launch_scene", json!({"scene":0})),
+        ("stop_scene", json!({"scene":0})),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = fixture(&ctx, directory.path());
+        app.mcp.host.allow_recorder = true;
+        app.mcp.host.launch = true;
+        connect(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let armed = session.track_id(0).unwrap();
+        let other = session.track_id(1).unwrap();
+        let mut args = args;
+        if args.get("trackId").is_some() {
+            args["trackId"] = json!(other);
+        }
+        result(&review(
+            &mut app,
+            &ctx,
+            "record_session_slot",
+            json!({"trackId":armed,"scene":0}),
+            true,
+        ));
+        until(&mut app, &ctx, |app| {
+            app.recording.slot_indicator() == Some((armed, 0, false))
+        });
+        send_note(&mut app, true);
+        result(&call(&mut app, &ctx, "get_session", json!({})));
+        send_note(&mut app, false);
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let (mut sent, mut ended) = (false, false);
+        let reply = http_tests::call(&mut app, &ctx, tool, args, |app| {
+            if app.playback.pending_mcp_session_request() && !sent {
+                sent = true;
+                app.stop_slot_capture(None);
+            }
+            if ended {
+                // The take is ready to land, and the callback's answer has not been read yet.
+                app.recording_tick(&ctx);
+                tick_player(app, &ctx);
+            } else if sent {
+                app.recording
+                    .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
+                ended = app.recording_tick_until_take_ends(&ctx);
+            } else {
+                tick(app, &ctx);
+            }
+        });
+        assert!(ended, "{tool}: {reply}");
+        assert_eq!(reply["result"]["isError"], json!(false), "{tool}: {reply}");
+        until(&mut app, &ctx, |app| {
+            !app.recording.busy() && app.workspace.as_ref().unwrap().session.stamp() != stamp
+        });
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["sessionSlots"][0]["notes"][0]["pitch"],
+            66,
+            "{tool}"
+        );
+    }
+}
+
 fn send_note(app: &mut Desktop, on: bool) {
     use ndms_midi::MidiEventKind;
     let event = if on {
@@ -347,6 +415,7 @@ fn f2228_only_a_recording_stop_fires_the_landing_rule_and_playback_stops_suppres
         "stop_all_session",
         "back_to_arrangement",
         "studio",
+        "stop",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -413,6 +482,64 @@ fn f2228_only_a_recording_stop_fires_the_landing_rule_and_playback_stops_suppres
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &before);
     }
+}
+
+#[test]
+fn f2195_a_transport_stop_cannot_interrupt_a_session_stop_that_is_landing_the_take() {
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = fixture(&ctx, directory.path());
+    app.mcp.host.allow_recorder = true;
+    app.mcp.host.launch = true;
+    connect(&mut app, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let armed = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    result(&review(
+        &mut app,
+        &ctx,
+        "record_session_slot",
+        json!({"trackId":armed,"scene":0}),
+        true,
+    ));
+    until(&mut app, &ctx, |app| {
+        app.recording.slot_indicator() == Some((armed, 0, false))
+    });
+    send_note(&mut app, true);
+    result(&call(&mut app, &ctx, "get_session", json!({})));
+    send_note(&mut app, false);
+
+    let mut transport = None;
+    let session_stop = http_tests::call(&mut app, &ctx, "stop_all_session", json!({}), |app| {
+        if app.mcp.host.recorder.0.is_some() {
+            super::transport_tests::choose(app, &ctx, "Approve stop");
+        }
+        // Playback has not ticked yet, so its answer to the Session stop is still pending.
+        if transport.is_none() && app.playback.pending_mcp_session_request() {
+            transport = Some(http_tests::call(app, &ctx, "stop", json!({}), |app| {
+                app.recording_tick(&ctx);
+                let _ = ctx.run(Default::default(), |ctx| app.mcp_reviews(ctx));
+                assert!(app.mcp.host.recorder.0.is_none());
+            }));
+            assert!(app.playback.pending_mcp_session_request());
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(session.document().manifest(), &before);
+        }
+        tick(app, &ctx);
+    });
+    assert_eq!(transport.unwrap()["result"]["isError"], true);
+    result(&session_stop);
+    until(&mut app, &ctx, |app| !app.recording.holds_transport());
+    assert!(app.playback.playing);
+    result(&call(&mut app, &ctx, "stop", json!({})));
+    until(&mut app, &ctx, |app| !app.playback.playing);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+    assert_eq!(slots.as_array().unwrap().len(), 1);
+    assert_eq!(slots[0]["notes"][0]["pitch"], 66);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
 }
 
 #[test]

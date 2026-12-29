@@ -110,6 +110,26 @@ impl Rail {
         self.activate(label, accesskit::Action::Click)
     }
 
+    fn tab(&mut self, label: &str) {
+        let id = self
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some(label) && node.toggled().is_some()).then_some(*id)
+            })
+            .unwrap_or_else(|| panic!("Missing tab {label}"));
+        self.activate_id(id, accesskit::Action::Click);
+    }
+
+    fn clear_search(&mut self, label: &str) {
+        self.activate(label, accesskit::Action::Focus);
+        let mut all = key(Key::A);
+        if let Event::Key { modifiers, .. } = &mut all {
+            *modifiers = Modifiers::COMMAND;
+        }
+        self.draw(vec![all, key(Key::Backspace)]);
+    }
+
     fn modulators(&self) -> &serde_json::Value {
         &self
             .app
@@ -158,6 +178,103 @@ fn f1734_rail_icons_show_keyboard_tooltips_and_activate_tabs() {
     assert!(rail.nodes.iter().any(|(_, node)| {
         node.label() == Some("Projects") && node.toggled() == Some(accesskit::Toggled::True)
     }));
+}
+
+#[test]
+fn f1767_search_follows_list_tabs_and_clearing_on_another_tab_restores_rows() {
+    let mut rail = Rail::new(project());
+    rail.app.browser.preferences.presets = serde_json::from_value(json!([
+        {"name":"Aurora dusk","family":"Instrument","kind":5,"params":[]},
+        {"name":"Morning","family":"Audio","kind":4,"params":[]},
+    ]))
+    .unwrap();
+    rail.draw(vec![]);
+    rail.tab("Instruments");
+    rail.activate("Search devices", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("Aurora".into())]);
+    rail.click("Presets");
+    assert!(rail.node("Aurora dusk").is_some());
+    assert!(rail.node("Morning").is_none());
+    assert!(rail.node("3 presets").is_some());
+    for (tab, field) in [
+        ("Audio Effects", "Search devices"),
+        ("MIDI Effects", "Search devices"),
+        ("Files", "Search files and tags"),
+        ("Projects", "Search projects"),
+    ] {
+        rail.tab(tab);
+        assert_eq!(rail.node(field).unwrap().1.value(), Some("Aurora"), "{tab}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rail.node("Reading projects…").is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            rail.draw(vec![]);
+        }
+        assert!(rail.node("No matches").is_some(), "{tab}");
+    }
+    rail.click("History");
+    rail.app.view = View::Modular;
+    rail.draw(vec![]);
+    assert!(rail.node("0 nodes").is_some());
+    rail.clear_search("Search nodes");
+    assert!(rail.node("7 nodes").is_some());
+    rail.app.view = View::Session;
+    rail.draw(vec![]);
+    rail.click("Presets");
+    assert!(rail.node("Morning").is_some());
+    assert!(rail.node("6 presets").is_some());
+    rail.tab("Instruments");
+    assert!(rail.node("Consort").is_some());
+    assert!(rail.node("Aurora").is_some());
+    assert!(!rail.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f1767_presets_count_only_visible_branches_and_restore_expansion_after_search() {
+    let mut rail = Rail::new(project());
+    rail.app.browser.preferences.presets = serde_json::from_value(json!([
+        {"name":"Shared instrument","family":"Instrument","kind":0,"params":[]},
+        {"name":"Shared","family":"Audio","kind":4,"params":[]},
+        {"name":"Another","family":"Audio","kind":4,"params":[]},
+    ]))
+    .unwrap();
+    let check = |rail: &Rail, n: usize| {
+        assert!(
+            rail.nodes.iter().any(|(_, node)| {
+                node.value() == Some(n.to_string().as_str())
+                    && node.description() == Some("Matching presets")
+            }),
+            "Expected {n} visible preset rows"
+        );
+        assert!(rail.node(&format!("{n} presets")).is_some());
+    };
+    rail.draw(vec![]);
+    rail.click("Presets");
+    check(&rail, 7);
+    rail.click("Utility");
+    check(&rail, 5);
+    let category = rail
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Audio Effects") && node.toggled().is_none())
+        .unwrap()
+        .0;
+    rail.activate_id(category, accesskit::Action::Click);
+    check(&rail, 4);
+    rail.activate("Search presets", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("Shared".into())]);
+    check(&rail, 6);
+    assert!(rail.node("Another").is_none());
+    rail.click("History");
+    rail.click("Presets");
+    check(&rail, 6);
+    rail.clear_search("Search presets");
+    check(&rail, 4);
+    assert!(rail.node("Utility").is_none());
+    rail.activate_id(category, accesskit::Action::Click);
+    check(&rail, 5);
+    assert!(rail.node("Shared").is_none());
+    rail.click("Utility");
+    check(&rail, 7);
 }
 
 #[test]
@@ -227,12 +344,7 @@ fn f1734_saved_tree_filters_branches_and_removes_the_selected_device_preset() {
     assert!(rail.node("Shared").is_none());
     assert!(rail.node("Second").is_some());
 
-    rail.activate_id(search, accesskit::Action::Focus);
-    let mut select_all = key(Key::A);
-    if let Event::Key { modifiers, .. } = &mut select_all {
-        *modifiers = Modifiers::COMMAND;
-    }
-    rail.draw(vec![select_all, key(Key::Backspace)]);
+    rail.clear_search("Search presets");
     assert!(rail.node("Second").is_none());
     assert!(rail.node("Shared instrument").is_some());
     rail.activate_id(utility, accesskit::Action::Click);
@@ -252,6 +364,122 @@ fn f1734_manual_links_reveal_the_corresponding_browser_tab() {
     }
     browser.set_modular_context(false);
     assert_eq!(browser.tab, super::Tab::Map);
+}
+
+#[test]
+fn f1734_modular_aliases_match_one_node_and_enter_replays_the_same_kind() {
+    let mut rail = Rail::new(project());
+    rail.app.view = View::Modular;
+    rail.draw(vec![]);
+    rail.activate("Search nodes", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text(
+        "SIDECHAIN pump volume duck modulator".into(),
+    )]);
+    let label = "Envelope Follower · Modulator";
+    assert!(rail.node(label).is_some());
+    assert!(rail.node("LFO · Modulator").is_none());
+    rail.activate(label, accesskit::Action::Focus);
+    for action in rail.draw(vec![key(Key::Enter)]) {
+        rail.app.dispatch(action, &rail.ctx);
+    }
+    let follower = json!([{"id":0, "kind":1}]);
+    assert_eq!(rail.modulators(), &follower);
+    rail.app.dispatch(Action::Undo, &rail.ctx);
+    assert!(rail.modulators().is_null());
+    rail.app.dispatch(Action::Redo, &rail.ctx);
+    assert_eq!(rail.modulators(), &follower);
+}
+
+#[test]
+fn f1765_modular_can_hide_type_tags_and_still_search_by_category() {
+    let mut rail = Rail::new(project());
+    rail.app.view = View::Modular;
+    rail.draw(vec![]);
+    rail.click("Browser view options");
+    rail.draw(vec![]);
+    rail.click("Show type tags");
+    rail.draw(vec![]);
+    assert!(rail.node("LFO · Modulator").is_none());
+    assert!(rail.node("LFO").is_some());
+    rail.activate("Search nodes", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("converter".into())]);
+    assert!(rail.node("MIDI → CV").is_some());
+    assert!(rail.node("1 node").is_some());
+}
+
+#[test]
+fn f1765_view_options_sit_beside_every_search_box_only() {
+    for dock in [190.0, 270.0, 480.0] {
+        let mut rail = Rail::new(project());
+        rail.app.settings.current.dock_sizes =
+            serde_json::from_value(json!({"browser": dock})).unwrap();
+        rail.app.view = View::Modular;
+        rail.draw(vec![]);
+        for (tab, search) in [
+            ("Modular", "Search nodes"),
+            ("Instruments", "Search devices"),
+            ("Audio Effects", "Search devices"),
+            ("MIDI Effects", "Search devices"),
+            ("Files", "Search files and tags"),
+            ("Presets", "Search presets"),
+            ("Projects", "Search projects"),
+        ] {
+            rail.tab(tab);
+            rail.draw(vec![]);
+            let bounds = |label| rail.node(label).unwrap().1.bounds().unwrap();
+            let (field, menu) = (bounds(search), bounds("Browser view options"));
+            assert!(field.x1 <= menu.x0, "{tab}: {field:?} {menu:?}");
+            assert!(menu.y0 < field.y1 && field.y0 < menu.y1, "{tab}: {menu:?}");
+            assert!(menu.x1 <= dock, "{tab} {dock}: {menu:?}");
+            rail.click("Browser view options");
+            rail.draw(vec![]);
+            assert!(rail.node("Show type tags").is_some(), "{tab}");
+            let imports = rail.node("Warp loops to project tempo").is_some();
+            assert_eq!(imports, tab == "Files", "{tab}");
+            rail.draw(vec![key(Key::Escape)]);
+        }
+        for tab in ["Map", "History", "Track inspector"] {
+            rail.tab(tab);
+            rail.draw(vec![]);
+            assert!(rail.node("Browser view options").is_none(), "{tab}");
+        }
+    }
+}
+
+#[test]
+fn f1767_modular_counts_follow_search_clear_and_reopen() {
+    let mut rail = Rail::new(project());
+    rail.app.view = View::Modular;
+    rail.draw(vec![]);
+    let check = |rail: &Rail, n: &str, status: &str| {
+        let search = rail.node("Search nodes").unwrap().1.bounds().unwrap();
+        let badge = rail
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.value() == Some(n) && node.description() == Some("Matching nodes"))
+                    .then(|| node.bounds().unwrap())
+            })
+            .unwrap_or_else(|| panic!("Missing node count {n}"));
+        assert!(badge.x0 > search.x0 && badge.y0 < search.y1 && badge.y1 > search.y0);
+        assert!(rail.node(status).unwrap().1.bounds().unwrap().y0 > badge.y0);
+    };
+    check(&rail, "7", "7 nodes");
+    rail.activate("Search nodes", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("modulator".into())]);
+    check(&rail, "3", "3 nodes");
+    rail.draw(vec![Event::Text(" wobble".into())]);
+    check(&rail, "1", "1 node");
+    rail.draw(vec![Event::Text(" no-hit".into())]);
+    check(&rail, "0", "0 nodes");
+    assert!(rail.node("No matches").is_some());
+    rail.app.browser_visible = false;
+    rail.draw(vec![]);
+    rail.app.browser_visible = true;
+    rail.draw(vec![]);
+    check(&rail, "0", "0 nodes");
+    rail.clear_search("Search nodes");
+    check(&rail, "7", "7 nodes");
 }
 
 #[test]

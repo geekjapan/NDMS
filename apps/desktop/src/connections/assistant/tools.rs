@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use super::{
     AssistantAction, AssistantPanel, Status, device::Device, history::Turn, model_summary,
 };
+use crate::playback::DeviceMeters;
 use crate::{
     mcp_scripts::public_script_error,
     scripting::{ScriptPanel, ScriptPublication},
@@ -456,6 +457,7 @@ impl Call {
         session: &mut ProjectSession,
         scripts: &ScriptPanel,
         transport: ScriptTransport,
+        meters: Option<&DeviceMeters>,
         pinned: &mut Vec<String>,
     ) -> Result<Option<Value>, String> {
         if !self.tool.allowed(self.mode()) {
@@ -485,7 +487,15 @@ impl Call {
                     Ok(Some(result))
                 }
                 Edit::Device(edit, state) => {
-                    edit.commit(session, None, |_| false)?;
+                    edit.commit_with_playback(
+                        session,
+                        None,
+                        |_| false,
+                        |session, track| {
+                            let sender = meters.and_then(|m| m.instrument_actions(session, track));
+                            (sender.cloned(), None)
+                        },
+                    )?;
                     Ok(Some(state))
                 }
             });
@@ -831,6 +841,7 @@ impl AssistantPanel {
         (scripts, visible): (&ScriptPanel, bool),
         recording: bool,
         transport: ScriptTransport,
+        meters: Option<&DeviceMeters>,
     ) -> bool {
         let Some(call) = self.tool.as_mut() else {
             return false;
@@ -859,7 +870,7 @@ impl AssistantPanel {
             return false;
         }
         let stamp = session.stamp();
-        match call.execute(session, scripts, transport, &mut self.local.pinned) {
+        match call.execute(session, scripts, transport, meters, &mut self.local.pinned) {
             Ok(None) => return false,
             Ok(Some(result)) => {
                 call.run.offer.stamp = session.stamp();

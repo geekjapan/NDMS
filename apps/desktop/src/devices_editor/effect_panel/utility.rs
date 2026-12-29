@@ -372,6 +372,53 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
 }
 
+fn gain_match(
+    ui: &mut Ui,
+    scope: &[f32],
+    mode: usize,
+    target: Option<f32>,
+) -> Option<ndms_effects::UtilityGain> {
+    let gain = scope
+        .get(..36)
+        .filter(|s| s[24] == mode as f32)
+        .and_then(|s| ndms_effects::UtilityGain::measured(target.unwrap_or(s[18]), s[35]));
+    ui.add_enabled(gain.is_some(), egui::Button::new("Gain match"))
+        .on_hover_text("Set Gain once using the last 3 s before Gain and Level match")
+        .clicked()
+        .then_some(gain)
+        .flatten()
+}
+
+pub(in crate::devices_editor) fn master_gain_match(
+    ui: &mut Ui,
+    card: super::Card<'_>,
+    observer: Option<&ndms_effects::EffectObserver>,
+) -> Option<ndms_effects::UtilityGain> {
+    let info = ndms_effects::builtin_parameters(4)?;
+    let value = |index: usize| {
+        let p = info[index];
+        card.value["params"][index]
+            .as_f64()
+            .map_or(p.default, |v| v as f32)
+            .clamp(p.minimum, p.maximum)
+    };
+    let mut header = [0.0; HEADER];
+    let count = observer
+        .filter(|_| card.value["bypassed"] != true)
+        .map_or(0, |o| o.read_desktop_scope(&mut header));
+    ui.horizontal_wrapped(|ui| {
+        let gain = gain_match(
+            ui,
+            &header[..count],
+            value(14).round() as usize,
+            (value(12) >= 0.5).then(|| value(13)),
+        );
+        ui.label(format!("Gain {:+.1} dB", value(0)));
+        gain
+    })
+    .inner
+}
+
 fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(
         ui,
@@ -473,25 +520,13 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
     });
     let live = panel.observer.is_some() && panel.card.value["bypassed"] != true;
-    let gain = panel
-        .scope
-        .get(..36)
-        .filter(|s| live && s[24] == mode as f32)
-        .and_then(|s| {
-            let reference = if target_mode {
-                panel.value(13) as f32
-            } else {
-                s[18]
-            };
-            ndms_effects::UtilityGain::measured(reference, s[35])
-        });
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(gain.is_some(), egui::Button::new("Gain match"))
-            .on_hover_text("Set Gain once using the last 3 s before Gain and Level match")
-            .clicked()
-            && let Some(gain) = gain
-        {
+        if let Some(gain) = gain_match(
+            ui,
+            if live { panel.scope } else { &[] },
+            mode,
+            target_mode.then(|| panel.value(13) as f32),
+        ) {
             panel.set(0, f64::from(gain.db()));
         }
         if ui
@@ -745,6 +780,88 @@ mod tests {
                 curve.at(hz)
             );
         }
+    }
+
+    #[test]
+    fn master_utility_card_matches_the_selected_insert_and_rejects_stale_clicks() {
+        use crate::{Desktop, Workspace, playback::DeviceMeters, settings::Language};
+        use ndms_project::{PreparedAudio, ProjectDocument};
+        use serde_json::json;
+
+        let ctx = editor::test_context();
+        let mut app = Desktop::empty(None, vec![]);
+        let clip = PreparedAudio::stage(
+            std::sync::Arc::new(ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25; 2]; 96_000],
+            }),
+            2,
+        )
+        .unwrap();
+        let mut doc = ProjectDocument::new()
+            .with_prepared_audio_asset(clip.clone())
+            .unwrap();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"audioClips":[{"sample":clip.path(),"startBeat":0,"lengthFrames":96_000}]}]);
+        manifest["master"] = json!({"devices":[{"builtinKind":3,"bypassed":true},
+            {"builtinKind":4,"params":[3,0,100,0,120,0,0,0,0,0,0,0,1,-6.0206,1]}]});
+        doc = doc.with_manifest(manifest).unwrap();
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        app.device_editor.device_meters = DeviceMeters::observe(
+            &mut renderer,
+            ndms_realtime::GraphStamp {
+                generation: stamp.generation,
+                revision: stamp.revision,
+            },
+        )
+        .unwrap();
+        let press = |app: &mut Desktop, name: &str| {
+            let mut draw = |events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(320.0, 600.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            app.device_editor.show_master_chain(
+                                ui,
+                                &app.workspace.as_ref().unwrap().session,
+                                Language::English,
+                                &mut vec![],
+                            );
+                        });
+                    },
+                )
+            };
+            let pos = editor::text_position(&draw(vec![]).shapes, name);
+            draw(click(pos));
+            app.device_editor.effect_request.take()
+        };
+        assert!(press(&mut app, "Utility").is_none());
+        assert!(press(&mut app, "Gain match").is_none());
+        renderer.process(&mut vec![[0.0; 2]; 48_000]);
+        let request = press(&mut app, "Gain match").unwrap();
+        let stale = press(&mut app, "Gain match").unwrap();
+        app.card_request(&ctx, request).unwrap();
+        assert!(app.card_request(&ctx, stale).is_err());
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let after = session.document().manifest().clone();
+        let master = &after["master"]["devices"];
+        assert_eq!(master[0], before["master"]["devices"][0]);
+        assert!((master[1]["params"][0].as_f64().unwrap() - 9.0309).abs() < 0.001);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
     }
 
     #[test]

@@ -26,34 +26,22 @@ fn search_devices(ctx: &Context, desktop: &mut Desktop, query: &str) -> egui::Fu
 }
 
 fn prepared_audio(ctx: &Context, desktop: &mut Desktop) -> Vec<[f32; 2]> {
-    wait_for_audio(ctx, desktop, Duration::from_secs(5))
-}
-
-fn wait_for_audio(ctx: &Context, desktop: &mut Desktop, timeout: Duration) -> Vec<[f32; 2]> {
-    let deadline = Instant::now() + timeout;
     let session = &mut desktop.workspace.as_mut().unwrap().session;
     let mut audio = None;
-    while audio.is_none() {
-        let changed = desktop
-            .browser
-            .pump_with_audition(ctx, session, None, 0.0, |audition, _| {
-                audio = audition.render_prepared()?;
-                Ok(true)
-            })
-            .unwrap();
-        assert!(!changed);
-        assert!(
-            Instant::now() < deadline,
-            "preview did not render (active {:?}, notice {:?})",
-            desktop
-                .browser
-                .audition
-                .as_ref()
-                .map(|task| &task.plan.preview.name),
-            desktop.browser.notice,
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let changed = desktop
+        .browser
+        .pump_with_audition(ctx, session, None, 0.0, |audition, _| {
+            audition.wait_until_prepared();
+            audio = audition.render_prepared()?;
+            Ok(true)
+        })
+        .unwrap();
+    assert!(!changed);
+    assert!(
+        audio.is_some(),
+        "preview did not render (notice {:?})",
+        desktop.browser.notice
+    );
     let frames = audio.unwrap().frames;
     assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
     assert!(frames.iter().flatten().any(|sample| sample.abs() > 0.001));
@@ -606,7 +594,7 @@ fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
             text_position(&pending, "pad chord").is_some()
                 || text_position(&pending, "pad chord · 2.00 s").is_some()
         );
-        let pcm = wait_for_audio(&ctx, &mut desktop, MOSAIC_TIMEOUT);
+        let pcm = prepared_audio(&ctx, &mut desktop);
         assert!(pcm == expected[index], "{device} played another sound");
         desktop_draw(&ctx, &mut desktop, vec![]);
         let ready = desktop_draw(&ctx, &mut desktop, vec![]);
@@ -847,7 +835,7 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
         let output = search_devices(&ctx, &mut app, "Rhyth");
         let pos = text_position(&output, "Rhythm").unwrap();
         row_click(&ctx, &mut app, pos, false);
-        let preview = wait_for_audio(&ctx, &mut app, KIT_TIMEOUT);
+        let preview = prepared_audio(&ctx, &mut app);
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
         row_click(&ctx, &mut app, pos, alt);
         assert_stopped(&ctx, &mut app);
@@ -909,7 +897,7 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
             assert!(voice_pcm(&reopened, index, voice) == pcm, "voice {voice}");
         }
         key_click(&ctx, &mut app, "Preview Kompakt · Rhythm");
-        assert!(wait_for_audio(&ctx, &mut app, KIT_TIMEOUT) == preview);
+        assert!(prepared_audio(&ctx, &mut app) == preview);
     }
 }
 
@@ -1075,6 +1063,8 @@ fn activate_device(ctx: &Context, app: &mut Desktop, tab: Tab, label: &str) {
         "Fixture" => "Fixt",
         _ => unreachable!(),
     };
+    // The box keeps its text between device tabs.
+    app.browser.devices.query.clear();
     search_devices(ctx, app, query);
     let frame = desktop_draw(ctx, app, vec![]);
     let pos = text_position(&frame, label).unwrap_or_else(|| panic!("missing {label}"));
