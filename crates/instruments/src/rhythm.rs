@@ -533,7 +533,7 @@ impl Pad {
     fn trigger(&mut self, velocity: f32, region: &[f32]) {
         let voice = &mut self.voice;
         voice.active = true;
-        voice.velocity = velocity;
+        voice.velocity = velocity.clamp(0., 1.);
         voice.phase = 0.0;
         voice.second_phase = 0.0;
         voice.env = 1.0;
@@ -1009,7 +1009,9 @@ impl VoiceEngine for Rhythm {
     }
 
     fn set_live_parameter(&mut self, index: usize, value: f32) {
-        self.set_automated_parameter(index, value);
+        if value.is_finite() {
+            self.set_automated_parameter(index, value.clamp(0., 1.));
+        }
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {

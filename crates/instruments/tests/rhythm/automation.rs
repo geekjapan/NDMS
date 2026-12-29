@@ -355,3 +355,56 @@ fn pattern_selection_survives_a_kit_handoff_but_not_a_stop_or_seek() {
         assert_eq!(playing_bank(), 0.);
     });
 }
+
+#[test]
+fn sample_pitch_moves_from_the_current_cursor_and_reset_keeps_the_new_tuning() {
+    let dto = json!([{"voice":0,"sample":"samples/synthetic.wav"}]);
+    let mut drum = new(None, dto, 48000).unwrap();
+    drum.set_automated_parameter(0, 0.5);
+    drum.set_automated_parameter(3, 1.);
+    let scope = drum.observe_synth_scope().unwrap();
+    let cursor = || {
+        let mut values = [0.; 21];
+        scope.read(&mut values);
+        values[13] * 256.
+    };
+    assert_no_heap(|| {
+        render::<32>(&mut drum, Some(36));
+        assert_eq!(cursor(), 32.);
+        drum.set_automated_parameter(0, 1.);
+        let pcm = render::<32>(&mut drum, None);
+        assert_eq!(cursor(), 96.);
+        assert_eq!(pcm.iter().position(|v| v[0] != 0.), Some(18)); // impulse 68
+        drum.reset();
+        render::<32>(&mut drum, Some(36));
+        assert_eq!(cursor(), 64.);
+    });
+}
+
+#[test]
+fn live_handoff_bounds_the_value_and_midi_velocity_before_rendering() {
+    let mut old = new(None, Value::Null, 48000).unwrap();
+    let mut next = new(None, Value::Null, 48000).unwrap();
+    let mut reference = new(None, Value::Null, 48000).unwrap();
+    let hit = |velocity| {
+        let mut event = note(0, 36);
+        if let ndms_midi::MidiEventKind::NoteOn { velocity: v, .. } = &mut event.kind {
+            *v = velocity;
+        }
+        event
+    };
+    assert_no_heap(|| {
+        assert!(next.continue_parameter_from(&mut old, 5, 2.));
+        reference.set_automated_parameter(5, 1.);
+        let mut actual = [[0.; 2]; 73];
+        let mut expected = actual;
+        next.process(&mut actual, &[hit(1.25)]);
+        reference.process(&mut expected, &[hit(1.)]);
+        assert!(actual == expected);
+        assert!(old.continue_parameter_from(&mut next, 59, f32::NAN));
+        assert_eq!(
+            render::<73>(&mut old, None),
+            render::<73>(&mut reference, None)
+        );
+    });
+}
