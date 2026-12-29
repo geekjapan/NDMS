@@ -703,13 +703,7 @@ impl DeviceEditor {
                 self.begin_instrument_transfer(*instrument, chain, false);
                 ui.close();
             }
-        } else if !selected.is_empty()
-            && selected.iter().all(|member| {
-                !is_plugin(*member)
-                    && kind(*member).is_some_and(|kind| member.stage.supports_builtin_effect(kind))
-                    && crate::custom_devices::kind(member.stage, member.value).is_none()
-            })
-        {
+        } else if can_copy {
             ui.menu_button("Move to track", |ui| {
                 let mut has_destination = false;
                 for (index, destination) in chain.tracks.iter().enumerate() {

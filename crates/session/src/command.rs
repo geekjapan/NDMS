@@ -1112,6 +1112,14 @@ pub enum Command {
         index: usize,
         copy: bool,
     },
+    /// Local card transfer, including unavailable plug-ins and dormant Custom state.
+    #[serde(skip)]
+    TransferDeviceCard {
+        device: DeviceId,
+        track: TrackId,
+        index: usize,
+        copy: bool,
+    },
     RemoveDevice {
         device: DeviceId,
     },

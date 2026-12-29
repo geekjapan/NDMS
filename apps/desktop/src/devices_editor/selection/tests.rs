@@ -1227,3 +1227,61 @@ fn duplicate_places_each_run_next_to_its_original_and_restores_selection_on_undo
     ui.frame(&session, track, None);
     assert!(copies.iter().all(|id| ui.editor.is_selected(*id)));
 }
+
+#[test]
+fn f0463_menu_moves_unapproved_and_custom_effects_with_their_automation() {
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&[7, 0, 255])
+        .unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":0,"devices":[
+            {"builtinKind":-1,"pluginId":"missing","pluginName":"Absent","state":state,"bypassed":true},
+            {"builtinKind":28,"state":state,"params":[0.25]},
+            {"builtinKind":3}
+        ],"automation":[{"target":3,"deviceIndex":0,"pluginParamId":"filter","points":[{"beat":0,"value":0.7}]},
+            {"target":3,"deviceIndex":2,"paramIndex":0}]},
+        {"type":0,"name":"Destination","devices":[{"builtinKind":4}]}]
+    })).unwrap());
+    let source = session.track_id(0).unwrap();
+    let dest = session.track_id(1).unwrap();
+    let before = session.document().manifest().clone();
+    let original = [0, 1, 2].map(|slot| session.device_id(source, DeviceKind::Audio, slot));
+    let other = session.device_id(dest, DeviceKind::Audio, 0);
+    let mut ui = Inspector::new();
+    let primary = PointerButton::Primary;
+    ui.click(&session, source, "Absent", primary, Modifiers::NONE);
+    ui.click(
+        &session,
+        source,
+        "Custom Audio Effect",
+        primary,
+        Modifiers::SHIFT,
+    );
+    ui.click(
+        &session,
+        source,
+        "Absent",
+        PointerButton::Secondary,
+        Modifiers::NONE,
+    );
+    ui.click(&session, source, "Move to track", primary, Modifiers::NONE);
+    let commands = ui.click(&session, source, "Destination", primary, Modifiers::NONE);
+    assert_eq!(commands.len(), 2);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let after = session.document().manifest().clone();
+    let tracks = &after["tracks"];
+    assert_eq!(tracks[1]["devices"][1], before["tracks"][0]["devices"][0]);
+    assert_eq!(tracks[1]["devices"][2], before["tracks"][0]["devices"][1]);
+    assert_eq!(tracks[1]["automation"][0]["deviceIndex"], 1);
+    assert_eq!(tracks[1]["automation"][0]["pluginParamId"], "filter");
+    assert_eq!(tracks[0]["automation"][0]["deviceIndex"], 0);
+    assert_eq!(session.device_id(source, DeviceKind::Audio, 0), original[2]);
+    assert_eq!(
+        [0, 1, 2].map(|slot| session.device_id(dest, DeviceKind::Audio, slot)),
+        [other, original[0], original[1]]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}

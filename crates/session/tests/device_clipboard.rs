@@ -691,3 +691,87 @@ fn custom_audio_pastes_into_rack_dormant_and_copies_back_with_the_same_program()
         1
     );
 }
+
+#[test]
+fn desktop_instrument_transfer_preserves_pending_state_and_keeps_remote_restrictions() {
+    for kind in [-1, 20] {
+        let bytes = [1, 0, 7, 0, 0xff];
+        let (doc, state) = ProjectDocument::new().with_plugin_state(&bytes).unwrap();
+        let mut instrument = json!({"kind":kind,"state":state,"bypassed":true});
+        if kind == -1 {
+            instrument["pluginId"] = json!("unavailable");
+        } else {
+            instrument["ndmsCustomInstance"] = json!(17);
+            instrument["ndmsCustomProgram"] = json!("local");
+        }
+        let mut session = ProjectSession::new(doc.with_manifest(json!({
+            "formatVersion":39,"tracks":[
+                {"type":1,"instrument":instrument,"automation":[{"target":3,"deviceIndex":-1,"pluginParamId":"gain","points":[{"beat":1,"value":0.5}]}]},
+                {"type":1,"instrument":{"kind":-2},"devices":[{"builtinKind":4}]},
+                {"type":1,"instrument":{"kind":-1,"pluginId":"other"}}]
+        })).unwrap());
+        let before = session.document().manifest().clone();
+        let source = session.track_id(0).unwrap();
+        let dest = session.track_id(1).unwrap();
+        let protected = session.track_id(2).unwrap();
+        let device = session
+            .device_id(source, DeviceKind::Instrument, 0)
+            .unwrap();
+        let other = session.device_id(dest, DeviceKind::Audio, 0);
+        let transfer = |track, copy| Command::TransferDeviceCard {
+            device,
+            track,
+            index: 0,
+            copy,
+        };
+        let stamp = session.stamp();
+        assert!(serde_json::to_value(transfer(dest, false)).is_err());
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[Command::MoveDeviceToTrack {
+                        device,
+                        track: dest,
+                        index: 0,
+                        copy: false
+                    }]
+                )
+                .is_err()
+        );
+        assert!(session.apply(stamp, &[transfer(protected, false)]).is_err());
+        assert_eq!(session.document().manifest(), &before);
+        for copy in [true, false] {
+            session
+                .apply_manual(session.stamp(), &[transfer(dest, copy)])
+                .unwrap();
+            let index = session.track_index(dest).unwrap();
+            assert_eq!(session.track_index(source).is_some(), copy);
+            assert_eq!(session.device_id(dest, DeviceKind::Audio, 0), other);
+            assert_eq!(
+                session.device_id(dest, DeviceKind::Instrument, 0) == Some(device),
+                !copy
+            );
+            let row = &session.document().manifest()["tracks"][index];
+            assert_eq!(row["automation"].is_null(), copy);
+            if !copy {
+                assert_eq!(row["automation"], before["tracks"][0]["automation"]);
+            }
+            assert_eq!(row["instrument"]["state"], state);
+            assert!(row["instrument"]["ndmsCustomInstance"].is_null());
+            assert!(row["instrument"]["ndmsCustomProgram"].is_null());
+            let after = session.document().manifest().clone();
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &after);
+            let temp = tempfile::tempdir().unwrap();
+            let reopened = reopen(&session, temp.path());
+            assert_eq!(
+                std::fs::read(reopened.document().resolve_bundle_file(&state).unwrap()).unwrap(),
+                bytes
+            );
+            session.undo(session.stamp()).unwrap();
+        }
+    }
+}

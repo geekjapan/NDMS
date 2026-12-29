@@ -93,7 +93,13 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             clipboard::paste(edit, *destination, snapshot)?;
         }
-        MoveDeviceToTrack {
+        TransferDeviceCard {
+            device,
+            track,
+            index,
+            copy,
+        }
+        | MoveDeviceToTrack {
             device,
             track,
             index,
@@ -101,7 +107,14 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             let source = position(edit, *device)?;
             let destination = edit.track_index(*track)?;
-            transfer::transfer(edit, source, destination, *index, *copy)?;
+            transfer::transfer(
+                edit,
+                source,
+                destination,
+                *index,
+                *copy,
+                matches!(command, TransferDeviceCard { .. }),
+            )?;
         }
         RemoveDevice { device } => {
             let position = position(edit, *device)?;
