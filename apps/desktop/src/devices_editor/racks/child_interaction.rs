@@ -357,15 +357,14 @@ fn run(
     match action {
         Action::Delete => edit.remove(child.name.clone(), removal),
         Action::Duplicate if child.can_copy => {
-            if edit.apply_checked(
-                ui,
-                RackEdit::DuplicateChild {
-                    chain: index,
-                    kind,
-                    slot,
-                    index: slot + 1,
-                },
-            ) {
+            let copy = RackEdit::DuplicateChild {
+                chain: index,
+                kind,
+                slot,
+                index: slot + 1,
+            };
+            let copied = edit.apply_checked(ui, copy);
+            if copied {
                 edit.select(RackPlace::Device {
                     chain: index,
                     stage: kind,

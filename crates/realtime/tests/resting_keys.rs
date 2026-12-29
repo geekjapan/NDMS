@@ -15,6 +15,9 @@ const STAMP: GraphStamp = GraphStamp {
     revision: 0,
 };
 
+/// Something that the control side does to the transport.
+type Move = fn(&mut Control);
+
 fn studio() -> (Control, AudioEndpoint) {
     let document = ProjectDocument::new()
         .with_manifest(json!({
@@ -83,7 +86,7 @@ fn count_in(control: &mut Control, frames: u64) {
 
 #[test]
 fn a_held_key_sounds_on_when_a_resting_transport_moves_or_starts() {
-    let moves: [(&str, fn(&mut Control)); 4] = [
+    let moves: [(&str, Move); 4] = [
         ("seek", |control| control.seek(24_000)),
         ("play", |control| {
             control.seek(24_000);
@@ -135,7 +138,7 @@ fn a_key_sent_just_before_a_resting_seek_still_starts_and_ends() {
 
 #[test]
 fn a_rolling_transport_releases_held_keys_when_it_stops_or_jumps() {
-    let moves: [(&str, fn(&mut Control)); 2] = [
+    let moves: [(&str, Move); 2] = [
         ("stop", |control| control.stop_at(0)),
         ("jump", |control| control.seek(48_000)),
     ];
