@@ -515,7 +515,7 @@ pub fn exp2_fast(value: f32) -> f32 {
 pub fn sin_phase_fast(value: f32) -> f32 {
     let phase = value - value.floor() - 0.5;
     let squared = phase * phase;
-    -phase * (6.279744 + squared * (-41.136_84 + squared * (78.333_17 - 57.133_48 * squared)))
+    -phase * (6.279744 + squared * (-41.136_84 + squared * (78.333_176 - 57.133_476 * squared)))
 }
 
 pub fn tanh_precise(value: f32) -> f32 {
