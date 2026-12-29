@@ -4,10 +4,12 @@
 
 use std::sync::LazyLock;
 
+pub use library::{KitFiles, KitLibrary};
 use ndms_media::Audio;
 
 mod catalog;
 mod dsp;
+mod library;
 mod renderer;
 mod voices;
 
