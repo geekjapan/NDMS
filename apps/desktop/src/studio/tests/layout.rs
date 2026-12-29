@@ -1352,3 +1352,64 @@ fn slot_drag_cannot_commit_after_a_revision_change_escape_or_start_of_recording(
         assert!(input.playback.is_none(), "{cancel}");
     }
 }
+
+#[test]
+fn session_headers_show_parent_counts_and_buses_without_adding_launch_targets() {
+    let project = super::groups::project();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().swap(5, 6);
+    for orientation in [Down, Across] {
+        let session = ProjectSession::new(project.with_manifest(manifest.clone()).unwrap());
+        let mut view = SessionView::new(1920., session);
+        view.preferences.session_grid = orientation;
+        let (_, tree) = view.frame(vec![]);
+        for (name, detail) in [
+            ("Band", "Group · 3"),
+            ("Strings", "Group · 1 · Band"),
+            ("Viola", "MIDI · Strings"),
+            ("Idle", "Audio · Band"),
+            ("Return", "Return"),
+            ("Master", "Out 1/2"),
+        ] {
+            assert_eq!(control(&tree, name).1.description(), Some(detail), "{name}");
+        }
+        let position = |name| {
+            let rect = control(&tree, name).1.bounds().unwrap();
+            if orientation == Down {
+                rect.x0
+            } else {
+                rect.y0
+            }
+        };
+        assert!(position("Outside") < position("Return"));
+        assert!(position("Return") < position("Master"));
+        assert!(!tree.nodes.iter().any(|(_, node)| matches!(
+            node.label(),
+            Some(
+                "Stop Return"
+                    | "Stop Master"
+                    | "Queue a stop on Return in scene 1"
+                    | "Edit slot on Master in scene 1"
+            )
+        )));
+        view.focus("Edit slot on Outside in scene 1");
+        let next = if orientation == Down {
+            egui::Key::ArrowRight
+        } else {
+            egui::Key::ArrowDown
+        };
+        assert!(view.key(next).select_track.is_none());
+        view.click("Collapse Band");
+        let (_, folded) = view.frame(vec![]);
+        assert_eq!(control(&folded, "Band").1.description(), Some("Group · 3"));
+        control(&folded, "Return");
+        control(&folded, "Master");
+        assert!(
+            !folded
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Viola"))
+        );
+        assert_eq!(view.click("Return").select_track, view.session.track_id(5));
+    }
+}

@@ -168,7 +168,7 @@ impl SessionGrid {
                 let source_slots = array(&track["sessionSlots"]);
                 let slots = source_slots
                     .iter()
-                    .filter(|_| kind != TrackKind::Group)
+                    .filter(|_| kind.editable())
                     .filter_map(|slot| {
                         let scene = index(&slot["scene"]).unwrap_or(0);
                         if scene >= scene_count {
@@ -278,13 +278,10 @@ impl SessionGrid {
     fn visible_tracks<'a>(
         &'a self,
         folded: &'a BTreeSet<TrackId>,
-        show_cue: bool,
     ) -> impl Iterator<Item = &'a TrackColumn> {
         self.tracks
             .iter()
-            .filter(move |track| {
-                show_cue || track.kind != TrackKind::Return || !track.slots.is_empty()
-            })
+            .filter(|track| track.kind != TrackKind::Return)
             .filter(move |track| track.ancestors.iter().all(|id| !folded.contains(id)))
     }
 
@@ -293,10 +290,7 @@ impl SessionGrid {
         if self.scene_count == 0 {
             return Vec::new();
         }
-        self.visible_tracks(folded, false)
-            .filter(|track| track.kind != TrackKind::Return)
-            .map(|track| track.id)
-            .collect()
+        self.visible_tracks(folded).map(|track| track.id).collect()
     }
 
     pub(super) fn show(
@@ -656,8 +650,13 @@ impl SessionGrid {
         let folded = ui
             .data(|data| data.get_temp::<BTreeSet<TrackId>>(fold_id))
             .unwrap_or_default();
-        let visible: Vec<_> = self.visible_tracks(&folded, show_cue).collect();
+        let mut visible: Vec<_> = self.visible_tracks(&folded).collect();
         let navigation = GridNavigation::begin(ui, stamp, orientation, &visible, self.scene_count);
+        visible.extend(
+            self.tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Return),
+        );
         if let Some(target) = navigation.request {
             input.selection = Some(target);
             if let Target::Slot { track, .. } = target {
@@ -691,7 +690,11 @@ impl SessionGrid {
     }
 
     fn show_down(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
-        let track_width = TRACK_WIDTH + controls.cue_room();
+        let track_width = if tracks.iter().any(|track| track.kind == TrackKind::Group) {
+            SCENE_WIDTH
+        } else {
+            TRACK_WIDTH
+        } + controls.cue_room();
         let scroll = egui::ScrollArea::horizontal()
             .id_salt("session-tracks")
             .auto_shrink([false, false])
@@ -712,6 +715,11 @@ impl SessionGrid {
                             });
                         });
                     }
+                    lane_cell(ui, track_width, |ui| {
+                        ui.spacing_mut().item_spacing.x = EDIT_GAP;
+                        controls.master_header(ui, track_width - 49. - EDIT_GAP);
+                        controls.mixer_button(ui, None);
+                    });
                 });
                 if tracks.iter().any(|track| track.kind == TrackKind::Audio) {
                     ui.horizontal(|ui| {
@@ -758,6 +766,7 @@ impl SessionGrid {
                                             });
                                         });
                                     }
+                                    blank_cell(ui, track_width);
                                 });
                             });
                         }
@@ -796,7 +805,7 @@ impl SessionGrid {
             .id_salt("session-lanes")
             .animated(false)
             .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, tracks.len() + 1, |ui, rows| {
+            .show_rows(ui, ROW_HEIGHT, tracks.len() + 2, |ui, rows| {
                 if let Some(Target::Slot { track, .. }) = controls.navigation.request
                     && let Some(row) = tracks
                         .iter()
@@ -850,8 +859,9 @@ impl SessionGrid {
                                         );
                                     }
                                     for row in rows.clone() {
-                                        let track = row.checked_sub(1).map(|index| tracks[index]);
-                                        ui.push_id(track.map(|track| track.id), |ui| {
+                                        let track =
+                                            row.checked_sub(1).and_then(|index| tracks.get(index));
+                                        ui.push_id((row == 0, track.map(|track| track.id)), |ui| {
                                             ui.horizontal(|ui| {
                                                 if first > 0 {
                                                     ui.add_space(first as f32 * stride);
@@ -866,8 +876,10 @@ impl SessionGrid {
                                                                 scene,
                                                                 SCENE_WIDTH,
                                                             );
-                                                        } else {
+                                                        } else if row == 0 {
                                                             controls.scene(self, ui, scene);
+                                                        } else {
+                                                            blank_cell(ui, SCENE_WIDTH);
                                                         }
                                                     });
                                                 }
@@ -883,6 +895,11 @@ impl SessionGrid {
                     ui.vertical(|ui| {
                         for row in rows {
                             lane_cell(ui, end_width, |ui| {
+                                if row > tracks.len() {
+                                    ui.add_space(45. + EDIT_GAP + controls.cue_room());
+                                    controls.mixer_button(ui, None);
+                                    return;
+                                }
                                 let Some(track) = row.checked_sub(1).map(|index| tracks[index])
                                 else {
                                     if monitor_room > 0.0 {
@@ -897,23 +914,13 @@ impl SessionGrid {
                                 };
                                 ui.push_id((track.id, controls.stamp.revision), |ui| {
                                     ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                                    controls.stop_track(self, ui, track);
-                                    controls.cue_track(ui, track);
-                                    let mixer = ui.add_sized(
-                                        [49.0, 28.0],
-                                        Button::new(language.text("Mixer")).truncate(),
-                                    );
-                                    mixer.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            true,
-                                            format!("{} · {}", language.text("Mixer"), track.name),
-                                        )
-                                    });
-                                    if mixer.clicked() {
-                                        controls.input.select_track = Some(track.id);
-                                        controls.input.open_mixer = true;
+                                    if track.kind == TrackKind::Return {
+                                        ui.add_space(45. + EDIT_GAP);
+                                    } else {
+                                        controls.stop_track(self, ui, track);
                                     }
+                                    controls.cue_track(ui, track);
+                                    controls.mixer_button(ui, Some(track));
                                     controls.monitor_track(ui, track);
                                 });
                             });
@@ -945,7 +952,9 @@ impl SessionGrid {
         ui.vertical(|ui| {
             for row in rows {
                 lane_cell(ui, width, |ui| {
-                    if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
+                    if row > tracks.len() {
+                        controls.master_header(ui, width);
+                    } else if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
                         ui.push_id(track.id, |ui| {
                             controls.track_header(self, ui, track, width, false);
                         });
@@ -1293,6 +1302,10 @@ impl GridControls<'_> {
         scene: usize,
         width: f32,
     ) {
+        if track.kind == TrackKind::Return {
+            blank_cell(ui, width);
+            return;
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Slot {
@@ -1722,6 +1735,40 @@ impl GridControls<'_> {
         }
     }
 
+    fn master_header(&mut self, ui: &mut Ui, width: f32) {
+        let header = column_header(
+            ui,
+            width,
+            self.track_menu.language.text("Master"),
+            "Out 1/2",
+        );
+        if header.clicked() {
+            self.input.select_master = true;
+        }
+        if header.double_clicked() {
+            self.input.open_mixer = true;
+        }
+    }
+
+    fn mixer_button(&mut self, ui: &mut Ui, track: Option<&TrackColumn>) {
+        let language = self.track_menu.language;
+        let title = language.text("Mixer");
+        let name = track.map_or(language.text("Master"), |track| track.name.as_str());
+        let mixer = ui.add_sized([49., 28.], Button::new(title).truncate());
+        mixer.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                mixer.enabled(),
+                format!("{title} · {name}"),
+            )
+        });
+        if mixer.clicked() {
+            self.input.select_track = track.map(|track| track.id);
+            self.input.select_master = track.is_none();
+            self.input.open_mixer = true;
+        }
+    }
+
     fn track_header(
         &mut self,
         grid: &SessionGrid,
@@ -1737,7 +1784,12 @@ impl GridControls<'_> {
                 ui.spacing_mut().button_padding.x = 4.0;
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let width = if with_stop {
-                    width - 49.0 - self.cue_room()
+                    let action_width = if track.kind == TrackKind::Return {
+                        49.
+                    } else {
+                        45.
+                    };
+                    width - action_width - EDIT_GAP - self.cue_room()
                 } else {
                     width
                 };
@@ -1748,11 +1800,15 @@ impl GridControls<'_> {
                     self.track_menu,
                     (self.fold_id, self.folded),
                     width,
-                    (&grid.group_links, self.stamp),
+                    (grid, self.stamp),
                 );
                 if with_stop {
                     self.cue_track(ui, track);
-                    self.stop_track(grid, ui, track);
+                    if track.kind == TrackKind::Return {
+                        self.mixer_button(ui, Some(track));
+                    } else {
+                        self.stop_track(grid, ui, track);
+                    }
                 }
             });
         });
@@ -1932,6 +1988,11 @@ fn scroll_to_row(ui: &Ui, row: usize, first: usize) {
         egui::Rect::from_min_size(point, egui::vec2(1.0, ROW_HEIGHT)),
         Some(egui::Align::Center),
     );
+}
+
+fn blank_cell(ui: &mut Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3., theme::color(WELL));
 }
 
 fn lane_cell(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
@@ -2206,6 +2267,30 @@ fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {
     })
 }
 
+fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response {
+    let header = ui
+        .add_sized([width.max(1.), 28.], Button::new("").truncate())
+        .on_hover_text(format!("{title} · {detail}"));
+    header.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, header.enabled(), title)
+    });
+    ui.ctx()
+        .accesskit_node_builder(header.id, |node| node.set_description(detail));
+    let bounds = header.rect.shrink2(egui::vec2(4., 1.));
+    if bounds.is_positive() && ui.is_rect_visible(bounds) {
+        let painter = ui.painter().with_clip_rect(bounds);
+        for (text, font, ink, y) in [
+            (title, theme::display(11.), theme::color(theme::INK), 0.),
+            (detail, theme::readable(9.), theme::color(MUTED), 12.),
+        ] {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width());
+            painter.galley(bounds.min + egui::vec2(0., y), painter.layout_job(job), ink);
+        }
+    }
+    header
+}
+
 fn show_track(
     ui: &mut Ui,
     track: &TrackColumn,
@@ -2213,8 +2298,9 @@ fn show_track(
     track_menu: TrackMenu<'_>,
     (fold_id, folded): (egui::Id, &BTreeSet<TrackId>),
     mut header_width: f32,
-    (links, stamp): (&GroupLinks, Stamp),
+    (grid, stamp): (&SessionGrid, Stamp),
 ) {
+    let links = &grid.group_links;
     if track.kind == TrackKind::Group {
         header_width -= 26.0;
         let folded_group = folded.contains(&track.id);
@@ -2254,18 +2340,26 @@ fn show_track(
     if linked {
         header_width -= 18.0;
     }
-    let header = ui
-        .add_sized(
-            [header_width, 28.0],
-            Button::new(theme::strong(&track.name, 13.0)).truncate(),
-        )
-        .on_hover_text(format!("Select {}", track.name));
+    let language = track_menu.language;
+    let mut detail = match track.kind {
+        TrackKind::Audio => language.text("Audio").to_owned(),
+        TrackKind::Midi => "MIDI".to_owned(),
+        TrackKind::Return => language.text("Return").to_owned(),
+        TrackKind::Group => format!("{} · {}", language.text("Group"), grid.members(track).len()),
+    };
+    if track.kind != TrackKind::Return
+        && let Some(parent) = track.ancestors.first()
+        && let Some(parent) = grid.tracks.iter().find(|column| column.id == *parent)
+    {
+        detail.push_str(" · ");
+        detail.push_str(&parent.name);
+    }
+    let header = column_header(ui, header_width, &track.name, &detail);
     mark_color(ui, &header, track.effective_color);
     if header.clicked() {
         input.select_track = Some(track.id);
     }
     TrackMenu::context(&header, |ui| {
-        let language = track_menu.language;
         let kind = language.text(match track.kind {
             TrackKind::Audio => "Audio",
             TrackKind::Midi => "Instrument",

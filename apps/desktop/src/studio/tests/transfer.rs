@@ -382,3 +382,24 @@ fn rejected_take_move_does_not_clear_destination_or_select_it() {
         Some((session.track_id(0).unwrap(), 0))
     );
 }
+
+#[test]
+fn master_header_selects_the_real_mixer_bus_without_editing_or_launching() {
+    let mut grid = Grid::new();
+    let stamp = grid.session().stamp();
+    grid.click("Lead · Keys · Scene 1");
+    assert!(grid.app.studio.selected_clip_slot(grid.session()).is_some());
+    grid.click("Master");
+    assert!(
+        grid.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .master_selected
+    );
+    assert!(grid.app.studio.session_selection(grid.session()).is_none());
+    grid.click("Mixer · Master");
+    assert!(grid.app.show_mixer);
+    assert_eq!(grid.session().stamp(), stamp);
+}

@@ -69,6 +69,7 @@ pub(crate) struct StudioInput {
     pub(crate) midi_drop: Option<(crate::midi_drop::MidiDrop, TrackId, usize)>,
     pub(crate) audio_drop: Option<(crate::browser::AudioDrop, TrackId, usize)>,
     pub(crate) select_track: Option<TrackId>,
+    pub(crate) select_master: bool,
     pub(crate) add_track: Option<AddTrack>,
     pub(crate) track_navigation: Option<(TrackId, crate::arrangement::add_track::TrackNavigation)>,
     pub(crate) delete_track: Option<TrackId>,
