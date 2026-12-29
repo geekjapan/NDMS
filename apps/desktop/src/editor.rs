@@ -1592,8 +1592,8 @@ impl Editor {
                 self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
                 self.first = beat - x / self.zoom;
                 zoomed = true;
-            } else if !zoom_rows
-                && !(can_resize
+            } else if !(zoom_rows
+                || can_resize
                     && !previewing
                     && canvas.contains(pointer)
                     && self.wheel_velocity(ui, clips, Some(grid), out))
