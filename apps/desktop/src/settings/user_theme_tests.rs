@@ -394,6 +394,91 @@ fn appearance_click(frame: &FullOutput, label: &str) -> egui::Event {
     })
 }
 
+fn appearance_frame(
+    ctx: &egui::Context,
+    settings: &mut Settings,
+    events: Vec<egui::Event>,
+) -> FullOutput {
+    ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1100., 900.),
+            )),
+            events,
+            ..RawInput::default()
+        },
+        |ctx| {
+            settings.sync_os_appearance(ctx);
+            settings.show(ctx, true, &[], &[], None, |_, _, _| {});
+        },
+    )
+}
+
+#[test]
+fn f1898_first_launch_matches_the_selected_card_before_and_after_an_explicit_pick() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut settings = Settings::default();
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    let initial = ctx.style().visuals.clone();
+    settings.open();
+    let page = appearance_frame(&ctx, &mut settings, vec![]);
+    assert_eq!(
+        appearance_node(&page, "Studio Dark").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    appearance_frame(
+        &ctx,
+        &mut settings,
+        vec![appearance_click(&page, "Studio Dark")],
+    );
+    assert_eq!(initial.window_fill, Color32::from_rgb(0x26, 0x28, 0x2C));
+    assert_eq!(
+        initial.selection.stroke.color,
+        Color32::from_rgb(0xFF, 0x9F, 0x1C)
+    );
+    assert_eq!(initial, ctx.style().visuals);
+}
+
+#[test]
+fn f1908_legacy_default_keeps_studio_dark_when_classic_is_applied_and_reopened() {
+    let mut storage = Store::default();
+    for dark in ["None", "Some(StudioLight)"] {
+        eframe::Storage::set_string(
+            &mut storage,
+            "preferences",
+            format!("(language:English,appearance:(dark:{dark},scale:125))"),
+        );
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut settings = Settings::default();
+        settings.current = Preferences::load(Some(&storage));
+        settings.apply_stored_appearance(&ctx);
+        settings.open();
+        let page = appearance_frame(&ctx, &mut settings, vec![]);
+        let page = appearance_frame(
+            &ctx,
+            &mut settings,
+            vec![appearance_click(&page, "Classic")],
+        );
+        let panel = Color32::from_rgb(0x2B, 0x2D, 0x31);
+        assert_eq!(ctx.style().visuals.window_fill, panel);
+        assert!(theme::solid_clips());
+        appearance_frame(&ctx, &mut settings, vec![appearance_click(&page, "Apply")]);
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let mut reopened = Settings::default();
+        reopened.current = Preferences::load(Some(&storage));
+        let fresh = egui::Context::default();
+        reopened.apply_stored_appearance(&fresh);
+        assert_eq!(reopened.current.appearance.scale, 125);
+        assert_eq!(fresh.style().visuals.window_fill, panel);
+        assert_eq!(fresh.style().visuals.window_corner_radius.nw, 3);
+        assert_eq!(theme::track_color(0), Color32::from_rgb(0x7F, 0xB8, 0x7A));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn f2090_folder_command_is_local_and_linked_theme_paths_refuse_actions() {
