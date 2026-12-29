@@ -38,16 +38,21 @@ const GROUPS: &[Group] = &[
         ("Drag the Sections lane", "Mark a section"),
         ("Click / double-click section", "Jump to the section or rename it"),
         ("Drag / right-click section", "Move the section or open section commands"),
+        ("Alt+drag section", "Move only the section marker"),
         ("Drag overview strip / edge", "Scroll or zoom the timeline"),
         ("Double-click overview", "Fit the project"),
+        ("Click a group's Link button", "Link its tracks for arming and clip edits"),
+        ("Alt+click a clip or Arm in a linked group", "Act on that clip or track alone"),
     ]),
     ("Grid", &[
         ("Alt while dragging", "Ignore grid snap"),
         ("Drag time signature marker", "Move a meter change"),
         ("Double-click / right-click meter track", "Add a meter change or open its menu"),
+        ("Grid keys over ADSR or an unwarped clip", "Change the Arrangement grid"),
     ]),
     ("Session", &[
         ("Drag a clip / scene", "Move a slot or reorder scenes"),
+        ("Alt+drag a clip", "Copy it to another slot"),
         ("Alt+click a queued launch", "Cancel the launch"),
         ("Double-click a slot", "Edit the clip or create one in an empty slot"),
         ("Double-click a header", "Rename the track"),
@@ -85,7 +90,9 @@ const GROUPS: &[Group] = &[
     ]),
     ("Pattern", &[
         ("Click / drag steps", "Toggle a step or paint a row"),
-        ("Shift+drag steps / wheel", "Adjust step velocity"),
+        ("Shift+click a step", "Toggle its accent"),
+        ("Shift+drag steps", "Set step velocity"),
+        ("Ctrl+wheel over a step", "Nudge step velocity"),
         ("Click / double-click row header", "Audition or edit a row"),
         ("Click resolution", "Choose the step size"),
     ]),
@@ -98,6 +105,7 @@ const GROUPS: &[Group] = &[
     ("Devices", &[
         ("Shift+click / Ctrl+click headers", "Select a range or toggle a device"),
         ("Drag selected device headers", "Reorder devices or move them to another chain"),
+        ("Drag a device onto a track", "Move it there, Alt to copy"),
         ("Right-click a device header", "Open device commands"),
         ("Wheel over device chain", "Scroll through devices"),
         ("Drag a knob or slider", "Adjust the value, Shift for fine control"),
@@ -109,11 +117,15 @@ const GROUPS: &[Group] = &[
         ("Drag / double-click a slice marker", "Move or remove the marker"),
         ("Wheel over Sampler waveform", "Zoom the sample"),
         ("Double-click EQ graph", "Add a band"),
-        ("Ctrl+drag EQ band", "Adjust Q"),
+        ("Ctrl+drag / wheel over EQ band", "Adjust Q"),
+        ("Drag a spectrum peak", "Add a narrow band at the peak"),
         ("Shift+drag EQ band", "Fine adjustment"),
         ("Alt+drag EQ band", "Adjust dynamic range"),
         ("Shift+click EQ band", "Select multiple bands"),
         ("Drag an audio clip onto Sampler", "Load the clip as a sample"),
+        ("Click / Shift+click / Alt+click a Rhythm step", "Toggle the step, its accent or a quiet hit"),
+        ("Click a Rhythm voice", "Select and audition it"),
+        ("Alt+click a Consort jack", "Remove its cables"),
     ]),
     ("Racks", &[
         ("Drag zone edge", "Set a chain's key or velocity range"),
@@ -131,7 +143,9 @@ const GROUPS: &[Group] = &[
         ("Enter", "Open the selected folder or item"),
         ("Double-click an instrument", "Replace the selected track's instrument"),
         ("Alt+double-click an instrument", "Create a track"),
+        ("↑ ↓", "Select and audition the next item with Auto on"),
         ("Click preview waveform", "Play from the pointer"),
+        ("Wheel over Demo input", "Step through the demo tracks"),
         ("Click Wave / Spec", "Switch the preview display"),
         ("Alt+click preview volume", "Type the preview level"),
     ]),
@@ -154,7 +168,9 @@ pub(super) fn show(ui: &mut egui::Ui, translation: &Translation, filter: &str) -
     let mut shown = false;
     for &(group, rows) in GROUPS {
         let mut heading = false;
-        for &(keys, action) in rows {
+        let menu = (group == "View" && cfg!(not(target_os = "macos")))
+            .then_some(("Press and release Alt", "Open the menu"));
+        for &(keys, action) in menu.iter().chain(rows) {
             let gesture = if cfg!(target_os = "macos") {
                 keys.replace("Ctrl+", "Cmd+").replace("Alt+", "Option+")
             } else {

@@ -803,6 +803,26 @@ fn f2154_mouse_reference_filters_by_gesture_category_and_action_and_hides_for_ed
         "Change note velocity"
     ));
     assert!(!visible("panel edge", true, "Reset panel size"));
+    for (filter, action) in [
+        ("linked group arm", "Act on that clip or track alone"),
+        ("section marker", "Move only the section marker"),
+        ("copy clip slot", "Copy it to another slot"),
+        ("accent step pattern", "Toggle its accent"),
+        ("wheel pattern velocity", "Nudge step velocity"),
+        ("rhythm quiet", "Toggle the step, its accent or a quiet hit"),
+        ("spectrum peak", "Add a narrow band at the peak"),
+        ("consort jack", "Remove its cables"),
+        ("device onto a track", "Move it there, Alt to copy"),
+        ("demo input wheel", "Step through the demo tracks"),
+        ("unwarped grid", "Change the Arrangement grid"),
+    ] {
+        assert!(visible(filter, false, action), "{filter}");
+        assert!(!visible(filter, true, action), "{filter}");
+    }
+    assert_eq!(
+        visible("press and release", false, "Open the menu"),
+        cfg!(not(target_os = "macos"))
+    );
 }
 
 #[test]

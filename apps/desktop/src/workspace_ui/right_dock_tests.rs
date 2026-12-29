@@ -984,7 +984,7 @@ impl Offscreen {
 #[test]
 fn f2024_command_steps_show_the_current_key_while_it_is_being_changed() {
     let mut v = Offscreen::new(vec2(1280., 900.));
-    let mut bind = |v: &mut Offscreen, key: Option<Key>| {
+    let bind = |v: &mut Offscreen, key: Option<Key>| {
         let mut prefs = serde_json::to_value(&v.app.settings.current).unwrap();
         prefs["shortcuts"]["Save"] =
             serde_json::json!(key.map(|k| egui::KeyboardShortcut::new(Modifiers::COMMAND, k)));
