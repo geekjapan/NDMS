@@ -542,7 +542,7 @@ pub extern "C" fn nota_engine_custom_set_trusted(
             addr.write(manifest)[DISABLED_FIELD] = json!(trusted == 0);
             Ok(())
         });
-        engine.invalidate_renderer();
+        engine.replace_renderer(false);
     });
 }
 

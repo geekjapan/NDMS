@@ -2,8 +2,9 @@
 // Nota ea4778c2 publishes an edited graph under a running take and follows tracks by ID.
 
 use super::*;
-use ndms_engine::{SlotCapture, TrackMap};
-use ndms_realtime::{AudioEndpoint, BusCapture, Control, SessionEvent, SessionPass};
+use ndms_engine::{GraphIdentity, SlotCapture, StripIds, TrackMap};
+use ndms_realtime::{AudioEndpoint, BusCapture, SessionEvent, SessionPass};
+use serde_json::Value;
 
 const BLOCK: usize = 96;
 const START: u64 = 4_800;
@@ -59,8 +60,11 @@ impl Material {
     }
 
     fn renderer(&self, tracks: Vec<serde_json::Value>) -> Renderer {
-        let document = self
-            .document
+        renderer(&self.project(tracks))
+    }
+
+    fn project(&self, tracks: Vec<serde_json::Value>) -> ProjectDocument {
+        self.document
             .with_manifest(json!({
                 "formatVersion": 39,
                 "sceneCount": 1,
@@ -68,8 +72,7 @@ impl Material {
                 "session": {"launchQuant": 0.01},
                 "tracks": tracks
             }))
-            .unwrap();
-        Renderer::prepare(&document, RATE).unwrap()
+            .unwrap()
     }
 
     fn gains(&self, gains: &[f32]) -> Renderer {
@@ -127,6 +130,39 @@ impl Take {
     }
 }
 
+type Song<'a> = (&'a ProjectDocument, &'a [&'a str]);
+
+/// Publish an edit under the running take. The names follow the tracks.
+fn publish_take(control: &mut Control, stamp: GraphStamp, old: Song, next: Song) {
+    control.carry_take(stamp, song_map(old, next).tracks().clone());
+    publish_edit(control, stamp, old, next);
+}
+
+fn publish_edit(control: &mut Control, stamp: GraphStamp, old: Song, next: Song) {
+    let map = song_map(old, next);
+    control.publish_edit(stamp, renderer(next.0), map).unwrap();
+}
+
+fn song_map((old, old_names): Song, (next, names): Song) -> GraphMap {
+    let id = |name: &str| name.bytes().fold(1, |id, byte| id * 256 + u64::from(byte));
+    let strips = |names: &[&str]| -> Vec<StripIds> {
+        (names.iter())
+            .map(|name| StripIds {
+                id: id(name),
+                instrument: id(name),
+                ..Default::default()
+            })
+            .collect()
+    };
+    let (old_ids, ids) = (strips(old_names), strips(names));
+    let graph = |document, tracks| GraphIdentity {
+        document,
+        tracks,
+        master: &[],
+    };
+    GraphMap::new(graph(old, &old_ids), graph(next, &ids))
+}
+
 fn carried(next: GraphStamp, frame: u64) -> SessionEventKind {
     SessionEventKind::TakeCarried { next, frame }
 }
@@ -144,29 +180,46 @@ fn every_kind_of_edit_leaves_the_same_recorded_samples_as_an_unedited_take() {
         Some(START + 13 * BLOCK as u64)
     );
 
-    type Publish = fn(&mut Control, GraphStamp, Renderer) -> Result<(), PublishError>;
-    let kinds: [(&str, Publish); 6] = [
-        ("replace", Control::publish),
-        ("routing", Control::publish_routing_edit),
-        ("gates", Control::publish_session_gates),
-        ("notes", Control::publish_midi_notes),
-        ("external", Control::publish_external_routes),
-        ("sound", |control, stamp, renderer| {
-            control.publish_sound_edit(stamp, renderer, None)
+    // What each edit does to the track that is not recorded.
+    type Change = fn(&mut Value);
+    let kinds: [(&str, Change); 6] = [
+        ("replace", |_| {}),
+        ("volume", |_| {}),
+        ("mute", |track| track["mute"] = json!(true)),
+        ("output", |track| track["mainOutput"] = json!(-1)),
+        ("effect", |track| {
+            track["devices"] = json!([{"builtinKind": 2}]);
+        }),
+        ("clip", |track| {
+            track["audioClips"][0]["startBeat"] = json!(1);
         }),
     ];
-    for (name, publish) in kinds {
-        let mut take = Take::start(material.gains(&[0.5, 1.0]), NodeId::Track(1));
+    for (name, change) in kinds {
+        let mut current = material.project(material.tracks(&[0.5, 1.0]));
+        let mut take = Take::start(renderer(&current), NodeId::Track(1));
         take.run(3);
         for edit in 1..=3 {
-            take.control
-                .carry_take(revision(edit), TrackMap::new(&["a", "b"], &["a", "b"]));
-            publish(
-                &mut take.control,
-                revision(edit),
-                material.gains(&[0.5 / edit as f32, 1.0]),
-            )
-            .unwrap();
+            let mut tracks = material.tracks(&[0.5 / edit as f32, 1.0]);
+            if edit % 2 == 1 {
+                change(&mut tracks[0]);
+            }
+            let next = material.project(tracks);
+            let names: [&str; 2] = ["a", "b"];
+            if name == "replace" {
+                take.control
+                    .carry_take(revision(edit), TrackMap::new(&names, &names));
+                (take.control)
+                    .publish(revision(edit), renderer(&next))
+                    .unwrap();
+            } else {
+                publish_take(
+                    &mut take.control,
+                    revision(edit),
+                    (&current, &names),
+                    (&next, &names),
+                );
+            }
+            current = next;
             // The recorder keeps reading while the callback still plays the outgoing graph.
             assert_eq!(take.bus.fault(), None, "{name}");
             take.run(3);
@@ -211,28 +264,27 @@ fn a_recorded_track_is_followed_when_tracks_are_added_removed_and_reordered() {
     take.run(3);
     // Move the source to the end, then insert a track before it, then remove the first two.
     // The last two edits reach the same callback.
-    take.control.carry_take(
-        revision(1),
-        TrackMap::new(&["a", "b", "c"], &["a", "c", "b"]),
-    );
-    take.control
-        .publish(revision(1), material.gains(&[0.25, 0.75, 1.0]))
-        .unwrap();
-    take.run(3);
-    take.control.carry_take(
-        revision(2),
-        TrackMap::new(&["a", "c", "b"], &["new", "a", "c", "b"]),
-    );
-    take.control
-        .publish(revision(2), material.gains(&[0.1, 0.25, 0.75, 1.0]))
-        .unwrap();
-    take.control.carry_take(
-        revision(3),
-        TrackMap::new(&["new", "a", "c", "b"], &["c", "b"]),
-    );
-    take.control
-        .publish(revision(3), material.gains(&[0.75, 1.0]))
-        .unwrap();
+    let steps: [(&[&str], &[f32]); 4] = [
+        (&["a", "b", "c"], &gains),
+        (&["a", "c", "b"], &[0.25, 0.75, 1.0]),
+        (&["new", "a", "c", "b"], &[0.1, 0.25, 0.75, 1.0]),
+        (&["c", "b"], &[0.75, 1.0]),
+    ];
+    let songs = steps.map(|(names, gains)| (material.project(material.tracks(gains)), names));
+    for (edit, pair) in (1..).zip(songs.windows(2)) {
+        let [(old, old_names), (next, names)] = pair else {
+            unreachable!()
+        };
+        publish_take(
+            &mut take.control,
+            revision(edit),
+            (old, old_names),
+            (next, names),
+        );
+        if edit == 1 {
+            take.run(3);
+        }
+    }
     take.run(6);
     assert_eq!(take.control.snapshot().stamp, revision(3));
     assert_eq!(take.bus.fault(), None);
@@ -251,11 +303,13 @@ fn a_removed_source_records_silence_until_it_comes_back() {
     let mut take = Take::start(material.gains(&[0.5, 1.0]), NodeId::Track(1));
     take.run(4);
     assert_eq!(take.bus.silent_frames(), 0);
-    take.control
-        .carry_take(revision(1), TrackMap::new(&["a", "b"], &["a"]));
-    take.control
-        .publish(revision(1), material.gains(&[0.5]))
-        .unwrap();
+    let song = |gains: &[f32]| material.project(material.tracks(gains));
+    publish_take(
+        &mut take.control,
+        revision(1),
+        (&song(&[0.5, 1.0]), &["a", "b"]),
+        (&song(&[0.5]), &["a"]),
+    );
     take.run(4);
     assert_eq!(take.bus.fault(), None);
     assert_eq!(take.bus.silent_frames(), 4 * BLOCK as u64);
@@ -285,11 +339,13 @@ fn an_edit_published_before_the_first_recorded_block_does_not_reject_the_take() 
     let expected = plain.recorded();
 
     let mut take = Take::start(material.gains(&[0.5, 1.0]), NodeId::Track(1));
-    take.control
-        .carry_take(revision(1), TrackMap::new(&["a", "b"], &["b", "a"]));
-    take.control
-        .publish(revision(1), material.gains(&[1.0, 0.5]))
-        .unwrap();
+    let song = |gains: &[f32]| material.project(material.tracks(gains));
+    publish_take(
+        &mut take.control,
+        revision(1),
+        (&song(&[0.5, 1.0]), &["a", "b"]),
+        (&song(&[1.0, 0.5]), &["b", "a"]),
+    );
     take.run(6);
     assert_eq!(take.bus.fault(), None);
     assert_eq!(take.recorded(), expected);
@@ -337,11 +393,13 @@ fn a_carried_pass_reports_the_slots_the_next_graph_does_not_continue() {
         pass: take.session.unwrap(),
     };
     take.run(2);
-    take.control
-        .carry_take(revision(1), TrackMap::new(&["a", "b"], &["a", "b"]));
-    take.control
-        .publish_routing_edit(revision(1), material.renderer(tracks(false)))
-        .unwrap();
+    let names: [&str; 2] = ["a", "b"];
+    publish_take(
+        &mut take.control,
+        revision(1),
+        (&material.project(tracks(true)), &names),
+        (&material.project(tracks(false)), &names),
+    );
     take.run(2);
     let edited = START + 3 * BLOCK as u64;
     let events = take.events();
@@ -406,7 +464,7 @@ fn a_playing_slot_and_its_queued_launch_follow_a_moved_track() {
         json!({"scene": scene, "quant": 0.25, "lengthBeats": beats, "loop": true,
             "audio": {"sample": material.path, "lengthFrames": 96_000}})
     };
-    let tracks = |order: &[&str]| {
+    let song = |order: &[&str]| {
         let mut tracks = material.tracks(&vec![0.25; order.len()]);
         for (track, name) in tracks.iter_mut().zip(order) {
             if *name == "slots" {
@@ -420,12 +478,11 @@ fn a_playing_slot_and_its_queued_launch_follow_a_moved_track() {
                 "formatVersion": 39, "sceneCount": 2, "transport": {"bpm": 120},
                 "session": {"launchQuant": 0.25}, "tracks": tracks
             }))
-            .map(|document| Renderer::prepare(&document, RATE).unwrap())
             .unwrap()
     };
     let start = |order: &[&str]| {
         let source = order.iter().position(|name| *name == "slots").unwrap();
-        let (mut control, mut audio) = connect(tracks(order), FIRST);
+        let (mut control, mut audio) = connect(renderer(&song(order)), FIRST);
         control.seek(START);
         control.play();
         control.queue_slot_immediate(FIRST, source, 0).unwrap();
@@ -477,9 +534,12 @@ fn a_playing_slot_and_its_queued_launch_follow_a_moved_track() {
     take.run(7);
     let orders: [&[&str]; 2] = [&["slots", "new", "other"], &["new", "slots"]];
     for (order, edit) in orders.into_iter().zip(1..) {
-        take.control
-            .carry_take(revision(edit), TrackMap::new(&previous, order));
-        take.control.publish(revision(edit), tracks(order)).unwrap();
+        publish_take(
+            &mut take.control,
+            revision(edit),
+            (&song(&previous), &previous),
+            (&song(order), order),
+        );
         previous = order.to_vec();
         take.run((blocks - 7) / 2);
     }
@@ -539,6 +599,7 @@ fn an_edit_during_the_count_in_changes_neither_the_lead_nor_the_take() {
     let expected = plain.recorded();
     assert_eq!(expected.len() as u64, 12 * BLOCK as u64 - LEAD);
 
+    let song = |gains: &[f32]| material.project(material.tracks(gains));
     // An edit before the first callback, during the lead, just before the downbeat, and after it.
     for edits in [&[0][..], &[2], &[4], &[5], &[1, 3, 6]] {
         let mut take = counted_in(material.gains(&gains), 1);
@@ -547,14 +608,14 @@ fn an_edit_during_the_count_in_changes_neither_the_lead_nor_the_take() {
         for block in 0..12 {
             if edits.contains(&block) {
                 revisions += 1;
-                let (from, to, gains) = if revisions % 2 == 1 {
-                    (["a", "b"], ["b", "a"], [1.0, 0.5])
+                let first = (&song(&gains), &["a", "b"][..]);
+                let swapped = (&song(&[1.0, 0.5]), &["b", "a"][..]);
+                let (from, to) = if revisions % 2 == 1 {
+                    (first, swapped)
                 } else {
-                    (["b", "a"], ["a", "b"], [0.5, 1.0])
+                    (swapped, first)
                 };
-                let next = revision(revisions);
-                take.control.carry_take(next, TrackMap::new(&from, &to));
-                take.control.publish(next, material.gains(&gains)).unwrap();
+                publish_take(&mut take.control, revision(revisions), from, to);
             }
             heard.extend(play(&mut take, 1));
         }
@@ -599,11 +660,13 @@ fn a_count_in_that_ends_with_its_block_survives_an_edit_before_the_first_sample(
         take.run(1);
         assert_eq!(take.bus.available_frames(), 0);
         if edited {
-            take.control
-                .carry_take(revision(1), TrackMap::new(&["a"], &["new", "a"]));
-            take.control
-                .publish(revision(1), material.gains(&[0.5, 1.0]))
-                .unwrap();
+            let song = |gains: &[f32]| material.project(material.tracks(gains));
+            publish_take(
+                &mut take.control,
+                revision(1),
+                (&song(&[1.0]), &["a"]),
+                (&song(&[0.5, 1.0]), &["new", "a"]),
+            );
         }
         take.run(4);
         assert!(take.events().iter().any(|event| matches!(
@@ -634,35 +697,44 @@ fn a_graph_without_a_track_map_still_ends_a_count_in() {
 /// it (render/RenderBlockLoop.cpp 498).
 #[test]
 fn an_edit_just_after_a_loop_seam_keeps_mains_fade() {
-    type Publish = fn(&mut Control, GraphStamp, Renderer) -> Result<(), PublishError>;
-    let kinds: [(&str, Publish); 7] = [
-        ("sample", Control::publish),
-        ("beat", Control::publish_preserving_beat),
-        ("tempo", Control::publish_tempo),
-        ("routing", Control::publish_routing_edit),
-        ("gates", Control::publish_session_gates),
-        ("notes", Control::publish_midi_notes),
-        ("sound", |control, stamp, next| {
-            control.publish_sound_edit(stamp, next, None)
+    type Publish = fn(&mut Control, GraphStamp, &dyn Fn(&[f32]) -> ProjectDocument);
+    let kinds: [(&str, Publish); 5] = [
+        ("sample", |control, stamp, song| {
+            control.publish(stamp, renderer(&song(&[1.]))).unwrap();
+        }),
+        ("beat", |control, stamp, song| {
+            let next = renderer(&song(&[1.]));
+            control.publish_preserving_beat(stamp, next).unwrap();
+        }),
+        ("tempo", |control, stamp, song| {
+            let next = renderer(&song(&[1.]));
+            control.publish_tempo(stamp, next).unwrap();
+        }),
+        ("edit", |control, stamp, song| {
+            let song = song(&[1.]);
+            publish_edit(control, stamp, (&song, &["a"]), (&song, &["a"]));
+        }),
+        ("new track", |control, stamp, song| {
+            let (old, next) = (song(&[1.]), song(&[1., 0.]));
+            publish_edit(control, stamp, (&old, &["a"]), (&next, &["a", "b"]));
         }),
     ];
     let edited = revision(1);
     let material = material("seam");
     // The seam leaves 36 of the 72 fade frames to the block after the edit.
     let end = (START + 10 * BLOCK as u64 + 60) as f64 / 24_000.;
-    let renderer = || {
-        let document = material
+    let song = |gains: &[f32]| {
+        material
             .document
             .with_manifest(json!({
                 "formatVersion": 39,
                 "transport": {"bpm": 120, "loopOn": true, "loopStart": 0, "loopEnd": end},
-                "tracks": material.tracks(&[1.])
+                "tracks": material.tracks(gains)
             }))
-            .unwrap();
-        Renderer::prepare(&document, RATE).unwrap()
+            .unwrap()
     };
     let play = |publish: Option<Publish>| {
-        let (mut control, mut audio) = connect(renderer(), FIRST);
+        let (mut control, mut audio) = connect(renderer(&song(&[1.])), FIRST);
         control.seek(START);
         control.play();
         let mut pcm = vec![[0.; 2]; 13 * BLOCK];
@@ -671,7 +743,7 @@ fn an_edit_just_after_a_loop_seam_keeps_mains_fade() {
             .chunks_mut(BLOCK)
             .for_each(|block| audio.process(block));
         if let Some(publish) = publish {
-            publish(&mut control, edited, renderer()).unwrap();
+            publish(&mut control, edited, &song);
         }
         after
             .chunks_mut(BLOCK)

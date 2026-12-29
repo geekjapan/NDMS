@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fs;
 
-use ndms_engine::{RenderError, Renderer};
+use ndms_engine::{GraphMap, RenderError, Renderer};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -80,8 +80,6 @@ fn compare_paths(doc: &ProjectDocument, frames: usize) -> Vec<Frame> {
 
 #[test]
 fn fusion_offline_parameter_edits_keep_history_and_repeat_across_block_sizes() {
-    use ndms_engine::{EffectId, InsertContinuation, NodeId};
-
     let mut input = vec![[0.25, -0.125]; 8192];
     input[1049] = [0.75, 0.5];
     input[4352] = [-0.5, 0.75];
@@ -92,29 +90,23 @@ fn fusion_offline_parameter_edits_keep_history_and_repeat_across_block_sizes() {
         }),
         &[("synthetic.wav", &input)],
     );
-    let prepare = |algorithm: u8, quality: u8| {
+    let version = |algorithm: u8, quality: u8| {
         let mut manifest = doc.manifest().clone();
         manifest["tracks"][0]["devices"] = json!([{
             "builtinKind":29, "params":[0.5,0.5,0.5,0,f32::from(algorithm)/14.0,f32::from(quality)/2.0]
         }]);
-        Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap()
-    };
-    let id = EffectId {
-        node: NodeId::Track(0),
-        slot: Some(0),
+        doc.with_manifest(manifest).unwrap()
     };
     let render = |block| {
-        let mut engine = prepare(4, 0);
+        let mut current = version(4, 0);
+        let mut engine = Renderer::prepare(&current, RATE).unwrap();
         let mut pcm = engine.render(1024, block).unwrap().frames;
-        for (quality, index, value, latency) in [(0, 4, 3.0 / 14.0, 256), (2, 5, 1.0, 1024)] {
-            let mut next = prepare(3, quality);
+        for (quality, latency) in [(0, 256), (2, 1024)] {
+            let edited = version(3, quality);
+            let mut next = Renderer::prepare(&edited, RATE).unwrap();
             assert_eq!(next.main_latency(), latency);
-            next.seek(engine.position());
-            next.continue_insert_from(
-                &mut engine,
-                id,
-                InsertContinuation::Parameter { index, value },
-            );
+            assert!(next.continue_from(&mut engine, &GraphMap::in_place(&current, &edited)));
+            current = edited;
             pcm.extend(next.render(3072, block).unwrap().frames);
             engine = next;
         }

@@ -1898,9 +1898,9 @@ fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_la
             json!({"launchQuant":0}),
         )
     };
-    let old = prepare(json!([{"pitch":60,"start":0,"length":0.9,"channel":7,
+    let mut old = prepare(json!([{"pitch":60,"start":0,"length":0.9,"channel":7,
         "velocity":0.8,"mpe":{"pressure":[0.0,0.5,0.75,0.9]}}]));
-    let cleared = prepare(json!([]));
+    let mut cleared = prepare(json!([]));
     let mut player = old.new_player();
     player.queue_slot(&old, 0, 1).unwrap();
     let mut events = vec![];
@@ -1920,7 +1920,8 @@ fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_la
         }
     )));
     player.queue_slot(&old, 0, 0).unwrap();
-    assert!(player.rebind_resized_slot(&old, &cleared, &mut cleared.new_player(), (0, 1)));
+    let mut prepared = cleared.new_player();
+    assert!(player.rebind_session_tracks(&old, &mut cleared, &mut prepared, Some, Some));
     events.clear();
     player
         .process(&cleared, 125, |event| events.push(event))
@@ -1937,7 +1938,8 @@ fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_la
             .iter()
             .any(|e| matches!(e.kind, MidiEventKind::NoteOn { .. }))
     );
-    assert!(player.rebind_resized_slot(&cleared, &old, &mut old.new_player(), (0, 1)));
+    let mut prepared = old.new_player();
+    assert!(player.rebind_session_tracks(&cleared, &mut old, &mut prepared, Some, Some));
     events.clear();
     player.process(&old, 1, |event| events.push(event)).unwrap();
     assert!(
@@ -1969,7 +1971,7 @@ fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase
         )
     };
     let old = prepare(1.0);
-    let next = prepare(0.5);
+    let mut next = prepare(0.5);
     let mut active = old.new_player();
     active.queue_slot(&old, 0, 0).unwrap();
     let mut old_events = Vec::new();
@@ -1986,8 +1988,7 @@ fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase
     assert_eq!(active.queue_slot(&old, 0, 1).unwrap(), 1000);
 
     let mut prepared = next.new_player();
-    assert!(!active.rebind_resized_slot(&old, &next, &mut prepared, (0, 1)));
-    assert!(active.rebind_resized_slot(&old, &next, &mut prepared, (0, 0)));
+    assert!(active.rebind_session_tracks(&old, &mut next, &mut prepared, Some, Some));
     assert_eq!(active.active_slot_position(&next, 0), Some(0.25));
     assert_eq!(active.pending_slot(0), Some(1));
     let mut events = Vec::new();

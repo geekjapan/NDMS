@@ -85,13 +85,14 @@ impl State {
         replacement: &mut Self,
         frame: u64,
         previous_track: impl Fn(usize) -> Option<usize>,
+        next_note: impl Fn(u64) -> u64,
     ) {
         let count = replacement.latch.len();
         for track in 0..count {
             if let Some(from) = previous_track(track) {
                 replacement.latch[track] = self.latch[from];
                 replacement.enabled[track] = self.enabled[from];
-                replacement.flush[track] = self.flush[from];
+                replacement.flush[track] |= self.flush[from];
             }
         }
         replacement.serial = self.serial;
@@ -125,7 +126,7 @@ impl State {
         if holds {
             let momentary = self.momentary.drain();
             (replacement.momentary)
-                .extend(momentary.filter_map(|(key, note)| Some((moved(key)?, note))));
+                .extend(momentary.filter_map(|(key, note)| Some((moved(key)?, next_note(note)))));
             for Reverse((frame, serial, key)) in self.pending.drain() {
                 if let Some(key) = moved(key) {
                     replacement.pending.push(Reverse((frame, serial, key)));
@@ -169,6 +170,18 @@ impl State {
 
     pub fn has_holds(&self) -> bool {
         !self.held.is_empty() || self.carried
+    }
+
+    /// The releases of the keys that are down.
+    pub fn held_keys(&self) -> impl Iterator<Item = MidiEvent> + '_ {
+        let carried = self.releases.iter().filter(|_| self.carried);
+        let held = self.held.values().map(|held| held.event);
+        held.chain(carried.map(|entry| entry.event))
+    }
+
+    /// Let the held keys of a track go at the start of the next block.
+    pub fn flush_track(&mut self, track: usize) {
+        self.flush[track] = true;
     }
 
     fn restore(
@@ -591,6 +604,21 @@ impl ChaseIndex {
         self.keys
             .values()
             .filter_map(move |spans| active_key(spans, frame))
+    }
+
+    /// The ID under which the key of `event` is let go, if it is down at `frame`.
+    pub fn held_key(&self, event: &MidiEvent, pitch: u8, frame: u64) -> Option<u64> {
+        let key = Key {
+            track: event.track,
+            channel: event.channel,
+            pitch,
+        };
+        match active_key(self.keys.get(&key)?, frame)?.kind {
+            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { note_id, .. }) => {
+                Some(note_id)
+            }
+            _ => None,
+        }
     }
 
     pub fn restore(

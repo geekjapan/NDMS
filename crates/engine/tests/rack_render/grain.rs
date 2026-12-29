@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_engine::GraphMap;
 use ndms_racks::MacroMapping;
 
 use super::{
@@ -219,15 +220,16 @@ fn removing_a_volume_lane_restores_the_saved_patch_on_the_same_voice() {
     for route in ROUTES {
         let plain = song(route, 19, None);
         let mut reference = Renderer::prepare(&plain, RATE).unwrap();
-        let mut old = Renderer::prepare(&song(route, 19, Some(&[(0, 0.)])), RATE).unwrap();
+        let muted = song(route, 19, Some(&[(0, 0.)]));
+        let map = GraphMap::in_place(&muted, &plain);
+        let mut old = Renderer::prepare(&muted, RATE).unwrap();
         let mut new = Renderer::prepare(&plain, RATE).unwrap();
         let mut expected = vec![[0.; 2]; 6000];
         let mut output = expected.clone();
         reference.process(&mut expected);
         HEAP_OPS.set(Some(0));
         old.process(&mut output[..2048]);
-        assert!(new.continue_routing_from(&mut old));
-        new.continue_session_wires(&mut old, true);
+        assert!(new.continue_from(&mut old, &map));
         new.process(&mut output[2048..]);
         assert_eq!(HEAP_OPS.replace(None), Some(0));
         assert!(

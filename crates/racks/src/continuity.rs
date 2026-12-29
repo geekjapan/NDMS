@@ -81,7 +81,7 @@ impl RackSite<'_> {
 
 /// Match rows that have no ID. Equal rows match first, from both ends, so an insertion or a
 /// removal leaves its neighbours alone. The rows of one edit remain, and match in order.
-fn match_rows<T>(old: &[T], next: &[T], equal: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
+pub fn match_rows<T>(old: &[T], next: &[T], equal: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
     let mut links = vec![None; next.len()];
     let mut used = vec![false; old.len()];
     let shared = old.len().min(next.len());
@@ -117,10 +117,12 @@ fn match_rows<T>(old: &[T], next: &[T], equal: impl Fn(&T, &T) -> bool) -> Vec<O
     links
 }
 
-fn same_child(old: &Child, next: &Child) -> bool {
-    (old.kind, &old.plugin_id, old.bypassed) == (next.kind, &next.plugin_id, next.bypassed)
-        && old.params == next.params
-        && old.payload == next.payload
+impl Child {
+    pub(crate) fn same_device(&self, next: &Self) -> bool {
+        (self.kind, &self.plugin_id, self.bypassed) == (next.kind, &next.plugin_id, next.bypassed)
+            && self.params == next.params
+            && self.payload == next.payload
+    }
 }
 
 fn effect_edit(old: &Child, next: &Child) -> Option<EffectEdit> {
@@ -188,7 +190,7 @@ impl RackMap {
                     }
                     _ => SourceLink::Fresh,
                 };
-                let effects = match_rows(&before.effects, &after.effects, same_child)
+                let effects = match_rows(&before.effects, &after.effects, Child::same_device)
                     .into_iter()
                     .zip(&after.effects)
                     .map(|(from, child)| {

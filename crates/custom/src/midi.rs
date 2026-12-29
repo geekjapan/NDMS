@@ -478,8 +478,8 @@ fn note_off(note: MidiEvent, frame_offset: u32, velocity: u8) -> MidiEvent {
 }
 
 fn same_note(a: MidiEvent, b: MidiEvent) -> bool {
-    (a.track, a.role, a.channel, note_id(a), pitch(a))
-        == (b.track, b.role, b.channel, note_id(b), pitch(b))
+    // The index of the track can change while a note is held.
+    (a.role, a.channel, note_id(a), pitch(a)) == (b.role, b.channel, note_id(b), pitch(b))
 }
 
 fn note_id(event: MidiEvent) -> Option<u64> {

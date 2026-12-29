@@ -354,6 +354,7 @@ mod tests {
         assert_eq!(control.snapshot().active_scene, Some(0));
         assert_eq!(control.pressed_pitches(initial, 0), (1 << 60) | (1 << 64));
 
+        let old = session.document().clone();
         session
             .apply(
                 session.stamp(),
@@ -369,9 +370,10 @@ mod tests {
         .unwrap();
         let edited = stamp(&session);
         control
-            .publish_routing_edit(
+            .publish_edit(
                 edited,
                 Renderer::prepare(session.document(), 48_000).unwrap(),
+                ndms_engine::GraphMap::in_place(&old, session.document()),
             )
             .unwrap();
         assert!(render(&mut audio, 2) > 1e-3);

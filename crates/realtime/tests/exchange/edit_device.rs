@@ -6,7 +6,7 @@
 //! `deviceSetParam`). A rack edit forks the rack and shares its devices
 //! (modules/devices/src/racks/RackCore.cpp 125-171, `forkFrom`).
 
-use ndms_engine::{GraphIdentity, GraphMap, StripIds};
+use ndms_engine::{EffectObserver, GraphIdentity, GraphMap, StripIds};
 use ndms_project::PreparedAudio;
 use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use serde_json::Value;
@@ -70,7 +70,7 @@ fn map(old: &ProjectDocument, next: &ProjectDocument) -> GraphMap {
         };
         (tracks.iter().enumerate())
             .map(|(id, track)| StripIds {
-                id: id as u64,
+                id: known(track, id),
                 instrument: known(&track["instrument"], id),
                 midi: rows(&track["midiEffects"]),
                 effects: rows(&track["devices"]),
@@ -96,8 +96,23 @@ fn render(audio: &mut ndms_realtime::AudioEndpoint, frames: usize) -> Vec<[f32; 
 
 /// Play the first document, and publish each other document after `EDIT_AT` more frames.
 fn play_through(documents: &[&ProjectDocument]) -> Vec<Vec<[f32; 2]>> {
+    publish_each(documents, |_| {})
+}
+
+/// The same with the second scene launched.
+fn launched(documents: &[&ProjectDocument]) -> Vec<Vec<[f32; 2]>> {
+    publish_each(documents, |control| {
+        super::edit_continuity::launch(control, documents[0]);
+    })
+}
+
+fn publish_each(
+    documents: &[&ProjectDocument],
+    prepare: impl Fn(&mut ndms_realtime::Control),
+) -> Vec<Vec<[f32; 2]>> {
     let first = Renderer::prepare(documents[0], RATE).unwrap();
     let (mut control, mut audio) = connect(first, FIRST);
+    prepare(&mut control);
     control.play();
     let mut spans = vec![render(&mut audio, EDIT_AT)];
     for (index, pair) in documents.windows(2).enumerate() {
@@ -110,6 +125,13 @@ fn play_through(documents: &[&ProjectDocument]) -> Vec<Vec<[f32; 2]>> {
     }
     spans.push(render(&mut audio, AFTER));
     spans
+}
+
+/// The song without any edit.
+fn render_plain(document: &ProjectDocument) -> Vec<[f32; 2]> {
+    let (mut control, mut audio) = connect(Renderer::prepare(document, RATE).unwrap(), FIRST);
+    control.play();
+    render(&mut audio, 2 * EDIT_AT)
 }
 
 fn assert_same(actual: &[[f32; 2]], expected: &[[f32; 2]], name: &str) {
@@ -356,6 +378,75 @@ fn a_changed_midi_chain_plays_the_held_notes_again_and_leaves_none_behind() {
     }
 }
 
+/// The notes that a Note Color hears after each document, as its card shows them.
+fn heard_keys(documents: &[&ProjectDocument]) -> Vec<f32> {
+    let mut previous: Option<(Renderer, &ProjectDocument, EffectObserver)> = None;
+    let mut heard = Vec::new();
+    for &document in documents {
+        let mut next = Renderer::prepare(document, RATE).unwrap();
+        let racks = next.observe_racks();
+        let observer = match racks.first() {
+            Some(rack) => rack.readback.effect(0, 0).cloned(),
+            None => next.observe_effects().remove(0).observer,
+        };
+        let observer = observer.unwrap();
+        if let Some((old, before, watched)) = &mut previous {
+            observer.follow(watched);
+            assert!(next.continue_from(old, &map(before, document)));
+        }
+        next.process(&mut [[0.0; 2]; 4 * BLOCK]);
+        let mut scope = [0.0; 1027];
+        assert_eq!(observer.read_scope(&mut scope), 1027);
+        heard.push(scope[1026]);
+        previous = Some((next, document, observer));
+    }
+    heard
+}
+
+#[test]
+fn a_key_input_hears_the_notes_that_its_source_holds() {
+    // Nota keeps the held keys with the source track (render/RenderMidiAndSynth.cpp 758-790), and
+    // an effect without a source hears none (render/RenderSessionAndMonitor.cpp 481-485).
+    let source = |pitch: u8| {
+        let mut source = held(json!({"kind":0}));
+        source["midiClips"][0]["notes"][0]["pitch"] = json!(pitch);
+        source
+    };
+    let song = |devices: Value, keys: Value| json!([{"type":0,"devices":devices,"nestedSidechains":keys}, source(60), source(62)]);
+    let direct = |key: i64| {
+        with_tracks(song(
+            json!([{"builtinKind":27,"sidechainSource":key}]),
+            json!([]),
+        ))
+    };
+    let rack = rack_of(RackKind::Audio, None, &[], &[27]);
+    let (racked, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let racked = |key: i64| {
+        let keys = json!([{"host":0,"chain":0,"slot":0,"source":key}]);
+        let tracks = song(json!([{"builtinKind":5,"state":state}]), keys);
+        let project = json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks});
+        racked.with_manifest(project).unwrap()
+    };
+    let none = 0.0;
+    let (c_and_g, d_and_g) = ((1 | 1 << 7) as f32, (1 << 2 | 1 << 7) as f32);
+    let expected = [none, c_and_g, d_and_g, none];
+    let documents = [direct(-1), direct(1), direct(2), direct(-1)];
+    assert_eq!(heard_keys(&documents.each_ref()), expected);
+    let documents = [racked(-1), racked(1), racked(2), racked(-1)];
+    assert_eq!(heard_keys(&documents.each_ref()), expected);
+}
+
+#[test]
+fn writing_out_the_default_synth_keeps_its_notes() {
+    let song = |instrument| with_track(&ProjectDocument::new(), held(instrument));
+    let (implicit, explicit) = (song(json!({})), song(json!({"kind":0})));
+    let plain = play_through(&[&implicit, &implicit]);
+    let edited = play_through(&[&implicit, &explicit]);
+    assert_same(&edited[1], &plain[1], "the default synth");
+}
+
 #[test]
 fn deleted_devices_fall_silent_and_added_devices_start_empty() {
     let (document, clip) = song(false);
@@ -371,8 +462,504 @@ fn deleted_devices_fall_silent_and_added_devices_start_empty() {
     assert!(peak(&expected[1]) > 1e-3, "the delay rings on");
     assert_eq!(peak(&play_through(&[&with, &without])[1]), 0.0);
     assert_eq!(peak(&play_through(&[&without, &with])[1]), 0.0);
+    // The look of the card is not part of the device.
+    let folded = track(json!([{"builtinKind":3,"testId":1,"folded":true,"preset":"Mine"}]));
+    assert_eq!(play_through(&[&with, &folded])[1], expected[1]);
     // Another device of the same kind in the same place is a new one
     // (devices/EngineDevices.cpp 602 and 654).
     let replaced = track(json!([{"builtinKind":3,"testId":2}]));
     assert_eq!(peak(&play_through(&[&with, &replaced])[1]), 0.0);
+}
+
+#[test]
+fn scene_edits_leave_the_launched_slots_playing() {
+    // session/EngineSessionScenes.cpp 261-326 moves the players to the new rows.
+    let slot = |scene: u64, pitch: u8| json!({"scene":scene,"lengthBeats":4.0,"notes":[{"pitch":pitch,"length":3.0}]});
+    let song = |rows: &[u64], count: usize| {
+        // `rows` gives the new scene of the slots that were stored in scenes 0, 1 and 2.
+        let slots: Vec<_> = (rows.iter().zip([48, 60, 72]))
+            .filter(|(row, _)| **row < 8)
+            .map(|(row, pitch)| slot(*row, pitch))
+            .collect();
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"sceneCount":count,"transport":{"bpm":120},
+                "session":{"launchQuant":0},
+                "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":slots}]
+            }))
+            .unwrap()
+    };
+    let before = song(&[0, 1, 2], 3);
+    let expected = launched(&[&before, &before]);
+    each_case(
+        &[
+            ("insert a scene first", [1, 2, 3], 4),
+            ("insert a scene below", [0, 1, 3], 4),
+            ("delete the scene above", [9, 0, 1], 2),
+            ("delete the scene below", [0, 1, 9], 2),
+            ("move the scene last", [0, 2, 1], 3),
+            ("move the scene first", [1, 0, 2], 3),
+        ],
+        |(name, rows, count)| {
+            let actual = launched(&[&before, &song(rows, *count)]);
+            for (span, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_same(actual, expected, &format!("{name}, span {span}"));
+            }
+        },
+    );
+    // Deleting the scene that plays ends its slot.
+    let deleted = launched(&[&before, &song(&[0, 9, 1], 2)]);
+    assert!(peak(&deleted[2][AFTER - BLOCK..]) < 1e-4);
+}
+
+#[test]
+fn an_edit_that_moves_the_tempo_continues_nothing() {
+    // The beat under the playhead is another one, so the two schedules do not line up.
+    let song = |bpm| {
+        let mut manifest = with_tracks(json!([held(json!({"kind":0}))]))
+            .manifest()
+            .clone();
+        manifest["transport"]["bpm"] = json!(bpm);
+        ProjectDocument::new().with_manifest(manifest).unwrap()
+    };
+    let (old, next) = (song(120), song(90));
+    let actual = play_through(&[&old, &next]);
+    let (mut control, mut audio) = connect(Renderer::prepare(&old, RATE).unwrap(), FIRST);
+    control.play();
+    render(&mut audio, EDIT_AT);
+    (control.publish(revision(1), Renderer::prepare(&next, RATE).unwrap())).unwrap();
+    assert_same(&actual[1], &render(&mut audio, EDIT_AT), "tempo");
+}
+
+/// Nota does not chase the held notes (render/RenderBlockLoop.cpp 477-499).
+#[test]
+fn a_replaced_instrument_waits_for_its_next_note() {
+    let track = |kind: u32, held: u8| {
+        with_tracks(json!([
+            {"type":1,"instrument":{"kind":kind,"testId":kind},"midiClips":[
+                {"startBeat":0.0,"lengthBeats":16.0,"notes":[
+                    {"pitch":held,"start":0.0,"length":16.0},
+                    {"pitch":67,"start":1.5,"length":0.5}]}]}
+        ]))
+    };
+    // One edit can also change the note that is held, as a new output channel does.
+    for held in [60, 62] {
+        let spans = play_through(&[&track(0, 60), &track(5, held)]);
+        assert!(peak(&spans[0]) > 1e-3);
+        let next = 36_000 - EDIT_AT;
+        let later = [&spans[1][..], &spans[2][..]].concat();
+        assert_eq!(peak(&later[..next]), 0.0);
+        assert!(peak(&later[next..]) > 1e-3);
+    }
+}
+
+#[test]
+fn an_edit_just_after_a_loop_seam_finishes_its_fade() {
+    let (document, clip) = song(true);
+    // The seam comes 32 frames before the edit, inside the 1.5 ms fade.
+    let seam = EDIT_AT - 32;
+    let end = seam as f64 * 2.0 / f64::from(RATE);
+    let looped = |tracks: Value| {
+        (document.with_manifest(json!({
+            "formatVersion":39,"tracks":tracks,
+            "transport":{"bpm":120,"loopOn":true,"loopStart":0.0,"loopEnd":end}
+        })))
+        .unwrap()
+    };
+    let track = json!({"type":0,"audioClips":clip});
+    let before = looped(json!([track]));
+    let after = looped(json!([track, {"type":1,"instrument":{"kind":0}}]));
+    let played = play_through(&[&before, &before]);
+    let gain = |frame: usize| played[1][frame][0].abs() / played[0][frame + 32][0].abs();
+    assert!(gain(1) < 0.9 && gain(100) > 0.99, "the fade spans the edit");
+    assert_same(
+        &play_through(&[&before, &after])[1],
+        &render_plain(&before)[EDIT_AT..2 * EDIT_AT],
+        "loop fade",
+    );
+}
+
+#[test]
+fn an_edited_controller_lane_and_a_new_instrument_hear_the_value_at_the_playhead() {
+    // render/RenderMidiAndSynth.cpp 716-727 sends a lane when its value changes, and once to an
+    // instrument that was swapped in. The pedal holds the note that ends after the edit.
+    let song = |kind: i32, pedal: bool, slot: bool| {
+        let notes = json!([{"pitch":60,"start":0.6,"length":0.2}]);
+        let mut track = json!({"type":1,"instrument":{"kind":kind}});
+        if slot {
+            track["sessionSlots"] = json!([{"scene":1,"lengthBeats":16.0,"notes":notes}]);
+        } else {
+            track["midiClips"] = json!([{"startBeat":0.0,"lengthBeats":16.0,"notes":notes}]);
+        }
+        if pedal {
+            track["automation"] =
+                json!([{"target":7,"paramIndex":64,"points":[{"beat":0.0,"value":1.0}]}]);
+        }
+        let song = with_tracks(json!([track]));
+        let mut manifest = song.manifest().clone();
+        manifest["session"] = json!({"launchQuant":0});
+        song.with_manifest(manifest).unwrap()
+    };
+    each_case(&[false, true], |&slot| {
+        for (name, old, next, held) in [
+            ("no lane", (0, false), (0, false), false),
+            ("added lane", (0, false), (0, true), true),
+            ("replaced instrument", (5, true), (0, true), true),
+        ] {
+            let [old, next] = [old, next].map(|(kind, pedal)| song(kind, pedal, slot));
+            let ending = peak(&launched(&[&old, &next]).pop().unwrap()[AFTER - BLOCK..]);
+            assert_eq!(ending > 1e-3, held, "{name}, slot {slot}: {ending}");
+        }
+    });
+}
+
+/// A `testId` names the devices that an edit takes into a rack or out of one.
+fn rack_of(kind: RackKind, instrument: Option<i32>, midi: &[i32], effects: &[i32]) -> RackState {
+    let child = |&kind: &i32| Child {
+        kind,
+        ..Child::default()
+    };
+    let mut rack = RackState::empty(kind);
+    rack.chains.push(Chain {
+        instrument: instrument.map_or_else(Child::default, |kind| child(&kind)),
+        midi: midi.iter().map(child).collect(),
+        effects: effects.iter().map(child).collect(),
+        ..Chain::default()
+    });
+    rack
+}
+
+#[test]
+fn grouping_and_ungrouping_devices_leaves_them_sounding() {
+    // devices/EngineRackGrouping.cpp 360-440 moves the running devices into the rack and out.
+    let flat = |midi: &[i32], effects: &[i32]| {
+        let mut track = held(json!({"kind":0,"testId":1}));
+        let mut id = 10;
+        for (key, field, kinds) in [
+            ("midiEffects", "kind", midi),
+            ("devices", "builtinKind", effects),
+        ] {
+            let mut rows = Vec::new();
+            for kind in kinds {
+                rows.push(json!({field:kind,"testId":id}));
+                id += 1;
+            }
+            track[key] = json!(rows);
+        }
+        with_track(&ProjectDocument::new(), track)
+    };
+    let racked = |rack: &RackState, place: &str, before: &[Value], after: &[Value]| {
+        with_rack(&ProjectDocument::new(), rack, |mut device| {
+            device["testId"] = json!(90);
+            if place == "instrument" {
+                let mut track = held(device);
+                track["devices"] = json!(after);
+                return track;
+            }
+            if place == "midiEffects" {
+                device["kind"] = json!(6);
+            }
+            let mut track = held(json!({"kind":0,"testId":1}));
+            let rows = [before, &[device], after].concat();
+            track[place] = json!(rows);
+            track
+        })
+    };
+    let effect = |kind: i32, id: u64| json!({"builtinKind":kind,"testId":id});
+    let cases = [
+        (
+            "effects",
+            flat(&[], &[3, 2, 6]),
+            racked(
+                &rack_of(RackKind::Audio, None, &[], &[3, 2]),
+                "devices",
+                &[],
+                &[effect(6, 12)],
+            ),
+        ),
+        (
+            "instrument with its effects",
+            flat(&[], &[3, 2]),
+            racked(
+                &rack_of(RackKind::Instrument, Some(0), &[], &[3]),
+                "instrument",
+                &[],
+                &[effect(2, 11)],
+            ),
+        ),
+        (
+            "instrument with its MIDI effects",
+            flat(&[1], &[3]),
+            racked(
+                &rack_of(RackKind::Instrument, Some(0), &[1], &[]),
+                "instrument",
+                &[],
+                &[effect(3, 11)],
+            ),
+        ),
+        (
+            "MIDI effects",
+            flat(&[1, 4], &[]),
+            racked(
+                &rack_of(RackKind::Midi, None, &[1], &[]),
+                "midiEffects",
+                &[],
+                &[json!({"kind":4,"testId":11})],
+            ),
+        ),
+    ];
+    let names: Vec<_> = cases.iter().map(|case| case.0).collect();
+    each_case(&names, |name| {
+        let (_, flat, racked) = cases.iter().find(|case| case.0 == *name).unwrap();
+        let expected = play_through(&[flat, flat, flat]);
+        for (edit, songs) in [
+            ("group", [flat, racked, racked]),
+            ("ungroup", [racked, flat, flat]),
+            ("both", [flat, racked, flat]),
+        ] {
+            let actual = play_through(&songs);
+            for (span, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_same(actual, expected, &format!("{edit} {name}, span {span}"));
+            }
+        }
+    });
+}
+
+/// The playhead of the first edit, in beats.
+const EDIT_BEAT: f64 = EDIT_AT as f64 / 24_000.0;
+
+/// Silent players of one note each, and a track that hears `sources` next to its own note.
+fn cabled(players: &[(u64, u8, f64, f64)], sources: &[usize]) -> ProjectDocument {
+    let track = |(id, pitch, start, end): (u64, u8, f64, f64)| {
+        json!({"type":1,"testId":id,"instrument":{"kind":0,"testId":id},
+            "midiClips":[{"startBeat":0.0,"lengthBeats":16.0,
+                "notes":[{"pitch":pitch,"start":start,"length":end - start}]}]})
+    };
+    let mut tracks: Vec<_> = players.iter().map(|&player| track(player)).collect();
+    for player in &mut tracks {
+        player["volume"] = json!(0.0);
+    }
+    let mut receiver = track((9, 72, 0.0, 1.5));
+    receiver["midiFromTracks"] = json!(sources);
+    tracks.push(receiver);
+    with_tracks(json!(tracks))
+}
+
+#[test]
+fn an_edit_of_the_cables_moves_only_the_notes_of_the_cable() {
+    // render/RenderMidiAndSynth.cpp 1035-1056 lifts what a source that is gone still holds, and
+    // 1085-1121 sends what a new source holds at the start of the block.
+    let (low, high) = ((1, 60, 0.0, 1.0), (2, 67, 0.0, 1.0));
+    let until_edit = |(id, pitch, start, _)| (id, pitch, start, EDIT_BEAT);
+    let from_edit = |(id, pitch, _, end)| (id, pitch, EDIT_BEAT, end);
+    let both = cabled(&[low, high], &[0, 1]);
+    let none = cabled(&[low, high], &[]);
+    let one = cabled(&[low, high], &[1]);
+    let cases = [
+        ("nothing", &both, both.clone(), both.clone()),
+        (
+            "reorder",
+            &both,
+            cabled(&[low, high], &[1, 0]),
+            both.clone(),
+        ),
+        (
+            "cut one",
+            &both,
+            one.clone(),
+            cabled(&[until_edit(low), high], &[0, 1]),
+        ),
+        (
+            "cut the last",
+            &both,
+            none.clone(),
+            cabled(&[until_edit(low), until_edit(high)], &[0, 1]),
+        ),
+        (
+            "connect the first",
+            &none,
+            one.clone(),
+            cabled(&[low, from_edit(high)], &[1]),
+        ),
+        (
+            "connect another",
+            &one,
+            both.clone(),
+            cabled(&[from_edit(low), high], &[0, 1]),
+        ),
+        (
+            "delete a source",
+            &both,
+            cabled(&[high], &[0]),
+            cabled(&[until_edit(low), high], &[0, 1]),
+        ),
+        (
+            "move a source",
+            &both,
+            cabled(&[high, low], &[0, 1]),
+            both.clone(),
+        ),
+        (
+            "add a track before them",
+            &both,
+            cabled(&[(3, 40, 8.0, 9.0), low, high], &[1, 2]),
+            both.clone(),
+        ),
+    ];
+    let names: Vec<_> = cases.iter().map(|case| case.0).collect();
+    each_case(&names, |name| {
+        let (_, old, next, reference) = cases.iter().find(|case| case.0 == *name).unwrap();
+        let expected = play_through(&[reference, reference]);
+        let actual = play_through(&[old, next]);
+        for (span, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_same(actual, expected, &format!("{name}, span {span}"));
+        }
+        assert_eq!(
+            peak(&actual[2][AFTER - BLOCK..]),
+            0.0,
+            "{name}: a note hangs"
+        );
+    });
+}
+
+#[test]
+fn a_cut_cable_lifts_its_pedal() {
+    // The merge drops the controls of a source with its notes (RenderMidiAndSynth.cpp 1035-1056).
+    let song = |sources: &[usize]| {
+        let song = cabled(&[(1, 60, 0.0, 0.2)], sources);
+        let mut manifest = song.manifest().clone();
+        manifest["tracks"][0]["automation"] =
+            json!([{"target":7,"paramIndex":64,"points":[{"beat":0.0,"value":1.0}]}]);
+        song.with_manifest(manifest).unwrap()
+    };
+    let (connected, cut) = (song(&[0]), song(&[]));
+    for (next, sounds) in [(&connected, true), (&cut, false)] {
+        let ending = peak(&play_through(&[&connected, next])[2][AFTER - BLOCK..]);
+        assert_eq!(ending > 1e-3, sounds, "{ending}");
+    }
+}
+
+#[test]
+fn an_edit_at_the_loop_seam_keeps_the_releases_of_the_old_pass() {
+    let looped = |tracks: Value| {
+        let song = with_tracks(tracks);
+        let mut manifest = song.manifest().clone();
+        manifest["session"] = json!({"launchQuant":0});
+        for (key, value) in [
+            ("loopOn", json!(true)),
+            ("loopStart", json!(0.25)),
+            ("loopEnd", json!(EDIT_BEAT)),
+        ] {
+            manifest["transport"][key] = value;
+        }
+        song.with_manifest(manifest).unwrap()
+    };
+    let crossing = |articulation: i32, notes: bool| {
+        let mut track = json!({"type":1,"instrument":{"kind":0},"midiClips":[{
+            "startBeat":0.0,"lengthBeats":16.0,"notes":[]}]});
+        if notes {
+            track["midiClips"][0]["notes"] =
+                json!([{"pitch":60,"start":0.1,"length":4.0,"articulation":articulation}]);
+        }
+        track["articulationMap"] = json!({"version":1,"format":"nota-articulation-map",
+            "articulations":[{"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":90}]}]});
+        track
+    };
+    // The arrangement runs on beside a slot that is launched during playback.
+    let play = |[old, next]: [&ProjectDocument; 2]| {
+        let (mut control, mut audio) = connect(Renderer::prepare(old, RATE).unwrap(), FIRST);
+        control.play();
+        let mut pcm = render(&mut audio, BLOCK);
+        super::edit_continuity::launch(&mut control, old);
+        pcm.extend(render(&mut audio, EDIT_AT - BLOCK));
+        assert_eq!(
+            control.snapshot().position,
+            6_000,
+            "the loop has just wrapped"
+        );
+        let renderer = Renderer::prepare(next, RATE).unwrap();
+        (control.publish_edit(revision(1), renderer, map(old, next))).unwrap();
+        pcm.extend(render(&mut audio, AFTER));
+        pcm
+    };
+    let other = json!({"type":1,"instrument":{"kind":0}});
+    let slot = json!({"type":1,"volume":0.0,"instrument":{"kind":0},"sessionSlots":[
+        {"scene":1,"lengthBeats":4.0,"notes":[{"pitch":48,"length":4.0}]}]});
+    each_case(
+        &[(0, false), (1, false), (0, true), (1, true)],
+        |&(articulation, session)| {
+            let song = |notes, extra: bool| {
+                let mut tracks = vec![crossing(articulation, notes)];
+                tracks.extend(session.then(|| slot.clone()));
+                tracks.extend(extra.then(|| other.clone()));
+                looped(json!(tracks))
+            };
+            let name = format!("articulation {articulation}, session {session}");
+            let before = song(true, false);
+            let expected = play([&before, &before]);
+            let actual = play([&before, &song(true, true)]);
+            assert_same(&actual, &expected, &name);
+            let deleted = play([&before, &song(false, false)]);
+            assert_eq!(
+                peak(&deleted[deleted.len() - BLOCK..]),
+                0.0,
+                "{name}: a note hangs"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_live_key_follows_its_track_to_another_place() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let player = |id: u64| json!({"type":1,"testId":id,"instrument":{"kind":0,"testId":id}});
+    let before = with_tracks(json!([player(1), player(2)]));
+    let after = with_tracks(json!([player(3), player(2), player(1)]));
+    let key = |track, velocity| {
+        LiveMidiEvent::new(MidiWireEvent {
+            track,
+            channel: 0,
+            role: 0,
+            frame_offset: 0,
+            kind: LiveMidiKind::NoteOn {
+                note_id: u64::MAX,
+                pitch: 60,
+                velocity,
+            },
+        })
+    };
+    let edited = revision(1);
+    let play = |edit: bool, released_before_edit: bool| {
+        let (mut control, mut audio) = connect(Renderer::prepare(&before, RATE).unwrap(), FIRST);
+        control.play();
+        control.enqueue_live_midi(FIRST, &[key(0, 0.8)]).unwrap();
+        let mut pcm = render(&mut audio, EDIT_AT);
+        if released_before_edit {
+            // Still in the queue when the next graph starts.
+            control.enqueue_live_midi(FIRST, &[key(0, 0.0)]).unwrap();
+        }
+        if edit {
+            let next = Renderer::prepare(&after, RATE).unwrap();
+            (control.publish_edit(edited, next, map(&before, &after))).unwrap();
+        }
+        pcm.extend(render(&mut audio, BLOCK));
+        if edit {
+            let held = if released_before_edit { 0 } else { 1 << 60 };
+            assert_eq!(control.pressed_pitches(edited, 2), held);
+            assert_eq!(control.pressed_pitches(edited, 0), 0);
+        }
+        if !released_before_edit {
+            let (stamp, track) = if edit { (edited, 2) } else { (FIRST, 0) };
+            (control.enqueue_live_midi(stamp, &[key(track, 0.0)])).unwrap();
+        }
+        pcm.extend(render(&mut audio, AFTER));
+        assert_eq!(control.live_midi_stats().stale_batches, 0);
+        pcm
+    };
+    for released_before_edit in [false, true] {
+        let actual = play(true, released_before_edit);
+        assert_same(&actual, &play(false, released_before_edit), "live key");
+        assert_eq!(peak(&actual[actual.len() - BLOCK..]), 0.0, "the key hangs");
+    }
 }

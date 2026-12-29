@@ -551,6 +551,7 @@ mod tests {
         assert!(pcm.iter().any(|x| x[0].abs() > 0.01));
         for (index, value, audible) in [(15, 0.2, true), (4, 0.2, true), (4, 0.75, false)] {
             let before = RoutingEdit::before(&session);
+            let old = session.document().clone();
             session
                 .apply(
                     session.stamp(),
@@ -563,8 +564,8 @@ mod tests {
                 .unwrap();
             assert!(before.instrument_controls(&session));
             let mut next = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
-            assert!(next.continue_routing_from(&mut playing));
-            next.continue_session_wires(&mut playing, true);
+            let map = ndms_engine::GraphMap::in_place(&old, session.document());
+            assert!(next.continue_from(&mut playing, &map));
             next.process(&mut pcm[..256]);
             if audible {
                 assert!(pcm[..256].iter().any(|x| x[0].abs() > 0.01));

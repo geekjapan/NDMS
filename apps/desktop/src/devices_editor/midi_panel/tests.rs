@@ -458,7 +458,8 @@ fn random_readback_survives_midi_processor_handoff_and_stale_meter_is_hidden() {
         generation: session.stamp().generation,
         revision: session.stamp().revision,
     };
-    let mut original = Renderer::prepare(session.document(), 48_000).unwrap();
+    let before = session.document().clone();
+    let mut original = Renderer::prepare(&before, 48_000).unwrap();
     let old_meter = DeviceMeters::observe(&mut original, graph(&session))
         .unwrap()
         .unwrap();
@@ -485,8 +486,8 @@ fn random_readback_survives_midi_processor_handoff_and_stale_meter_is_hidden() {
     let meters = DeviceMeters::observe(&mut next, graph(&session))
         .unwrap()
         .unwrap();
-    assert!(next.continue_routing_from(&mut original));
-    next.continue_session_wires(&mut original, true);
+    let map = ndms_engine::GraphMap::in_place(&before, session.document());
+    assert!(next.continue_from(&mut original, &map));
     let observer = meters.midi_effect(&session, track, 0).unwrap();
     let ctx = test_context();
     let (shapes, _) = frame(

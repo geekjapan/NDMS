@@ -136,14 +136,6 @@ impl TrackInstrument {
         matches!(self, Self::ExternalMidi(Some(output)) if output.suppress_note_replays())
     }
 
-    pub(crate) fn is_native(&self) -> bool {
-        match self {
-            Self::Leaf(_) => true,
-            Self::Rack(rack, _) => rack.is_builtin(),
-            _ => false,
-        }
-    }
-
     pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         match (self, previous) {
             #[cfg(any(
@@ -236,6 +228,14 @@ impl TrackInstrument {
                 next.continue_from(old, map);
                 true
             }
+            (Self::Rack(next, _), Self::Leaf(old), InstrumentEdit::Grouped { .. }) => next
+                .grouped_instrument_mut()
+                .map(|next| next.continue_from(old))
+                .is_some(),
+            (Self::Leaf(next), Self::Rack(old, _), InstrumentEdit::Ungrouped { .. }) => old
+                .grouped_instrument_mut()
+                .map(|old| next.continue_from(old))
+                .is_some(),
             (Self::Custom(next), Self::Custom(old), InstrumentEdit::Kept)
                 if next.has_same_grant(old) =>
             {
@@ -659,14 +659,6 @@ impl TrackMidi {
         }
     }
 
-    pub(crate) fn capture_held_boundaries(&mut self) {
-        for stage in &mut self.stages {
-            if let MidiStage::Leaf(_, chain) = stage {
-                chain.capture_held_boundaries();
-            }
-        }
-    }
-
     pub(crate) fn seed_grouped_midi_rack(
         &mut self,
         old: &Self,
@@ -732,6 +724,40 @@ impl TrackMidi {
             } else if let Some(destination) = destination
                 && let (Some(next), Some(before)) =
                     (self.midi_rack_mut(destination), old.midi_rack_mut(index))
+            {
+                std::mem::swap(next, before);
+            }
+        }
+    }
+
+    /// Take back the MIDI effects that a rack held. They keep their notes themselves.
+    pub(crate) fn continue_ungrouped(
+        &mut self,
+        old: &mut Self,
+        (first, moved, removed): (usize, usize, usize),
+        mut grouped: Option<&mut MidiChain>,
+    ) {
+        for index in 0..self.automation.len() {
+            let from = if index < first {
+                index
+            } else if index >= first + moved {
+                index - moved + removed
+            } else {
+                let held = match grouped.as_deref_mut() {
+                    Some(chain) => Some(chain),
+                    None => (old.midi_rack_mut(first)).and_then(MidiRack::grouped_midi_chain_mut),
+                };
+                if let (Some((next, to)), Some(held)) = (self.leaf_mut_at(index), held) {
+                    next.continue_processor(to, held, index - first);
+                }
+                continue;
+            };
+            if let (Some((next, to)), Some((before, from))) =
+                (self.leaf_mut_at(index), old.leaf_mut_at(from))
+            {
+                next.continue_processor(to, before, from);
+            } else if let (Some(next), Some(before)) =
+                (self.midi_rack_mut(index), old.midi_rack_mut(from))
             {
                 std::mem::swap(next, before);
             }

@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use ndms_engine::{RenderError, Renderer};
+use ndms_engine::{GraphMap, RenderError, Renderer};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
@@ -526,6 +526,39 @@ fn session_commits_only_uncancelled_scene_and_returns_to_chased_arrangement() {
     );
     assert_eq!(renderer.session_bpm(), 60.0);
     assert!(main.iter().any(|sample| *sample != [0.0; 2]));
+}
+
+/// Nota ea4778c2 keeps one signature that a scene and an edit both set
+/// (session/EngineSessionScenes.cpp 379, core/EngineTransport.cpp 184).
+#[test]
+fn the_later_of_a_scene_and_a_signature_edit_counts() {
+    let project = |numerator: u32, name: &str| {
+        let mut manifest = midi_session_project(false).manifest().clone();
+        manifest["transport"]["timeSigNumerator"] = json!(numerator);
+        manifest["transport"]["timeSigDenominator"] = json!(4);
+        manifest["session"]["scenes"][0]["sigNum"] = json!(3);
+        manifest["session"]["scenes"][0]["sigDen"] = json!(4);
+        manifest["tracks"][0]["name"] = json!(name);
+        midi_session_project(false).with_manifest(manifest).unwrap()
+    };
+    let before = project(4, "Before");
+    for (saved, edited, meter) in [
+        // An edit that was made before the launch says nothing about the signature.
+        (&before, project(4, "After"), Some(3)),
+        // The project keeps the scene's signature, and then the user sets another one. That may
+        // be the one the playing graph was prepared with.
+        (&project(3, "Before"), project(5, "Before"), None),
+        (&project(3, "Before"), project(4, "Before"), None),
+    ] {
+        let mut playing = Renderer::prepare(&before, RATE).unwrap();
+        playing.queue_scene(0).unwrap();
+        playing.process(&mut [[0.0; 2]; 128]);
+        assert_eq!(playing.session_meter().unwrap().numerator, 3);
+        let mut next = Renderer::prepare(&edited, RATE).unwrap();
+        assert!(next.continue_from(&mut playing, &GraphMap::in_place(saved, &edited)));
+        assert_eq!(next.active_scene(), Some(0));
+        assert_eq!(next.session_meter().map(|meter| meter.numerator), meter);
+    }
 }
 
 #[test]

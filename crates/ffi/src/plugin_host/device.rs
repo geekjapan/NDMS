@@ -1187,21 +1187,6 @@ pub(crate) fn set_parameter(
     if std::ptr::eq(document.manifest(), engine.document().manifest()) {
         return Ok(());
     }
-    if let Target::Instrument(track) = target
-        && let Some(device) = target.read(engine.document().manifest())
-        && device["bypassed"].as_bool() != Some(true)
-        && let Some(registration) = target.registration(device)
-        && ndms_instruments::supports_live_parameter(registration.kind, index)
-    {
-        return engine.edit_instrument_parameter(
-            document,
-            ndms_engine::InstrumentParameterEdit {
-                track,
-                index,
-                value,
-            },
-        );
-    }
     engine.edit_document(false, |_| Ok((document, ())))
 }
 

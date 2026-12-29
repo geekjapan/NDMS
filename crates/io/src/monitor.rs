@@ -164,7 +164,7 @@ pub(crate) fn shared_clock_selftest() -> bool {
 mod tests {
     use super::*;
     use crate::{ChannelPair, Counters, OutputConfig, write_output};
-    use ndms_engine::{HardwareMonitorRoute, Renderer};
+    use ndms_engine::{GraphMap, HardwareMonitorRoute, Renderer};
     use ndms_project::ProjectDocument;
     use ndms_realtime::GraphStamp;
     use ndms_recording::monitor_pair;
@@ -343,6 +343,7 @@ mod tests {
             renderer.set_hardware_monitor_routes(vec![(route, 0)]);
             renderer
         };
+        let unmoved = || GraphMap::in_place(&document, &document);
         let renderer = prepare(route);
         let stamp = GraphStamp {
             generation: 1,
@@ -401,7 +402,7 @@ mod tests {
         let mut revised = stamp;
         revised.revision += 1;
         playback
-            .publish_session_gates(revised, prepare(route))
+            .publish_edit(revised, prepare(route), unmoved())
             .unwrap();
         assert_eq!(
             render(&mut endpoint, &mut callback),
@@ -411,12 +412,13 @@ mod tests {
 
         revised.revision += 1;
         playback
-            .publish_session_gates(
+            .publish_edit(
                 revised,
                 prepare(HardwareMonitorRoute {
                     first_channel: 0,
                     ..route
                 }),
+                unmoved(),
             )
             .unwrap();
         assert_eq!(
@@ -427,12 +429,13 @@ mod tests {
         revised.revision += 1;
         assert_eq!(source.push(1, &[[0.75, 0.25]]), 1);
         playback
-            .publish_session_gates(
+            .publish_edit(
                 revised,
                 prepare(HardwareMonitorRoute {
                     track_id: 18,
                     ..route
                 }),
+                unmoved(),
             )
             .unwrap();
         assert_eq!(
@@ -442,7 +445,7 @@ mod tests {
 
         revised.revision += 1;
         playback
-            .publish_session_gates(revised, prepare(route))
+            .publish_edit(revised, prepare(route), unmoved())
             .unwrap();
         assert_eq!(render(&mut endpoint, &mut callback), [0.0; 2]);
         assert_eq!(source.push(1, &[[0.5, 0.25]; 3]), 3);

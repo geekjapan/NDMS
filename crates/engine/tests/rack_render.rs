@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-use ndms_engine::{RenderError, Renderer};
+use ndms_engine::{GraphMap, RenderError, Renderer};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use serde_json::{Value, json};
@@ -1259,20 +1259,23 @@ fn automated_operator_release_is_audible_past_the_preset_tail() {
 #[test]
 fn coalesced_operator_gesture_keeps_phase_and_note_off_across_graph_install() {
     let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
-    let make = |state: &[u8], automation: Value| {
+    let song = |state: &[u8], automation: Value| {
         let (doc, reference) = ProjectDocument::new().with_plugin_state(state).unwrap();
-        let doc = doc.with_manifest(json!({
+        doc.with_manifest(json!({
             "formatVersion":39,"transport":{"bpm":120},
             "tracks":[{"type":1,"instrument":{"kind":9,"state":reference},"automation":automation,
             "midiClips":[{"startBeat":0,"lengthBeats":0.25,"notes":[note(69,127,0,5000)]}]}]
-        })).unwrap();
-        Renderer::prepare(&doc, RATE).unwrap()
+        }))
+        .unwrap()
     };
-    let mut old = make(init, json!([]));
+    let before = song(init, json!([]));
+    let mut old = Renderer::prepare(&before, RATE).unwrap();
     let mut changed = *init;
     changed[35 * 4..36 * 4].copy_from_slice(&0.15_f32.to_le_bytes());
     changed[36 * 4..37 * 4].copy_from_slice(&0.87_f32.to_le_bytes());
-    let mut new = make(&changed, json!([]));
+    let after = song(&changed, json!([]));
+    let mut new = Renderer::prepare(&after, RATE).unwrap();
+    let map = GraphMap::in_place(&before, &after);
     let step = |id: &str, from: f32, to: f32| {
         json!({
             "target":3,"deviceIndex":-1,"pluginParamId":id,"points":[
@@ -1280,17 +1283,17 @@ fn coalesced_operator_gesture_keeps_phase_and_note_off_across_graph_install() {
                 {"beat":2048.0/FPB,"value":to}]
         })
     };
-    let mut reference = make(
+    let stepped = song(
         init,
         json!([step("filfreq", 0.85, 0.15), step("filreso", 0.1, 0.87)]),
     );
+    let mut reference = Renderer::prepare(&stepped, RATE).unwrap();
     let mut expected = vec![[0.0; 2]; 8192];
     reference.process(&mut expected);
     let mut actual = vec![[0.0; 2]; 8192];
     HEAP_OPS.set(Some(0));
     old.process(&mut actual[..2048]);
-    assert!(new.continue_routing_from(&mut old));
-    new.continue_session_wires(&mut old, true);
+    assert!(new.continue_from(&mut old, &map));
     new.process(&mut actual[2048..]);
     assert_eq!(HEAP_OPS.replace(None), Some(0));
     assert!(expected[2048..5000].iter().any(|x| x[0].abs() > 0.001));
@@ -1344,19 +1347,20 @@ fn named_instrument_level_lanes_change_song_audio_without_allocations() {
 
 #[test]
 fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
-    let make =
-        |lanes: Value| {
-            let doc=ProjectDocument::new().with_manifest(json!({
-            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":9},"automation":lanes,
-            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[note(69,115,0,16000)]}]}]
-        })).unwrap();
-            Renderer::prepare(&doc, RATE).unwrap()
-        };
-    let mut muted = make(
-        json!([{"target":3,"pluginParamId":"volume","deviceIndex":-1,"points":[{"beat":0,"value":0.0}]}]),
-    );
-    let mut restored = make(json!([]));
-    let mut reference = make(json!([]));
+    let song = |lanes: Value| {
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":9},"automation":lanes,
+                "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[note(69,115,0,16000)]}]}]
+            }))
+            .unwrap()
+    };
+    let lane = json!({"target":3,"pluginParamId":"volume","deviceIndex":-1,"points":[{"beat":0,"value":0.0}]});
+    let (silenced, plain) = (song(json!([lane])), song(json!([])));
+    let map = GraphMap::in_place(&silenced, &plain);
+    let mut muted = Renderer::prepare(&silenced, RATE).unwrap();
+    let mut restored = Renderer::prepare(&plain, RATE).unwrap();
+    let mut reference = Renderer::prepare(&plain, RATE).unwrap();
     let mut initial = [[0.; 2]; 1024];
     let mut a = initial;
     let mut b = a;
@@ -1365,8 +1369,7 @@ fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
     assert!(b.iter().flatten().any(|x| x.abs() > 0.001));
     HEAP_OPS.set(Some(0));
     muted.process(&mut initial);
-    assert!(restored.continue_routing_from(&mut muted));
-    restored.continue_session_wires(&mut muted, true);
+    assert!(restored.continue_from(&mut muted, &map));
     restored.process(&mut a);
     assert_eq!(HEAP_OPS.replace(None), Some(0));
     assert!(initial.iter().flatten().all(|x| *x == 0.));

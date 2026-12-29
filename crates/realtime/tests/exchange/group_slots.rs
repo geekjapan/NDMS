@@ -188,9 +188,7 @@ fn stale_group_slots_and_receipts_cannot_change_the_new_graph_or_start_playback(
     control.queue_slot_group(FIRST, 0, 1).unwrap();
     control.stop_slot_group(FIRST, 0).unwrap();
     let next = revision(1);
-    control
-        .publish_routing_edit(next, Renderer::prepare(&doc, RATE).unwrap())
-        .unwrap();
+    publish_version(&mut control, next, &doc, &doc);
     control.read_slot(next, 2).unwrap();
     audio.process(&mut []);
     for _ in 0..2 {
