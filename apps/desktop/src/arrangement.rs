@@ -142,6 +142,7 @@ pub struct Arrangement {
     pending_copy: Option<PendingCopy>,
     pending_split: Option<Stamp>,
     narrowed: Option<selection::Narrowed>,
+    shift_extension: Option<Stamp>,
     clip_focus: Option<egui::Id>,
     reveal_moved_clip: Option<(Stamp, ClipId)>,
     drag: Option<ClipDrag>,
@@ -203,6 +204,7 @@ impl Default for Arrangement {
             pending_copy: None,
             pending_split: None,
             narrowed: None,
+            shift_extension: None,
             clip_focus: None,
             reveal_moved_clip: None,
             drag: None,
@@ -344,6 +346,7 @@ impl Arrangement {
         self.pending_unique = None;
         self.pending_copy = None;
         self.narrowed = None;
+        self.shift_extension = None;
     }
 
     pub(crate) fn select_added_track(&mut self, track: TrackId) {
@@ -2927,6 +2930,7 @@ impl Arrangement {
                 },
             );
         } else if selecting && !range_context {
+            self.shift_extension = None;
             self.headers.reset_selection();
             let add = !copying && (modifiers.shift || modifiers.command || modifiers.ctrl);
             let narrow = response.clicked() && !add && !shaping;

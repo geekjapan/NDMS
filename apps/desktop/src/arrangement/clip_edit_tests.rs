@@ -958,3 +958,25 @@ fn f0283_unavailable_source_cancels_the_entire_session_transfer_and_reports_fail
     assert!(ui.app.notice.as_ref().unwrap().error);
     assert!(!ui.workspace().session.can_undo());
 }
+
+#[test]
+fn f0170_shift_after_select_all_limits_edits_to_the_new_rectangle() {
+    let mut ui = Harness::with_tracks(json!([
+        {"type":1,"midiClips":[{"name":"One","startBeat":1.,"lengthBeats":1.}]},
+        {"type":1,"midiClips":[{"name":"Two","startBeat":3.,"lengthBeats":1.}]},
+        {"type":1,"midiClips":[{"name":"Outside","startBeat":1.,"lengthBeats":5.}]}
+    ]));
+    let first = ui.frame(vec![]);
+    click_control(&mut ui, &first, "One");
+    ui.chord(Modifiers::COMMAND, Key::A);
+    assert_eq!(ui.selected_titles().len(), 3);
+    let p = bounds(control(&first, "Two").1).center();
+    clip_press(&mut ui, p, Modifiers::SHIFT);
+    ui.frame_with_modifiers(vec![pointer(p, false)], Modifiers::SHIFT);
+    assert_eq!(ui.selected_titles(), ["Two", "One"]);
+    let before = ui.manifest().clone();
+    ui.chord(Modifiers::NONE, Key::Delete);
+    assert!(spans(&ui, 0).is_empty() && spans(&ui, 1).is_empty());
+    assert_eq!(spans(&ui, 2), [(1., 6.)]);
+    ui.history_and_save(&before);
+}
