@@ -854,8 +854,10 @@ fn audio_automation_support(
         None
     } else if matches!(kind, 0 | 13) {
         ndms_session::read_eq_annotation_state(document, node).map_err(|error| error.to_string())?
-    } else {
+    } else if ndms_effects::builtin_reads_state(kind) {
         return Err("Automation editing is unavailable for this saved effect state.".into());
+    } else {
+        None
     };
     let mut device = node.clone();
     device["bypassed"] = false.into();

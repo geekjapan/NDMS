@@ -18,7 +18,6 @@ pub(crate) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let sr = spec.sample_rate;
     match id {
         "auto-filter" => auto_filter::prepare(state, sr),

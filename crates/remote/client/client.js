@@ -25,6 +25,11 @@ const padBanks = [36, 48, 60, 72];
 const sessionGridStorage = 'ndms-remote-session-grid';
 const openGroupsStorage = 'ndms-remote-open-groups';
 
+const phoneStorage = 'ndms-remote-phone';
+const screens = ['Pads', 'Keys', 'XY', 'CC', 'Mixer', 'Macros', 'Scenes'];
+// What this phone chose. The song's own choices stay with the host.
+const phone = restorePhone();
+
 const model = {
   socket: null,
   connection: 0,
@@ -42,14 +47,16 @@ const model = {
   macros: null,
   mappedPositions: [],
   learn: null,
+  learning: false,
+  learned: null,
   players: {},
   macroFollow: restoreMacroFollow(),
   macroFrame: null,
   xy: null,
   art: null,
   lit: new Set(),
-  screen: 'Pads',
-  screenPicked: false,
+  screen: phone.screen ?? 'Pads',
+  screenPicked: phone.screen !== null,
   keys: restoreKeysPrefs(),
   pads: restorePadPrefs(),
   link: 'pair',
@@ -60,6 +67,14 @@ const model = {
 };
 
 let retryTimer;
+let unreachableTimer;
+let everConnected = false;
+let roundTrips = [];
+let toastTimer;
+let learnedTimer;
+let countTimer;
+let positionAt = 0;
+let positionFrame;
 let pingTimer;
 let handshakeTimer;
 let lastPong;
@@ -71,7 +86,6 @@ let xyPoint = [.5, .5];
 let xyMotion;
 let xySelection;
 let xyRevision;
-let xyHold = true;
 let taps = [];
 const presses = new Map();
 const padRolls = new Map();
@@ -82,6 +96,7 @@ const keyPointers = new Map();
 const noteExpression = new Map();
 let noteExpressionFrame;
 const gestures = new Map();
+const faderValues = new WeakMap();
 const tapPresses = new Map();
 const ccControllers = Array.from({ length: 120 }, (_, cc) => cc)
   .filter(cc => cc !== 6 && cc !== 38 && (cc < 96 || cc > 101));
@@ -101,6 +116,34 @@ const track = () => model.project?.tracks.find(candidate => candidate.id === mod
 const playable = item => ['inst', 'drum', 'audio'].includes(item.kind);
 const macros = () => model.macros?.id === model.project?.you ? model.macros : null;
 const midiTrack = () => ['inst', 'drum'].includes(track()?.kind);
+
+function guessName() {
+  const agent = navigator.userAgent ?? '';
+  if (/iPad/.test(agent) || (/Macintosh/.test(agent) && navigator.maxTouchPoints > 1)) return 'iPad';
+  if (/iPhone/.test(agent)) return 'iPhone';
+  if (/Android/.test(agent)) return /Mobile/.test(agent) ? 'Android phone' : 'Android tablet';
+  return 'Phone';
+}
+
+function restorePhone() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(phoneStorage)); } catch { /* Defaults suffice. */ }
+  return {
+    name: typeof saved?.name === 'string' && saved.name ? saved.name : guessName(),
+    screen: screens.includes(saved?.screen) ? saved.screen : null,
+    track: Number.isSafeInteger(saved?.track) && saved.track > 0 ? saved.track : 0,
+    follow: saved?.follow === true,
+    haptics: saved?.haptics !== false,
+    countIn: saved?.countIn !== false,
+    xyHold: saved?.xyHold !== false,
+  };
+}
+
+function keepPhone(change) {
+  if (Object.entries(change).every(([key, value]) => phone[key] === value)) return;
+  Object.assign(phone, change);
+  try { localStorage.setItem(phoneStorage, JSON.stringify(phone)); } catch { /* Keep in memory. */ }
+}
 
 function raw(message) {
   if (model.socket?.readyState !== WebSocket.OPEN) return false;
@@ -136,6 +179,7 @@ function noteOn(key, pitches, velocity, target) {
     return model.screen !== 'Pads' || retriggerPad(pitch, velocity);
   });
   if (sounding.length) {
+    buzz();
     presses.set(key, { pitches: sounding, target });
     if (model.screen === 'Pads' && padRepeat && key !== 'activation') {
       const [pitch] = sounding;
@@ -148,6 +192,10 @@ function noteOn(key, pitches, velocity, target) {
     }
     updateLights();
   }
+}
+
+function buzz() {
+  if (phone.haptics) navigator.vibrate?.(8);
 }
 
 function noteOff(key) {
@@ -183,6 +231,7 @@ function setStatus(link, detail) {
   model.link = link;
   status.textContent = detail;
   status.dataset.state = link;
+  byId('about-link').hidden = !connected();
   byId('host').textContent = model.host;
   byId('pair-form').hidden = connected();
   byId('pair-form').querySelector('button[type="submit"]').disabled = link === 'connecting';
@@ -192,6 +241,35 @@ function setStatus(link, detail) {
 
 function notice(message) {
   byId('notice').textContent = message;
+}
+
+function toast(message) {
+  const line = byId('toast');
+  line.textContent = message;
+  line.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { line.hidden = true; }, 2600);
+}
+
+// The average delay and its limit follow Nota app.svelte.ts.
+const weak = () => model.rtt > 50;
+
+function showDelay(milliseconds) {
+  roundTrips = [...roundTrips, milliseconds].slice(-5);
+  model.rtt = Math.round(roundTrips.reduce((sum, value) => sum + value, 0) / roundTrips.length);
+  status.dataset.state = weak() ? 'weak' : 'ready';
+  status.textContent = weak() ? `Weak · ${model.rtt} ms` : `Connected · ${model.via} · ${model.rtt} ms`;
+}
+
+// A lost link gets ten seconds before the checklist, and a first connection gets four.
+function awaitHost() {
+  unreachableTimer ??= setTimeout(() => { byId('unreachable').hidden = false; }, everConnected ? 10000 : 4000);
+}
+
+function stopAwaitingHost() {
+  clearTimeout(unreachableTimer);
+  unreachableTimer = undefined;
+  byId('unreachable').hidden = true;
 }
 
 function clearSnapshots() {
@@ -204,6 +282,8 @@ function clearSnapshots() {
   model.mappedPositions = [];
   model.players = {};
   model.learn = null;
+  model.learning = false;
+  model.learned = null;
   model.macroFrame = null;
   model.art = null;
   ccSelection = undefined;
@@ -272,9 +352,11 @@ function stopSocket() {
 function retry() {
   if (!model.token) {
     model.code = '';
+    stopAwaitingHost();
     setStatus('pair', 'Host unavailable');
     return;
   }
+  awaitHost();
   setStatus('lost', 'Connection lost. Reconnecting…');
   const delay = Math.min(3000, 400 * 2 ** model.retries++);
   retryTimer = setTimeout(connect, delay);
@@ -322,9 +404,10 @@ function connect() {
     if (model.socket !== socket) return;
     const previous = model.code ? null : model.project;
     const identity = {
-      v: 1, name: 'NDMS Remote', model: 'Browser',
-      track: Number.isSafeInteger(previous?.you) && previous.you > 0 ? previous.you : 0,
-      screen: model.screen, follow: previous?.follow !== false, fc: model.macroFollow, pg: 1,
+      v: 1, name: phone.name, model: guessName(),
+      track: previous ? (previous.you > 0 ? previous.you : 0) : phone.track,
+      screen: model.screen, follow: previous ? previous.follow !== false : phone.follow,
+      fc: model.macroFollow, pg: 1,
     };
     raw(model.code ? { t: 'pair', code: model.code, token: model.token || undefined, ...identity } : {
       t: 'hello', token: model.token, ...identity,
@@ -369,11 +452,15 @@ function receive(message) {
       model.kept = message.keep === true;
       savePairing(model.token);
       model.connection = message.conn;
-      byId('player-name').value = message.name ?? 'NDMS Remote';
+      everConnected = true;
+      stopAwaitingHost();
+      if (typeof message.name === 'string' && message.name) keepPhone({ name: message.name });
+      byId('player-name').value = phone.name;
       model.host = typeof message.host === 'string' ? message.host : '';
       model.via = message.via === 'usb' ? 'USB' : 'Wi-Fi';
       model.retries = 0;
       model.rtt = -1;
+      roundTrips = [];
       lastPong = performance.now();
       setStatus('ready', `Connected · ${model.via}`);
       clearInterval(pingTimer);
@@ -382,6 +469,7 @@ function receive(message) {
       return;
     case 'denied':
       model.code = '';
+      stopAwaitingHost();
       if (message.why === 'forgotten' || message.why === 'revoked') {
         forgetPairing();
       }
@@ -412,8 +500,7 @@ function receive(message) {
     case 'pong':
       if (Number.isFinite(message.c)) {
         lastPong = performance.now();
-        model.rtt = Math.max(0, Math.round(lastPong - message.c));
-        status.textContent = `Connected · ${model.via} · ${model.rtt} ms`;
+        showDelay(Math.max(0, Math.round(lastPong - message.c)));
       }
       return;
     case 'proj': {
@@ -457,18 +544,24 @@ function receive(message) {
         notice('Host permission changed to note playing only.');
       }
       if (previous?.access !== message.access ||
-          (xyMotion && xyMotion.kind !== 'return' && previous?.rev !== message.rev)) finishXy(false);
+          (xyMotion && previous?.rev !== message.rev)) finishXy(false);
       model.project = message;
+      keepPhone({ track: message.you ?? 0, follow: message.follow === true });
       if (previous?.rev !== message.rev || previous?.scenes !== message.scenes) pruneClips();
       model.fresh = true;
-      if ((previous ? trackChanged : !model.screenPicked) && ['Keys', 'Pads'].includes(model.screen)) {
+      if (previous ? trackChanged : !model.screenPicked) {
         const kind = track()?.kind;
-        if (kind === 'inst' || kind === 'drum') selectScreen(kind === 'inst' ? 'Keys' : 'Pads');
+        // An audio track has no notes to play. Its transport is what a phone can use.
+        if (kind === 'audio' && model.screen !== 'Macros') openTransport(true);
+        if (['Keys', 'Pads'].includes(model.screen) && (kind === 'inst' || kind === 'drum')) {
+          selectScreen(kind === 'inst' ? 'Keys' : 'Pads');
+        }
       }
       break;
     }
     case 'tp':
       model.transport = message;
+      positionAt = performance.now();
       break;
     case 'foc':
       showControllerFocus(message);
@@ -500,8 +593,18 @@ function receive(message) {
       const pending = canControl() && message.on && typeof message.pend === 'string' ? message.pend : null;
       if (pending !== model.learn && ['XY', 'Macros'].includes(model.screen)) finishGestures(false);
       model.learn = pending;
+      model.learning = canControl() && message.on === true;
+      if (!model.learning) model.learned = null;
       break;
     }
+    case 'learned':
+      model.learned = `${message.src} → ${message.dst}`;
+      clearTimeout(learnedTimer);
+      learnedTimer = setTimeout(() => {
+        model.learned = null;
+        showLearn();
+      }, 6000);
+      break;
     case 'mac': {
       if (message.id !== model.project.you) return;
       const previous = macros();
@@ -528,7 +631,6 @@ function receive(message) {
       if (xyShape(previous) !== xyShape(model.xy)) finishXy(false);
       const point = [message.x, message.y].map((axis, i) =>
         axis?.map ? xyPoint[i] : Number.isFinite(axis?.v) ? clampXy(axis.v) : .5);
-      if (xyMotion?.kind === 'return' && point.some((value, i) => value !== xyMotion.home[i])) finishXy(false);
       if (!xyMotion) xyPoint = point;
       xyRevision = model.project.rev;
       break;
@@ -537,7 +639,7 @@ function receive(message) {
       remoteTheme.receive(message);
       return;
     case 'toast':
-      if (typeof message.msg === 'string') notice(message.msg);
+      if (typeof message.msg === 'string') toast(message.msg);
       return;
     default:
       return;
@@ -559,6 +661,34 @@ function showControllerFocus(focus) {
   line.hidden = !text;
   line.textContent = text ? `Knobs: ${text}` : '';
   line.title = text ? `${focus.ctl}: ${text}` : '';
+}
+
+// The strip that every screen shows while MIDI Learn is on, as Nota's Banner.svelte.
+function showLearn() {
+  const strip = byId('learn');
+  const on = live() && model.learning;
+  strip.hidden = !on;
+  const [title, hint] = !on ? ['', '']
+    : model.learned ? [`Mapped ${model.learned}`, 'Choose another control in NDMS to keep mapping.']
+    : model.learn ? [`NDMS is listening: ${model.learn}`,
+      'Move a macro, an XY axis or tilt the phone. Pads, keys and the mixer can’t be mapped.']
+    : ['MIDI Learn is on in NDMS', 'Choose a control in NDMS, then move a macro, an XY axis or tilt the phone.'];
+  for (const [selector, text] of [['strong', title], ['p', hint]]) {
+    const line = strip.querySelector(selector);
+    if (line && line.textContent !== text) line.textContent = text;
+  }
+}
+
+function showTrackInfo(current) {
+  const others = model.players[current?.id];
+  const parts = current ? [
+    current.dev,
+    model.project.follow && 'following NDMS',
+    Array.isArray(others) && others.length && `with ${others.join(', ')}`,
+  ] : [model.project && 'No track to play'];
+  const text = parts.filter(Boolean).join(' · ');
+  const line = byId('track-info');
+  if (line.textContent !== text) line.textContent = text;
 }
 
 function button(label, action) {
@@ -595,20 +725,95 @@ function selectScreen(screen) {
   refresh();
 }
 
-// Transport position, tap window and section endpoints follow BigTransport.svelte.
+function openTransport(open) {
+  byId('transport-tools').hidden = !open;
+  byId('tempo').setAttribute('aria-expanded', String(open));
+  taps = [];
+}
+
+// The host sends the position in steps. In between it runs on at the tempo while the song plays.
+function songBeat() {
+  const tp = model.transport;
+  const since = tp?.play && live() ? (performance.now() - positionAt) / 60000 * tp.bpm : 0;
+  return Math.max(0, (tp?.pos ?? 0) + (Number.isFinite(since) ? since : 0));
+}
+
+function showPosition() {
+  const beat = songBeat();
+  const bar = `${Math.floor(beat / 4) + 1}.${Math.floor(beat % 4) + 1}`;
+  const show = (line, text) => { if (line && line.textContent !== text) line.textContent = text; };
+  if (model.transport) show(byId('tempo').querySelector('.bar'), bar);
+  show(byId('position'), `${bar}.${Math.floor(beat * 4 % 4) + 1}`);
+  const list = byId('sections');
+  const sections = Array.isArray(model.project?.sections) ? model.project.sections : [];
+  sections.forEach(([, start], i) => {
+    const next = sections[i + 1]?.[1];
+    const current = String(beat >= start && (next === undefined || beat < next));
+    const section = list.children[i];
+    if (section && section.getAttribute('aria-current') !== current) section.setAttribute('aria-current', current);
+  });
+}
+
+function runPosition() {
+  positionFrame = undefined;
+  showPosition();
+  if (model.transport?.play && live()) positionFrame = requestAnimationFrame(runPosition);
+}
+
+function record() {
+  if (model.transport?.rec) return edit({ t: 'rec', on: false });
+  // A host that takes no recordings from phones says so at once instead of after a count-in.
+  if (model.transport?.play || model.transport?.arm === false || !phone.countIn) return edit({ t: 'rec', on: true });
+  if (canControl() && countTimer === undefined) countIn();
+}
+
+// Four beats at the song's tempo, then the take. A tap anywhere stops it.
+function countIn() {
+  const cover = byId('count-in');
+  const number = cover.querySelector('strong');
+  const bpm = model.transport?.bpm;
+  let beats = 4;
+  number.textContent = beats;
+  cover.hidden = false;
+  cover.focus({ preventScroll: true });
+  countTimer = setInterval(() => {
+    beats--;
+    number.textContent = beats;
+    if (beats > 0) return;
+    stopCountIn();
+    edit({ t: 'rec', on: true });
+  }, 60000 / (Number.isFinite(bpm) ? Math.max(20, bpm) : 120));
+}
+
+function stopCountIn() {
+  if (countTimer === undefined) return;
+  clearInterval(countTimer);
+  countTimer = undefined;
+  byId('count-in').hidden = true;
+  document.querySelector('[data-transport="rec"]').focus({ preventScroll: true });
+}
+
+// Tap window and section endpoints follow BigTransport.svelte.
 function updateTransport(project) {
   const tp = model.transport;
   const enabled = canControl();
-  if (!enabled) taps = [];
+  if (!enabled) {
+    taps = [];
+    stopCountIn();
+  }
   for (const control of document.querySelectorAll('[data-transport]')) {
     const t = control.dataset.transport;
     control.disabled = !enabled || (t === 'undo' && !tp?.can);
     if (t !== 'stop' && t !== 'undo') control.setAttribute('aria-pressed', String(Boolean(tp?.[t])));
   }
   byId('tap-tempo').disabled = !enabled;
-  byId('tempo').textContent = Number.isFinite(tp?.bpm) ? `${tp.bpm.toFixed(1)} BPM` : 'Transport';
-  const beat = Math.max(0, tp?.pos ?? 0);
-  byId('position').textContent = `${Math.floor(beat / 4) + 1}.${Math.floor(beat % 4) + 1}.${Math.floor(beat * 4 % 4) + 1}`;
+  const tempo = byId('tempo');
+  if (!Number.isFinite(tp?.bpm)) {
+    tempo.textContent = 'Transport';
+  } else if (tempo.dataset.bpm !== String(tp.bpm) || !tempo.querySelector('.bar')) {
+    tempo.dataset.bpm = tp.bpm;
+    tempo.replaceChildren(node('span', '', 'bar'), node('span', `${tp.bpm.toFixed(2)} BPM`));
+  }
 
   const sections = Array.isArray(project?.sections) ? project.sections : [];
   const key = JSON.stringify([project?.g, sections]);
@@ -641,13 +846,21 @@ function updateTransport(project) {
     const next = sections[i + 1]?.[1];
     const looping = tp?.loop && Math.abs(tp.ls - start) < .01 && Math.abs(tp.le - (next ?? start + 16)) < .01;
     element.disabled = !enabled;
-    element.setAttribute('aria-current', String(beat >= start && (next === undefined || beat < next)));
     const pressed = String(Boolean(looping));
     if (element.getAttribute('aria-pressed') !== pressed) {
       element.setAttribute('aria-pressed', pressed);
       element.querySelector('small').textContent = looping ? 'Looping' : `Bar ${Math.floor(start / 4) + 1}`;
     }
   });
+  if (positionFrame === undefined) runPosition();
+  else showPosition();
+}
+
+function stepTrack(step) {
+  const list = (model.project?.tracks ?? []).filter(playable);
+  const at = list.findIndex(item => item.id === model.project.you);
+  const next = list[(Math.max(at, step < 0 ? 0 : -1) + step + list.length) % list.length];
+  if (next) selectTrack(next.id);
 }
 
 function refresh() {
@@ -665,6 +878,15 @@ function refresh() {
     tracks.replaceChildren(...labels.map(([id, name]) => new Option(name, id)));
   }
   byId('player-name').disabled = !live();
+  showTrackInfo(current);
+  showLearn();
+  // Macros has its own arrows, which also reach groups.
+  const elsewhere = model.screen === 'Macros';
+  for (const step of [byId('previous-track'), byId('next-track')]) {
+    step.hidden = elsewhere;
+    step.disabled = elsewhere || !live() || !items.some(item => item.id !== current?.id) ||
+      Boolean(xySelection || ccSelection);
+  }
   tracks.value = current?.id ?? '';
   tracks.disabled = !live() || !items.length || Boolean(xySelection || ccSelection);
   byId('follow').checked = project?.follow === true;
@@ -678,6 +900,7 @@ function refresh() {
     tab.setAttribute('aria-pressed', String(tab.dataset.screen === model.screen));
   }
   updateTransport(project);
+  showSessionGrid();
   if (macroFullscreen.open && (!live() || model.screen !== 'Macros')) macroFullscreen.close();
   if (!live()) return;
 
@@ -706,6 +929,9 @@ function refresh() {
     }
     surface.replaceChildren();
     sceneSlots.clear();
+    if (!canControl() && ['Mixer', 'Macros', 'Scenes'].includes(view)) {
+      surface.append(node('p', 'NDMS lets this phone play notes only.', 'empty'));
+    }
     if (view === 'Mixer') buildMixer();
     else if (view === 'Scenes') buildScenes();
     else if (view === 'Macros') buildMacros();
@@ -762,6 +988,7 @@ function armPadRoll(pitch, roll) {
       stopPadRoll(pitch);
       return;
     }
+    buzz();
     const now = performance.now();
     roll.last = now - due < step / 2 ? due : now;
     armPadRoll(pitch, roll);
@@ -810,10 +1037,22 @@ function buildNotes(view, current) {
   const heading = node('div', undefined, 'section-bar');
   heading.append(node('h2', view));
   surface.append(heading);
+  if (current?.kind === 'audio') {
+    const empty = node('div', undefined, 'no-notes');
+    empty.append(node('strong', `${current.name} is an audio track`),
+      node('p', 'There is no instrument to play. Pick an instrument track, or use the transport to record.', 'empty'),
+      button('Choose another track', () => {
+        tracks.focus();
+        try { tracks.showPicker?.(); } catch { /* The focused list still opens with a tap. */ }
+      }));
+    surface.append(empty);
+    return;
+  }
   if (!midiTrack()) {
     surface.append(node('p', 'Select an instrument or drum track to play notes.', 'empty'));
     return;
   }
+  const hint = node('p', undefined, 'pads-hint');
   if (view === 'Pads') {
     heading.classList.add('pads-bar');
     const banks = node('div', undefined, 'pad-banks');
@@ -838,6 +1077,7 @@ function buildNotes(view, current) {
     const repeat = button('Repeat', () => {
       padRepeat = !padRepeat;
       repeat.setAttribute('aria-pressed', String(padRepeat));
+      hint.hidden = !padRepeat;
       if (!padRepeat) {
         for (const [pitch, roll] of padRolls) {
           if (roll.bend) send({ t: 'x', p: pitch, d: 0, v: 0 });
@@ -847,6 +1087,8 @@ function buildNotes(view, current) {
     });
     repeat.setAttribute('aria-pressed', String(padRepeat));
     heading.append(banks, full, repeat, rate);
+    hint.textContent = `Hold a pad and slide up or down for the rate${current.mpe ? ', sideways to bend' : ''}.`;
+    hint.hidden = !padRepeat;
   }
   const noteGrid = node('div', undefined, 'grid');
   const form = deviceForm();
@@ -885,6 +1127,7 @@ function buildNotes(view, current) {
     noteGrid.append(pad);
   }
   surface.append(noteGrid);
+  if (view === 'Pads') surface.append(hint);
 }
 
 function noteButton(label, className, pitches, velocity) {
@@ -1441,17 +1684,11 @@ function makeRange(label, minimum, maximum, message) {
     }
     return edit({ ...message, v, ph });
   };
-  if (macro) {
-    bindMacroDial(holder, input, sendPhase);
-  } else {
-    holder.append(input);
-    input.addEventListener('pointerdown', event => {
-      if (event.button !== 0 || !sendPhase(1)) return;
-      gestures.set(event.pointerId, { input, sendPhase });
-    });
-  }
+  if (macro) bindMacroDial(holder, input, sendPhase);
+  else bindFader(holder, input, sendPhase);
   input.addEventListener('input', () => {
     if (macro) drawDial(input);
+    else showFader(input);
     const gesture = [...gestures.values()].find(gesture => gesture.input === input);
     if (gesture?.blocked) {
       updateSurface();
@@ -1469,32 +1706,87 @@ function drawDial(input) {
 }
 
 // Keep the native range for focus, keyboards and assistive technology. Pointer
-// motion is relative, so touching the knob never jumps to an absolute position.
-function bindMacroDial(holder, input, sendPhase) {
-  const dial = node('span', undefined, 'macro-dial');
-  dial.append(input);
-  holder.append(dial);
-  dial.addEventListener('pointerdown', event => {
+// motion is relative, so touching the control never jumps to an absolute position.
+function bindDrag(handle, input, { sendPhase, begin, travel, show }) {
+  handle.append(input);
+  handle.addEventListener('pointerdown', event => {
     if (event.button !== 0) return;
     event.preventDefault();
-    if (gestures.size || !sendPhase(1)) return;
+    if (input.disabled || begin?.() || !sendPhase(1)) return;
     input.focus({ preventScroll: true });
-    if (event.isTrusted) dial.setPointerCapture(event.pointerId);
-    gestures.set(event.pointerId, { input, sendPhase, y: event.clientY, start: Number(input.value), last: -Infinity });
+    if (event.isTrusted) handle.setPointerCapture(event.pointerId);
+    gestures.set(event.pointerId, {
+      input, sendPhase, x: event.clientX, y: event.clientY, start: Number(input.value), last: -Infinity,
+    });
   });
-  dial.addEventListener('pointermove', event => {
+  handle.addEventListener('pointermove', event => {
     const drag = gestures.get(event.pointerId);
-    if (drag?.input !== input) return;
-    const value = drag.start + (drag.y - event.clientY) / 200;
-    input.value = Math.round(value * 10000) / 10000;
-    drawDial(input);
+    if (drag?.input !== input || drag.blocked) return;
+    input.value = Math.round((drag.start + travel(drag, event)) * 10000) / 10000;
+    show(input);
     const now = performance.now();
     if (now - drag.last >= 30) {
       drag.last = now;
       sendPhase(0);
     }
   });
-  dial.addEventListener('lostpointercapture', event => finishGesture(event.pointerId, true));
+  handle.addEventListener('lostpointercapture', event => finishGesture(event.pointerId, true));
+}
+
+function bindMacroDial(holder, input, sendPhase) {
+  const dial = node('span', undefined, 'macro-dial');
+  holder.append(dial);
+  bindDrag(dial, input, {
+    sendPhase, show: drawDial,
+    begin: () => gestures.size > 0,
+    travel: (drag, event) => (drag.y - event.clientY) / 200,
+  });
+}
+
+// A second tap within 300 ms resets the fader, as in Nota's Mixer.svelte.
+function bindFader(holder, input, sendPhase) {
+  const fader = node('span', undefined, 'fader');
+  const range = input.max - input.min;
+  let tapped = -Infinity;
+  const value = node('span', undefined, 'fader-value');
+  faderValues.set(input, value);
+  holder.append(fader, value);
+  bindDrag(fader, input, {
+    sendPhase, show: showFader,
+    begin() {
+      if ([...gestures.values()].some(gesture => gesture.input === input)) return true;
+      const now = performance.now();
+      const again = now - tapped < 300;
+      tapped = again ? -Infinity : now;
+      if (again) {
+        input.value = input.min < 0 ? 0 : 1;
+        showFader(input);
+        sendPhase(2);
+      }
+      return again;
+    },
+    travel: (drag, event) => (event.clientX - drag.x) / fader.getBoundingClientRect().width * range,
+  });
+}
+
+// Decibels and pan positions as Nota's fmt.ts writes them.
+function faderText(input) {
+  const value = Number(input.value);
+  if (input.min < 0) {
+    return Math.abs(value) < .01 ? 'C' : (value < 0 ? 'L' : 'R') + Math.round(Math.abs(value) * 50);
+  }
+  if (value < 1e-4) return '−∞';
+  const decibels = 20 * Math.log10(value);
+  if (Math.abs(decibels) < .05) return '0.0';
+  return (decibels > 0 ? '+' : '−') + Math.abs(decibels).toFixed(1);
+}
+
+function showFader(input) {
+  const text = faderText(input);
+  const line = faderValues.get(input);
+  if (line.textContent === text) return;
+  line.textContent = text;
+  input.setAttribute('aria-valuetext', input.min < 0 ? text : `${text} dB`);
 }
 
 function finishGesture(pointer, release) {
@@ -1593,48 +1885,62 @@ async function toggleTilt() {
   updateXy();
 }
 
+// Return takes the parameter home with the point, as Nota's XY.svelte. It stays one gesture.
+function glideHome({ home, axis }) {
+  const glide = { kind: 'return', home, axis, lastSend: performance.now() };
+  xyMotion = glide;
+  const step = () => {
+    if (xyMotion !== glide) return;
+    xyPoint = xyPoint.map((value, i) => value + (home[i] - value) * .2);
+    if (xyPoint.reduce((distance, value, i) => distance + Math.abs(home[i] - value), 0) < .003) {
+      finishXy(true);
+      return;
+    }
+    const now = performance.now();
+    if (now - glide.lastSend >= 30) {
+      glide.lastSend = now;
+      editXy(0, xyPoint, axis);
+    }
+    requestAnimationFrame(step);
+    updateXy();
+  };
+  requestAnimationFrame(step);
+}
+
 function finishXy(release, glide = false) {
   const motion = xyMotion;
   if (!motion) return;
   xyMotion = undefined;
+  if (motion.kind === 'return') {
+    if (release) editXy(2, motion.home, motion.axis);
+    xyPoint = motion.home;
+  }
   if (motion.kind === 'tilt') {
     motion.stop();
     if (release && motion.began) editXy(2, xyPoint, motion.axis, 'tilt');
   }
   if (motion.kind === 'drag' && release && !motion.waiting) {
-    const hold = xyHold || motion.axis !== 0;
-    editXy(2, hold ? xyPoint : motion.home, motion.axis);
-    if (!hold) {
-      if (glide) {
-        const animation = { kind: 'return', home: motion.home };
-        xyMotion = animation;
-        const step = () => {
-          if (xyMotion !== animation) return;
-          xyPoint = xyPoint.map((value, i) => value + (animation.home[i] - value) * .2);
-          if (xyPoint.reduce((distance, value, i) => distance + Math.abs(animation.home[i] - value), 0) < .003) {
-            xyPoint = animation.home;
-            xyMotion = undefined;
-          } else {
-            requestAnimationFrame(step);
-          }
-          updateXy();
-        };
-        requestAnimationFrame(step);
-      } else {
-        xyPoint = motion.home;
-      }
+    if (phone.xyHold || motion.axis !== 0) {
+      editXy(2, xyPoint, motion.axis);
+    } else if (glide) {
+      glideHome(motion);
+    } else {
+      editXy(2, motion.home, motion.axis);
+      xyPoint = motion.home;
     }
   }
   updateXy();
 }
 
 function startXy(event, point, axis) {
+  // A touch during the glide starts from the place the point was going to.
+  if (event.button === 0 && xyMotion?.kind === 'return') finishXy(true);
   const waiting = axis === 0 && Boolean(model.learn);
   if (event.button !== 0 || xyMotion?.kind === 'drag' || tiltActive() || point.some(value => !Number.isFinite(value)) ||
       (!waiting && !editXy(1, point, axis))) return false;
   xyMotion = {
     kind: 'drag', pointer: event.pointerId, axis, pad: axis === 0, waiting, x: event.clientX, y: event.clientY,
-    home: xyMotion?.kind === 'return' ? xyMotion.home : xyPoint, lastSend: performance.now(),
+    home: xyPoint, lastSend: performance.now(),
   };
   xyPoint = point;
   updateXy();
@@ -1719,7 +2025,7 @@ function buildXy() {
     });
     row.append(node('span', axisName), value, input);
     if (knob?.tilt) row.append(node('small', 'Tilt · ' + knob.tilt));
-    else if (!knob?.map && knob?.d) row.append(node('small', knob.d));
+    else if (knob) row.append(node('small', knob.map ? 'Mapped in NDMS' : knob.d ?? 'Not assigned'));
     panel.append(row);
   }
 
@@ -1727,7 +2033,8 @@ function buildXy() {
   for (const [label, hold] of [['Hold', true], ['Return', false]]) {
     const mode = button(label, () => {
       if (!canMoveXy() || xyMotion?.kind === 'drag' || tiltActive()) return;
-      xyHold = hold;
+      finishXy(true);
+      keepPhone({ xyHold: hold });
       updateXy();
     });
     mode.dataset.xyHold = String(hold);
@@ -1738,6 +2045,9 @@ function buildXy() {
   modes.append(tilt);
   const help = node('p', undefined, 'empty xy-help');
   panel.append(modes, help);
+  if (!window.isSecureContext) {
+    panel.append(node('p', 'Tilt needs a secure (HTTPS) page, which NDMS on a local network can’t offer yet.', 'empty'));
+  }
   layout.append(pad, panel);
   surface.append(layout);
 }
@@ -1768,7 +2078,7 @@ function updateXy() {
   for (const mode of surface.querySelectorAll('[data-xy-hold]')) {
     mode.disabled = !finger || xyMotion?.kind === 'drag';
     mode.setAttribute('aria-disabled', String(mode.disabled));
-    mode.setAttribute('aria-pressed', String(xyHold === (mode.dataset.xyHold === 'true')));
+    mode.setAttribute('aria-pressed', String(phone.xyHold === (mode.dataset.xyHold === 'true')));
   }
   const tilt = surface.querySelector('[data-xy-tilt]');
   if (tilt) {
@@ -1783,7 +2093,7 @@ function updateXy() {
     : model.learn ? 'Learn · ' + model.learn + ' · Move one axis to assign it.'
     : model.xy.auto ? 'Recording automation'
     : tiltActive() ? 'Tilt moves the point. Tap Tilt again to apply it.'
-    : xyHold ? 'The pad previews while you drag and applies the point on release.'
+    : phone.xyHold ? 'The pad previews while you drag and applies the point on release.'
     : 'The pad previews while you drag and returns to its starting point on release.';
 }
 
@@ -1818,6 +2128,7 @@ function syncFader(input, value, connection) {
     }
   }
   syncRange(input, value);
+  showFader(input);
 }
 
 function buildMixer() {
@@ -1947,6 +2258,11 @@ function toggleTrackGroup(id) {
   else model.openGroups.add(id);
   try { localStorage.setItem(openGroupsStorage, JSON.stringify([...model.openGroups])); } catch { /* Keep in memory. */ }
   refresh();
+}
+
+function showSessionGrid() {
+  const layout = scenesAcross() ? 'A scene per column, a track per row' : 'A scene per row, a track per column';
+  byId('session-grid-caption').textContent = model.sessionGrid === 'nota' ? `${layout}, as NDMS shows it` : layout;
 }
 
 function bindSessionGrid(select) {
@@ -2536,6 +2852,10 @@ function updateSurface(themeChanged = false) {
       if (text) control.setAttribute('aria-valuetext', text);
       else control.removeAttribute('aria-valuetext');
       control.closest('.macro-row').querySelector('output').textContent = text ?? '';
+      const automated = knob.a === true && !knob.map;
+      control.closest('.macro-row').toggleAttribute('data-automated', automated);
+      if (automated) control.setAttribute('aria-description', 'Automated');
+      else control.removeAttribute('aria-description');
     }
   }
 }
@@ -2551,8 +2871,14 @@ byId('pair-form').addEventListener('submit', event => {
     connect();
   }
 });
+byId('code').addEventListener('input', ({ target }) => {
+  const digits = target.value.replace(/\D/g, '').slice(0, 4);
+  if (target.value !== digits) target.value = digits;
+  if (digits.length === 4) byId('pair-form').requestSubmit();
+});
 byId('rejoin').addEventListener('click', connect);
 byId('leave').addEventListener('click', () => {
+  stopAwaitingHost();
   clearPresses(true);
   finishGestures(true);
   finishCc(true);
@@ -2579,6 +2905,8 @@ function selectTrack(id) {
     else awaitXySelection('you', id);
   }
 }
+byId('previous-track').addEventListener('click', () => stepTrack(-1));
+byId('next-track').addEventListener('click', () => stepTrack(1));
 tracks.addEventListener('change', () => selectTrack(Number(tracks.value)));
 byId('follow').addEventListener('change', event => {
   const on = event.target.checked;
@@ -2593,22 +2921,24 @@ for (const tab of document.querySelectorAll('#tabs button')) {
   tab.addEventListener('click', () => {
     if (!live()) return;
     model.screenPicked = true;
+    keepPhone({ screen: tab.dataset.screen });
+    openTransport(false);
     selectScreen(tab.dataset.screen);
   });
 }
 for (const control of document.querySelectorAll('[data-transport]')) {
   const t = control.dataset.transport;
   control.addEventListener('click', () => {
-    if (['rec', 'loop', 'met'].includes(t)) edit({ t, on: !model.transport?.[t] });
+    if (t === 'rec') record();
+    else if (['loop', 'met'].includes(t)) edit({ t, on: !model.transport?.[t] });
     else edit({ t: t === 'play' && model.transport?.play ? 'stop' : t });
   });
 }
-byId('tempo').addEventListener('click', event => {
-  const tools = byId('transport-tools');
-  tools.hidden = !tools.hidden;
-  event.currentTarget.setAttribute('aria-expanded', String(!tools.hidden));
-  taps = [];
-});
+byId('tempo').addEventListener('click', () => openTransport(byId('transport-tools').hidden));
+byId('count-in').addEventListener('click', stopCountIn);
+byId('about-link').addEventListener('click', () => toast(weak() ?
+  `Latency is ${model.rtt} ms. Move closer to the router or put the phone on 5 GHz Wi-Fi.` :
+  `Connected to ${model.host || 'NDMS'} over ${model.via}${model.rtt < 0 ? '' : ` · ${model.rtt} ms`}`));
 byId('tap-tempo').addEventListener('click', () => {
   if (!canControl()) return;
   const now = performance.now();
@@ -2699,10 +3029,48 @@ document.addEventListener('visibilitychange', () => {
 
 byId('player-name').addEventListener('change', event => {
   const input = event.currentTarget;
-  input.value = input.value.trim() || 'Phone';
+  input.value = input.value.trim() || guessName();
+  keepPhone({ name: input.value });
   send({ t: 'name', s: input.value });
 });
-remoteTheme.bind(byId('theme-mode'), () => updateSurface(true));
+for (const [id, choice] of [['haptics', 'haptics'], ['count-in-choice', 'countIn']]) {
+  const input = byId(id);
+  input.checked = phone[choice];
+  input.addEventListener('change', () => keepPhone({ [choice]: input.checked }));
+}
+
+// Safari on iPhone has no page full screen. A page opened from the Home Screen already has it.
+const filled = () => document.fullscreenElement ?? document.webkitFullscreenElement ?? null;
+async function toggleFullscreen() {
+  const root = document.documentElement;
+  try {
+    if (filled()) {
+      await (document.exitFullscreen ?? document.webkitExitFullscreen).call(document);
+      return;
+    }
+    if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
+      await (root.requestFullscreen ?? root.webkitRequestFullscreen).call(root, { navigationUI: 'hide' });
+      return;
+    }
+  } catch { /* Refused, as without the API. */ }
+  toast('This browser can’t hide its bars. Share → Add to Home Screen opens NDMS Remote full-screen.');
+}
+const fill = byId('fullscreen');
+fill.hidden = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches === true;
+fill.addEventListener('click', toggleFullscreen);
+for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+  document.addEventListener(type, () => {
+    fill.setAttribute('aria-pressed', String(Boolean(filled())));
+    fill.setAttribute('aria-label', filled() ? 'Exit full-screen page' : 'Full-screen page');
+  });
+}
+
+const showTheme = () => { byId('theme-caption').textContent = remoteTheme.wearing(); };
+remoteTheme.bind(byId('theme-mode'), () => {
+  showTheme();
+  updateSurface(true);
+});
+showTheme();
 bindSessionGrid(byId('session-grid'));
 
 const fragment = new URLSearchParams(location.hash.slice(1));

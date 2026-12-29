@@ -2,6 +2,8 @@
 // Device graph interactions follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::{EffectObserver, ParameterInfo};
 use ndms_session::{Command, Stamp, TrackId};
@@ -60,7 +62,16 @@ pub(crate) enum Request {
     ExportWave(&'static str, ndms_media::Audio),
     ExportWavePrepared(&'static str, PrepareWave),
     ExportMono(&'static str, u32, Vec<f32>),
+    /// An export read from an effect inside the target rack or Rhythm.
+    ExportChild(Box<Request>),
     DeviceAction(ndms_effects::DeviceAction),
+    /// A loop command for a Strata inside the target rack.
+    RackStrata {
+        target: ndms_session::StrataTarget,
+        rack: ndms_engine::RackAddress,
+        bypassed: bool,
+        action: ndms_effects::DeviceAction,
+    },
     MasterUtilityGain(ndms_effects::UtilityGain),
     LoadIr(Option<std::path::PathBuf>),
     LoadRackIr(
@@ -112,6 +123,8 @@ pub(super) enum View<'a> {
         Option<&'a ndms_effects::ChamberIrPreview>,
         preview::Audition,
     ),
+    /// The loop stored in the rack, if there is one.
+    RackStrata(Option<&'a Arc<[u8]>>, preview::Audition),
     Compact(bool),
     Xl(f32),
     /// A device inside another device, which has no track slot of its own.
@@ -153,7 +166,11 @@ pub(super) fn show(
         count
     };
     let audition = match view {
-        Some(View::Child(audition) | View::RackChamber(_, _, audition)) => audition,
+        Some(
+            View::Child(audition)
+            | View::RackChamber(_, _, audition)
+            | View::RackStrata(_, audition),
+        ) => audition,
         _ => preview::Audition::insert(session, card.id),
     };
     let mut panel = Panel {
@@ -174,7 +191,7 @@ pub(super) fn show(
     let modular_small = match view {
         Some(View::Compact(small)) => Some(small),
         Some(View::Xl(_)) => Some(false),
-        Some(View::RackChamber(..) | View::Child(_)) | None => None,
+        Some(View::RackChamber(..) | View::RackStrata(..) | View::Child(_)) | None => None,
     };
     let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
@@ -184,6 +201,8 @@ pub(super) fn show(
                     equalizer::show_as(ui, &mut panel, view.as_ref());
                 } else if let (20, Some(View::RackChamber(destination, ir, _))) = (kind, &view) {
                     chamber::rack(ui, &mut panel, destination.clone(), *ir, compact);
+                } else if let (15, Some(View::RackStrata(saved, _))) = (kind, &view) {
+                    strata::rack(ui, &mut panel, *saved, compact);
                 } else if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
                 } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {

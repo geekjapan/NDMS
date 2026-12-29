@@ -19,7 +19,7 @@ const KEY: Color32 = TRACKS[0];
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, controls: &Controls) {
     let synced = on(panel, 37);
-    let cursors = !synced && on(panel, 25);
+    let cursors = on(panel, 25);
     ui.horizontal_wrapped(|ui| {
         controls.toggle(ui, panel, 37, "Sync");
         if synced {
@@ -39,9 +39,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
     });
     ui.horizontal_wrapped(|ui| {
         controls.toggle(ui, panel, 21, "Afterglow");
-        if !synced {
-            controls.toggle(ui, panel, 25, "Cursors");
-        }
+        controls.toggle(ui, panel, 25, "Cursors");
         choices(ui, panel, controls, 41, &["Overlay", "Stacked"]);
         if cursors {
             controls.toggle(ui, panel, 28, "Snap to peaks");
@@ -49,14 +47,28 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
             controls.toggle(ui, panel, 39, "Key");
         }
     });
+    // The trigger keeps capturing while the graph shows beats, so the readings, Re-arm and
+    // Export stay as in LensDeviceBody.cs:355-383.
+    let capture = Capture::read(panel);
+    let mut positions = [26, 27].map(|index| panel.value(index) as f32);
     if synced {
         draw_synced(ui, panel, height);
     } else {
-        draw_triggered(ui, panel, id, cursors, height);
+        draw_triggered(
+            ui,
+            panel,
+            id,
+            cursors.then_some(&mut positions),
+            height,
+            capture.as_ref(),
+        );
     }
+    readings(ui, panel, capture.as_ref(), cursors.then_some(positions));
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!synced, |ui| {
-            controls.number(ui, panel, 15, ("Time/Div ms", "ms"), Log(0.02, 20.), 3);
+            timed(ui, |ui| {
+                controls.number(ui, panel, 15, ("Time/Div", "ms"), Log(0.02, 20.), 3);
+            });
         });
         controls.number(ui, panel, 16, ("Volt/Div", ""), Log(0.02, 2.), 2);
         ui.add_enabled_ui(!synced, |ui| {
@@ -65,9 +77,11 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
     });
     if cursors {
         let span = Linear(span_ms(panel), 0.);
-        ui.horizontal_wrapped(|ui| {
-            controls.number(ui, panel, 26, ("A pos ms", "ms"), span, 3);
-            controls.number(ui, panel, 27, ("B pos ms", "ms"), span, 3);
+        timed(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                controls.number(ui, panel, 26, ("A pos", "ms"), span, 3);
+                controls.number(ui, panel, 27, ("B pos", "ms"), span, 3);
+            });
         });
     } else {
         if let Some(track) = panel.key_owner() {
@@ -92,12 +106,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
         }
         ui.horizontal_wrapped(|ui| {
             controls.number(ui, panel, 40, ("Key gain dB", "db"), Linear(48., -24.), 1);
-            if !synced {
-                controls.number(ui, panel, 20, ("Holdoff ms", "ms"), Linear(200., 0.), 0);
-                controls.number(ui, panel, 22, ("Persist s", "s"), Log(0.05, 2.), 2);
-                controls.number(ui, panel, 23, ("Traces", ""), Linear(7., 1.), 0);
-                controls.number(ui, panel, 24, ("Bright %", "%"), PERCENT, 0);
-            }
+            controls.number(ui, panel, 20, ("Holdoff ms", "ms"), Linear(200., 0.), 0);
+            controls.number(ui, panel, 22, ("Persist s", "s"), Log(0.05, 2.), 2);
+            controls.number(ui, panel, 23, ("Traces", ""), Linear(7., 1.), 0);
+            controls.number(ui, panel, 24, ("Bright %", "%"), PERCENT, 0);
         });
     }
 }
@@ -107,6 +119,150 @@ type Snap = (ndms_session::Stamp, Pos2, Pos2, f32);
 
 fn span_ms(panel: &Panel<'_>) -> f64 {
     8. * 0.02 * 1000_f64.powf(panel.value(15))
+}
+
+/// A time in the unit that suits it (LensDeviceBody.cs Ms).
+fn time(ms: f64) -> String {
+    if ms >= 1000.0 {
+        format!("{:.2} s", ms / 1000.0)
+    } else if ms >= 1.0 {
+        format!("{ms:.2} ms")
+    } else {
+        format!("{:.0} µs", ms * 1000.0)
+    }
+}
+
+/// Shows the number fields inside as times. Typing still takes any time unit.
+fn timed(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|ms, _| time(ms));
+        show(ui);
+    });
+}
+
+/// At most this many decimals, as .NET's "0.##".
+fn trimmed(value: f64, decimals: usize) -> String {
+    let text = format!("{value:.decimals$}");
+    text.trim_end_matches('0').trim_end_matches('.').into()
+}
+
+/// "1 bar", "2 beats" or "1/4 beat" (LensViews.cs:479-486).
+fn span_name(beats: f64, beats_per_bar: f64) -> String {
+    let bars = beats / beats_per_bar;
+    if beats > beats_per_bar - 1e-6 && (bars - bars.round()).abs() < 1e-6 {
+        let plural = if bars.round() == 1.0 { "" } else { "s" };
+        format!("{bars:.0} bar{plural}")
+    } else if beats < 1.0 - 1e-6 {
+        format!("1/{:.0} beat", 1.0 / beats)
+    } else {
+        let plural = if (beats - 1.0).abs() < 1e-6 { "" } else { "s" };
+        format!("{} beat{plural}", trimmed(beats, 2))
+    }
+}
+
+/// The bar and beat of a song position, counted from one (LensViews.cs:489-497).
+fn bar_beat(beat: f64, beats_per_bar: f64) -> String {
+    let bar = (beat / beats_per_bar + 1e-9).floor();
+    let inside = beat - bar * beats_per_bar;
+    let inside = if (inside - inside.round()).abs() < 1e-6 {
+        inside.round()
+    } else {
+        inside
+    };
+    format!("{}.{}", bar + 1.0, trimmed(inside + 1.0, 2))
+}
+
+/// The last triggered window, which Lens keeps taking in both graph modes.
+struct Capture {
+    samples: Vec<f32>,
+    rate: f32,
+    trace: [f32; CURVE],
+}
+
+impl Capture {
+    fn read(panel: &Panel<'_>) -> Option<Self> {
+        let mut raw = vec![0.0; RAW_MAX];
+        let count = read(panel, 3, &mut raw);
+        raw.truncate(count);
+        let rate = *panel.scope.get(18)?;
+        let mut trace = [0.0; CURVE];
+        (panel.scope.len() >= 22
+            && raw.len() >= 2
+            && rate.is_finite()
+            && rate >= 1.0
+            && rate < u32::MAX as f32
+            && raw.iter().all(|sample| sample.is_finite())
+            && read(panel, 2, &mut trace) == CURVE
+            && trace.iter().all(|sample| sample.is_finite()))
+        .then_some(Self {
+            samples: raw,
+            rate,
+            trace,
+        })
+    }
+}
+
+fn readings(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    capture: Option<&Capture>,
+    cursors: Option<[f32; 2]>,
+) {
+    if let Some(capture) = capture {
+        let status = if panel.scope[19] >= 0.5 {
+            "Held"
+        } else if panel.scope[7] >= 0.5 {
+            "Triggered"
+        } else {
+            "Free-run"
+        };
+        ui.label(format!(
+            "{status} · {} · Vpp {:.3} · RMS {:.3}",
+            time(panel.scope[12].into()),
+            panel.scope[10],
+            panel.scope[11]
+        ));
+        if let Some([a, b]) = cursors {
+            let delta_ms = (b - a).abs() * span_ms(panel) as f32;
+            let hz = if delta_ms > 0.0 {
+                1000.0 / delta_ms
+            } else {
+                0.0
+            };
+            let delta_v = sample(&capture.trace, b) - sample(&capture.trace, a);
+            ui.label(format!(
+                "Δt {delta_ms:.3} ms · {hz:.1} Hz · ΔV {delta_v:+.3} · {}",
+                note(hz)
+            ));
+        }
+        let hz = panel.scope[9];
+        if hz > 0.0 {
+            ui.small(format!("Period {:.3} ms · {hz:.1} Hz", 1000.0 / hz));
+        }
+    }
+    if cursors.is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(panel.observer.is_some(), egui::Button::new("Re-arm"))
+            .clicked()
+        {
+            panel.device_action(0, 0, 0.0);
+        }
+        if ui
+            .add_enabled(capture.is_some(), egui::Button::new("Export WAV"))
+            .on_hover_text("Save the captured scope window")
+            .clicked()
+            && let Some(capture) = capture
+        {
+            panel.export_mono_wave(
+                "Nota Lens capture.wav",
+                capture.rate.round() as u32,
+                capture.samples.clone(),
+            );
+        }
+    });
 }
 
 #[derive(Clone, Default)]
@@ -178,7 +334,14 @@ fn scale(panel: &Panel<'_>) -> (f32, f32) {
     (volts, key_gain)
 }
 
-fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, height: f32) {
+fn draw_triggered(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    id: Id,
+    mut cursors: Option<&mut [f32; 2]>,
+    height: f32,
+    capture: Option<&Capture>,
+) {
     let Some(plot) = panel.plot(
         ui,
         height,
@@ -189,20 +352,6 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
     let rect = plot.rect.shrink(4.0);
     let painter = ui.painter().with_clip_rect(plot.rect);
     let (volts, key_gain) = scale(panel);
-    let mut raw = [0.0; RAW_MAX];
-    let count = read(panel, 3, &mut raw);
-    let rate = panel.scope.get(18).copied().unwrap_or_default();
-    let capture = raw.get(..count).filter(|samples| {
-        panel.scope.len() >= 22
-            && samples.len() >= 2
-            && rate.is_finite()
-            && rate >= 1.0
-            && rate < u32::MAX as f32
-            && samples.iter().all(|sample| sample.is_finite())
-    });
-    let mut trace = [0.; CURVE];
-    let capture = capture
-        .filter(|_| read(panel, 2, &mut trace) == CURVE && trace.iter().all(|p| p.is_finite()));
     let key = capture.is_some()
         && on(panel, 39)
         && panel.scope.get(20).is_some_and(|value| *value >= 0.5);
@@ -210,12 +359,14 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
     let main = lane(rect, stacked, false);
     let key_lane = lane(rect, stacked, true);
     let mut trigger = 2.0 * panel.value(19) as f32 - 1.0;
-    let mut a = panel.value(26) as f32;
-    let mut b = panel.value(27) as f32;
     if let Some(g) = plot.gesture {
-        let da = (g.start.x - x_at(rect, a)).abs();
-        let db = (g.start.x - x_at(rect, b)).abs();
-        if cursors && da.min(db) <= 6.0 {
+        let grabbed = cursors.as_deref_mut().and_then(|positions| {
+            let [a, b] = positions.map(|at| (g.start.x - x_at(rect, at)).abs());
+            (a.min(b) <= 6.0)
+                .then(|| usize::from(b < a))
+                .map(|at| (at, positions))
+        });
+        if let Some((cursor, positions)) = grabbed {
             let position = x_fraction(rect, g.at.x);
             // LensViews.cs:350-363 snaps as the pointer moves. The running trace, and a release
             // that does not move, leave the cursor on the peak it already holds.
@@ -227,7 +378,7 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
                 {
                     held
                 }
-                _ => capture.map_or(position, |_| snap(&trace, position)),
+                _ => capture.map_or(position, |capture| snap(&capture.trace, position)),
             };
             ui.data_mut(|data| {
                 if g.commit {
@@ -236,11 +387,7 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
                     data.insert_temp::<Snap>(peak, (panel.stamp, g.start, g.at, position));
                 }
             });
-            if da <= db {
-                a = panel.edit(g, 26, f64::from(position)) as f32;
-            } else {
-                b = panel.edit(g, 27, f64::from(position)) as f32;
-            }
+            positions[cursor] = panel.edit(g, 26 + cursor, f64::from(position)) as f32;
         } else if (g.start.y - voltage_y(main, trigger, volts)).abs() <= 8.0 {
             let next = 0.5 + 2.0 * volts * (main.center().y - g.at.y) / main.height();
             trigger = 2.0 * panel.edit(g, 19, f64::from(next)) as f32 - 1.0;
@@ -267,7 +414,7 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
         }
     }
 
-    let hz = if capture.is_some() {
+    if let Some(capture) = capture {
         let held = panel.scope[19] >= 0.5;
         let history = id.with("afterglow");
         if on(panel, 21) {
@@ -295,10 +442,13 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
             }
             if !held
                 && now >= state.next
-                && state.traces.front().is_none_or(|(_, old)| *old != trace)
+                && state
+                    .traces
+                    .front()
+                    .is_none_or(|(_, old)| *old != capture.trace)
             {
                 state.next = now + life / max as f64;
-                state.traces.push_front((now, trace));
+                state.traces.push_front((now, capture.trace));
             }
             state.traces.truncate(max);
             ui.data_mut(|data| data.insert_temp(history, state));
@@ -309,7 +459,7 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
         draw_trace(
             &painter,
             main,
-            &trace,
+            &capture.trace,
             volts,
             Stroke::new(1.0 + bright, INK),
         );
@@ -325,38 +475,9 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
                 );
             }
         }
-        let status = if held {
-            "Held"
-        } else if panel.scope[7] >= 0.5 {
-            "Triggered"
-        } else {
-            "Free-run"
-        };
-        ui.label(format!(
-            "{status} · {:.3} ms · Vpp {:.3} · RMS {:.3}",
-            panel.scope[12], panel.scope[10], panel.scope[11]
-        ));
-        if cursors {
-            let delta_ms = (b - a).abs() * span_ms(panel) as f32;
-            let hz = if delta_ms > 0.0 {
-                1000.0 / delta_ms
-            } else {
-                0.0
-            };
-            let delta_v = sample(&trace, b) - sample(&trace, a);
-            ui.label(format!(
-                "Δt {delta_ms:.3} ms · {hz:.1} Hz · ΔV {delta_v:+.3} · {}",
-                note(hz)
-            ));
-        }
-        panel.scope[9]
     } else {
         ui.data_mut(|data| data.remove::<Persistence>(id.with("afterglow")));
         message(&painter, rect, "Waiting for capture");
-        0.0
-    };
-    if hz > 0.0 {
-        ui.small(format!("Period {:.3} ms · {hz:.1} Hz", 1000.0 / hz));
     }
     painter.hline(
         rect.x_range(),
@@ -364,8 +485,9 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
         Stroke::new(1.0, MUTED),
     );
     painter.vline(x_at(rect, 0.25), rect.y_range(), Stroke::new(1.0, LINE));
-    if cursors {
-        for (at, name) in [(a, "A"), (b, "B")] {
+    axis(&painter, rect, "0", &time(span_ms(panel)));
+    if let Some(positions) = cursors {
+        for (&mut at, name) in positions.iter_mut().zip(["A", "B"]) {
             let x = x_at(rect, at);
             mark(&painter, rect, x);
             let label_x = (x + 3.0).min(rect.right() - 8.0);
@@ -376,27 +498,18 @@ fn draw_triggered(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, cursors: bool, hei
                 name,
             );
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(panel.observer.is_some(), egui::Button::new("Re-arm"))
-                .clicked()
-            {
-                panel.device_action(0, 0, 0.0);
-            }
-            if ui
-                .add_enabled(capture.is_some(), egui::Button::new("Export WAV"))
-                .on_hover_text("Save the captured scope window")
-                .clicked()
-                && let Some(samples) = capture
-            {
-                panel.export_mono_wave(
-                    "Nota Lens capture.wav",
-                    rate.round() as u32,
-                    samples.to_vec(),
-                );
-            }
-        });
     }
+}
+
+/// The ends of the time axis, in the lower corners.
+fn axis(painter: &Painter, rect: Rect, left: &str, right: &str) {
+    text(painter, rect.left_bottom(), egui::Align2::LEFT_BOTTOM, left);
+    text(
+        painter,
+        rect.right_bottom(),
+        egui::Align2::RIGHT_BOTTOM,
+        right,
+    );
 }
 
 fn draw_synced(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
@@ -427,16 +540,23 @@ fn draw_synced(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
     let (volts, key_gain) = scale(panel);
     let main = lane(rect, stacked, false);
     let key_lane = lane(rect, stacked, true);
-    for beat in 0..=(span.ceil() as usize).min(128) {
-        let offset = beat as f32 - start.fract();
-        if (0.0..=1.0).contains(&(offset / span)) {
-            let strong = (start.floor() + beat as f32).rem_euclid(beats_per_bar) < 0.001;
-            painter.vline(
-                x_at(rect, offset / span),
-                rect.y_range(),
-                Stroke::new(1.0, if strong { MUTED } else { GRID }),
-            );
-        }
+    let synced = mode >= 0.5;
+    let [beats, per_bar, first] = [span, beats_per_bar, start].map(f64::from);
+    // Beats, or quarters of a span of one beat or less (LensViews.cs:510-524).
+    let step = if beats <= 1.0 + 1e-6 {
+        beats / 4.0
+    } else {
+        1.0
+    };
+    let lines = (beats / step).round();
+    for line in 1..lines as usize {
+        let at = (first + line as f64 * step) / per_bar;
+        let strong = synced && (at - at.round()).abs() < 1e-6;
+        painter.vline(
+            x_at(rect, line as f32 / lines as f32),
+            rect.y_range(),
+            Stroke::new(1.0, if strong { MUTED } else { GRID }),
+        );
     }
     for (i, column) in data
         .chunks_exact(5)
@@ -459,11 +579,57 @@ fn draw_synced(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
             );
         }
     }
-    if mode >= 0.5 {
+    let name = span_name(beats, per_bar);
+    if synced {
         mark(&painter, rect, x_at(rect, playhead.clamp(0.0, 1.0)));
+        let ends = [first, first + beats].map(|beat| bar_beat(beat, per_bar));
+        axis(&painter, rect, &ends[0], &ends[1]);
+    } else {
+        axis(&painter, rect, &format!("−{name}"), "now");
     }
     ui.label(format!(
-        "{span} beats · {bpm:.1} BPM{}",
-        if mode >= 0.5 { "" } else { " · Stopped" }
+        "{name} · {} BPM{}",
+        trimmed(bpm.into(), 1),
+        if synced { "" } else { " · Stopped" }
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_and_beat_labels_choose_the_pinned_unit() {
+        // LensDeviceBody.cs Ms and LensViews.cs:479-497, 606.
+        for (ms, label) in [
+            (0.02, "20 µs"),
+            (0.16, "160 µs"),
+            (1.0, "1.00 ms"),
+            (20.0, "20.00 ms"),
+            (1250.0, "1.25 s"),
+        ] {
+            assert_eq!(time(ms), label);
+        }
+        for (beats, per_bar, label) in [
+            (0.25, 4.0, "1/4 beat"),
+            (0.5, 4.0, "1/2 beat"),
+            (1.0, 4.0, "1 beat"),
+            (2.0, 4.0, "2 beats"),
+            (4.0, 4.0, "1 bar"),
+            (16.0, 4.0, "4 bars"),
+            (3.0, 3.0, "1 bar"),
+            (7.0, 3.5, "2 bars"),
+            (2.0, 1.5, "2 beats"),
+        ] {
+            assert_eq!(span_name(beats, per_bar), label, "{beats} in {per_bar}");
+        }
+        for (beat, label) in [
+            (0.0, "1.1"),
+            (18.0, "5.3"),
+            (2.25, "1.3.25"),
+            (7.5, "2.4.5"),
+        ] {
+            assert_eq!(bar_beat(beat, 4.0), label);
+        }
+    }
 }

@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
 
+use super::accent::AccentShades;
 use super::track_palette::{RETURN_A, RETURN_B, SHADE_DOWN, SHADE_UP};
 use super::{
     AMBER, AMBER_WELL, BASE, CANVAS, CONTROL, DANGER, GREEN, GRID, INK, LINE, MUTED, PANEL,
@@ -114,16 +115,16 @@ impl Accent {
         (Self::Pink, "Pink"),
     ];
 
-    pub(super) fn override_color(self, custom: [u8; 3]) -> Option<Color32> {
+    /// The chroma and hue of a preset (Accent.cs:40-49). Its lightness is the theme's.
+    pub(super) fn chroma_and_hue(self) -> Option<[f64; 2]> {
         Some(match self {
-            Self::Orange => return None,
-            Self::Lime => rgb(0x9EC052),
-            Self::Aqua => rgb(0x39BBAA),
-            Self::Sky => rgb(0x43A8DE),
-            Self::Violet => rgb(0xA98DF5),
-            Self::Magenta => rgb(0xD676CD),
-            Self::Pink => rgb(0xE778A4),
-            Self::Custom => Color32::from_rgb(custom[0], custom[1], custom[2]),
+            Self::Orange | Self::Custom => return None,
+            Self::Lime => [0.15, 125.],
+            Self::Aqua => [0.12, 185.],
+            Self::Sky => [0.13, 224.],
+            Self::Violet => [0.15, 295.],
+            Self::Magenta => [0.16, 330.],
+            Self::Pink => [0.15, 355.],
         })
     }
 }
@@ -227,10 +228,17 @@ thread_local! {
     static TEXT_STEP: Cell<i8> = const { Cell::new(0) };
     static WAVEFORM_STYLE: Cell<WaveformStyle> = const { Cell::new(WaveformStyle::Smooth) };
     static SOLID_CLIPS: Cell<bool> = const { Cell::new(false) };
+    static CHOSEN_ACCENT: Cell<(Accent, [u8; 3])> = const { Cell::new((Accent::Orange, [0; 3])) };
 }
 
 pub(super) fn color(stock: Color32) -> Option<Color32> {
     COLORS.with_borrow(|map| map.get(&stock.to_array()).copied())
+}
+
+/// How a theme file wears the accent that the settings hold. None when it keeps its own.
+pub(super) fn accent_on(colors: &serde_json::Value) -> Option<AccentShades> {
+    let (accent, custom) = CHOSEN_ACCENT.get();
+    AccentShades::worn(colors, accent, custom)
 }
 
 pub(super) fn text_step() -> f32 {
@@ -261,7 +269,13 @@ pub(crate) fn waveform_style() -> WaveformStyle {
     WAVEFORM_STYLE.get()
 }
 
-pub(super) fn wear(look: bool, appearance: Appearance, palette: Option<Palette>) {
+pub(super) fn wear(
+    look: bool,
+    appearance: Appearance,
+    palette: Option<Palette>,
+    worn: Option<AccentShades>,
+) {
+    CHOSEN_ACCENT.set((appearance.accent, appearance.custom_accent));
     TEXT_STEP.set(appearance.text_step);
     SOLID_CLIPS.set(appearance.solid_clips(look));
     WAVEFORM_STYLE.set(appearance.waveform_style);
@@ -289,15 +303,9 @@ pub(super) fn wear(look: bool, appearance: Appearance, palette: Option<Palette>)
                 colors.insert(stock.to_array(), rgb(shade));
             }
         }
-        if let Some(accent) = appearance.accent.override_color(appearance.custom_accent) {
-            let panel = colors
-                .get(&PANEL.to_array())
-                .copied()
-                .unwrap_or_else(|| super::surface(PANEL, look));
-            let accent = readable_accent(accent, panel);
-            let soft = super::mix(panel, accent, 0.20);
-            colors.insert(AMBER.to_array(), accent);
-            colors.insert(AMBER_WELL.to_array(), soft);
+        if let Some(worn) = worn {
+            colors.insert(AMBER.to_array(), worn.accent);
+            colors.insert(AMBER_WELL.to_array(), worn.soft);
         }
     });
 }
@@ -308,24 +316,6 @@ pub(crate) fn contrast_ink(background: Color32) -> Color32 {
     } else {
         Color32::WHITE
     }
-}
-
-pub(super) fn readable_accent(accent: Color32, panel: Color32) -> Color32 {
-    let panel = luminance(panel);
-    let toward = if panel > 0.179 {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    };
-    for step in 0..20 {
-        let candidate = super::mix(accent, toward, step as f32 / 20.0);
-        let candidate_luminance = luminance(candidate);
-        if (panel.max(candidate_luminance) + 0.05) / (panel.min(candidate_luminance) + 0.05) >= 3.0
-        {
-            return candidate;
-        }
-    }
-    toward
 }
 
 fn luminance(color: Color32) -> f32 {
@@ -342,46 +332,6 @@ fn linear(color: [u8; 3]) -> [f32; 3] {
             ((channel + 0.055) / 1.055).powf(2.4)
         }
     })
-}
-
-fn lab_ab([r, g, b]: [f32; 3]) -> [f32; 2] {
-    let convert = |t: f32| {
-        if t > 0.008856 {
-            t.cbrt()
-        } else {
-            7.787 * t + 16.0 / 116.0
-        }
-    };
-    let x = convert((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047);
-    let y = convert(0.2126 * r + 0.7152 * g + 0.0722 * b);
-    let z = convert((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883);
-    [500.0 * (x - y), 200.0 * (y - z)]
-}
-
-// Nota checks against the state colors even when shifting accent lightness.
-pub(crate) fn invalid_custom_accent(color: [u8; 3]) -> Option<&'static str> {
-    let rgb = linear(color);
-    let [r, g, b] = rgb;
-    let l = (0.41222147 * r + 0.53633255 * g + 0.05144599 * b).cbrt();
-    let m = (0.2119035 * r + 0.6806995 * g + 0.10739696 * b).cbrt();
-    let s = (0.08830246 * r + 0.28171885 * g + 0.6299787 * b).cbrt();
-    let a = 1.9779985 * l - 2.4285922 * m + 0.4505937 * s;
-    let b = 0.025904037 * l + 0.78277177 * m - 0.80867577 * s;
-    if a.hypot(b) < 0.05 {
-        return Some("Choose a colour with more saturation.");
-    }
-    let [a, b] = lab_ab(rgb);
-    for state in STATES {
-        let [sa, sb] = lab_ab(linear([
-            (state >> 16) as u8,
-            (state >> 8) as u8,
-            state as u8,
-        ]));
-        if (a - sa).hypot(b - sb) < 15.0 {
-            return Some("This colour is too close to a record, mute, solo or meter colour.");
-        }
-    }
-    None
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -433,9 +383,4 @@ const EMBER_PAPER_CLASSIC: [u32; 26] = [
     0xDCD6C5, 0xE6E1D3, 0xE4DFD1, 0xEAE5D7, 0xF8F5EC, 0xE7E1D0, 0xBDB5A0, 0xDED8C8, 0x241F17,
     0x625B50, 0x7E786C, 0xF2E4C4, 0xAD7716, 0x837010, 0xB13E33, 0x2C7A3E, 0x3E6288, 0x328140,
     0x306F53, 0x256464, 0x317187, 0x985127, 0x4B4082, 0x7F3450, 0x6C752C, 0x598C69,
-];
-
-const STATES: [u32; 17] = [
-    0x22692B, 0x2C7A3E, 0x3E6288, 0x3F78B8, 0x58B368, 0x6A9FD8, 0x6CC673, 0x6D8FB5, 0x7A4F00,
-    0x837010, 0xB3262C, 0xB54A32, 0xBE563E, 0xD9C34C, 0xE0A030, 0xF06A6E, 0xF2B53C,
 ];

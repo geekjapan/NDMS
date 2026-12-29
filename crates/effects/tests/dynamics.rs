@@ -402,7 +402,8 @@ fn legacy_parameter_prefix_clamps_and_binary_payload_returns_error() {
             assert_eq!(bounded, clamped, "kind {kind}");
             assert!(bounded.iter().flatten().all(|sample| sample.is_finite()));
             let payload = json!({"builtinKind":kind,"state":"state.bin"});
-            assert!(Effect::prepare_with_state(&payload, Some(&[1]), rate, 127).is_err());
+            // These effects read no state. Nota drops it without a check (Device.h:92-93).
+            assert!(Effect::prepare_with_state(&payload, Some(&[1]), rate, 127).is_ok());
         }
     }
 }
@@ -427,7 +428,8 @@ fn dynamic_eq_accepts_saved_band_annotations() {
     render(&mut plain, &mut b, None, 128);
     assert_eq!(a, b);
     let malformed = &annotations[..annotations.len() - 1];
-    assert!(Effect::prepare_with_state(&device, Some(malformed), 48000, 128).is_err());
+    // Nota keeps the bands before the damage and plays (SlotAnnotationState.h:89-111).
+    assert!(Effect::prepare_with_state(&device, Some(malformed), 48000, 128).is_ok());
 }
 
 #[test]

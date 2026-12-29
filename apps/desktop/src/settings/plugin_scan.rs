@@ -31,7 +31,7 @@ const FORMATS: [BinaryFormat; FORMAT_COUNT] = [
     BinaryFormat::Au,
 ];
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Paths {
     vst3: Option<Vec<PathBuf>>,
@@ -314,7 +314,18 @@ impl Editor {
         roots: impl FnOnce() -> Roots,
         lang: Language,
     ) {
-        self.catalog.poll(ui, store, roots, lang, self.rescan);
+        self.refresh_history(ui.ctx(), store, roots);
+        self.catalog.show(ui, store, lang);
+    }
+
+    /// Checks the saved scans against their files without drawing anything.
+    pub(super) fn refresh_history(
+        &mut self,
+        ctx: &egui::Context,
+        store: &Arc<Store>,
+        roots: impl FnOnce() -> Roots,
+    ) {
+        self.catalog.poll(ctx, store, roots, self.rescan);
     }
 
     pub(super) fn ready(&self) -> bool {

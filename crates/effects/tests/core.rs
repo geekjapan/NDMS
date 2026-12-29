@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_effects::{
-    Effect, Frame, ParameterInfo, ProcessContext, Sidechain, builtin_accepts_sidechain, builtin_id,
-    builtin_is_supported, builtin_parameter_mappable, builtin_parameters,
+    Effect, EqAnnotations, Frame, ParameterInfo, ProcessContext, Sidechain,
+    builtin_accepts_sidechain, builtin_id, builtin_is_supported, builtin_parameter_mappable,
+    builtin_parameters,
 };
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -157,11 +158,13 @@ fn native_metadata_and_manifest_errors() {
         json!({"builtinKind": "utility"}),
         json!({"builtinKind": 4, "params": [1e90]}),
         json!({"builtinKind": 4, "bypassed": 1}),
-        json!({"builtinKind": 4, "state": "plugin-states/utility.bin"}),
         json!({"builtinKind": 999}),
     ] {
         assert!(Effect::prepare(&invalid, 48_000, 128).is_err());
     }
+    // Utility reads no state. Nota drops it without a check (Device.h:92-93).
+    let stated = json!({"builtinKind": 4, "state": "plugin-states/utility.bin"});
+    assert!(Effect::prepare(&stated, 48_000, 128).is_ok());
     let mut effect =
         Effect::prepare(&json!({"builtinKind": -1, "bypassed": true}), 48_000, 128).unwrap();
     let mut audio = [[0.13, -0.27]; 16];
@@ -576,7 +579,12 @@ fn eq_resolves_only_valid_annotation_data() {
     let effect = Effect::prepare_with_state(&device, Some(&bytes), 48_000, 128).unwrap();
     assert_eq!(effect.save_state().as_deref(), Some(bytes.as_slice()));
     bytes.pop();
-    assert!(Effect::prepare_with_state(&device, Some(&bytes), 48_000, 128).is_err());
+    // Nota keeps the bands before the damage and plays (SlotAnnotationState.h:89-111).
+    let damaged = Effect::prepare_with_state(&device, Some(&bytes), 48_000, 128).unwrap();
+    assert_eq!(damaged.save_state().as_deref(), Some(bytes.as_slice()));
+    assert!(EqAnnotations::parse(Some(&bytes)).is_err());
+    assert_eq!(EqAnnotations::readable(Some(&bytes)).labels()[0], "abc");
+    assert_eq!(EqAnnotations::readable(Some(b"EQ")).labels(), [""; 8]);
 }
 
 #[test]

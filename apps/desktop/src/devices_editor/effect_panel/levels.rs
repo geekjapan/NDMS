@@ -397,6 +397,16 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], small: bool)
         readout(scope, 4, "LUFS"),
         readout(scope, 5, "LUFS")
     ));
+    let window = if scope.get(23).is_some_and(|peak| *peak > -119.0) {
+        format!(
+            "in {} → out {}",
+            readout(scope, 23, "dBFS"),
+            readout(scope, 24, "dBFS")
+        )
+    } else {
+        "no signal".into()
+    };
+    ui.label(format!("Window 4 s · {window}"));
     if let Some(over) = scope.get(13) {
         ui.weak(format!("Over ceiling {:.1}% · last 4 s", over * 100.0));
     }

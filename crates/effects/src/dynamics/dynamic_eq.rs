@@ -772,6 +772,12 @@ impl Processor for DynamicEq {
         Some(17)
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        let previous = crate::swap_meter(self, previous, |effect| &mut effect.meter);
+        // The meter also needs the controls that automation has moved since.
+        previous.map(Self::enable_scope_sampling).is_some()
+    }
+
     fn enable_scope_sampling(&mut self) {
         let latency = self.latency_frames();
         let meter = self
