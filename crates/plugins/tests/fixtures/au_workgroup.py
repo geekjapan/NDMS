@@ -27,7 +27,10 @@ with (root / "events").open("a", encoding="utf-8") as events:
                 "sample_rate": args["sample_rate"], "latency_frames": 17,
                 "parameter_timing": "block_start", "parameters": [],
             }}
+            if not (root / "legacy").exists():
+                reply["data"]["supports_au_workgroup"] = True
         elif op == "set_audio_workgroup":
+            assert not (root / "legacy").exists()
             uid = args["device_uid"]
             assert list(args) == ["device_uid"]
             print(uid or "detach", file=events, flush=True)

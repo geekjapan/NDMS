@@ -71,6 +71,27 @@ impl Fixture {
 }
 
 #[test]
+fn legacy_v3_keeps_rendering_without_workgroup_requests() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.path().join("legacy"), []).unwrap();
+    fs::write(fixture.0.path().join("trace"), []).unwrap();
+    let (control, mut effect) = fixture.ready();
+    let mut hosts = AudioUnitWorkgroups::default();
+    hosts.replace(effect.take_audio_unit().into_iter().collect());
+    let mut observe = hosts.observer();
+    observe(Some("device-a"));
+    let input = [[0.25, -0.5]; BLOCK_FRAMES];
+    effect.submit_block(&input);
+    observe(Some("device-b"));
+    effect.submit_block(&input);
+    effect.wait_for_pending_wet(Instant::now() + WAIT).unwrap();
+    assert_eq!(effect.take_previous_wet(), Some(input));
+    observe(None);
+    drop(control);
+    assert_eq!(fixture.events(), "render\nrender\nclose\n");
+}
+
+#[test]
 fn output_scopes_uid_to_its_own_live_workers_and_waits_for_removal() {
     let first = Fixture::new();
     let next = Fixture::new();
