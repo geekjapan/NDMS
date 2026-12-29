@@ -1080,7 +1080,7 @@ fn interpolate_source(a: WarpMarker, b: WarpMarker, beat: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2};
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2};
     use ndms_project::ProjectDocument;
     use ndms_session::{ClipKind, ProjectSession};
     use serde_json::json;
