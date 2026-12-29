@@ -42,3 +42,91 @@ fn nested_midi_cv_target_keeps_the_song_audible() {
         assert!(peak > 0.0);
     }
 }
+
+#[test]
+fn audio_removal_follows_parameter_sources_and_destinations_across_tracks() {
+    use crate::devices::{nota_track_add_builtin_device, nota_track_remove_device};
+
+    let e = nota_engine_create();
+    let track = crate::nota_engine_add_audio_track(e);
+    let master = MASTER_TRACK_ID;
+    assert_eq!(nota_track_add_builtin_device(e, track, 1), 0);
+    assert_eq!(nota_track_add_builtin_device(e, track, 0), 1);
+    assert_eq!(nota_track_add_builtin_device(e, master, 4), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    let other = nota_track_add_modulator(e, master, 0);
+    assert_eq!(nota_track_add_cv_link(e, track, lfo, 1, 2), 0);
+    assert_eq!(
+        nota_track_add_cv_link_from_param(e, track, 1, 2, master, 0, 0),
+        1
+    );
+    assert_eq!(nota_track_add_cv_link_to(e, master, other, track, 1, 2), 0);
+    assert_eq!(nota_track_add_cv_link(e, master, other, 0, 1), 1);
+    let id = nota_routing_cv_id(e, master, 0);
+    assert_ne!(id, 0);
+    assert_eq!(nota_track_remove_device(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_device(e, track, 0), 0);
+    assert_eq!(nota_track_cv_link_source_device(e, track, 1), 0);
+    assert_eq!(nota_track_cv_link_device(e, master, 0), 0);
+    assert_eq!(nota_routing_cv_id(e, master, 0), id);
+    assert_eq!(nota_track_remove_device(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    assert_eq!(nota_track_cv_link_count(e, master), 1);
+    assert_eq!(nota_track_cv_link_param(e, master, 0), 1);
+    assert_eq!(crate::history::nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(nota_routing_cv_id(e, master, 0), id);
+    assert_eq!(crate::history::nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn midi_reorder_follows_the_host_and_leaves_instrument_rack_links_alone() {
+    use crate::{
+        devices::midi::{
+            nota_track_add_midi_effect, nota_track_move_midi_effect, nota_track_remove_midi_effect,
+        },
+        history::{nota_engine_redo, nota_engine_undo},
+        midi_rack::nota_midirack_chain_device_add,
+    };
+    let e = nota_engine_create();
+    let owner = crate::nota_engine_add_audio_track(e);
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 0), 0);
+    assert_eq!(nota_rack_chain_midi_add(e, track, 0, 1), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 2), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 6), 1);
+    assert_eq!(nota_midirack_chain_device_add(e, track, 1, 0, 1), 0);
+    let lfo = nota_track_add_modulator(e, owner, 0);
+    assert_eq!(
+        nota_track_add_cv_link_to_target(e, owner, lfo, 2, track, 0, 2),
+        0
+    );
+    for (index, host) in [(1, -1001), (2, -1)] {
+        assert_eq!(
+            nota_track_add_nested_cv_link(
+                e, owner, 0, lfo, -1, -1, -1, -1, 2, track, host, 0, -1000, 0
+            ),
+            index
+        );
+    }
+    let routes = || [0, 1, 2].map(|index| nota_track_cv_link_device(e, owner, index));
+    let ids = || [0, 1, 2].map(|index| nota_routing_cv_id(e, owner, index));
+    let original = ids();
+    assert!(original.iter().all(|id| *id != 0));
+    assert_eq!(nota_track_move_midi_effect(e, track, 1, 0), NotaResult::Ok);
+    assert_eq!(routes(), [1, -1000, -1]);
+    assert_eq!(ids(), original);
+    assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(routes(), [0, -1001, -1]);
+    assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(routes(), [1, -1000, -1]);
+    assert_eq!(nota_track_remove_midi_effect(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, owner), 2);
+    assert_eq!(ids(), [original[0], original[2], 0]);
+    assert_eq!(nota_track_cv_link_device(e, owner, 0), 0);
+    assert_eq!(nota_track_remove_midi_effect(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, owner), 1);
+    assert_eq!(nota_routing_cv_id(e, owner, 0), original[2]);
+    nota_engine_destroy(e);
+}
