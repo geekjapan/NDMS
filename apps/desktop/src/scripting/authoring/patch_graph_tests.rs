@@ -1119,3 +1119,92 @@ fn f2310_picker_filters_library_and_project_names_without_changing_edit_targets(
     assert!(app.sees("Patch graph"));
     assert_eq!(app.session.stamp(), before);
 }
+
+impl Headless {
+    fn wait_for(&mut self, text: &str) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            self.panel.poll(&mut self.session, &self.ctx);
+            if self.panel.pending.is_none() && self.sees(text) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < limit,
+                "missing {text}: {:?}",
+                self.panel.feedback.as_ref().and_then(|r| r.as_ref().err())
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2310_check_save_continue_and_run_keep_the_exact_owner_review() {
+    let mut app = Headless::new();
+    let empty = app.session.stamp();
+    app.click("New script or tool");
+    let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+    asset.name = "Owner".into();
+    asset.source = "// title\r\nconst = 2;".into();
+    app.click("Check syntax");
+    app.wait_for("line 2");
+    assert_eq!(app.panel.draft.as_ref().unwrap().error_line, Some(2));
+    let source = "// title\r\nlog('requested');\r\nnota.set_tempo({bpm:142});";
+    app.panel.draft.as_mut().unwrap().asset.source = source.into();
+    app.click("Check syntax");
+    app.wait_for("Syntax checked");
+    assert_eq!(app.session.stamp(), empty);
+    assert!(app.panel.review.is_none());
+    app.click("Save and continue");
+    assert!(app.sees("JavaScript source"));
+    let first = app.session.stamp();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    app.click("Save and continue");
+    assert_eq!(app.session.stamp(), first);
+    assert!(app.panel.pending.is_none());
+    assert!(app.panel.review.as_ref().unwrap().approval.is_none());
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    assert_eq!(app.session.stamp(), first);
+    app.click("Run script");
+    app.wait_for("requested");
+    assert_eq!(app.session.playback_tempo().unwrap().bpm_at(0.), 142.);
+    let approved = app.panel.review.as_ref().unwrap();
+    let fingerprint = approved.bundle.fingerprint();
+    let host = approved.approval.clone().unwrap();
+    assert!(host.is_approved(fingerprint));
+    app.type_into("JavaScript source", "// changed\n");
+    assert!(!app.sees("Run script"));
+    assert!(!host.is_approved(fingerprint));
+    app.click("Save and continue");
+    let saved = review_session_script(&app.session, 0).unwrap();
+    assert_ne!(saved.source(), source);
+    assert!(app.panel.review.as_ref().unwrap().approval.is_none());
+    app.click("Cancel");
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(app.session.playback_tempo().unwrap().bpm_at(0.), 120.);
+    app.session.redo(app.session.stamp()).unwrap();
+    app.session.redo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        saved.source()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Owner.nota");
+    ndms_storage::save_as(app.session.document(), &path).unwrap();
+    let restored = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        review_session_script(&restored, 0).unwrap().source(),
+        saved.source()
+    );
+    assert_eq!(restored.playback_tempo().unwrap().bpm_at(0.), 142.);
+}

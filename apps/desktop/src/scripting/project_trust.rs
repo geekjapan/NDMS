@@ -270,7 +270,7 @@ impl ScriptPanel {
             return Err(error);
         }
         let count = bundles.len();
-        let result = spawn_approval_check(ctx, move || verify_worker(count))?;
+        let result = spawn_check(ctx, move || verify_worker(count))?;
         self.project_trust.view = Some(View::Checking {
             stamp,
             bundles,

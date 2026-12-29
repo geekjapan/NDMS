@@ -160,6 +160,7 @@ enum Intent {
     DiscardMcpDraft,
     DiscardDraft,
     SaveDraft,
+    ContinueDraft,
     RemoveDraft,
     Review(usize),
     ReviewLibrary(library::Entry),
@@ -754,16 +755,16 @@ pub(crate) fn installed_worker() -> Result<PathBuf, String> {
     Ok(executable)
 }
 
-fn spawn_approval_check<T: Send + 'static>(
+fn spawn_check<T: Send + 'static>(
     ctx: &Context,
-    verify_worker: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<mpsc::Receiver<Result<T, String>>, String> {
+    check: impl FnOnce() -> T + Send + 'static,
+) -> Result<mpsc::Receiver<T>, String> {
     let (sender, result) = mpsc::channel();
     let wake = ctx.clone();
     std::thread::Builder::new()
-        .name("ndms-script-approval".into())
+        .name("ndms-script-check".into())
         .spawn(move || {
-            let _ = sender.send(verify_worker());
+            let _ = sender.send(check());
             wake.request_repaint();
         })
         .map_err(|error| error.to_string())?;
@@ -1589,13 +1590,22 @@ impl ScriptPanel {
                 match key {
                     egui::Key::S if self.draft.is_some() => {
                         if !repeat {
-                            intent = Some(Intent::SaveDraft);
+                            intent = Some(if self.has_manual_editor() {
+                                Intent::ContinueDraft
+                            } else {
+                                Intent::SaveDraft
+                            });
                         }
                     }
-                    egui::Key::Enter if self.draft.is_none() => {
+                    egui::Key::Enter if self.draft.is_none() || self.has_manual_editor() => {
                         if !repeat {
                             if self.pending.as_ref().is_some_and(Pending::can_stop_script) {
                                 intent = Some(Intent::Cancel);
+                            } else if !self.busy()
+                                && self.has_manual_editor()
+                                && !self.reviewing_editor()
+                            {
+                                intent = Some(Intent::ContinueDraft);
                             } else if !self.busy()
                                 && self.review.as_ref().is_some_and(|review| {
                                     review.approval.is_some()
@@ -1856,32 +1866,44 @@ impl ScriptPanel {
         }
         let mut intent = None;
         self.show_mcp_draft(ui, session, &mut intent);
+        let busy = self.busy();
+        let scripts = entries(session.document());
         if let Some(draft) = &mut self.draft {
-            let intent = draft
-                .show(
-                    ui,
-                    self.library.available(),
-                    session,
-                    &self.script_calls,
-                    &mut self.source_editor,
-                )
+            intent = ui
+                .add_enabled_ui(!busy, |ui| {
+                    draft.show(
+                        ui,
+                        self.library.available(),
+                        session,
+                        &self.script_calls,
+                        &mut self.source_editor,
+                    )
+                })
+                .inner
                 .or(intent);
-            if let Some(Err(error)) = &self.feedback {
-                ui.colored_label(theme::DANGER, display_source(error));
-            }
+            self.invalidate_edited_review();
             if let Some(notice) = self.authoring_notice {
                 ui.colored_label(theme::GREEN, notice);
             }
-            return intent.map(|intent| ScriptAction {
-                stamp: session.stamp(),
-                intent,
-            });
+            if !self.reviewing_editor() {
+                if let Some(Err(error)) = &self.feedback {
+                    ui.colored_label(theme::DANGER, display_source(error));
+                }
+                return intent.map(|intent| ScriptAction {
+                    stamp: session.stamp(),
+                    intent,
+                });
+            }
+        } else {
+            intent = self.show_picker(ui, scripts, busy).or(intent);
         }
-        let busy = self.busy();
-        let scripts = entries(session.document());
-        intent = self.show_picker(ui, scripts, busy).or(intent);
         if let Some(review) = &mut self.review {
-            self.source_editor = Some(review.show_source(ui));
+            if self.draft.is_none() {
+                self.source_editor = Some(review.show_source(ui));
+            } else if review.approval.is_none() {
+                ui.label("Review the saved bytes before approval");
+                review.show_source(ui);
+            }
             let enabled = review.run_enabled(scripts);
             if let Some(error) = &review.validation_error {
                 ui.colored_label(theme::DANGER, error);
@@ -2615,6 +2637,12 @@ impl ScriptPanel {
         transport: ScriptTransport,
         capture: impl FnOnce(&ProjectSession) -> RunInputs,
     ) -> Result<(), String> {
+        if self.draft.is_some()
+            && matches!(intent, Intent::Run | Intent::Inspect | Intent::Approve)
+            && !self.reviewing_editor()
+        {
+            return Err("Save and review the current source first.".into());
+        }
         match intent {
             Intent::New
             | Intent::NewPatch
@@ -2632,6 +2660,7 @@ impl ScriptPanel {
             | Intent::DiscardMcpDraft
             | Intent::DiscardDraft
             | Intent::SaveDraft
+            | Intent::ContinueDraft
             | Intent::RemoveDraft => {
                 self.author(intent, session)?;
             }
@@ -3085,7 +3114,7 @@ impl ScriptPanel {
         if review.approval.is_some() {
             return Err("These bytes are already approved.".into());
         }
-        let result = spawn_approval_check(ctx, verify_worker)?;
+        let result = spawn_check(ctx, verify_worker)?;
         self.pending_approval = Some(PendingApproval {
             stamp: session.stamp(),
             cancelled: false,
@@ -3480,6 +3509,9 @@ impl ScriptPanel {
                     && review.bundle.kind() == BundleScriptKind::JavaScript
                     && review.mark_source_error(diagnostic.line.get() as usize)
                 {
+                    if let Some(draft) = &mut self.draft {
+                        draft.mark_error(diagnostic.line.get() as usize);
+                    }
                     return ScriptError::Source(diagnostic).to_string();
                 }
                 ScriptError::Rejected(diagnostic.message).to_string()
