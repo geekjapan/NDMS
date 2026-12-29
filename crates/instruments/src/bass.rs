@@ -496,9 +496,24 @@ impl VoiceEngine for Bass {
                 }
                 voice.control_count -= 1;
 
-                let mut signal = voice.coeffs.tick(&mut voice.states[0], signal, filter_type);
+                // Bass updates the output mix immediately, while the integrator
+                // coefficients follow the 16-sample control clock.
+                let filter = |state: &mut FilterState, input| {
+                    if !matches!(filter_type, 2 | 4) {
+                        return voice.coeffs.tick(state, input, filter_type);
+                    }
+                    let mut before = *state;
+                    let band = voice.coeffs.tick(state, input, 3);
+                    let notch = input - filter_k * band;
+                    if filter_type == 2 {
+                        notch - voice.coeffs.tick(&mut before, input, 1)
+                    } else {
+                        notch
+                    }
+                };
+                let mut signal = filter(&mut voice.states[0], signal);
                 if cascade {
-                    signal = voice.coeffs.tick(&mut voice.states[1], signal, filter_type);
+                    signal = filter(&mut voice.states[1], signal);
                 }
                 let amp = voice.amp.level * (1.0 - velocity_amp + velocity_amp * voice.velocity);
                 mono += signal as f32 * amp;

@@ -89,6 +89,31 @@ fn check_slices(kind: i32, slices: &[Slice<'_>]) {
 }
 
 #[test]
+fn bass_high_pass_and_notch_use_resonance_before_the_next_filter_tick() {
+    check_slices(
+        7,
+        &[
+            (
+                173,
+                &[("filtype", 0.333)],
+                &[note(0, 57, 127)],
+                [-0.000_060_959_054; 2],
+            ),
+            (1, &[("filreso", 0.95)], &[], [0.000_450_353_7; 2]),
+            (36, &[], &[], [0.000_511_218_9; 2]),
+            (147, &[("filreso", 0.2)], &[], [0.001_597_785; 2]),
+            (
+                1,
+                &[("filtype", 1.), ("filreso", 0.4)],
+                &[],
+                [-0.403_161_85; 2],
+            ),
+            (28, &[], &[], [-0.347_971_65; 2]),
+        ],
+    );
+}
+
+#[test]
 fn bass_changes_tuning_filter_and_envelope_during_a_note() {
     check_slices(
         7,
