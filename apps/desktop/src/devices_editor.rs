@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::browser::device_drop;
 use crate::settings::Language;
-use crate::theme::{self, PANEL, SELECTED};
+use crate::theme::{self, PANEL};
 use crate::workspace_ui::documentation;
 
 mod aurora;
@@ -1357,8 +1357,9 @@ impl DeviceEditor {
             // NotaThemeService.cs:290
             theme::role("Seam")
         };
-        let fill = if highlighted {
-            theme::color(SELECTED)
+        // DeviceChainView.Fold.cs:81, DeviceChainView.Shell.cs:518-520: picking only adds the ring.
+        let fill = if folded {
+            theme::role("DeviceHeader")
         } else {
             theme::role_color("SurfaceCard", theme::color(PANEL))
         };
