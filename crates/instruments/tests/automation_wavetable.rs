@@ -41,7 +41,7 @@ fn set(device: &mut Instrument, values: &[(&str, f32)]) {
 #[test]
 fn held_note_matches_nota_across_control_changes() {
     let mut device = prepare(FACTORY);
-    let mut pcm = vec![[0.; 2]; 868];
+    let mut pcm = vec![[0.; 2]; 1147];
     device.set_transport(1.5, 24000., true);
     no_allocations(|| {
         device.process(&mut pcm[..513], &[note(0, 69, 127)]);
@@ -56,7 +56,29 @@ fn held_note_matches_nota_across_control_changes() {
                 ("dcurve", 0.74),
             ],
         );
-        device.process(&mut pcm[513..], &[]);
+        device.process(&mut pcm[513..868], &[]);
+        set(
+            &mut device,
+            &[
+                ("osc2on", 1.),
+                ("osc2level", 0.54),
+                ("osc2position", 0.33),
+                ("unison", 0.98),
+                ("osc1warpmode", 0.25),
+                ("lfo2sync", 0.41),
+                ("mtx3_2", 0.59),
+                ("mtx4_0", 0.56),
+                ("lfo1rate", 0.88),
+                ("mtx2_3", 0.46),
+                ("mtx6_1", 0.61),
+                ("modwheel", 0.61),
+                ("mac7dest", 1. / 11.),
+                ("mac7amt", 0.65),
+                ("mac7val", 0.35),
+                ("dcurve", 0.5),
+            ],
+        );
+        device.process(&mut pcm[868..], &[]);
     });
     // WavetableSynth::render at ea4778c2, 48 kHz, note 69, velocity 1.
     for (frame, expected) in [
@@ -66,6 +88,9 @@ fn held_note_matches_nota_across_control_changes() {
         (528, [-0.1474855, -0.05201472]),
         (632, [-0.065076195, 0.06768744]),
         (867, [0.09362821, 0.099610895]),
+        (868, [0.0901837, 0.10008079]),
+        (952, [-0.10662379, -0.043279245]),
+        (1146, [0.03260474, 0.024280451]),
     ] {
         for (actual, expected) in pcm[frame].into_iter().zip(expected) {
             assert!(
@@ -155,4 +180,34 @@ fn both_lfos_follow_the_song_then_keep_phase_at_the_new_free_rate() {
         device.process(&mut [[0.; 2]; 240], &[]);
         assert!((position() - 0.26).abs() < 1e-6);
     }
+}
+
+#[test]
+fn matrix_connections_can_all_be_enabled_and_removed_while_playing() {
+    let mut synth = prepare(FACTORY);
+    let mut reference = prepare(FACTORY);
+    let mut one = [[0.; 2]; 256];
+    let mut two = one;
+    let cells = index("mtx0_0")..=index("mtx7_6");
+    let mut state = FACTORY.to_vec();
+    for i in cells.clone() {
+        state[i * 4..i * 4 + 4].copy_from_slice(&0.51_f32.to_le_bytes());
+    }
+    let mut connected = prepare(&state);
+    no_allocations(|| {
+        for i in cells.clone().rev() {
+            synth.set_automated_parameter(i, 0.51);
+        }
+        synth.process(&mut one, &[note(0, 69, 127)]);
+        connected.process(&mut two, &[note(0, 69, 127)]);
+        assert_eq!(one, two);
+        reference.process(&mut two, &[note(0, 69, 127)]);
+        assert_ne!(one, two);
+        for i in cells.clone() {
+            synth.set_automated_parameter(i, 0.5);
+        }
+        synth.reset();
+        synth.process(&mut one, &[note(0, 69, 127)]);
+        assert_eq!(one, two);
+    });
 }

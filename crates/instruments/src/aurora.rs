@@ -183,7 +183,7 @@ impl Oscillator {
         phases: &mut [f64; UNISON],
         increment: f64,
         position: f32,
-        config: &Patch,
+        config: &UnisonStack,
         tables: &[f32],
     ) -> [f32; 2] {
         if self.level <= 1e-5 {
@@ -355,6 +355,42 @@ struct Transport {
     reanchor: bool,
 }
 
+struct UnisonStack {
+    unison_count: usize,
+    unison_norm: f32,
+    stereo_unison: bool,
+    detune: [f64; UNISON],
+    max_detune: f64,
+    unison_pan: [[f32; 2]; UNISON],
+}
+
+impl UnisonStack {
+    fn new(p: &Params, modifier: f64) -> Self {
+        let unison_count = 1 + steps(p[Unison], 6.0);
+        let unison_detune = (f64::from(p[UniDetune]) + modifier).clamp(0.0, 1.0) * 50.0;
+        let unison_x = |i| {
+            if unison_count > 1 {
+                (i as f64 / (unison_count - 1) as f64 - 0.5) * 2.0
+            } else {
+                0.0
+            }
+        };
+        let detune = std::array::from_fn(|i| (unison_x(i) * unison_detune / 1200.0).exp2());
+        let unison_pan = std::array::from_fn(|i| {
+            let pan = (unison_x(i) as f32 * p[UniSpread] + 1.0) * 0.125;
+            [sin_phase_fast(pan + 0.25), sin_phase_fast(pan)]
+        });
+        Self {
+            unison_count,
+            unison_norm: std::f32::consts::SQRT_2 / (unison_count as f32).sqrt(),
+            stereo_unison: unison_count > 1 && p[UniSpread] > 1e-6,
+            detune,
+            max_detune: detune[..unison_count].iter().copied().fold(1.0, f64::max),
+            unison_pan,
+        }
+    }
+}
+
 struct Patch {
     sample_rate: f64,
     inverse_sample_rate: f64,
@@ -362,17 +398,12 @@ struct Patch {
     sub_level: f32,
     sub_ratio: f64,
     sub_wave: usize,
-    unison_count: usize,
-    unison_norm: f32,
-    stereo_unison: bool,
-    detune: [f64; UNISON],
-    max_detune: f64,
-    unison_pan: [[f32; 2]; UNISON],
+    stack: UnisonStack,
     filter: [Filter; 2],
     route: [usize; 3],
     series: bool,
     envelope: [Adsr; 2],
-    macro_bus: [f64; 7],
+    macros: Macros,
     static_pitch: [Option<f64>; 2],
     matrix: Vec<(usize, usize, f64)>,
     bend: f64,
@@ -398,11 +429,80 @@ pub(crate) struct Aurora {
     mod_wheel: f32,
     midi_bend: f32,
     params: Params,
+    matrix_changed: bool,
+    macros_changed: bool,
+    unison_changed: bool,
     rng: u32,
     quiet_frames: usize,
 }
 
+struct Macros {
+    bus: [f64; 7],
+    warp: f64,
+    osc2_level: f64,
+    sub_level: f64,
+    detune: f64,
+    drive: f64,
+}
+
+impl Macros {
+    fn warp(&self, value: f32) -> f64 {
+        (f64::from(value) + self.warp).clamp(0., 1.)
+    }
+
+    fn osc2_level(&self, p: &Params) -> f32 {
+        if p[Osc2On] > 0.5 {
+            (f64::from(p[Osc2Level]) + self.osc2_level).clamp(0., 2.) as f32
+        } else {
+            0.
+        }
+    }
+
+    fn sub_level(&self, p: &Params) -> f32 {
+        (f64::from(p[SubLevel]) + self.sub_level).clamp(0., 2.) as f32
+    }
+}
+
 impl Params {
+    fn macros(&self) -> Macros {
+        let mut macros = [0.0; 12];
+        for &[value, destination, amount] in self.0[MACRO_BASE..Bend as usize].as_chunks::<3>().0 {
+            let amount = f64::from(value) * (f64::from(amount) - 0.5) * 2.0;
+            if amount.abs() > 1e-4 {
+                macros[steps(destination, 11.0)] += amount;
+            }
+        }
+        Macros {
+            bus: [0, 2, 4, 6, 7, 9, 11].map(|i| macros[i]),
+            warp: macros[1],
+            osc2_level: macros[3],
+            sub_level: macros[5],
+            detune: macros[8],
+            drive: macros[10],
+        }
+    }
+
+    fn update_matrix(&self, matrix: &mut Vec<(usize, usize, f64)>) {
+        matrix.clear();
+        for (index, &value) in self.0[MATRIX_BASE..MACRO_BASE].iter().enumerate() {
+            let amount = (f64::from(value) - 0.5) * 2.0;
+            if amount.abs() > 1e-4 {
+                matrix.push((index / 7, index % 7, amount));
+            }
+        }
+    }
+
+    fn pitch(&self, oct: Param, semi: Param, detune: Param) -> f64 {
+        let octave = ((f64::from(self[oct]) - 0.5) * 6.0).round();
+        let semitone = ((f64::from(self[semi]) - 0.5) * 24.0).round();
+        let cents = (f64::from(self[detune]) - 0.5) * 100.0;
+        (octave + semitone / 12.0 + cents / 1200.0).exp2()
+    }
+
+    fn sub_ratio(&self) -> f64 {
+        f64::from(((self[SubOct] - 0.5) * 4.0).round() - 1.0).exp2()
+    }
+
     fn bend_range(&self) -> f32 {
         (1.0 + f64::from(self[BendRange]) * 11.0).round() as f32
     }
@@ -438,40 +538,9 @@ impl Aurora {
         let custom_sources = u8::from(slots[0].active) | (u8::from(slots[1].active) << 1);
         let [table1, table2] = slots.map(table::Slot::selected);
         let p = Params::decode(bytes)?;
-        let mut macros = [0.0; 12];
-        for &[value, destination, amount] in p.0[MACRO_BASE..Bend as usize].as_chunks::<3>().0 {
-            let amount = f64::from(value) * (f64::from(amount) - 0.5) * 2.0;
-            if amount.abs() > 1e-4 {
-                macros[steps(destination, 11.0)] += amount;
-            }
-        }
-        let mut matrix = Vec::new();
-        for (index, &value) in p.0[MATRIX_BASE..MACRO_BASE].iter().enumerate() {
-            let amount = (f64::from(value) - 0.5) * 2.0;
-            if amount.abs() > 1e-4 {
-                matrix.push((index / 7, index % 7, amount));
-            }
-        }
-        let unison_count = 1 + steps(p[Unison], 6.0);
-        let unison_detune = (f64::from(p[UniDetune]) + macros[8]).clamp(0.0, 1.0) * 50.0;
-        let unison_x = |i| {
-            if unison_count > 1 {
-                (i as f64 / (unison_count - 1) as f64 - 0.5) * 2.0
-            } else {
-                0.0
-            }
-        };
-        let detune = std::array::from_fn(|i| (unison_x(i) * unison_detune / 1200.0).exp2());
-        let unison_pan = std::array::from_fn(|i| {
-            let pan = (unison_x(i) as f32 * p[UniSpread] + 1.0) * 0.125;
-            [sin_phase_fast(pan + 0.25), sin_phase_fast(pan)]
-        });
-        let pitch = |oct, semi, detune| {
-            let octave = ((f64::from(p[oct]) - 0.5) * 6.0).round();
-            let semitone = ((f64::from(p[semi]) - 0.5) * 24.0).round();
-            let cents = (f64::from(p[detune]) - 0.5) * 100.0;
-            (octave + semitone / 12.0 + cents / 1200.0).exp2()
-        };
+        let macros = p.macros();
+        let mut matrix = Vec::with_capacity(MACRO_BASE - MATRIX_BASE);
+        p.update_matrix(&mut matrix);
         let bend_range = p.bend_range();
         let envelope = |[a, d, s, r]: [Param; 4], second| Adsr {
             attack: rate(p[a], 0.001, 2.0, sample_rate),
@@ -487,11 +556,7 @@ impl Aurora {
             lfo: (f64::from(p[lfo]) - 0.5) * 2.0,
             key: f64::from(p[key]),
         };
-        let macro_bus = [0, 2, 4, 6, 7, 9, 11].map(|i| macros[i]);
-        let static_pitch = [0, 1].map(|dest| {
-            (!matrix.iter().any(|&(_, to, _)| to == dest)).then(|| (macro_bus[dest] * 2.0).exp2())
-        });
-        let patch = Patch {
+        let mut patch = Patch {
             sample_rate,
             inverse_sample_rate: 1.0 / sample_rate,
             oscillator: [
@@ -499,34 +564,25 @@ impl Aurora {
                     level: if p[Osc1On] > 0.5 { p[Osc1Level] } else { 0.0 },
                     bank: steps(p[Table], 3.0),
                     position: p[Position],
-                    warp: (f64::from(p[Warp]) + macros[1]).clamp(0.0, 1.0),
+                    warp: macros.warp(p[Warp]),
                     warp_mode: steps(p[Osc1WarpMode], 4.0),
-                    ratio: pitch(Osc1Oct, Osc1Semi, Osc1Detune),
+                    ratio: p.pitch(Osc1Oct, Osc1Semi, Osc1Detune),
                     table: table1,
                 },
                 Oscillator {
-                    level: if p[Osc2On] > 0.5 {
-                        (f64::from(p[Osc2Level]) + macros[3]).clamp(0.0, 2.0) as f32
-                    } else {
-                        0.0
-                    },
+                    level: macros.osc2_level(&p),
                     bank: steps(p[Osc2Table], 3.0),
                     position: p[Osc2Position],
-                    warp: (f64::from(p[Osc2Warp]) + macros[1]).clamp(0.0, 1.0),
+                    warp: macros.warp(p[Osc2Warp]),
                     warp_mode: steps(p[Osc2WarpMode], 4.0),
-                    ratio: pitch(Osc2Oct, Osc2Semi, Osc2Detune),
+                    ratio: p.pitch(Osc2Oct, Osc2Semi, Osc2Detune),
                     table: table2,
                 },
             ],
-            sub_level: (f64::from(p[SubLevel]) + macros[5]).clamp(0.0, 2.0) as f32,
-            sub_ratio: f64::from(((p[SubOct] - 0.5) * 4.0).round() - 1.0).exp2(),
+            sub_level: macros.sub_level(&p),
+            sub_ratio: p.sub_ratio(),
             sub_wave: steps(p[SubWave], 2.0),
-            unison_count,
-            unison_norm: std::f32::consts::SQRT_2 / (unison_count as f32).sqrt(),
-            stereo_unison: unison_count > 1 && p[UniSpread] > 1e-6,
-            detune,
-            max_detune: detune[..unison_count].iter().copied().fold(1.0, f64::max),
-            unison_pan,
+            stack: UnisonStack::new(&p, macros.detune),
             filter: [
                 filter([Fil1Type, Fil1Slope, Fil1Env, Fil1Lfo, Fil1Key]),
                 filter([Fil2Type, Fil2Slope, Fil2Env, Fil2Lfo, Fil2Key]),
@@ -537,15 +593,17 @@ impl Aurora {
                 envelope([Attack, Decay, Sustain, Release], false),
                 envelope([Env2Attack, Env2Decay, Env2Sustain, Env2Release], true),
             ],
-            macro_bus,
-            static_pitch,
+            macros,
+            static_pitch: [None; 2],
             matrix,
             bend: pitch_ratio((f64::from(p[Bend]) - 0.5) * 2.0 * f64::from(bend_range)),
             bend_range,
             expression_coefficient: expression_coeff(sample_rate),
             mono: p[MonoMode] > 0.5,
         };
+        patch.update_static_pitch();
         Ok(Self {
+            effects: Effects::new(&p, patch.macros.drive, sample_rate),
             patch,
             tables: builtins(),
             voices: [Voice::default(); VOICES],
@@ -554,7 +612,6 @@ impl Aurora {
             custom_sources,
             held: Held::default(),
             sustain: crate::dsp::Sustain::default(),
-            effects: Effects::new(&p, macros[10], sample_rate),
             smoothing: FilterSmoothing {
                 target: [(Cutoff, Resonance), (Fil2Freq, Fil2Reso)].map(|(cutoff, reso)| {
                     FilterValues {
@@ -571,6 +628,9 @@ impl Aurora {
             mod_wheel: p[ModWheel],
             midi_bend: 0.,
             params: p,
+            matrix_changed: false,
+            macros_changed: false,
+            unison_changed: false,
             rng: RNG_SEED,
             quiet_frames: 0,
         })
@@ -628,7 +688,45 @@ impl Aurora {
         }
     }
 
+    fn update_modulation(&mut self) {
+        let p = &self.params;
+        let patch = &mut self.patch;
+        if self.matrix_changed {
+            p.update_matrix(&mut patch.matrix);
+        }
+        if self.macros_changed {
+            let macros = p.macros();
+            self.unison_changed |= macros.detune != patch.macros.detune;
+            if macros.drive != patch.macros.drive {
+                self.effects.set_drive(p, macros.drive);
+            }
+            patch.oscillator[0].warp = macros.warp(p[Warp]);
+            patch.oscillator[1].warp = macros.warp(p[Osc2Warp]);
+            patch.oscillator[1].level = macros.osc2_level(p);
+            patch.sub_level = macros.sub_level(p);
+            patch.macros = macros;
+        }
+        if self.unison_changed {
+            let stack = UnisonStack::new(p, patch.macros.detune);
+            if patch.stack.stereo_unison && !stack.stereo_unison {
+                for voice in &mut self.voices {
+                    voice.filter_state[1] = Default::default();
+                }
+            }
+            patch.stack = stack;
+        }
+        if self.matrix_changed || self.macros_changed {
+            patch.update_static_pitch();
+        }
+        self.matrix_changed = false;
+        self.macros_changed = false;
+        self.unison_changed = false;
+    }
+
     fn begin_render(&mut self, frames: usize) -> Option<[f64; 2]> {
+        if self.matrix_changed || self.macros_changed || self.unison_changed {
+            self.update_modulation();
+        }
         let spb = self.transport.samples_per_beat;
         let beat = self.transport.beat;
         if spb > 0.0 {
@@ -723,6 +821,13 @@ fn random(state: &mut u32) -> f64 {
 }
 
 impl Patch {
+    fn update_static_pitch(&mut self) {
+        self.static_pitch = [0, 1].map(|dest| {
+            (!self.matrix.iter().any(|&(_, to, _)| to == dest))
+                .then(|| (self.macros.bus[dest] * 2.0).exp2())
+        });
+    }
+
     fn filter_pair(&self, voice: &mut Voice, input: [f32; 3], lane: usize) -> f64 {
         let mut bus = [0.0; 3];
         for (&route, sample) in self.route.iter().zip(input.map(f64::from)) {
@@ -748,7 +853,7 @@ impl Patch {
     }
 
     fn modulation_bus(&self, voice: &Voice, lfo: [f64; 2], mod_wheel: f32) -> [f64; 7] {
-        let mut bus = self.macro_bus;
+        let mut bus = self.macros.bus;
         if self.matrix.is_empty() {
             return bus;
         }
@@ -810,8 +915,13 @@ impl Patch {
         let positions = self.positions(bus[2], voice.expression.slide());
         let mut oscillators = [[0.0; 2]; 2];
         for i in 0..2 {
-            oscillators[i] =
-                self.oscillator[i].tick(&mut voice.phase[i], inc[i], positions[i], self, tables);
+            oscillators[i] = self.oscillator[i].tick(
+                &mut voice.phase[i],
+                inc[i],
+                positions[i],
+                &self.stack,
+                tables,
+            );
         }
         let mut sub = 0.0;
         if self.sub_level > 1e-5 {
@@ -848,7 +958,7 @@ impl Patch {
         let amplitude = amp.level * voice.velocity * (1.0 + bus[5] as f32) * (1.0 + 0.5 * pressure);
 
         let mid = self.filter_pair(voice, [oscillators[0][0], oscillators[1][0], sub], 0);
-        let side = if self.stereo_unison {
+        let side = if self.stack.stereo_unison {
             self.filter_pair(voice, [oscillators[0][1], oscillators[1][1], 0.0], 1)
         } else {
             0.0
@@ -874,6 +984,14 @@ impl VoiceEngine for Aurora {
             return;
         }
         self.params.0[index] = value;
+        if (MATRIX_BASE..MACRO_BASE).contains(&index) {
+            self.matrix_changed = true;
+            return;
+        }
+        if (MACRO_BASE..Bend as usize).contains(&index) {
+            self.macros_changed = true;
+            return;
+        }
         let id = parameter.id;
         let patch = &mut self.patch;
         let v = f64::from(value);
@@ -883,7 +1001,25 @@ impl VoiceEngine for Aurora {
         let second_env = id.starts_with("env2");
         let env = &mut patch.envelope[usize::from(second_env)];
         let lfo = &mut self.lfo[usize::from(id.starts_with("lfo2"))];
+        let osc = &mut patch.oscillator[usize::from(id.starts_with("osc2"))];
+        let p = &self.params;
         match id {
+            "table" | "osc2table" => osc.bank = steps(value, 3.),
+            "position" | "osc2position" => osc.position = value,
+            "osc1warpmode" | "osc2warpmode" => osc.warp_mode = steps(value, 4.),
+            "osc1oct" | "osc1semi" | "osc1detune" => {
+                osc.ratio = p.pitch(Osc1Oct, Osc1Semi, Osc1Detune)
+            }
+            "osc2oct" | "osc2semi" | "osc2detune" => {
+                osc.ratio = p.pitch(Osc2Oct, Osc2Semi, Osc2Detune)
+            }
+            "osc1on" | "osc1level" => osc.level = if p[Osc1On] > 0.5 { p[Osc1Level] } else { 0. },
+            "osc2on" | "osc2level" => osc.level = patch.macros.osc2_level(p),
+            "warp" | "osc2warp" => osc.warp = patch.macros.warp(value),
+            "sublevel" => patch.sub_level = patch.macros.sub_level(p),
+            "unison" | "unidetune" | "unispread" => self.unison_changed = true,
+            "suboct" => patch.sub_ratio = p.sub_ratio(),
+            "subwave" => patch.sub_wave = steps(value, 2.),
             "gain" => self.effects.set_gain(value),
             "outpan" => self.effects.set_pan(value),
             "mono" => patch.mono = value > 0.5,

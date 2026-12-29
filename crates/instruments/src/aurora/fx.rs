@@ -61,6 +61,16 @@ pub(super) struct Effects {
 }
 
 impl Effects {
+    pub(super) fn set_drive(&mut self, p: &Params, drive_modifier: f64) {
+        let drive = if p[FxDriveOn] > 0.5 {
+            (f64::from(p[FxDrive]) + drive_modifier).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.drive = drive;
+        self.drive_normalization = 1.0 / tanh_precise((1.0 + drive * 8.0) * 0.7 + 1.0);
+    }
+
     pub(super) fn set_gain(&mut self, value: f32) {
         self.gain = value;
     }
@@ -72,11 +82,6 @@ impl Effects {
     pub(super) fn new(p: &Params, drive_modifier: f64, sample_rate: f64) -> Self {
         let pan = (p[OutPan] - 0.5) * 2.0;
         let pan_angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
-        let drive = if p[FxDriveOn] > 0.5 {
-            (f64::from(p[FxDrive]) + drive_modifier).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
         let tone = if p[FxDriveOn] > 0.5 {
             (p[FxTone] - 0.5) * 2.0
         } else {
@@ -85,12 +90,12 @@ impl Effects {
         let reverb_mode = steps(p[FxReverbMode], 2.0);
         let feedback = [0.76, 0.86, 0.83][reverb_mode];
         let delay = |length| Delay::new((length * sample_rate / 44_100.0) as usize + 1);
-        Self {
+        let mut effects = Self {
             pan: [pan_angle.cos(), pan_angle.sin()],
             gain: p[Gain],
-            drive,
+            drive: 0.,
             drive_mode: steps(p[FxDriveMode], 2.0),
-            drive_normalization: 1.0 / tanh_precise((1.0 + drive * 8.0) * 0.7 + 1.0),
+            drive_normalization: 1.,
             tone,
             tone_state: [0.0; 2],
             chorus: if p[FxChorusOn] > 0.5 {
@@ -112,7 +117,9 @@ impl Effects {
             comb: [1116.0, 1188.0, 1277.0, 1356.0].map(delay),
             allpass: [556.0, 441.0].map(delay),
             sample_rate,
-        }
+        };
+        effects.set_drive(p, drive_modifier);
+        effects
     }
 
     pub(super) fn reset(&mut self) {

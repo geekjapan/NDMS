@@ -144,18 +144,8 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (13, _) if monolith::automatable(index) => Some(id),
         (14, _) if pentad::automatable(index) => Some(id),
         (15, _) if consort::automatable(index) => Some(id),
-        (
-            5,
-            "mono" | "modwheel" | "bendrange" | "lfo1rate" | "lfo1depth" | "lfo1shape" | "lfo1sync"
-            | "lfo2rate" | "lfo2depth" | "lfo2shape" | "lfo2sync" | "envexp" | "env2exp"
-            | "fil1type" | "fil2type" | "fil1slope" | "fil2slope" | "filseries" | "routeosc1"
-            | "routeosc2" | "routesub" | "gain" | "outpan" | "bend" | "cutoff" | "resonance"
-            | "fil1env" | "fil1lfo" | "fil1key" | "fil2freq" | "fil2reso" | "fil2env" | "fil2lfo"
-            | "fil2key" | "attack" | "decay" | "sustain" | "release" | "dcurve" | "rcurve"
-            | "env2attack" | "env2decay" | "env2sustain" | "env2release" | "env2dcurve"
-            | "env2rcurve",
-        )
-        | (12, "bank" | "bank_switch" | "volume")
+        (5, _) if !id.starts_with("fx") => Some(id),
+        (12, "bank" | "bank_switch" | "volume")
         | (
             16,
             "sym" | "dist" | "tremdepth" | "pedal" | "noise" | "relnoise" | "volume" | "pan"
