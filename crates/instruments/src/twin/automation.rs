@@ -3,7 +3,7 @@
 use super::Twin;
 use super::parameters::{
     COUNT, DESTINATIONS, GLOBAL_KEYS, GLOBALS, Global, PART, PART_HEAD, PartParam, ROUTE_START,
-    SIDE, SIDE_HEAD, SIDE_V1, SideParam,
+    SIDE, SIDE_HEAD, SIDE_V1,
 };
 
 enum Control {
@@ -45,12 +45,8 @@ pub fn twin_automation_parameter_supported(index: usize) -> bool {
         Some(Control::Global(
             GPadX | GPadY | GPadZ | GSeqOn | GSeqLatch | GArpHold | GSeqPattern | GSeqRate,
         )) => true,
-        Some(Control::Part(_, offset)) => {
-            offset != PartParam::VoiceMode as usize && offset != PartParam::FxOn as usize
-        }
-        Some(Control::Side(_, _, offset)) => {
-            !(SideParam::ModFxType.index()..SIDE_HEAD).contains(&offset)
-        }
+        Some(Control::Part(_, offset)) => offset != PartParam::VoiceMode as usize,
+        Some(Control::Side(..)) => true,
         _ => false,
     }
 }

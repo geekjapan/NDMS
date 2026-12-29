@@ -659,3 +659,91 @@ fn all_matrix_rows_can_be_reconnected_during_playback_without_allocating() {
         }
     });
 }
+
+#[test]
+fn inserts_can_be_enabled_on_a_dry_voice_and_reset_without_heap_operations() {
+    let play = |edits: &[(&str, f32)]| {
+        let mut synth = new(None, 48000).unwrap();
+        let mut run = || {
+            let mut frames = [[0.; 2]; 4096];
+            allocator::assert_no_heap(|| {
+                synth.process(&mut frames[..512], &[on(0, 69)]);
+                for &(id, value) in edits {
+                    automate(&mut synth, id, value);
+                }
+                synth.process(&mut frames[512..], &[]);
+                assert_eq!(synth.active_voices(), Some(1));
+                synth.reset();
+                for id in ["lo.a.dlyon", "lo.a.revon", "lo.a.modfxon"] {
+                    automate(&mut synth, id, 0.);
+                }
+            });
+            frames
+        };
+        let first = run();
+        assert_eq!(first, run());
+        first
+    };
+    let dry = play(&[]);
+    for edits in [
+        [
+            ("lo.a.dlyon", 1.),
+            ("lo.a.dlysync", 0.),
+            ("lo.a.dlytime", 0.01),
+        ],
+        [
+            ("lo.a.revon", 1.),
+            ("lo.a.revsize", 0.2),
+            ("lo.a.revmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 0.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 1. / 3.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 2. / 3.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 1.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+    ] {
+        let wet = play(&edits);
+        assert_eq!(&wet[..512], &dry[..512]);
+        assert!(wet.iter().flatten().all(|v| v.is_finite()));
+        assert!(wet[1024..].iter().flatten().any(|v| v.abs() > 0.01));
+        assert!(
+            wet.iter()
+                .zip(dry)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.001),
+            "{edits:?}"
+        );
+        let mut bypassed = edits.to_vec();
+        bypassed.push(("lo.fxon", 0.));
+        assert_eq!(dry, play(&bypassed));
+    }
+}
+
+#[test]
+fn tail_budget_includes_automated_inserts_only_when_reachable() {
+    use ndms_instruments::twin_authoring::twin_parameter_index;
+    let device = new(None, 48000).unwrap();
+    let dry = device.tail_frames();
+    assert_eq!(dry, 24 * 48000);
+    let tail = |id, max| {
+        device.tail_frames_with_automation(&[(twin_parameter_index(id).unwrap(), [0., max])].into())
+    };
+    for id in ["lo.a.dlyon", "lo.b.revon", "up.b.modfxon"] {
+        assert_eq!(tail(id, 0.49), dry);
+        assert!(tail(id, 0.5) > dry, "{id}");
+    }
+}

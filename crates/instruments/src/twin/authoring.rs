@@ -698,9 +698,7 @@ impl TwinProgram {
             {
                 continue;
             }
-            if !super::automation::motion_target(target)
-                || !twin_automation_parameter_supported(target)
-            {
+            if !super::automation::motion_target(target) {
                 return Err(InstrumentError::Unsupported(
                     "Twin motion parameter is unavailable for playback",
                 ));

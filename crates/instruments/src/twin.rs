@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocity, wheel};
 use crate::pentad::dsp::{Decimator, STEEP, hash32};
-use crate::{InstrumentError, VoiceEngine};
+use crate::{AutomationBounds, InstrumentError, VoiceEngine};
 
 use effects::{FxControls, Inserts};
 pub(crate) use parameters::REGISTRATION;
@@ -364,17 +364,32 @@ impl Patch {
         controls
     }
 
-    fn prepare_fx(&self, sample_rate: f64) -> Result<Inserts, InstrumentError> {
+    fn possible_inserts(&self, bounds: &AutomationBounds) -> [bool; 5] {
+        use SideParam::*;
+        let peak = |index, saved: f32| {
+            bounds
+                .get(&index)
+                .map_or(saved, |range| saved.max(range[1]))
+        };
+        let fx_on = PartParam::FxOn as usize;
+        if peak(part_index(self.index) + fx_on, self.fixed[fx_on]) < 0.5 {
+            return [false; 5];
+        }
         let mut enabled = [false; 5];
-        if self.fixed[PartParam::FxOn as usize] >= 0.5 {
-            for morph in [0.0, 1.0] {
-                let control = self.eval(morph, 0.0, sample_rate, &[0.0; SIDE], &[None; 4]);
-                for (prepared, enabled_on_side) in enabled.iter_mut().zip(control.fx.enabled()) {
-                    *prepared |= enabled_on_side;
+        for (side, values) in self.sides.iter().enumerate() {
+            let first = side_index(self.index, side);
+            let on = |p: SideParam| peak(first + p.index(), values[p.index()]) >= 0.5;
+            if on(ModFxOn) {
+                if bounds.contains_key(&(first + ModFxType.index())) {
+                    enabled[..3].fill(true);
+                } else {
+                    enabled[steps(values[ModFxType.index()], 3.) % 3] = true;
                 }
             }
+            enabled[3] |= on(DlyOn);
+            enabled[4] |= on(RevOn);
         }
-        Inserts::prepare(enabled, sample_rate)
+        enabled
     }
 }
 
@@ -392,7 +407,7 @@ struct Part {
 
 impl Part {
     fn new(patch: Patch, part: usize, tempo: f64, rate: f64) -> Result<Self, InstrumentError> {
-        let fx = patch.prepare_fx(rate)?;
+        let fx = Inserts::prepare(rate)?;
         let controls = patch.eval(
             patch.morph(&[None; 4]),
             tempo,
@@ -944,36 +959,21 @@ impl Twin {
             let mut fx = part.controls.fx;
             // A per-voice route targeted at an insert follows the latest sounding note and holds
             // the parameter through its echo or reverb tail.
-            let mod_fx_target = part.patch.routes.iter().any(|route| {
-                let src = route.source;
-                let per_voice = match src {
-                    1..=3 => !part.controls.lfos[src - 1].global,
-                    4..=12 | 18 => true,
-                    _ => false,
-                };
-                per_voice
-                    && route.destination >= 6
-                    && matches!(
-                        DESTINATIONS[route.destination - 6],
-                        SideParam::ModFxRate
-                            | SideParam::ModFxDepth
-                            | SideParam::ModFxMix
-                            | SideParam::DlyTime
-                            | SideParam::DlyFb
-                            | SideParam::DlyMix
-                            | SideParam::RevSize
-                            | SideParam::RevDamp
-                            | SideParam::RevMix
-                    )
-            });
-            if let Some((_, voice_fx)) = newest {
-                part.held_fx = Some(voice_fx);
+            let held = newest.map(|(_, controls)| controls).or(part.held_fx);
+            let mut routed = false;
+            if let Some(voice_fx) = held {
+                for route in &part.patch.routes {
+                    let per_voice = match route.source {
+                        1..=3 => !part.controls.lfos[route.source - 1].global,
+                        4..=12 | 18 => true,
+                        _ => false,
+                    };
+                    if per_voice && route.destination >= 6 {
+                        routed |= fx.hold(DESTINATIONS[route.destination - 6], voice_fx);
+                    }
+                }
             }
-            if mod_fx_target && let Some(held) = part.held_fx {
-                fx.mod_parameters = held.mod_parameters;
-                fx.delay_parameters = held.delay_parameters;
-                fx.reverb_parameters = held.reverb_parameters;
-            }
+            part.held_fx = held.filter(|_| routed);
             part.fx.update(fx);
             let params = part.controls.lfos[0];
             if params.global {
@@ -1391,11 +1391,15 @@ impl VoiceEngine for Twin {
     }
 
     fn tail_frames(&self) -> u64 {
+        self.tail_frames_with_automation(&AutomationBounds::new())
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &AutomationBounds) -> u64 {
         // A release routed through the matrix can reach the full 15 s mapping.
         ((self.rate * 24.0).ceil() as u64).saturating_add(
             self.parts
                 .iter()
-                .map(|part| part.fx.tail_frames())
+                .map(|part| part.fx.tail_frames(part.patch.possible_inserts(bounds)))
                 .max()
                 .unwrap_or(0),
         )
