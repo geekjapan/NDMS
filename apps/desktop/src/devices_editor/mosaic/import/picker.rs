@@ -20,6 +20,7 @@ pub(super) enum Choice {
     #[default]
     Default,
     Preset(usize),
+    Restore(Option<usize>, (u16, u16)),
     Articulation(BTreeMap<u8, u8>, Scope),
 }
 
@@ -129,16 +130,23 @@ impl Picker {
         }
     }
 
-    pub fn show(&self, ui: &mut Ui) -> Option<Choice> {
+    pub fn show(&self, ui: &mut Ui, pending: Option<&Choice>) -> Option<Choice> {
         match &self.menu {
             Menu::SoundFont { presets, current } => {
-                let label = presets[*current].label();
+                let current = match pending {
+                    Some(Choice::Preset(index)) => presets
+                        .iter()
+                        .position(|p| p.index == *index)
+                        .unwrap_or(*current),
+                    _ => *current,
+                };
+                let label = presets[current].label();
                 if presets.len() == 1 {
                     ui.add(egui::Label::new(label).truncate());
                     return None;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let mut selected = *current;
+                    let mut selected = current;
                     if ui
                         .small_button("‹")
                         .on_hover_text("Previous preset")
@@ -176,7 +184,7 @@ impl Picker {
                                     continue;
                                 }
                                 if (enter && !found)
-                                    || ui.selectable_label(*current == i, text).clicked()
+                                    || ui.selectable_label(current == i, text).clicked()
                                 {
                                     selected = i;
                                     ui.close();
@@ -194,7 +202,7 @@ impl Picker {
                     if ui.small_button("›").on_hover_text("Next preset").clicked() {
                         selected = (selected + 1) % presets.len();
                     }
-                    (selected != *current).then(|| Choice::Preset(presets[selected].index))
+                    (selected != current).then(|| Choice::Preset(presets[selected].index))
                 })
                 .inner
             }
@@ -339,6 +347,10 @@ pub(super) fn prepare(
                 .iter()
                 .position(|p| p.index == index)
                 .ok_or("The selected preset no longer exists.")?,
+            Choice::Restore(index, address) => index
+                .and_then(|index| presets.iter().position(|p| p.index == index))
+                .or_else(|| presets.iter().position(|p| (p.bank, p.program) == address))
+                .ok_or("The saved preset no longer exists.")?,
             _ => return Err("Choose an SFZ for this articulation.".into()),
         };
         let index = presets[current].index;

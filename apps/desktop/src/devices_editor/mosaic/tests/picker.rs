@@ -432,3 +432,60 @@ fn f1273_overlapping_cc_layers_can_be_selected_in_both_directions() {
     h.session.undo(h.session.stamp()).unwrap();
     assert_eq!(rendered_pcm(h.session.document()), layered);
 }
+
+#[test]
+fn f1273_reimport_by_bank_program_and_replace_a_pending_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Moved.sf2");
+    fs::write(&path, font(3)).unwrap();
+    let mut h = Harness::new();
+    let old = PROGRAM.replace("mosaic 1\n", "mosaic 1\nsource sf2 C:\\Old\\Bank.sf2 1:5\n");
+    let original = PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.2; 2]; 2400],
+        }),
+        1,
+    )
+    .unwrap();
+    let (preview, _) = h
+        .session
+        .preview_mosaic_program(
+            h.session.stamp(),
+            Some(h.track),
+            "Old bank",
+            &old,
+            vec![original],
+            &[],
+        )
+        .unwrap();
+    h.session.commit_preview(preview).unwrap();
+    let before = h.session.document().manifest().clone();
+    text_position(&h.render().shapes, "Mosaic · Bank.sf2");
+    h.press("Reimport…");
+    h.editor
+        .mosaic
+        .import
+        .as_mut()
+        .unwrap()
+        .select_for_test(vec![path]);
+    h.wait_for("Replace program");
+    text_position(&h.render().shapes, "001:005 Tone 2");
+    let late = h
+        .editor
+        .mosaic
+        .import
+        .as_mut()
+        .unwrap()
+        .delay_preset_for_test(1);
+    text_position(&h.render().shapes, "000:005 Reed");
+    h.press("‹");
+    late();
+    h.wait_for("Replace program");
+    text_position(&h.render().shapes, "000:005 Bass");
+    assert_eq!(h.session.document().manifest(), &before);
+    h.click_edit("Replace program");
+    h.assert_range(36, 48);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.session.document().manifest(), &before);
+}

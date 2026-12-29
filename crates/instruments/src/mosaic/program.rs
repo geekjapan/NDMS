@@ -89,6 +89,7 @@ pub struct ImportInfo {
     pub label: String,
     pub catalog: Option<u64>,
     pub preset_index: Option<usize>,
+    pub preset_address: Option<(u16, u16)>,
     pub controllers: BTreeMap<u8, u8>,
     pub ignored: Vec<(String, usize)>,
 }
@@ -100,7 +101,19 @@ impl ImportInfo {
         for line in text.lines() {
             let mut fields = line.split_ascii_whitespace();
             match fields.next() {
-                Some("source") => source = matches!(fields.next(), Some("sf2" | "sfz")),
+                Some("source") => {
+                    let kind = fields.next()?;
+                    source = matches!(kind, "sf2" | "sfz");
+                    if kind == "sf2" {
+                        if let Some(path) = fields.next().and_then(|path| unescape(path).ok()) {
+                            info.file = path.rsplit(['/', '\\']).next()?.to_owned();
+                        }
+                        info.preset_address = fields.next().and_then(|s| {
+                            let (bank, program) = s.split_once(':')?;
+                            Some((bank.parse().ok()?, program.parse().ok()?))
+                        });
+                    }
+                }
                 Some("pidx") => info.preset_index = fields.next().and_then(|s| s.parse().ok()),
                 Some("ccs") => info.controllers.extend(fields.filter_map(|s| {
                     let (cc, value) = s.split_once('=')?;

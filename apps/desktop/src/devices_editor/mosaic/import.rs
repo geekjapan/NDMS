@@ -253,7 +253,7 @@ pub(super) fn show(
                 .catalog
                 .and_then(|id| Picker::recall(ui.ctx(), key.0.generation, id));
             if let Some(picker) = cached {
-                if let Some(choice) = picker.show(ui) {
+                if let Some(choice) = picker.show(ui, None) {
                     *active = Some(Import {
                         key,
                         phase: Import::<Target>::start(
@@ -282,12 +282,15 @@ pub(super) fn show(
                     .clicked()
                 {
                     *active = Some(Import {
-                        choice: info.preset_index.map(Choice::Preset).unwrap_or_else(|| {
-                            Choice::Articulation(
+                        choice: match (info.preset_index, info.preset_address) {
+                            (index, Some(address)) => Choice::Restore(index, address),
+                            (Some(index), None) => Choice::Preset(index),
+                            _ if extension(Path::new(&info.file), "sf2") => Choice::Default,
+                            _ => Choice::Articulation(
                                 info.controllers.clone(),
                                 picker::Scope::SelectedFiles,
-                            )
-                        }),
+                            ),
+                        },
                         ..Import::choosing(key, choose())
                     });
                     ui.ctx().request_repaint();
@@ -350,7 +353,9 @@ impl<T> Import<T> {
             return true;
         }
         if let Some(picker) = &self.picker {
-            if let Some(choice) = picker.show(ui) {
+            let pending = matches!(self.phase, Phase::Reading(_)).then_some(&self.choice);
+            if let Some(choice) = picker.show(ui, pending) {
+                self.choice = choice.clone();
                 self.phase = Self::start(ui.ctx(), picker.paths.clone(), None, choice);
                 ui.ctx().request_repaint();
             } else if matches!(self.phase, Phase::Failed(_) | Phase::Ready(_))
@@ -639,6 +644,29 @@ mod tests {
     use egui::{Event, Modifiers, RawInput};
 
     impl Import {
+        pub(in crate::devices_editor::mosaic) fn delay_preset_for_test(
+            &mut self,
+            index: usize,
+        ) -> impl FnOnce() + use<> {
+            let (tx, updates) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.choice = Choice::Preset(index);
+            self.phase = Phase::Reading(Job {
+                cancel: cancel.clone(),
+                updates,
+                total: 1,
+                done: 0,
+                bytes: 0,
+            });
+            move || {
+                assert!(cancel.load(Relaxed));
+                assert!(
+                    tx.send(Update::Finished(Err("Late result".into())))
+                        .is_err()
+                );
+            }
+        }
+
         pub(in crate::devices_editor::mosaic) fn select_for_test(&mut self, paths: Vec<PathBuf>) {
             let Phase::Choosing(dialog) = &mut self.phase else {
                 panic!("expected a file chooser")
