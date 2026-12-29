@@ -58,6 +58,9 @@ fn frame(
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut commands = Vec::new();
                 let mut panel = Panel {
+                    audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                        session, id,
+                    ),
                     ctx: ui.ctx().clone(),
                     card: Card {
                         id,
@@ -117,7 +120,7 @@ fn strata_card_switch_sets_and_clears_tempo_from_the_loop() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    parameter_groups(ui, &params, None, |index, value| {
+                    parameter_groups(ui, &params, None, None, |index, value| {
                         commands.push(Command::SetDeviceParameter {
                             device,
                             index,

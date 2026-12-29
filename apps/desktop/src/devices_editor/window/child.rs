@@ -10,14 +10,16 @@ use std::{
 
 use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
-use ndms_racks::RackKind;
+use ndms_racks::{HostedEffectAddress, RackKind};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RhythmEdit, Stamp};
 use serde_json::{Value, json};
 
 use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
-        aurora, device_name, mosaic,
+        aurora, device_name,
+        effect_panel::preview::Audition,
+        mosaic,
         parameters::{Parameter, parameter_groups, parameters},
         registered_slug, sampler,
     },
@@ -269,8 +271,10 @@ impl Page {
                     ..
                 } = context;
                 let params = self.generic.as_deref().unwrap_or(params);
+                let audition =
+                    (self.stage == DeviceKind::Audio).then(|| address.audition(parent, chain));
                 ui.push_id(chain.session.stamp().revision, |ui| {
-                    parameter_groups(ui, params, None, |index, value| {
+                    parameter_groups(ui, params, None, audition, |index, value| {
                         let values = vec![(index, value as f32)];
                         if matches!(self.panel, Some(NativePanel::Sampler(_))) {
                             address.write_sampler(parent, None, None, values, commands);
@@ -319,7 +323,16 @@ impl Page {
         let mut edits = Vec::new();
         ui.push_id("child-gui", |ui| match self.stage {
             DeviceKind::Audio => {
-                let _ = effect_panel::show(ui, card, chain.session, params, &mut edits, None, None);
+                let view = effect_panel::View::Child(address.audition(parent, chain));
+                let _ = effect_panel::show(
+                    ui,
+                    card,
+                    chain.session,
+                    params,
+                    &mut edits,
+                    None,
+                    Some(view),
+                );
             }
             DeviceKind::Midi => {
                 if let Some(kind) = midi_kind(self.builtin) {
@@ -459,6 +472,23 @@ impl Page {
 }
 
 impl ChildAddress {
+    fn audition(self, parent: Card<'_>, context: Chain<'_>) -> Audition {
+        match self {
+            Self::Rack {
+                outer_chain: drum,
+                chain,
+                stage: DeviceKind::Audio,
+                slot,
+            } => Audition::rack_child(
+                context.session,
+                context.track,
+                parent.id,
+                HostedEffectAddress { drum, chain, slot },
+            ),
+            _ => Audition::silent(context.session),
+        }
+    }
+
     fn instrument_chain(self, parent: RackKind) -> Option<(Option<usize>, usize)> {
         match self {
             Self::Rack {

@@ -103,7 +103,7 @@ impl RackControls {
                 available = true;
                 self.macros
                     .pick_control(ui, edit, target, param.value() as f32, |ui| {
-                        parameter_groups(ui, std::slice::from_ref(param), None, |_, _| {});
+                        parameter_groups(ui, std::slice::from_ref(param), None, None, |_, _| {});
                     });
             }
         }

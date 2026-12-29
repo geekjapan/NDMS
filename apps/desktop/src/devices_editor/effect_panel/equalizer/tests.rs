@@ -62,6 +62,10 @@ fn custom_frame(
                     Scope::Partial(samples) => show(
                         ui,
                         &mut Panel {
+                            audition:
+                                crate::devices_editor::effect_panel::preview::Audition::insert(
+                                    song, card.id,
+                                ),
                             ctx: ui.ctx().clone(),
                             card,
                             stamp: song.stamp(),

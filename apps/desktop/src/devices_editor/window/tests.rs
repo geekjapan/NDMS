@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::{Action, Desktop, Inspector, Modal, Transition, settings::Language};
 
+mod audition;
 mod grain;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";

@@ -10,7 +10,7 @@ use ndms_session::{
 };
 use serde_json::Value;
 
-use super::{Card, Chain, array, builtin_kind, effect_panel::preview, midi_kind};
+use super::{Card, Chain, array, builtin_kind, effect_panel::preview::Audition, midi_kind};
 use crate::{mixer, theme};
 
 pub(super) mod focus;
@@ -129,6 +129,7 @@ impl Parameter {
         &self,
         ui: &mut Ui,
         automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
+        audition: Option<Audition>,
         numbers: &Scope,
         changed: impl FnOnce(usize, f64),
     ) {
@@ -198,21 +199,12 @@ impl Parameter {
                 if let Some(label) = &label_response {
                     cv_control(ui, label, self.index);
                 }
-                if let Some((card, chain, _)) = automation
-                    && card.stage == DeviceKind::Audio
-                {
-                    if !preview::valid_number_drag(&response, chain.session.stamp()) {
+                if let Some(audition) = audition {
+                    if !audition.accepts(&response) {
                         return;
                     }
                     if let Some((value, released)) = touch {
-                        preview::number_touch(
-                            ui.ctx(),
-                            chain.session,
-                            card,
-                            self.index,
-                            value,
-                            released,
-                        );
+                        audition.number_touch(ui.ctx(), self.index, value, released);
                     }
                 }
                 if let Some((card, chain, eligible)) = automation
@@ -277,6 +269,7 @@ pub(super) fn parameter_groups(
     ui: &mut Ui,
     params: &[Parameter],
     automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
+    audition: Option<Audition>,
     mut changed: impl FnMut(usize, f64),
 ) {
     let numbers = automation.map_or_else(
@@ -286,7 +279,7 @@ pub(super) fn parameter_groups(
     for (group, items) in params.chunks(12).enumerate() {
         let mut draw = |ui: &mut Ui| {
             for param in items {
-                param.show(ui, automation, &numbers, &mut changed);
+                param.show(ui, automation, audition, &numbers, &mut changed);
             }
         };
         if group == 0 {

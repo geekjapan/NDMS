@@ -22,6 +22,7 @@ mod compare;
 mod controller_focus;
 mod custom;
 mod effect_panel;
+use effect_panel::preview::Audition;
 pub(crate) use effect_panel::{Request as EffectRequest, take_effect_previews};
 mod envelope;
 pub(crate) mod factory_kits;
@@ -1528,7 +1529,10 @@ impl DeviceEditor {
                     .and_then(|cached| cached.values.as_ref());
                 match parameters(stage, value, instrument) {
                     Ok(params) if !params.is_empty() => {
-                        parameter_groups(ui, &params, Some((card, chain, &[])), |index, value| {
+                        let audition =
+                            (stage == DeviceKind::Audio).then(|| Audition::insert(session, id));
+                        let owner = Some((card, chain, &[][..]));
+                        parameter_groups(ui, &params, owner, audition, |index, value| {
                             commands.push(Command::SetDeviceParameter {
                                 device: id,
                                 index,
@@ -1980,7 +1984,9 @@ impl DeviceEditor {
                         .or_else(|| {
                             (card.stage != DeviceKind::Midi).then_some((card, chain, &[][..]))
                         });
-                    parameter_groups(ui, &params, automation, |index, value| {
+                    let audition = (card.stage == DeviceKind::Audio)
+                        .then(|| Audition::insert(chain.session, card.id));
+                    parameter_groups(ui, &params, automation, audition, |index, value| {
                         commands.push(Command::SetDeviceParameter {
                             device: card.id,
                             index,

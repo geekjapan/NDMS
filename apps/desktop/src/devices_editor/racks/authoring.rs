@@ -3,14 +3,14 @@
 use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Ui};
-use ndms_racks::{Chain, RackKind, RackState};
+use ndms_racks::{Chain, HostedEffectAddress, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
-use super::super::{Card, array, available_devices, device_name, sidechain};
+use super::super::{Audition, Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
 pub(super) mod drum;
@@ -151,6 +151,19 @@ impl<'a> RackEditor<'a> {
 
     pub(super) fn device(&self) -> DeviceId {
         self.rack
+    }
+
+    pub(super) fn audition(&self, chain: usize, slot: usize) -> Audition {
+        Audition::rack_child(
+            self.session,
+            self.track,
+            self.rack,
+            HostedEffectAddress {
+                drum: self.outer_chain,
+                chain,
+                slot,
+            },
+        )
     }
 
     pub(super) fn clipboard_context(

@@ -164,6 +164,10 @@ fn narrow_two_cycle_graphs_publish_live_markers_from_the_dsp() {
                         let mut edits = Vec::new();
                         if short {
                             let mut panel = Panel {
+                                audition:
+                                    crate::devices_editor::effect_panel::preview::Audition::insert(
+                                        &song, card.id,
+                                    ),
                                 ctx: ui.ctx().clone(),
                                 card,
                                 stamp: song.stamp(),

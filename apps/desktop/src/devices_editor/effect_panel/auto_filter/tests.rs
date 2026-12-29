@@ -275,6 +275,7 @@ fn envelope_handles_a_scope_without_cutoff_history() {
     let scope = [0.5; HEADER + HISTORY];
     let mut commands = Vec::new();
     let mut state = Panel {
+        audition: crate::devices_editor::effect_panel::preview::Audition::insert(&song, card.id),
         ctx: ctx.clone(),
         card,
         stamp: song.stamp(),

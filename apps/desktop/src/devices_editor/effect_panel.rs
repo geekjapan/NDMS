@@ -101,6 +101,8 @@ fn renderer(kind: u32) -> Option<fn(&mut Ui, &mut Panel<'_>)> {
 pub(super) enum View {
     Compact(bool),
     Xl(f32),
+    /// A device inside another device, which has no track slot of its own.
+    Child(preview::Audition),
 }
 
 pub(super) fn show(
@@ -137,8 +139,13 @@ pub(super) fn show(
     } else {
         count
     };
+    let audition = match view {
+        Some(View::Child(audition)) => audition,
+        _ => preview::Audition::insert(session, card.id),
+    };
     let mut panel = Panel {
         card,
+        audition,
         ctx: ui.ctx().clone(),
         session,
         stamp,
@@ -154,7 +161,7 @@ pub(super) fn show(
     let modular_small = match view {
         Some(View::Compact(small)) => Some(small),
         Some(View::Xl(_)) => Some(false),
-        None => None,
+        Some(View::Child(_)) | None => None,
     };
     let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
@@ -222,6 +229,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
 
 struct Panel<'a> {
     card: Card<'a>,
+    audition: preview::Audition,
     ctx: egui::Context,
     stamp: Stamp,
     session: &'a ndms_session::ProjectSession,

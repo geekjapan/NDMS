@@ -779,6 +779,9 @@ mod tests {
                 CentralPanel::default().show(ctx, |ui| {
                     let mut commands = Vec::new();
                     let mut panel = Panel {
+                        audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                            &song, card.id,
+                        ),
                         ctx: ui.ctx().clone(),
                         card,
                         stamp: song.stamp(),
