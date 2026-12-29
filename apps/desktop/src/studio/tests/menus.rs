@@ -367,3 +367,56 @@ fn f1933_menus_show_the_keys_the_user_chose() {
         Some("Alt+D")
     );
 }
+
+#[test]
+fn f1933_a_scene_pastes_only_clips_copied_in_the_arrangement() {
+    use crate::arrangement::{ClipClipboardAction, ClipEdit};
+
+    let disabled = |menu: &FullOutput| {
+        let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+        control(tree, "Paste").1.is_disabled()
+    };
+    let mut grid = Grid::new();
+    grid.pick(CLIP);
+    grid.output(vec![Event::Copy], Modifiers::COMMAND);
+    assert!(
+        disabled(&grid.menu_of("Edit scene 1")),
+        "a slot needs a slot"
+    );
+    grid.key(Key::Escape, Modifiers::NONE);
+
+    let ctx = grid.ctx.clone();
+    grid.pick(CLIP);
+    grid.key(Key::C, Modifiers::COMMAND | Modifiers::SHIFT);
+    grid.app.view = crate::View::Arrangement;
+    let stamp = grid.session().stamp();
+    for action in [
+        crate::Action::ClipEdit(stamp, ClipEdit::SelectAll),
+        crate::Action::ClipClipboard(ClipClipboardAction::Copy),
+    ] {
+        grid.app.dispatch(action, &ctx);
+    }
+    grid.app.view = crate::View::Session;
+    let copied = grid.session().document().manifest().clone();
+
+    let menu = grid.menu_of("Edit scene 3");
+    assert!(!disabled(&menu));
+    assert_rows(
+        &menu,
+        &["Copy scene to Arrangement", "Paste", "Duplicate scene"],
+    );
+    assert_separated(&menu, "Copy scene to Arrangement", "Paste");
+    assert_keys(&grid, &menu, &[("Paste", Shortcut::EditPaste)]);
+    grid.click("Paste");
+    grid.output(vec![], Modifiers::NONE);
+    assert_eq!(grid.slots(0), [(0, "Lead".into()), (2, "Lead".into())]);
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &copied);
+
+    let session = &grid.app.workspace.as_ref().unwrap().session;
+    let scene = SessionSelection::Scene(1);
+    grid.app.studio.set_session_selection(session, scene);
+    grid.output(vec![Event::Paste("text".into())], Modifiers::COMMAND);
+    grid.output(vec![], Modifiers::NONE);
+    assert_eq!(grid.slots(0), [(0, "Lead".into()), (1, "Lead".into())]);
+}

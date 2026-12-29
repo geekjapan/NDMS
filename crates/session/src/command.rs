@@ -827,6 +827,21 @@ pub enum Command {
         start_beat: f64,
         clip: ClipSnapshot,
     },
+    /// Fill each track's slots from `scene` down with its copied clips in time order.
+    #[serde(skip)]
+    PasteClipsToSession {
+        clips: Vec<(TrackId, ClipSnapshot)>,
+        scene: usize,
+    },
+    /// Land one pass of a slot on `track`, after any clips it would cover.
+    #[serde(skip)]
+    PasteSessionSlot {
+        source: TrackId,
+        scene: usize,
+        track: TrackId,
+        start_beat: f64,
+        move_slot: bool,
+    },
     #[serde(skip)]
     PasteClipRange {
         clips: Vec<(TrackId, f64, ClipSnapshot)>,

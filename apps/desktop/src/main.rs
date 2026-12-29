@@ -6,6 +6,7 @@ mod browser;
 mod card_actions;
 #[cfg(target_os = "linux")]
 mod chooser;
+mod clip_transfer;
 #[cfg(not(target_os = "linux"))]
 use rfd as chooser;
 mod connections;
@@ -3554,19 +3555,23 @@ impl Desktop {
                         self.status(self.settings.current.ui_language().text("Clip copied"))
                     }
                     Ok(commands) => self.dispatch(Action::Commands(commands), ctx),
-                    Err(error) => self.status(error),
+                    Err(error) => self.status(self.settings.current.ui_language().text(error)),
                 }
             }
             Action::SessionEdit(stamp, id) => {
-                let Some(session) = self
+                let Some(workspace) = self
                     .workspace
-                    .as_ref()
-                    .map(|workspace| &workspace.session)
-                    .filter(|session| session.stamp() == stamp)
+                    .as_mut()
+                    .filter(|workspace| workspace.session.stamp() == stamp)
                 else {
                     return;
                 };
-                match self.studio.edit_selection(session, id, self.playback.beat) {
+                match self.studio.edit_selection(
+                    &workspace.session,
+                    &mut workspace.arrangement.clipboard,
+                    id,
+                    self.playback.beat,
+                ) {
                     Ok(commands) if !commands.is_empty() => {
                         self.dispatch(Action::PanelCommands(stamp, commands), ctx)
                     }
@@ -4350,6 +4355,10 @@ impl Desktop {
                                 ctx.request_repaint();
                             }
                         }
+                        workspace
+                            .arrangement
+                            .clipboard
+                            .follow_moved_slot(&workspace.session, &commands);
                         if let Some(track) = self.studio.keep_selection_after_edit(
                             stamp,
                             &workspace.session,
@@ -4371,6 +4380,19 @@ impl Desktop {
                             arrangement::automation_notice(&workspace.session, &commands)
                     {
                         self.status(message);
+                    }
+                    if accepted && let [Command::PasteClipsToSession { clips, .. }] = &commands[..]
+                    {
+                        let text = match clips.len() {
+                            1 => "Pasted 1 clip from the Arrangement",
+                            _ => "Pasted {count} clips from the Arrangement",
+                        };
+                        let language = self.settings.current.ui_language();
+                        self.status(
+                            language
+                                .text(text)
+                                .replace("{count}", &clips.len().to_string()),
+                        );
                     }
                     if !accepted {
                         self.reject_duplicate(&commands);

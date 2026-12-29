@@ -15,7 +15,8 @@ use crate::edit::{
     validate_span,
 };
 use crate::identity::{ClipIdentity, ClipPosition, items};
-use crate::{ClipKind, Command, SessionError, SessionNote, TrackId, TrackKind};
+use crate::section_edit::SessionMedia;
+use crate::{ClipKind, ClipSnapshot, Command, SessionError, SessionNote, TrackId, TrackKind};
 
 const DEFAULT_SCENE_COUNT: usize = 8;
 pub(crate) const MAX_SCENES: usize = 65_536;
@@ -101,7 +102,26 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             start_beat,
         } => {
             let slot = Slot::resolve(edit, *track, *scene)?;
-            copy_to_arrangement(edit, slot, *start_beat)?;
+            let clip = slot_to_clip(edit, slot, slot.track)?;
+            land_on_timeline(edit, slot.track, slot.kind, clip, *start_beat)?;
+        }
+        PasteClipsToSession { clips, scene } => paste_clips(edit, clips, *scene)?,
+        PasteSessionSlot {
+            source,
+            scene,
+            track,
+            start_beat,
+            move_slot,
+        } => {
+            let slot = Slot::resolve(edit, *source, *scene)?;
+            let track = edit.track_index(*track)?;
+            edit.clip_track(track, slot.kind)?;
+            let clip = slot_to_clip(edit, slot, track)?;
+            let start = free_start(edit, track, slot.kind, &clip, *start_beat)?;
+            land_on_timeline(edit, track, slot.kind, clip, start)?;
+            if *move_slot {
+                slot.remove(edit)?;
+            }
         }
         _ => unreachable!(),
     }
@@ -401,16 +421,7 @@ fn copy_slot(
 
     let clip = &edit.manifest["tracks"][source.track][SLOTS][from];
     if source.track != target.track {
-        let tracks = &edit.manifest["tracks"];
-        if items(&clip[NOTES])
-            .iter()
-            .any(|note| note["articulation"].as_u64().is_some_and(|id| id != 0))
-            && tracks[source.track]["articulationMap"] != tracks[target.track]["articulationMap"]
-        {
-            return Err(SessionError::InvalidEdit(
-                "destination track has a different articulation map",
-            ));
-        }
+        ensure_same_articulations(edit, clip, source.track, target.track)?;
         if !clip["audio"]["takeId"].is_null() && clip["audio"]["takeId"].as_u64() != Some(0) {
             return Err(SessionError::InvalidEdit(
                 "session audio take cannot change tracks",
@@ -421,6 +432,58 @@ fn copy_slot(
     target.insert(edit, clip)?;
     if moving {
         source.remove(edit)?;
+    }
+    Ok(())
+}
+
+fn ensure_same_articulations(
+    edit: &Candidate<'_>,
+    clip: &Value,
+    from: usize,
+    to: usize,
+) -> Result<(), SessionError> {
+    let tracks = &edit.manifest["tracks"];
+    if items(&clip[NOTES])
+        .iter()
+        .any(|note| note["articulation"].as_u64().is_some_and(|id| id != 0))
+        && tracks[from]["articulationMap"] != tracks[to]["articulationMap"]
+    {
+        return Err(SessionError::InvalidEdit(
+            "destination track has a different articulation map",
+        ));
+    }
+    Ok(())
+}
+
+/// Fills each track's slots from `scene` down with its clips in time order. The slots keep
+/// their take length and landing rule, and missing scenes are added.
+fn paste_clips(
+    edit: &mut Candidate<'_>,
+    clips: &[(TrackId, ClipSnapshot)],
+    scene: usize,
+) -> Result<(), SessionError> {
+    if clips.is_empty() || scene >= scene_count(&edit.manifest)? {
+        return Err(SessionError::InvalidEdit("session scene does not exist"));
+    }
+    let mut clips: Vec<_> = clips.iter().collect();
+    clips.sort_by(|(_, a), (_, b)| a.start_beat().total_cmp(&b.start_beat()));
+    let mut rows = std::collections::BTreeMap::new();
+    for (track, snapshot) in clips {
+        let track = edit.track_index(*track)?;
+        let row = rows.entry(track).or_insert(scene);
+        if *row == scene_count(&edit.manifest)? {
+            crate::session_scenes::append_scene(edit)?;
+        }
+        let slot = Slot::at_track(edit, track, *row)?;
+        slot.require_kind(snapshot.kind())?;
+        let clip = snapshot.slot_clip(edit, track)?;
+        let length = clip_length(edit, &clip, slot.kind, None)?;
+        let content = clip_to_slot(clip, slot.kind, length)?;
+        if slot.index(edit)?.is_some() {
+            slot.remove(edit)?;
+        }
+        slot.insert(edit, content)?;
+        *row += 1;
     }
     Ok(())
 }
@@ -566,11 +629,8 @@ fn copy_arrangement_clip(
     let target = Slot::at_track(edit, pos.track, scene)?;
     target.require_kind(pos.kind)?;
     target.vacant(edit)?;
-    let mut clip = edit.clip(pos).clone();
+    let clip = edit.clip(pos).clone();
     let length = match pos.kind {
-        ClipKind::Midi => clip["lengthBeats"]
-            .as_f64()
-            .ok_or(SessionError::MalformedField("lengthBeats"))?,
         ClipKind::Audio if expected_length.is_some() => {
             // Check the grant again without opening or decoding a streamed recording.
             let missing = SessionError::InvalidEdit("prepared arrangement audio is unavailable");
@@ -592,17 +652,23 @@ fn copy_arrangement_clip(
             let duration = SessionAudioDuration::capture(&edit.document, &clip).ok_or(missing)?;
             duration.beats(number(&edit.manifest["transport"], "bpm", 120.)?)
         }
-        ClipKind::Audio => audio_clip_length(edit, &clip, None)?,
+        kind => clip_length(edit, &clip, kind, None)?,
     };
+    let content = clip_to_slot(clip, pos.kind, length)?;
+    if expected_length.is_some_and(|expected| expected != length) {
+        return Err(SessionError::InvalidEdit("arrangement clip length changed"));
+    }
+    target.insert(edit, content)
+}
+
+/// What a Session slot holds for one arrangement clip `length` beats long.
+fn clip_to_slot(mut clip: Value, kind: ClipKind, length: f64) -> Result<Value, SessionError> {
     validate_number(
         length,
         f64::MIN_POSITIVE,
         MAX_BEAT,
         "arrangement clip length is outside the session beat range",
     )?;
-    if expected_length.is_some_and(|expected| expected != length) {
-        return Err(SessionError::InvalidEdit("arrangement clip length changed"));
-    }
     let fields = object(&mut clip, "arrangement clip")?;
     for key in [
         "startBeat",
@@ -614,35 +680,42 @@ fn copy_arrangement_clip(
     ] {
         fields.remove(key);
     }
-    let slot = if pos.kind == ClipKind::Midi {
-        clip
-    } else {
-        let name = fields.remove("name");
-        let mut slot = json!({"lengthBeats": length, "audio": clip});
-        if let Some(name) = name {
-            slot["name"] = name;
-        }
-        slot
-    };
-    target.insert(edit, slot)
+    if kind == ClipKind::Midi {
+        return Ok(clip);
+    }
+    let name = fields.remove("name");
+    let mut slot = json!({"lengthBeats": length, "audio": clip});
+    if let Some(name) = name {
+        slot["name"] = name;
+    }
+    Ok(slot)
 }
 
-fn copy_to_arrangement(
-    edit: &mut Candidate<'_>,
+fn clip_length(
+    edit: &Candidate<'_>,
+    clip: &Value,
+    kind: ClipKind,
+    start: Option<f64>,
+) -> Result<f64, SessionError> {
+    match kind {
+        ClipKind::Midi => clip["lengthBeats"]
+            .as_f64()
+            .ok_or(SessionError::MalformedField("lengthBeats")),
+        ClipKind::Audio => audio_clip_length(edit, clip, start),
+    }
+}
+
+/// One pass of the slot as an arrangement clip for `destination`, not placed yet.
+fn slot_to_clip(
+    edit: &Candidate<'_>,
     slot: Slot,
-    start: f64,
-) -> Result<(), SessionError> {
-    validate_number(
-        start,
-        0.,
-        MAX_BEAT,
-        "arrangement start beat is outside the supported range",
-    )?;
+    destination: usize,
+) -> Result<Value, SessionError> {
     let position = slot.existing(edit)?;
     let track = &edit.manifest["tracks"][slot.track];
     let source = &track[SLOTS][position];
     let mut clip;
-    let length = match slot.kind {
+    match slot.kind {
         ClipKind::Midi => {
             let length = number(source, "lengthBeats", 4.)?;
             let length = if length == 0. { 4. } else { length };
@@ -668,10 +741,13 @@ fn copy_to_arrangement(
                 fields.remove(key);
             }
             set_number(&mut clip, "lengthBeats", length, 0.)?;
-            length
+            ensure_same_articulations(edit, source, slot.track, destination)?;
         }
         ClipKind::Audio => {
             clip = source["audio"].clone();
+            if destination != slot.track {
+                object(&mut clip, "sessionSlots.audio")?.remove("takeId");
+            }
             if let Some(take) = clip.get("takeId").filter(|take| !take.is_null()) {
                 let id = take
                     .as_u64()
@@ -693,9 +769,54 @@ fn copy_to_arrangement(
             if let Some(name) = source.get("name").filter(|name| !name.is_null()) {
                 fields.insert("name".into(), name.clone());
             }
-            audio_clip_length(edit, &clip, Some(start))?
         }
-    };
+    }
+    Ok(clip)
+}
+
+/// The first beat from `start` where the clip covers no other clip on the track.
+fn free_start(
+    edit: &Candidate<'_>,
+    track: usize,
+    kind: ClipKind,
+    clip: &Value,
+    mut start: f64,
+) -> Result<f64, SessionError> {
+    let clock = TempoMap::from_manifest(&edit.manifest)?;
+    let mut media = SessionMedia::new(&edit.document, clock);
+    let mut spans = Vec::new();
+    for other in items(&edit.manifest["tracks"][track][kind.field()]) {
+        let span = media.arrangement_clip(other, kind, f64::INFINITY)?;
+        spans.extend(span.map(|span| (span.start, span.end)));
+    }
+    loop {
+        let end = start + clip_length(edit, clip, kind, Some(start))?;
+        let covered = spans
+            .iter()
+            .filter(|(from, to)| start < *to - 1e-9 && end > *from)
+            .map(|span| span.1)
+            .reduce(f64::max);
+        let Some(next) = covered else {
+            return Ok(start);
+        };
+        start = next;
+    }
+}
+
+fn land_on_timeline(
+    edit: &mut Candidate<'_>,
+    track: usize,
+    kind: ClipKind,
+    mut clip: Value,
+    start: f64,
+) -> Result<(), SessionError> {
+    validate_number(
+        start,
+        0.,
+        MAX_BEAT,
+        "arrangement start beat is outside the supported range",
+    )?;
+    let length = clip_length(edit, &clip, kind, Some(start))?;
     validate_span(start, length)?;
     if start + length > MAX_BEAT {
         return Err(SessionError::InvalidEdit(
@@ -706,7 +827,7 @@ fn copy_to_arrangement(
     fields.remove("clipSourceId");
     fields.insert("startBeat".into(), json!(start));
     fields.insert("active".into(), json!(true));
-    edit.insert_clip(slot.track, slot.kind, clip)
+    edit.insert_clip(track, kind, clip)
 }
 
 fn audio_clip_length(

@@ -1097,6 +1097,7 @@ impl Desktop {
                             &runtime,
                             track_menu,
                             crate::studio::SessionLayout {
+                                clipboard: Some(&workspace.arrangement.clipboard),
                                 orientation: self.settings.current.session_grid,
                                 inspector: self.settings.current.session_inspector,
                                 track_headers: self.settings.preview().dock_placement.track_headers,

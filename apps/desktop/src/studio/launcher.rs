@@ -17,8 +17,8 @@ use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNIN
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
-    MAX_SCENES, SessionClipDetail, SessionLayout, SlotClipboard, StudioInput, StudioLaunch,
-    StudioPlayback, StudioRuntime, index, label, project_tracks, scene_count, track_name,
+    MAX_SCENES, SessionClipDetail, SessionLayout, StudioInput, StudioLaunch, StudioPlayback,
+    StudioRuntime, index, label, project_tracks, scene_count, track_name,
 };
 
 use super::authoring::{SlotAddress, Target};
@@ -297,26 +297,18 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         runtime: &StudioRuntime,
-        (session, held, clipboard): (
-            &ProjectSession,
-            &mut Option<HeldSlot>,
-            &mut Option<SlotClipboard>,
-        ),
+        (session, held): (&ProjectSession, &mut Option<HeldSlot>),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
-        (layout, selected, show_cue, fold_id): (SessionLayout, Option<Target>, bool, egui::Id),
+        (layout, selected, show_cue, fold_id): (SessionLayout<'_>, Option<Target>, bool, egui::Id),
     ) -> StudioInput {
         let SessionLayout {
+            clipboard,
             orientation,
             inspector,
             track_headers,
         } = layout;
         let stamp = session.stamp();
-        if clipboard.is_some_and(|slot| {
-            session.session_clip_id(slot.source.track, slot.source.scene) != Some(slot.clip)
-        }) {
-            *clipboard = None;
-        }
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
         let mut input = StudioInput::default();
@@ -1178,7 +1170,7 @@ struct GridControls<'a> {
     launch: Option<&'a StudioLaunch>,
     stamp: Stamp,
     held: &'a mut Option<HeldSlot>,
-    clipboard: &'a mut Option<SlotClipboard>,
+    clipboard: Option<&'a crate::clip_transfer::ClipTransfer>,
     edit: &'a mut Option<Target>,
     input: &'a mut StudioInput,
     track_menu: TrackMenu<'a>,
@@ -1405,8 +1397,11 @@ impl GridControls<'_> {
         target: Target,
         (icon, label, id): (Glyph, &'static str, Shortcut),
     ) {
-        let able =
-            super::cell_edit::commands(self.session, *self.clipboard, target, id, 0.).is_ok();
+        let able = id == Shortcut::EditPaste
+            && self
+                .clipboard
+                .is_some_and(|clipboard| clipboard.holds_block())
+            || super::cell_edit::commands(self.session, self.clipboard, target, id, 0.).is_ok();
         let label = self.track_menu.language.text(label);
         let clicked = if id == Shortcut::EditDelete {
             menu::delete(ui, menu::Object::Clip, label, able)
@@ -1430,7 +1425,7 @@ impl GridControls<'_> {
 
     fn scene_menu(&mut self, ui: &mut Ui, grid: &SessionGrid, scene: usize) {
         use Shortcut::{
-            EditCopyAcross, EditDelete, EditDuplicate, InsertScene, LaunchScene, Rename,
+            EditCopyAcross, EditDelete, EditDuplicate, EditPaste, InsertScene, LaunchScene, Rename,
         };
         let target = Target::Scene(scene);
         let language = self.track_menu.language;
@@ -1502,6 +1497,7 @@ impl GridControls<'_> {
             let across = (Glyph::Arrow, "Copy scene to Arrangement", EditCopyAcross);
             self.cell_item(ui, target, across);
             ui.separator();
+            self.cell_item(ui, target, (Glyph::Paste, "Paste", EditPaste));
             let duplicate = (Glyph::Duplicate, "Duplicate scene", EditDuplicate);
             self.cell_item(ui, target, duplicate);
             self.cell_item(ui, target, (Glyph::Trash, "Delete scene", EditDelete));

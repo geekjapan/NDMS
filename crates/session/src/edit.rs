@@ -581,7 +581,9 @@ impl<'a> Candidate<'a> {
             | SetSessionSlotLength { .. }
             | ArrangementClipToSession { .. }
             | ArrangementClipToSessionAt { .. }
-            | SessionSlotToArrangement { .. } => crate::session_slots::apply(self, command)?,
+            | SessionSlotToArrangement { .. }
+            | PasteClipsToSession { .. }
+            | PasteSessionSlot { .. } => crate::session_slots::apply(self, command)?,
             SetSessionLaunchQuant { .. }
             | SetSessionFollowEnabled { .. }
             | SetSessionRecordLength { .. }

@@ -763,7 +763,17 @@ impl Language {
             "Deactivate" => "無効にする",
             "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
             "Select a Session clip first." => "先にセッションのクリップを選んでください。",
-            "Copy a Session clip first." => "先にセッションのクリップをコピーしてください。",
+            "Clip edit" => "クリップの編集",
+            "Copy a clip before pasting." => "先にクリップをコピーしてください。",
+            "Paste a MIDI clip onto an instrument track, or an audio clip onto an audio track." => {
+                "MIDI クリップはインストゥルメントトラックに、オーディオクリップはオーディオトラックにペーストしてください。"
+            }
+            "Pasted 1 clip from the Arrangement" => {
+                "アレンジメントのクリップを 1 個ペーストしました"
+            }
+            "Pasted {count} clips from the Arrangement" => {
+                "アレンジメントのクリップを {count} 個ペーストしました"
+            }
             "Paste onto another slot of the same kind of track." => {
                 "同じ種類のトラックにある別のスロットに貼り付けてください。"
             }

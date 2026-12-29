@@ -54,6 +54,43 @@ impl ClipSnapshot {
     pub fn start_beat(&self) -> f64 {
         self.0.clip["startBeat"].as_f64().unwrap_or_default()
     }
+
+    /// The copied clip for a Session slot of `track`. Its take lane stays behind when the
+    /// clip leaves its track.
+    pub(crate) fn slot_clip(
+        &self,
+        edit: &mut Candidate<'_>,
+        track: usize,
+    ) -> Result<Value, SessionError> {
+        self.check_destination(edit, track)?;
+        let mut clip = self.0.clip.clone();
+        if let Some(sample) = &self.0.sample {
+            sample.restore(edit, &mut clip)?;
+        }
+        let takes = items(&edit.manifest["tracks"][track]["takes"]);
+        if edit.ids.0[track].id != self.0.track
+            || !takes.iter().any(|take| take["id"] == clip["takeId"])
+        {
+            object(&mut clip, "clip")?.remove("takeId");
+        }
+        Ok(clip)
+    }
+
+    fn check_destination(&self, edit: &Candidate<'_>, track: usize) -> Result<(), SessionError> {
+        if self.0.generation != edit.generation {
+            return Err(SessionError::InvalidEdit(
+                "clipboard clip belongs to a different project generation",
+            ));
+        }
+        if let Some(map) = &self.0.articulation_map
+            && *map != edit.manifest["tracks"][track]["articulationMap"]
+        {
+            return Err(SessionError::InvalidEdit(
+                "destination track has a different articulation map",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ProjectSession {
@@ -107,12 +144,8 @@ pub(crate) fn paste(
     snapshot: &ClipSnapshot,
 ) -> Result<(), SessionError> {
     let source = &snapshot.0;
-    if source.generation != edit.generation {
-        return Err(SessionError::InvalidEdit(
-            "clipboard clip belongs to a different project generation",
-        ));
-    }
     let destination = edit.track_index(track)?;
+    snapshot.check_destination(edit, destination)?;
     edit.clip_track(destination, source.kind)?;
     let mut clip = source.clip.clone();
     let previous_start = snapshot.start_beat();
@@ -122,13 +155,6 @@ pub(crate) fn paste(
                 .as_f64()
                 .ok_or(SessionError::MalformedField("lengthBeats"))?;
             validate_span(start, length)?;
-            if let Some(map) = &source.articulation_map
-                && *map != edit.manifest["tracks"][destination]["articulationMap"]
-            {
-                return Err(SessionError::InvalidEdit(
-                    "destination track has a different articulation map",
-                ));
-            }
         }
         ClipKind::Audio => {
             validate_position(start)?;
