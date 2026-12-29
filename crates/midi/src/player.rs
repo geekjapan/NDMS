@@ -41,9 +41,33 @@ enum Source {
         index: usize,
         start: f64,
         launched: f64,
-        follow_at: f64,
+        follow: FollowClock,
         gain: f32,
     },
+}
+
+#[derive(Clone, Copy)]
+struct FollowClock {
+    start: f64,
+    base: f64,
+}
+
+impl FollowClock {
+    fn new(beat: f64) -> Self {
+        Self {
+            start: beat,
+            base: 0.0,
+        }
+    }
+
+    fn due(self, slot: &crate::Slot, enabled: bool) -> f64 {
+        let rules = slot.rules;
+        if enabled && !rules.bypass && (rules.follow_a != 0 || rules.follow_b != 0) {
+            self.start + self.base + follow_length(slot)
+        } else {
+            f64::INFINITY
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +80,18 @@ enum Reset {
 struct Launch {
     scene: usize,
     beat: f64,
+}
+
+impl Launch {
+    fn follow(self, timeline: &MidiTimeline, now: f64) -> Option<Self> {
+        let interval = timeline.scenes[self.scene]
+            .follow
+            .filter(|_| timeline.follow)?;
+        Some(Self {
+            scene: (self.scene + 1) % timeline.scenes.len(),
+            beat: quantize(self.beat + interval, timeline.quant).max(now),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -180,7 +216,6 @@ pub struct MidiPlayer {
     sample_rate: f64,
     scene_count: usize,
     quant: f64,
-    follow_enabled: bool,
     audio_enabled: bool,
     arrangement_running: bool,
     sources: Vec<Source>,
@@ -205,7 +240,7 @@ pub struct MidiPlayer {
     pending_scene: Option<Launch>,
     pending_scene_clock: Option<SceneBoundary>,
     scene_clock_change: Option<SceneClockChange>,
-    active_scene: Option<usize>,
+    active_scene: Option<Launch>,
     scene_follow: Option<Launch>,
     reset: Option<Reset>,
     rng: u32,
@@ -224,7 +259,6 @@ impl MidiPlayer {
             sample_rate: timeline.sample_rate,
             scene_count: timeline.scenes.len(),
             quant: timeline.quant,
-            follow_enabled: timeline.follow,
             audio_enabled,
             arrangement_running: true,
             sources: vec![Source::Arrangement; count],
@@ -454,19 +488,19 @@ impl MidiPlayer {
             let before = old.tracks[track].slots.get(slot)?;
             slot_index(&next.tracks[track], scene_after(before.scene))
         };
+        let beat = self.beat();
         for (track, source) in self.sources.iter_mut().enumerate() {
-            if let Source::Slot {
-                index, follow_at, ..
-            } = source
-            {
+            if let Source::Slot { index, follow, .. } = source {
                 let new_index = slot_after(track, *index).expect("validated active slot");
                 let before = &old.tracks[track].slots[*index];
                 let after = &next.tracks[track].slots[new_index];
                 if before.length() != after.length() {
                     self.resized[track] = before.midi().is_some();
-                    if before.rules.follow_beats <= 0.0 {
-                        *follow_at += after.length() - before.length();
-                    }
+                }
+                if before.rules.bypass && !after.rules.bypass {
+                    let interval = follow_length(after);
+                    let elapsed = (beat - follow.start).max(0.);
+                    follow.base = (elapsed / interval).floor() * interval;
                 }
                 *index = new_index;
             }
@@ -500,7 +534,16 @@ impl MidiPlayer {
         if let Some(change) = &mut self.scene_clock_change {
             change.scene = scene_after(change.scene);
         }
-        self.active_scene = self.active_scene.map(scene_after);
+        if let Some(active) = &mut self.active_scene {
+            let previous = old.scenes[active.scene].follow;
+            active.scene = scene_after(active.scene);
+            if old.follow != next.follow
+                || old.quant != next.quant
+                || previous != next.scenes[active.scene].follow
+            {
+                self.scene_follow = active.follow(next, beat);
+            }
+        }
         self.scene_count = next.scenes.len();
         self.refresh_pending_scene();
         if old.sample_rate != next.sample_rate {
@@ -518,7 +561,6 @@ impl MidiPlayer {
         self.articulation
             .adopt_prepared_storage(&mut replacement.articulation);
         self.quant = next.quant;
-        self.follow_enabled = next.follow;
         self.timeline_identity = next.identity;
         true
     }
@@ -553,7 +595,7 @@ impl MidiPlayer {
     }
 
     pub fn active_scene(&self) -> Option<usize> {
-        self.active_scene
+        self.active_scene.map(|launch| launch.scene)
     }
 
     pub fn active_slot(&self, timeline: &MidiTimeline, track: usize) -> Option<(usize, f64)> {
@@ -1278,17 +1320,20 @@ impl MidiPlayer {
             if let Source::Slot {
                 start,
                 launched,
-                follow_at,
+                follow,
                 ..
             } = source
             {
                 *start += delta;
                 *launched += delta;
-                *follow_at += delta;
+                follow.start += delta;
             }
         }
         for repeat in self.repeats.iter_mut().flatten() {
             repeat.beat += delta;
+        }
+        if let Some(active) = &mut self.active_scene {
+            active.beat += delta;
         }
         if let Some(follow) = &mut self.scene_follow {
             follow.beat += delta;
@@ -1545,17 +1590,11 @@ impl MidiPlayer {
             if let Some(launch) = self.pending_scene.filter(|launch| self.is_due(launch.beat)) {
                 self.launch_revision = self.launch_revision.wrapping_add(1);
                 self.pending_scene = None;
-                self.active_scene = Some(launch.scene);
                 let origin = self
                     .pending_scene_clock
-                    .map_or(launch.beat, |clock| clock.launch.beat);
-                self.scene_follow = timeline.scenes[launch.scene]
-                    .follow
-                    .filter(|_| timeline.follow)
-                    .map(|length| Launch {
-                        scene: (launch.scene + 1) % self.scene_count,
-                        beat: quantize(origin + length, self.quant).max(launch.beat),
-                    });
+                    .map_or(launch, |clock| clock.launch);
+                self.active_scene = Some(origin);
+                self.scene_follow = origin.follow(timeline, launch.beat);
             }
 
             if self.pending_scene.is_none()
@@ -1620,11 +1659,11 @@ impl MidiPlayer {
                     && self.repeats[index].is_none()
                     && let Source::Slot {
                         index: slot,
-                        follow_at,
+                        follow,
                         gain,
                         ..
                     } = self.sources[index]
-                    && self.is_due(follow_at)
+                    && self.is_due(follow.due(&track.slots[slot], timeline.follow))
                 {
                     let rules = track.slots[slot].rules;
                     let total = rules.weight_a + rules.weight_b;
@@ -1635,10 +1674,16 @@ impl MidiPlayer {
                         rules.follow_b
                     };
                     if action == 0 {
-                        if let Source::Slot { follow_at, .. } = &mut self.sources[index] {
-                            *follow_at = beat + follow_length(track, slot);
+                        if let Source::Slot { follow, .. } = &mut self.sources[index] {
+                            *follow = FollowClock::new(beat);
                         }
                     } else {
+                        let due = follow.due(&track.slots[slot], timeline.follow);
+                        let follow_at = if self.clock().frame(due, 0.0) < self.position {
+                            beat
+                        } else {
+                            due
+                        };
                         let target = follow_target(track, slot, action, rules.jump, &mut self.rng);
                         let previous = self.sources[index];
                         self.change_source(index, track, target, follow_at, false, gain)?;
@@ -1700,13 +1745,13 @@ impl MidiPlayer {
                 if let Source::Slot {
                     index: slot,
                     start,
-                    follow_at,
+                    follow,
                     ..
                 } = self.sources[index]
                 {
                     let slot = &track.slots[slot];
                     if self.launches[index].is_none() && self.repeats[index].is_none() {
-                        next = next.min(self.next_frame(follow_at));
+                        next = next.min(self.next_frame(follow.due(slot, timeline.follow)));
                     }
                     if !slot.looped() {
                         next = next.min(self.next_frame(start + slot.length()));
@@ -1934,19 +1979,11 @@ impl MidiPlayer {
             } else {
                 0.0
             };
-            let follow_at = if self.follow_enabled
-                && !rules.bypass
-                && (rules.follow_a != 0 || rules.follow_b != 0)
-            {
-                beat + follow_length(track, slot)
-            } else {
-                f64::INFINITY
-            };
             Source::Slot {
                 index: slot,
                 start: beat - phase,
                 launched: beat,
-                follow_at,
+                follow: FollowClock::new(beat),
                 gain,
             }
         } else if self.arrangement_running {
@@ -2050,8 +2087,7 @@ fn slot_index(track: &Track, scene: usize) -> Option<usize> {
         .ok()
 }
 
-fn follow_length(track: &Track, slot: usize) -> f64 {
-    let content = &track.slots[slot];
+fn follow_length(content: &crate::Slot) -> f64 {
     let rules = content.rules;
     if rules.follow_beats > 0.0 {
         rules.follow_beats
