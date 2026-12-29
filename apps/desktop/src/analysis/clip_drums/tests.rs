@@ -386,17 +386,51 @@ fn click_at(app: &mut Desktop, ctx: &Context, bounds: accesskit::Rect, button: P
 
 #[test]
 fn f0840_audio_clip_menu_runs_both_model_free_workers() {
-    let (_scratch, seed) = fixture(percussion);
+    let (scratch, seed) = fixture(percussion);
+    let path = scratch.path().join("input.wav");
+    let original = fs::read(&path).unwrap();
     for (label, notes) in [("Convert Drums", 4), ("Slice to New MIDI Track", 5)] {
-        let workspace = from_menu(&seed, None, "Convert ⏵", label);
-        let document = workspace.session.document();
-        let result = &document.manifest()["tracks"][1]["midiClips"][0];
+        let mut workspace = from_menu(&seed, None, "Convert ⏵", label);
+        let session = &mut workspace.session;
+        let after = session.document().manifest().clone();
+        assert_eq!(after["tracks"][0], seed.document().manifest()["tracks"][0]);
+        let result = &after["tracks"][1]["midiClips"][0];
         assert_eq!(result["notes"].as_array().unwrap().len(), notes);
+        let state = rack(session.document());
         if notes == 5 {
-            let rack = rack(document);
-            assert_eq!(rack.chains.len(), notes);
-            assert_eq!(rack.chains[0].sampler.as_ref().unwrap().frames, 1480);
+            assert_eq!(state.chains.len(), notes);
+            assert_eq!(state.chains[0].sampler.as_ref().unwrap().frames, 1480);
+        } else {
+            assert_eq!(state.chains.len(), 3);
+            for (n, pitch) in result["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip([36, 38, 42, 36])
+            {
+                assert_eq!(n["pitch"], pitch);
+            }
+            let kick = state.chains[0].sampler.as_ref().unwrap();
+            assert!((kick.samples[120] - 0.6).abs() < 1e-6);
         }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), seed.document().manifest());
+        assert!(!session.can_undo());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let destination = scratch.path().join(format!("rack-{notes}.nota"));
+        ndms_storage::save_as(session.document(), &destination).unwrap();
+        let reopened = ProjectDocument::open(&destination).unwrap();
+        assert_eq!(rack(&reopened), state);
+        assert_eq!(reopened.manifest()["tracks"][1]["midiClips"][0], *result);
+        assert!(
+            render_kit(&reopened)
+                .frames
+                .iter()
+                .flatten()
+                .any(|x| x.abs() > 0.05)
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 }
 
@@ -412,22 +446,21 @@ fn open_menu(
     let mut app = Desktop::empty(None, Vec::new());
     app.workspace = Some(Workspace::new(seed.document().clone(), &ctx, false));
     app.analysis.assets = models;
-    let view = frame(&mut app, &ctx, vec![]);
+    let submenu = clip_menu(&mut app, &ctx, menu_name);
+    (app, ctx, submenu)
+}
+
+fn clip_menu(app: &mut Desktop, ctx: &Context, menu_name: &str) -> FullOutput {
+    let view = frame(app, ctx, vec![]);
     click_at(
-        &mut app,
-        &ctx,
+        app,
+        ctx,
         node(&view, "Test audio").1,
         PointerButton::Secondary,
     );
-    let menu = frame(&mut app, &ctx, vec![]);
-    click_at(
-        &mut app,
-        &ctx,
-        node(&menu, menu_name).1,
-        PointerButton::Primary,
-    );
-    let submenu = frame(&mut app, &ctx, vec![]);
-    (app, ctx, submenu)
+    let menu = frame(app, ctx, vec![]);
+    click_at(app, ctx, node(&menu, menu_name).1, PointerButton::Primary);
+    frame(app, ctx, vec![])
 }
 
 fn choose(app: &mut Desktop, ctx: &Context, menu: &FullOutput, label: &str) {
@@ -755,4 +788,67 @@ fn f0840_convert_grid_spans_the_displayed_length_and_local_drums_follow_tempo() 
         assert!((notes[0]["start"].as_f64().unwrap() - first).abs() < 1e-9);
         assert_eq!(rack(doc).chains.len(), 3);
     }
+}
+
+#[test]
+#[ignore = "requires the approved local Basic Pitch model and runtime"]
+fn f0840_verifying_a_folder_refreshes_convert_and_cancel_preserves_the_project() {
+    let approved = std::env::var_os("NDMS_TEST_ANALYSIS_ASSETS").unwrap();
+    let (_scratch, seed) = clip_fixture(24 * RATE as usize, |i| {
+        (i as f64 * std::f64::consts::TAU * 440. / f64::from(RATE)).sin() as f32 * 0.2
+    });
+    let (mut app, ctx, menu) = open_menu(&seed, None, "Convert ⏵");
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    choose(&mut app, &ctx, &menu, "Set up Basic Pitch…");
+    node(&frame(&mut app, &ctx, vec![]), "Install Basic Pitch…");
+    // Supply only the folder picker result. Verification, menu refresh and inference run normally.
+    app.analysis.open_dialog(
+        &ctx,
+        std::future::ready(Some(crate::analysis::Selection::Assets(approved.into()))),
+    );
+    frame(&mut app, &ctx, vec![]);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while app.analysis.worker.is_some() {
+        assert!(Instant::now() < deadline, "asset verification timed out");
+        app.analysis.poll_worker();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.analysis_visible = false;
+    let menu = clip_menu(&mut app, &ctx, "Convert ⏵");
+    assert!(!has_text(&menu, "Set up Basic Pitch…"));
+    node(&menu, "Harmony to new MIDI track");
+    choose(&mut app, &ctx, &menu, "Melody to new MIDI track");
+    assert!(app.analysis.converting());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let progress = *app
+            .analysis
+            .worker
+            .as_ref()
+            .unwrap()
+            .progress
+            .lock()
+            .unwrap();
+        if progress.is_some_and(|p| p.stage == Stage::Inference) {
+            break;
+        }
+        app.tick_clip_analysis(&ctx);
+        assert!(
+            app.analysis.converting() && Instant::now() < deadline,
+            "missing inference progress"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    frame(&mut app, &ctx, vec![]);
+    let modal = frame(&mut app, &ctx, vec![]);
+    choose(&mut app, &ctx, &modal, "Cancel operation");
+    finish(&mut app, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), seed.document().manifest());
+    assert!(!session.can_undo());
+    assert!(
+        app.notice
+            .is_some_and(|notice| notice.message.contains("cancelled"))
+    );
 }
