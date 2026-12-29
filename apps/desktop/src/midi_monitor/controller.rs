@@ -1128,7 +1128,11 @@ impl Controller {
                 if ui.add(quiet_button("Cancel learning")).clicked() {
                     self.pending = None;
                 }
-                ui.label(secondary("Move a control or press a button."));
+                ui.label(secondary(if self.song.learn && self.song.phone_connected {
+                    "Move a Remote knob, XY or tilt axis, or a MIDI control."
+                } else {
+                    "Move a control or press a button."
+                }));
             } else if self.script_rack_pick(u64::MAX).is_some() {
                 if ui.add(quiet_button("Cancel learning")).clicked()
                     && let Some(learn) = &mut self.script_learn
@@ -1138,7 +1142,9 @@ impl Controller {
                 ui.label(secondary("Move a control on the selected MIDI input."));
             } else if ui
                 .add_enabled(
-                    self.learn_input_available() && target.is_some(),
+                    (self.learn_input_available()
+                        || (self.song.learn && self.song.phone_connected))
+                        && target.is_some(),
                     quiet_button("Learn"),
                 )
                 .clicked()

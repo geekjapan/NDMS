@@ -455,6 +455,25 @@ impl RemotePanel {
         self.running() && self.hub.has_active_clients()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn prepare_phone(
+        &self,
+        monitor: &mut crate::midi_monitor::Monitor,
+        session: &ProjectSession,
+        writing: bool,
+        can_learn: bool,
+    ) {
+        let connected = self.running()
+            && self
+                .hub
+                .active_clients()
+                .iter()
+                .any(|peer| peer.device.access == Access::Control);
+        monitor.set_phone_connected(connected);
+        self.hub
+            .set_phone_controls(monitor.phone_controls(session, writing, can_learn));
+    }
+
     pub(crate) fn set_host_capabilities(&mut self, mut capabilities: HostCapabilities) {
         capabilities.macros = self.presentation.has_controls();
         capabilities.xy = capabilities.macros;

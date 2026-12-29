@@ -4468,6 +4468,8 @@ impl Desktop {
     fn tick_remote(&mut self, ctx: &Context, draining: bool) {
         let draining = draining || self.remote.poll_network();
         if !draining && !self.remote.running() {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            self.midi_monitor.set_phone_connected(false);
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
@@ -4484,9 +4486,18 @@ impl Desktop {
             self.suspend_remote();
             return;
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let writing = self.parameter_write_available();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.remote.prepare_phone(
+            &mut self.midi_monitor,
+            &workspace.session,
+            writing,
+            !recording && !draining,
+        );
         let mut capabilities = self.playback.remote_capabilities(&workspace.session);
         if recording {
             capabilities.performance_only = true;
@@ -4586,6 +4597,22 @@ impl Desktop {
                         .remote_input(&workspace.session, &event, &mut self.recording);
                 }
             } else if !draining {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if let HostAction::PhoneControls { moves, learning } = event.action {
+                    if let Some(workspace) = &self.workspace {
+                        let commands = self.midi_monitor.phone_commands(
+                            &workspace.session,
+                            moves,
+                            learning,
+                            event.host_time,
+                            writing,
+                        );
+                        if !commands.is_empty() {
+                            self.dispatch(Action::ControllerCommands(commands), ctx);
+                        }
+                    }
+                    continue;
+                }
                 self.remote_event(ctx, event.action);
             }
         }
