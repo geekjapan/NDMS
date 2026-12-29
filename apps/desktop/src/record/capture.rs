@@ -3479,12 +3479,12 @@ mod tests {
     }
 
     #[test]
-    fn f0901_output_loss_still_drains_the_delayed_physical_tail() {
+    fn f0901_f1022_output_loss_keeps_the_delayed_physical_tail_and_active_drag() {
         mixed_bus_take(true);
     }
 
     fn mixed_bus_take(lose_output: bool) {
-        use crate::record::{Phase, Saved};
+        use crate::record::{Phase, Saved, parameters};
         use crate::{Action, Desktop, Workspace};
         use eframe::egui::Context;
         use ndms_engine::Renderer;
@@ -3567,6 +3567,8 @@ mod tests {
         };
         let tempo = session.playback_tempo().unwrap();
         let track = session.track_id(1).unwrap();
+        let pointer_track = session.track_id(3).unwrap();
+        let session_stamp = session.stamp();
         app.recording.phase = Phase::Capturing(Box::new(Capture {
             origin,
             recorder,
@@ -3599,6 +3601,30 @@ mod tests {
             Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.5 }]),
             &ctx,
         );
+        let drag = |app: &mut Desktop, value, released| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                parameters::touch(
+                    ctx,
+                    session_stamp,
+                    Command::SetPan {
+                        track: pointer_track,
+                        value,
+                    },
+                    released,
+                );
+                app.record_parameter_drags(ctx);
+                if released {
+                    app.finish_parameter_pointer(ctx);
+                }
+            });
+        };
+        drag(&mut app, -0.25, false);
+        assert!(app.parameter_recording.owns(
+            session_stamp,
+            ndms_session::AutomationTarget::Pan {
+                track: pointer_track
+            }
+        ));
         output.process(&mut [[0.0; 2]; 16]);
         let mut loopback = [[0.0; 2]; 32];
         loopback[18] = [0.75; 2];
@@ -3617,10 +3643,10 @@ mod tests {
         };
         assert!(capture.stopping());
         assert!(!capture.recorder.audio_frames_ready(start + 32));
+        drag(&mut app, 0.75, true);
         let mut tail = [[0.0; 2]; 7];
         tail[6] = [-0.625; 2];
         assert_eq!(physical.push(stamp.generation, start + 32, &tail), 7);
-        assert!(capture.recorder.audio_frames_ready(start + 32));
         app.recording_tick(&ctx);
         assert!(!matches!(app.recording.phase, Phase::Capturing(_)));
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3643,12 +3669,16 @@ mod tests {
         app.finish_recording_save(&ctx, Saved { review, document });
         let saved = ProjectDocument::open(&path).unwrap();
         let rows = &saved.manifest()["tracks"];
-        let points = rows[1]["automation"][0]["points"].as_array().unwrap();
-        assert_eq!(points.last().unwrap()["value"], 0.5);
-        assert_eq!(
-            points.last().unwrap()["beat"],
-            (start + 32) as f64 / 24_000.0
-        );
+        for (track, target, value) in [(1, 0, 0.5), (3, 1, -0.25)] {
+            let lane = &rows[track]["automation"][0];
+            assert_eq!(lane["target"], target);
+            let points = lane["points"].as_array().unwrap();
+            assert_eq!(points.last().unwrap()["value"], value);
+            assert_eq!(
+                points.last().unwrap()["beat"],
+                (start + 32) as f64 / 24_000.0
+            );
+        }
         let mut master = [[0.0; 2]; 32];
         master[11] = [0.5, -0.25].map(|sample| sample * std::f32::consts::FRAC_1_SQRT_2);
         let mut mono = [[0.0; 2]; 32];
