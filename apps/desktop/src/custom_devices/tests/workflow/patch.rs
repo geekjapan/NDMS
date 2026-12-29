@@ -150,3 +150,76 @@ fn f2379_patch_edited_on_the_card_changes_audio_after_approval_and_reopening() {
     reopened.frame(vec![]);
     assert_eq!(reopened.render(), wet);
 }
+
+#[test]
+fn f2379_midi_and_instrument_patches_render_only_after_the_saved_source_is_approved() {
+    for (stage, label, field, value) in [
+        (
+            DeviceKind::Midi,
+            "Custom MIDI Effect",
+            "out.pitch value",
+            "78",
+        ),
+        (
+            DeviceKind::Instrument,
+            "Custom Instrument",
+            "Patch voices",
+            "16",
+        ),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let original = folder.path().join("Before.nota");
+        project(&original);
+        let mut editor = Editor::open(&original);
+        editor.ctx.enable_accesskit();
+        editor
+            .ctx
+            .style_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        editor.click(label);
+        editor.click("Inspect saved source");
+        editor.click("Edit source");
+        editor.click("Start a patch");
+        if stage == DeviceKind::Midi {
+            editor.patch_click("Select out");
+        }
+        editor.patch_click(field);
+        editor.replace_text(value);
+        editor.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        editor.patch_click("Validate draft");
+        editor.patch_click("Save source");
+        editor.frame(vec![]);
+        let saved = folder.path().join("Edited.nota");
+        assert!(editor.app.save_to(&editor.ctx, &saved, false));
+
+        let mut reopened = Editor::open(&saved);
+        let review = Review::read(reopened.session(), device(reopened.session(), stage)).unwrap();
+        let graph: serde_json::Value = serde_json::from_str(&review.source).unwrap();
+        if stage == DeviceKind::Midi {
+            assert_eq!(graph["blocks"][1]["params"]["pitch"], 78.0);
+            reopened.click("Custom Instrument");
+            reopened.click("Inspect saved source");
+            reopened.click("Approve this version");
+            reopened.frame(vec![]);
+        } else {
+            assert_eq!(graph["voices"], 16);
+        }
+        assert!(!reopened.approved(stage, 0));
+        let before = reopened.render();
+        reopened.click(label);
+        reopened.click("Inspect saved source");
+        reopened.click("Approve this version");
+        reopened.frame(vec![]);
+        let after = reopened.render();
+        assert!(after.iter().flatten().all(|s| s.is_finite()));
+        assert!(after.iter().flatten().any(|s| s.abs() > 1e-5));
+        if stage == DeviceKind::Midi {
+            // This synthetic instrument reports the incoming note pitch as amplitude.
+            assert!(before[0][0] > 0.);
+            for (dry, wet) in before.iter().flatten().zip(after.iter().flatten()) {
+                assert!((wet - dry * 78.0 / 60.0).abs() < 1e-6);
+            }
+        } else {
+            assert_eq!(before, [[0.0; 2]; 128]);
+        }
+    }
+}
