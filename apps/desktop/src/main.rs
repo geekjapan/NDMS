@@ -4450,7 +4450,8 @@ impl Desktop {
         self.playback.clear_mix_previews();
         if let Some(workspace) = &self.workspace {
             for event in releases {
-                self.playback.remote_input(&workspace.session, &event);
+                self.playback
+                    .remote_input(&workspace.session, &event, &mut self.recording);
             }
         }
     }
@@ -4470,28 +4471,30 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
-        let recording = !draining && (self.recording.capturing() || self.strata_busy());
+        let recording = self.recording.capturing();
         if !draining
             && (self.modal.is_some()
                 || self.pending_project_save.is_some()
                 || self.after_export.is_some()
-                || recording)
+                || self.strata_busy()
+                || (recording
+                    && !self.recording.arrangement_captures_parameters()
+                    && self.recording.slot_indicator().is_none()))
         {
             self.suspend_remote();
-            if !recording
-                || self.modal.is_some()
-                || self.pending_project_save.is_some()
-                || self.after_export.is_some()
-                || self.recording.slot_indicator().is_none()
-            {
-                return;
-            }
+            return;
         }
         let Some(workspace) = &mut self.workspace else {
             return;
         };
-        self.remote
-            .set_host_capabilities(self.playback.remote_capabilities(&workspace.session));
+        let mut capabilities = self.playback.remote_capabilities(&workspace.session);
+        if recording {
+            capabilities.performance_only = true;
+            capabilities.notes = true;
+            capabilities.expression = true;
+            capabilities.cc = true;
+        }
+        self.remote.set_host_capabilities(capabilities);
         let before = workspace.session.stamp();
         let selected = workspace.selected_track();
         let sample_rate = self
@@ -4544,11 +4547,8 @@ impl Desktop {
                 },
             );
         }
-        if recording {
-            self.remote.refresh_suspended(&workspace.session, clock);
-            return;
-        }
-        let notes = if has_clients
+        let notes = if !recording
+            && has_clients
             && !self.exit_approved
             && (self.editor_visible || workspace.editor.is_floating())
         {
@@ -4582,7 +4582,8 @@ impl Desktop {
                     | HostAction::ControlChange { .. }
             ) {
                 if let Some(workspace) = &self.workspace {
-                    self.playback.remote_input(&workspace.session, &event);
+                    self.playback
+                        .remote_input(&workspace.session, &event, &mut self.recording);
                 }
             } else if !draining {
                 self.remote_event(ctx, event.action);
@@ -4772,8 +4773,9 @@ impl Desktop {
             self.finish_transport_automation(ctx);
         }
         self.recording.sync_asio_input(self.playback.asio_input());
-        // A gamepad can still have timestamped input waiting in the desktop poll.
-        let recording_after_typing = self.recording.gamepad_take().is_some();
+        // Drain timestamped input before closing the take at its stop frame.
+        let recording_after_typing = self.recording.gamepad_take().is_some()
+            || (self.recording.capturing() && self.remote.running());
         if !recording_after_typing {
             self.recording_tick(ctx);
         }

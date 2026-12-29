@@ -485,10 +485,6 @@ impl RemotePanel {
         }
     }
 
-    pub(crate) fn refresh_suspended(&self, session: &ProjectSession, transport: &Transport) {
-        self.hub.refresh_suspended(session, transport);
-    }
-
     pub(crate) fn suspend(&self) -> Vec<RemoteEvent> {
         self.hub.suspend()
     }

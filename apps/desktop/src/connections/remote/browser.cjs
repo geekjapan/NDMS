@@ -13,7 +13,7 @@ async function step(name) {
 }
 
 async function exercise(browser) {
-  const { host, port, code } = JSON.parse((await messages.next()).value);
+  const { scenario, host, port, code } = JSON.parse((await messages.next()).value);
   const origin = 'http://127.0.0.1:' + port;
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
@@ -34,6 +34,34 @@ async function exercise(browser) {
   assert.equal(new URL(page.url()).hash, '');
 
   const button = name => page.getByRole('button', { name, exact: true });
+  if (scenario === 'notes') {
+    await step('record');
+    for (const [index, screen] of ['Keys', 'Pads'].entries()) {
+      if (index) {
+        const tracks = page.locator('#tracks');
+        const id = await tracks.locator('option').nth(1).getAttribute('value');
+        const changed = ws.waitForEvent('framereceived', { predicate: ({ payload }) => {
+          const packet = JSON.parse(payload);
+          return packet.t === 'proj' && packet.you === Number(id);
+        } });
+        await tracks.selectOption(id);
+        await changed;
+      }
+      await page.locator('[data-screen="' + screen + '"]').tap();
+      const note = page.locator('[data-pitch]').first();
+      await note.waitFor();
+      const pitch = await note.getAttribute('data-pitch');
+      const box = await note.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.8);
+      await page.mouse.down();
+      await step(index + ' ' + pitch);
+      if (index) await page.close();
+      else await page.mouse.up();
+      await step(index + ' 0');
+    }
+    assert.deepEqual(errors, []);
+    return;
+  }
   const focus = pattern => page.locator('#controller-focus').filter({ hasText: pattern }).waitFor();
   const value = (selector, expected) => page.waitForFunction(
     ([selector, expected]) => document.querySelector(selector)?.value === expected,

@@ -36,9 +36,83 @@ fn remote_chromium_controls_the_desktop_and_follows_hardware() {
     let b = session.track_id(2).unwrap();
     let filter = session.device_id(b, DeviceKind::Audio, 1).unwrap();
     assert_eq!(workspace.selected_track(), Some(a));
+    let mut after = None;
+    let mut pending = None;
+    let steps = exercise(&mut app, &ctx, "hardware", |app, step| {
+        let workspace = app.workspace.as_ref().unwrap();
+        let session = &workspace.session;
+        match step {
+            "grant" => {
+                let phone = app.remote.hub.active_clients().pop().unwrap();
+                assert_eq!(phone.device.access, Access::PlayNotes);
+                app.remote
+                    .handle(Intent::Access(phone.device.id, Access::Control))
+                    .unwrap();
+            }
+            "suspend" => {
+                pending = Some(app.recording.test_pending_slot(session.stamp(), a, 0));
+                app.tick_remote(&ctx, false);
+            }
+            "resume" => {
+                assert!(app.recording.capturing());
+                assert_eq!(workspace.selected_track(), Some(a));
+                assert_eq!(app.remote.hub.active_clients()[0].track, Some(a));
+                app.recording = Default::default();
+                drop(pending.take());
+                app.tick_remote(&ctx, false);
+            }
+            "edited" => {
+                assert_eq!(workspace.selected_track(), Some(b));
+                assert_eq!(app.device_editor.palette_anchor(session, b), Some(filter));
+                let manifest = session.document().manifest();
+                assert_eq!(manifest["tracks"][2]["devices"][1]["params"][6], 0.63);
+                assert_eq!(
+                    manifest["tracks"][2]["devices"][0],
+                    before["tracks"][2]["devices"][0]
+                );
+                after = Some(manifest.clone());
+            }
+            "redo" => {
+                assert_eq!(session.document().manifest(), &before);
+                assert!(!session.can_undo());
+                app.dispatch(crate::Action::Redo, &ctx);
+                assert_eq!(
+                    app.workspace
+                        .as_ref()
+                        .unwrap()
+                        .session
+                        .document()
+                        .manifest(),
+                    after.as_ref().unwrap()
+                );
+            }
+            "hardware" => {
+                poll_hardware_for_test(app, &ctx, &[[0x90, 24, 0], [0x90, 24, 127]], false);
+            }
+            _ => panic!("unexpected browser step"),
+        }
+    });
+    assert_eq!(
+        steps,
+        ["grant", "suspend", "resume", "edited", "redo", "hardware"]
+    );
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(workspace.selected_track(), Some(a));
+    assert_eq!(
+        workspace.session.document().manifest(),
+        after.as_ref().unwrap()
+    );
+}
+
+fn exercise(
+    app: &mut crate::Desktop,
+    ctx: &eframe::egui::Context,
+    scenario: &str,
+    mut on_step: impl FnMut(&mut crate::Desktop, &str),
+) -> Vec<String> {
     app.remote.handle(Intent::StartLoopback(0)).unwrap();
     app.remote.handle(Intent::NewCode).unwrap();
-    app.tick_remote(&ctx, false);
+    app.tick_remote(ctx, false);
     let address = app.remote.hub.address().unwrap();
     assert!(address.ip().is_loopback());
     let code = app.remote.hub.active_pairing_code().unwrap();
@@ -65,73 +139,18 @@ fn remote_chromium_controls_the_desktop_and_follows_hardware() {
     writeln!(
         input,
         "{}",
-        json!({"port":address.port(),"code":code.as_str(),"host":app.remote.hub.host_name()})
+        json!({"scenario":scenario,"port":address.port(),"code":code.as_str(),"host":app.remote.hub.host_name()})
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut steps = Vec::new();
-    let mut after = None;
-    let mut pending = None;
     let status = loop {
-        app.tick_remote(&ctx, false);
+        app.tick_remote(ctx, false);
+        if app.recording.capturing() {
+            app.recording_tick(ctx);
+        }
         if let Ok(step) = receive.try_recv() {
-            let workspace = app.workspace.as_ref().unwrap();
-            let session = &workspace.session;
-            match step.as_str() {
-                "grant" => {
-                    let phone = app.remote.hub.active_clients().pop().unwrap();
-                    assert_eq!(phone.device.access, Access::PlayNotes);
-                    app.remote
-                        .handle(Intent::Access(phone.device.id, Access::Control))
-                        .unwrap();
-                }
-                "suspend" => {
-                    pending = Some(app.recording.test_pending_slot(session.stamp(), a, 0));
-                    app.tick_remote(&ctx, false);
-                }
-                "resume" => {
-                    assert!(app.recording.capturing());
-                    assert_eq!(workspace.selected_track(), Some(a));
-                    assert_eq!(app.remote.hub.active_clients()[0].track, Some(a));
-                    app.recording = Default::default();
-                    drop(pending.take());
-                    app.tick_remote(&ctx, false);
-                }
-                "edited" => {
-                    assert_eq!(workspace.selected_track(), Some(b));
-                    assert_eq!(app.device_editor.palette_anchor(session, b), Some(filter));
-                    let manifest = session.document().manifest();
-                    assert_eq!(manifest["tracks"][2]["devices"][1]["params"][6], 0.63);
-                    assert_eq!(
-                        manifest["tracks"][2]["devices"][0],
-                        before["tracks"][2]["devices"][0]
-                    );
-                    after = Some(manifest.clone());
-                }
-                "redo" => {
-                    assert_eq!(session.document().manifest(), &before);
-                    assert!(!session.can_undo());
-                    app.dispatch(crate::Action::Redo, &ctx);
-                    assert_eq!(
-                        app.workspace
-                            .as_ref()
-                            .unwrap()
-                            .session
-                            .document()
-                            .manifest(),
-                        after.as_ref().unwrap()
-                    );
-                }
-                "hardware" => {
-                    poll_hardware_for_test(
-                        &mut app,
-                        &ctx,
-                        &[[0x90, 24, 0], [0x90, 24, 127]],
-                        false,
-                    );
-                }
-                _ => panic!("unexpected browser step"),
-            }
+            on_step(app, &step);
             steps.push(step);
             writeln!(input, "ok").unwrap();
         }
@@ -148,14 +167,114 @@ fn remote_chromium_controls_the_desktop_and_follows_hardware() {
     reader.join().unwrap();
     app.remote.stop();
     assert!(status.success(), "browser failed after {steps:?}");
+    steps
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires Node.js, Playwright and Chromium"]
+fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port() {
+    use crate::{
+        Action, Desktop, Workspace,
+        record::{RecordingAction, RecordingState},
+    };
+    use ndms_project::ProjectDocument;
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = eframe::egui::Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    let before = json!({"formatVersion":39,"uid":"aa7d0e42-1b58-4477-8571-0f5cd180ac91",
+        "transport":{"bpm":120,"masterVolume":1.0,"timeSigDenominator":4,"timeSigNumerator":4},"tracks":[
+        {"name":"Synthetic A","type":1,"armed":true,"instrument":{"kind":0}},
+        {"name":"Synthetic B","type":1,"armed":true,"instrument":{"kind":0}}
+    ]});
+    app.workspace = Some(Workspace::new(
+        ProjectDocument::new()
+            .with_manifest(before.clone())
+            .unwrap(),
+        &ctx,
+        false,
+    ));
+    app.recording = RecordingState::with_recovery_root(Some(temp.path()));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let tempo = session.playback_tempo().unwrap();
+    let tracks = [session.track_id(0).unwrap(), session.track_id(1).unwrap()];
+    app.playback
+        .prepare_test_output(&ctx, session, None)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    while !app.playback.studio_ready(session) {
+        app.playback
+            .tick(&ctx, session, &tempo, 128.0, Default::default(), |_| {});
+        assert!(Instant::now() < deadline, "audio output did not start");
+        thread::sleep(Duration::from_millis(2));
+    }
+    let mut pitches = Vec::new();
+    let steps = exercise(&mut app, &ctx, "notes", |app, step| {
+        if step == "record" {
+            assert_eq!(
+                app.remote.hub.active_clients()[0].device.access,
+                Access::PlayNotes
+            );
+            app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+            assert!(app.recording.active_take_journal().is_some());
+            return;
+        }
+        let (index, pitch) = step.split_once(' ').unwrap();
+        let index = index.parse::<usize>().unwrap();
+        let pitch = pitch.parse::<u8>().unwrap();
+        let expected = if pitch == 0 { 0 } else { 1u128 << pitch };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            app.tick_remote(&ctx, false);
+            app.recording_tick(&ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let held = app.playback.pressed_pitches(session, tracks[index]);
+            if held == Some(expected) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "step {step}, pressed {held:?}");
+            thread::sleep(Duration::from_millis(3));
+        }
+        if pitch != 0 {
+            pitches.push(pitch);
+        }
+    });
+    assert_eq!(steps.len(), 5);
+    assert_eq!(pitches.len(), 2);
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    let path = temp.path().join("remote.nota");
+    app.save_remote_test_take(&ctx, &path);
+    let saved = ProjectDocument::open(&path).unwrap();
+    for (i, pitch) in pitches.into_iter().enumerate() {
+        let clips = &saved.manifest()["tracks"][i]["midiClips"];
+        let notes = clips[0]["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["pitch"], pitch);
+        assert!(notes[0]["length"].as_f64().unwrap() > 0.0);
+    }
+    app.dispatch(Action::Undo, &ctx);
     assert_eq!(
-        steps,
-        ["grant", "suspend", "resume", "edited", "redo", "hardware"]
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
     );
-    let workspace = app.workspace.as_ref().unwrap();
-    assert_eq!(workspace.selected_track(), Some(a));
+    app.dispatch(Action::Redo, &ctx);
     assert_eq!(
-        workspace.session.document().manifest(),
-        after.as_ref().unwrap()
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        saved.manifest()
     );
 }
