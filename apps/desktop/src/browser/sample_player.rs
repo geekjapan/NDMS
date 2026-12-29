@@ -11,8 +11,9 @@ use std::sync::{
 use std::time::Duration;
 
 use eframe::egui::{self, Context, Rect, Sense, Stroke, Ui, pos2, vec2};
-use ndms_import::{DecodedAudio, Waveform};
+use ndms_import::Waveform;
 use ndms_io::SamplePreview;
+use ndms_media::WavEncoding;
 use serde::{Deserialize, Serialize};
 
 use super::sample_index::{Signature, signature};
@@ -76,6 +77,7 @@ struct Sample {
     rate: u32,
     channels: u16,
     waveform: Waveform,
+    metadata: String,
 }
 
 impl Sample {
@@ -85,20 +87,23 @@ impl Sample {
         }
         if let Some(sound) = kit_samples::Sound::find(&source) {
             let (audio, channels) = sound.render();
-            return Self::from_audio(audio, channels, None);
+            return Self::from_audio(audio, channels, None, None);
         }
         let before = signature(&source).ok_or("The selected sample's location changed.")?;
-        let (audio, channels) = if is_midi(&source) {
-            (audition::render_midi(&source, cancelled)?, 2)
+        let (audio, channels, encoding) = if is_midi(&source) {
+            (audition::render_midi(&source, cancelled)?, 2, None)
         } else {
-            let DecodedAudio { audio, metadata } =
-                ndms_import::decode_preview(&source, MAX_PREVIEW_FRAMES, || {
-                    cancelled.load(Ordering::Relaxed)
-                })
-                .map_err(|error| error.to_string())?;
-            (audio, metadata.channels)
+            let decoded = ndms_import::decode_preview(&source, MAX_PREVIEW_FRAMES, || {
+                cancelled.load(Ordering::Relaxed)
+            })
+            .map_err(|error| error.to_string())?;
+            (
+                decoded.audio,
+                decoded.metadata.channels,
+                decoded.wav_encoding,
+            )
         };
-        let sample = Self::from_audio(audio, channels, Some(before))?;
+        let sample = Self::from_audio(audio, channels, encoding, Some(before))?;
         if signature(&source) != Some(before) {
             return Err("The selected sample changed while loading.".into());
         }
@@ -108,10 +113,28 @@ impl Sample {
     fn from_audio(
         audio: ndms_media::Audio,
         channels: u16,
+        encoding: Option<WavEncoding>,
         signature: Option<Signature>,
     ) -> Result<Self, String> {
         let waveform = Waveform::analyze(&audio).map_err(|error| error.to_string())?;
+        let length = waveform.frame_count * 100 / u64::from(audio.sample_rate);
+        let duration = if length < 6000 {
+            format!("{}.{:02} s", length / 100, length % 100)
+        } else {
+            format_clock(length)
+        };
+        let rate = format!("{:.1}", f64::from(audio.sample_rate) / 1000.);
+        let rate = rate.trim_end_matches(".0");
+        let depth = match encoding {
+            None => "",
+            Some(WavEncoding::Pcm16) => "16-bit · ",
+            Some(WavEncoding::Pcm24) => "24-bit · ",
+            Some(WavEncoding::Pcm32) => "32-bit · ",
+            Some(WavEncoding::Float32) => "32-bit float · ",
+        };
+        let layout = if channels == 1 { "M" } else { "S" };
         Ok(Self {
+            metadata: format!("{duration} · {rate}k · {depth}{layout}"),
             signature,
             samples: Arc::new(audio.frames),
             rate: audio.sample_rate,
@@ -274,12 +297,11 @@ impl Player {
             if ui.add(theme::quiet_button(label)).clicked() {
                 self.toggle();
             }
-            let duration = self.sample.as_ref().map(Sample::duration);
-            ui.label(theme::secondary(match duration {
-                Some(duration) => format!(
+            ui.label(theme::secondary(match &self.sample {
+                Some(sample) => format!(
                     "{} / {}",
                     clock(self.position().unwrap_or(0.0)),
-                    clock(duration)
+                    format_clock(sample.waveform.frame_count * 100 / u64::from(sample.rate))
                 ),
                 None if self.error.is_none() => "Loading audio…".into(),
                 None => "—".into(),
@@ -322,10 +344,7 @@ impl Player {
             }
         });
         if let Some(sample) = &self.sample {
-            ui.label(theme::secondary(format!(
-                "{} Hz · {} ch",
-                sample.rate, sample.channels
-            )));
+            ui.label(theme::secondary(&sample.metadata));
         }
         if let Some(error) = &self.error {
             ui.label(theme::secondary(error).color(theme::WARNING));
@@ -335,7 +354,13 @@ impl Player {
 }
 
 fn clock(seconds: f64) -> String {
-    let centiseconds = (seconds * 100.0).round() as u64;
+    format_clock((seconds * 100.0) as u64)
+}
+
+fn format_clock(centiseconds: u64) -> String {
+    if centiseconds < 6000 {
+        return format!("{:02}.{:02}", centiseconds / 100, centiseconds % 100);
+    }
     format!(
         "{}:{:02}.{:02}",
         centiseconds / 6000,
@@ -459,6 +484,7 @@ mod tests {
             std::thread::yield_now();
         }
         let sample = player.sample.as_ref().unwrap();
+        assert!(!sample.metadata.contains("bit"));
         assert!(
             sample.samples[..48_000]
                 .iter()
@@ -501,6 +527,46 @@ mod tests {
         .write_wav(&path)
         .unwrap();
         (scratch, path)
+    }
+
+    #[test]
+    fn preview_displays_the_wav_encoding_and_truncates_both_duration_readouts() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().canonicalize().unwrap().join("sound.bin");
+        let audio = Audio {
+            sample_rate: 44_100,
+            frames: vec![[0.0; 2]; 44_099],
+        };
+        let ctx = Context::default();
+        let show = |expected: &str| {
+            let mut player = Player {
+                sample: Some(Sample::decode(path.clone(), &AtomicBool::new(false)).unwrap()),
+                ..Default::default()
+            };
+            let output = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    player.show(ui, &mut Preferences::default(), false);
+                });
+            });
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&expected), "{labels:?}");
+            assert!(labels.contains(&"00.00 / 00.99"), "{labels:?}");
+        };
+        audio.write_wav_with_channels(&path, 1).unwrap();
+        show("0.99 s · 44.1k · 32-bit float · M");
+        std::fs::remove_file(&path).unwrap();
+        audio.write_pcm16(&path).unwrap();
+        show("0.99 s · 44.1k · 16-bit · S");
+        assert_eq!(clock(59.9999), "59.99");
+        assert_eq!(clock(60.0), "1:00.00");
+        assert_eq!(clock(120.019), "2:00.01");
     }
 
     #[test]

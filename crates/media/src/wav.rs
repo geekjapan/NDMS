@@ -8,8 +8,9 @@ use std::sync::Mutex;
 
 use crate::{Audio, MediaError, OutputFormat, allocate_frames, validate_frame};
 
-#[derive(Debug, Clone, Copy)]
-enum Encoding {
+/// Sample representation in the WAV container, before conversion to float32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
     Pcm16,
     Pcm24,
     Pcm32,
@@ -278,6 +279,10 @@ impl WavReader {
 
     pub fn channels(&self) -> u16 {
         self.layout.format.channels
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.layout.format.encoding
     }
 
     pub fn len(&self) -> usize {

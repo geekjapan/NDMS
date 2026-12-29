@@ -62,6 +62,7 @@ fn decodes_seeks_and_stages_stereo_aiff_with_exact_pcm() {
 
     let decoded = decode_with_metadata(&path).unwrap();
     assert_eq!(decoded.metadata.format, InputFormat::Aiff);
+    assert_eq!(decoded.wav_encoding, None);
     assert_eq!(decoded.metadata.channels, 2);
     assert_eq!(decoded.metadata.sample_rate, 48000);
     assert_eq!(decoded.metadata.frames, Some(9001));

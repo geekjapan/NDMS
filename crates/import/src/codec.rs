@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::Path;
 
-use ndms_media::{Audio, WavReader};
+use ndms_media::{Audio, WavEncoding, WavReader};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
     CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE,
@@ -46,6 +46,8 @@ pub struct AudioMetadata {
 pub struct DecodedAudio {
     pub audio: Audio,
     pub metadata: AudioMetadata,
+    /// Encoding reported by the original WAV header, if the source was a WAV.
+    pub wav_encoding: Option<WavEncoding>,
 }
 
 /// Chamber's first input pair (LL/LR), plus its right input pair (RL/RR) when present.
@@ -253,11 +255,14 @@ fn decode_blocks(
         return Err(ImportError::TooLarge);
     }
     let mut frames = Vec::new();
-    if metadata.format == InputFormat::Wav {
+    let wav_encoding = if let BlockSource::Wav(reader) = &blocks.source {
         frames
-            .try_reserve_exact(metadata.frames.unwrap() as usize)
+            .try_reserve_exact(reader.len())
             .map_err(|_| ImportError::TooLarge)?;
-    }
+        Some(reader.encoding())
+    } else {
+        None
+    };
     metadata.frames = Some(blocks.read(|block| {
         if cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
@@ -277,6 +282,7 @@ fn decode_blocks(
             frames,
         },
         metadata,
+        wav_encoding,
     })
 }
 

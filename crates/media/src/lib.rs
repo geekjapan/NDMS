@@ -4,7 +4,7 @@ mod resample;
 mod wav;
 
 use std::{fmt, io};
-pub use wav::{DiskAudio, WavReader};
+pub use wav::{DiskAudio, Encoding as WavEncoding, WavReader};
 
 /// Only signed zeros are silent. Keep subnormals and non-finite samples on the normal path.
 #[inline]

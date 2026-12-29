@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 
-use ndms_media::{Audio, MediaError, OutputFormat, WavReader};
+use ndms_media::{Audio, MediaError, OutputFormat, WavEncoding, WavReader};
 
 fn chunk(wave: &mut Vec<u8>, tag: &[u8; 4], bytes: &[u8]) {
     wave.extend(tag);
@@ -54,6 +54,15 @@ fn decodes_integer_and_ieee_samples_with_padding() {
         (3, 1, 32, 1.5f32.to_le_bytes().to_vec(), [1.5, 1.5]),
     ] {
         fs::write(&path, fixture(tag, channels, bits, &data)).unwrap();
+        let reader = WavReader::open(fs::File::open(&path).unwrap()).unwrap();
+        let encoding = match (tag, bits) {
+            (3, 32) => WavEncoding::Float32,
+            (_, 16) => WavEncoding::Pcm16,
+            (_, 24) => WavEncoding::Pcm24,
+            (_, 32) => WavEncoding::Pcm32,
+            _ => unreachable!(),
+        };
+        assert_eq!(reader.encoding(), encoding);
         let (audio, original_channels) = Audio::read_with_channels(&path).unwrap();
         assert_eq!(original_channels, channels);
         assert_eq!(audio.sample_rate, 48000);
