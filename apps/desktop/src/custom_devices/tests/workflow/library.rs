@@ -1262,3 +1262,66 @@ fn f2402_incomplete_devices_still_require_matching_kinds_and_valid_sample_data()
     import(&mut library, &item).unwrap();
     assert_eq!(library.entries()[0].kind, Kind::Instrument);
 }
+
+#[test]
+fn f2402_save_as_keeps_approvals_separate_across_undo_redo_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Source.nota");
+    super::super::project_with_effect(&path, FIRST);
+    let audio = DeviceKind::Audio;
+    let mut storage = super::MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&path, Some(&storage));
+    editor
+        .app
+        .browser
+        .saved_devices
+        .configure(Some(&root))
+        .unwrap();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve and remember on this computer");
+    editor.click("Save");
+    editor.frame(vec![]);
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    editor.click("Save as…");
+    editor.replace_text("Copy");
+    editor.click("Save copy");
+    editor.frame(vec![]);
+    assert!(!editor.approved(audio, 0));
+    assert!(!editor.app.playback.save_custom_approvals(&mut storage));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert!(editor.approved(audio, 0));
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert!(!editor.approved(audio, 0));
+    editor.frame(vec![]);
+    editor.click("Approve and remember on this computer");
+    editor.frame(vec![]);
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    let copy = root.join("Copy.nota");
+    assert!(editor.app.save_to(&editor.ctx, &copy, false));
+    let mut reopened = Editor::open_with_storage(&copy, Some(&storage));
+    assert!(reopened.approved(audio, 0));
+    let target = device(reopened.session(), audio);
+    let source = Review::read(reopened.session(), target)
+        .unwrap()
+        .source
+        .clone();
+    let mut saved = Library::default();
+    saved.configure(Some(&root)).unwrap();
+    assert_eq!(saved.entries().len(), 2);
+    let output = root.join("Copy.notadevice");
+    saved
+        .export(&Destination::new(&output), &saved.entries()[0])
+        .unwrap();
+    let package: serde_json::Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+    assert_eq!(package["name"], "Copy");
+    assert_eq!(package["source"], source);
+    reopened.click("Custom Audio Effect");
+    reopened.click("Inspect saved source");
+    reopened.click("Revoke approval");
+    reopened.frame(vec![]);
+    assert!(reopened.app.playback.save_custom_approvals(&mut storage));
+    assert!(!Editor::open_with_storage(&copy, Some(&storage)).approved(audio, 0));
+    assert!(Editor::open_with_storage(&path, Some(&storage)).approved(audio, 0));
+}
