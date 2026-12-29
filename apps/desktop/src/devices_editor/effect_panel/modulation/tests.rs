@@ -309,3 +309,32 @@ fn meter_buttons_clear_only_the_four_modulation_peak_holds() {
         assert_eq!(ndms_effects::builtin_actions(kind).len(), 2);
     }
 }
+
+#[test]
+fn chorus_scope_shows_the_delay_read_on_the_last_frame_of_the_block() {
+    let mut effect = Effect::prepare(
+        &serde_json::json!({"builtinKind": 25, "params": [1., 0.5, 0., 0., 0., 0., 1.]}),
+        48_000,
+        128,
+    )
+    .unwrap();
+    let observer = effect.enable_observation().unwrap();
+    effect.process(
+        &mut [[0.2, -0.1]; 128],
+        ProcessContext {
+            start_frame: 0,
+            beat: 0.,
+            bpm: 120.,
+            playing: true,
+            beats_per_bar: 4.,
+            sidechain: None,
+        },
+    );
+    let mut scope = [0.; 32];
+    assert_eq!(observer.read_scope(&mut scope), 32);
+    for (voice, &delay) in scope[3..6].iter().enumerate() {
+        let phase = 127. * 8. / 48000. + voice as f64 / 3.;
+        assert!((f64::from(delay) - (12. + 6. * (TAU * phase).sin())).abs() < 1e-6);
+    }
+    assert!((scope[9] - 128. * 8. / 48000.).abs() < 1e-6);
+}
