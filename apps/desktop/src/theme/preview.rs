@@ -105,7 +105,14 @@ impl Radii {
     }
 }
 
-const CONTROL_ROLES: [&str; 5] = ["KeyWhite", "KeyBlack", "Well", "KnobTrack", "VizInk"];
+const CONTROL_ROLES: [&str; 6] = [
+    "KeyWhite",
+    "KeyBlack",
+    "Well",
+    "KnobTrack",
+    "VizInk",
+    "AccentBright",
+];
 
 thread_local! {
     static BUILTIN_ROLES: RefCell<BTreeMap<&'static str, Color32>> = const { RefCell::new(BTreeMap::new()) };
@@ -122,7 +129,8 @@ pub(super) fn set_builtin_roles(palette: Option<Palette>, classic: bool, theme_a
                 .into_iter()
                 .chain(CONTROL_ROLES)
             {
-                if theme_accent || role != "TextOnAccent" {
+                // A chosen accent replaces the theme's own shades of it.
+                if theme_accent || !["TextOnAccent", "AccentBright"].contains(&role) {
                     roles.insert(role, file_color(colors, role).expect("bundled Nota color"));
                 }
             }

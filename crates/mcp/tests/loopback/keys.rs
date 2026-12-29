@@ -444,11 +444,13 @@ fn f1264_keys_live_values_need_current_diagnostics_transport_and_instrument() {
             args["device"] = device.clone();
             result(&client.tool("set_device_params", args, None))
         };
-        assert_eq!(values(&edit(json!({"raw":[]}))), silent);
+        // Nota answers every edit, an empty one too, with a read of the running device
+        // (DeviceInterfaceTools.cs:92-108, 126-153).
+        assert_eq!(values(&edit(json!({"raw":[]}))), sounding);
         let state = client.tool("get_device_state", json!({"device":device}), None);
         assert_eq!(values(&result(&state)), sounding);
         let edited = edit(json!({"values":{"pedal":true}}));
-        assert_eq!(values(&edited), silent);
+        assert_eq!(values(&edited), sounding);
         assert_eq!(edited["readouts"]["pedalDown"], false);
         let state = client.tool("get_device_state", json!({"device":device}), None);
         assert_eq!(values(&result(&state)), silent);

@@ -17,9 +17,9 @@ use crate::program_authoring::{read, script_rows, source_file, unique_row};
 // The authoring transaction can be undone between Copy and Paste. Keep just
 // the referenced inert assets, never a live program or the entire document.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct CustomAssets {
-    sources: BTreeMap<String, String>,
-    samples: BTreeMap<String, Vec<u8>>,
+pub(in crate::device) struct CustomAssets {
+    pub(in crate::device) sources: BTreeMap<String, String>,
+    pub(in crate::device) samples: BTreeMap<String, Vec<u8>>,
 }
 
 impl CustomAssets {
@@ -84,7 +84,7 @@ impl CustomAssets {
         Ok(())
     }
 
-    pub(super) fn stage(&self, edit: &mut Candidate<'_>) -> Result<(), SessionError> {
+    pub(in crate::device) fn stage(&self, edit: &mut Candidate<'_>) -> Result<(), SessionError> {
         for (digest, source) in &self.sources {
             let rows = script_rows(&mut edit.manifest, "devices")?;
             let file = format!("custom/{digest}.js");

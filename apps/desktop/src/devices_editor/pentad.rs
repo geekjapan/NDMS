@@ -340,7 +340,7 @@ impl Panel<'_> {
                     self.chain.session,
                     route,
                     range,
-                    wheel::Pitch::Bass(self.value("bend")),
+                    wheel::Pitch::Stored(self.value("bend")),
                 );
                 parameters::instrument_control(
                     ui,

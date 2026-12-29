@@ -214,6 +214,10 @@ pub enum Shortcut {
     LibrarySettings,
     #[serde(rename = "prefs.appearance")]
     AppearanceSettings,
+    #[serde(rename = "prefs.connections")]
+    ConnectionsSettings,
+    #[serde(rename = "device.editScript")]
+    EditScript,
     #[serde(rename = "prefs.layout")]
     LayoutSettings,
     #[serde(rename = "prefs.graphics")]
@@ -272,12 +276,34 @@ pub enum Shortcut {
     FadeSplits,
     #[serde(rename = "device.importSaved")]
     ImportCustom,
+    #[serde(rename = "device.importPreset")]
+    ImportPreset,
     #[serde(rename = "view.scripts")]
     ShowScripts,
     #[serde(rename = "device.focusNext")]
     FocusNext,
     #[serde(rename = "device.focusPrevious")]
     FocusPrevious,
+    #[serde(rename = "modular.fit")]
+    ModularFit,
+    #[serde(rename = "modular.bypass")]
+    ModularBypass,
+    #[serde(rename = "edit.cancel")]
+    EditCancel,
+    #[serde(rename = "view.cycleDetailTab")]
+    CycleDetailTab,
+    #[serde(rename = "devices.group")]
+    GroupDevices,
+    #[serde(rename = "devices.ungroup")]
+    UngroupDevices,
+    #[serde(rename = "session.launchSelection")]
+    LaunchSelection,
+    #[serde(rename = "session.rename")]
+    RenameSession,
+    #[serde(rename = "roll.splitNotes")]
+    RollSplitNotes,
+    #[serde(rename = "roll.joinNotes")]
+    RollJoinNotes,
     #[serde(rename = "roll.moveLeft")]
     RollMoveLeft,
     #[serde(rename = "roll.moveRight")]
@@ -481,10 +507,30 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
         .map(|(id, name)| (id, name as &'a str))
 }
 
+#[rustfmt::skip]
+const CONTEXT_KEYS: &[(Shortcut, &str, &str, KeyboardShortcut)] = &[
+    (ModularFit,"Fit Modular nodes to view","modular.fit",KeyboardShortcut::new(Modifiers::NONE, Key::F)),
+    (ModularBypass,"Bypass selected Modular device","modular.bypass",KeyboardShortcut::new(Modifiers::NONE, Key::B)),
+    (EditCancel,"Cancel gesture or clear selection","edit.cancel",KeyboardShortcut::new(Modifiers::NONE, Key::Escape)),
+    (CycleDetailTab,"Cycle detail tabs","view.cycleDetailTab",KeyboardShortcut::new(Modifiers::NONE, Key::Tab)),
+    (GroupDevices,"Group devices in a rack","devices.group",KeyboardShortcut::new(Modifiers::COMMAND, Key::G)),
+    (UngroupDevices,"Ungroup devices","devices.ungroup",KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::G)),
+    (LaunchSelection,"Launch selected slot or scene","session.launchSelection",KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
+    (RenameSession,"Rename selected slot or scene","session.rename",KeyboardShortcut::new(Modifiers::NONE, Key::F2)),
+];
+
 fn command_bindings() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
-    COMMANDS.iter().copied().chain(
-        PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
-    )
+    COMMANDS
+        .iter()
+        .copied()
+        .chain(
+            CONTEXT_KEYS
+                .iter()
+                .map(|&(id, label, _, binding)| (id, label, binding)),
+        )
+        .chain(
+            PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
+        )
 }
 
 const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
@@ -951,6 +997,7 @@ impl Language {
             "Edit selected clips together" => "選択したクリップをまとめて編集",
             "Fade at splits" => "分割点をフェード",
             "Import custom device…" => "カスタムデバイスを読み込み",
+            "Import preset…" => "プリセットを読み込み",
             "Focus next device" => "次のデバイスを選択",
             "Focus previous device" => "前のデバイスを選択",
             "Duplicate clips" => "クリップを複製",
@@ -973,6 +1020,216 @@ impl Language {
             "Fold the piano roll" => "ピアノロールを折り畳む",
             "Fit to notes" => "ノートに合わせる",
             "Randomize" => "ランダム化",
+            "Fit Modular nodes to view" => "モジュラーの全ノードを表示",
+            "Bypass selected Modular device" => "モジュラーで選択したデバイスをバイパス",
+            "Cancel gesture or clear selection" => "操作の中止または選択解除",
+            "Cycle detail tabs" => "詳細タブを切り替え",
+            "Group devices in a rack" => "デバイスをラックにまとめる",
+            "Ungroup devices" => "デバイスのグループ解除",
+            "Launch selected slot or scene" => "選択中のスロットまたはシーンを起動",
+            "Rename selected slot or scene" => "選択中のスロットまたはシーンの名前を変更",
+            "Split notes at playhead" => "再生位置でノートを分割",
+            "Join notes" => "ノートを連結",
+            "Reset panel size (Browser, Mixer or detail panel)" => {
+                "パネルの大きさを初期化（ブラウザー、ミキサー、詳細）"
+            }
+            "Create linked copies" => "リンクされたコピーを作成",
+            "Duplicate the selected clips" => "選択したクリップを複製",
+            "Slip the source without moving the clip" => "クリップを動かさずに開始位置を変更",
+            "Stretch an independent, non-looped clip" => "独立した非ループクリップを伸縮",
+            "Piano roll" => "ピアノロール",
+            "Clip tools" => "クリップツール",
+            "Audio clip editor" => "オーディオクリップエディター",
+            "Racks" => "ラック",
+            "Command palette" => "コマンドパレット",
+            "Navigation" => "移動",
+            "Gamepad" => "ゲームパッド",
+            "Open the track's devices" => "トラックのデバイスを開く",
+            "Open the clip editor" => "クリップエディターを開く",
+            "Resize track headers" => "トラックヘッダーの幅を変更",
+            "Toggle loop playback" => "ループ再生を切り替え",
+            "Move the loop or change its length" => "ループを移動、または長さを変更",
+            "Open loop and selection commands" => "ループと選択範囲のコマンドを開く",
+            "Set the count-in" => "カウントインを設定",
+            "Loop the clip" => "クリップをループ",
+            "Move clips to new tracks" => "クリップを新しいトラックへ移動",
+            "Select a time range" => "時間範囲を選択",
+            "Raise or lower the whole range, Shift for fine control" => {
+                "範囲全体を上下に移動、Shift で微調整"
+            }
+            "Align the grid to audio" => "グリッドをオーディオに合わせる",
+            "Zoom time around the pointer" => "ポインターを中心に時間軸を拡大・縮小",
+            "Resize one track over its header, all tracks elsewhere" => {
+                "ヘッダー上ではそのトラック、ほかの場所では全トラックの高さを変更"
+            }
+            "Select a range or toggle a track" => "範囲を選択、またはトラックの選択を切り替え",
+            "Open commands for all selected tracks" => "選択した全トラックのコマンドを開く",
+            "Select several returns to resize together" => "高さをまとめて変えるリターンを複数選択",
+            "Resize selected tracks or returns" => "選択したトラックまたはリターンの高さを変更",
+            "Resize all tracks" => "全トラックの高さを変更",
+            "Resize that row" => "その行の高さを変更",
+            "Set every track to that height" => "全トラックをその高さに設定",
+            "Reset track height" => "トラックの高さを初期化",
+            "Mark a section" => "セクションを作成",
+            "Jump to the section or rename it" => "セクションへ移動、または名前を変更",
+            "Move the section or open section commands" => "セクションを移動、またはコマンドを開く",
+            "Move only the section marker" => "セクションの印だけを移動",
+            "Resize the section by bars" => "セクションの長さを小節単位で変更",
+            "Keep or discard the name, empty for an automatic name" => {
+                "名前を確定または破棄、空欄なら自動の名前"
+            }
+            "Scroll or zoom the timeline" => "タイムラインをスクロールまたは拡大・縮小",
+            "Fit the project" => "プロジェクト全体を表示",
+            "Link its tracks for arming and clip edits" => {
+                "録音待機とクリップ編集をグループ内のトラックで連動"
+            }
+            "Act on that clip or track alone" => "そのクリップまたはトラックだけを操作",
+            "Take the clip as a sample" => "クリップをサンプルとして使う",
+            "Ignore grid snap" => "グリッドに吸着しない",
+            "Move a meter change" => "拍子の変更位置を移動",
+            "Add a meter change or open its menu" => "拍子の変更を追加、またはメニューを開く",
+            "Change the Arrangement grid" => "アレンジメントのグリッドを変更",
+            "Move a slot or reorder scenes" => "スロットを移動、またはシーンを並べ替え",
+            "Move between slots and scenes" => "スロットとシーンの間を移動",
+            "Copy it to another slot" => "別のスロットへ複製",
+            "Cancel the launch" => "起動を取り消し",
+            "Edit the clip or create one in an empty slot" => {
+                "クリップを編集、空のスロットなら作成"
+            }
+            "Rename the track" => "トラックの名前を変更",
+            "Open track and scene commands" => "トラックとシーンのコマンドを開く",
+            "Change note velocity" => "ノートのベロシティを変更",
+            "Duplicate selected notes" => "選択したノートを複製",
+            "Pan time and pitch" => "時間と音高の表示位置を移動",
+            "Adjust velocity across selected notes" => "選択したノートのベロシティをまとめて調整",
+            "Change start or length" => "開始位置または長さを変更",
+            "Stretch the selected notes, Shift to leave the grid" => {
+                "選択したノートを伸縮、Shift でグリッドに吸着しない"
+            }
+            "Add or delete a note" => "ノートを追加または削除",
+            "Add a note when single click is set in Preferences" => {
+                "環境設定でシングルクリックを選んでいればノートを追加"
+            }
+            "Move the new note, Shift for length, Ctrl for velocity" => {
+                "新しいノートを移動、Shift で長さ、Ctrl でベロシティ"
+            }
+            "Resize the clip or change slot length" => "クリップの長さまたはスロットの長さを変更",
+            "Seek or scrub in Arrangement" => "アレンジメントの再生位置を移動またはスクラブ",
+            "Adjust velocity, Shift+click to extend selection" => {
+                "ベロシティを調整、Shift+クリックで選択を追加"
+            }
+            "Reset velocity or open its menu" => "ベロシティを初期化、またはメニューを開く",
+            "Draw expression or insert a point" => "エクスプレッションを描く、または点を挿入",
+            "Set pitch bend range" => "ピッチベンドの範囲を設定",
+            "Show or choose a controller lane" => "コントローラーレーンを表示または選択",
+            "Add or remove a controller lane" => "コントローラーレーンを追加または削除",
+            "Draw a curve or pedal block" => "カーブまたはペダルの区間を描く",
+            "Resize a lane" => "レーンの高さを変更",
+            "Choose the active clip" => "編集するクリップを選択",
+            "Zoom pitch rows" => "音高の行を拡大・縮小",
+            "Audition the pitch, Ctrl to select its notes" => {
+                "その音高を試聴、Ctrl で同じ音高のノートを選択"
+            }
+            "Zoom rows, Shift to glide" => "行を拡大・縮小、Shift で音をなぞる",
+            "Choose the secondary tool" => "副ツールを選択",
+            "Bend or straighten a curve" => "カーブを曲げる、または直線に戻す",
+            "Select envelope points" => "エンベロープの点を選択",
+            "Add a point to the selection or toggle it" => "点を選択に追加、または選択を切り替え",
+            "Move points, stretch time or scale values" => {
+                "点を移動、時間を伸縮、または値を拡大・縮小"
+            }
+            "Hold one axis, move finely or ignore the grid" => {
+                "軸を固定、微調整、またはグリッドに吸着しない"
+            }
+            "Open point and range commands" => "点と範囲のコマンドを開く",
+            "Toggle a step or paint a row" => "ステップを切り替え、または行に塗る",
+            "Toggle its accent" => "アクセントを切り替え",
+            "Set step velocity" => "ステップのベロシティを設定",
+            "Nudge step velocity" => "ステップのベロシティを少しずつ変更",
+            "Audition or edit a row" => "行を試聴または編集",
+            "Choose the step size" => "ステップの長さを選択",
+            "Adjust attack, decay, sustain or release" => {
+                "アタック、ディケイ、サステイン、リリースを調整"
+            }
+            "Bend an envelope stage" => "エンベロープの区間を曲げる",
+            "Add a warp marker" => "ワープマーカーを追加",
+            "Align audio or adjust segment tempo" => {
+                "オーディオの位置を合わせる、または区間のテンポを調整"
+            }
+            "Select a range or toggle a device" => "範囲を選択、またはデバイスの選択を切り替え",
+            "Select it for copy, cut, duplicate and delete" => {
+                "コピー、カット、複製、削除の対象として選択"
+            }
+            "Remove the selected devices" => "選択したデバイスを削除",
+            "Reorder devices or move them to another chain" => {
+                "デバイスを並べ替え、または別のチェーンへ移動"
+            }
+            "Move it there, Alt to copy" => "そこへ移動、Alt で複製",
+            "Open device commands" => "デバイスのコマンドを開く",
+            "Scroll through devices" => "デバイスの列をスクロール",
+            "Adjust the value, Shift for fine control" => "値を調整、Shift で微調整",
+            "Type a value" => "値を入力",
+            "Reset to default" => "初期値に戻す",
+            "Type or reset its value" => "値を入力、または初期値に戻す",
+            "Set it, cancel it or move to the next value" => "確定、取り消し、または次の値へ移動",
+            "Clear the route" => "接続を消去",
+            "Audition or add a slice" => "スライスを試聴または追加",
+            "Move or remove the marker" => "マーカーを移動または削除",
+            "Zoom the sample" => "サンプルを拡大・縮小",
+            "Add a band" => "バンドを追加",
+            "Adjust Q" => "Q を調整",
+            "Add a narrow band at the peak" => "ピークの位置に狭いバンドを追加",
+            "Fine adjustment" => "微調整",
+            "Adjust dynamic range" => "ダイナミクスの範囲を調整",
+            "Select multiple bands" => "複数のバンドを選択",
+            "Remove the selected bands" => "選択したバンドを削除",
+            "Load the clip as a sample" => "クリップをサンプルとして読み込む",
+            "Toggle the step, its accent or a quiet hit" => {
+                "ステップ、アクセント、弱い打音を切り替え"
+            }
+            "Select and audition it" => "選択して試聴",
+            "Remove its cables" => "つながっているケーブルを外す",
+            "Set a chain's key or velocity range" => "チェーンのキーまたはベロシティの範囲を設定",
+            "Preview the matching chains" => "該当するチェーンを確認",
+            "Rename it" => "名前を変更",
+            "Map a parameter" => "パラメーターを割り当て",
+            "Move the device between chains" => "デバイスを別のチェーンへ移動",
+            "Pan the canvas" => "表示位置を移動",
+            "Connect compatible ports" => "対応する端子をつなぐ",
+            "Set the track's output" => "トラックの出力先を設定",
+            "Turn the send on" => "センドを有効にする",
+            "Key the device from the track" => "そのトラックをデバイスのサイドチェーン入力にする",
+            "Play the instrument from that track" => "そのトラックの MIDI で音源を鳴らす",
+            "Modulate a parameter" => "パラメーターをモジュレーション",
+            "Choose the parameter to modulate" => "モジュレーションするパラメーターを選択",
+            "Show its route, then Delete to disconnect it" => {
+                "接続の内容を表示、続けて Delete で切断"
+            }
+            "Disconnect one of its cables" => "つながっているケーブルを1本切断",
+            "Open the selected folder or item" => "選択したフォルダーまたは項目を開く",
+            "Replace the selected track's instrument" => "選択したトラックの音源を置き換え",
+            "Create a track" => "トラックを作成",
+            "Select and audition the next item with Auto on" => {
+                "次の項目を選択、自動試聴がオンなら試聴"
+            }
+            "Play from the pointer" => "ポインターの位置から再生",
+            "Play or stop the selected sample" => "選択したサンプルを再生または停止",
+            "Step through the demo tracks" => "デモトラックを順に切り替え",
+            "Switch the preview display" => "試聴の表示を切り替え",
+            "Type the preview level" => "試聴の音量を入力",
+            "Navigate results" => "検索結果を移動",
+            "Apply or return to the previous view" => "適用、または前の表示に戻る",
+            "Create a track for an instrument" => "音源用のトラックを作成",
+            "Replace the selected device" => "選択したデバイスを置き換え",
+            "Apply and keep the palette open" => "適用してパレットを開いたままにする",
+            "Change the result filter" => "検索結果の絞り込みを変更",
+            "Filter by category at the start of a query" => "検索語の先頭に付けて種類で絞り込む",
+            "Operate the control assigned with MIDI Learn" => {
+                "MIDI Learn で割り当てたコントロールを操作"
+            }
+            "Move the control assigned with MIDI Learn" => {
+                "MIDI Learn で割り当てたコントロールを動かす"
+            }
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
             "Freeze or unfreeze track" => "トラックをフリーズまたは解除",
@@ -2547,6 +2804,11 @@ impl Preferences {
             BrowserForward,
             BrowserUp,
             BrowserEditPath,
+            ModularFit,
+            ModularBypass,
+            RenameSession,
+            GroupDevices,
+            UngroupDevices,
         ]
         .into_iter()
         .chain(crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY.then_some(OpenMenu))
@@ -2691,7 +2953,7 @@ impl Preferences {
     }
 
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
-        self.consume_binding(input, command, false)
+        self.consume_binding(input, command, false).is_some()
     }
 
     pub fn consume_file_command(
@@ -2700,17 +2962,17 @@ impl Preferences {
         command: Shortcut,
         text_focused: bool,
     ) -> bool {
-        self.consume_binding(input, command, text_focused)
+        self.consume_binding(input, command, text_focused).is_some()
     }
 
-    fn consume_binding(
+    pub(crate) fn consume_binding(
         &self,
         input: &mut InputState,
         command: Shortcut,
         text_focused: bool,
-    ) -> bool {
+    ) -> Option<Key> {
         let bindings = self.bindings(command);
-        let mut found = false;
+        let mut found = None;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
             if bindings.into_iter().flatten().any(|binding| {
@@ -2719,13 +2981,23 @@ impl Preferences {
                     && *key == binding.logical_key
                     && modifiers.matches_exact(binding.modifiers)
             }));
-            found |= matches
+            if matches
+                && let Event::Key { key, .. } = event
                 && !(matches!(
                     command,
                     Quit | Fullscreen
                         | OpenMenu
                         | AutomationMode
                         | MaximizeClip
+                        | PopOutDetail
+                        | ModularFit
+                        | ModularBypass
+                        | EditCancel
+                        | CycleDetailTab
+                        | GroupDevices
+                        | UngroupDevices
+                        | LaunchSelection
+                        | RenameSession
                         | ToggleAssistant
                         | PasteBounced
                         | Consolidate
@@ -2740,7 +3012,10 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
-                ) && matches!(event, Event::Key { repeat: true, .. }));
+                ) && matches!(event, Event::Key { repeat: true, .. }))
+            {
+                found.get_or_insert(*key);
+            }
             !matches
         });
         found
@@ -2819,7 +3094,21 @@ fn fits_menu(binding: KeyboardShortcut) -> bool {
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
     // Browser path editing handles its default first while the file list has focus.
-    matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
+    matches!(
+        (a, b),
+        (ModularFit, PianoF)
+            | (PianoF, ModularFit)
+            | (Stop, LaunchSelection)
+            | (LaunchSelection, Stop)
+            | (GroupTracks, GroupDevices)
+            | (GroupDevices, GroupTracks)
+            | (UngroupTracks, UngroupDevices)
+            | (UngroupDevices, UngroupTracks)
+            | (Rename, RenameSession)
+            | (RenameSession, Rename)
+            | (ClipToolHoldSecondary, CycleDetailTab)
+            | (CycleDetailTab, ClipToolHoldSecondary)
+    ) || matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
         && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
         || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
             && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)

@@ -554,11 +554,20 @@ fn desktop_stem_job_uses_the_selected_folder_and_keeps_undo_redo_and_saved_mix()
     let workspace = app.workspace.as_mut().unwrap();
     load_arrangement(workspace);
     let session = &mut workspace.session;
-    let track = session.track_id(0).unwrap();
+    let [track, room] = [0, 3].map(|index| session.track_id(index).unwrap());
+    // One undoable step that these stems do not contain. A fader is a step in Nota
+    // (EngineHistory.cpp:464).
+    let fade = Command::SetVolume {
+        track: room,
+        value: 0.25,
+    };
+    session.apply(session.stamp(), &[fade]).unwrap();
     let before = session.document().manifest().clone();
-    let stamp = session
-        .apply_manual(session.stamp(), &[Command::SetSolo { track, value: true }])
-        .unwrap();
+    let press_solo = |session: &mut ndms_session::ProjectSession, value| {
+        let solo = Command::SetSolo { track, value };
+        session.apply_manual(session.stamp(), &[solo]).unwrap()
+    };
+    let stamp = press_solo(session, true);
     let edited = session.document().manifest().clone();
     assert_eq!(edited["tracks"][0]["muteBeforeSolo"], true);
     workspace.refresh();
@@ -621,9 +630,22 @@ fn desktop_stem_job_uses_the_selected_folder_and_keeps_undo_redo_and_saved_mix()
     let session = &mut app.workspace.as_mut().unwrap().session;
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &edited);
+    // Undo and Redo move the fader and leave Solo and the saved Mute alone. Nota writes both
+    // straight to the track (MixerView.cs:1188-1189, TrackLifecycle.cpp:48-53), without a step.
+    let mut unfaded = edited.clone();
+    unfaded["tracks"][3]["volume"] = json!(0.5);
     let undone = session.undo(stamp).unwrap();
-    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.document().manifest(), &unfaded);
+    assert!(!session.can_undo());
     session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    // Only another press takes Solo back, along with the original Mute.
+    press_solo(session, false);
+    let released = &session.document().manifest()["tracks"];
+    assert_eq!(released[0]["mute"], true);
+    assert!(released[0]["solo"] != true && released[0]["muteBeforeSolo"] != true);
+    assert_eq!(released[3], before["tracks"][3]);
+    press_solo(session, true);
     assert_eq!(session.document().manifest(), &edited);
     let copy = root.path().join("Saved.nota");
     files::save_copy(session.document(), &copy, false).unwrap();

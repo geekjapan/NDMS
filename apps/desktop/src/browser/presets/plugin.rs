@@ -9,6 +9,7 @@ use ndms_plugins::{PluginId, PluginState};
 pub(super) struct PortablePlugin {
     pub(super) name: String,
     state: Arc<PluginState>,
+    pub(super) bytes: Arc<[u8]>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -31,10 +32,43 @@ impl TryFrom<PluginFile> for PortablePlugin {
             .map_err(|_| "Invalid plug-in preset data")?;
         let state =
             PluginState::from_bytes(file.id, bytes).map_err(|_| "Invalid plug-in preset state")?;
-        Ok(Self {
-            name: file.name,
+        Ok(Self::new(file.name, state))
+    }
+}
+
+impl PortablePlugin {
+    fn new(name: String, state: PluginState) -> Self {
+        Self {
+            name,
+            bytes: state.as_bytes().into(),
             state: Arc::new(state),
-        })
+        }
+    }
+
+    /// The saved state of the hosted device that an MCP save request addresses.
+    pub(super) fn in_project(
+        session: &ProjectSession,
+        save: &ndms_mcp::PresetSave,
+    ) -> Option<Self> {
+        let device = session.device_id(save.track, save.kind, save.index)?;
+        let id = session.plugin_id(device).ok()??;
+        let (_, node) = session.hosted_device(save.track, device, id)?;
+        let state =
+            ndms_session::read_hosted_plugin_state(session.document(), id, node["state"].as_str()?)
+                .ok()?;
+        let name = node["pluginName"].as_str().unwrap_or("Plug-in");
+        Some(Self::new(name.into(), state))
+    }
+
+    pub(super) fn preset(self, name: String, stage: DeviceKind) -> Option<Preset> {
+        let family = match stage {
+            DeviceKind::Audio => Family::Audio,
+            DeviceKind::Instrument => Family::Instrument,
+            DeviceKind::Midi => return None,
+        };
+        let mut preset = Preset::new(name, family, -1);
+        preset.plugin = Some(self);
+        Some(preset)
     }
 }
 
@@ -49,7 +83,7 @@ impl From<PortablePlugin> for PluginFile {
 }
 
 impl Preset {
-    fn plugin_state(&self) -> Option<&Arc<PluginState>> {
+    pub(super) fn plugin_state(&self) -> Option<&Arc<PluginState>> {
         let plugin = self.plugin.as_ref()?;
         (self.kind == -1
             && matches!(self.family, Family::Instrument | Family::Audio)
@@ -116,32 +150,13 @@ impl BrowserState {
         {
             return Err("That preset name is already in use.".into());
         }
-        let family = match stage {
-            DeviceKind::Audio => Family::Audio,
-            DeviceKind::Instrument => Family::Instrument,
-            DeviceKind::Midi => return Err("Not a hosted plug-in.".into()),
-        };
         state
             .validate_for(state.plugin_id())
             .map_err(|error| error.to_string())?;
-        self.preferences.presets.push(Preset {
-            file_id: Default::default(),
-            identity: Arc::new(()),
-            trash_position: None,
-            name: name.into(),
-            family,
-            kind: -1,
-            params: vec![],
-            aurora: None,
-            twin: None,
-            grain: None,
-            sampler: None,
-            rack: None,
-            plugin: Some(PortablePlugin {
-                name: plugin_name,
-                state: Arc::new(state),
-            }),
-        });
+        let preset = PortablePlugin::new(plugin_name, state)
+            .preset(name.into(), stage)
+            .ok_or("Not a hosted plug-in.")?;
+        self.preferences.presets.push(preset);
         if let Err(error) = self.preferences.save(&path) {
             self.preferences.presets.pop();
             return Err(error);
