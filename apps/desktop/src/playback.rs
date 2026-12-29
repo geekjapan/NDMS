@@ -3396,7 +3396,8 @@ impl Playback {
     }
 
     pub(crate) fn parameter_write_available(&self, session: &ProjectSession) -> bool {
-        session.document().manifest()["transport"]["loopOn"] != true
+        (session.document().manifest()["transport"]["loopOn"] != true
+            || crate::record::automation_loop::bounds(session).is_some())
             && !self.connecting_output()
             && self
                 .output

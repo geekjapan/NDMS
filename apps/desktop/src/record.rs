@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod automation_loop;
 mod capture;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
@@ -41,6 +42,8 @@ use crate::{Action, Desktop, Workspace, files};
 mod loop_mode_tests;
 #[cfg(test)]
 mod retry_shortcut_tests;
+#[cfg(test)]
+mod transport_tests;
 
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 
@@ -159,6 +162,7 @@ pub(crate) enum RecordingAction {
     Stop,
     StopSlot(TrackId),
     Toggle,
+    ResumeAutomation,
     RetryTake,
     SetLoopMode { replace: bool },
     SelectTake(usize),
@@ -361,9 +365,13 @@ impl RecordingState {
         matches!(&self.phase, Phase::Capturing(capture) if capture.owns_count_in_transport())
     }
 
-    pub(crate) fn arrangement_rolling_transport(&self) -> bool {
-        matches!(&self.phase, Phase::Capturing(capture) if capture.rolling())
-            || matches!(self.phase, Phase::Authorizing(.., Intent::Rolling))
+    // Finishing and saving still block edits but no longer accept input.
+    pub(crate) fn can_stop(&self) -> bool {
+        matches!(self.phase, Phase::Authorizing(..))
+            || matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping())
+            || self.joining_slot.is_some()
+            || self.slot_indicator().is_some()
+            || self.retry.as_ref().is_some_and(|retry| !retry.cancelled())
     }
 
     pub(crate) fn session_clips(&self, session: &ProjectSession) -> Vec<SessionClipPreview> {
@@ -388,8 +396,7 @@ impl RecordingState {
         actions: &mut Vec<Action>,
     ) {
         let preferences = &settings.current;
-        let live = self.slot_indicator().is_some()
-            || matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping());
+        let live = self.can_stop();
         let caption = if live {
             "Stop recording"
         } else {
@@ -450,9 +457,17 @@ impl RecordingState {
             return;
         }
         let mut open = self.open;
+        // The project bar draws this window before the transport claims its rows.
+        // Start below the previous frame's transport, respecting any user position.
+        let position = egui::panel::PanelState::load(ui.ctx(), egui::Id::new("transport"))
+            .map_or_else(
+                || ui.ctx().content_rect().center(),
+                |bar| bar.rect.left_bottom() + egui::vec2(16.0, 16.0),
+            );
         egui::Window::new("Recording")
             .id(egui::Id::new("ndms recording"))
             .open(&mut open)
+            .default_pos(position)
             .default_width(520.0)
             .max_width(560.0)
             .resizable(true)
@@ -468,6 +483,10 @@ impl RecordingState {
 }
 
 impl Desktop {
+    pub(crate) fn record_button_active(&self) -> bool {
+        self.tempo_recording.transport_armed || self.recording.can_stop()
+    }
+
     pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
         let action = match action {
             RecordingAction::Toggle => {
@@ -481,16 +500,23 @@ impl Desktop {
                     return;
                 }
                 self.recording.reveal();
-                match self.recording.phase {
-                    _ if !self.recording.joined_slots.is_empty() => RecordingAction::Stop,
-                    Phase::Idle => RecordingAction::Start,
-                    Phase::Authorizing(..) | Phase::Capturing(_) => RecordingAction::Stop,
-                    _ => return,
+                if self.recording.can_stop() {
+                    RecordingAction::Stop
+                } else if !self.recording.busy() {
+                    RecordingAction::Start
+                } else {
+                    return;
                 }
             }
             action => action,
         };
         match action {
+            RecordingAction::ResumeAutomation
+                if !self.recording.busy() && self.modal.is_none() && !self.settings.is_open() =>
+            {
+                self.tempo_recording.resume_independent();
+                ctx.request_repaint();
+            }
             RecordingAction::ShowSession => {
                 self.recording.reveal();
                 if !self.recording.busy() {
@@ -518,6 +544,9 @@ impl Desktop {
                 ctx.request_repaint();
             }
             RecordingAction::Stop => {
+                if self.tempo_recording.write_armed() {
+                    self.finish_transport_automation(ctx);
+                }
                 self.end_slot_captures(None, false);
                 self.cancel_retry();
                 if matches!(self.recording.phase, Phase::Authorizing(..)) {
@@ -624,7 +653,9 @@ impl Desktop {
         if self.playback.connecting_output() {
             return Err("Wait for the audio output connection before recording.".into());
         }
-        if !self.finish_parameter_recording(ctx) {
+        let finished = self.finish_parameter_recording(ctx);
+        self.tempo_recording.end_recording();
+        if !finished {
             return Err("Finish the current automation pass before recording.".into());
         }
         self.recording.sync_asio_input(self.playback.asio_input());
@@ -663,12 +694,9 @@ impl Desktop {
         };
         self.midi_monitor.cancel_profile_setup();
         if !hardware {
-            self.start_intent(stamp, intent)?;
-            self.tempo_recording.transport_armed = false;
-            return Ok(());
+            return self.start_intent(stamp, intent);
         }
         let receive = self.request_recording_permission(ctx)?;
-        self.tempo_recording.transport_armed = false;
         self.recording.phase = Phase::Authorizing(receive, stamp, intent);
         Ok(())
     }

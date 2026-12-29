@@ -28,10 +28,14 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.frame_at_width(1440.0, events)
+    }
+
+    fn frame_at_width(&mut self, width: f32, events: Vec<Event>) -> FullOutput {
         self.ctx.run(
             RawInput {
                 events,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 800.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
                 ..Default::default()
             },
             |ctx| {
@@ -691,4 +695,342 @@ fn f0075_cancelled_recording_has_no_effect_and_stopped_entry_is_manual() {
     ui.drag(BPM, vec2(0.0, -60.0), 150.0);
     assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 150.0);
     assert!(!ui.session().tempo_automated());
+}
+
+#[test]
+fn f1022_record_off_stops_writes_until_explicit_resume() {
+    use egui::accesskit::Toggled;
+    use ndms_session::Command;
+
+    let mut ui = Harness::new(ProjectDocument::new());
+    let initial = ui.frame(vec![]);
+    let selected = ui.click(bounds(node(&initial, TEMPO_ARM).1).center());
+    let record = bounds(node(&selected, "Record").1).center();
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 1.0;
+    ui.click(record);
+    let pan = |pan| Action::ControllerCommands(vec![Command::SetMasterPan { pan }]);
+    ui.app.dispatch(pan(0.25), &ui.ctx);
+    ui.app.playback.beat = 2.0;
+    let off = ui.click(record);
+    let lane = ui.session().document().manifest()["master"]["automation"].clone();
+    assert_eq!(lane[0]["points"][2], json!({"beat":2.0,"value":0.25}));
+    assert_eq!(node(&off, "Record").1.toggled(), Some(Toggled::False));
+    assert_eq!(node(&off, TEMPO_ARM).1.toggled(), Some(Toggled::True));
+
+    ui.app.playback.beat = 3.0;
+    ui.app.dispatch(pan(-0.5), &ui.ctx);
+    ui.app.playback.beat = 4.0;
+    ui.app.dispatch(Action::Seek(5.0), &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["master"]["automation"],
+        lane
+    );
+    assert!(ui.app.playback.playing);
+    let paused = ui.frame(vec![]);
+    ui.click(bounds(node(&paused, "Resume").1).center());
+    let before = ui.session().document().manifest().clone();
+    ui.app.dispatch(pan(0.75), &ui.ctx);
+    ui.app.playback.beat = 6.0;
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    let after = ui.session().document().manifest().clone();
+    assert_eq!(
+        after["master"]["automation"][0]["points"]
+            .as_array()
+            .unwrap()
+            .last(),
+        Some(&json!({"beat":6.0,"value":0.75}))
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &before);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &after);
+    let saved = tempfile::tempdir().unwrap();
+    let path = saved.path().join("pass.nota");
+    crate::files::save_copy(ui.session().document(), &path, false).unwrap();
+    let mut reopened = Harness::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        reopened.session().document().manifest()["master"]["automation"],
+        after["master"]["automation"]
+    );
+    let initial = reopened.frame(vec![]);
+    for label in ["Record", TEMPO_ARM] {
+        assert_eq!(node(&initial, label).1.toggled(), Some(Toggled::False));
+    }
+}
+
+#[test]
+fn f1022_record_button_does_not_restart_writes_after_transport_interruption() {
+    use ndms_session::Command;
+
+    for stop in ["stop", "pause", "play-stop", "mcp", "output"] {
+        let mut ui = Harness::new(ProjectDocument::new());
+        ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+        ui.app.dispatch(
+            Action::Recording(crate::record::RecordingAction::Toggle),
+            &ui.ctx,
+        );
+        ui.app.playback.playing = true;
+        ui.app.playback.beat = 1.0;
+        ui.app.dispatch(
+            Action::ControllerCommands(vec![Command::SetMasterPan { pan: 0.25 }]),
+            &ui.ctx,
+        );
+        ui.app.playback.beat = 2.0;
+        match stop {
+            "stop" => ui.app.dispatch(Action::Stop, &ui.ctx),
+            "pause" => ui.app.dispatch(Action::PlayPause, &ui.ctx),
+            "play-stop" => ui.app.dispatch(Action::PlayStop, &ui.ctx),
+            "mcp" => {
+                ui.app.mcp.port = 0;
+                ui.app.mcp.allow_transport = true;
+                ui.app.dispatch(Action::StartMcp, &ui.ctx);
+                let reply =
+                    crate::mcp_host::test_call(&mut ui.app, &ui.ctx, "stop", json!({}), |_| {});
+                ui.app.stop_mcp();
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+            }
+            _ => {
+                ui.app.playback.playing = false;
+                ui.app.finish_revoked_output(&ui.ctx, "Output revoked");
+            }
+        }
+        let lanes = ui.session().document().manifest()["master"]["automation"].clone();
+        assert_eq!(
+            lanes[0]["points"][2],
+            json!({"beat":2.0,"value":0.25}),
+            "{stop}"
+        );
+        assert!(!ui.app.playback.playing);
+        ui.app.playback.playing = true;
+        ui.app.playback.beat = 5.0;
+        ui.drag(BPM, vec2(0.0, -40.0), 140.0);
+        assert_eq!(
+            ui.session().document().manifest()["master"]["automation"],
+            lanes,
+            "{stop}"
+        );
+        assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 140.0);
+    }
+}
+
+#[test]
+fn f1022_standalone_auto_rec_stays_visible_and_enabled_across_playback_restarts() {
+    use egui::accesskit::Toggled;
+    let mut ui = Harness::new(ProjectDocument::new());
+    ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+    ui.app.playback.playing = true;
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 5.0;
+    let playing = ui.frame(vec![]);
+    assert_eq!(node(&playing, TEMPO_ARM).1.toggled(), Some(Toggled::True));
+    assert_eq!(node(&playing, "Record").1.toggled(), Some(Toggled::False));
+    ui.drag(BPM, vec2(0.0, -40.0), 140.0);
+    assert!(ui.session().tempo_automated());
+    assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(5.0), 140.0);
+}
+
+#[test]
+fn f1022_count_in_cancel_releases_record_before_the_take_finishes() {
+    for stop in ["pause", "record", "stop"] {
+        cancel_count_in_with(stop);
+    }
+}
+
+fn cancel_count_in_with(stop: &str) {
+    use egui::accesskit::Toggled;
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+        }))
+        .unwrap();
+    let mut ui = Harness::new(document);
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+    ui.app.recording.set_test_count_in(1);
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    ui.app.playback.connect_recording_test_clock(session);
+    let before = session.stamp();
+    ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+    let initial = ui.frame(vec![]);
+    let recording = ui.click(bounds(node(&initial, "Record").1).center());
+    assert_eq!(node(&recording, "Record").1.toggled(), Some(Toggled::True));
+    assert!(ui.app.playback.slot_count_pending());
+    let pan =
+        || Action::ControllerCommands(vec![ndms_session::Command::SetMasterPan { pan: 0.25 }]);
+    ui.app.dispatch(pan(), &ui.ctx);
+    assert!(text_position(&recording, "Paused", Rect::EVERYTHING).is_none());
+    match stop {
+        "pause" => ui.app.dispatch(Action::PlayPause, &ui.ctx),
+        button => {
+            let label = if button == "record" { "Record" } else { "Stop" };
+            let pos = bounds(node(&recording, label).1).center();
+            let window = ui
+                .ctx
+                .memory(|memory| memory.area_rect(egui::Id::new("ndms recording")));
+            assert!(
+                !window.is_some_and(|rect| rect.contains(pos)),
+                "{label} at {pos:?} covered by {window:?}"
+            );
+            ui.click(pos);
+        }
+    }
+    let stopped = ui.frame(vec![]);
+    assert_eq!(
+        node(&stopped, "Record").1.toggled(),
+        Some(Toggled::False),
+        "stop via {stop}"
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while ui.app.recording.capturing() {
+        ui.app.recording_tick(&ui.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(ui.session().stamp(), before);
+    assert!(!ui.session().can_undo());
+    assert!(!ui.app.playback.slot_count_pending());
+    ui.app.playback.playing = true;
+    let playing = ui.frame(vec![]);
+    node(&playing, "Resume");
+    ui.app.dispatch(pan(), &ui.ctx);
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    assert!(ui.session().document().manifest()["master"]["automation"].is_null());
+}
+
+#[test]
+fn f1022_tempo_drag_survives_loop_wrap_and_saves_its_release_or_stop() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "transport":{"bpm":120,"loopOn":true,"loopStart":2,"loopEnd":6},
+            "master":{"automation":[{"target":6,"points":[
+                {"beat":0,"value":120},{"beat":4,"value":120},{"beat":6,"value":120},{"beat":8,"value":90}
+            ]}]}
+        }))
+        .unwrap();
+    for stop in [false, true] {
+        let mut ui = Harness::new(document.clone());
+        let original = ui.session().document().manifest().clone();
+        let initial = ui.frame(vec![]);
+        ui.click(bounds(node(&initial, "Record").1).center());
+        ui.app.playback.playing = true;
+        ui.app.playback.beat = 5.;
+        let field = bounds(node(&ui.frame(vec![]), BPM).1).center();
+        ui.frame(vec![Event::PointerMoved(field), pointer(field, true)]);
+        let first = field + vec2(0., -40.);
+        let second = field + vec2(0., -80.);
+        ui.frame(vec![Event::PointerMoved(first)]);
+        ui.app.playback.beat = 5.75;
+        ui.frame(vec![]);
+        ui.app.playback.beat = 2.;
+        ui.frame(vec![]);
+        ui.app.playback.beat = 2.5;
+        ui.frame(vec![Event::PointerMoved(second)]);
+        assert_eq!(ui.session().document().manifest(), &original);
+        ui.app.playback.beat = 3.;
+        if stop {
+            ui.app.dispatch(Action::Stop, &ui.ctx);
+        }
+        ui.frame(vec![pointer(second, false)]);
+        let after = ui.session().document().manifest().clone();
+        let map = ui.session().playback_tempo().unwrap();
+        for (beat, bpm) in [
+            (1., 120.),
+            (2., 140.),
+            (2.5, 160.),
+            (3., 160.),
+            (4., 120.),
+            (5., 140.),
+            (6., 140.),
+            (8., 90.),
+        ] {
+            assert_eq!(map.bpm_at(beat), bpm, "beat {beat}, stop {stop}");
+        }
+        let points = after["master"]["automation"][0]["points"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            points.iter().filter(|point| point["beat"] == 6.0).count(),
+            1
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop-tempo.nota");
+        crate::files::save_copy(ui.session().document(), &path, false).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(TempoMap::from_manifest(reopened.manifest()).unwrap(), map);
+        assert_eq!(
+            reopened.manifest()["master"]["automation"],
+            after["master"]["automation"]
+        );
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(ui.session().document().manifest(), &original);
+        assert!(!ui.session().can_undo());
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(ui.session().document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1022_narrow_transport_shows_auto_rec_pause_and_resume_without_opening_a_menu() {
+    use egui::accesskit::Toggled;
+    let mut ui = Harness::new(ProjectDocument::new());
+    ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+    ui.app.playback.playing = true;
+    let active = ui.frame_at_width(720., vec![]);
+    assert!(text_position(&active, "AUTO REC", Rect::EVERYTHING).is_some());
+    ui.app.dispatch(
+        Action::Recording(crate::record::RecordingAction::Toggle),
+        &ui.ctx,
+    );
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    let paused = ui.frame_at_width(720., vec![]);
+    assert!(text_position(&paused, "Paused", Rect::EVERYTHING).is_some());
+    let pos = bounds(node(&paused, "Resume").1).center();
+    assert!(pos.x < 720.);
+    ui.frame_at_width(720., vec![Event::PointerMoved(pos), pointer(pos, true)]);
+    ui.frame_at_width(720., vec![pointer(pos, false)]);
+    let resumed = ui.frame_at_width(720., vec![]);
+    assert_eq!(node(&resumed, TEMPO_ARM).1.toggled(), Some(Toggled::True));
+    assert!(text_position(&resumed, "Paused", Rect::EVERYTHING).is_none());
+}
+
+#[test]
+fn f1022_empty_tempo_lane_reopens_with_the_last_held_beat() {
+    let mut ui = Harness::new(ProjectDocument::new());
+    let initial = ui.frame(vec![]);
+    ui.click(bounds(node(&initial, "Record").1).center());
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 2.;
+    let field = bounds(node(&ui.frame(vec![]), BPM).1).center();
+    ui.frame(vec![Event::PointerMoved(field), pointer(field, true)]);
+    let moved = field + vec2(0., -40.);
+    ui.frame(vec![Event::PointerMoved(moved)]);
+    ui.app.playback.beat = 3.;
+    ui.frame(vec![]);
+    ui.app.playback.beat = 5.;
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    ui.frame(vec![pointer(moved, false)]);
+    let saved = tempfile::tempdir().unwrap();
+    let path = saved.path().join("held.nota");
+    crate::files::save_copy(ui.session().document(), &path, false).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let points = reopened.manifest()["master"]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    let held = points
+        .iter()
+        .filter(|p| p["value"] == 140.0)
+        .map(|p| p["beat"].as_f64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(held, [2., 5.]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!(!ui.session().tempo_automated());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["master"],
+        reopened.manifest()["master"]
+    );
 }
