@@ -95,8 +95,10 @@ fn plot(output: &egui::FullOutput) -> Rect {
         .shapes
         .iter()
         .find_map(|item| match &item.shape {
+            // GrainWaveViz.cs:120.
             Shape::Rect(rect)
-                if rect.fill == theme::WELL && (rect.rect.height() - 104.0).abs() < 0.1 =>
+                if rect.fill == theme::role("BgSunken")
+                    && (rect.rect.height() - 104.0).abs() < 0.1 =>
             {
                 Some(rect.rect.shrink2(egui::vec2(5.0, 6.0)))
             }
@@ -213,9 +215,10 @@ fn grain_position_drag_survives_save_and_undo_and_rejects_stale_release() {
         vec![Event::PointerMoved(to)],
     );
     assert!(commands.is_empty());
+    // GrainWaveViz.cs:28.
     assert!(preview.shapes.iter().any(
         |item| matches!(&item.shape, Shape::LineSegment { points, stroke }
-        if stroke.color == theme::AMBER && (points[0].x - to.x).abs() < 0.2)
+        if stroke.color == theme::role("Accent") && (points[0].x - to.x).abs() < 0.2)
     ));
     let (_, edits) = screen(&ctx, &mut editor, &session, width, vec![pointer(to, false)]);
     assert!(
@@ -397,14 +400,15 @@ fn grain_browser_drop_commits_real_pcm_and_paints_the_live_cloud_on_it() {
         );
         std::thread::yield_now();
     };
+    // GrainWaveViz.cs:152.
     assert!(display.shapes.iter().any(
         |item| matches!(&item.shape, Shape::LineSegment { points, stroke }
-        if stroke.color == theme::MUTED && (points[1].y - points[0].y).abs() > 15.0
+        if stroke.color == theme::role("VizInk") && (points[1].y - points[0].y).abs() > 15.0
             && points[0].x > point(plot, 0.5).x && points[0].x < point(plot, 0.75).x)
     ));
     assert!(!display.shapes.iter().any(
         |item| matches!(&item.shape, Shape::LineSegment { points, stroke }
-        if stroke.color == theme::MUTED && (points[1].y - points[0].y).abs() > 15.0
+        if stroke.color == theme::role("VizInk") && (points[1].y - points[0].y).abs() > 15.0
             && points[0].x < point(plot, 0.45).x)
     ));
     let position = point(plot, live[2]);
