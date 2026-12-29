@@ -355,3 +355,18 @@ fn applied_inputs_and_mpe_survive_a_new_engine() {
     assert_eq!(nota_midi_apply(next.0), NotaResult::Ok);
     assert!(connected(11) && !connected(22));
 }
+
+#[test]
+fn invalid_midi_preferences_are_not_overwritten() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("midi.json");
+    for damaged in ["{", "null", "[]"] {
+        std::fs::write(&path, damaged).unwrap();
+        assert!(
+            MidiState::default()
+                .write_preferences(directory.path())
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+    }
+}

@@ -7,7 +7,7 @@ mod driver;
 #[cfg(not(test))]
 use ndms_io as driver;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char};
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
@@ -22,6 +22,7 @@ use super::parser::{ChannelMessage, Message, Parser, output_messages};
 use super::utf8;
 use ndms_midi::mpe::{self, Mpe, Performance};
 
+const FILE: &str = "midi.json";
 const SOURCES: usize = 16;
 const EVENT_CAP: usize = 1024;
 const SYSEX_CAP: usize = 16;
@@ -153,7 +154,7 @@ impl Claims {
 }
 
 pub(super) struct MidiState {
-    disabled: HashSet<String>,
+    disabled: BTreeSet<String>,
     mpe: bool,
     bend_range: u8,
     decoder: [Mpe; SOURCES],
@@ -179,7 +180,7 @@ pub(super) struct MidiState {
 impl Default for MidiState {
     fn default() -> Self {
         Self {
-            disabled: HashSet::new(),
+            disabled: BTreeSet::new(),
             mpe: true,
             bend_range: 48,
             decoder: std::array::from_fn(|_| Mpe::new(true, 48)),
@@ -205,6 +206,39 @@ impl Default for MidiState {
 }
 
 impl MidiState {
+    pub(super) fn load_preferences(&mut self, directory: &std::path::Path) {
+        let Ok(data) = super::config::read(directory, FILE) else {
+            return;
+        };
+        if let Some(disabled) = data["disabledInputUids"].as_array() {
+            self.disabled = disabled
+                .iter()
+                .filter_map(|uid| uid.as_str().map(str::to_owned))
+                .collect();
+        }
+        self.mpe = data["mpe"]
+            .as_bool()
+            .or_else(|| data["mpe"].as_f64().map(|n| n != 0.0))
+            .unwrap_or(self.mpe);
+        if let Some(range) = data["mpeBendRange"].as_f64() {
+            self.bend_range = range.clamp(1.0, 96.0) as u8;
+        }
+        self.reset_decoders();
+    }
+
+    fn write_preferences(&self, directory: &std::path::Path) -> std::io::Result<()> {
+        let mut data = super::config::read(directory, FILE)?;
+        data["disabledInputUids"] = serde_json::json!(self.disabled);
+        data["mpe"] = self.mpe.into();
+        data["mpeBendRange"] = self.bend_range.into();
+        let text = serde_json::to_string_pretty(&data)? + "\n";
+        crate::settings::atomic_text(directory, FILE, &text)
+    }
+
+    fn reset_decoders(&mut self) {
+        self.decoder = std::array::from_fn(|_| Mpe::new(self.mpe, self.bend_range));
+    }
+
     fn set_claims(&mut self, entries: &[NotaMidiClaim]) -> Result<(), NotaResult> {
         let mut claims: [Claims; SOURCES] = Default::default();
         for &entry in entries {
@@ -543,6 +577,7 @@ impl MidiState {
         }
         for row in &rows {
             if row.source >= 0 {
+                self.decoder[row.source as usize] = Mpe::new(self.mpe, self.bend_range);
                 let claim = &mut self.claims[row.source as usize];
                 if claim.native_uid.as_ref() != Some(&row.uid) {
                     *claim = Claims::default();
@@ -857,7 +892,11 @@ pub extern "C" fn nota_midi_apply(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
         engine.close_midi_inputs()?;
         let midi = &mut engine.audio.midi;
-        midi.decoder = std::array::from_fn(|_| Mpe::new(midi.mpe, midi.bend_range));
+        if let Some(directory) = crate::settings::data_directory() {
+            midi.write_preferences(&directory)
+                .map_err(|_| NotaResult::Unknown)?;
+        }
+        midi.reset_decoders();
         engine.open_midi_inputs()
     })
 }
