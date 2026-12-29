@@ -20,6 +20,7 @@ mod actions;
 mod eq3;
 mod eq8;
 mod eq_meters;
+mod forge;
 mod hosted;
 mod instrument;
 mod keys;
@@ -294,6 +295,9 @@ impl Resolved<'_> {
         } else if eq8::supports(self) {
             identity["profile"] = json!(eq8::SLUG);
             identity["profileVersion"] = json!(1);
+        } else if forge::supports(self) {
+            identity["profile"] = json!(forge::SLUG);
+            identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
         } else if let Some(profile) = self.instrument_profile() {
@@ -363,6 +367,7 @@ impl Resolved<'_> {
         let document = preview.unwrap_or_else(|| session.document());
         let profiled = self.has_eq3_profile()
             || eq8::supports(self)
+            || forge::supports(self)
             || sampler::supports(self)
             || self.instrument_profile().is_some();
         let parameters = (raw || profiled)
@@ -387,6 +392,8 @@ impl Resolved<'_> {
                 eq3::state(&mut view, parameters);
             } else if eq8::supports(self) {
                 eq8::state(&mut view, parameters, self.node, document, session)?;
+            } else if forge::supports(self) {
+                forge::state(&mut view, parameters, self.node, document, observed);
             } else if sampler::supports(self) {
                 sampler::state(
                     &mut view,
@@ -978,6 +985,8 @@ pub(super) fn query(
                     eq3::profile()
                 } else if eq8::supports(&resolved) {
                     eq8::profile()
+                } else if forge::supports(&resolved) {
+                    forge::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
                 } else if let Some(profile) = resolved.instrument_profile() {
@@ -1198,6 +1207,7 @@ pub(crate) fn edit_parameters(
 ) -> Result<Value, String> {
     let target = resolve_arg(args, session)?.observe_midi(session, host.midi_effects.as_ref());
     if !eq8::supports(&target)
+        && !forge::supports(&target)
         && midi::profile(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
     {
@@ -1221,6 +1231,8 @@ pub(crate) fn edit_parameters(
         profile.changes(&target, &parameters, args, transport)?
     } else if eq8::supports(&target) {
         eq8::changes(&target, &parameters, args)?
+    } else if forge::supports(&target) {
+        forge::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else if mosaic::supports(&target) {
@@ -1297,7 +1309,7 @@ pub(crate) fn edit_parameters(
     };
     let raw = !staged.has_eq3_profile()
         && (!mosaic::supports(&staged) || args["values"].is_null())
-        && (!eq8::supports(&staged) || args["values"].is_null())
+        && (!(eq8::supports(&staged) || forge::supports(&staged)) || args["values"].is_null())
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
