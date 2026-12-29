@@ -161,6 +161,8 @@ impl RoutingEdit {
                             "sidechainSource",
                             "sidechainPart",
                             "sidechainTapPre",
+                            "sidechainGain",
+                            "sidechainMix",
                             "params",
                         ],
                     ) && compatible_params(old, next, DeviceKind::Audio)

@@ -599,8 +599,53 @@ fn scan(
     Ok(receiver)
 }
 
+impl crate::devices_editor::DeviceEditor {
+    pub(crate) fn plugin_approval_revision(&self) -> u64 {
+        self.plugins.binaries.approval_revision
+    }
+
+    pub(crate) fn hosted_sidechain_name(
+        &self,
+        generation: u64,
+        row: &serde_json::Value,
+    ) -> Option<&str> {
+        let binaries = &self.plugins.binaries;
+        if row["builtinKind"] != -1 || binaries.generation != Some(generation) {
+            return None;
+        }
+        let id = row["pluginId"].as_str()?.parse::<PluginId>().ok()?;
+        let (item, _) = binaries.approved.get(&id)?;
+        (!item.instrument && item.sidechain.is_some()).then_some(item.name.as_str())
+    }
+}
+
 #[cfg(test)]
 impl crate::devices_editor::DeviceEditor {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn scan_test_effect(
+        &mut self,
+        session: &ProjectSession,
+        format: BinaryFormat,
+        variable: &str,
+    ) -> ApprovedBinary {
+        let path = PathBuf::from(std::env::var_os(variable).expect("self-built fixture"));
+        let staged = StagedBinary::stage(format, &path).unwrap();
+        let (binary, descriptors) = scan(worker("ndms-plugin-scan").unwrap(), staged, None)
+            .unwrap()
+            .recv_timeout(WORKER_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let inspector = &mut self.plugins.binaries;
+        inspector.generation = Some(session.stamp().generation);
+        inspector.approval_revision += 1;
+        for descriptor in descriptors {
+            inspector
+                .approved
+                .insert(descriptor.id, (descriptor, binary.clone()));
+        }
+        binary
+    }
+
     pub(crate) fn complete_test_vst3_scan(
         &mut self,
         ctx: &Context,
@@ -741,8 +786,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| inspector.show(ui, &session, track, card, None));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        inspector.show(ui, &session, track, card, None, &mut vec![])
+                    });
                 },
             )
             .platform_output

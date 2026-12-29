@@ -78,8 +78,9 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
                 ..Default::default()
             },
             |ctx| {
-                CentralPanel::default()
-                    .show(ctx, |ui| inspector.show(ui, &session, track, card, None));
+                CentralPanel::default().show(ctx, |ui| {
+                    inspector.show(ui, &session, track, card, None, &mut vec![])
+                });
             },
         )
         .platform_output
@@ -564,7 +565,7 @@ fn hosted_card_can_extend_skip_and_retry_only_the_loading_device() {
             },
             |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    inspector.show(ui, &session, track, card(slot), None)
+                    inspector.show(ui, &session, track, card(slot), None, &mut vec![])
                 });
             },
         )

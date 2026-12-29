@@ -40,6 +40,7 @@ pub(in crate::studio) struct Editor {
     layout: Option<Layout>,
     scope: Option<TrackId>,
     projection: Option<(Stamp, Graph)>,
+    approval_revision: u64,
     patch: Option<(Stamp, Port)>,
     cv: cv::Editor,
     cv_scopes: scope::Editor,
@@ -151,7 +152,7 @@ impl Editor {
 
     pub(in crate::studio) fn load_layout(&mut self, session: &ProjectSession) {
         self.layout = Some(Layout::load(session.document().root(), || {
-            Graph::read(session, &super::strips(session))
+            Graph::read(session, &super::strips(session), None)
         }));
     }
 
@@ -165,7 +166,7 @@ impl Editor {
         }) {
             layout.save(
                 session.document().root(),
-                &Graph::read(session, &super::strips(session)),
+                &Graph::read(session, &super::strips(session), None),
             )?;
         }
         Ok(())
@@ -192,10 +193,12 @@ impl Editor {
             self.cv = cv::Editor::default();
             self.focused = None;
         }
-        let graph_changed = self
-            .projection
-            .as_ref()
-            .is_none_or(|(old, _)| *old != stamp);
+        let approval_revision = devices.plugin_approval_revision();
+        let graph_changed = self.approval_revision != approval_revision
+            || self
+                .projection
+                .as_ref()
+                .is_none_or(|(old, _)| *old != stamp);
         if graph_changed {
             if self
                 .projection
@@ -212,7 +215,8 @@ impl Editor {
             }
             self.patch = None;
             self.cv = cv::Editor::default();
-            let graph = Graph::read(session, strips);
+            let graph = Graph::read(session, strips, Some(devices));
+            self.approval_revision = approval_revision;
             self.cv_scopes.retain(&graph.nodes);
             self.projection = Some((stamp, graph));
         }

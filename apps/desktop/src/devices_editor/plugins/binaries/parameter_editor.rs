@@ -64,9 +64,14 @@ impl Screen {
                     assert_eq!(value["bypassed"], true);
                     assert!(!app.device_editor.plugins.processing_allowed(session, card));
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        app.device_editor
-                            .plugins
-                            .show(ui, session, track, card, Some(true));
+                        app.device_editor.plugins.show(
+                            ui,
+                            session,
+                            track,
+                            card,
+                            Some(true),
+                            &mut vec![],
+                        );
                     });
                 },
             )

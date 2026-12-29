@@ -130,7 +130,11 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    pub(super) fn read(session: &ProjectSession, strips: &[Strip<'_>]) -> Self {
+    pub(super) fn read(
+        session: &ProjectSession,
+        strips: &[Strip<'_>],
+        editor: Option<&crate::devices_editor::DeviceEditor>,
+    ) -> Self {
         use Jack::*;
         let mut graph = Self::default();
         let mut instruments = Vec::new();
@@ -231,8 +235,15 @@ impl Graph {
                 let kind = device["builtinKind"]
                     .as_i64()
                     .and_then(|kind| i32::try_from(kind).ok());
-                let has_key =
-                    device["pluginId"].is_null() && kind.is_some_and(DeviceKind::builtin_sidechain);
+                let has_key = if device["pluginId"].is_null() {
+                    kind.is_some_and(DeviceKind::builtin_sidechain)
+                } else {
+                    editor.is_some_and(|editor| {
+                        editor
+                            .hosted_sidechain_name(session.stamp().generation, device)
+                            .is_some()
+                    })
+                };
                 graph.devices.insert(
                     id,
                     device::Controls::read(
@@ -569,6 +580,7 @@ fn midi_effect_title(device: &serde_json::Value) -> String {
 
 fn effect_title(device: &serde_json::Value) -> String {
     label(&device["name"])
+        .or_else(|| label(&device["pluginName"]))
         .or_else(|| ndms_effects::builtin_id(u32::try_from(device["builtinKind"].as_u64()?).ok()?))
         .unwrap_or("Audio effect")
         .to_owned()

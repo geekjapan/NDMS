@@ -971,6 +971,7 @@ impl PluginInspector {
         track: TrackId,
         card: Card<'_>,
         modular_small: Option<bool>,
+        commands: &mut Vec<Command>,
     ) {
         let Some(plugin) = plugin_id(card) else {
             return;
@@ -1000,8 +1001,15 @@ impl PluginInspector {
             });
             card::info(ui, plugin, descriptor, info);
             let info_bottom = backdrop.as_ref().map(|picture| picture.bottom(ui));
-            full_picture_bottom = info_bottom
-                .filter(|_| modular_small.map_or_else(|| ViewState::load(ui).full, |small| !small));
+            let full = modular_small.map_or_else(|| ViewState::load(ui).full, |small| !small);
+            full_picture_bottom = info_bottom.filter(|_| full);
+            if card.stage == DeviceKind::Audio
+                && matches!(plugin, PluginId::Vst2(_) | PluginId::Vst3(_))
+            {
+                let supported =
+                    descriptor.is_some_and(|item| !item.instrument && item.sidechain.is_some());
+                super::sidechain::hosted(ui, session, track, card, supported, full, commands);
+            }
             if plugin.binary_format().is_some() && binary.is_none() {
                 ui.label(theme::secondary(
                     "Plug-in unavailable. Saved state is retained.",

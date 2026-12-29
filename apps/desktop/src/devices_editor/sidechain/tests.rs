@@ -12,10 +12,7 @@ use crate::devices_editor::{
     tests::{frame, test_context, text_position},
 };
 
-#[test]
-fn f0442_sidechain_picker_drives_the_selected_pad_or_chain_at_the_selected_tap() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("routing.nota");
+fn project(root: &std::path::Path, device: serde_json::Value) -> ProjectSession {
     fs::create_dir_all(root.join("samples")).unwrap();
     fs::create_dir(root.join("plugin-states")).unwrap();
     ndms_media::Audio {
@@ -73,7 +70,7 @@ fn f0442_sidechain_picker_drives_the_selected_pad_or_chain_at_the_selected_tap()
             "tracks": [
                 {"type": 0, "name": "Program",
                  "audioClips": [{"sample": "samples/program.wav", "startBeat": 0}],
-                 "devices": [{"builtinKind": 1, "params": [-35, 8, 0.1, 20, 0, 0, 100, 1]}]},
+                 "devices": [device]},
                 source("Drums", 4, Some("plugin-states/drum.bin")),
                 source("Layers", 3, Some("plugin-states/rack.bin")),
                 source("Rhythm", 12, None),
@@ -82,7 +79,16 @@ fn f0442_sidechain_picker_drives_the_selected_pad_or_chain_at_the_selected_tap()
         .to_string(),
     )
     .unwrap();
-    let mut session = ProjectSession::new(ProjectDocument::open(&root).unwrap());
+    ProjectSession::new(ProjectDocument::open(root).unwrap())
+}
+
+#[test]
+fn f0442_sidechain_picker_drives_the_selected_pad_or_chain_at_the_selected_tap() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = project(
+        &temp.path().join("routing.nota"),
+        json!({"builtinKind": 1, "params": [-35, 8, 0.1, 20, 0, 0, 100, 1]}),
+    );
     let track = session.track_id(0).unwrap();
     let ctx = test_context();
     let mut editor = DeviceEditor::default();
@@ -206,4 +212,84 @@ fn nested_sidechain_picker_keeps_the_selected_voice_when_switching_tap() {
         session.document().manifest()["tracks"][0]["nestedSidechains"],
         before
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires sibling scanner and host and self-built VST fixtures"]
+fn f0442_plugin_card_selects_muted_pad_and_preserves_saved_route_after_rescan() {
+    use crate::devices_editor::tests::find_text_position;
+    use ndms_engine::{HostedNode, HostedOfflineRenderer, PreparedOfflineHostedInsert};
+    use ndms_plugins::{BinaryFormat, PluginHost, PluginId};
+    let temp = tempfile::tempdir().unwrap();
+    let plugin = PluginId::Vst2(u32::from_be_bytes(*b"NDG2"));
+    let mut session = project(
+        &temp.path().join("key.nota"),
+        json!({"builtinKind":-1,"pluginName":"Test Key","pluginId":plugin}),
+    );
+    let track = session.track_id(0).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    let binary = editor.scan_test_effect(&session, BinaryFormat::Vst2, "NDMS_TEST_VST2_KEY");
+    let click = |editor: &mut DeviceEditor, session: &ProjectSession, name| {
+        let (shapes, _) = frame(&ctx, editor, session, track, None);
+        frame(
+            &ctx,
+            editor,
+            session,
+            track,
+            Some(text_position(&shapes, name)),
+        )
+        .1
+    };
+    let render = |session: &ProjectSession| {
+        let host = PluginHost::open_binary(
+            &crate::playback::installed_worker("ndms-plugin-host").unwrap(),
+            plugin,
+            &binary,
+            48_000,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host).unwrap();
+        HostedOfflineRenderer::prepare(session.document(), 48_000, vec![insert])
+            .unwrap()
+            .render(4096, 128)
+            .unwrap()
+            .frames
+    };
+    click(&mut editor, &session, "Test Key");
+    click(&mut editor, &session, "Full card");
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    text_position(&shapes, "Key dB");
+    text_position(&shapes, "Mix %");
+    click(&mut editor, &session, "Off");
+    let select = click(&mut editor, &session, "Ghost pad");
+    assert_eq!(select.len(), 1);
+    session.apply(session.stamp(), &select).unwrap();
+    let post = render(&session);
+    let toggle = click(&mut editor, &session, "Post FX");
+    session.apply(session.stamp(), &toggle).unwrap();
+    let pre = render(&session);
+    assert!(pre[1024][0] > post[1024][0] + 0.1);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(render(&session), post);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(render(&session), pre);
+    click(&mut editor, &session, "Compact card");
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    text_position(&shapes, "Sidechain · Drums · Ghost pad");
+    let saved = session.document().manifest().clone();
+    editor.scan_test_effect(&session, BinaryFormat::Vst2, "NDMS_TEST_VST2_FIXTURE");
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    assert!(find_text_position(&shapes, "Key dB").is_none());
+    assert_eq!(session.document().manifest(), &saved);
+    let clear = click(&mut editor, &session, "Disconnect sidechain");
+    session.apply(session.stamp(), &clear).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
+        -1
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &saved);
 }
