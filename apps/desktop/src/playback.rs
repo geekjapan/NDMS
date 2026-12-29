@@ -949,10 +949,9 @@ impl HostedPlan {
         let needs_approval = |slot, device: &serde_json::Value| {
             device["bypassed"] != true
                 && !device["pluginId"].is_null()
-                && !self
-                    .inserts
-                    .iter()
-                    .any(|binding| binding.track == Some(track) && binding.slot == slot)
+                && !self.inserts.iter().any(|binding| {
+                    binding.track == Some(track) && binding.slot == slot && binding.rack.is_none()
+                })
         };
         if needs_approval(None, &row["instrument"])
             || crate::song::array(&row["devices"])
@@ -960,22 +959,21 @@ impl HostedPlan {
                 .enumerate()
                 .any(|(slot, device)| needs_approval(Some(slot), device))
         {
-            return Err("Approve active hosted plug-ins before freezing this track.");
+            return Err("Approve active hosted plug-ins before rendering this track.");
         }
-        crate::freeze::validate_racks(document, track, |rack, chain, slot, plugin| {
+        crate::freeze::validate_racks(document, track, |rack, address, plugin| {
             self.inserts.iter().any(|binding| {
                 binding.track == Some(track)
-                    && binding.slot == Some(rack)
+                    && binding.slot == rack
                     && binding.id == plugin
-                    && binding.rack.as_ref().is_some_and(|leaf| {
-                        leaf.address.drum.is_none()
-                            && leaf.address.chain == chain
-                            && leaf.address.slot == Some(slot)
-                    })
+                    && binding
+                        .rack
+                        .as_ref()
+                        .is_some_and(|leaf| leaf.address == address)
             })
         })?;
         if self.custom.has_unapproved_track_device(track, row) {
-            return Err("Approve active Custom DSP before freezing this track.");
+            return Err("Approve active Custom DSP before rendering this track.");
         }
         Ok(())
     }
@@ -1220,16 +1218,37 @@ impl HostedPlan {
         })
         .map_err(|error| error.to_string())
     }
+}
 
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+impl HostedPlan {
     pub fn prepare_offline(
         &self,
         document: &ProjectDocument,
         rate: u32,
         cancelled: &AtomicBool,
+    ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
+        self.prepare_hosted_offline(document, rate, cancelled, false)
+    }
+
+    pub(crate) fn prepare_capture(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
+        self.prepare_hosted_offline(document, rate, cancelled, true)
+    }
+
+    fn prepare_hosted_offline(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        cancelled: &AtomicBool,
+        capture: bool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
         let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
@@ -1250,6 +1269,26 @@ impl HostedPlan {
             if let Some(state) = initial_state(document, binding).map_err(make_error)? {
                 host.restore_state(&state)
                     .map_err(|error| make_error(error.to_string()))?;
+            }
+            if capture {
+                // The general renderer treats the AU offline property as optional.
+                // A printed clip must not silently use a realtime-only Audio Unit.
+                if matches!(
+                    binding.id,
+                    PluginId::AppleLowPass | PluginId::AuInstrument { .. }
+                ) {
+                    host.set_offline(true)
+                        .map_err(|error| make_error(error.to_string()))?;
+                }
+                if let Some(address) = binding.rack_address()
+                    && address.slot.is_none() != host.info().instrument
+                {
+                    return Err(make_error(if address.slot.is_none() {
+                        "The selected rack plug-in cannot be used as an instrument.".into()
+                    } else {
+                        "The selected rack plug-in cannot be used as an effect.".into()
+                    }));
+                }
             }
             if let Some(address) = binding.rack_address() {
                 match address.slot {

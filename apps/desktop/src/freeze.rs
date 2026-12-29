@@ -2,6 +2,9 @@
 // Arrangement freeze adapted from Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod bounce;
+pub(crate) use bounce::BounceSource;
+
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -13,7 +16,8 @@ use ndms_export::{ExportError, freeze_track_with_progress};
 use ndms_project::{LEGACY_FREEZE_REVISION, MAX_STATE_BYTES, PreparedAudio, ProjectDocument};
 use ndms_racks::{RackKind, RackState};
 use ndms_session::{
-    Command, CommandSnapshot, EditPreview, ProjectSession, Stamp, TrackId, live_freeze,
+    Command, CommandSnapshot, EditPreview, ProjectSession, RackHostedAddress, Stamp, TrackId,
+    live_freeze,
 };
 use ndms_transport::TempoMap;
 use serde_json::Value;
@@ -265,11 +269,17 @@ impl From<ExportError> for Failure {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Operation {
+    Freeze(Edit),
+    Flatten(usize),
+    Paste(TrackId),
+}
+
 pub(crate) struct Job {
     stamp: Stamp,
     count: usize,
-    edit: Edit,
-    select_row: Option<usize>,
+    operation: Operation,
     pub(crate) transition: Option<Transition>,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
@@ -280,9 +290,8 @@ impl Job {
     fn start(
         ctx: &Context,
         stamp: Stamp,
-        edit: Edit,
+        operation: Operation,
         count: usize,
-        select_row: Option<usize>,
         render: impl FnOnce(&AtomicBool, &mut dyn FnMut(Progress)) -> Result<EditPreview, Failure>
         + Send
         + 'static,
@@ -291,8 +300,7 @@ impl Job {
         let job = Self {
             stamp,
             count,
-            edit,
-            select_row,
+            operation,
             transition: None,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(Progress::default())),
@@ -386,7 +394,7 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
                         self.end_frame,
                         self.sample_rate,
                         cancel,
-                        |doc, rate| plan.prepare_offline(doc, rate, cancel),
+                        |doc, rate| plan.prepare_capture(doc, rate, cancel),
                         report,
                     )
                 }
@@ -396,7 +404,7 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
                 )))]
                 {
                     return Err(Failure::Blocked(
-                        "Hosted plug-in freeze is unavailable on this platform.",
+                        "Offline plug-in rendering is unavailable on this platform.",
                     ));
                 }
             } else {
@@ -439,7 +447,7 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
 pub(super) fn validate_racks(
     doc: &ProjectDocument,
     track: usize,
-    approved: impl Fn(usize, usize, usize, ndms_plugins::PluginId) -> bool,
+    approved: impl Fn(Option<usize>, RackHostedAddress, ndms_plugins::PluginId) -> bool,
 ) -> Result<(), &'static str> {
     let row = &doc.manifest()["tracks"][track];
     let instrument = &row["instrument"];
@@ -471,11 +479,13 @@ pub(super) fn validate_racks(
             RackKind::Audio => audio_budget.read(doc, kind, reference),
             _ => ndms_racks::read_state(doc, kind, reference),
         }
-        .map_err(|_| "A track rack could not be read for freeze.")?;
-        if rack_has_unavailable_device(&state, &|chain, slot, id| {
-            rack.is_some_and(|rack| approved(rack, chain, slot, id))
+        .map_err(|_| "A rack on this track could not be read.")?;
+        if rack_has_unavailable_device(&state, None, &|address, id| {
+            kind != RackKind::Midi && approved(rack, address, id)
         }) {
-            return Err("A rack contains an active device unavailable for freeze.");
+            return Err(
+                "Approve active rack plug-ins and disable unsupported devices before rendering.",
+            );
         }
     }
     Ok(())
@@ -483,28 +493,34 @@ pub(super) fn validate_racks(
 
 fn rack_has_unavailable_device(
     rack: &RackState,
-    approved: &dyn Fn(usize, usize, ndms_plugins::PluginId) -> bool,
+    drum: Option<usize>,
+    approved: &impl Fn(RackHostedAddress, ndms_plugins::PluginId) -> bool,
 ) -> bool {
-    rack.chains.iter().enumerate().any(|(index, chain)| {
+    rack.chains.iter().enumerate().any(|(chain_index, chain)| {
+        let authorized = |child: &ndms_racks::Child, slot| {
+            let address = RackHostedAddress {
+                drum,
+                chain: chain_index,
+                slot,
+            };
+            child.is_hosted_effect()
+                && child
+                    .plugin_id
+                    .parse()
+                    .is_ok_and(|id| approved(address, id))
+        };
         let instrument = &chain.instrument;
         (!instrument.bypassed
-            && (!instrument.plugin_id.is_empty()
-                || matches!(instrument.kind, 19 | 20)
-                || instrument
-                    .payload
-                    .rack()
-                    .is_some_and(|child| rack_has_unavailable_device(child, &|_, _, _| false))))
+            && (matches!(instrument.kind, 19 | 20)
+                || (!instrument.plugin_id.is_empty() && !authorized(instrument, None))
+                || instrument.payload.rack().is_some_and(|child| {
+                    drum.is_some()
+                        || rack_has_unavailable_device(child, Some(chain_index), approved)
+                })))
             || chain.effects.iter().enumerate().any(|(slot, effect)| {
-                if effect.bypassed {
-                    return false;
-                }
-                if effect.kind == -1 {
-                    return !effect
-                        .plugin_id
-                        .parse()
-                        .is_ok_and(|id| approved(index, slot, id));
-                }
-                effect.kind < 0 || effect.kind == 28 || !effect.plugin_id.is_empty()
+                !effect.bypassed
+                    && (effect.kind < 0 || effect.kind == 28 || !effect.plugin_id.is_empty())
+                    && !authorized(effect, Some(slot))
             })
             || chain.midi.iter().any(|effect| {
                 !effect.bypassed
@@ -529,7 +545,7 @@ impl Desktop {
         };
         let changing_playback = self.playback.playing || self.playback.preparing;
         let capture_block = if changing_playback {
-            Some("Stop playback before freezing tracks.")
+            Some("Stop playback before rendering tracks.")
         } else if self
             .workspace
             .as_ref()
@@ -737,9 +753,8 @@ impl Desktop {
             Job::start(
                 ctx,
                 stamp,
-                edit,
+                Operation::Freeze(edit),
                 capture.tracks.len(),
-                None,
                 move |cancel, report| capture.render(cancel, report),
             )
             .map_err(|error| error.to_string())
@@ -834,7 +849,7 @@ impl Desktop {
                 return;
             }
         };
-        let job = Job::start(ctx, stamp, Edit::Flatten, 1, Some(row), move |cancel, _| {
+        let job = Job::start(ctx, stamp, Operation::Flatten(row), 1, move |cancel, _| {
             check_cancel(cancel)?;
             let stage = || -> Result<PreparedAudio, ExportError> {
                 let frozen = ndms_engine::freeze_blob::Frozen::read_track(
@@ -872,6 +887,7 @@ impl Desktop {
 
     pub(crate) fn tick_freeze(&mut self, ctx: &Context) {
         let Some(job) = &self.freeze else { return };
+        let paste = matches!(job.operation, Operation::Paste(_));
         let changed = self
             .workspace
             .as_ref()
@@ -882,9 +898,11 @@ impl Desktop {
         let result = match job.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(Failure::Blocked("The freeze worker stopped."))
-            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Blocked(if paste {
+                "The bounce worker stopped."
+            } else {
+                "The freeze worker stopped."
+            })),
         };
         let mut job = self
             .freeze
@@ -893,15 +911,23 @@ impl Desktop {
         let language = self.settings.preview().ui_language();
         let tr = |label: &'static str| language.text(label);
         if changed {
-            self.status(tr("The project changed while tracks were being frozen."));
+            self.status(tr(if paste {
+                "The project changed during the bounce."
+            } else {
+                "The project changed while tracks were being frozen."
+            }));
         } else if job.cancelling() || matches!(result, Err(Failure::Render(ExportError::Cancelled)))
         {
-            self.status(tr("Track freeze cancelled"));
-        } else {
-            let error_title = tr(if job.edit == Edit::Flatten {
-                "Could not flatten track"
+            self.status(tr(if paste {
+                "Bounce cancelled"
             } else {
-                "Could not freeze tracks"
+                "Track freeze cancelled"
+            }));
+        } else {
+            let error_title = tr(match job.operation {
+                Operation::Paste(_) => "Could not paste bounced audio",
+                Operation::Flatten(_) => "Could not flatten track",
+                Operation::Freeze(_) => "Could not freeze tracks",
             });
             match result {
                 Ok(preview) => {
@@ -911,17 +937,27 @@ impl Desktop {
                         .expect("current project stamp checked");
                     match workspace.session.commit_preview(preview) {
                         Ok(_) => {
-                            if let Some(track) = job
-                                .select_row
-                                .and_then(|row| workspace.session.track_id(row))
+                            if let Operation::Flatten(row) = job.operation
+                                && let Some(track) = workspace.session.track_id(row)
                             {
                                 workspace.arrangement.select(track);
                             }
                             self.revision_changed(ctx);
-                            self.status(tr(match job.edit {
-                                Edit::Flatten => "Track flattened to audio",
-                                Edit::LiveFreeze => "Track live frozen",
-                                Edit::Done => "Track re-frozen",
+                            if let Operation::Paste(track) = job.operation
+                                && let Some(workspace) = &mut self.workspace
+                            {
+                                workspace.arrangement.select_consolidated(
+                                    &workspace.session,
+                                    &workspace.song,
+                                    vec![(track, None)],
+                                    true,
+                                );
+                            }
+                            self.status(tr(match job.operation {
+                                Operation::Paste(_) => "Pasted bounced audio",
+                                Operation::Flatten(_) => "Track flattened to audio",
+                                Operation::Freeze(Edit::LiveFreeze) => "Track live frozen",
+                                Operation::Freeze(Edit::Done) => "Track re-frozen",
                                 _ => "Tracks frozen",
                             }));
                         }
@@ -952,21 +988,29 @@ impl Desktop {
         if operation_progress::show(
             ctx,
             "track-freeze-progress",
-            tr(if job.edit == Edit::Flatten {
-                "Flattening track…"
-            } else {
-                "Freezing tracks…"
+            tr(match job.operation {
+                Operation::Paste(_) => "Bouncing audio…",
+                Operation::Flatten(_) => "Flattening track…",
+                Operation::Freeze(_) => "Freezing tracks…",
             }),
             (
                 if p.total == 0 {
-                    tr("Preparing track freeze…")
+                    tr(if matches!(job.operation, Operation::Paste(_)) {
+                        "Preparing bounce…"
+                    } else {
+                        "Preparing track freeze…"
+                    })
                 } else {
                     &label
                 },
                 Some(fraction),
             ),
             job.cancelling().then(|| tr("Cancelling…")),
-            tr("Cancel freeze"),
+            tr(if matches!(job.operation, Operation::Paste(_)) {
+                "Cancel bounce"
+            } else {
+                "Cancel freeze"
+            }),
         ) {
             actions.push(Action::CancelFreeze);
         }
@@ -1032,11 +1076,17 @@ fn shutdown_waits_for_cancelled_freeze_and_discards_its_edit() {
     let (release, held) = mpsc::channel();
     let (done, cancelled) = mpsc::channel();
     app.freeze = Some(
-        Job::start(&ctx, stamp, Edit::Freeze, 1, None, move |cancel, _| {
-            held.recv_timeout(Duration::from_secs(5)).unwrap();
-            done.send(cancel.load(Ordering::Acquire)).unwrap();
-            Err(Failure::Render(ExportError::Cancelled))
-        })
+        Job::start(
+            &ctx,
+            stamp,
+            Operation::Freeze(Edit::Freeze),
+            1,
+            move |cancel, _| {
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+                done.send(cancel.load(Ordering::Acquire)).unwrap();
+                Err(Failure::Render(ExportError::Cancelled))
+            },
+        )
         .unwrap(),
     );
     app.request_transition(Transition::Quit, &ctx);

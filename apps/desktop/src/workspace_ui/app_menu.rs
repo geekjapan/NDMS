@@ -464,6 +464,10 @@ impl Desktop {
             .on_hover_text(tr("Time signature track"));
         }
         let writing = self.parameter_recording_pending();
+        let can_render = self
+            .freeze_availability()
+            .blocked(crate::freeze::Edit::Freeze)
+            .is_none();
         if let Some(workspace) = &self.workspace
             && !self.show_welcome
         {
@@ -549,6 +553,19 @@ impl Desktop {
                             actions,
                         );
                     }
+                    menu(
+                        ui,
+                        tr("Paste bounced audio"),
+                        &self.settings.current.label(ctx, Shortcut::PasteBounced),
+                        can_render
+                            && workspace.arrangement.selection.is_some_and(|selection| {
+                                workspace
+                                    .arrangement
+                                    .can_paste_bounced(&workspace.session, selection.track)
+                            }),
+                        Action::PasteBounced(workspace.session.stamp(), None),
+                        actions,
+                    );
                     menu(
                         ui,
                         tr("Consolidate clips"),

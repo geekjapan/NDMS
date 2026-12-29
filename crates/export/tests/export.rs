@@ -2155,3 +2155,54 @@ fn auto_shift_follow_scale_matches_explicit_pentatonic_playback_and_both_wav_exp
     .unwrap();
     assert!(fs::read(serial).unwrap() == fs::read(parallel).unwrap());
 }
+
+#[test]
+fn f1858_bounce_selection_uses_an_isolated_pre_fader_tap_without_tail() {
+    use ndms_export::bounce_range_with_progress;
+
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 2, FRAMES);
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] =
+        json!({"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":1,"metronomeOn":true});
+    manifest["tracks"][0]["volume"] = json!(0.);
+    manifest["tracks"][1]["solo"] = json!(true);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let before = doc.manifest().clone();
+    let cancel = AtomicBool::new(false);
+    let prepare = |snapshot: &ProjectDocument, rate| {
+        assert_eq!(snapshot.manifest()["transport"]["loopOn"], false);
+        assert_eq!(snapshot.manifest()["transport"]["metronomeOn"], false);
+        Ok(Renderer::prepare(snapshot, rate)?)
+    };
+    let mut progress = Vec::new();
+    let audio = bounce_range_with_progress(
+        &doc,
+        0,
+        2045..2558,
+        RATE,
+        &cancel,
+        prepare,
+        |done, total| progress.push((done, total)),
+    )
+    .unwrap();
+    let mut expected = vec![[0.; 2]; 513];
+    expected[3..5].fill([0.35, -0.25]);
+    assert_eq!(audio.frames, expected);
+    assert_eq!(progress.first(), Some(&(0, 513)));
+    assert_eq!(progress.last(), Some(&(513, 513)));
+    assert!(
+        progress
+            .windows(2)
+            .all(|pair| pair[0].0 <= pair[1].0 && pair[1].1 == 513)
+    );
+    assert!(matches!(
+        bounce_range_with_progress(&doc, 0, 2045..2558, RATE, &cancel, prepare, |done, _| {
+            if done > 0 {
+                cancel.store(true, Ordering::Release);
+            }
+        }),
+        Err(ExportError::Cancelled)
+    ));
+    assert_eq!(doc.manifest(), &before);
+}

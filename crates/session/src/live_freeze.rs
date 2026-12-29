@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use ndms_project::{LEGACY_FREEZE_REVISION, PreparedAudio};
+use ndms_transport::TempoMap;
 use serde_json::{Map, Value, json};
 
 use crate::edit::{Candidate, object};
@@ -42,6 +43,53 @@ pub enum Capture {
 }
 
 impl CommandSnapshot {
+    pub fn preview_bounced_audio(
+        self,
+        source: TrackId,
+        target: TrackId,
+        start: f64,
+        asset: PreparedAudio,
+    ) -> Result<EditPreview, SessionError> {
+        self.current.build_preview(
+            self.stamp,
+            |edit| {
+                crate::edit::validate_position(start)?;
+                let source = edit.track_index(source)?;
+                let index = edit.track_index(target)?;
+                edit.clip_track(index, ClipKind::Audio)?;
+                let row = &edit.manifest["tracks"][index];
+                if !row["frozenState"].is_null() || !row[SOURCE].is_null() || !row[BOUNCE].is_null()
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "unfreeze the destination before pasting audio",
+                    ));
+                }
+                let name = json!(
+                    edit.manifest["tracks"][source]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                );
+                let manual = self
+                    .manual_automation
+                    .contains(&crate::ManualTarget::Tempo)
+                    .then(|| edit.manifest["transport"]["bpm"].as_f64().unwrap_or(120.0));
+                let clock = match manual {
+                    Some(bpm) => TempoMap::constant(bpm)?,
+                    None => TempoMap::from_manifest(&edit.manifest)?,
+                };
+                let audio = asset.audio();
+                let end = clock.beat_at_seconds(
+                    clock.seconds_at(start)
+                        + audio.frames.len() as f64 / f64::from(audio.sample_rate),
+                );
+                prune_audio(edit, index);
+                crate::clipboard::carve_range(edit, &[target], [start, end], false, manual)?;
+                insert_audio(edit, index, &asset, start, name)
+            },
+            false,
+        )
+    }
+
     pub fn preview_track_bounce(
         self,
         track: TrackId,
@@ -318,22 +366,33 @@ fn replace_audio(
     bounce: usize,
     asset: &PreparedAudio,
 ) -> Result<(), SessionError> {
+    prune_audio(edit, bounce);
+    edit.ids.0[bounce].clips_mut(ClipKind::Audio).clear();
+    edit.manifest["tracks"][bounce]["audioClips"] = json!([]);
+    let name = edit.manifest["tracks"][bounce]["name"].clone();
+    insert_audio(edit, bounce, asset, 0., name)
+}
+
+fn insert_audio(
+    edit: &mut Candidate<'_>,
+    bounce: usize,
+    asset: &PreparedAudio,
+    start: f64,
+    name: Value,
+) -> Result<(), SessionError> {
     let path = asset
         .path()
         .to_str()
         .ok_or(SessionError::InvalidEdit("invalid bounce path"))?;
-    prune_audio(edit, bounce);
     edit.document = Cow::Owned(edit.document.with_prepared_audio_asset(asset.clone())?);
     edit.prepared_samples.push(asset.clone());
-    edit.ids.0[bounce].clips_mut(ClipKind::Audio).clear();
-    edit.manifest["tracks"][bounce]["audioClips"] = json!([]);
     edit.insert_clip(
         bounce,
         ClipKind::Audio,
         json!({
             "sample": path,
-            "name": edit.manifest["tracks"][bounce]["name"],
-            "startBeat": 0,
+            "name": name,
+            "startBeat": start,
             "active": true,
             "lengthFrames": asset.audio().frames.len()
         }),

@@ -386,6 +386,7 @@ enum Action {
     Export,
     CancelExport,
     TrackFreeze(ndms_session::Stamp, freeze::Edit, Vec<TrackId>),
+    PasteBounced(ndms_session::Stamp, Option<(TrackId, f64)>),
     ConfirmFlatten(ndms_session::Stamp, TrackId),
     ConfirmLegacyFreeze(freeze::LegacyConfirmation),
     CancelFreeze,
@@ -638,6 +639,7 @@ struct Desktop {
     notice: Option<Notice>,
     export: Option<files::ExportJob>,
     freeze: Option<freeze::Job>,
+    bounce_key_down: bool,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
@@ -868,6 +870,7 @@ impl Desktop {
             notice: None,
             export: None,
             freeze: None,
+            bounce_key_down: false,
             export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
@@ -3011,6 +3014,7 @@ impl Desktop {
                     | Action::ControlAutomation(..)
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
+                    | Action::PasteBounced(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
@@ -3170,6 +3174,7 @@ impl Desktop {
                     self.modal = Some(Modal::Export(workspace_ui::ExportForm::new(workspace)));
                 }
             }
+            Action::PasteBounced(stamp, location) => self.paste_bounced(ctx, stamp, location),
             Action::TrackFreeze(stamp, edit, tracks) => {
                 self.edit_track_freeze(ctx, stamp, edit, tracks, None);
             }
@@ -5248,6 +5253,21 @@ impl Desktop {
     }
 
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if self.bounce_key_down {
+            ctx.input_mut(|input| {
+                self.bounce_key_down = input.focused && !input.key_released(egui::Key::V);
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        Event::Key {
+                            key: egui::Key::V,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                });
+            });
+        }
         if self.modal.is_some()
             || midi_monitor::ports::editing(ctx)
             || self.operation_modal_active()
@@ -5429,6 +5449,13 @@ impl Desktop {
                     actions.push(Action::Recording(record::RecordingAction::SetLoopMode {
                         replace: !self.recording.loop_record_replace(),
                     }));
+                }
+                if arrangement_visible
+                    && !popup_open
+                    && input.focused
+                    && shortcuts.consume_bounce(input, &mut self.bounce_key_down)
+                {
+                    actions.push(Action::PasteBounced(workspace.session.stamp(), None));
                 }
                 if self.view == View::Arrangement
                     && !self.clip_maximized

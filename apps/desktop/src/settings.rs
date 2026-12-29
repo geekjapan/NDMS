@@ -46,6 +46,8 @@ pub enum Shortcut {
     ToggleAssistant,
     Undo,
     Redo,
+    #[serde(rename = "edit.pasteBounced")]
+    PasteBounced,
     Consolidate,
     GroupTracks,
     UngroupTracks,
@@ -256,6 +258,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         Redo,
         "Redo",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z),
+    ),
+    (
+        PasteBounced,
+        "Paste bounced audio",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V),
     ),
     (
         Consolidate,
@@ -886,6 +893,31 @@ impl Language {
             "The track selection changed." => "トラックの選択が変わりました。",
             "Select a track in the arrangement." => "アレンジメントでトラックを選択してください。",
             "Copy tracks before pasting." => "貼り付けるトラックを先にコピーしてください。",
+            "Paste bounced audio" => "バウンスしたオーディオを貼り付ける",
+            "Preparing bounce…" => "バウンスを準備中…",
+            "Bouncing audio…" => "オーディオをバウンス中…",
+            "Cancel bounce" => "バウンスをキャンセル",
+            "Bounce cancelled" => "バウンスをキャンセルしました",
+            "Could not paste bounced audio" => "バウンスしたオーディオを貼り付けられませんでした",
+            "Pasted bounced audio" => "バウンスしたオーディオを貼り付けました",
+            "The bounce worker stopped." => "バウンス処理が停止しました。",
+            "The project changed before the bounce." => {
+                "バウンス前にプロジェクトが変更されました。"
+            }
+            "The project changed during the bounce." => {
+                "バウンス中にプロジェクトが変更されました。"
+            }
+            "The bounce selection is empty or too long." => "バウンスの範囲が空か、長すぎます。",
+            "Select a time range on an audio or instrument track first." => {
+                "オーディオまたは楽器トラック上で時間範囲を選択してください。"
+            }
+            "Select a time range on just one track." => "1トラックだけを範囲選択してください。",
+            "Select an audio track for the bounced clip." => {
+                "貼り付け先のオーディオトラックを選択してください。"
+            }
+            "Unfreeze the destination before pasting audio." => {
+                "貼り付け先のフリーズを解除してください。"
+            }
             "Paste at playhead" => "再生位置に貼り付ける",
             "Paste linked at playhead" => "再生位置にリンクして貼り付ける",
             "Consolidate clips" => "クリップを結合",
@@ -1468,7 +1500,9 @@ impl Language {
             "Finish recording before changing freeze state." => {
                 "フリーズ状態を変更するには録音を終了してください。"
             }
-            "Stop playback before freezing tracks." => "フリーズするには再生を停止してください。",
+            "Stop playback before rendering tracks." => {
+                "トラックをレンダリングするには再生を停止してください。"
+            }
             "Another operation is in progress." => "別の処理を実行中です。",
             "Waiting for the arrangement to load…" => "アレンジメントの読み込み中…",
             "There are no arrangement clips to freeze." => {
@@ -1477,20 +1511,20 @@ impl Language {
             "The arrangement is too long to freeze." => {
                 "アレンジメントが長すぎるためフリーズできません。"
             }
-            "Approve active hosted plug-ins before freezing this track." => {
-                "フリーズするには、有効なプラグインを承認してください。"
+            "Approve active hosted plug-ins before rendering this track." => {
+                "レンダリングするには、有効なプラグインを承認してください。"
             }
-            "Approve active Custom DSP before freezing this track." => {
-                "フリーズするには、有効な Custom DSP を承認してください。"
+            "Approve active Custom DSP before rendering this track." => {
+                "レンダリングするには、有効な Custom DSP を承認してください。"
             }
-            "A track rack could not be read for freeze." => {
-                "フリーズに必要なトラックのラックを読み込めませんでした。"
+            "A rack on this track could not be read." => {
+                "このトラックのラックを読み込めませんでした。"
             }
-            "A rack contains an active device unavailable for freeze." => {
-                "ラックにフリーズで利用できない有効なデバイスがあります。"
+            "Approve active rack plug-ins and disable unsupported devices before rendering." => {
+                "ラック内の有効なプラグインを承認し、未対応のデバイスは無効にしてください。"
             }
-            "Hosted plug-in freeze is unavailable on this platform." => {
-                "このプラットフォームではプラグインをフリーズできません。"
+            "Offline plug-in rendering is unavailable on this platform." => {
+                "このプラットフォームではプラグインのオフラインレンダリングができません。"
             }
             "Cancel export" => "書き出しをキャンセル",
             "Preparing export…" => "書き出しを準備中…",
@@ -1871,6 +1905,7 @@ impl Preferences {
         for id in [
             Save,
             SaveAs,
+            PasteBounced,
             Consolidate,
             Record,
             RetryTake,
@@ -1952,6 +1987,34 @@ impl Preferences {
             .map_or_else(String::new, |binding| ctx.format_shortcut(&binding))
     }
 
+    pub(crate) fn consume_bounce(&self, input: &mut InputState, down: &mut bool) -> bool {
+        let mut triggered = false;
+        let native = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        if Slot::ALL.into_iter().any(|slot| {
+            self.slot_binding(PasteBounced, slot) == Some(KeyboardShortcut::new(native, Key::V))
+        }) {
+            // egui-winit replaces a paste key press with clipboard text and sends only
+            // the key release when the system clipboard is empty.
+            let modifiers = input.modifiers;
+            input.events.retain(|event| {
+                let pressed = match event {
+                    Event::Paste(_) if modifiers.matches_exact(native) => true,
+                    Event::Key {
+                        key: Key::V,
+                        pressed,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_exact(native) => *pressed,
+                    _ => return true,
+                };
+                triggered |= !*down;
+                *down = pressed;
+                false
+            });
+        }
+        self.consume(input, PasteBounced) || triggered
+    }
+
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
         self.consume_binding(input, command, false)
     }
@@ -1989,6 +2052,7 @@ impl Preferences {
                         | AutomationMode
                         | MaximizeClip
                         | ToggleAssistant
+                        | PasteBounced
                         | Consolidate
                         | GroupTracks
                         | UngroupTracks
