@@ -62,32 +62,30 @@ pub fn auto_shift_scale_source(
     Some(ScaleSource {
         track,
         slot,
-        scale: scale_notes(&params),
+        scale: ndms_midi_effects::followed_scale(&params)
+            .and_then(|(root, mask)| AutoShiftScale::new(root, mask)),
     })
 }
 
-fn scale_notes(params: &[f32]) -> Option<AutoShiftScale> {
-    let root = params[0].round_ties_even().clamp(0., 11.) as u8;
-    let mode = params[1].round_ties_even().clamp(0., 10.) as usize;
-    let relative = ndms_midi_effects::SCALE_MASKS
-        .get(mode)
-        .copied()
-        .unwrap_or_else(|| {
-            params[3..15]
-                .iter()
-                .enumerate()
-                .fold(0, |mask, (i, &v)| mask | (u16::from(v >= 0.5) << i))
-        });
-    AutoShiftScale::new(root, relative)
-}
-
 impl ScaleSource {
-    fn live(&self, tracks: &[crate::TrackSource]) -> Option<AutoShiftScale> {
+    fn span(
+        &self,
+        tracks: &[crate::TrackSource],
+        remaining: usize,
+        span: &mut usize,
+    ) -> Option<AutoShiftScale> {
         if let Some(crate::TrackSource::Instrument(source)) = tracks.get(self.track)
             && let Some((chain, slot)) = source.chain.leaf_at(self.slot)
-            && let Some(params) = chain.scale_parameters(slot)
+            && let Some(window) = chain.scale_window(slot, remaining)
         {
-            return scale_notes(params);
+            let (root, mask) = window[0];
+            if let Some(change) = window[..*span]
+                .iter()
+                .position(|value| *value != (root, mask))
+            {
+                *span = change;
+            }
+            return AutoShiftScale::new(root, mask);
         }
         self.scale
     }
@@ -171,15 +169,34 @@ impl MidiKeys {
         self.at(target).next().is_some() || self.scales.iter().any(|route| route.target == target)
     }
 
-    pub fn scales_at<'a>(
-        &'a self,
+    pub fn prepare_scales(&self, tracks: &mut [crate::TrackSource]) {
+        for route in &self.scales {
+            let source = route.source;
+            if let Some(crate::TrackSource::Instrument(track)) = tracks.get_mut(source.track)
+                && let Some((chain, slot)) = track.chain.leaf_mut_at(source.slot)
+            {
+                chain.capture_scale(slot, MIX_FRAMES);
+            }
+        }
+    }
+
+    pub fn send(
+        &self,
         target: EffectId,
-        tracks: &'a [crate::TrackSource],
-    ) -> impl Iterator<Item = (Option<(usize, usize)>, MidiKey)> + 'a {
-        self.scales
-            .iter()
-            .filter(move |route| route.target == target)
-            .filter_map(|route| Some((route.child, MidiKey::Scale(route.source.live(tracks)?))))
+        tracks: &[crate::TrackSource],
+        offset: usize,
+        remaining: usize,
+        span: &mut usize,
+        mut set: impl FnMut(Option<(usize, usize)>, MidiKey),
+    ) {
+        for route in self.at(target) {
+            set(route.child, route.span(offset, span));
+        }
+        for route in self.scales.iter().filter(|route| route.target == target) {
+            if let Some(scale) = route.source.span(tracks, remaining, span) {
+                set(route.child, MidiKey::Scale(scale));
+            }
+        }
     }
 
     pub fn at(&self, target: EffectId) -> impl Iterator<Item = &Key> {

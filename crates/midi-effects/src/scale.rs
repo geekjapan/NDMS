@@ -6,6 +6,7 @@ use crate::{Note, Output, Settings};
 
 pub(crate) struct Scale {
     down: Vec<(Note, u8)>,
+    pub(super) window: Vec<(u8, u16)>,
     history: [f32; 12],
     learn_was: bool,
     learn_fresh: bool,
@@ -20,6 +21,7 @@ impl Default for Scale {
     fn default() -> Self {
         Self {
             down: Vec::with_capacity(128),
+            window: Vec::new(),
             history: [0.0; 12],
             learn_was: false,
             learn_fresh: false,
@@ -32,12 +34,34 @@ impl Default for Scale {
     }
 }
 
+/// Root and relative degrees read by AutoShiftDeviceBody.FollowTick.
+pub fn followed_scale(params: &[f32]) -> Option<(u8, u16)> {
+    params.get(14)?;
+    let root = params[0].round_ties_even().clamp(0., 11.) as u8;
+    let mode = params[1].round_ties_even().clamp(0., 10.) as usize;
+    let relative = SCALE_MASKS.get(mode).copied().unwrap_or_else(|| {
+        params[3..15]
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, &v)| mask | (u16::from(v >= 0.5) << i))
+    });
+    Some((root, relative))
+}
+
 impl crate::MidiChain {
-    /// A following Auto Shift needs the live root and degrees after Learn,
-    /// Follow Key, automation and CV, including while the Scale is bypassed.
-    pub fn scale_parameters(&self, slot: usize) -> Option<&[f32]> {
-        let settings = &self.devices.get(slot)?.settings;
-        (settings.kind == crate::MidiEffectKind::Scale).then_some(&settings.params)
+    /// Only allocate history for a Scale that feeds an audio insert.
+    pub fn capture_scale(&mut self, slot: usize, frames: usize) {
+        if let Some(crate::Effect::Scale(scale)) = self.devices.get_mut(slot).map(|d| &mut d.effect)
+        {
+            scale.window.resize(frames, (0, 0));
+        }
+    }
+
+    pub fn scale_window(&self, slot: usize, frames: usize) -> Option<&[(u8, u16)]> {
+        let crate::Effect::Scale(scale) = &self.devices.get(slot)?.effect else {
+            return None;
+        };
+        scale.window.get(scale.window.len().checked_sub(frames)?..)
     }
 }
 
@@ -77,6 +101,7 @@ impl Scale {
     pub(crate) fn process(
         &mut self,
         settings: &mut Settings,
+        frames: usize,
         input: impl Iterator<Item = Note>,
         out: &mut Output<'_>,
     ) {
@@ -87,6 +112,11 @@ impl Scale {
         }
         self.learn_was = learn;
         let follow = p[16] >= 0.5 && !learn;
+        // MIDI automation can split one mixer block into several pieces.
+        // Keep the tail across pieces, and stamp learned notes at their onset.
+        let count = frames.min(self.window.len());
+        self.window.copy_within(count.., 0);
+        let mut cursor = frames - count;
         for note in input {
             let previous = self.down.iter().position(|(held, _)| note.key(*held));
             if let Some(index) = previous {
@@ -112,6 +142,11 @@ impl Scale {
 
             let mut pitch = i32::from(note.pitch);
             if !settings.bypassed {
+                if (learn || follow) && note.offset as usize > cursor {
+                    let end = (note.offset as usize).min(frames);
+                    self.fill_window(p, frames, cursor, end);
+                    cursor = end;
+                }
                 if learn {
                     if self.learn_fresh {
                         p[3..15].fill(0.0);
@@ -156,6 +191,15 @@ impl Scale {
                 *out.overflowed = true;
             }
         }
+        if cursor < frames {
+            self.fill_window(p, frames, cursor, frames);
+        }
+    }
+
+    fn fill_window(&mut self, params: &[f32], frames: usize, start: usize, end: usize) {
+        let len = self.window.len();
+        self.window[len - (frames - start)..len - (frames - end)]
+            .fill(followed_scale(params).unwrap());
     }
 
     fn follow(&mut self, p: &mut [f32], pitch: u8) {
