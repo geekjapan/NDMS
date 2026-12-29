@@ -374,3 +374,64 @@ fn f2418_a_take_that_follows_playback_refuses_undo_because_a_new_graph_would_end
     }
     assert!(take.capture().stopping());
 }
+
+#[test]
+fn f2418_solo_during_automation_recording_stays_when_undo_drops_the_pass() {
+    let ctx = Context::default();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion": 39, "tracks": [
+            {"type": 0, "volume": 1.0, "mute": true}, {"type": 0, "volume": 1.0}
+        ]}))
+        .unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    fn session(app: &Desktop) -> &ProjectSession {
+        &app.workspace.as_ref().unwrap().session
+    }
+    let track = session(&app).track_id(0).unwrap();
+    let press = |app: &mut Desktop, command| {
+        let stamp = session(app).stamp();
+        app.dispatch(Action::PanelCommands(stamp, vec![command]), &ctx);
+    };
+    press(&mut app, Command::SetPan { track, value: 0.5 });
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 2.0;
+    app.dispatch(
+        Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.25 }]),
+        &ctx,
+    );
+    assert!(app.parameter_recording_pending());
+    app.playback.beat = 3.0;
+    press(&mut app, Command::SetSolo { track, value: true });
+    assert!(app.parameter_recording_pending());
+    app.playback.beat = 4.0;
+
+    let row = |app: &Desktop| session(app).document().manifest()["tracks"][0].clone();
+    let solo = |row: &Value| [row["solo"] == true, row["mute"] == true];
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(solo(&row(&app)), [true, false]);
+    assert_eq!(row(&app)["volume"], 1.0);
+    assert_eq!(row(&app)["pan"], 0.5);
+    assert!(row(&app)["automation"].is_null());
+
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(solo(&row(&app)), [true, false]);
+    let points = &row(&app)["automation"][0]["points"];
+    assert_eq!(points[1], json!({"beat": 2.0, "value": 0.25}));
+    assert_eq!(points[2], json!({"beat": 4.0, "value": 0.25}));
+
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(Action::Undo, &ctx);
+    assert!(row(&app)["pan"].is_null());
+    assert!(!session(&app).can_undo());
+    press(
+        &mut app,
+        Command::SetSolo {
+            track,
+            value: false,
+        },
+    );
+    assert_eq!(solo(&row(&app)), [false, true]);
+    assert!(session(&app).can_redo());
+}
