@@ -31,7 +31,7 @@ impl Roll {
             session,
             ctx,
             assets,
-            editor: Editor::default(),
+            editor: Editor::folded(),
             selection: Selection {
                 track,
                 clip: Some(0),

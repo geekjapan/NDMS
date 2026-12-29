@@ -465,7 +465,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
         }]
     );
 
-    let destination = release - vec2((waveform.width() as f32 - 10.0) * 0.1, 0.0);
+    let destination = release - vec2(waveform.width() as f32 * 0.1, 0.0);
     assert!(
         draw_editor(vec![Event::PointerMoved(release), button(release, true)])
             .1

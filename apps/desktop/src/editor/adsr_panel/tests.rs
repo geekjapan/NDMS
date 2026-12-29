@@ -20,6 +20,8 @@ struct View {
     editor: Editor,
     arrangement: Arrangement,
     output: FullOutput,
+    time: f64,
+    held: Modifiers,
 }
 
 impl View {
@@ -55,6 +57,8 @@ impl View {
             editor: Editor::default(),
             arrangement,
             output: FullOutput::default(),
+            time: 0.,
+            held: Modifiers::NONE,
         };
         view.frame(vec![]);
         let header = view.node("ADSR").0;
@@ -67,8 +71,11 @@ impl View {
         let song = Song::read(&self.session, &self.assets);
         let selection = self.arrangement.selection;
         let mut commands = Vec::new();
+        self.time += 1. / 60.;
         self.output = self.ctx.run(
             RawInput {
+                time: Some(self.time),
+                modifiers: self.held,
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920., 900.))),
                 events,
                 ..Default::default()
@@ -169,7 +176,16 @@ impl View {
         self.node(name).1.value().unwrap().to_owned()
     }
 
+    /// A click of its own: egui counts clicks of any button that follow each other at once.
     fn press(&mut self, pos: Pos2, button: PointerButton, modifiers: Modifiers) -> Vec<Command> {
+        self.time += 1.;
+        self.held = modifiers;
+        let commands = self.click(pos, button, modifiers);
+        self.held = Modifiers::NONE;
+        commands
+    }
+
+    fn click(&mut self, pos: Pos2, button: PointerButton, modifiers: Modifiers) -> Vec<Command> {
         let event = |pressed| Event::PointerButton {
             pos,
             button,
@@ -183,7 +199,7 @@ impl View {
 
     fn double(&mut self, pos: Pos2) -> Vec<Command> {
         let mut commands = self.press(pos, PointerButton::Primary, Modifiers::NONE);
-        commands.extend(self.press(pos, PointerButton::Primary, Modifiers::NONE));
+        commands.extend(self.click(pos, PointerButton::Primary, Modifiers::NONE));
         commands
     }
 
@@ -304,6 +320,36 @@ fn f0915_double_click_and_the_menu_reset_and_type() {
     assert_eq!(view.apply(&commands).release, 0.);
 }
 
+/// AudioClipEditorView.cs:960-964.
+#[test]
+fn f0915_the_editor_handles_stand_on_the_edges_of_the_played_part() {
+    let view = View::new(json!({}));
+    let wave = view
+        .nodes()
+        .iter()
+        .find(|(_, node)| node.label() == Some("Audio waveform split position"))
+        .and_then(|(_, node)| node.bounds())
+        .unwrap();
+    let mut squares: Vec<_> = view
+        .output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Rect(rect) if rect.rect.size() == vec2(7., 7.) && rect.rect.top() > 340. => {
+                Some(rect.rect.center())
+            }
+            _ => None,
+        })
+        .collect();
+    squares.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let top = wave.y0 as f32 + crate::editor::TIME_HEADER + 6.;
+    let edges = [wave.x0, wave.x1].map(|x| pos2(x as f32, top));
+    assert_eq!(squares.len(), 2);
+    for (square, edge) in squares.into_iter().zip(edges) {
+        assert!(square.distance(edge) < 0.01, "{square:?} {edge:?}");
+    }
+}
+
 #[test]
 fn f0915_a_held_bar_previews_and_writes_once() {
     let mut view = View::new(json!({}));
@@ -320,6 +366,7 @@ fn f0915_a_held_bar_previews_and_writes_once() {
         (false, Modifiers::NONE, 0.5),
         (false, Modifiers::SHIFT, 0.05),
     ] {
+        view.held = modifiers;
         view.frame(vec![
             Event::PointerMoved(start),
             button(start, true, modifiers),
@@ -331,6 +378,7 @@ fn f0915_a_held_bar_previews_and_writes_once() {
             assert!(view.frame(vec![key(Key::Escape)]).is_empty());
         }
         let commands = view.frame(vec![button(half, false, modifiers)]);
+        view.held = Modifiers::NONE;
         if escape {
             assert!(commands.is_empty(), "{commands:?}");
             assert!(!view.session.can_undo());

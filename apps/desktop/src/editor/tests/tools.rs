@@ -61,7 +61,7 @@ impl Roll {
             session,
             ctx,
             assets,
-            editor: Editor::default(),
+            editor: Editor::folded(),
             selection: Selection {
                 track,
                 clip: Some(0),
@@ -1059,6 +1059,7 @@ fn f0495_paint_and_draw_use_the_chosen_root_and_ignore_a_disabled_scale() {
 #[test]
 fn f0495_velocity_stems_adjust_a_chord_reset_and_cancel() {
     let mut roll = Roll::with_chord(true);
+    roll.control("Lanes");
     let caps = |roll: &mut Roll| {
         let mut caps = roll
             .frame(vec![])

@@ -131,7 +131,7 @@ fn piano_row_zoom_key_drag_and_note_drag_use_the_same_row_geometry() {
         clip: Some(0),
     };
     let color = track_color(track.color).gamma_multiply(0.8);
-    let mut editor = Editor::default();
+    let mut editor = Editor::folded();
     let mut tick = 0;
     let mut frame = |events| {
         tick += 1;

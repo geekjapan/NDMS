@@ -29,6 +29,7 @@ const REOPEN_PULL: f32 = 6.0;
 /// A dock too short for the notes and the velocity lane still shows this much of the lane.
 const SHORT_VELOCITY_HEIGHT: f32 = 38.0;
 const MAX_LANES: usize = 130;
+const BRIGHTNESS: u16 = 74;
 pub(super) const COMMON: [u16; 6] = [64, 1, 128, 129, 11, 2];
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -94,6 +95,24 @@ impl Preferences {
         } else {
             self.controllers.remove(lane);
             self.lane_heights.remove(lane);
+        }
+    }
+
+    /// The lanes of the MPE and CC page. It always has one to draw in, while the roll shows only
+    /// the lanes that the user added.
+    pub(in crate::editor) fn for_expression(&self) -> Self {
+        let mut lanes = self.clone();
+        if !lanes.has_lanes() {
+            lanes.add(BRIGHTNESS);
+        }
+        lanes
+    }
+
+    pub(in crate::editor) fn keep_expression(&mut self, lanes: Self) {
+        if self.has_lanes() || lanes.controllers != [BRIGHTNESS] {
+            *self = lanes;
+        } else {
+            self.heights = lanes.heights;
         }
     }
 

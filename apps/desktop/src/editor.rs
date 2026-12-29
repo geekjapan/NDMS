@@ -110,6 +110,16 @@ pub(crate) struct DetachedDevices<'a> {
     pub(crate) can_toggle: bool,
 }
 
+#[cfg(test)]
+impl Editor {
+    /// With the lanes folded, for a test that needs their room for its notes.
+    fn folded() -> Self {
+        let mut editor = Self::default();
+        editor.controller_lanes.collapsed = true;
+        editor
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Editor {
     target: Option<ClipId>,
@@ -1158,15 +1168,17 @@ impl Editor {
                         single_click_adds_point: true,
                         source_start: 0.0,
                     };
+                    let mut lanes = self.controller_lanes.for_expression();
                     self.lanes.controllers(
                         ui,
                         target,
-                        &mut self.controller_lanes,
+                        &mut lanes,
                         None,
                         controls,
                         position,
                         &mut commands,
                     );
+                    self.controller_lanes.keep_expression(lanes);
                 }
                 Page::Automation => self.lanes.automation(ui, target, &mut commands),
             }
@@ -1544,11 +1556,16 @@ impl Editor {
                 0.0
             };
             let line_shapes = self.tools.current(using_secondary) == tools::Tool::Line;
-            // The row that adds a lane always stays in view.
+            // The row that adds a lane always stays in view, with some of the first lane.
+            let least = if self.controller_lanes.has_lanes() {
+                65.0
+            } else {
+                ui.spacing().interact_size.y + spacing
+            };
             let stack = self
                 .controller_lanes
                 .stack_height(ui, line_shapes)
-                .min((room - velocity).max(ui.spacing().interact_size.y + spacing));
+                .min((room - velocity).max(least));
             (available - velocity - stack - spacing).clamp(44.0 + strip, 520.0)
         } else {
             let handle = lanes::Lanes::velocity_divider_height(&self.controller_lanes);
@@ -3578,13 +3595,7 @@ impl Editor {
         let x_at = |frames| axis.x(frames + window.played_start());
         let local_at = |x| clock.beat_at_seconds(begin + played_at(x) / rate) - anchor;
         let beat_at = |x| material.song_beat(local_at(x));
-        let frame = audio_view::AdsrFrame {
-            rect: Rect::from_min_max(
-                pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
-                pos2(x_at(played) - 5.0, rect.bottom() - 5.0),
-            ),
-            length: material.shape_length,
-        };
+        let frame = played_frame(rect, [x_at(0.), x_at(played)], material.shape_length);
         let edit = edit_waveform_adsr(
             &response,
             &mut self.adsr_drag,
@@ -3594,10 +3605,7 @@ impl Editor {
             out,
         );
         let edit_frame = audio_tools::Frame {
-            rect: Rect::from_min_max(
-                pos2(x_at(0.), frame.rect.top()),
-                pos2(x_at(played), frame.rect.bottom()),
-            ),
+            rect: frame.rect,
             material,
             grid: EditGrid {
                 meter: &meter,
@@ -3764,6 +3772,18 @@ fn paint_audio_ruler(
             numeric(10.0),
             themed(MUTED),
         );
+    }
+}
+
+/// The played part of a wave, from edge to edge and six points inside its height
+/// (AudioClipEditorView.cs:960-964).
+fn played_frame(wave: Rect, [start, end]: [f32; 2], length: f64) -> audio_view::AdsrFrame {
+    audio_view::AdsrFrame {
+        rect: Rect::from_min_max(
+            pos2(start, wave.top() + TIME_HEADER + 6.0),
+            pos2(end, wave.bottom() - 6.0),
+        ),
+        length,
     }
 }
 

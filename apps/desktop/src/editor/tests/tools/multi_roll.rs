@@ -742,6 +742,7 @@ fn short_phased_loop_select_all_deletes_only_arranged_source_notes() {
     roll.undo();
 
     // The lanes stay below a repeated loop (PianoRollView.Controllers.cs:211-219).
+    assert!(roll.control("Lanes").1.is_empty());
     assert!(roll.control("Repeat").1.is_empty());
     assert!(roll.control("+ lane").1.is_empty());
     let contains_controller = |output: &egui::FullOutput| {
@@ -776,6 +777,7 @@ fn f0706_the_controller_lane_of_a_shifted_loop_lines_up_with_the_notes() {
         [(0, 1), (1, 0)]
     });
     let other = roll.session.document().manifest()["tracks"][0]["midiClips"][1].clone();
+    assert!(roll.control("Lanes").1.is_empty());
     assert!(roll.control("+ lane").1.is_empty());
     let (canvas, shapes) = grid(&mut roll);
     // The clip starts at beat 2, so source beat 2.5 is at beat 2.5 of the roll.
@@ -981,6 +983,7 @@ fn track_mode_edits_the_whole_track_and_external_references_are_read_only() {
     }));
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
+    roll.control("Lanes");
     let with_velocity = roll.frame(Vec::new()).0;
     let marker_count = |output: &egui::FullOutput| {
         output
@@ -1527,7 +1530,7 @@ fn mpe_in_a_scrolled_loop_follows_each_onset_even_when_the_note_is_clipped() {
 
 fn expression_lane(roll: &mut Roll, name: &str) -> Rect {
     grid(roll);
-    for label in ["MPE", name] {
+    for label in ["Lanes", "MPE", name] {
         assert!(roll.control(label).1.is_empty());
     }
     let (canvas, shapes) = grid(roll);
