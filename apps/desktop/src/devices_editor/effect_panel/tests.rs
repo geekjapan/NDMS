@@ -19,6 +19,13 @@ pub(super) fn session(kind: u32) -> ProjectSession {
     )
 }
 
+pub(super) fn reopen(song: &ProjectSession) -> ProjectSession {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("effect.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    ProjectSession::new(ProjectDocument::open(&path).unwrap())
+}
+
 pub(super) fn frame(
     ctx: &Context,
     session: &ProjectSession,
@@ -105,6 +112,34 @@ pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
+pub(super) fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        })
+        .collect()
+}
+
+pub(super) fn click(
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+    modifiers: egui::Modifiers,
+) -> Vec<Event> {
+    let mut events = vec![Event::PointerMoved(pos)];
+    events.extend([true, false].map(|pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    }));
+    events
+}
+
 pub(super) fn drag(
     ctx: &Context,
     session: &ProjectSession,
@@ -119,6 +154,434 @@ pub(super) fn drag(
         assert!(edits.is_empty(), "{edits:?}");
     }
     frame(ctx, session, vec![button(end, false)]).1
+}
+
+#[test]
+fn crush_dial_and_spectrum_handle_support_unit_edits_and_stale_cancel() {
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let render = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let open = |song: &ProjectSession, pos| {
+        assert!(
+            render(song, click(pos, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+        render(song, vec![]);
+        assert!(ctx.wants_keyboard_input());
+    };
+    let first = render(&song, vec![]).0;
+    let title = editor::text_position(&first.shapes, "Bits");
+    let bit = editor::text_position(&first.shapes, "13.7 bit");
+    let knob = title.lerp(bit, 0.5);
+    let edits = drag(&ctx, &song, knob, knob - egui::vec2(0., 35.));
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter{index:0, value, ..}] if (*value-0.8).abs()<1e-6),
+        "{edits:?}"
+    );
+    open(&song, knob);
+    render(&song, vec![Event::Text("8 bit".into())]);
+    song.apply(song.stamp(), &edits).unwrap();
+    assert!(
+        render(&song, key(egui::Key::Enter, Modifiers::NONE))
+            .1
+            .is_empty()
+    );
+    let spectrum = editor::text_position(&first.shapes, "Spectrum");
+    render(
+        &song,
+        click(spectrum, PointerButton::Primary, Modifiers::NONE),
+    );
+    let view = render(&song, vec![]).0;
+    let bounds = plot(&view).shrink(5.0);
+    let filter = egui::pos2(
+        egui::lerp(bounds.x_range(), fraction(200.0 * 100f64.powf(0.85)) as f32),
+        bounds.center().y,
+    );
+    open(&song, filter);
+    render(&song, vec![Event::Text("2 kHz".into())]);
+    let edits = render(&song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index:6, value,.. }] if (*value-0.5).abs()<1e-6),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    editor::text_position(&render(&song, vec![]).0.shapes, "Post filter 2000 Hz");
+    let transfer = editor::text_position(&view.shapes, "Transfer");
+    render(
+        &song,
+        click(transfer, PointerButton::Primary, Modifiers::NONE),
+    );
+    open(&song, plot(&render(&song, vec![]).0).center());
+    render(&song, vec![Event::Text("6 dB".into())]);
+    let edits = render(&song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index:10, value,.. }] if (*value-0.5).abs()<1e-6),
+        "{edits:?}"
+    );
+}
+
+#[test]
+fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let before = song.document().manifest().clone();
+    let at = plot(&frame(&ctx, &song, vec![]).0).center();
+    assert!(
+        frame(
+            &ctx,
+            &song,
+            click(at, PointerButton::Primary, Modifiers::ALT)
+        )
+        .1
+        .is_empty()
+    );
+    for (text, index, expected, end) in [
+        ("12 bit", 0, 11.0 / 23.0, egui::Key::Tab),
+        ("8 kHz", 1, 16f64.ln() / 46.08f64.ln(), egui::Key::Enter),
+    ] {
+        frame(&ctx, &song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "{text}");
+        frame(&ctx, &song, vec![Event::Text(text.into())]);
+        let edits = frame(&ctx, &song, key(end, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index: actual,value,..}]
+            if *actual == index && (*value-expected).abs() < 1e-6),
+            "{text} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+    song.redo(song.stamp()).unwrap();
+    song.redo(song.stamp()).unwrap();
+    let reopened = reopen(&song);
+    editor::text_position(
+        &frame(&ctx, &reopened, vec![]).0.shapes,
+        "12.0 bit · 8000 Hz · 6.0 samples/hold",
+    );
+}
+
+#[test]
+fn auto_shift_shows_controls_for_the_selected_view() {
+    let ctx = editor::test_context();
+    let mut song = session(10);
+    let labels = |song: &ProjectSession, expected: &[&str], next: &str| {
+        let output = frame(&ctx, song, vec![]).0;
+        for label in expected {
+            editor::text_position(&output.shapes, label);
+        }
+        let at = editor::text_position(&output.shapes, next);
+        frame(
+            &ctx,
+            song,
+            click(at, PointerButton::Primary, Modifiers::NONE),
+        )
+        .1
+    };
+    assert!(
+        labels(
+            &song,
+            &["Amount", "Speed", "Human", "Shift", "Formant"],
+            "Scale"
+        )
+        .is_empty()
+    );
+    let compact = labels(&song, &["Fine", "Range", "Dry/Wet"], "Compact");
+    song.apply(song.stamp(), &compact).unwrap();
+    labels(&song, &["Amount", "Speed", "Human", "Dry/Wet"], "Compact");
+}
+
+#[test]
+fn auto_shift_and_shifter_midi_dials_use_their_own_glide_and_bend_scales() {
+    for (kind, glide, expected, bend, amount) in [
+        (10, "320 ms", 64f64.ln() / 160f64.ln(), "3.5 st", 3.5 / 6.),
+        (30, "0.5 s", 0.5, "17 st", 17. / 24.),
+    ] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        let find = |song: &ProjectSession, text| {
+            editor::text_position(&frame(&ctx, song, vec![]).0.shapes, text)
+        };
+        let midi = find(&song, "MIDI");
+        frame(
+            &ctx,
+            &song,
+            click(midi, PointerButton::Primary, Modifiers::NONE),
+        );
+        if kind == 30 {
+            let control = find(&song, "MIDI control");
+            let edits = frame(
+                &ctx,
+                &song,
+                click(control, PointerButton::Primary, Modifiers::NONE),
+            )
+            .1;
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+        let initial = song.document().manifest().clone();
+        let at = find(&song, "Glide") + egui::vec2(0., 24.);
+        frame(
+            &ctx,
+            &song,
+            click(at, PointerButton::Primary, Modifiers::ALT),
+        );
+        let first = if kind == 10 { 33 } else { 34 };
+        for (input, target, raw, end) in [
+            (glide, first, expected, egui::Key::Tab),
+            (bend, first + 1, amount, egui::Key::Enter),
+        ] {
+            frame(&ctx, &song, vec![]);
+            assert!(ctx.wants_keyboard_input(), "{kind} {input}");
+            frame(&ctx, &song, vec![Event::Text(input.into())]);
+            let edits = frame(&ctx, &song, key(end, Modifiers::NONE)).1;
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter {index, value, ..}]
+                if *index == target && (*value - raw).abs() < 1e-6),
+                "{kind} {input} {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+        song.undo(song.stamp()).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), initial);
+        song.redo(song.stamp()).unwrap();
+        song.redo(song.stamp()).unwrap();
+        let reopened = reopen(&song);
+        let tab = find(&reopened, "MIDI");
+        frame(
+            &ctx,
+            &reopened,
+            click(tab, PointerButton::Primary, Modifiers::NONE),
+        );
+        find(&reopened, bend);
+        find(&reopened, if kind == 10 { "320.0 ms" } else { "500.00 ms" });
+    }
+}
+
+#[test]
+fn shifter_lfo_types_duty_phase_and_switches_rate_and_amount_with_mode() {
+    let ctx = editor::test_context();
+    let mut song = session(30);
+    let render = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let at =
+        |song: &ProjectSession, label| editor::text_position(&render(song, vec![]).0.shapes, label);
+    let edit = |song: &mut ProjectSession, text: &str, index, expected: f64, end| {
+        render(song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "{text}");
+        assert!(render(song, vec![Event::Text(text.into())]).1.is_empty());
+        let edits = render(song, key(end, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index: actual,value,..}]
+            if *actual == index && (*value-expected).abs() < 1e-6),
+            "{text} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    };
+    let start = |song: &ProjectSession, label| {
+        let pos = at(song, label);
+        assert!(
+            render(song, click(pos, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+    };
+    let press = |song: &mut ProjectSession, label| {
+        let pos = at(song, label);
+        let edits = render(song, click(pos, PointerButton::Primary, Modifiers::NONE)).1;
+        song.apply(song.stamp(), &edits).unwrap();
+    };
+    start(&song, "0%");
+    edit(&mut song, "−50%", 19, 0.25, egui::Key::Tab);
+    edit(&mut song, "90°", 21, 0.25, egui::Key::Enter);
+    start(&song, "0.63 Hz");
+    edit(
+        &mut song,
+        "2 Hz",
+        15,
+        200f64.ln() / 4000f64.ln(),
+        egui::Key::Tab,
+    );
+    edit(&mut song, "6 st", 17, 0.25, egui::Key::Enter);
+    press(&mut song, "Sync");
+    start(&song, "1/4");
+    edit(&mut song, "1/8T", 16, 0.25, egui::Key::Enter);
+    start(&song, "0°");
+    edit(&mut song, "270°", 24, 0.75, egui::Key::Enter);
+    press(&mut song, "Freq");
+    start(&song, "0 Hz");
+    edit(&mut song, "2.5 kHz", 18, 0.5, egui::Key::Enter);
+    song.undo(song.stamp()).unwrap();
+    at(&song, "0 Hz");
+    song.redo(song.stamp()).unwrap();
+    at(&song, "2500 Hz");
+    let reopened = reopen(&song);
+    for label in ["-50%", "90°", "1/8T", "270°", "2500 Hz"] {
+        at(&reopened, label);
+    }
+}
+
+#[test]
+fn shifter_uses_spin_then_hold_width_and_skips_inactive_controls() {
+    let ctx = editor::test_context();
+    let mut song = session(30);
+    let render = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let find =
+        |song: &ProjectSession, label| editor::text_position(&render(song, vec![]).0.shapes, label);
+    let press = |song: &ProjectSession, label| {
+        let at = find(song, label);
+        render(song, click(at, PointerButton::Primary, Modifiers::NONE)).1
+    };
+    let select = press(&song, "Spin");
+    song.apply(song.stamp(), &select).unwrap();
+    let spin = find(&song, "5%");
+    render(&song, click(spin, PointerButton::Primary, Modifiers::ALT));
+    render(&song, vec![]);
+    render(&song, vec![Event::Text("25%".into())]);
+    let edits = render(&song, key(egui::Key::Tab, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter{index:22,value,..}] if (*value-0.5).abs()<1e-7),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    render(&song, vec![]);
+    render(&song, vec![Event::Text("1 Hz".into())]);
+    let edits = render(&song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index: 15, .. }]),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    assert!(press(&song, "Sine").is_empty());
+    render(&song, vec![]);
+    let hold = press(&song, "Hold");
+    song.apply(song.stamp(), &hold).unwrap();
+    find(&song, "Width");
+    let graph = plot(&render(&song, vec![]).0);
+    let edits = drag(
+        &ctx,
+        &song,
+        graph.center(),
+        graph.center() + egui::vec2(30., 25.),
+    );
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter{index:23,value,..}] if (*value-0.25).abs()<1e-7),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    find(&song, "Width 25%");
+    song.undo(song.stamp()).unwrap();
+    find(&song, "Width 50%");
+}
+
+#[test]
+fn crush_and_shifter_general_fields_type_units_tab_and_preserve_raw_values() {
+    use crate::devices_editor::{Chain, parameters::parameter_groups};
+    use crate::settings::Language;
+    for (kind, label, inputs) in [
+        (
+            12,
+            "13.7 bit",
+            [
+                ("8 bit", 0, 7.0 / 23.0),
+                ("4 kHz", 1, 8.0_f64.ln() / 46.08_f64.ln()),
+            ],
+        ),
+        (30, "0 st", [("−12 st", 1, 0.25), ("25 ct", 2, 0.625)]),
+    ] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        let track = song.track_id(0).unwrap();
+        let stage = DeviceKind::Audio;
+        let device = song.device_id(track, stage, 0).unwrap();
+        let before = song.document().manifest().clone();
+        let render = |song: &ProjectSession, events| {
+            let tracks = song.document().manifest()["tracks"].as_array().unwrap();
+            let value = &tracks[0]["devices"][0];
+            let params = parameters(stage, value, None).unwrap();
+            let card = Card {
+                id: device,
+                stage,
+                slot: 0,
+                value,
+            };
+            let chain = Chain {
+                session: song,
+                track,
+                tracks,
+                node: &tracks[0],
+                len: 1,
+                language: Language::English,
+            };
+            let mut edits = vec![];
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(220.0, 645.0))),
+                    time: Some(ctx.input(|i| i.time) + 0.1),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    edits.clear();
+                    CentralPanel::default().show(ctx, |ui| {
+                        parameter_groups(
+                            ui,
+                            &params,
+                            Some((card, chain, &[0, 1, 2])),
+                            |index, value| {
+                                edits.push(Command::SetDeviceParameter {
+                                    device,
+                                    index,
+                                    value,
+                                });
+                            },
+                        );
+                        assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
+                    });
+                },
+            );
+            (output, edits)
+        };
+        let first = render(&song, vec![]).0;
+        let at = editor::text_position(&first.shapes, label);
+        render(&song, click(at, PointerButton::Primary, Modifiers::ALT));
+        for (text, index, expected) in inputs {
+            render(&song, vec![]);
+            assert!(ctx.wants_keyboard_input(), "{text}");
+            assert!(render(&song, vec![Event::Text(text.into())]).1.is_empty());
+            let edits = render(&song, key(egui::Key::Tab, Modifiers::NONE)).1;
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter{index: actual,value,..}]
+                if *actual == index && (*value-expected).abs() < 1e-6),
+                "{text} {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+        let after = song.document().manifest().clone();
+        for _ in 0..2 {
+            song.undo(song.stamp()).unwrap();
+        }
+        assert_eq!(song.document().manifest(), &before);
+        for _ in 0..2 {
+            song.redo(song.stamp()).unwrap();
+        }
+        assert_eq!(song.document().manifest(), &after);
+        let label = if kind == 12 { "8.0 bit" } else { "-12 st" };
+        let at = editor::text_position(&render(&song, vec![]).0.shapes, label);
+        let single = || click(at, PointerButton::Primary, Modifiers::NONE);
+        assert!(render(&song, single()).1.is_empty());
+        let reset = render(&song, single()).1;
+        let expected = if kind == 12 { 0.55 } else { 0.5 };
+        assert!(
+            matches!(&reset[..], [Command::SetDeviceParameter{index,value,..}]
+            if *index == inputs[0].1 && (*value-expected).abs()<1e-6),
+            "{kind}: {reset:?}"
+        );
+        song.apply(song.stamp(), &reset).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &after);
+    }
 }
 
 #[test]

@@ -13,6 +13,12 @@ use serde_json::Value;
 use super::{Card, Chain, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
+pub(super) mod graph_entry;
+pub(super) mod numbers;
+pub(super) mod units;
+use numbers::Numbers;
+use units::Quantity;
+
 type CvControl = (usize, egui::Rect);
 
 pub(super) fn capture_cv_control(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) -> Option<CvControl> {
@@ -60,11 +66,20 @@ pub(super) struct Parameter {
 #[derive(Clone)]
 enum Control {
     Number { integral: bool },
+    Physical(Quantity, f64),
     Toggle,
     Choice(&'static [&'static str]),
 }
 
 impl Parameter {
+    pub(super) fn set_crush_rate(&mut self, rate: f64) {
+        if let Control::Physical(quantity, _) = &mut self.control
+            && let Some(scale) = Quantity::effect(12, self.index, rate)
+        {
+            *quantity = scale;
+        }
+    }
+
     pub(super) fn value(&self) -> f64 {
         self.value
     }
@@ -113,6 +128,7 @@ impl Parameter {
         &self,
         ui: &mut Ui,
         automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
+        numbers: &Numbers,
         changed: impl FnOnce(usize, f64),
     ) {
         let label = if self.unit.is_empty() {
@@ -123,6 +139,14 @@ impl Parameter {
         ui.push_id(self.index, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let (value, response, touch, label_response) = match self.control {
+                    Control::Physical(quantity, default) => {
+                        let (value, response, touch) = numbers
+                            .field(ui, self.index, &self.name, quantity, self.value, default);
+                        let label = ui
+                            .add(egui::Label::new(theme::secondary(label.as_ref())).truncate())
+                            .on_hover_text(label.as_ref());
+                        (value, response.labelled_by(label.id), touch, Some(label))
+                    }
                     Control::Number { integral } => {
                         let control = mixer::number_response_with_touch(
                             ui,
@@ -184,10 +208,14 @@ impl Parameter {
                                 .and_then(ndms_effects::builtin_parameters)
                                 .and_then(|info| info.get(self.index))
                                 .map(|info| f64::from(info.default))
+                                && let Some(control) =
+                                    automation_control(card, chain, self.index, default)
                             {
-                                show_control_automation(
-                                    ui, &response, card, chain, self.index, default,
-                                );
+                                if matches!(self.control, Control::Physical(..)) {
+                                    control.show_with_entry(ui, &response, response.id);
+                                } else {
+                                    control.show(ui, &response);
+                                }
                             }
                         }
                         DeviceKind::Instrument => {
@@ -232,18 +260,27 @@ pub(super) fn parameter_groups(
     mut changed: impl FnMut(usize, f64),
 ) {
     for (group, items) in params.chunks(12).enumerate() {
-        if group == 0 {
+        let mut draw = |ui: &mut Ui| {
+            let order = items
+                .iter()
+                .filter(|p| matches!(p.control, Control::Physical(..)))
+                .map(|p| p.index)
+                .collect();
+            let numbers = Numbers::new(
+                ui,
+                automation.map(|(_, chain, _)| chain.session.stamp()),
+                order,
+            );
             for param in items {
-                param.show(ui, automation, &mut changed);
+                param.show(ui, automation, &numbers, &mut changed);
             }
+        };
+        if group == 0 {
+            draw(ui);
         } else {
             let first = group * 12 + 1;
             let last = first + items.len() - 1;
-            ui.collapsing(format!("Parameters {first}–{last}"), |ui| {
-                for param in items {
-                    param.show(ui, automation, &mut changed);
-                }
-            });
+            ui.collapsing(format!("Parameters {first}–{last}"), draw);
         }
     }
 }
@@ -298,15 +335,26 @@ pub(super) fn show_control_automation(
     index: usize,
     default: f64,
 ) {
+    if let Some(control) = automation_control(card, chain, index, default) {
+        control.show(ui, response);
+    }
+}
+
+fn automation_control<'a>(
+    card: Card<'_>,
+    chain: Chain<'a>,
+    index: usize,
+    default: f64,
+) -> Option<crate::control_automation::Control<'a>> {
     if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
-        return;
+        return None;
     }
     let kind = match card.stage {
         DeviceKind::Audio => 2,
         DeviceKind::Midi => 4,
-        DeviceKind::Instrument => return,
+        DeviceKind::Instrument => return None,
     };
-    crate::control_automation::Control {
+    Some(crate::control_automation::Control {
         session: chain.session,
         track: Some(chain.track),
         key: AutomationLaneKey(kind, card.slot as i64, index as i64),
@@ -319,8 +367,7 @@ pub(super) fn show_control_automation(
             index,
             value: default,
         },
-    }
-    .show(ui, response);
+    })
 }
 
 pub(super) fn parameters(
@@ -374,7 +421,13 @@ pub(super) fn parameters(
                     (4, 10) => Control::Choice(&["6 dB/oct", "12 dB/oct", "24 dB/oct"]),
                     (4, 12) => Control::Choice(&["Input", "Target"]),
                     (4, 14) => Control::Choice(&["LUFS-S", "Peak", "RMS"]),
-                    _ => Control::Number { integral: false },
+                    (12, 8 | 11 | 12) | (18, 2 | 7) | (30, 5 | 7 | 8 | 14 | 20 | 25 | 30 | 33) => {
+                        Control::Toggle
+                    }
+                    _ => Quantity::effect(kind, index, 48_000.0)
+                        .map_or(Control::Number { integral: false }, |unit| {
+                            Control::Physical(unit, f64::from(p.default))
+                        }),
                 },
                 snapshot: p.flags & ParameterInfo::NO_PRESET == 0,
             })

@@ -26,6 +26,7 @@ mod lens;
 mod levels;
 mod modulation;
 mod orbit;
+mod physical;
 mod prism;
 mod reverb;
 mod shifter;
@@ -364,6 +365,24 @@ impl Panel<'_> {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Other, ui.is_enabled(), label)
         });
+        let gesture = self.gesture(ui, &response);
+        if !ui.is_rect_visible(rect) || rect.width() < 16.0 {
+            return None;
+        }
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::Crosshair)
+            .on_hover_text(label);
+        ui.painter()
+            .rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        Some(Plot {
+            rect,
+            response,
+            gesture,
+        })
+    }
+
+    fn gesture(&self, ui: &Ui, response: &egui::Response) -> Option<Gesture> {
+        let rect = response.rect;
         let capture = response.id.with("capture");
         let recorded = response.id.with("recorded");
         let primary = egui::PointerButton::Primary;
@@ -416,19 +435,7 @@ impl Panel<'_> {
         if response.drag_stopped() || response.clicked() {
             ui.data_mut(|d| d.remove::<(Stamp, Pos2)>(capture));
         }
-        if !ui.is_rect_visible(rect) || rect.width() < 16.0 {
-            return None;
-        }
-        let response = response
-            .on_hover_cursor(egui::CursorIcon::Crosshair)
-            .on_hover_text(label);
-        ui.painter()
-            .rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        Some(Plot {
-            rect,
-            response,
-            gesture,
-        })
+        gesture
     }
 }
 
@@ -441,10 +448,14 @@ fn fraction(hz: f64) -> f64 {
 }
 
 fn tabs(ui: &mut Ui, labels: &[&str]) -> usize {
+    tabs_with_default(ui, labels, 0)
+}
+
+fn tabs_with_default(ui: &mut Ui, labels: &[&str], default: usize) -> usize {
     let id = ui.id().with("graph-tabs");
     let mut active = ui
         .data(|data| data.get_temp::<usize>(id))
-        .unwrap_or_default();
+        .unwrap_or(default);
     ui.horizontal_wrapped(|ui| {
         for (i, label) in labels.iter().enumerate() {
             ui.selectable_value(&mut active, i, *label);

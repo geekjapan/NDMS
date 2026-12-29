@@ -253,7 +253,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.label(if isolated { "Isolator" } else { "Classic" });
         ui.colored_label(INK, format!("Output {output_db:+.1} dB"));
     });
-    fields.show(ui, panel, &plot, typing);
+    fields.show(ui, panel, &plot);
 }
 
 fn shade(mesh: &mut Mesh, points: &[Pos2], base: f32, color: egui::Color32) {
@@ -271,7 +271,7 @@ fn shade(mesh: &mut Mesh, points: &[Pos2], base: f32, color: egui::Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{button, drag, frame, plot, session};
+    use super::super::tests::{button, click, drag, frame, key, plot, session};
     use super::*;
     use crate::devices_editor::tests as editor;
     use egui::Event;
@@ -356,34 +356,6 @@ mod tests {
                 if (*value - 0.6).abs() < 1e-5),
             "{edits:?}"
         );
-    }
-
-    fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
-        [true, false]
-            .into_iter()
-            .map(|pressed| Event::Key {
-                key,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers,
-            })
-            .collect()
-    }
-
-    fn click(
-        pos: egui::Pos2,
-        button: egui::PointerButton,
-        modifiers: egui::Modifiers,
-    ) -> Vec<Event> {
-        let mut events = vec![Event::PointerMoved(pos)];
-        events.extend([true, false].map(|pressed| Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers,
-        }));
-        events
     }
 
     #[test]
@@ -559,6 +531,14 @@ mod tests {
             assert_eq!(*song.document().manifest(), expected);
         }
         assert!(!song.can_undo());
+        for _ in 0..3 {
+            song.redo(song.stamp()).unwrap();
+        }
+        let reopened = super::super::tests::reopen(&song);
+        let (output, _) = render(&reopened, vec![]);
+        for label in ["Low/Mid 750 Hz", "Mid/High 1500 Hz", "Low -6.0 dB"] {
+            editor::text_position(&output.shapes, label);
+        }
     }
 
     #[test]

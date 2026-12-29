@@ -4,8 +4,9 @@
 use eframe::egui::{self, Align2, ComboBox, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use ndms_session::{Command, DeviceKind, Stamp};
 
+use super::parameters::graph_entry::{self, Edit, Field};
 use super::{Card, builtin_kind, parameters::Parameter};
-use crate::theme;
+use crate::{mixer::parse_parameter_quantity, theme};
 
 const HOLD: f32 = 0.18;
 const MIN_SPAN: f64 = 0.05;
@@ -221,6 +222,37 @@ impl Envelope {
         (seconds.clamp(min, max) / min).ln() / (max / min).ln()
     }
 
+    fn sustain_text(self) -> String {
+        let sustain = self.values[2];
+        if !self.sustain_db {
+            format!("{:.1}%", sustain * 100.0)
+        } else if sustain < 0.0001 {
+            "−∞ dB".to_owned()
+        } else {
+            format!("{:.1} dB", 20.0 * sustain.log10())
+        }
+    }
+
+    fn parse(self, slot: usize, text: &str) -> Option<f64> {
+        if slot == 2 {
+            if !self.sustain_db {
+                return Some((parse_parameter_quantity(text, "%")? / 100.0).clamp(0.0, 1.0));
+            }
+            let db = text.trim().to_ascii_lowercase().replace('−', "-");
+            if matches!(db.trim_end_matches("db").trim(), "-∞" | "-inf") {
+                return Some(0.0);
+            }
+            return Some(10_f64.powf(parse_parameter_quantity(&db, "db")?.min(0.0) / 20.0));
+        }
+        let stage = if slot == 3 { 2 } else { slot };
+        let seconds = if self.seconds(stage) >= 1.0 {
+            parse_parameter_quantity(text, "s")?
+        } else {
+            parse_parameter_quantity(text, "ms")? / 1000.0
+        };
+        Some(self.time_drag(stage, seconds))
+    }
+
     fn total(self) -> f64 {
         (0..3).map(|stage| self.seconds(stage)).sum()
     }
@@ -322,6 +354,21 @@ impl Plot {
             .filter(|(_, distance)| *distance <= 8.0)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(handle, _)| handle)
+    }
+
+    fn field_at(self, point: Pos2) -> Option<usize> {
+        if let Some(slot) = [0, 1, 3]
+            .into_iter()
+            .map(|slot| (slot, self.point(slot, 1.0).distance(point)))
+            .filter(|(_, distance)| *distance <= 8.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(slot, _)| slot)
+        {
+            return Some(slot);
+        }
+        (self.x[0] - 4.0..=self.x[4] + 6.0)
+            .contains(&point.x)
+            .then(|| self.x[1..4].partition_point(|&x| x <= point.x))
     }
 }
 
@@ -490,7 +537,7 @@ fn draw(
         .filter(|drag| drag.stamp == stamp);
     let pointer = response.interact_pointer_pos();
     let mut preview = envelope;
-    if escape {
+    if escape || graph_entry::option_clicked(ui, &response) {
         drag = None;
     } else if response.double_clicked_by(egui::PointerButton::Primary) {
         if let Some(handle) = pointer.and_then(|pos| plot.hit(envelope, pos)) {
@@ -545,21 +592,52 @@ fn draw(
         scope,
         drag.map_or(pps, |drag| drag.pps),
     );
-    let sustain = preview.values[2];
-    let sustain = if preview.sustain_db {
-        if sustain < 0.0001 {
-            "−∞ dB".to_owned()
-        } else {
-            format!("{:.1} dB", 20.0 * sustain.log10())
-        }
+    let fields = [0, 1, 2, 3].map(|slot| Field {
+        label: ["Attack", "Decay", "Sustain", "Release"][slot],
+        center: plot.point([0, 1, 1, 3][slot], 1.0),
+        initial: match slot {
+            2 => envelope.sustain_text(),
+            3 => time_text(envelope.seconds(2)),
+            _ => time_text(envelope.seconds(slot)),
+        },
+    });
+    let count = if envelope.release_locked || envelope.fixed_release {
+        3
     } else {
-        format!("{:.1}%", sustain * 100.0)
+        4
     };
+    let hit = pointer
+        .and_then(|p| plot.field_at(p))
+        .filter(|&slot| slot < count);
+    graph_entry::show(
+        ui,
+        &response,
+        stamp,
+        rect,
+        &fields[..count],
+        hit,
+        |slot, change| {
+            let value = match change {
+                Edit::Reset => Some(envelope.defaults[slot]),
+                Edit::Type(text) => envelope.parse(slot, text),
+            };
+            if let Some(value) = value
+                && value as f32 != envelope.values[slot] as f32
+            {
+                edit(envelope.indices[slot], value);
+                return true;
+            }
+            false
+        },
+    );
+    response.on_hover_text(
+        "Option-click a stage to type · Tab to move · Double-click a handle to reset",
+    );
     ui.label(theme::secondary(format!(
         "A {}  ·  D {}  ·  S {}  ·  R {}",
         time_text(preview.seconds(0)),
         time_text(preview.seconds(1)),
-        sustain,
+        preview.sustain_text(),
         time_text(preview.seconds(2))
     )));
 }

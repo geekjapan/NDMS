@@ -62,6 +62,109 @@ fn ceiling_lines_drag_independently_and_each_undo_in_one_step() {
 }
 
 #[test]
+fn correction_fader_follows_auto_then_drags_manual_gain_with_one_undo() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(18);
+    let initial = song.document().manifest().clone();
+    click(&ctx, &song, "Meters");
+    let render = |song: &ProjectSession, events| panel_tests::frame(&ctx, song, events);
+    let (frame, _) = render(&song, vec![]);
+    let fader = panel_tests::plot(&frame);
+    assert!(fader.height() > fader.width());
+    let at = fader.center();
+    let up = at - egui::vec2(0.0, 35.0);
+    assert!(panel_tests::drag(&ctx, &song, at, up).is_empty());
+    let manual = editor::text_position(&frame.shapes, "Manual");
+    let (_, edits) = render(
+        &song,
+        vec![
+            Event::PointerMoved(manual),
+            panel_tests::button(manual, true),
+            panel_tests::button(manual, false),
+        ],
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    let manual_state = song.document().manifest().clone();
+    let fader = panel_tests::plot(&render(&song, vec![]).0);
+    let at = fader.center();
+    let edits = panel_tests::drag(&ctx, &song, at, at - egui::vec2(0.0, 35.0));
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index: 9, value, .. }]
+        if (*value - 0.625).abs() < 1e-6),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    editor::text_position(&render(&song, vec![]).0.shapes, "Gain +6.0 dB");
+    let changed = song.document().manifest().clone();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &manual_state);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &initial);
+    song.redo(song.stamp()).unwrap();
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &changed);
+    let option = panel_tests::click(at, egui::PointerButton::Primary, egui::Modifiers::ALT);
+    assert!(render(&song, option).1.is_empty());
+    render(&song, vec![]);
+    assert!(ctx.wants_keyboard_input());
+    render(&song, vec![Event::Text("−3.6 dB".into())]);
+    let commands = render(
+        &song,
+        panel_tests::key(egui::Key::Enter, egui::Modifiers::NONE),
+    )
+    .1;
+    assert!(
+        matches!(&commands[..], [Command::SetDeviceParameter { index: 9, value, .. }]
+        if (*value - 0.425).abs() < 1e-6),
+        "{commands:?}"
+    );
+    song.apply(song.stamp(), &commands).unwrap();
+    let reopened = panel_tests::reopen(&song);
+    editor::text_position(&render(&reopened, vec![]).0.shapes, "Gain -3.6 dB");
+    // Let the Option-click leave egui's triple-click interval.
+    for _ in 0..3 {
+        render(&song, vec![]);
+    }
+    let click = || panel_tests::click(at, egui::PointerButton::Primary, egui::Modifiers::NONE);
+    render(&song, click());
+    let reset = render(&song, click()).1;
+    assert!(
+        matches!(
+            &reset[..],
+            [Command::SetDeviceParameter {
+                index: 9,
+                value: 0.5,
+                ..
+            }]
+        ),
+        "{reset:?}"
+    );
+    song.apply(song.stamp(), &reset).unwrap();
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &changed);
+}
+
+#[test]
+fn correction_hands_measured_gain_to_manual_before_peak_reduction() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(18);
+    let mut scope = [0.0; 21];
+    scope[17] = 1.0;
+    scope[12] = 5.96;
+    scope[13] = 2.0;
+    let auto = narrow_frame(&ctx, &song, &scope, 1.0, level);
+    editor::text_position(&auto.shapes, "Applied +4.0 dB");
+    let (edits, request) = panel_tests::click_scope(&ctx, &song, &scope, level, "Manual");
+    assert!(request.is_none());
+    song.apply(song.stamp(), &edits).unwrap();
+    let manual = narrow_frame(&ctx, &song, &scope, 2.0, level);
+    editor::text_position(&manual.shapes, "Gain +6.0 dB");
+    song.undo(song.stamp()).unwrap();
+    assert!(!song.can_undo());
+}
+
+#[test]
 fn level_target_drag_undo_and_stale_release() {
     let ctx = editor::test_context();
     let mut song = panel_tests::session(18);

@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Align2, ComboBox, FontId, Rect, Stroke, Ui};
 
-use super::{Panel, tabs};
+use super::{Panel, physical::Dial, tabs_with_default};
 use crate::theme::{AMBER, AMBER_WELL, GRID, INK, MUTED, SOLO};
 
 pub(super) const NOTES: [&str; 12] = [
@@ -13,7 +13,16 @@ pub(super) const NOTES: [&str; 12] = [
 
 const KEY: usize = 0;
 const SCALE: usize = 1;
+const AMOUNT: usize = 2;
+const SPEED: usize = 3;
+const SHIFT: usize = 4;
+const MIX: usize = 5;
+const RANGE: usize = 6;
+const PRESERVE: usize = 7;
 const SOURCE: usize = 8;
+const HUMAN: usize = 10;
+const FINE: usize = 11;
+const FORMANT: usize = 12;
 const LOW: usize = 13;
 const HIGH: usize = 14;
 const CUSTOM: usize = 17;
@@ -118,7 +127,12 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         panel.set(VIEW, if compact { 0.0 } else { 1.0 });
     }
     let tab = if !compact {
-        tabs(ui, &["Trace", "Scale", "MIDI"])
+        let default = if selected(panel, SOURCE, 2) == 2 {
+            2
+        } else {
+            0
+        };
+        tabs_with_default(ui, &["Trace", "Scale", "MIDI"], default)
     } else {
         0
     };
@@ -126,11 +140,16 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         1 => {
             scale_controls(ui, panel, key, mask);
             histogram(ui, panel, key, mask);
+            panel.dials(ui, &[Dial::new(FINE, "Fine"), Dial::new(RANGE, "Range")]);
         }
         2 => {
             midi_controls(ui, panel);
             let target_mask = scope_value(panel.scope, 26).map_or(mask, |value| value as u16);
             trace(ui, panel, target_mask, true);
+            panel.dials(
+                ui,
+                &[Dial::new(GLIDE, "Glide"), Dial::new(BEND_RANGE, "Bend")],
+            );
         }
         _ => {
             let active_mask = scope_value(panel.scope, 26).map_or(mask, |value| value as u16);
@@ -140,7 +159,28 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             } else {
                 scale_controls(ui, panel, key, mask);
             }
+            let dials = [
+                Dial::new(AMOUNT, "Amount"),
+                Dial::new(SPEED, "Speed"),
+                Dial::new(HUMAN, "Human"),
+                Dial::new(MIX, "Dry/Wet"),
+            ];
+            panel.dials(ui, if compact { &dials } else { &dials[..3] });
         }
+    }
+    if !compact {
+        let mut preserve = panel.value(PRESERVE) >= 0.5;
+        if ui.checkbox(&mut preserve, "Preserve formants").changed() {
+            panel.set(PRESERVE, f64::from(preserve));
+        }
+        panel.dials(
+            ui,
+            &[
+                Dial::new(SHIFT, "Shift"),
+                Dial::new(MIX, "Dry/Wet"),
+                Dial::new(FORMANT, "Formant"),
+            ],
+        );
     }
 }
 
@@ -188,6 +228,33 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(active) = scope_value(panel.scope, 15) else {
         return;
     };
+    let candidate = |offset| {
+        let key = scope_value(panel.scope, offset)?;
+        let scale = scope_value(panel.scope, offset + 1)?;
+        ((0.0..=11.0).contains(&key) && key.fract() == 0.0 && matches!(scale, 1.0 | 2.0))
+            .then_some((key, scale))
+    };
+    let name = |(key, scale): (f32, f32)| {
+        format!(
+            "{} {}",
+            NOTES[key as usize],
+            if scale == 1.0 { "major" } else { "minor" }
+        )
+    };
+    let result = |offset| {
+        let score = scope_value(panel.scope, offset + 2)?.clamp(0.0, 1.0);
+        Some(format!(
+            "{} · {:.0}%",
+            name(candidate(offset)?),
+            score * 100.0
+        ))
+    };
+    if let Some(best) = result(16) {
+        let label = ui.colored_label(if active > 0.5 { AMBER } else { MUTED }, best);
+        if let Some(next) = result(19) {
+            label.on_hover_text(format!("Next {next}"));
+        }
+    }
     if active <= 0.5 {
         if ui
             .button("Learn")
@@ -198,14 +265,8 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
         return;
     }
-    let key = scope_value(panel.scope, 16).filter(|v| (0.0..=11.0).contains(v));
-    let scale = scope_value(panel.scope, 17).filter(|v| matches!(v, 1.0 | 2.0));
-    if let (Some(key), Some(scale)) = (key, scale) {
-        let caption = format!(
-            "Use {} {}",
-            NOTES[key as usize],
-            if scale == 1.0 { "major" } else { "minor" }
-        );
+    if let Some((key, scale)) = candidate(16) {
+        let caption = format!("Use {}", name((key, scale)));
         if ui.button(caption).clicked() {
             let prior = panel.commands.len();
             panel.set(KEY, f64::from(key) / 11.0);
@@ -301,11 +362,6 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
         }
     });
-    ui.label(format!(
-        "Glide {:.0} ms · Bend ±{:.1} st",
-        5.0 * 160.0_f64.powf(panel.value(GLIDE)),
-        6.0 * panel.value(BEND_RANGE),
-    ));
 }
 
 fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
@@ -595,6 +651,125 @@ pub(super) mod tests {
             vec![Event::PointerMoved(at), button(at, true), button(at, false)],
         )
         .1
+    }
+
+    #[test]
+    fn auto_shift_starts_on_the_midi_tab_for_a_midi_source() {
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let track = song.track_id(0).unwrap();
+        let device = song
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: SOURCE,
+                value: 1.0,
+            }],
+        )
+        .unwrap();
+        let (first, _) = frame(&ctx, &song, vec![]);
+        editor::text_position(&first.shapes, "Note target");
+        let trace = editor::text_position(&first.shapes, "Trace");
+        assert!(click(&ctx, &song, trace).is_empty());
+        let (switched, _) = frame(&ctx, &song, vec![]);
+        assert!(editor::find_text_position(&switched.shapes, "Note target").is_none());
+    }
+
+    #[test]
+    fn auto_shift_observer_displays_the_key_of_a_synthetic_tone() {
+        use ndms_effects::{Effect, ProcessContext};
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let before = song.document().manifest().clone();
+        let mut effect =
+            Effect::prepare(&serde_json::json!({"builtinKind":10}), 48_000, 1024).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        assert!(effect.device_action(1, 1, 0.));
+        for block in 0..48 {
+            let start_frame = block * 1024;
+            let mut frames: [[f32; 2]; 1024] = std::array::from_fn(|i| {
+                let phase =
+                    (start_frame + i as u64) as f64 * std::f64::consts::TAU * 440. / 48_000.;
+                [0.3 * phase.sin() as f32; 2]
+            });
+            effect.process(
+                &mut frames,
+                ProcessContext {
+                    start_frame,
+                    beat: 0.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+        let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+        assert!(observer.read_desktop_scope(&mut scope) >= 22);
+        assert_eq!(scope[16], 9.);
+        assert!(scope[18] > 0. && scope[18] >= scope[21]);
+        let render = |song: &ProjectSession, events| {
+            super::super::tests::frame_with_live(
+                &ctx,
+                song,
+                events,
+                330.,
+                Some((48_000., &observer)),
+            )
+        };
+        let (output, _) = render(&song, vec![]);
+        let scale = if scope[17] == 1.0 { "major" } else { "minor" };
+        editor::text_position(
+            &output.shapes,
+            &format!("A {scale} · {:.0}%", scope[18] * 100.),
+        );
+        let at = editor::text_position(&output.shapes, &format!("Use A {scale}"));
+        let (_, commands) = render(
+            &song,
+            vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+        );
+        song.apply(song.stamp(), &commands).unwrap();
+        let after = song.document().manifest().clone();
+        assert_ne!(before, after);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), after);
+        let reopened = super::super::tests::reopen(&song);
+        assert_eq!(
+            reopened.document().manifest()["tracks"][0]["devices"][0],
+            after["tracks"][0]["devices"][0]
+        );
+    }
+
+    #[test]
+    fn learned_key_shows_match_and_the_runner_up_even_after_stopping() {
+        let ctx = editor::test_context();
+        let song = session(10);
+        let mut scope = [0.0; 22];
+        scope[15..].copy_from_slice(&[1.0, 9.0, 2.0, 0.872, 0.0, 1.0, 0.711]);
+        let render = |scope: &[f32], time, events| {
+            let (frame, edits, request) =
+                scope_frame(&ctx, &song, scope, 248.0, time, events, learn);
+            assert!(edits.is_empty() && request.is_none());
+            frame
+        };
+        let first = render(&scope, 1.0, vec![]);
+        let at = editor::text_position(&first.shapes, "A minor · 87%");
+        render(&scope, 1.2, vec![Event::PointerMoved(at)]);
+        render(&scope, 2.0, vec![]);
+        let hover = render(&scope, 2.1, vec![]);
+        editor::text_position(&hover.shapes, "Next C major · 71%");
+        scope[15] = 0.0;
+        let stopped = render(&scope, 2.2, vec![Event::PointerGone]);
+        editor::text_position(&stopped.shapes, "A minor · 87%");
+        editor::text_position(&stopped.shapes, "Learn");
+        scope[18] = f32::NAN;
+        let invalid = render(&scope, 2.3, vec![]);
+        assert!(editor::find_text_position(&invalid.shapes, "A minor · 87%").is_none());
     }
 
     #[test]
