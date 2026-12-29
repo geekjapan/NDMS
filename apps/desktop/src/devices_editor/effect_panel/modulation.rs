@@ -7,12 +7,20 @@ use std::f64::consts::{PI, TAU};
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Rect, Shape, Stroke, StrokeKind, Ui};
 
 use super::{Panel, compact::Controls, fraction, frequency, kind};
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
+use crate::theme::role;
 
 mod controls;
 pub(super) use controls::{Lfo, sections};
 
-const VOICE_INK: [Color32; 3] = [SOLO, AMBER, MUTED];
+// FlangerViews.cs:156-157, PhaserViews.cs:167-168, ChorusViews.cs:47
+fn voice_inks(chorus: bool) -> [Color32; 3] {
+    let second = if chorus {
+        "TextSecondary"
+    } else {
+        "TextTertiary"
+    };
+    ["VizInk", second, "TextTertiary"].map(role)
+}
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     card(ui, panel, Some(controls));
@@ -31,7 +39,7 @@ fn card(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Controls>) {
 }
 
 fn axis(p: &Painter, at: egui::Pos2, align: Align2, label: &str) {
-    p.text(at, align, label, FontId::monospace(9.0), MUTED);
+    p.text(at, align, label, FontId::monospace(9.0), role("TextAxis"));
 }
 
 fn display_plot(ui: &mut Ui, height: f32) -> Option<Rect> {
@@ -39,8 +47,13 @@ fn display_plot(ui: &mut Ui, height: f32) -> Option<Rect> {
     if rect.width() < 16.0 || !ui.is_rect_visible(rect) {
         return None;
     }
-    ui.painter()
-        .rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        3,
+        role("BgSunken"),
+        Stroke::new(1.0, role("GraphBorder")),
+        StrokeKind::Inside,
+    );
     Some(rect)
 }
 
@@ -199,18 +212,23 @@ fn response_layer(
 
 struct Readings {
     on: bool,
+    inks: [&'static str; 2],
     rows: [(&'static str, String, f64, f64); 2],
 }
 
 impl Readings {
     fn show(self, ui: &mut Ui) {
-        for ((label, value, low, high), color) in self.rows.into_iter().zip([SOLO, AMBER]) {
+        for ((label, value, low, high), color) in self.rows.into_iter().zip(self.inks.map(role)) {
             let text = if self.on { value.as_str() } else { "—" };
             ui.label(format!("{label} {text}"));
             let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 5.));
             let x = |v: f64| egui::lerp(rect.x_range(), v.clamp(0., 1.) as f32);
             let p = ui.painter_at(rect);
-            p.hline(rect.x_range(), rect.center().y, Stroke::new(3., GRID));
+            p.hline(
+                rect.x_range(),
+                rect.center().y,
+                Stroke::new(3., role("Groove")),
+            );
             if self.on {
                 p.hline(x(low)..=x(high), rect.center().y, Stroke::new(3., color));
             }
@@ -302,15 +320,21 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings 
         .flatten();
     let taps = live.map_or([base; 2], |(_, taps)| taps);
     let mix = normalized(panel, 4);
+    let inks = voice_inks(false);
     if let Some(plot) = &plot {
         let rect = plot.rect.shrink(5.0);
         let p = ui.painter().with_clip_rect(plot.rect);
         let x = |hz| egui::lerp(rect.x_range(), fraction(hz) as f32);
         let zero = rect.top() + rect.height() / 4.0;
-        p.hline(rect.x_range(), zero, Stroke::new(1.0, LINE));
+        // FlangerViews.cs:143
+        p.hline(
+            rect.x_range(),
+            zero,
+            Stroke::new(1.0, role("BorderDefault")),
+        );
         if rect.width() >= 96.0 {
             for (hz, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
-                p.vline(x(hz), rect.y_range(), Stroke::new(1.0, GRID));
+                p.vline(x(hz), rect.y_range(), Stroke::new(1.0, role("VizGrid")));
                 axis(
                     &p,
                     egui::pos2(x(hz) + 3.0, rect.bottom()),
@@ -327,10 +351,14 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings 
         }
         if on {
             if phaser && (20.0..20_000.0).contains(&taps[0]) {
-                p.vline(x(taps[0]), rect.y_range(), Stroke::new(1.0, MUTED));
+                p.vline(
+                    x(taps[0]),
+                    rect.y_range(),
+                    Stroke::new(1.0, role("BorderStrong")),
+                );
             }
             for ch in (0..2).rev() {
-                response_layer(&p, rect, response, taps[ch], mix, feedback, VOICE_INK[ch]);
+                response_layer(&p, rect, response, taps[ch], mix, feedback, inks[ch]);
             }
         }
     }
@@ -355,6 +383,7 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings 
         timeline(
             ui,
             rect,
+            if phaser { 24 } else { 23 },
             2,
             on,
             |ch, t| map(trace(ch, t)),
@@ -367,8 +396,8 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings 
         }
     }
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(VOICE_INK[0], "L");
-        ui.colored_label(VOICE_INK[1], "R");
+        ui.colored_label(inks[0], "L");
+        ui.colored_label(inks[1], "R");
         ui.label(format!("{hz:.2} Hz · 2 × {:.2} s", hz.recip()));
         if !on {
             ui.label("Bypassed");
@@ -396,6 +425,7 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings 
     let null = format!("{db:.1} dB").replace('-', "−");
     Readings {
         on,
+        inks: ["BorderStrong", "TextSecondary"],
         rows: [
             ("First L notch", notch, fraction(lo), fraction(hi)),
             ("Null", null, 0., -db / 36.),
@@ -406,6 +436,7 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings 
 fn timeline(
     ui: &mut Ui,
     rect: Rect,
+    kind: i32,
     voices: usize,
     on: bool,
     trace: impl Fn(usize, f64) -> f64,
@@ -419,8 +450,20 @@ fn timeline(
             egui::lerp(area.y_range(), (1.0 - v.clamp(0.0, 1.0)) as f32),
         )
     };
-    p.vline(area.center().x, area.y_range(), Stroke::new(1.0, GRID));
-    p.hline(area.x_range(), area.center().y, Stroke::new(1.0, LINE));
+    let inks = voice_inks(kind == 25);
+    // FlangerViews.cs:241,263-265, PhaserViews.cs:247,269-271, ChorusViews.cs:134-138,175-180
+    let [cycle, now, first] = match kind {
+        25 => ["GridBeat", "TextAxis", "Accent"],
+        24 => ["GraphBorder", "TextTertiary", "Accent"],
+        _ => ["GraphBorder", "TextTertiary", "VizInk"],
+    }
+    .map(role);
+    p.vline(area.center().x, area.y_range(), Stroke::new(1.0, cycle));
+    p.hline(
+        area.x_range(),
+        area.center().y,
+        Stroke::new(1.0, role("BorderDefault")),
+    );
     if !on {
         return;
     }
@@ -432,15 +475,15 @@ fn timeline(
                     point(t, trace(ch, t))
                 })
                 .collect(),
-            Stroke::new(1.4, VOICE_INK[ch]),
+            Stroke::new(1.4, inks[ch]),
         ));
     }
     if let Some((head, values)) = live {
-        p.vline(point(head, 0.0).x, area.y_range(), Stroke::new(1.0, MUTED));
+        p.vline(point(head, 0.0).x, area.y_range(), Stroke::new(1.0, now));
         for ch in (0..voices).rev() {
             let at = point(head, values[ch]);
-            p.circle_filled(at, 4.5, WELL);
-            p.circle_filled(at, 3.0, VOICE_INK[ch]);
+            p.circle_filled(at, 4.5, role("BgSunken"));
+            p.circle_filled(at, 3.0, if ch == 0 { first } else { inks[ch] });
         }
     }
 }
@@ -539,7 +582,15 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
         .flatten();
     if let Some(plot) = &plot {
         let rect = plot.rect;
-        timeline(ui, rect, voices, on, |voice, t| map(trace(voice, t)), live);
+        timeline(
+            ui,
+            rect,
+            25,
+            voices,
+            on,
+            |voice, t| map(trace(voice, t)),
+            live,
+        );
         let (min, max) = if cents {
             (
                 format!("−{cents_range:.1} ct"),
@@ -558,12 +609,16 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
     ));
     ui.label(format!("{hz:.2} Hz · 2 × {:.2} s", hz.recip()));
     let width = normalized(panel, 8);
+    let inks = voice_inks(true);
     if let Some(field) = display_plot(ui, 36.0) {
         let rect = field.shrink(5.0);
         let p = ui.painter().with_clip_rect(field);
         let center = rect.center();
-        p.hline(rect.x_range(), center.y, Stroke::new(1.0, GRID));
-        p.vline(center.x, rect.y_range(), Stroke::new(1.0, GRID));
+        // ChorusViews.cs:207-209,227
+        let line = Stroke::new(1.0, role("GraphBorder"));
+        let off = role("TextDisabled");
+        p.hline(rect.x_range(), center.y, line);
+        p.vline(center.x, rect.y_range(), line);
         let spread = width as f32 * rect.width() * 0.38;
         let voice_sides: &[f32] = if voices == 3 {
             &[-1.0, 0.0, 1.0]
@@ -583,7 +638,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
                 center.x + side * spread,
                 center.y - y.clamp(-1.0, 1.0) as f32 * rect.height() * 0.45,
             );
-            p.circle_filled(at, 3.0, if on { VOICE_INK[voice] } else { MUTED });
+            p.circle_filled(at, 3.0, if on { inks[voice] } else { off });
         }
         if rect.width() >= 64.0 {
             axis(&p, rect.left_center(), Align2::LEFT_BOTTOM, "L");
@@ -599,7 +654,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
         .iter()
         .enumerate()
         {
-            ui.colored_label(VOICE_INK[voice], *side);
+            ui.colored_label(inks[voice], *side);
         }
         ui.label(format!("Stereo width {:.0}%", width * 200.0));
         if !on {
@@ -613,6 +668,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
     let hi = base + depth;
     Readings {
         on,
+        inks: ["VizInk", "BorderStrong"],
         rows: [
             ("Detune", format!("±{max_cents:.1} ct"), 0., max_cents / 60.),
             ("Delay", format!("{lo:.2}–{hi:.2} ms"), lo / 24., hi / 24.),
