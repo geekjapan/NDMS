@@ -354,3 +354,50 @@ fn a_graph_edit_does_not_release_the_mode_already_selected_by_a_lane() {
         assert_samples(&pcm, &expected);
     }
 }
+
+#[test]
+fn all_thousand_audio_ids_reach_the_engine_and_replay_after_seek_without_heap_operations() {
+    let params = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 18)
+        .unwrap()
+        .parameters;
+    let value = |index: usize| (index + 1) as f32 / 1024.;
+    let lanes: Vec<_> = params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.id != "view")
+        .map(|(i, p)| step_lane(p.id, p.default, value(i)))
+        .collect();
+    assert_eq!(lanes.len(), 1000);
+    let mut renderer = Renderer::prepare(&fixture(STATE, Value::Array(lanes)), RATE).unwrap();
+    let mut first = vec![[0.; 2]; 4096];
+    let mut second = first.clone();
+    HEAP_OPS.set(Some(0));
+    renderer.process(&mut first[..2048]);
+    for (i, p) in params.iter().enumerate() {
+        assert_eq!(
+            renderer.instrument_automation_value(0, i),
+            (p.id != "view").then_some(p.default),
+            "{}",
+            p.id
+        );
+    }
+    renderer.process(&mut first[2048..]);
+    for (i, p) in params.iter().enumerate() {
+        assert_eq!(
+            renderer.instrument_automation_value(0, i),
+            (p.id != "view").then_some(value(i)),
+            "{}",
+            p.id
+        );
+    }
+    renderer.seek(0);
+    for frames in second.chunks_mut(73) {
+        renderer.process(frames);
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(!renderer.faulted());
+    assert!(first[2400..].iter().flatten().any(|v| v.abs() > 1e-5));
+    assert_samples(&first, &second);
+}
