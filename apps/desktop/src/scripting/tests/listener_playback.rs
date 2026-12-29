@@ -544,3 +544,32 @@ fn f2337_failed_restoration_does_not_arm_or_leave_recording_waiting() {
     assert!(!app.recording.capturing());
     assert!(app.scripts.watch.is_none());
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_denied_master_write_cannot_publish_a_partial_listener_mix() {
+    let (_root, mut app, ctx) = setup(
+        br#"
+        on("midiCc", () => {
+            nota.set_track_mute({trackId:nota.get_overview().tracks[0].id, mute:true});
+            nota.set_tempo({bpm:180});
+            nota.set_master_volume({volume:0});
+        }, {onStop:"keep"});
+        "#,
+        1.,
+    );
+    app.playback.play_recording_test_clock();
+    let start = wait_for(&mut app, &ctx, "before rejected run", audible);
+    app.scripts.midi_event(&ctx, None, false, 0, 1, 1);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let stamp = session.stamp();
+    let error = poll(&mut app.scripts, session, &ctx, true, start.session_beat).unwrap_err();
+    eprintln!("denied listener {error}");
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.is_dirty() && !session.can_undo());
+    assert!(app.scripts.listener_graph(session).is_none());
+    assert!(app.scripts.mix_previews(session).is_empty());
+    wait_for(&mut app, &ctx, "after rejected run", |s| {
+        s.session_beat > start.session_beat + 0.1 && audible(s) && s.session_bpm == 120.
+    });
+}
