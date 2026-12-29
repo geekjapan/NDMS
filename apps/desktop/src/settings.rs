@@ -805,6 +805,7 @@ impl Language {
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
             "{count} clips" => "{count} 個のクリップ",
+            "Offset {value} beats" => "オフセット {value} 拍",
             "Activate" => "有効にする",
             "Deactivate" => "無効にする",
             "Select a scene or slot first." => "先にシーンかスロットを選んでください。",

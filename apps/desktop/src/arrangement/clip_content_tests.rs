@@ -498,3 +498,342 @@ fn a_clip_moved_along_its_track_and_its_linked_clip_move_as_they_are() {
         matches!(&shape.shape, Shape::Rect(shape) if shape.fill == themed(AMBER).linear_multiply(0.22))
     }));
 }
+
+/// One drag of a clip's edge or loop, and what it shows until the release.
+struct Reshaping {
+    press: [f32; 2],
+    alt: bool,
+    to: f32,
+    body: [f32; 2],
+    notes: &'static [[f32; 2]],
+    gone: [f32; 2],
+    bar: Option<f32>,
+    tip: &'static str,
+}
+
+/// ArrangementView.LaneControl.cs 557-622 and 1747-1800: the clip itself takes the new length, and
+/// its notes stay in the song, scale or repeat. 1530-1537 and 2253-2257 mark the edge that is held.
+/// 1630-1645 names the beat of that edge, the start of a stretch or the loop's offset.
+#[test]
+fn a_dragged_edge_changes_the_clip_itself_and_names_its_beat() {
+    let phrase = |region: Value| {
+        json!({"startBeat":1,"lengthBeats":4,"name":"A","loop":region,
+            "notes":[{"pitch":60,"start":0,"length":1},{"pitch":60,"start":2,"length":2}]})
+    };
+    let looped = json!({"begin":0,"end":2,"offset":0});
+    let (middle, corner) = (0., 21.);
+    for (region, drag) in [
+        (
+            Value::Null,
+            Reshaping {
+                press: [4.95, middle],
+                alt: false,
+                to: 3.95,
+                body: [1., 4.],
+                notes: &[[1., 2.], [3., 4.]],
+                gone: [3., 5.],
+                bar: Some(4.),
+                tip: "2.1",
+            },
+        ),
+        (
+            Value::Null,
+            Reshaping {
+                press: [1.05, middle],
+                alt: false,
+                to: 2.55,
+                body: [2.5, 5.],
+                notes: &[[3., 5.]],
+                gone: [1., 2.],
+                bar: Some(2.5),
+                tip: "1.3.5",
+            },
+        ),
+        (
+            Value::Null,
+            Reshaping {
+                press: [4.95, middle],
+                alt: true,
+                to: 2.95,
+                body: [1., 3.],
+                notes: &[[1., 1.5], [2., 3.]],
+                gone: [3., 5.],
+                bar: Some(3.),
+                tip: "1.2",
+            },
+        ),
+        (
+            Value::Null,
+            Reshaping {
+                press: [4.95, corner],
+                alt: false,
+                to: 8.95,
+                body: [1., 9.],
+                notes: &[[1., 2.], [3., 5.], [5., 6.], [7., 9.]],
+                gone: [2., 3.],
+                bar: Some(9.),
+                tip: "3.2",
+            },
+        ),
+        (
+            looped.clone(),
+            Reshaping {
+                press: [1.05, middle],
+                alt: false,
+                to: 2.05,
+                body: [2., 5.],
+                notes: &[[3., 4.]],
+                gone: [1., 2.],
+                bar: Some(2.),
+                tip: "1.3",
+            },
+        ),
+        (
+            looped,
+            Reshaping {
+                press: [3., middle],
+                alt: true,
+                to: 3.5,
+                body: [1., 5.],
+                notes: &[[1.5, 2.5], [3.5, 4.5]],
+                gone: [1., 2.],
+                bar: None,
+                tip: "Offset 1.5 beats",
+            },
+        ),
+    ] {
+        let mut ui = open(json!([{"type":1,"name":"Keys","midiClips":[phrase(region)]}]));
+        ui.app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .arrangement
+            .grid_settings
+            .snap = false;
+        let first = ui.frame(vec![]);
+        let row = lane(&first, "Keys");
+        let modifiers = if drag.alt {
+            Modifiers::ALT
+        } else {
+            Modifiers::NONE
+        };
+        let press = pos2(
+            row.left() + drag.press[0] * BEAT,
+            row.center().y + drag.press[1],
+        );
+        let to = pos2(row.left() + drag.to * BEAT, press.y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let before = ui.workspace().session.stamp();
+        ui.frame_with_modifiers(
+            vec![Event::PointerMoved(press), button(press, true)],
+            modifiers,
+        );
+        ui.frame_with_modifiers(vec![Event::PointerMoved(to)], modifiers);
+        let held = ui.frame_with_modifiers(vec![], modifiers);
+        let name = drag.tip;
+        let tone = track_color(ui.workspace().song.tracks[0].color);
+        let shown = |frame: &FullOutput| {
+            for span in drag.notes {
+                assert_eq!(notes(frame, row, *span).len(), 1, "{name}: {span:?}");
+            }
+            assert!(notes(frame, row, drag.gone).is_empty(), "{name}");
+            let bodies = bodies(frame, row, tone);
+            assert_eq!(bodies.len(), 1, "{name}: {bodies:?}");
+            for (edge, beat) in [bodies[0].left(), bodies[0].right()].iter().zip(drag.body) {
+                assert!((edge - row.left() - beat * BEAT).abs() < 0.01, "{name}");
+            }
+        };
+        shown(&held);
+        assert_eq!(
+            edge_bars(&held, row),
+            drag.bar.into_iter().collect::<Vec<_>>()
+        );
+        assert!(paints_text(&held, name, ui.screen), "{name}");
+        assert_eq!(ui.workspace().session.stamp(), before);
+        ui.frame_with_modifiers(vec![button(to, false)], modifiers);
+        ui.frame(vec![Event::PointerMoved(pos2(8., 8.))]);
+        let landed = ui.frame(vec![]);
+        shown(&landed);
+        assert!(!paints_text(&landed, name, ui.screen), "{name}");
+        assert_eq!(
+            ui.workspace().session.stamp().revision,
+            before.revision + 1,
+            "{name}"
+        );
+    }
+}
+
+/// The bodies of a track's clips. The pieces of a repeating clip count as one.
+fn bodies(frame: &FullOutput, row: Rect, tone: Color32) -> Vec<Rect> {
+    let body = mix(themed(CANVAS), tone, 0.18);
+    let mut found = Vec::new();
+    let mut pieces = Rect::NOTHING;
+    for shape in &frame.shapes {
+        match &shape.shape {
+            Shape::Rect(shape) if shape.fill == body && row.contains_rect(shape.rect) => {
+                found.push(shape.rect);
+            }
+            Shape::Path(path) if path.fill == body => {
+                let area = Rect::from_points(&path.points);
+                if row.contains_rect(area) {
+                    pieces |= area;
+                }
+            }
+            _ => {}
+        }
+    }
+    found.extend(pieces.is_positive().then_some(pieces));
+    found
+}
+
+/// The beats of a lane whose clip edge is marked for a resize.
+fn edge_bars(frame: &FullOutput, row: Rect) -> Vec<f32> {
+    let hot = grid_ink("MarkerHot");
+    let bars = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+        Shape::Rect(shape) if shape.fill == hot && row.contains_rect(shape.rect) => {
+            assert_eq!(shape.rect.width(), 2.5);
+            Some(((shape.rect.center().x - row.left()) / BEAT * 8.).round() / 8.)
+        }
+        _ => None,
+    });
+    bars.collect()
+}
+
+/// ArrangementView.LaneControl.cs 598-622: the linked clips take the change with the one that is
+/// held. Only that one marks its edge (1533-1537), and it does so before the press as well.
+#[test]
+fn linked_clips_change_with_a_dragged_edge_and_only_the_held_one_is_marked() {
+    let clip = |name: &str| {
+        json!({"startBeat":1,"lengthBeats":4,"name":name,
+            "notes":[{"pitch":60,"start":0,"length":4}]})
+    };
+    let mut ui = open(json!([
+        {"type":3,"name":"Band","editLink":true},
+        {"type":1,"name":"Keys","color":1,"groupId":0,"midiClips":[clip("A")]},
+        {"type":1,"name":"Bass","color":2,"groupId":0,"midiClips":[clip("B")]}
+    ]));
+    let first = ui.frame(vec![]);
+    let rows = ["Keys", "Bass"].map(|name| lane(&first, name));
+    let press = pos2(rows[0].left() + 4.95 * BEAT, rows[0].center().y);
+    ui.frame(vec![Event::PointerMoved(press)]);
+    let hovered = ui.frame(vec![]);
+    let marks = |frame: &FullOutput| rows.map(|row| edge_bars(frame, row));
+    let unmarked: [Vec<f32>; 2] = Default::default();
+    assert_eq!(marks(&hovered), [vec![5.], vec![]]);
+    let inside = press - vec2(BEAT, 0.);
+    ui.frame(vec![Event::PointerMoved(inside)]);
+    assert_eq!(marks(&ui.frame(vec![])), unmarked);
+    ui.frame(vec![Event::PointerMoved(press)]);
+    ui.frame(vec![pointer(press, true)]);
+    ui.frame(vec![Event::PointerMoved(press - vec2(2. * BEAT, 0.))]);
+    let held = ui.frame(vec![]);
+    assert_eq!(marks(&held), [vec![3.], vec![]]);
+    for (index, row) in rows.into_iter().enumerate() {
+        assert_eq!(notes(&held, row, [1., 3.]).len(), 1);
+        assert!(notes(&held, row, [1., 5.]).is_empty());
+        let tone = track_color(ui.workspace().song.tracks[index + 1].color);
+        let bodies = bodies(&held, row, tone);
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert!((bodies[0].right() - row.left() - 3. * BEAT).abs() < 0.01);
+    }
+    ui.frame(vec![Event::PointerMoved(press), pointer(press, false)]);
+    let back = ui.frame(vec![]);
+    for row in rows {
+        assert_eq!(notes(&back, row, [1., 5.]).len(), 1);
+    }
+}
+
+/// ArrangementView.LaneControl.cs 2359-2416: the waveform keeps its place while an edge moves, so
+/// the release does not change the picture.
+#[test]
+fn an_audio_clip_under_a_drag_looks_as_it_does_after_the_release() {
+    let plain = json!({"sample":"samples/input.wav","startBeat":1,"lengthFrames":48_000});
+    let mut looped = plain.clone();
+    looped["loop"] = json!({"begin":0.,"end":2.,"offset":0.,"duration":4.});
+    for (clip, press, below, alt, to, span) in [
+        (&plain, 2.95, 0., false, 1.95, [1., 2.]),
+        (&plain, 1.05, 0., false, 1.55, [1.5, 3.]),
+        (&plain, 2.95, 21., false, 6.95, [1., 7.]),
+        (&looped, 4.95, 0., false, 3.95, [1., 4.]),
+        (&looped, 3., 0., true, 3.5, [1., 5.]),
+    ] {
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: (0..48_000)
+                .map(|frame| [frame as f32 / 48_000.; 2])
+                .collect(),
+        };
+        let (_dir, mut app) = clip_sample_tests::project_with_file(&ctx, &audio, |manifest| {
+            manifest["tracks"] = json!([{"type":0,"name":"Voice","audioClips":[clip]}]);
+        });
+        let ws = app.workspace.as_mut().unwrap();
+        ws.arrangement.pixels_per_beat = f64::from(BEAT);
+        ws.arrangement.grid_settings.snap = false;
+        let wave = Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+            audio,
+        )));
+        ws.assets.waveforms.insert("samples/input.wav".into(), wave);
+        ws.refresh();
+        let screen = SCREEN;
+        let mut ui = Harness { app, ctx, screen };
+        let first = ui.frame(vec![]);
+        let row = lane(&first, "Voice");
+        let tone = track_color(ui.workspace().song.tracks[0].color);
+        let contour = |frame: &FullOutput| -> Vec<Pos2> {
+            let shapes = frame.shapes.iter().filter(|shape| {
+                row.contains_rect(shape.clip_rect.intersect(row)) && shape.clip_rect.width() > 1.
+            });
+            shapes
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Mesh(mesh) if row.y_range().contains(shape.clip_rect.center().y) => {
+                        Some(mesh.vertices.iter().map(|vertex| vertex.pos))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        let modifiers = if alt { Modifiers::ALT } else { Modifiers::NONE };
+        let press = pos2(row.left() + press * BEAT, row.center().y + below);
+        let to = pos2(row.left() + to * BEAT, press.y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let before = ui.workspace().session.stamp();
+        let moved = vec![Event::PointerMoved(press), button(press, true)];
+        ui.frame_with_modifiers(moved, modifiers);
+        ui.frame_with_modifiers(vec![Event::PointerMoved(to)], modifiers);
+        let held = ui.frame_with_modifiers(vec![], modifiers);
+        ui.frame_with_modifiers(vec![button(to, false)], modifiers);
+        ui.frame(vec![Event::PointerMoved(pos2(8., 8.))]);
+        let landed = ui.frame(vec![]);
+        assert_eq!(
+            ui.workspace().session.stamp().revision,
+            before.revision + 1,
+            "{span:?}"
+        );
+        for frame in [&held, &landed] {
+            let bodies = bodies(frame, row, tone);
+            assert_eq!(bodies.len(), 1, "{span:?}: {bodies:?}");
+            assert!((bodies[0].left() - row.left() - span[0] * BEAT).abs() < 0.01);
+            assert!((bodies[0].right() - row.left() - span[1] * BEAT).abs() < 0.01);
+        }
+        let [held, landed, first] = [&held, &landed, &first].map(contour);
+        assert!(!held.is_empty() && held.len() == landed.len(), "{span:?}");
+        assert_ne!(held, first, "{span:?}");
+        for (a, b) in held.iter().zip(&landed) {
+            assert!((*a - *b).length() < 0.05, "{span:?}: {a:?} {b:?}");
+        }
+    }
+}

@@ -12,7 +12,6 @@ use ndms_session::{ClipAdsr, ClipEnvelopeLane, ClipEnvelopePoint, ClipLoop, Clip
 pub(super) const MIN_SPLIT_HEIGHT: f32 = 56.0;
 
 pub(super) struct AudioWaveform<'a> {
-    pub(super) id: ClipId,
     reference: &'a str,
     wave: &'a Arc<Waveform>,
     start: f64,
@@ -71,7 +70,6 @@ impl<'a> AudioWaveform<'a> {
         };
         let timing = &authored["loopTiming"];
         Self {
-            id: item.id,
             reference,
             wave,
             start,
@@ -86,6 +84,13 @@ impl<'a> AudioWaveform<'a> {
             adsr: audio_view::read_adsr(authored),
             volume: audio_tools::read_points(authored, ClipEnvelopeLane::Volume),
         }
+    }
+
+    /// The clip with another loop and length, as a loop drag shows it.
+    pub(super) fn looped(mut self, region: Option<ClipLoop>, length: f64) -> Self {
+        self.region = region;
+        self.length = length;
+        self
     }
 
     pub(super) fn set_linear(&mut self, offset: f64, frames: f64, rate: f64) {

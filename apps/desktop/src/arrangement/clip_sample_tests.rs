@@ -485,7 +485,8 @@ fn f0904_reverse_trim_reveals_the_original_samples_in_preview_and_after_undo_red
     press(&mut app, &ctx, 0., edge);
     frame(&mut app, &ctx, 0.1, vec![Event::PointerMoved(end)]);
     wait_for_peaks(&mut app, &ctx, 0.15, |o| {
-        has_separate_peaks(o, themed(AMBER).gamma_multiply(140. / 255.), x, 8.)
+        // The clip itself shows them (ArrangementView.LaneControl.cs 2359-2416).
+        has_separate_peaks(o, ink, x, 8.)
     });
     assert_eq!(session(&app).document().manifest(), &before);
     frame(&mut app, &ctx, 0.2, vec![pointer(end, false)]);

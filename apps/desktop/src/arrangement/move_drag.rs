@@ -25,7 +25,7 @@ impl Arrangement {
         scene: ClipScene<'a>,
         lanes: Lanes<'_>,
         drag: ClipDrag,
-        preview: &mut Vec<DragPreview<'a>>,
+        landings: &mut Vec<Landing<'a>>,
         commands: &mut Vec<Command>,
     ) {
         let ClipScene {
@@ -80,6 +80,11 @@ impl Arrangement {
             ui.input(|i| i.modifiers.alt),
         );
         let delta = start - grabbed.clip.start;
+        self.drag_tip = Some(resize_drag::DragTip::beat(
+            pointer,
+            start.max(0.),
+            self.edit_grid(song).bar,
+        ));
         if pointer.y >= last {
             scope.retain(|item| !item.partner);
             scope.sort_by_key(|item| (outline.position(item.track), item.index));
@@ -124,6 +129,8 @@ impl Arrangement {
                             // A new track holds this clip alone.
                             pitches: PitchScale::of_track(std::slice::from_ref(item.clip), None),
                             adsr_edit: None,
+                            edge: None,
+                            reshape: None,
                         },
                     );
                     clips.push((item.id, start));
@@ -160,20 +167,20 @@ impl Arrangement {
                 let on = &song.tracks[outline.rows[row]];
                 leaving = true;
                 let left = scale.x(start);
-                preview.push(DragPreview {
+                landings.push(Landing {
                     rect: clip_rect(
                         left,
                         scale.x(end).max(left + 1.),
                         top + rows.top(row),
                         rows.clip_height(row),
                     ),
-                    audio: None,
-                    landing: Some(Landing {
-                        item,
-                        on,
-                        start_beat: start,
-                        opacity: if on.id == item.track.id { 1.0 } else { 0.5 },
-                    }),
+                    item,
+                    on,
+                    start_beat: start,
+                    opacity: if on.id == item.track.id { 1.0 } else { 0.5 },
+                    selected: true,
+                    edge: None,
+                    reshape: None,
                 });
             },
         );
