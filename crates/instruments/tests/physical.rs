@@ -3,7 +3,7 @@
 #[path = "physical/support.rs"]
 mod support;
 
-use ndms_instruments::{InstrumentError, REGISTRATIONS};
+use ndms_instruments::{InstrumentError, PHYSICAL_SCOPE_VALUES, REGISTRATIONS};
 use ndms_midi::{ExpressionDimension, MidiEventKind};
 use support::{RATE, compare, data, event, no_allocations, note, pedal, prepare};
 
@@ -122,5 +122,99 @@ fn strike_velocity_is_bounded_to_the_full_scale_output() {
             strike(v).iter().flatten().all(|&s| s == 0.0),
             "velocity {v} leaked into the output"
         );
+    }
+}
+
+/// Voices, last pitch and held peak after each requested 480-frame block.
+fn meters(edits: &[(usize, f32)], notes: &[(usize, u8, f32)], blocks: &[usize]) -> Vec<[f32; 3]> {
+    let mut params: Vec<f32> = REGISTRATIONS
+        .iter()
+        .find(|part| part.kind == 2)
+        .unwrap()
+        .parameters
+        .iter()
+        .map(|parameter| parameter.default)
+        .collect();
+    for &(index, value) in edits {
+        params[index] = value;
+    }
+    let mut instrument = prepare(2, &data(params), 39, RATE).unwrap();
+    let scope = instrument.observe_synth_scope().unwrap();
+    let mut readings = vec![];
+    for block in 0..=*blocks.last().unwrap() {
+        let events: Vec<_> = notes
+            .iter()
+            .filter(|(at, ..)| *at == block)
+            .map(|&(_, pitch, velocity)| {
+                event(
+                    0,
+                    MidiEventKind::NoteOn {
+                        note_id: pitch.into(),
+                        pitch,
+                        velocity,
+                    },
+                )
+            })
+            .collect();
+        instrument.process(&mut [[0.0; 2]; 480], &events);
+        if blocks.contains(&block) {
+            let mut values = [0.0; PHYSICAL_SCOPE_VALUES];
+            assert_eq!(scope.read(&mut values), values.len());
+            readings.push([values[0], values[2], values[3]]);
+        }
+    }
+    readings
+}
+
+fn voices(readings: &[[f32; 3]]) -> Vec<f32> {
+    readings.iter().map(|reading| reading[0]).collect()
+}
+
+#[test]
+fn released_voices_last_as_long_as_the_pinned_peak_follower() {
+    // Fully damped: Nota keeps the silent voice until its peak follower rings out.
+    let damped = meters(
+        &[(33, 1.0)],
+        &[(0, 60, 0.75), (10, 60, 0.0)],
+        &[9, 695, 696],
+    );
+    assert_eq!(voices(&damped), [1.0, 1.0, 0.0]);
+
+    // A sustained burst never ends its voice, and its noise keeps the shared sequence moving.
+    let burst = meters(
+        &[(33, 1.0), (4, 0.8), (11, 0.7)],
+        &[(0, 60, 0.75), (10, 60, 0.0), (50, 64, 0.75)],
+        &[9, 49, 60, 99, 699],
+    );
+    assert_eq!(voices(&burst), [1.0, 1.0, 2.0, 2.0, 2.0]);
+    for (reading, pinned) in burst.iter().zip([
+        5.221_899_5,
+        1.376_476_2,
+        6.215_003_5,
+        7.348_917_5,
+        21.825_338,
+    ]) {
+        let [_, _, peak] = *reading;
+        assert!((peak / pinned - 1.0).abs() < 1e-4, "{peak} {pinned}");
+    }
+}
+
+#[test]
+fn last_pitch_matches_the_pinned_single_precision_tuning() {
+    for (tune, fine, low, high) in [
+        (0.0633, 0.5054, 78.003_11, 661.131_35),
+        (0.1, 0.5, 86.304_25, 731.489_3),
+        (0.1, 0.3, 84.333_06, 714.782_1),
+        (0.05, 0.17, 72.321_85, 612.978_7),
+        (0.2, 0.01, 107.611_84, 912.086_2),
+        (0.013, 0.24, 65.800_49, 557.705_5),
+    ] {
+        for (pitch, pinned) in [(60, low), (97, high)] {
+            let [[_, hz, _]] = meters(&[(31, tune), (32, fine)], &[(0, pitch, 0.75)], &[0])[..]
+            else {
+                panic!("one reading");
+            };
+            assert_eq!(hz, pinned, "tune {tune} fine {fine} pitch {pitch}");
+        }
     }
 }

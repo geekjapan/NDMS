@@ -322,7 +322,11 @@ pub(crate) fn build(
             pairs + first
         }
         Bell => {
-            let stages = (order / 2).clamp(1, 4);
+            let stages = if order <= 2 {
+                1
+            } else {
+                (order / 2).clamp(2, 4)
+            };
             if stages == 1 || gain.abs() < 1e-6 {
                 output[0] = bell(w, gain, if slope == 3 { (q * 0.65).max(0.025) } else { q });
                 return 1;

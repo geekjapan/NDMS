@@ -506,9 +506,57 @@ mod live_write {
         assert_eq!(lane_state(handle), initial);
     }
 
+    /// What Nota's table says after the write below. A new point makes TempoMap.h compile the
+    /// curve before it again (fromLane 66, TempoMap 99, secondsAt 111, beatAt 121 at ea4778c2),
+    /// so a beat inside that curve reads a slightly different second than before the write.
+    struct Written {
+        second: f64,
+        last: f64,
+        curve_seconds: f64,
+        first_seconds: f64,
+        second_seconds: f64,
+    }
+
+    // Printed by the engine built from Nota ea4778c2, given the same lanes.
+    const WRITTEN: [(u32, usize, Written); 3] = [
+        (
+            44_100,
+            64,
+            Written {
+                second: 2.185_371_813_072_635_4,
+                last: 2.187_539_613_526_151,
+                curve_seconds: 0.686_279_114_432_625,
+                first_seconds: 1.108_724_735_665_678_9,
+                second_seconds: 1.131_944_681_241_004_8,
+            },
+        ),
+        (
+            48_000,
+            512,
+            Written {
+                second: 2.180_466_641_210_841,
+                last: 2.196_399_974_544_174_2,
+                curve_seconds: 0.686_279_107_614_223_7,
+                first_seconds: 1.108_722_877_916_856_8,
+                second_seconds: 1.130_056_217_522_184,
+            },
+        ),
+        (
+            96_000,
+            128,
+            Written {
+                second: 2.152_733_330_006_333,
+                last: 2.154_724_996_672_999_5,
+                curve_seconds: 0.686_279_108_500_115_6,
+                first_seconds: 1.108_712_460_767_552,
+                second_seconds: 1.119_379_134_188_850_8,
+            },
+        ),
+    ];
+
     #[test]
     fn recorded_steps_keep_callback_samples_and_undo_the_whole_touch() {
-        for (rate, chunk) in [(44_100, 64), (48_000, 512), (96_000, 128)] {
+        for (rate, chunk, written) in WRITTEN {
             let probe = Probe(nota_engine_create());
             let handle = probe.0;
             let track = nota_engine_add_audio_track(handle);
@@ -541,8 +589,11 @@ mod live_write {
             }
             let second = nota_transport_position_beats(handle);
             let second_sample = song_sample(handle);
+            assert!((second - written.second).abs() < 1e-12);
+            // Writing in the middle of a curve hardly moves the playhead. Nota's own table moves
+            // it by 2.36e-8 beats, 4.23e-7 seconds and 0.00065 frames at most in this test.
             let expected = first + (1024.0 * 155.875) / (60.0 * f64::from(rate));
-            assert!((second - expected).abs() < 1e-12);
+            assert!((second - expected).abs() < 3e-8);
             assert_eq!(nota_transport_set_bpm(handle, 89.625), NotaResult::Ok);
             assert_eq!(song_sample(handle), second_sample);
             render(handle, rate, chunk);
@@ -556,8 +607,12 @@ mod live_write {
             assert_eq!(nota_tempo_bpm_at(handle, second + 1e-9), 89.625);
             assert_eq!(nota_tempo_bpm_at(handle, 8.0), 137.0);
             assert_eq!(nota_tempo_bpm_at(handle, 16.0), 165.0);
-            assert!((seconds(1.25) - original_curve_seconds).abs() < 1e-12);
-            assert!((seconds(first) * f64::from(rate) - sample).abs() < 1e-8);
+            assert!((last - written.last).abs() < 1e-12);
+            assert!((seconds(1.25) - written.curve_seconds).abs() < 1e-12);
+            assert!((seconds(first) - written.first_seconds).abs() < 1e-12);
+            assert!((seconds(second) - written.second_seconds).abs() < 1e-12);
+            assert!((seconds(1.25) - original_curve_seconds).abs() < 5e-7);
+            assert!((seconds(first) * f64::from(rate) - sample).abs() < 1e-3);
             assert!((seconds(second) * f64::from(rate) - second_sample).abs() < 1e-8);
             assert!(
                 (last - second - (chunk as f64 * 89.625) / (60.0 * f64::from(rate))).abs() < 1e-12

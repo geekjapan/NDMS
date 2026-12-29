@@ -141,7 +141,8 @@ fn f1898_docked_timeline_roll_and_mixer_paint_no_stock_colour_in_studio_light() 
     };
     check(&mut ui, "arrangement");
     for alpha in [0.26, 0.10] {
-        let band = color(AMBER).linear_multiply(alpha);
+        // Nota's loop wears AccentBright (ArrangementView.cs:3681-3684), #C46A00 in Studio Light.
+        let band = Color32::from_rgb(0xC4, 0x6A, 0x00).linear_multiply(alpha);
         assert!(
             ui.root
                 .shapes
@@ -190,4 +191,43 @@ fn f1898_remote_window_paints_no_stock_colour_in_studio_light() {
     assert!(listening);
     stock.extend(stock_paint(&ui.root));
     assert_eq!(stock, BTreeSet::new());
+}
+
+#[test]
+fn f2024_guide_outline_wears_the_palette_accent() {
+    let mut ui = DesktopWindows::new();
+    apply_appearance(
+        &ui.ctx,
+        false,
+        Appearance {
+            color_mode: ColorMode::Light,
+            ..Default::default()
+        },
+    );
+    ui.app.dispatch(Action::OpenAssistant, &ui.ctx);
+    ui.idle(ROOT);
+    let rings = |ui: &DesktopWindows| -> BTreeSet<[u8; 4]> {
+        ui.root
+            .shapes
+            .iter()
+            .filter_map(|entry| match &entry.shape {
+                Shape::Rect(rect)
+                    if rect.stroke.width == 2.0 && rect.fill == Color32::TRANSPARENT =>
+                {
+                    Some(rect.stroke.color.to_array())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let idle = rings(&ui);
+    let action = ui
+        .app
+        .assistant
+        .start_manual_topic("nota-manual:en/views/mixer#compact-strips");
+    ui.app.dispatch(Action::Assistant(action), &ui.ctx);
+    ui.idle(ROOT);
+    let added: Vec<_> = rings(&ui).difference(&idle).copied().collect();
+    assert_eq!(added, [color(AMBER).to_array()]);
+    assert_ne!(color(AMBER), AMBER);
 }

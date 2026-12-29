@@ -2,6 +2,7 @@
 // Adapted from Nota's Utility and TruePeakMeter.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::idle::DeviceCall;
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor, db_gain};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -50,6 +51,8 @@ pub(crate) fn prepare(
         meter: Meter::new(rate),
         limiter,
         quiet_seconds: 0.0,
+        call: DeviceCall::default(),
+        auto_target: 1.0,
         scope: None,
     }))
 }
@@ -100,6 +103,9 @@ struct Utility {
     meter: Meter,
     limiter: Option<Limiter>,
     quiet_seconds: f64,
+    call: DeviceCall,
+    /// The matched gain where the call began.
+    auto_target: f32,
     scope: Option<Box<Scope>>,
 }
 
@@ -123,6 +129,7 @@ impl Processor for Utility {
             limiter.reset();
         }
         self.quiet_seconds = 0.0;
+        self.call = DeviceCall::default();
     }
 
     fn parameter_count(&self) -> u32 {
@@ -247,8 +254,8 @@ impl Processor for Utility {
             if let Some(scope) = &self.scope {
                 scope.set_parameter(index, value);
             }
-            self.quiet_seconds = 0.0;
         }
+        self.quiet_seconds = 0.0;
     }
 
     fn utility_gain_match(&self) -> Option<UtilityGain> {
@@ -280,14 +287,25 @@ impl Processor for Utility {
         true
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.call.announce(frames);
+    }
+
     fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
         let p = self.params;
         let muted = p[MUTE] >= 0.5;
         let auto_on = p[AUTO_MATCH] >= 0.5;
         if !auto_on {
             self.meter.auto_db = 0.0;
         }
-        let auto_target = db_gain(self.meter.auto_db);
+        self.call.enter(frames.len());
+        if self.call.starts() {
+            self.auto_target = db_gain(self.meter.auto_db);
+        }
+        let auto_target = self.auto_target;
         let width = p[WIDTH] * 0.01;
         let mid_gain = if p[WIDTH_MODE] >= 0.5 {
             (2.0 - width).clamp(0.0, 1.0)

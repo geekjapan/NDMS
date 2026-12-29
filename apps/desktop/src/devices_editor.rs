@@ -26,7 +26,8 @@ pub(crate) use effect_panel::{Request as EffectRequest, take_effect_previews};
 mod envelope;
 mod external_midi;
 pub(crate) mod factory_kits;
-mod filter_graph;
+mod fields;
+pub(crate) mod filter_graph;
 mod flux;
 mod grain;
 mod parameters;
@@ -299,6 +300,37 @@ struct AutomationSupport {
     parameters: Result<Vec<usize>, String>,
 }
 
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+impl DeviceEditor {
+    pub(crate) fn remote_plugin(
+        &self,
+        _session: &ProjectSession,
+    ) -> Option<crate::connections::LoadedPlugin> {
+        None
+    }
+
+    pub(crate) fn watch_remote_plugin(
+        &mut self,
+        _session: &ProjectSession,
+        _watched: &[(DeviceId, u32)],
+    ) {
+    }
+
+    pub(crate) fn turn_remote_plugin(
+        &mut self,
+        _ctx: &egui::Context,
+        _session: &ProjectSession,
+        _moves: &[ndms_remote::PhoneMove],
+    ) {
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Card<'a> {
     id: DeviceId,
@@ -445,6 +477,26 @@ impl DeviceEditor {
         self.grain = grain::Editor::default();
         self.external = external_midi::Editor::default();
         self.close_window();
+    }
+
+    pub(crate) fn reveal_manual_device(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        stage: DeviceKind,
+        kind: i32,
+    ) -> bool {
+        let Some(row) = session.track_index(track) else {
+            return false;
+        };
+        let chain = stage_values(&session.document().manifest()["tracks"][row], stage);
+        let Some(slot) = chain.iter().position(|value| {
+            !value["pluginId"].is_string() && builtin_kind(stage, value) == Some(kind)
+        }) else {
+            return false;
+        };
+        self.reveal = session.device_id_at_track_index(row, stage, slot);
+        self.reveal.is_some()
     }
 
     pub(crate) fn reveal_from_mixer(
@@ -1324,6 +1376,15 @@ impl DeviceEditor {
                     title(ui, ui.available_width())
                 };
 
+                if let Some(anchor) = crate::connections::assistant_manual::current_anchor(ui.ctx())
+                    && let Some((stage, id)) =
+                        crate::workspace_ui::documentation::manual_device(anchor)
+                    && stage == card.stage
+                    && kind(card) == Some(id)
+                    && !is_plugin(card)
+                {
+                    crate::connections::assistant_manual::outline(ui, &title, anchor);
+                }
                 if self.reveal == Some(card.id)
                     && !matches!(placement, xl::Placement::Placeholder(_))
                 {
@@ -1952,10 +2013,17 @@ impl DeviceEditor {
                             volt::show(ui, card, chain, &params, commands, live, volt_view);
                         }
                         Some(bass::KIND) => {
-                            let wheel = volt::wheel::Route::Track(chain.track, card.id);
-                            bass::show(ui, card, chain, &params, commands, observed, Some(wheel))
+                            let live = volt::Live {
+                                scope: observed,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                            };
+                            bass::show(ui, card, chain, &params, commands, live);
                         }
-                        Some(2) => physical::show(ui, card, chain, &params, commands, live),
+                        Some(physical::KIND) => {
+                            let rate = live.map_or(0., |(_, rate, _)| rate);
+                            physical::show(ui, card, chain, &params, commands, (observed, rate));
+                        }
                         Some(pentad::KIND) => pentad::show(
                             ui,
                             card,
@@ -2059,7 +2127,9 @@ impl DeviceEditor {
                         instrument_kind,
                         Some(
                             0 | 1
+                                | physical::KIND
                                 | aurora::KIND
+                                | bass::KIND
                                 | flux::KIND
                                 | volt::KIND
                                 | consort::KIND
@@ -2134,11 +2204,13 @@ impl DeviceEditor {
                         instrument_kind,
                         Some(
                             0 | 1
+                                | physical::KIND
                                 | grain::KIND
                                 | keys::KIND
                                 | pendulum::KIND
                                 | operator::KIND
                                 | aurora::KIND
+                                | bass::KIND
                                 | flux::KIND
                                 | volt::KIND
                                 | consort::KIND
@@ -2425,6 +2497,16 @@ fn midi_kind(kind: i32) -> Option<ndms_midi_effects::MidiEffectKind> {
     usize::try_from(kind)
         .ok()
         .and_then(|index| ndms_midi_effects::MidiEffectKind::ALL.get(index).copied())
+}
+
+/// The name the card shows for a device outside the built-in catalogs.
+pub(crate) fn device_label(id: DeviceId, stage: DeviceKind, slot: usize, value: &Value) -> String {
+    card_name(Card {
+        id,
+        stage,
+        slot,
+        value,
+    })
 }
 
 fn card_name(card: Card<'_>) -> String {

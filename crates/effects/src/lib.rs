@@ -204,6 +204,16 @@ pub enum MidiKey {
     TuningInput(MidiTuningInput),
 }
 
+/// The longest block gain ramp.
+pub const RAMP_FRAMES: usize = 256;
+
+fn take_ramp_frames(ramp: &mut usize, call: usize) -> usize {
+    match std::mem::take(ramp) {
+        0 => call,
+        frames => frames,
+    }
+}
+
 pub trait Processor: Send + std::any::Any {
     /// Finish deferred changes or shorten the span to the next handoff.
     /// Offline only. May block and allocate.
@@ -211,6 +221,15 @@ pub trait Processor: Send + std::any::Any {
 
     /// Advance only the display when offline rendering skips a silent strip.
     fn advance_offline_history(&mut self, _frames: usize) {}
+
+    /// Set how many frames from the next `process` Nota would end its device call.
+    /// Its block gain ramps and its silence hold depend on that call, so a caller that
+    /// divides calls differently reports it here. Without this, each `process` is a call.
+    fn set_ramp_frames(&mut self, _frames: usize) {}
+
+    /// Pass a silent span that the engine does not process because every insert is idle.
+    /// [`Self::set_ramp_frames`] applies to it as to a processed span.
+    fn skip_silence(&mut self, _frames: usize) {}
 
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
@@ -726,6 +745,18 @@ impl Effect {
     pub fn set_midi_key(&mut self, key: MidiKey) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_midi_key(key);
+        }
+    }
+
+    pub fn set_ramp_frames(&mut self, frames: usize) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_ramp_frames(frames);
+        }
+    }
+
+    pub fn skip_silence(&mut self, frames: usize) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.skip_silence(frames);
         }
     }
 

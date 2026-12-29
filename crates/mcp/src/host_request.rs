@@ -453,6 +453,7 @@ type InstrumentReader = dyn Fn(&ndms_session::ProjectSession, TrackId) -> Option
 pub(crate) struct InstrumentView {
     pub stamp: Stamp,
     pub playing: bool,
+    pub sample_rate: u32,
     pub read: Arc<InstrumentReader>,
 }
 
