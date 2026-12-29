@@ -58,6 +58,14 @@ impl ListenerGraph {
 }
 
 impl Playback {
+    pub(crate) fn listener_restore_pending(&mut self) -> bool {
+        self.listener_graph != ListenerGraph::default()
+            || self
+                .output
+                .as_mut()
+                .is_some_and(|output| output.control().listener_preview_pending())
+    }
+
     pub(crate) fn sync_listener_graph(
         &mut self,
         ctx: &Context,
@@ -83,6 +91,14 @@ impl Playback {
             || self.graph_target != Some(stamp(session))
             || !self.studio_ready(session)
         {
+            return;
+        }
+        if self
+            .output
+            .as_mut()
+            .is_some_and(|output| output.control().listener_preview_pending())
+        {
+            ctx.request_repaint_after(Duration::from_millis(10));
             return;
         }
         let change = if self.listener_graph.transport == desired.transport {

@@ -4418,7 +4418,8 @@ impl Desktop {
                 .playback
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
-        self.scripts.poll_with_transport(
+        let before_script = workspace.session.stamp();
+        let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
             ScriptTransport {
@@ -4432,7 +4433,14 @@ impl Desktop {
             &mut self.device_editor,
         );
         if workspace.session.stamp() != previous {
-            self.revision_changed(ctx);
+            self.revision_changed_for_graph(
+                ctx,
+                if previous == before_script {
+                    change
+                } else {
+                    GraphChange::Replace
+                },
+            );
         }
         if let Some((track, index, clip)) = self.browser.take_imported_clip()
             && let Some(workspace) = &mut self.workspace

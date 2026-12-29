@@ -1552,7 +1552,9 @@ fn listener_preview_requires_the_current_idle_graph_and_preserves_a_held_slot() 
         control.publish_listener_preview(FIRST, session_renderer(), false),
         Err(PublishError::Stale)
     );
+    assert!(control.listener_preview_pending());
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert!(!control.listener_preview_pending());
     let continued = control.snapshot();
     assert_eq!(continued.stamp, FIRST);
     assert_eq!(continued.position, 1024);

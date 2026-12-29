@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::playback::{ListenerGraph, cv_monitors::CvReadback};
+use crate::playback::{GraphChange, ListenerGraph, cv_monitors::CvReadback};
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
@@ -574,11 +574,26 @@ impl ScriptPanel {
         playback: Option<ListenerPlayback<'_>>,
         server: Option<&ndms_mcp::McpServer>,
         devices: &mut crate::devices_editor::DeviceEditor,
-    ) {
+    ) -> GraphChange {
         let cv = playback.as_ref().and_then(|p| p.cv);
         if let Some(watch) = &mut self.watch {
             watch.update_stream(cv);
         }
+        let clock = |session: &ProjectSession| {
+            let transport = &session.document().manifest()["transport"];
+            (
+                session.tempo_overridden(),
+                transport["bpm"].as_f64(),
+                transport["loopOn"].as_bool(),
+                transport["loopStart"].as_f64(),
+                transport["loopEnd"].as_f64(),
+            )
+        };
+        let before = self
+            .pending
+            .as_ref()
+            .filter(|run| matches!(run.purpose, Purpose::Event))
+            .map(|_| clock(session));
         self.poll_run(
             session,
             ctx,
@@ -603,6 +618,11 @@ impl ScriptPanel {
             self.revoke_review();
             self.feedback = Some(Err(error));
             ctx.request_repaint();
+        }
+        match before {
+            Some(before) if before != clock(session) => GraphChange::Tempo,
+            Some(_) => GraphChange::Routing,
+            None => GraphChange::Replace,
         }
     }
 
