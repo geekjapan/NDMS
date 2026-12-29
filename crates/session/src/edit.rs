@@ -59,6 +59,7 @@ pub(crate) struct Candidate<'a> {
     pub(crate) grouping_budget: Option<ndms_racks::RackReadBudget>,
     pub(crate) automation_overrides: Option<&'a HashSet<ManualTarget>>,
     pub(crate) automation_resumes: HashSet<ManualTarget>,
+    pub(crate) kept_device_automation: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -81,6 +82,7 @@ impl<'a> Candidate<'a> {
             grouping_budget: None,
             automation_overrides: None,
             automation_resumes: HashSet::new(),
+            kept_device_automation: false,
         }
     }
 
@@ -312,6 +314,7 @@ impl<'a> Candidate<'a> {
             | SetMeterMarker { .. }
             | DeleteMeterMarker { .. }
             | SetLoop { .. }
+            | SetAutomationLock { .. }
             | SetMetronome { .. }
             | SetClickPattern { .. }
             | SetMasterVolume { .. }

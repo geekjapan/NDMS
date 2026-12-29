@@ -694,3 +694,33 @@ fn deleting_a_marker_preserves_the_other_identical_marker_with_its_own_metadata(
     session.undo(session.stamp()).unwrap();
     assert_eq!(manifest(&session), &before);
 }
+
+#[test]
+fn frozen_audio_rejects_content_edits_without_shifting_earlier_rows() {
+    let mut session = fixture(
+        ProjectDocument::new(),
+        project(),
+        json!([
+            {"type":1,"midiClips":[{"startBeat":5,"lengthBeats":2}]},
+            {"type":0,"frozenState":"opaque"}
+        ]),
+    );
+    let before = manifest(&session).clone();
+    let stamp = session.stamp();
+    for edit in [
+        Command::DuplicateEmptySection { index: 0 },
+        Command::DuplicateSectionWithContent { index: 0 },
+        Command::MoveSectionWithContent {
+            index: 0,
+            to_boundary: 2,
+        },
+        Command::DeleteSectionWithContent { index: 0 },
+    ] {
+        assert!(matches!(
+            session.apply(stamp, &[edit]),
+            Err(ndms_session::SessionError::InvalidEdit(_))
+        ));
+        assert_eq!(manifest(&session), &before);
+        assert!(!session.can_undo());
+    }
+}

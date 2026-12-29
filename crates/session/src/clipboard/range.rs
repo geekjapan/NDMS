@@ -298,6 +298,14 @@ pub(crate) enum BlockAction {
 }
 
 impl ProjectSession {
+    pub fn automation_locked(&self) -> bool {
+        self.document().manifest()["transport"]["automationLock"] == true
+    }
+
+    pub fn move_kept_device_automation(&self) -> bool {
+        self.kept_device_automation_at == Some(self.stamp)
+    }
+
     /// A lone clip with no automation or neighbours can move even when its media is offline.
     pub fn arrangement_move(&self, clips: Vec<(ClipId, TrackId, f64)>) -> Command {
         let tracks = &self.document().manifest()["tracks"];
@@ -379,6 +387,7 @@ pub(crate) fn place_block(
     }
     if matches!(action, BlockAction::Move) {
         for (&(track, from, to), (_, _, layout_matches, automation)) in sources.iter().zip(&saved) {
+            edit.kept_device_automation |= !*layout_matches && automation.bindings.is_some();
             land_automation(
                 &mut edit.manifest["tracks"][track],
                 [from, to],

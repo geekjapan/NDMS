@@ -491,6 +491,10 @@ pub enum Command {
         start_beat: f64,
         end_beat: f64,
     },
+    #[serde(skip)]
+    SetAutomationLock {
+        enabled: bool,
+    },
     SetMetronome {
         enabled: bool,
     },
