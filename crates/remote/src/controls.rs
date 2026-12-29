@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use ndms_session::{Command, DeviceId, LaunchSource, ProjectSession, RackEdit, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, LaunchSource, RackEdit, Stamp, TrackId};
 use serde_json::{Value, json};
 
 mod display;
@@ -173,8 +173,84 @@ pub struct ControlKnob {
     /// Not a number until a plug-in reports its value. The phone leaves that slot empty.
     pub normalized: f64,
     pub text: String,
+    /// The range of a value that is printed in its own units instead of percent.
+    pub units: Option<[f64; 2]>,
     pub automated: bool,
     pub binding: ControlBinding,
+}
+
+impl ControlKnob {
+    /// A slot of an arranged page that holds nothing.
+    pub fn empty(device: DeviceId) -> Self {
+        Self {
+            name: String::new(),
+            normalized: f64::NAN,
+            text: String::new(),
+            units: None,
+            automated: false,
+            binding: ControlBinding::RackMacro {
+                device,
+                index: usize::MAX,
+            },
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(
+            self.binding,
+            ControlBinding::RackMacro {
+                index: usize::MAX,
+                ..
+            }
+        )
+    }
+
+    /// The text of another value of this knob, such as the one under a finger.
+    pub fn text_at(&self, normalized: f64) -> String {
+        self.units.map_or_else(
+            || percent(normalized),
+            |range| value_text(&self.name, range, normalized),
+        )
+    }
+}
+
+pub fn percent(normalized: f64) -> String {
+    format!("{} %", (normalized * 100.0).round_ties_even())
+}
+
+/// A built-in effect's value in the units its name tells, as Nota ControlParams.cs 146-175.
+pub fn value_text(name: &str, [min, max]: [f64; 2], normalized: f64) -> String {
+    let name = name.to_lowercase();
+    let value = min + normalized * (max - min);
+    let unit = min >= 0.0 && max <= 1.0001;
+    // .NET rounds half away from zero here, `format!` to even.
+    let tenths = |value: f64| (value * 10.0).round() / 10.0;
+    if ["cutoff", "freq", "hp", "lp"]
+        .iter()
+        .any(|word| name.contains(word))
+        || name.ends_with(" hz")
+    {
+        // A frequency from 0 to 1 is Auto Filter's sweep.
+        let hz = if unit {
+            30.0 * 600_f64.powf(normalized)
+        } else {
+            value
+        };
+        return if hz >= 1000.0 {
+            format!("{:.1} kHz", tenths(hz / 1000.0))
+        } else {
+            format!("{} Hz", hz.round_ties_even())
+        };
+    }
+    if name.contains("db") || (name.contains("gain") && !unit) {
+        format!("{:.1} dB", tenths(value))
+    } else if unit {
+        percent(normalized)
+    } else if max - min >= 20.0 && (value - value.round_ties_even()).abs() < 1e-3 {
+        format!("{}", value.round_ties_even())
+    } else {
+        format!("{:.2}", (value * 100.0).round() / 100.0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -214,10 +290,13 @@ pub enum DisplayDevice {
     Midi(&'static str),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DisplayProfile {
     pub kind: DisplayDevice,
-    pub authored_pages: usize,
+    /// The picture of each page, by the number of the page that it was drawn for.
+    pub pictures: Vec<Option<usize>>,
+    /// Parameters on no page, which a picture can still show.
+    pub unpaged: Vec<ControlKnob>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +325,14 @@ impl Catalog {
         self.tracks
             .iter()
             .find(|controls| Some(controls.track) == track)
+    }
+
+    fn offers(&self, binding: &ControlBinding) -> bool {
+        self.tracks.iter().any(|track| {
+            let pages = track.devices.iter().flat_map(|device| &device.pages);
+            let pair = track.xy.iter().flat_map(|(_, pair)| pair);
+            (pages.flat_map(|page| &page.knobs).chain(pair)).any(|knob| knob.binding == *binding)
+        })
     }
 }
 
@@ -333,16 +420,29 @@ impl Cursor {
         }
     }
 
-    pub(crate) fn macros(self, tracks: &Catalog, track: Option<TrackId>, paged: bool) -> Value {
+    pub(crate) fn macros(
+        self,
+        tracks: &Catalog,
+        track: Option<TrackId>,
+        paged: bool,
+        held: &Held,
+    ) -> Value {
         let Some(controls) = tracks.on_track(track) else {
             return json!({"t":"mac","id":track.map_or(json!(0), |id| json!(id)),"di":0,"devs":[],"pg":0,"pgs":[],"k":[]});
         };
         let current = self.valid(controls);
         let page = current.page(controls);
-        let knobs: Vec<_> = page.map_or_else(Vec::new, |page| (0..8).map(|i| {
-            let Some(knob) = page.knob(i) else { return json!({"map":null}) };
-            json!({"n":knob.name,"v":rounded(knob.normalized),"txt":knob.text,"a":knob.automated,"map":null})
-        }).collect());
+        let knobs: Vec<_> = page.map_or_else(Vec::new, |page| {
+            (0..8)
+                .map(|i| {
+                    let Some(knob) = page.knob(i) else {
+                        return json!({"map":null});
+                    };
+                    let (value, text) = held.reading(knob);
+                    json!({"n":knob.name,"v":value,"txt":text,"a":knob.automated,"map":null})
+                })
+                .collect()
+        });
         let devices: Vec<_> = if paged {
             controls
                 .devices
@@ -405,14 +505,7 @@ impl Cursor {
             let page = device.pages.get(current.page)?;
             let readback = tracks.readbacks.get(&device.device);
             let picture = tracks.displays.get(&device.device).and_then(|profile| {
-                display::Picture::for_device(
-                    profile.kind,
-                    device,
-                    current.page,
-                    profile.authored_pages,
-                    readback,
-                    track_level,
-                )
+                display::Picture::for_device(profile, device, current.page, readback, track_level)
             });
             let overlay =
                 gesture.and_then(|gesture| gesture.overlay(tracks.stamp?, controls.track, page));
@@ -441,14 +534,36 @@ impl Cursor {
     }
 }
 
-pub(crate) fn xy(tracks: &Catalog, track: Option<TrackId>) -> Value {
+/// The values under every finger, which the project takes on release. Nota's own phones see them
+/// at once, since there each step is written (RemoteHub.Apply.cs 160-230).
+#[derive(Default)]
+pub(crate) struct Held(Vec<(ControlBinding, f64)>);
+
+impl Held {
+    pub(crate) fn new(moves: Vec<PhoneMove>) -> Self {
+        let own = |step: PhoneMove| Some((step.default?, step.value));
+        Self(moves.into_iter().filter_map(own).collect())
+    }
+
+    fn reading(&self, knob: &ControlKnob) -> (f64, String) {
+        let held = self.0.iter().rev();
+        let mut held = held.filter(|(binding, _)| *binding == knob.binding);
+        held.next().map_or_else(
+            || (rounded(knob.normalized), knob.text.clone()),
+            |&(_, value)| (rounded(value), knob.text_at(value)),
+        )
+    }
+}
+
+pub(crate) fn xy(tracks: &Catalog, track: Option<TrackId>, held: &Held) -> Value {
     let pair = tracks.on_track(track).and_then(|track| track.xy.as_ref());
     let axis = |index: usize| {
         let Some((device, knobs)) = pair else {
             return json!({"map":null,"tilt":null});
         };
         let knob = &knobs[index];
-        json!({"n":knob.name,"d":device,"v":rounded(knob.normalized),"txt":knob.text,"map":null,"tilt":null})
+        let (value, text) = held.reading(knob);
+        json!({"n":knob.name,"d":device,"v":value,"txt":text,"map":null,"tilt":null})
     };
     json!({"t":"xy","id":track,"ok":pair.is_some(),"auto":false,"x":axis(0),"y":axis(1)})
 }
@@ -463,8 +578,10 @@ pub(crate) enum GestureKind {
     Xy { axis: u8, tilt: bool },
 }
 
+/// A finger on a control. It keeps the parameters it started on through edits elsewhere, as Nota
+/// RemoteHub.Apply.cs 175-196 does.
 pub(crate) struct Gesture {
-    stamp: Stamp,
+    generation: u64,
     track: TrackId,
     kind: GestureKind,
     bindings: [Option<ControlBinding>; 2],
@@ -480,7 +597,7 @@ impl Gesture {
         live: [f64; 2],
     ) -> Self {
         Self {
-            stamp,
+            generation: stamp.generation,
             track,
             kind,
             bindings,
@@ -488,25 +605,30 @@ impl Gesture {
         }
     }
 
+    /// Whether this is the same touch, and the project still has what it holds.
     pub(crate) fn update(
         &mut self,
         stamp: Stamp,
-        track: TrackId,
-        kind: GestureKind,
-        bindings: &[Option<ControlBinding>; 2],
+        controls: &Catalog,
+        (track, kind): (TrackId, GestureKind),
         live: [f64; 2],
     ) -> bool {
-        let valid =
-            (self.stamp, self.track, self.kind, &self.bindings) == (stamp, track, kind, bindings);
-        if valid {
+        let same = (self.track, self.kind) == (track, kind) && self.available(stamp, controls);
+        if same {
             self.live = live;
         }
-        valid
+        same
     }
 
-    /// What the finger holds now, at the project revision it started on.
+    pub(crate) fn available(&self, stamp: Stamp, controls: &Catalog) -> bool {
+        // A revision made in this very tick has no catalog yet. The session refuses a lost device.
+        let offered = |binding| controls.stamp != Some(stamp) || controls.offers(binding);
+        self.generation == stamp.generation && self.bindings.iter().flatten().all(offered)
+    }
+
+    /// What the finger holds now.
     pub(crate) fn moves(&self, stamp: Stamp, phone: &PhoneControls) -> Vec<PhoneMove> {
-        if self.stamp != stamp {
+        if self.generation != stamp.generation {
             return Vec::new();
         }
         phone.moves(self.track, self.kind, self.bindings.clone(), self.live)
@@ -517,33 +639,27 @@ impl Gesture {
             return None;
         };
         let knob = page.knobs.get(usize::from(index))?;
-        (self.stamp == stamp
+        (self.generation == stamp.generation
             && self.track == track
             && self.bindings[0].as_ref() == Some(&knob.binding))
-        .then(|| format!("{} {:.0}%", knob.name, self.live[0].clamp(0.0, 1.0) * 100.0))
+        .then(|| {
+            format!(
+                "{} {}",
+                knob.name,
+                knob.text_at(self.live[0].clamp(0.0, 1.0))
+            )
+        })
     }
 
-    pub(crate) fn finish(
-        self,
-        session: &mut ProjectSession,
-        track: TrackId,
-        kind: GestureKind,
-        bindings: &[Option<ControlBinding>; 2],
-        values: [f64; 2],
-    ) {
-        if self.stamp == session.stamp()
-            && self.track == track
-            && self.kind == kind
-            && &self.bindings == bindings
-        {
-            let changes: Vec<_> = self
-                .bindings
-                .into_iter()
-                .zip(values)
-                .filter_map(|(binding, value)| binding?.command(value))
-                .collect();
-            let _ = session.apply(self.stamp, &changes);
-        }
+    /// The project edits of the finished move.
+    pub(crate) fn finish(self) -> Vec<Command> {
+        let ends = self.bindings.into_iter().zip(self.live);
+        ends.filter_map(|(binding, value)| binding?.command(value))
+            .collect()
+    }
+
+    pub(crate) fn bindings(&self) -> [Option<ControlBinding>; 2] {
+        self.bindings.clone()
     }
 }
 
@@ -552,11 +668,13 @@ mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use ndms_project::ProjectDocument;
+    use ndms_session::ProjectSession;
 
     fn profile(kind: DisplayDevice, authored_pages: usize) -> DisplayProfile {
         DisplayProfile {
             kind,
-            authored_pages,
+            pictures: (0..authored_pages).map(Some).collect(),
+            unpaged: vec![],
         }
     }
 
@@ -598,6 +716,7 @@ mod tests {
                 name: name.into(),
                 normalized: 0.5,
                 text: String::new(),
+                units: None,
                 automated: true,
                 binding: ControlBinding::DeviceParameter {
                     device,
@@ -639,23 +758,31 @@ mod tests {
         let mut held = Gesture::new(stamp, track, kind, bindings(&controls), [0.5, 0.0]);
         controls.devices[0].pages.swap(0, 1);
         let current = bindings(&controls);
+        let catalog = Catalog {
+            stamp: Some(stamp),
+            tracks: vec![controls.clone()],
+            ..Catalog::default()
+        };
         assert!(
             held.overlay(stamp, track, &controls.devices[0].pages[0])
                 .is_none()
         );
-        held.update(stamp, track, kind, &current, [0.75, 0.0]);
         let before = session.document().manifest().clone();
-        held.finish(&mut session, track, kind, &current, [0.75, 0.0]);
-        assert_eq!(*session.document().manifest(), before);
-        assert!(!session.can_undo());
+        // Nota RemoteHub.Apply.cs 175-183: the touch keeps the parameter it started on.
+        assert!(held.update(stamp, &catalog, (track, kind), [0.75, 0.0]));
+        assert!(matches!(
+            held.finish()[..],
+            [Command::SetDeviceParameter { index: 2, .. }]
+        ));
+        let mut lost = Gesture::new(stamp, track, kind, current.clone(), [0.5, 0.0]);
+        let emptied = Catalog {
+            stamp: Some(stamp),
+            ..Catalog::default()
+        };
+        assert!(!lost.update(stamp, &emptied, (track, kind), [0.75, 0.0]));
 
-        Gesture::new(stamp, track, kind, current.clone(), [0.5, 0.0]).finish(
-            &mut session,
-            track,
-            kind,
-            &current,
-            [0.75, 0.0],
-        );
+        let held = Gesture::new(stamp, track, kind, current, [0.75, 0.0]);
+        session.apply(stamp, &held.finish()).unwrap();
         let params = &session.document().manifest()["tracks"][0]["devices"][0]["params"];
         assert_eq!(params[2], 100.0);
         assert_eq!(params[3], 15.0);
@@ -680,6 +807,7 @@ mod tests {
             name: name.into(),
             normalized,
             text: String::new(),
+            units: None,
             automated: false,
             binding: ControlBinding::DeviceParameter {
                 device,
@@ -775,6 +903,7 @@ mod tests {
             name: name.into(),
             normalized,
             text: format!("{:.0}%", normalized * 100.0),
+            units: None,
             automated: false,
             binding: ControlBinding::DeviceParameter {
                 device: id,
@@ -874,7 +1003,7 @@ mod tests {
             stamp,
             track,
             GestureKind::Macro(0),
-            [Some(binding.clone()), None],
+            [Some(binding), None],
             [0.55, 0.0],
         );
         let turning = |gesture: &Gesture| {
@@ -887,13 +1016,7 @@ mod tests {
         let first = turning(&gesture);
         assert_eq!(&first[..128], &[13; 128]);
         assert_eq!(&first[8 * 128..], &changed[8 * 128..]);
-        gesture.update(
-            stamp,
-            track,
-            GestureKind::Macro(0),
-            &[Some(binding), None],
-            [0.89, 0.0],
-        );
+        assert!(gesture.update(stamp, &catalog, (track, GestureKind::Macro(0)), [0.89, 0.0]));
         assert_ne!(&first[..7 * 128], &turning(&gesture)[..7 * 128]);
         let other_page = Cursor { device: 0, page: 1 }.display(
             &catalog,

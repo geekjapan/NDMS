@@ -202,7 +202,7 @@ pub(crate) fn node_id(session: &ProjectSession, track: TrackId) -> Option<NodeId
 }
 
 /// The playing insert of a track or the Master.
-pub(crate) fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<EffectId> {
+pub(super) fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<EffectId> {
     let (node, slot) = if let Some((track, slot)) = session.audio_device_slot(device) {
         (NodeId::Track(track), slot)
     } else {
@@ -217,17 +217,39 @@ pub(crate) fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<Ef
     })
 }
 
+/// A device's place on its track: its stage and its slot in that stage.
+fn stage_slot(session: &ProjectSession, device: DeviceId) -> Option<(TrackId, DeviceKind, usize)> {
+    let (track, stage, _) = session.song_midi_device(device)?;
+    let slot = (0..)
+        .map_while(|slot| session.device_id(track, stage, slot))
+        .position(|id| id == device)?;
+    Some((track, stage, slot))
+}
+
+/// Where the parameters of a built-in device on a track or the Master are heard while one is held.
+pub(crate) fn device_target(session: &ProjectSession, device: DeviceId) -> Option<EffectTarget> {
+    if let Some(id) = insert_id(session, device) {
+        return Some(EffectTarget::Insert(id));
+    }
+    let (track, stage, slot) = stage_slot(session, device)?;
+    let track = session.track_index(track)?;
+    match stage {
+        DeviceKind::Instrument => Some(EffectTarget::Instrument { track }),
+        DeviceKind::Midi => Some(EffectTarget::Midi { track, slot }),
+        DeviceKind::Audio => None,
+    }
+}
+
 /// Where the macros of a rack on a track or the Master are heard while one is held.
 pub(crate) fn rack_macros(session: &ProjectSession, rack: DeviceId) -> Option<EffectTarget> {
     let (node, address) = if let Some(id) = insert_id(session, rack) {
         (id.node, RackAddress::Audio(id.slot?))
     } else {
-        let (track, stage, _) = session.song_midi_device(rack)?;
+        let (track, stage, slot) = stage_slot(session, rack)?;
         let address = if stage == DeviceKind::Instrument {
             RackAddress::Instrument
         } else {
-            let mut devices = (0..).map_while(|slot| session.device_id(track, stage, slot));
-            RackAddress::Midi(devices.position(|id| id == rack)?)
+            RackAddress::Midi(slot)
         };
         (node_id(session, track)?, address)
     };

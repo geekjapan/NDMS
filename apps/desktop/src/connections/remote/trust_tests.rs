@@ -19,8 +19,9 @@ use super::{
 };
 use crate::{Desktop, Transition, theme::ColorMode};
 
-/// A phone's WebSocket. Text frames only, which is all the client sends.
-pub(super) struct Phone(TcpStream);
+/// A phone's WebSocket. Text frames only, which is all the client sends. The host drops a phone
+/// that is silent for 5 seconds, so it pings as the client does, once it is paired.
+pub(super) struct Phone(TcpStream, Option<std::time::Instant>);
 
 impl Phone {
     fn open(address: SocketAddr) -> Self {
@@ -39,7 +40,17 @@ impl Phone {
             head.push(byte[0]);
         }
         assert!(head.starts_with(b"HTTP/1.1 101"));
-        Self(stream)
+        Self(stream, None)
+    }
+
+    fn stay(&mut self) {
+        if self
+            .1
+            .is_some_and(|last| last.elapsed() > std::time::Duration::from_secs(1))
+        {
+            self.send(json!({"t":"ping","c":1}));
+            self.1 = Some(std::time::Instant::now());
+        }
     }
 
     pub(super) fn send(&mut self, packet: Value) {
@@ -53,6 +64,7 @@ impl Phone {
     }
 
     pub(super) fn receive(&mut self) -> Value {
+        self.stay();
         loop {
             let mut head = [0; 2];
             self.0.read_exact(&mut head).unwrap();
@@ -93,6 +105,7 @@ impl Phone {
         loop {
             let packet = self.receive();
             if packet["t"] == "welcome" || packet["t"] == "denied" {
+                self.1 = (packet["t"] == "welcome").then(std::time::Instant::now);
                 return packet;
             }
         }
@@ -764,8 +777,8 @@ fn f0772_the_connect_panel_shows_each_phones_link_screen_and_track() {
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 ))]
-/// The peak of the last quarter of 8192 fresh frames at the master.
-fn loudest(fixture: &Fixture, app: &mut Desktop) -> f32 {
+/// The last quarter of 8192 fresh frames at the master.
+fn heard(fixture: &Fixture, app: &mut Desktop) -> Vec<f32> {
     let session = &app.workspace.as_ref().unwrap().session;
     let mut capture = app.playback.capture_test_master(session);
     let mut frames = [[0.0; 2]; 8192];
@@ -777,10 +790,49 @@ fn loudest(fixture: &Fixture, app: &mut Desktop) -> f32 {
     }
     capture.seal();
     assert_eq!(capture.read(&mut frames), frames.len());
-    frames[6144..]
+    frames[6144..].iter().flatten().copied().collect()
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+fn loudest(fixture: &Fixture, app: &mut Desktop) -> f32 {
+    let frames = heard(fixture, app);
+    frames
         .iter()
-        .flatten()
-        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        .fold(0.0, |peak, sample| peak.max(sample.abs()))
+}
+
+/// The master's highest level over the next frames. A bus capture hears only a playing song.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+fn level(fixture: &Fixture, app: &mut Desktop, phone: &mut Phone) -> f32 {
+    (0..60).fold(0.0, |level, _| {
+        phone.stay();
+        fixture.frame(app, None);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let (_, [left, right]) = app.playback.remote_meters(session);
+        left.max(right).max(level)
+    })
+}
+
+/// The energy of the sample-to-sample change over the energy, which rises with the treble.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+fn brightness(fixture: &Fixture, app: &mut Desktop) -> f32 {
+    let frames = heard(fixture, app);
+    let energy: f32 = frames.iter().map(|x| x * x).sum();
+    let change: f32 = frames.windows(3).map(|w| (w[2] - w[0]).powi(2)).sum();
+    change / energy.max(f32::MIN_POSITIVE)
 }
 
 /// Nota RemoteHub.Apply.cs 369: the XY pad moves the sound under the finger, and one release is
@@ -1024,4 +1076,150 @@ fn f0808_a_held_rack_macro_is_heard_before_its_release() {
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
     }
+}
+
+/// Nota RemoteHub.Apply.cs 196-230 and ControlParams.cs 97-127: a knob of a track's own instrument
+/// or MIDI effect sounds at every phase of its move, over a playing and over a stopped song.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0808_a_held_instrument_or_midi_effect_knob_is_heard_before_its_release() {
+    // Synth gain on its second page, and the highest velocity that MIDI Velocity lets through.
+    let synth = (1, 6, "gain");
+    let velocity = (0, 3, "Out High");
+    for (midi, playing, (page, knob, name)) in [
+        (json!([]), true, synth),
+        (json!([]), false, synth),
+        (json!([{"kind":4}]), true, velocity),
+    ] {
+        let notes: Vec<_> = (0..1600)
+            .map(|i| json!({"pitch":72,"start":f64::from(i)*0.25,"length":0.25,"velocity":0.75}))
+            .collect();
+        let fixture = Fixture::new();
+        fixture.write_project(&json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":1,"name":"Tone","instrument":{"kind":0},"midiEffects":midi,
+                "midiClips":[{"startBeat":0,"lengthBeats":400,"notes":notes}]}]
+        }));
+        let mut app = fixture.launch_with_state(None);
+        app.remote.listen.port.clear();
+        fixture.click(&mut app, REMOTE, "Start on this computer");
+        let (mut phone, id, _) = pair(&mut app);
+        app.remote
+            .handle(Intent::Access(id, Access::Control))
+            .unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        app.playback
+            .prepare_test_output(&fixture.ctx, session, playing.then_some(4.0))
+            .unwrap();
+        fixture.until(&mut app, "the silent output", |app| {
+            app.playback.playing == playing
+                && app.playback.has_graph()
+                && !app.playback.connecting_output()
+        });
+        phone.send(json!({"t":"sub","s":"Macros"}));
+        phone.send(json!({"t":"nav","s":"pageAt","i":page}));
+        let shown = (0..200).any(|_| {
+            fixture.frame(&mut app, None);
+            let packet = phone.receive();
+            packet["t"] == "mac" && packet["k"][knob]["n"] == name
+        });
+        assert!(shown, "{name}: Macros shows the knob");
+        if !playing {
+            phone.send(json!({"t":"on","p":72,"v":0.75}));
+        }
+        level(&fixture, &mut app, &mut phone);
+        let open = level(&fixture, &mut app, &mut phone);
+        assert!(open > 1e-3, "{name}: {open}");
+
+        phone.send(json!({"t":"mac","i":knob,"v":0.9,"ph":1}));
+        phone.send(json!({"t":"mac","i":knob,"v":0.0,"ph":0}));
+        fixture.until(&mut app, "the held move", |app| {
+            let stamp = app.workspace.as_ref().unwrap().session.stamp();
+            let held = app.remote.held_moves(stamp);
+            held.first().is_some_and(|held| held.value == 0.0)
+        });
+        // The notes that started before the move still have to end.
+        level(&fixture, &mut app, &mut phone);
+        let closed = level(&fixture, &mut app, &mut phone);
+        assert!(
+            closed < open * 0.2,
+            "{name}, playing {playing}: {open} -> {closed}"
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+
+        phone.send(json!({"t":"mac","i":knob,"v":0.0,"ph":2}));
+        fixture.until(&mut app, "the committed move", Desktop::dirty);
+        app.dispatch(crate::Action::Undo, &fixture.ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}
+
+/// Nota RemoteHub.Apply.cs 369-400 and RemoteParams.cs 21-60: the XY pad of a Flux track moves its
+/// vector under the finger.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0772_a_held_flux_vector_is_heard_before_its_release() {
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({
+        "formatVersion":39,"transport":{"bpm":120},
+        "tracks":[{"type":1,"name":"Tone","instrument":{"kind":11},
+            "midiClips":[{"startBeat":0,"lengthBeats":400,"notes":[
+                {"pitch":60,"start":0,"length":400,"velocity":0.75}]}]}]
+    }));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, id, _) = pair(&mut app);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    app.playback
+        .prepare_test_output(&fixture.ctx, session, Some(4.0))
+        .unwrap();
+    fixture.until(&mut app, "the silent output", |app| app.playback.playing);
+    phone.send(json!({"t":"sub","s":"XY"}));
+    let mut corners = Vec::new();
+    for (x, y, phase) in [(0.0, 0.0, 1), (1.0, 1.0, 0), (0.0, 0.0, 0)] {
+        phone.send(json!({"t":"xy","v":x,"v2":y,"ph":phase}));
+        fixture.until(&mut app, "the held move", |app| {
+            let stamp = app.workspace.as_ref().unwrap().session.stamp();
+            let held = app.remote.held_moves(stamp);
+            held.len() == 2 && held[0].value == x && held[1].value == y
+        });
+        for _ in 0..4 {
+            heard(&fixture, &mut app);
+        }
+        corners.push(brightness(&fixture, &mut app));
+    }
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    phone.send(json!({"t":"xy","v":0.0,"v2":0.0,"ph":2}));
+    fixture.until(&mut app, "the committed move", Desktop::dirty);
+    app.dispatch(crate::Action::Undo, &fixture.ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    let [low, high, again] = corners[..] else {
+        unreachable!()
+    };
+    assert!(high / low > 1.5 || low / high > 1.5, "{corners:?}");
+    assert!(
+        (again / low).ln().abs() < (high / low).ln().abs() * 0.5,
+        "{corners:?}"
+    );
 }

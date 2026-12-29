@@ -263,7 +263,7 @@ fn f2195_every_stop_surface_lands_the_same_take_and_keeps_earlier_history() {
                 std::mem::swap(&mut app.midi_monitor, &mut surface.midi_monitor);
                 poll_hardware_for_test(&mut app, &ctx, &[[0x90, 93, 127], [0x90, 93, 0]], false);
             }
-            "remote" => app.remote_event(&ctx, ndms_remote::HostAction::Stop),
+            "remote" => app.remote_event(&ctx, 1, ndms_remote::HostAction::Stop),
             _ => {
                 let reply = reviewed(&mut app, &ctx, "stop", "Approve stop");
                 assert!(result(&reply).is_null());

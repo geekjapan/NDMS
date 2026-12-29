@@ -12,8 +12,10 @@ use std::{
 };
 
 use ndms_project::ProjectDocument;
-use ndms_remote::{Access, HostAction, HostCapabilities, PrivateNetwork, RemoteEvent, RemoteHub};
-use ndms_session::{DeviceId, ProjectSession};
+use ndms_remote::{
+    Access, Busy, HostAction, HostCapabilities, PrivateNetwork, RemoteEvent, RemoteHub,
+};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession};
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
@@ -415,7 +417,7 @@ fn two_phones_see_live_faders_until_release_timeout_or_revocation() {
 }
 
 #[test]
-fn f0772_take_accepts_timestamped_performance_and_never_replays_blocked_edits() {
+fn f0772_a_busy_host_hears_timestamped_performance_and_makes_every_edit_itself() {
     let bundle = Bundle::new();
     let mut session = ProjectSession::new(bundle.open());
     let track = session.track_id(0).unwrap();
@@ -439,7 +441,7 @@ fn f0772_take_accepts_timestamped_performance_and_never_replays_blocked_edits() 
         notes: true,
         cc: true,
         expression: true,
-        performance_only: true,
+        busy: Some(Busy { refusal: None }),
         ..Default::default()
     };
     hub.set_host_capabilities(caps);
@@ -452,6 +454,16 @@ fn f0772_take_accepts_timestamped_performance_and_never_replays_blocked_edits() 
     let mut events = Vec::new();
     hub.tick(&mut session, &mut transport, |event| events.push(event));
     assert!(hub.mix_previews().is_empty());
+    // Nota RemoteHub.Apply.cs 97-117 takes a fader and a tempo during a take as well.
+    let edit = |event: RemoteEvent| match event.action {
+        HostAction::Edit { commands } => commands,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        edit(events.remove(0)),
+        [Command::SetVolume { track, value: 0.2 }]
+    );
+    assert_eq!(edit(events.remove(4)), [Command::SetTempo { bpm: 100.0 }]);
     assert_eq!(events.len(), 4);
     assert!(
         events
@@ -472,7 +484,13 @@ fn f0772_take_accepts_timestamped_performance_and_never_replays_blocked_edits() 
     ));
     a.send(json!({"t":"mute","id":track,"on":true}));
     a.received();
-    caps.performance_only = false;
+    let mut events = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert_eq!(
+        edit(events.remove(0)),
+        [Command::SetMute { track, value: true }]
+    );
+    caps.busy = None;
     hub.set_host_capabilities(caps);
     hub.tick(&mut session, &mut transport, |_| {
         panic!("unexpected operation")
@@ -1231,7 +1249,7 @@ fn remote_transport_uses_project_meter_and_hand_tempo_takeover() {
 
 #[test]
 fn pinned_drum_pads_and_mpe_follow_native_instruments_and_rack_edits() {
-    use ndms_session::{Command, DeviceKind, RackEdit};
+    use ndms_session::RackEdit;
 
     let document = ProjectDocument::new()
         .with_manifest(json!({
@@ -1380,6 +1398,7 @@ fn controls_for(session: &ProjectSession) -> Vec<ndms_remote::TrackControls> {
             name: name.into(),
             normalized: current,
             text: format!("{:.0}%", current * 100.0),
+            units: None,
             automated: false,
             binding: ControlBinding::DeviceParameter {
                 device,
@@ -1806,6 +1825,16 @@ fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees(
                 HostAction::Stop => "stop",
                 HostAction::Record { on: true } => "record",
                 HostAction::Record { on: false } => "end",
+                HostAction::Play => "play",
+                HostAction::Seek { beat: 8.0 } => "seek",
+                HostAction::Undo => "undo",
+                HostAction::Scene { scene: 0 } => "scene",
+                HostAction::Edit { commands } => match commands[..] {
+                    [Command::SetTempo { bpm: 90.0 }] => "tempo",
+                    [Command::SetLoop { enabled: true, .. }] => "loop",
+                    [Command::SetVolume { value: 0.2, .. }] => "volume",
+                    _ => panic!("{commands:?}"),
+                },
                 other => panic!("{other:?}"),
             });
         });
@@ -1816,9 +1845,11 @@ fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees(
     // During a take. Nota RemoteHub.Apply.cs 98-99 lets a phone stop it.
     let mut capabilities = HostCapabilities {
         notes: true,
-        performance_only: true,
+        busy: Some(Busy { refusal: None }),
         record_on: true,
         recording: true,
+        scenes: true,
+        transport_loop: true,
         ..Default::default()
     };
     hub.set_host_capabilities(capabilities);
@@ -1835,7 +1866,14 @@ fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees(
         controller.send(edit);
     }
     controller.received();
-    assert!(heard(&mut hub, &mut session).is_empty());
+    // Nota RemoteHub.Apply.cs 97-216 has no take to ask. Here the host decides on each of these.
+    assert_eq!(
+        heard(&mut hub, &mut session),
+        [
+            "play", "record", "seek", "tempo", "loop", "undo", "volume", "scene"
+        ]
+    );
+    assert_eq!(session.stamp(), before);
     // MainWindow.Remote.cs 242 reports the button, also while the song stands still.
     controller.until(|p| p["t"] == "tp" && p["rec"] == true && p["play"] == false);
     for (end, action) in [
@@ -1852,7 +1890,7 @@ fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees(
 
     // Outside a take. The phone also learns whether to count in.
     for allowed in [false, true] {
-        capabilities.performance_only = false;
+        capabilities.busy = None;
         capabilities.record_on = false;
         capabilities.recording = allowed;
         hub.set_host_capabilities(capabilities);
@@ -2154,7 +2192,6 @@ fn mapped_articulation_edits_only_the_owner_selection_and_is_one_undo() {
 
 #[test]
 fn queued_articulation_requires_the_same_live_owner_selection_and_permission() {
-    use ndms_session::Command;
     let mut session = articulation_project();
     let original = session.document().manifest()["tracks"].clone();
     let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
@@ -2243,7 +2280,9 @@ fn f0772_two_controllers_stream_all_phases_only_while_permitted() {
     hub.set_host_capabilities(HostCapabilities {
         macros: true,
         xy: true,
-        performance_only: true,
+        busy: Some(Busy {
+            refusal: Some("Finish the take."),
+        }),
         ..Default::default()
     });
     let mut a = Socket::open(addr);
@@ -2497,6 +2536,7 @@ fn hosted_controls(session: &ProjectSession) -> (Vec<ndms_remote::TrackControls>
         name: format!("Band {parameter}"),
         normalized,
         text: "-6.0 dB".into(),
+        units: None,
         automated: false,
         binding: ControlBinding::HostedParameter {
             device: ids[1],
@@ -2633,4 +2673,227 @@ fn f0808_plug_ins_are_listed_navigated_and_turned_as_they_move() {
     );
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
+}
+
+/// Nota RemoteHub.Apply.cs 175-196: a touch keeps its parameter while its device stays. Another
+/// phone's edit, even in the same tick, does not end it.
+#[test]
+fn f0772_a_held_control_outlives_edits_elsewhere() {
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        xy: true,
+        ..Default::default()
+    });
+    present_controls(&hub, &session);
+    let mut pad = Socket::open(addr);
+    let mut knob = Socket::open(addr);
+    let mut mixer = Socket::open(addr);
+    for phone in [&mut pad, &mut knob, &mut mixer] {
+        let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
+        assert!(hub.set_access(&id, Access::Control));
+    }
+    pad.send(json!({"t":"sub","s":"XY"}));
+    knob.send(json!({"t":"sub","s":"Macros","i":0}));
+    pad.received();
+    knob.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let before = session.document().manifest().clone();
+
+    pad.send(json!({"t":"xy","v":0.6,"v2":0.6,"ph":1}));
+    knob.send(json!({"t":"mac","i":0,"v":0.1,"ph":1}));
+    pad.received();
+    knob.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    // One release elsewhere arrives in front of a move in the same tick, one in its own.
+    for volume in [0.5, 0.25] {
+        mixer.send(json!({"t":"vol","id":track,"v":volume,"ph":2}));
+        mixer.received();
+        pad.send(json!({"t":"xy","v":0.7,"v2":0.8,"ph":0}));
+        knob.send(json!({"t":"mac","i":0,"v":0.2,"ph":0}));
+        pad.received();
+        knob.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        present_controls(&hub, &session);
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    let mixed = session.document().manifest().clone();
+    assert_eq!(mixed["tracks"][0]["volume"], 0.25);
+
+    pad.send(json!({"t":"xy","v":0.7,"v2":0.8,"ph":2}));
+    pad.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(*filter_params(&session), json!([0.7, 0.8]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(*session.document().manifest(), mixed);
+    // The same tick can also carry the edit that a release follows.
+    present_controls(&hub, &session);
+    mixer.send(json!({"t":"vol","id":track,"v":1.0,"ph":2}));
+    mixer.received();
+    knob.send(json!({"t":"mac","i":0,"v":0.2,"ph":2}));
+    knob.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session)[0], 0.2);
+    for _ in 0..4 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(*session.document().manifest(), before);
+
+    // The device goes away under the finger.
+    present_controls(&hub, &session);
+    hub.tick(&mut session, &mut transport, |_| {});
+    pad.send(json!({"t":"xy","v":0.6,"v2":0.6,"ph":1}));
+    pad.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::RemoveDevice { device }])
+        .unwrap();
+    hub.set_controls(session.stamp(), Default::default());
+    hub.tick(&mut session, &mut transport, |_| {});
+    let gone = session.stamp();
+    pad.send(json!({"t":"xy","v":0.1,"v2":0.1,"ph":2}));
+    pad.received();
+    hub.tick(&mut session, &mut transport, |event| panic!("{event:?}"));
+    assert_eq!(session.stamp(), gone);
+}
+
+/// A phone that moves what a busy host cannot take hears the reason at once, and only once.
+#[test]
+fn f0772_a_busy_host_tells_the_phone_why_a_control_does_not_move() {
+    use ndms_remote::PhoneControls;
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut capabilities = HostCapabilities {
+        macros: true,
+        xy: true,
+        ..Default::default()
+    };
+    hub.set_host_capabilities(capabilities);
+    present_controls(&hub, &session);
+    hub.set_phone_controls(PhoneControls::default());
+    let mut phone = Socket::open(addr);
+    let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
+    assert!(hub.set_access(&id, Access::Control));
+    phone.send(json!({"t":"sub","s":"XY"}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    capabilities.busy = Some(Busy {
+        refusal: Some("Finish the take."),
+    });
+    hub.set_host_capabilities(capabilities);
+    let before = session.stamp();
+    for control in [
+        json!({"t":"vol","id":track,"v":0.5}),
+        json!({"t":"xy","v":0.5,"v2":0.5}),
+    ] {
+        for phase in [1, 0, 0, 2] {
+            let mut step = control.clone();
+            step["ph"] = json!(phase);
+            phone.send(step);
+        }
+        phone.received();
+        hub.tick(&mut session, &mut transport, |event| panic!("{event:?}"));
+        assert!(hub.mix_previews().is_empty());
+        assert!(hub.held_moves(session.stamp()).is_empty());
+        phone.until(|p| p["t"] == "toast" && p["msg"] == "Finish the take.");
+        // Nothing but the answer to the next question follows.
+        phone.send(json!({"t":"undo"}));
+        phone.received();
+        let mut undo = 0;
+        hub.tick(&mut session, &mut transport, |event| {
+            assert!(matches!(event.action, HostAction::Undo));
+            undo += 1;
+        });
+        assert_eq!(undo, 1);
+        hub.toast(1, "next");
+        let next = phone.until(|p| p["t"] == "toast");
+        assert_eq!(next["msg"], "next");
+    }
+
+    // A take that writes automation hears every step of a fader. Nota RemoteHub.Apply.cs 118-125.
+    hub.set_phone_controls(PhoneControls {
+        writing: true,
+        ..Default::default()
+    });
+    for (phase, value) in [(1, 0.1), (0, 0.2), (2, 0.3)] {
+        phone.send(json!({"t":"pan","id":track,"v":value,"ph":phase}));
+    }
+    phone.received();
+    let mut steps = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| match event.action {
+        HostAction::Edit { commands } => steps.extend(commands),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(
+        steps,
+        [0.1, 0.2, 0.3].map(|value| Command::SetPan { track, value })
+    );
+    assert_eq!(session.stamp(), before);
+}
+
+/// Nota RemoteHub.Apply.cs 114-116.
+#[test]
+fn f0772_the_phone_hears_whether_its_undo_did_anything() {
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
+    assert!(hub.set_access(&id, Access::Control));
+    phone.send(json!({"t":"mute","id":track,"on":true}));
+    for message in ["Undone", "Nothing to undo"] {
+        phone.send(json!({"t":"undo"}));
+        phone.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        assert_eq!(phone.until(|p| p["t"] == "toast")["msg"], message);
+    }
+}
+
+/// Nota RemoteHub.State.cs 372-412: the pads light for the clips and for the other phones.
+#[test]
+fn f0772_clip_notes_light_the_pads_of_the_phones_on_that_track() {
+    let (mut session, mut transport) = presentation_session();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    phone.pair(&hub);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let track = phone.until(|p| p["t"] == "lit")["id"].clone();
+    let own = (0..2)
+        .filter_map(|index| session.track_id(index))
+        .find(|id| json!(id) == track)
+        .unwrap();
+    assert_eq!(hub.shown_tracks().into_iter().collect::<Vec<_>>(), [own]);
+    let notes = |pitches: &[u8]| [(own, pitches.iter().copied().collect())].into();
+    hub.set_clip_notes(session.stamp(), notes(&[60, 67]));
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "lit")["n"], json!([60, 67]));
+    hub.set_clip_notes(session.stamp(), notes(&[]));
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|p| p["t"] == "lit")["n"], json!([]));
+}
+
+/// Nota RemoteHub.cs 125 plays a note where it arrives. The host here hears of it at once.
+#[test]
+fn f0772_a_phones_message_wakes_the_host() {
+    let (mut session, mut transport) = presentation_session();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let (wake, woken) = std::sync::mpsc::channel();
+    hub.set_wake(move || {
+        let _ = wake.send(());
+    });
+    let mut phone = Socket::open(addr);
+    phone.pair(&hub);
+    hub.tick(&mut session, &mut transport, |_| {});
+    while woken.recv_timeout(Duration::from_millis(100)).is_ok() {}
+    phone.send(json!({"t":"on","p":60,"v":0.8}));
+    woken.recv_timeout(Duration::from_secs(5)).unwrap();
 }

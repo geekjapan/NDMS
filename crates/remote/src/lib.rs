@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, watch};
 pub use articulations::{ArticulationPalette, ArticulationSelection};
 pub use controls::{
     ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
-    DisplayReadback, PhoneControls, PhoneMove, TrackControls,
+    DisplayReadback, PhoneControls, PhoneMove, TrackControls, percent, value_text,
 };
 pub use focus::{ControllerFocus, KnobTarget};
 pub use listener_policy::PrivateNetwork;
@@ -79,6 +79,12 @@ pub enum HostAction {
     Stop,
     /// A phone took back the last edit. The session has already changed.
     Undone,
+    /// Take back the last edit if the busy host can.
+    Undo,
+    /// Edits for a host that is busy, or a step of a fader whose automation is being written.
+    Edit {
+        commands: Vec<Command>,
+    },
     Seek {
         beat: f64,
     },
@@ -171,6 +177,9 @@ pub enum HostAction {
     },
 }
 
+pub const UNDONE: &str = "Undone";
+pub const NOTHING_TO_UNDO: &str = "Nothing to undo";
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostCapabilities {
     pub notes: bool,
@@ -180,14 +189,22 @@ pub struct HostCapabilities {
     pub record_on: bool,
     /// Phones with Control may start a take. They may always end one.
     pub recording: bool,
-    /// Keep the take's project revision fixed while accepting live performance.
-    pub performance_only: bool,
+    /// Set while a take or a dialog on the host depends on the project as it is.
+    pub busy: Option<Busy>,
     pub master_volume: bool,
     pub scenes: bool,
     pub macros: bool,
     pub xy: bool,
     pub transport_loop: bool,
     pub metronome: bool,
+}
+
+/// The hub then leaves the project and the transport alone and hands every edit to the host, which
+/// makes it or tells the phone why not.
+#[derive(Clone, Copy, Debug)]
+pub struct Busy {
+    /// Why no control can be moved now. Automation that a phone writes is still taken.
+    pub refusal: Option<&'static str>,
 }
 
 impl HostCapabilities {
@@ -226,6 +243,9 @@ pub struct Client {
 
 struct Core {
     input_clock: Option<fn() -> u64>,
+    /// Asks the host for a tick, so a note does not wait for the next regular one.
+    wake: Option<Box<dyn Fn() + Send>>,
+    clip_notes: Option<(Stamp, BTreeMap<TrackId, BTreeSet<u8>>)>,
     pairing: Pairing,
     connections: BTreeMap<u64, Peer>,
     heard: Option<Instant>,
@@ -297,13 +317,22 @@ impl Fader {
         }
     }
 
-    fn finish(self, session: &mut ProjectSession, value: f64) {
-        let command = match self {
+    fn edit(self, value: f64) -> HostAction {
+        HostAction::Edit {
+            commands: vec![self.command(value)],
+        }
+    }
+
+    fn command(self, value: f64) -> Command {
+        match self {
             Self::Volume(track) => Command::SetVolume { track, value },
             Self::Pan(track) => Command::SetPan { track, value },
             Self::MasterVolume => Command::SetMasterVolume { volume: value },
-        };
-        let _ = session.apply_manual(session.stamp(), &[command]);
+        }
+    }
+
+    fn finish(self, session: &mut ProjectSession, value: f64) {
+        let _ = session.apply_manual(session.stamp(), &[self.command(value)]);
     }
 }
 
@@ -346,6 +375,8 @@ impl RemoteHub {
             name: "NDMS".to_owned(),
             core: Arc::new(Mutex::new(Core {
                 input_clock: None,
+                wake: None,
+                clip_notes: None,
                 pairing: Pairing::new(CODE_TTL),
                 connections: BTreeMap::new(),
                 heard: None,
@@ -635,20 +666,8 @@ impl RemoteHub {
     /// XY and macro moves under fingers that are still down. The project changes on release.
     /// Automation already takes every step of a move, and Learn must not change a value.
     pub fn held_moves(&self, stamp: Stamp) -> Vec<PhoneMove> {
-        let core = lock(&self.core);
-        let Some(phone) = core
-            .phone
-            .as_ref()
-            .filter(|phone| !phone.writing && phone.pending.is_none())
-        else {
-            return Vec::new();
-        };
-        core.connections
-            .values()
-            .filter(|peer| !peer.is_closed())
-            .filter_map(|peer| peer.control_gesture.as_ref())
-            .flat_map(|gesture| gesture.moves(stamp, phone))
-            .collect()
+        let held = lock(&self.core).held_moves(stamp);
+        held.into_iter().map(|(_, step)| step).collect()
     }
 
     /// Tell the phone what the control it just moved in MIDI Learn drives from now on.
@@ -717,6 +736,11 @@ impl RemoteHub {
         } else {
             false
         }
+    }
+
+    /// Call the host from the socket thread whenever a phone has sent something to do.
+    pub fn set_wake(&self, wake: impl Fn() + Send + 'static) {
+        lock(&self.core).wake = Some(Box::new(wake));
     }
 
     pub fn set_input_clock(&self, clock: fn() -> u64) {
@@ -897,7 +921,12 @@ impl RemoteHub {
     }
 
     /// Parameter indices in the order shown on each Macros page, for hardware input and feedback.
-    pub fn parameter_pages(&self, track: TrackId, device: DeviceId) -> Option<Vec<Vec<usize>>> {
+    /// An arranged page can leave a slot empty.
+    pub fn parameter_pages(
+        &self,
+        track: TrackId,
+        device: DeviceId,
+    ) -> Option<Vec<Vec<Option<usize>>>> {
         let core = lock(&self.core);
         let row = core
             .controls
@@ -914,8 +943,8 @@ impl RemoteHub {
                 page.knobs
                     .iter()
                     .map(|knob| match knob.binding {
-                        ControlBinding::DeviceParameter { parameter, .. } => Some(parameter),
-                        _ => None,
+                        ControlBinding::DeviceParameter { parameter, .. } => Some(Some(parameter)),
+                        _ => knob.is_empty().then_some(None),
                     })
                     .collect()
             })
@@ -935,6 +964,18 @@ impl RemoteHub {
                 .display(catalog, Some(track), stamp.generation, None, level)
                 .packet(0),
         )
+    }
+
+    /// The tracks that phones play or look at.
+    pub fn shown_tracks(&self) -> BTreeSet<TrackId> {
+        let core = lock(&self.core);
+        let peers = core.connections.values();
+        peers.filter_map(|peer| peer.selection.track).collect()
+    }
+
+    /// The notes that clips play on these tracks now. Pads and keys light up for them.
+    pub fn set_clip_notes(&self, stamp: Stamp, notes: BTreeMap<TrackId, BTreeSet<u8>>) {
+        lock(&self.core).clip_notes = Some((stamp, notes));
     }
 
     pub fn watched_displays(&self, stamp: Stamp) -> BTreeSet<(TrackId, DeviceId, DisplayDevice)> {
@@ -1035,41 +1076,47 @@ fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
 }
 
 impl Peer {
+    /// `bindings` are what a finger that goes down here takes hold of.
     fn control(
         &mut self,
         session: &mut ProjectSession,
-        phone: Option<&PhoneControls>,
+        host: (Option<&PhoneControls>, Option<Busy>, &controls::Catalog),
         (track, kind): (TrackId, controls::GestureKind),
         phase: u8,
         bindings: [Option<ControlBinding>; 2],
         values: [f64; 2],
     ) -> Option<HostAction> {
+        let (phone, busy, catalog) = host;
         let stamp = session.stamp();
+        let learning = phone.is_some_and(|phone| phone.pending.is_some());
         if phase == 1 {
-            self.control_gesture = Some(controls::Gesture::new(
-                stamp,
-                track,
-                kind,
-                bindings.clone(),
-                values,
-            ));
-        } else if !self
-            .control_gesture
-            .as_mut()?
-            .update(stamp, track, kind, &bindings, values)
-        {
+            self.control_gesture = None;
+            if let Some(reason) = busy.and_then(|busy| busy.refusal)
+                && !learning
+                && !phone.is_some_and(|phone| phone.writing)
+            {
+                self.send(json!({"t":"toast","msg":reason}));
+                return None;
+            }
+            self.control_gesture =
+                Some(controls::Gesture::new(stamp, track, kind, bindings, values));
+        } else if !(self.control_gesture.as_mut()?).update(stamp, catalog, (track, kind), values) {
             self.control_gesture = None;
             return None;
         }
+        let bindings = self.control_gesture.as_ref()?.bindings();
         if phase == 2 {
             let gesture = self.control_gesture.take()?;
             if phone.is_none() {
-                gesture.finish(session, track, kind, &bindings, values);
+                let commands = gesture.finish();
+                if busy.is_some() {
+                    return Some(HostAction::Edit { commands });
+                }
+                let _ = session.apply(stamp, &commands);
                 return None;
             }
         }
         let phone = phone?;
-        let learning = phone.pending.is_some();
         if learning && phase != 1 {
             return None;
         }
@@ -1272,11 +1319,6 @@ impl Core {
                         peer.send(json!({"t":"toast","msg":"This phone may play notes only."}));
                         return true;
                     }
-                    if self.capabilities.performance_only
-                        && !request.action.performance(self.phone.as_ref())
-                    {
-                        return true;
-                    }
                     if self.suspended {
                         if let Action::Sub { s, .. } = &request.action {
                             peer.selection.screen = clean_screen(s);
@@ -1310,6 +1352,22 @@ impl Core {
         true
     }
 
+    fn held_moves(&self, stamp: Stamp) -> Vec<(u64, PhoneMove)> {
+        let phone = self.phone.as_ref();
+        let Some(phone) = phone.filter(|phone| !phone.writing && phone.pending.is_none()) else {
+            return Vec::new();
+        };
+        self.connections
+            .iter()
+            .filter(|(_, peer)| !peer.is_closed())
+            .filter_map(|(&connection, peer)| Some((connection, peer.control_gesture.as_ref()?)))
+            .flat_map(|(connection, gesture)| {
+                let moves = gesture.moves(stamp, phone).into_iter();
+                moves.map(move |step| (connection, step))
+            })
+            .collect()
+    }
+
     fn enqueue(&mut self, connection: u64, generation: u64, action: QueuedAction) -> bool {
         if self.suspended {
             return true;
@@ -1324,6 +1382,9 @@ impl Core {
             revision: self.catalog_revision,
             action,
         });
+        if let Some(wake) = &self.wake {
+            wake();
+        }
         true
     }
 
@@ -1418,6 +1479,7 @@ impl Core {
         }
         let before = session.stamp();
         let now = Instant::now();
+        let host_edits = self.capabilities.busy.is_some() || self.writing();
         for (&connection, peer) in &mut self.connections {
             let closed = peer.is_closed();
             let drain_notes = *peer.closed.borrow() == Some("bye");
@@ -1435,8 +1497,7 @@ impl Core {
                 || !can_edit
                 || selected != peer.selection.track;
             peer.gestures.retain(|&fader, touch| {
-                if self.capabilities.performance_only
-                    || project_changed
+                if project_changed
                     || !can_edit
                     || !fader.available(session, self.capabilities.master_volume)
                 {
@@ -1444,11 +1505,27 @@ impl Core {
                 }
                 let Some(touch) = touch else { return !closed };
                 if closed || touch.until <= now {
-                    fader.finish(session, touch.value);
+                    if host_edits {
+                        events.push(RemoteEvent {
+                            host_time: None,
+                            connection,
+                            generation,
+                            action: fader.edit(touch.value),
+                        });
+                    } else {
+                        fader.finish(session, touch.value);
+                    }
                     return false;
                 }
                 true
             });
+            if peer
+                .control_gesture
+                .as_ref()
+                .is_some_and(|held| !held.available(before, &self.controls))
+            {
+                peer.control_gesture = None;
+            }
             peer.release_pedals(
                 connection,
                 previous_generation,
@@ -1497,11 +1574,8 @@ impl Core {
                 let panic = matches!(queued.action, QueuedAction::Command(Action::Panic));
                 match queued.action {
                     QueuedAction::Command(ref action)
-                        if (self.capabilities.performance_only
-                            && !action.performance(self.phone.as_ref()))
-                            || (closed
-                                && (*peer.closed.borrow() != Some("bye")
-                                    || !action.note_input())) => {}
+                        if closed
+                            && (*peer.closed.borrow() != Some("bye") || !action.note_input()) => {}
                     QueuedAction::Held(held) => {
                         peer.release(connection, &mut events, |pitch, _| held.contains(&pitch))
                     }
@@ -1513,6 +1587,7 @@ impl Core {
                     QueuedAction::Command(action) => {
                         if action.needs_current_layout()
                             && queued.revision != session.stamp().revision
+                            && !(action.continues_touch() && peer.control_gesture.is_some())
                         {
                             peer.control_gesture = None;
                             self.connections.insert(connection, peer);
@@ -1610,6 +1685,21 @@ impl Core {
             .any(|peer| peer.pedals.contains(&key))
     }
 
+    /// A phone writes automation, which takes every step of a move.
+    fn writing(&self) -> bool {
+        self.phone.as_ref().is_some_and(|phone| phone.writing)
+    }
+
+    fn edit(&self, session: &mut ProjectSession, command: Command) -> Option<HostAction> {
+        if self.capabilities.busy.is_some() {
+            return Some(HostAction::Edit {
+                commands: vec![command],
+            });
+        }
+        let _ = session.apply(session.stamp(), &[command]);
+        None
+    }
+
     fn mixer_fader(
         &mut self,
         peer: &mut Peer,
@@ -1617,34 +1707,57 @@ impl Core {
         fader: Fader,
         value: f64,
         phase: u8,
-    ) {
+    ) -> Option<HostAction> {
         if !fader.available(session, self.capabilities.master_volume) {
-            return;
+            return None;
         }
+        let writing = self.writing();
+        // Nota MainWindow.Remote.cs and RemoteHub.Apply.cs 100-117: a fader writes automation at
+        // every step. The project takes one edit per touch otherwise.
+        let step = writing.then(|| fader.edit(value));
         let busy = self
             .connections
             .values()
             .any(|other| matches!(other.gestures.get(&fader), Some(Some(_))));
         match phase {
-            0 if matches!(peer.gestures.get(&fader), Some(None)) => {}
+            0 if matches!(peer.gestures.get(&fader), Some(None)) => None,
+            0..=2
+                if !writing
+                    && !peer.gestures.contains_key(&fader)
+                    && let Some(reason) = self.capabilities.busy.and_then(|busy| busy.refusal) =>
+            {
+                peer.send(json!({"t":"toast","msg":reason}));
+                if phase != 2 && peer.gestures.len() < MAX_HELD {
+                    peer.gestures.insert(fader, None);
+                }
+                None
+            }
             0 | 1 => {
                 if peer.gestures.len() >= MAX_HELD && !peer.gestures.contains_key(&fader) {
                     peer.close("busy");
-                    return;
+                    return None;
                 }
                 let touch = (!busy).then(|| Touch {
                     value,
                     until: Instant::now() + Duration::from_millis(700),
                 });
                 peer.gestures.insert(fader, touch);
+                step.filter(|_| !busy)
             }
             2 => {
                 let rejected = matches!(peer.gestures.remove(&fader), Some(None));
-                if !busy && !rejected {
-                    fader.finish(session, value);
+                if busy || rejected {
+                    None
+                } else if self.capabilities.busy.is_some() {
+                    Some(fader.edit(value))
+                } else {
+                    if step.is_none() {
+                        fader.finish(session, value);
+                    }
+                    step
                 }
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -1659,9 +1772,11 @@ impl Core {
         use Action as A;
         let track = peer.selection.track;
         let generation = self.generation;
+        let busy = self.capabilities.busy.is_some();
         // A new controller focus sampled on this tick supersedes the phone's old screen.
         if peer.selection.follow_controller
             && matches!(action, A::Nav { .. } | A::Mac { .. })
+            && !(action.continues_touch() && peer.control_gesture.is_some())
             && let Some(focus) = self.macro_focus(session.stamp())
             && Some(focus) != peer.followed_focus
         {
@@ -1739,6 +1854,10 @@ impl Core {
                     });
                 }
             }
+            // Articulations belong to the clip that is open for editing.
+            A::Art { .. } if busy => {
+                peer.send(json!({"t":"toast","msg":articulations::UNAVAILABLE}));
+            }
             A::Art { id, i, s } => self
                 .articulations
                 .assign(peer, session, id, i, &s)
@@ -1810,6 +1929,7 @@ impl Core {
                 });
             }
             A::Panic => {}
+            A::Play if busy => return Some(HostAction::Play),
             A::Play => {
                 transport.play(false);
                 return Some(HostAction::Play);
@@ -1829,6 +1949,16 @@ impl Core {
                         .unwrap_or_else(|| 0.0..transport.meter().beat_at_bar(4)),
                     _ => return None,
                 };
+                if busy {
+                    return self.edit(
+                        session,
+                        Command::SetLoop {
+                            enabled: on,
+                            start_beat: range.start,
+                            end_beat: range.end,
+                        },
+                    );
+                }
                 let mut next = transport.clone();
                 next.set_loop(on.then_some(range.clone())).ok()?;
                 session
@@ -1848,6 +1978,9 @@ impl Core {
                     range: on.then_some((range.start, range.end)),
                 });
             }
+            A::Met { on } if busy => {
+                return self.edit(session, Command::SetMetronome { enabled: on });
+            }
             A::Met { on } => {
                 session
                     .apply(session.stamp(), &[Command::SetMetronome { enabled: on }])
@@ -1858,6 +1991,9 @@ impl Core {
             }
             A::Bpm { v } if (20.0..=300.0).contains(&v) => {
                 let bpm = (v * 100.0).round_ties_even() / 100.0;
+                if busy {
+                    return self.edit(session, Command::SetTempo { bpm });
+                }
                 let mut revised = transport.clone();
                 revised.set_tempo(TempoMap::constant(bpm).ok()?).ok()?;
                 session
@@ -1868,11 +2004,19 @@ impl Core {
             }
             A::Seek { v } => {
                 let beat = v.max(0.0);
-                transport.seek(beat).ok()?;
+                if !busy {
+                    transport.seek(beat).ok()?;
+                }
                 return Some(HostAction::Seek { beat });
             }
+            A::Undo if busy => return Some(HostAction::Undo),
             A::Undo => {
-                session.undo(session.stamp()).ok()?;
+                let undone = session.undo(session.stamp()).is_ok();
+                // Nota RemoteHub.Apply.cs 114-116.
+                peer.send(json!({"t":"toast","msg":if undone { UNDONE } else { NOTHING_TO_UNDO }}));
+                if !undone {
+                    return None;
+                }
                 let manifest = session.document().manifest();
                 self.flags = TransportFlags::from_manifest(manifest);
                 transport.set_metronome(self.flags.metronome);
@@ -1889,37 +2033,35 @@ impl Core {
                 }
             }
             A::Vol { id, v, ph } => {
-                self.mixer_fader(peer, session, Fader::Volume(id), v.clamp(0.0, 1.5), ph)
+                return self.mixer_fader(peer, session, Fader::Volume(id), v.clamp(0.0, 1.5), ph);
             }
             A::Pan { id, v, ph } => {
-                self.mixer_fader(peer, session, Fader::Pan(id), v.clamp(-1.0, 1.0), ph)
+                return self.mixer_fader(peer, session, Fader::Pan(id), v.clamp(-1.0, 1.0), ph);
             }
             A::Mvol { v, ph } if ph <= 2 => {
                 let value = v.clamp(0.0, 1.5);
-                self.mixer_fader(peer, session, Fader::MasterVolume, value, ph);
-                return Some(HostAction::MasterVolume { value, phase: ph });
+                return self
+                    .mixer_fader(peer, session, Fader::MasterVolume, value, ph)
+                    .or(Some(HostAction::MasterVolume { value, phase: ph }));
             }
-            A::Mute { id, on } => apply_edit(
-                session,
-                Command::SetMute {
-                    track: id,
-                    value: on,
-                },
-            ),
-            A::Solo { id, on } => apply_edit(
-                session,
-                Command::SetSolo {
-                    track: id,
-                    value: on,
-                },
-            ),
-            A::Arm { id, on } => apply_edit(
-                session,
-                Command::SetArmed {
-                    track: id,
-                    value: on,
-                },
-            ),
+            A::Mute {
+                id: track,
+                on: value,
+            } => {
+                return self.edit(session, Command::SetMute { track, value });
+            }
+            A::Solo {
+                id: track,
+                on: value,
+            } => {
+                return self.edit(session, Command::SetSolo { track, value });
+            }
+            A::Arm {
+                id: track,
+                on: value,
+            } => {
+                return self.edit(session, Command::SetArmed { track, value });
+            }
             A::Launch { id, i } if i < self.catalog.scenes && self.catalog.session_target(id) => {
                 return Some(HostAction::Launch {
                     track: id,
@@ -1945,13 +2087,16 @@ impl Core {
             A::Xy { v, v2, ph, s, i } if ph <= 2 && i <= 2 => {
                 let tilt = s == "tilt";
                 if self.controls.stamp.is_some() {
-                    if self.controls.stamp != Some(session.stamp()) || peer.selection.screen != "XY"
+                    let held = ph != 1 && peer.control_gesture.is_some();
+                    if (self.controls.stamp != Some(session.stamp()) && !held)
+                        || peer.selection.screen != "XY"
                     {
                         peer.control_gesture = None;
                         return None;
                     }
                     let track = track?;
-                    let pair = self.controls.on_track(Some(track))?.xy.as_ref();
+                    let pair =
+                        (self.controls.on_track(Some(track))).and_then(|row| row.xy.as_ref());
                     let bindings = std::array::from_fn(|index| {
                         let (_, pair) = pair?;
                         (i == 0 || i == index as u8 + 1).then(|| pair[index].binding.clone())
@@ -1964,7 +2109,7 @@ impl Core {
                     };
                     return peer.control(
                         session,
-                        self.phone.as_ref(),
+                        (self.phone.as_ref(), self.capabilities.busy, &self.controls),
                         (track, controls::GestureKind::Xy { axis: i, tilt }),
                         phase,
                         bindings,
@@ -1989,6 +2134,12 @@ impl Core {
                 pg,
             } if i < 8 && ph <= 2 => {
                 let track = track?;
+                let kind = controls::GestureKind::Macro(i);
+                let host = (self.phone.as_ref(), self.capabilities.busy, &self.controls);
+                // The touch keeps its knob while the controller turns the page under it.
+                if ph != 1 && peer.control_gesture.is_some() {
+                    return peer.control(session, host, (track, kind), ph, [None, None], [v, 0.0]);
+                }
                 if self.controls.stamp.is_some() {
                     if self.controls.stamp != Some(session.stamp())
                         || id.is_some_and(|id| id != track)
@@ -2011,8 +2162,8 @@ impl Core {
                         .map(|knob| knob.binding.clone());
                     return peer.control(
                         session,
-                        self.phone.as_ref(),
-                        (track, controls::GestureKind::Macro(i)),
+                        host,
+                        (track, kind),
                         ph,
                         [binding, None],
                         [v, 0.0],
@@ -2092,8 +2243,4 @@ impl TransportFlags {
             range,
         }
     }
-}
-
-fn apply_edit(session: &mut ProjectSession, command: Command) {
-    let _ = session.apply(session.stamp(), &[command]);
 }

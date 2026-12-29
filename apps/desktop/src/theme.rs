@@ -21,7 +21,8 @@ pub(crate) use typography::use_installed_fonts;
 pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
-    contrast_ink, device_card_text, invalid_custom_accent, solid_clips, waveform_style,
+    accent_colors, contrast_ink, device_card_text, invalid_custom_accent, solid_clips,
+    waveform_style,
 };
 pub(crate) use preview::{CardPreview, RadiusStep, SkinPreview, radius, role_color, templates};
 

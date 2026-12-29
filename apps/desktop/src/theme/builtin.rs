@@ -289,13 +289,13 @@ pub(super) fn wear(look: bool, appearance: Appearance, palette: Option<Palette>)
                 colors.insert(stock.to_array(), rgb(shade));
             }
         }
-        if let Some(accent) = appearance.accent.override_color(appearance.custom_accent) {
-            let panel = colors
-                .get(&PANEL.to_array())
-                .copied()
-                .unwrap_or_else(|| super::surface(PANEL, look));
-            let accent = readable_accent(accent, panel);
-            let soft = super::mix(panel, accent, 0.20);
+        let panel = colors
+            .get(&PANEL.to_array())
+            .copied()
+            .unwrap_or_else(|| super::surface(PANEL, look));
+        if let Some([accent, soft]) =
+            accent_colors(appearance.accent, appearance.custom_accent, panel)
+        {
             colors.insert(AMBER.to_array(), accent);
             colors.insert(AMBER_WELL.to_array(), soft);
         }
@@ -308,6 +308,17 @@ pub(crate) fn contrast_ink(background: Color32) -> Color32 {
     } else {
         Color32::WHITE
     }
+}
+
+/// The accent and its quiet fill as a theme with this panel wears them. Orange leaves the theme
+/// its own.
+pub(crate) fn accent_colors(
+    accent: Accent,
+    custom: [u8; 3],
+    panel: Color32,
+) -> Option<[Color32; 2]> {
+    let accent = readable_accent(accent.override_color(custom)?, panel);
+    Some([accent, super::mix(panel, accent, 0.20)])
 }
 
 pub(super) fn readable_accent(accent: Color32, panel: Color32) -> Color32 {

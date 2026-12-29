@@ -63,6 +63,8 @@ use song::{Assets, Song};
 const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const FINISH_RECORDING: &str = "Finish recording before changing the project or transport.";
+const FINISH_STRATA: &str = "Finish the Strata recording before changing the project.";
+const FINISH_DIALOG: &str = "Close the dialog on the computer first.";
 
 fn main() -> eframe::Result {
     #[cfg(windows)]
@@ -3211,6 +3213,64 @@ impl Desktop {
             && !self.exit_approved
     }
 
+    /// Whether the running take keeps `action` from changing the project or the transport.
+    fn take_refuses(&self, action: &Action) -> bool {
+        self.recording.capturing()
+            && !self.arrangement_parameter_action(action)
+            && matches!(
+                action,
+                Action::Commands(_)
+                    | Action::ControllerCommands(_)
+                    | Action::PanelCommands(..)
+                    | Action::CommitArticulation(_)
+                    | Action::MetronomePreset { .. }
+                    | Action::ReenableAutomation
+                    | Action::ControlAutomation(..)
+                    | Action::DeviceEditorEdit(_)
+                    | Action::ClipClipboard(_)
+                    | Action::PasteBounced(..)
+                    | Action::ClipEdit(..)
+                    | Action::SessionEdit(..)
+                    | Action::TrackEdit(..)
+                    | Action::ConsolidateClips
+                    | Action::AnalyzeAudioClip(..)
+                    | Action::Save
+                    | Action::SaveVersionWithNote
+                    | Action::SaveAs { .. }
+                    | Action::PlayStop
+                    | Action::PlayPause
+                    | Action::Stop
+                    | Action::Seek(_)
+                    | Action::Undo
+                    | Action::Redo
+                    | Action::AddTrack(..)
+                    | Action::ImportAudio
+                    | Action::ImportMosaic
+                    | Action::ImportAt { .. }
+                    | Action::ImportMidi(..)
+                    | Action::Export
+                    | Action::StartMcp
+            )
+    }
+
+    /// Run an action from a phone as the computer would, and tell the phone why nothing came of it.
+    fn dispatch_from_phone(&mut self, connection: u64, action: Action, ctx: &Context) {
+        let stamp = |app: &Self| app.workspace.as_ref().map(|open| open.session.stamp());
+        let before = stamp(self);
+        let earlier = self.notice.take();
+        let undo = matches!(action, Action::Undo);
+        self.dispatch(action, ctx);
+        let changed = stamp(self) != before;
+        match &self.notice {
+            Some(notice) if !changed => self.remote.toast(connection, &notice.message),
+            Some(_) => {}
+            None => self.notice = earlier,
+        }
+        if undo && changed {
+            self.remote.toast(connection, ndms_remote::UNDONE);
+        }
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
         if self.exit_approved || self.pending_project_save.is_some() {
             return;
@@ -3261,7 +3321,7 @@ impl Desktop {
             if let Action::PanelCommands(_, commands) = &action {
                 self.reject_duplicate(commands);
             }
-            self.status("Finish the Strata recording before changing the project.");
+            self.status(FINISH_STRATA);
             return;
         }
         if self.mixer_history_during_take(&action, ctx) {
@@ -3272,44 +3332,7 @@ impl Desktop {
         {
             return;
         }
-        if !recording_stop
-            && self.recording.capturing()
-            && !self.arrangement_parameter_action(&action)
-            && matches!(
-                action,
-                Action::Commands(_)
-                    | Action::ControllerCommands(_)
-                    | Action::PanelCommands(..)
-                    | Action::CommitArticulation(_)
-                    | Action::MetronomePreset { .. }
-                    | Action::ReenableAutomation
-                    | Action::ControlAutomation(..)
-                    | Action::DeviceEditorEdit(_)
-                    | Action::ClipClipboard(_)
-                    | Action::PasteBounced(..)
-                    | Action::ClipEdit(..)
-                    | Action::SessionEdit(..)
-                    | Action::TrackEdit(..)
-                    | Action::ConsolidateClips
-                    | Action::AnalyzeAudioClip(..)
-                    | Action::Save
-                    | Action::SaveVersionWithNote
-                    | Action::SaveAs { .. }
-                    | Action::PlayStop
-                    | Action::PlayPause
-                    | Action::Stop
-                    | Action::Seek(_)
-                    | Action::Undo
-                    | Action::Redo
-                    | Action::AddTrack(..)
-                    | Action::ImportAudio
-                    | Action::ImportMosaic
-                    | Action::ImportAt { .. }
-                    | Action::ImportMidi(..)
-                    | Action::Export
-                    | Action::StartMcp
-            )
-        {
+        if !recording_stop && self.take_refuses(&action) {
             if let Action::PanelCommands(_, commands) = &action {
                 self.reject_duplicate(commands);
             }
@@ -5044,22 +5067,40 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
+        self.remote.wake(ctx);
         self.remote.save_devices();
         let recording = self.recording.capturing();
         let record_on = recording || self.record_button_active();
         let live_take = self.recording.arrangement_captures_parameters()
             || self.recording.slot_indicator().is_some();
-        if !draining
-            && (self.modal.is_some()
-                || self.pending_project_save.is_some()
-                || self.after_export.is_some()
-                || self.strata_busy()
-                // A take that hears no phone can still be ended by one.
-                || (recording && !live_take && !self.recording.can_stop()))
-        {
+        // A take that hears no phone can still be ended by one.
+        if !draining && recording && !live_take && !self.recording.can_stop() {
             self.suspend_remote();
             return;
         }
+        // Nota keeps every phone playing under a dialog (RemoteHub.cs 125-200). Edits wait here,
+        // since the dialog, the save or the take was prepared from the project as it is.
+        let answering = !draining
+            && (self.modal.is_some()
+                || self.pending_project_save.is_some()
+                || self.after_export.is_some());
+        let refusal = if answering {
+            Some(FINISH_DIALOG)
+        } else if self.strata_busy() {
+            Some(FINISH_STRATA)
+        } else {
+            self.workspace
+                .as_ref()
+                .is_some_and(|open| {
+                    let volume = Command::SetMasterVolume { volume: 1.0 };
+                    self.take_refuses(&Action::PanelCommands(open.session.stamp(), vec![volume]))
+                })
+                .then_some(FINISH_RECORDING)
+        };
+        let language = self.settings.current.ui_language();
+        let busy = (answering || recording || self.strata_busy()).then(|| ndms_remote::Busy {
+            refusal: refusal.map(|reason| language.text(reason)),
+        });
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let writing = self.parameter_write_available();
         let Some(workspace) = &mut self.workspace else {
@@ -5070,11 +5111,11 @@ impl Desktop {
             &mut self.midi_monitor,
             &workspace.session,
             writing,
-            !recording && !draining,
+            busy.is_none() && !draining,
         );
         let mut capabilities = self.playback.remote_capabilities(&workspace.session);
+        capabilities.busy = busy;
         if recording {
-            capabilities.performance_only = true;
             capabilities.notes = live_take;
             capabilities.expression = live_take;
             capabilities.cc = live_take;
@@ -5132,6 +5173,7 @@ impl Desktop {
                     orientation: self.settings.current.session_grid,
                     take: self.recording.remote_slot_take(before.generation),
                     plugin: self.device_editor.remote_plugin(&workspace.session),
+                    pages: self.midi_monitor.edited_pages(),
                 },
             );
             let watched = self.remote.watched_plugin_parameters(&workspace.session);
@@ -5176,6 +5218,16 @@ impl Desktop {
                     self.playback
                         .remote_input(&workspace.session, &event, &mut self.recording);
                 }
+            } else if answering
+                && !matches!(
+                    event.action,
+                    HostAction::Stop | HostAction::Record { on: false }
+                )
+            {
+                if !matches!(event.action, HostAction::MasterVolume { .. }) {
+                    let reason = language.text(FINISH_DIALOG);
+                    self.remote.toast(event.connection, reason);
+                }
             } else if !draining {
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 if let HostAction::PhoneControls { moves, learning } = event.action {
@@ -5206,7 +5258,8 @@ impl Desktop {
                         };
                         let before = workspace.session.stamp();
                         if !commands.is_empty() {
-                            self.dispatch(Action::ControllerCommands(commands), ctx);
+                            let action = Action::ControllerCommands(commands);
+                            self.dispatch_from_phone(event.connection, action, ctx);
                         }
                         if let Some((ndms_session::LaunchSource::Phone { number, .. }, name)) =
                             learned
@@ -5226,7 +5279,7 @@ impl Desktop {
                     }
                     continue;
                 }
-                self.remote_event(ctx, event.action);
+                self.remote_event(ctx, event.connection, event.action);
             }
         }
     }
@@ -5286,9 +5339,47 @@ impl Desktop {
         ctx.request_repaint();
     }
 
-    fn remote_event(&mut self, ctx: &Context, action: ndms_remote::HostAction) {
+    fn remote_event(&mut self, ctx: &Context, connection: u64, action: ndms_remote::HostAction) {
         use ndms_remote::HostAction;
         use studio::StudioPlayback;
+        let action = match action {
+            HostAction::Play if self.playback.playing => return,
+            HostAction::Play => Action::PlayStop,
+            HostAction::Stop => Action::Stop,
+            HostAction::Seek { beat } => Action::Seek(beat),
+            HostAction::Undo => Action::Undo,
+            HostAction::Edit { commands } => {
+                let Some(open) = &self.workspace else {
+                    return;
+                };
+                // A pass of the automation writer takes these as it takes a controller's.
+                let recorded = self.parameter_write_available()
+                    && (commands.iter())
+                        .all(|command| open.session.recordable_parameter(command).is_some());
+                if recorded {
+                    Action::ControllerCommands(commands)
+                } else {
+                    Action::PanelCommands(open.session.stamp(), commands)
+                }
+            }
+            HostAction::Scene { scene } => Action::Studio(StudioPlayback::LaunchScene(scene)),
+            HostAction::Launch { track, scene } => {
+                Action::Studio(StudioPlayback::LaunchSlot { track, scene })
+            }
+            HostAction::StopSlot { track } => Action::Studio(StudioPlayback::StopSlot(track)),
+            HostAction::Cancel { track, scene } => {
+                Action::Studio(StudioPlayback::CancelSlot { track, scene })
+            }
+            HostAction::CancelScene { scene } => Action::Studio(StudioPlayback::CancelScene(scene)),
+            HostAction::StopAll => Action::Studio(StudioPlayback::StopAll),
+            other => return self.remote_view_event(ctx, other),
+        };
+        self.dispatch_from_phone(connection, action, ctx);
+    }
+
+    /// What a phone changes without asking the project or the transport.
+    fn remote_view_event(&mut self, ctx: &Context, action: ndms_remote::HostAction) {
+        use ndms_remote::HostAction;
         match action {
             HostAction::SelectTrack { track } => self.remote_select_track(ctx, track),
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -5324,8 +5415,6 @@ impl Desktop {
                     ctx.request_repaint();
                 }
             }
-            HostAction::Play if !self.playback.playing => self.dispatch(Action::PlayStop, ctx),
-            HostAction::Stop => self.dispatch(Action::Stop, ctx),
             HostAction::Undone => {
                 // As the desktop's own Undo does.
                 self.assistant.cancel_turn();
@@ -5337,30 +5426,10 @@ impl Desktop {
                         .to_owned(),
                 );
             }
-            HostAction::Seek { beat } => self.dispatch(Action::Seek(beat), ctx),
             HostAction::Tempo { .. }
             | HostAction::Loop { .. }
             | HostAction::Metronome { .. }
             | HostAction::MasterVolume { .. } => {}
-            HostAction::Scene { scene } => {
-                self.dispatch(Action::Studio(StudioPlayback::LaunchScene(scene)), ctx)
-            }
-            HostAction::Launch { track, scene } => self.dispatch(
-                Action::Studio(StudioPlayback::LaunchSlot { track, scene }),
-                ctx,
-            ),
-            HostAction::StopSlot { track } => {
-                self.dispatch(Action::Studio(StudioPlayback::StopSlot(track)), ctx)
-            }
-            HostAction::Cancel { track, scene } => self.dispatch(
-                Action::Studio(StudioPlayback::CancelSlot { track, scene }),
-                ctx,
-            ),
-            HostAction::CancelScene { scene } => {
-                self.dispatch(Action::Studio(StudioPlayback::CancelScene(scene)), ctx)
-            }
-            HostAction::StopAll => self.dispatch(Action::Studio(StudioPlayback::StopAll), ctx),
-            HostAction::Play => {}
             _ => self.error(
                 "Remote request unavailable",
                 "The current desktop audio path does not support this action.",

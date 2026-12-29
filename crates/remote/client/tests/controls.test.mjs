@@ -25,9 +25,9 @@ const tracks = [
 async function host({ access = 'control' } = {}) {
   const state = { seen: [], hellos: [], peer: null, lag: 0, refuse: false, access, you: 5, follow: false };
   state.send = (t, extras = {}) => state.peer.send(JSON.stringify({ t, g: 1, ...extras }));
-  state.project = () => state.send('proj', {
+  state.project = (changes = {}) => state.send('proj', {
     rev: 1, host: 'Studio', you: state.you, access: state.access, follow: state.follow, ready: true, scenes: 1,
-    tracks, sections: [],
+    tracks, sections: [], ...changes,
   });
   state.of = (...kinds) => state.seen.filter(message => kinds.includes(message.t));
   const server = createServer((request, response) => {
@@ -434,6 +434,40 @@ const cases = {
     await again.locator('[data-xy-hold="false"][aria-pressed="true"]').waitFor();
     await again.close();
   }, { setup: () => Object.defineProperty(window, 'isSecureContext', { value: false }) }),
+
+  // RemoteHub.Apply.cs 175-196: the touch keeps its parameters while someone else edits.
+  'an XY drag and a held knob go on through an edit made elsewhere': () => phone(async (page, host) => {
+    let rev = 1;
+    const edited = () => host.project({ rev: ++rev });
+    const axes = () => host.send('xy', { id: 5, ok: true, auto: false,
+      x: { n: 'Cutoff', d: 'Auto Filter', v: .2, txt: '440 Hz' }, y: { n: 'Resonance', d: 'Auto Filter', v: .4, txt: '40 %' } });
+    await screen(page, 'XY');
+    axes();
+    await page.getByRole('slider', { name: 'Y · Resonance' }).waitFor();
+    const pad = await touch(page, page.getByRole('img', { name: 'XY pad' }));
+    await pad.down(.8, .2);
+    await until(() => host.of('xy').length === 1, 'the drag starts');
+    edited();
+    await pad.move(.4, .6);
+    axes();
+    await pad.move(.3, .7);
+    await pad.up();
+    await until(() => host.of('xy').at(-1).ph === 2, 'the drag ends');
+    const phases = host.of('xy').map(({ ph }) => ph);
+    assert.deepEqual([phases[0], phases.filter(ph => ph !== 0).length], [1, 2], 'one drag');
+    assert.deepEqual([host.of('xy').at(-1).v, host.of('xy').at(-1).v2].map(v => Math.round(v * 10)), [3, 3]);
+
+    await screen(page, 'Macros');
+    host.send('mac', { id: 5, di: 0, pg: 0, devs: ['Synth'], pgs: ['Main'], k: [{ n: 'Cutoff', v: .4, txt: '40 %', a: false }] });
+    const knob = await touch(page, page.locator('[data-macro="0"]'));
+    await knob.down(.4, .5);
+    await until(() => host.of('mac').length > 0, 'the knob is held');
+    edited();
+    await knob.move(.7, .5);
+    await knob.up();
+    await until(() => host.of('mac').at(-1).ph === 2, 'the knob is released');
+    assert.deepEqual(host.of('mac').map(({ ph }) => ph).filter(ph => ph !== 0), [1, 2]);
+  }),
 
   // Macros.svelte 175.
   'a dot marks each automated knob': () => phone(async (page, host) => {

@@ -543,8 +543,7 @@ function receive(message) {
       } else if (previous?.access === 'control' && message.access === 'play') {
         notice('Host permission changed to note playing only.');
       }
-      if (previous?.access !== message.access ||
-          (xyMotion && previous?.rev !== message.rev)) finishXy(false);
+      if (previous?.access !== message.access) finishXy(false);
       model.project = message;
       keepPhone({ track: message.you ?? 0, follow: message.follow === true });
       if (previous?.rev !== message.rev || previous?.scenes !== message.scenes) pruneClips();
@@ -628,7 +627,8 @@ function receive(message) {
       if (model.screen !== 'XY' || !track() || message.id !== model.project.you || xySelection) return;
       const previous = model.xy;
       model.xy = message.x && message.y ? message : null;
-      if (xyShape(previous) !== xyShape(model.xy)) finishXy(false);
+      // The host ends a touch whose parameter went. It still holds one that was only renamed.
+      if (xyShape(previous) !== xyShape(model.xy)) finishXy(true);
       const point = [message.x, message.y].map((axis, i) =>
         axis?.map ? xyPoint[i] : Number.isFinite(axis?.v) ? clampXy(axis.v) : .5);
       if (!xyMotion) xyPoint = point;
@@ -922,6 +922,8 @@ function refresh() {
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
     if (view === 'Keys' || view === 'Pads') clearPresses(true);
+    // The control under the finger goes, so the host has to hear the end of its touch.
+    for (const pointer of gestures.keys()) finishGesture(pointer, true);
     clearTapPresses();
     const focus = surface.contains(document.activeElement) ? document.activeElement.dataset : {};
     if (clipResize) {
@@ -1813,7 +1815,8 @@ const xyShape = xy => JSON.stringify([xy?.ok, xy?.auto, ...[xy?.x, xy?.y].map(ax
   [axis?.n, axis?.d, axis?.map, axis?.tilt])]);
 const xyReady = () => model.xy && xyRevision === model.project?.rev &&
   (model.xy.ok || model.learn || [model.xy.x, model.xy.y].some(axis => axis?.map || axis?.tilt));
-const canMoveXy = () => canControl() && model.screen === 'XY' && !xySelection && xyReady();
+// An edit elsewhere leaves a finger that is already down on its parameters.
+const canMoveXy = () => canControl() && model.screen === 'XY' && !xySelection && (xyMotion && model.xy ? true : xyReady());
 
 function clearXy() {
   finishXy(false);

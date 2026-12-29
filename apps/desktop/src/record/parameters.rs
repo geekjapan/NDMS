@@ -359,9 +359,7 @@ impl ParameterRecording {
                     _ => return None,
                 };
                 Some((
-                    ndms_engine::EffectTarget::Insert(crate::devices_editor::insert_id(
-                        session, device,
-                    )?),
+                    crate::devices_editor::device_target(session, device)?,
                     u32::try_from(param).ok()?,
                     pass.samples.last()?.value as f32,
                 ))
