@@ -8,11 +8,7 @@ use ndms_session::{AudioAnalysisReceipt, Command, ProjectSession};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::{
-    Desktop,
-    analysis::{AnalysisPanel, ClipAnalysis, Completed, Task, Worker},
-};
-use eframe::egui::Context;
+use crate::analysis::{AnalysisPanel, ClipAnalysis, Completed, Task, Worker};
 
 #[test]
 fn synthetic_transcription_commits_the_trimmed_clip_at_its_tempo_in_one_undo_step() {
@@ -295,25 +291,37 @@ fn cancelled_and_stale_synthetic_completions_leave_the_project_unchanged() {
 }
 
 #[test]
-fn arrangement_action_with_no_verified_model_opens_setup_without_editing() {
-    let (_scratch, session) = project(|_| {});
-    let ctx = Context::default();
-    let mut desktop = Desktop::empty(None, Vec::new());
-    desktop.workspace = Some(crate::Workspace::new(
-        session.document().clone(),
-        &ctx,
-        false,
-    ));
-    let session = &desktop.workspace.as_ref().unwrap().session;
+fn unavailable_selected_model_is_reported_and_silence_cannot_edit_the_project() {
+    let (scratch, session) = project(|manifest| {
+        manifest["tracks"][0]["audioClips"][0]["sourceOffsetFrames"] = json!(0);
+        manifest["tracks"][0]["audioClips"][0]["lengthFrames"] = json!(8000);
+    });
     let stamp = session.stamp();
-    let track = session.track_id(0).unwrap();
-    desktop.dispatch(
-        crate::Action::AnalyzeAudioClip(stamp, track, 0, ClipAnalysis::Midi(MidiMode::Harmony)),
-        &ctx,
-    );
-    assert!(desktop.analysis_visible);
-    assert!(!desktop.analysis.converting());
-    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), stamp);
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    for mode in [MidiMode::Melody, MidiMode::Harmony] {
+        let analyze = |folder, job: &mut Job<'_>| {
+            transcribe_clip(
+                source(&session),
+                session.playback_tempo().unwrap(),
+                mode,
+                folder,
+                job,
+            )
+        };
+        assert!(matches!(
+            analyze(None, &mut job),
+            Err(AnalysisError::Audio("no notes found in the audio clip"))
+        ));
+        assert!(matches!(
+            analyze(Some(scratch.path()), &mut job),
+            Err(AnalysisError::Asset(_) | AnalysisError::Runtime)
+        ));
+    }
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.track_id(1).is_none());
 }
 
 fn project(customize: impl FnOnce(&mut Value)) -> (tempfile::TempDir, ProjectSession) {

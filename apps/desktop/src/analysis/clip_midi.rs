@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use ndms_analysis::{AnalysisError, Job, Model, Note};
+use ndms_analysis::{AnalysisError, Job, Model, Note, detect_harmony, detect_melody};
 use ndms_media::Audio;
 use ndms_session::{
     AudioAnalysisEdit, AudioClipAnalysis, SessionMedia, WarpMarker, warped_audio_length,
@@ -28,12 +28,24 @@ pub(super) fn transcribe_clip(
     source: AudioClipAnalysis,
     tempo: TempoMap,
     mode: MidiMode,
-    folder: &std::path::Path,
+    folder: Option<&std::path::Path>,
     job: &mut Job<'_>,
 ) -> Result<AudioAnalysisEdit, AnalysisError> {
     let input = MidiInput::read(&source, tempo, job)?;
-    let Output::Midi(notes) = run_model(Model::BasicPitch, &input.audio, folder, job)? else {
-        unreachable!("Basic Pitch returns MIDI notes");
+    let notes = if let Some(folder) = folder {
+        // A selected model must still pass verification at load time.
+        let Output::Midi(notes) = run_model(Model::BasicPitch, &input.audio, folder, job)? else {
+            unreachable!("Basic Pitch returns MIDI notes");
+        };
+        notes
+    } else {
+        match mode {
+            MidiMode::Melody => detect_melody(&input.audio, job)?,
+            MidiMode::Harmony => {
+                let duration = input.audio.frames.len() as f64 / f64::from(input.audio.sample_rate);
+                detect_harmony(&input.audio, 0.5 * duration / input.beats, job)?
+            }
+        }
     };
     input.prepare_edit(source, mode, notes, job)
 }

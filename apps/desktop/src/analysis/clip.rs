@@ -25,14 +25,6 @@ pub(crate) enum ClipAnalysis {
 }
 
 impl ClipAnalysis {
-    fn operation(self) -> Option<Operation> {
-        match self {
-            Self::Midi(_) => Some(Operation::Transcription),
-            Self::DrumMidi(_) => None,
-            Self::Stems => Some(Operation::Separation),
-        }
-    }
-
     fn error_title(self) -> &'static str {
         match self {
             Self::Midi(_) | Self::DrumMidi(_) => "Could not convert audio to MIDI",
@@ -76,26 +68,21 @@ impl Desktop {
                 return;
             }
         };
-        let folder = if let Some(operation) = kind.operation() {
-            let model = operation.model().expect("model-backed clip analysis");
-            let Some(folder) = self.analysis.local_model_folder(model) else {
-                if self.analysis.operation != operation {
-                    self.analysis.operation = operation;
-                    self.analysis.output = None;
-                    self.analysis.saved = None;
-                }
-                self.analysis_visible = true;
-                self.status(match kind {
-                    ClipAnalysis::Midi(_) => "Select a folder with the pinned Basic Pitch model and runtime.",
-                    ClipAnalysis::Stems => "Select a folder with the pinned HTDemucs model and runtime, then retry from the clip menu.",
-                    ClipAnalysis::DrumMidi(_) => unreachable!("drum conversion has no model"),
-                });
-                return;
-            };
-            Some(folder)
-        } else {
-            None
+        let folder = match kind {
+            ClipAnalysis::Midi(_) => self.analysis.local_model_folder(Model::BasicPitch),
+            ClipAnalysis::DrumMidi(_) => None,
+            ClipAnalysis::Stems => self.analysis.local_model_folder(Model::HtDemucs),
         };
+        if matches!(kind, ClipAnalysis::Stems) && folder.is_none() {
+            if self.analysis.operation != Operation::Separation {
+                self.analysis.operation = Operation::Separation;
+                self.analysis.output = None;
+                self.analysis.saved = None;
+            }
+            self.analysis_visible = true;
+            self.status("Select a folder with the pinned HTDemucs model and runtime, then retry from the clip menu.");
+            return;
+        }
         let tempo = match kind {
             ClipAnalysis::Midi(_) | ClipAnalysis::DrumMidi(_) => match session.playback_tempo() {
                 Ok(tempo) => Some(tempo),
@@ -108,8 +95,8 @@ impl Desktop {
         };
         self.analysis.start(ctx, Task::Clip(kind), move |job| {
             let result = match (kind, tempo, folder) {
-                (ClipAnalysis::Midi(mode), Some(tempo), Some(folder)) => {
-                    transcribe_clip(source, tempo, mode, &folder, job)
+                (ClipAnalysis::Midi(mode), Some(tempo), folder) => {
+                    transcribe_clip(source, tempo, mode, folder.as_deref(), job)
                 }
                 (ClipAnalysis::DrumMidi(mode), Some(tempo), None) => {
                     convert_drums_or_slices(source, tempo, mode, job)
