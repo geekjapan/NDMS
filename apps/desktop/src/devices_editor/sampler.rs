@@ -11,6 +11,7 @@ use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
 
 use super::{Card, Chain, envelope, filter_graph, parameters::Parameter, sample_selector};
 
+mod modulation;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -270,26 +271,35 @@ impl Editor {
                     );
                 }
                 Tab::Mod => {
-                    controls.choice(
-                        ui,
-                        commands,
-                        "LFO shape",
-                        32,
-                        &["Sine", "Tri", "Saw", "Sqr", "S&H"],
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        controls.flag(ui, commands, "Tempo sync", 31);
-                        controls.flag(ui, commands, "Retrigger", 33);
-                    });
+                    modulation::show(ui, chain, controls);
                     controls.sliders(
                         ui,
                         commands,
                         &[
-                            ("LFO rate", 30),
+                            ("Pitch attack", 38),
+                            ("Pitch decay", 39),
+                            ("Pitch envelope", 40),
+                        ],
+                    );
+                    controls.choice(ui, commands, "LFO shape", 32, &modulation::SHAPES);
+                    ui.horizontal_wrapped(|ui| {
+                        controls.flag(ui, commands, "Tempo sync", 31);
+                        controls.flag(ui, commands, "Retrigger", 33);
+                    });
+                    if controls.value(31) >= 0.5 {
+                        controls.choice(ui, commands, "LFO division", 30, &modulation::DIVISIONS);
+                    } else {
+                        controls.sliders(ui, commands, &[("LFO rate", 30)]);
+                    }
+                    controls.sliders(
+                        ui,
+                        commands,
+                        &[
                             ("LFO → Pitch", 34),
                             ("LFO → Cutoff", 35),
                             ("LFO → Volume", 36),
                             ("LFO → Pan", 37),
+                            ("Wheel → LFO", 47),
                             ("Pressure → Level", 51),
                             ("Spread", 42),
                             ("Pan random", 43),
