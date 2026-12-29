@@ -2,6 +2,7 @@
 // Adapted from GrainSources.cs, GrainSourceLibrary.cs and KitDsp.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod strikes;
 mod tones;
 
 use std::{
@@ -34,6 +35,14 @@ pub enum GrainSource {
     Sub,
     SawBass,
     FmGrowl,
+    Epiano,
+    Nylon,
+    HarpRun,
+    Kalimba,
+    Marimba,
+    Bell,
+    MusicBox,
+    Chimes,
     Bits,
 }
 
@@ -56,6 +65,14 @@ impl GrainSource {
             Self::Sub => ("sub", "Sub Sine", 36, 3.0, tones::sub),
             Self::SawBass => ("saw-bass", "Saw Bass", 36, 3.0, tones::saw_bass),
             Self::FmGrowl => ("fm-growl", "FM Growl", 36, 4.0, tones::fm_growl),
+            Self::Epiano => ("epiano", "Tine Piano", 60, 4.0, strikes::epiano),
+            Self::Nylon => ("nylon", "Nylon Pluck", 48, 3.0, strikes::nylon),
+            Self::HarpRun => ("harp-run", "Harp Run", 60, 5.0, strikes::harp_run),
+            Self::Kalimba => ("kalimba", "Kalimba", 72, 3.0, strikes::kalimba),
+            Self::Marimba => ("marimba", "Marimba", 60, 2.5, strikes::marimba),
+            Self::Bell => ("bell", "Church Bell", 60, 6.0, strikes::bell),
+            Self::MusicBox => ("music-box", "Music Box Tune", 72, 6.0, strikes::music_box),
+            Self::Chimes => ("chimes", "Wind Chimes", 84, 6.0, strikes::chimes),
             Self::Bits => ("bits", "Digital Bits", 60, 4.0, bits),
         }
     }
@@ -378,5 +395,30 @@ fn space(frames: &mut [Frame], send: f64, size: f64, decay: f64, damp: f64) {
         for (frame, &v) in frames.iter_mut().zip(&wet) {
             frame[channel] += v;
         }
+    }
+}
+
+struct Modal {
+    feedback: Frame,
+    gain: f64,
+    history: Frame,
+}
+
+impl Modal {
+    fn new(f: f64, decay: f64) -> Self {
+        let radius = (-6.907755 / decay / RATE as f64).exp();
+        let (sin, cos) = (TAU * f.clamp(1.0, 0.48 * RATE as f64) / RATE as f64).sin_cos();
+        Self {
+            feedback: [2.0 * radius * cos, -radius * radius],
+            gain: sin,
+            history: [0.0; 2],
+        }
+    }
+
+    fn tick(&mut self, x: f64) -> f64 {
+        let y =
+            self.gain * x + self.feedback[0] * self.history[0] + self.feedback[1] * self.history[1];
+        self.history = [y, self.history[0]];
+        y
     }
 }
