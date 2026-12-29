@@ -1432,6 +1432,7 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     (response.changed() && value != pan && value.is_finite()).then_some(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn master(
     ui: &mut Ui,
     layout: StripLayout,
