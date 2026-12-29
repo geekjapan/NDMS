@@ -6,13 +6,18 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
-use eframe::{egui, glow};
+use eframe::{egui, egui_wgpu, glow, wgpu};
 use serde::{Deserialize, Serialize};
 
 use super::Language;
+
+mod adapters;
+use adapters::Probe;
+pub(crate) use adapters::{PROBE, probe_adapters};
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod mesa {
@@ -23,6 +28,8 @@ pub(crate) mod mesa {
     const SOFTWARE: &str = "LIBGL_ALWAYS_SOFTWARE";
     const ORIGINAL: &str = "NDMS_ORIGINAL_LIBGL_ALWAYS_SOFTWARE";
     const PHASE: &str = "NDMS_MESA_GRAPHICS_PHASE";
+    #[cfg(target_os = "linux")]
+    const X11_FALLBACK: &str = "NDMS_GRAPHICS_X11_FALLBACK";
     pub(super) const EMPTY_CONFIG_PANIC: &str =
         "failed to find a matching configuration for creating glutin config";
 
@@ -49,8 +56,9 @@ pub(crate) mod mesa {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn in_software_process() -> bool {
-        std::env::var_os(PHASE).as_deref() == Some(OsStr::new("software"))
+    fn in_software_process() -> bool {
+        std::env::var_os(PHASE)
+            .is_some_and(|phase| phase == "software" || phase == "software-fallback")
     }
 
     pub(super) fn request(command: &mut Command, original: Option<&OsStr>) {
@@ -74,6 +82,7 @@ pub(crate) mod mesa {
     pub(super) fn fallback_phase(mode: Mode) -> &'static str {
         match mode {
             Mode::Safe | Mode::SafeFallback => "safe-fallback",
+            Mode::SoftwareFallback => "software-fallback",
             Mode::Recovered => "recovered",
             Mode::Interrupted => "interrupted",
             Mode::Deferred | Mode::Saved => "deferred",
@@ -83,6 +92,7 @@ pub(crate) mod mesa {
     pub(super) fn fallback_mode(phase: &OsStr) -> Option<Mode> {
         match phase.to_str()? {
             "safe-fallback" => Some(Mode::SafeFallback),
+            "software-fallback" => Some(Mode::SoftwareFallback),
             "recovered" => Some(Mode::Recovered),
             "interrupted" => Some(Mode::Interrupted),
             "deferred" => Some(Mode::Deferred),
@@ -117,8 +127,16 @@ pub(crate) mod mesa {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn restore_for_automatic(startup: &super::Startup) -> eframe::Result {
-        if startup.effective().rendering != super::Rendering::Software && in_software_process() {
+    pub(crate) fn prepare_attempt(startup: &super::Startup) -> eframe::Result {
+        if startup.mode == Mode::SoftwareFallback && !in_software_process() {
+            reexec(|command| {
+                request(command, std::env::var_os(SOFTWARE).as_deref());
+                command.env(PHASE, fallback_phase(startup.mode));
+            })
+            .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+        } else if startup.effective().rendering != super::Rendering::Software
+            && in_software_process()
+        {
             // An unwound winit loop may still be marked running. An exec resets it
             // and lets the driver read the original environment before GL init.
             reexec(|command| {
@@ -132,13 +150,36 @@ pub(crate) mod mesa {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn clear_restart_override(command: &mut Command) {
+        command.env_remove(X11_FALLBACK);
         if let Some(phase) = std::env::var_os(PHASE) {
-            if phase == "software" {
+            if in_software_process() {
                 restore(command, std::env::var_os(ORIGINAL).as_deref());
             } else if fallback_mode(&phase).is_some() {
                 command.env_remove(PHASE);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn use_x11(method: super::Rendering) -> bool {
+        use super::Rendering;
+
+        method == Rendering::Glx
+            || std::env::var_os(X11_FALLBACK).is_some()
+            || (matches!(method, Rendering::Vulkan | Rendering::Software)
+                && super::adapters::x11_available(false))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn retry_x11(startup: &super::Startup) -> eframe::Result {
+        // winit won't create another event loop after an unsuccessful build.
+        if let Some(pending) = &startup.pending {
+            pending.complete();
+        }
+        reexec(|command| {
+            command.env(X11_FALLBACK, "1");
+        })
+        .map_err(|error| eframe::Error::AppCreation(error.into()))
     }
 
     #[cfg(target_os = "linux")]
@@ -156,31 +197,142 @@ pub(crate) mod mesa {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Presentation {
     #[default]
+    #[serde(alias = "", alias = "automatic")]
     Synchronized,
     Immediate,
+    #[serde(rename = "low-latency")]
+    LowLatency,
+    Compatibility,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Rendering {
     #[default]
+    #[serde(alias = "")]
     Automatic,
     HardwareAccelerated,
+    Egl,
+    Glx,
+    Vulkan,
+    Metal,
+    #[serde(rename = "opengl")]
+    OpenGl,
+    Wgl,
+    #[serde(rename = "dx12", alias = "angle")]
+    Direct3D,
+    #[serde(alias = "cpu")]
     Software,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Card {
+    #[default]
+    #[serde(alias = "")]
+    Automatic,
+    PowerSaving,
+    HighPerformance,
+}
+
+impl Rendering {
+    fn allows_card(self) -> bool {
+        matches!(self, Self::Automatic | Self::Direct3D)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub(super) struct Options {
     rendering: Rendering,
+    card: Card,
     pub(super) presentation: Presentation,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredOptions {
-    Current(Options),
-    Legacy(Presentation),
+impl Options {
+    fn read(bytes: &[u8]) -> (Self, bool) {
+        use serde_json::Value;
+
+        fn field<T: serde::de::DeserializeOwned + Default>(
+            value: Option<&Value>,
+            invalid: &mut bool,
+        ) -> T {
+            let Some(value) = value else {
+                return T::default();
+            };
+            value
+                .as_str()
+                .and_then(|s| {
+                    serde_json::from_value(Value::String(s.trim().to_ascii_lowercase())).ok()
+                })
+                .unwrap_or_else(|| {
+                    *invalid = true;
+                    T::default()
+                })
+        }
+
+        let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
+            return (Self::default(), true);
+        };
+        let mut invalid = false;
+        let mut saved = match &json {
+            Value::Object(values) => Self {
+                rendering: field(values.get("rendering"), &mut invalid),
+                presentation: field(values.get("presentation"), &mut invalid),
+                card: field(values.get("card"), &mut invalid),
+            },
+            Value::String(_) => Self {
+                presentation: field(Some(&json), &mut invalid),
+                ..Self::default()
+            },
+            _ => return (Self::default(), true),
+        };
+        let supported = match saved.rendering {
+            Rendering::Automatic | Rendering::Software => true,
+            Rendering::Glx | Rendering::Egl => cfg!(target_os = "linux"),
+            Rendering::Vulkan => cfg!(any(target_os = "linux", windows)),
+            Rendering::Wgl | Rendering::Direct3D => cfg!(windows),
+            Rendering::Metal | Rendering::HardwareAccelerated | Rendering::OpenGl => {
+                cfg!(target_os = "macos")
+            }
+        };
+        if !supported {
+            saved.rendering = Rendering::Automatic;
+            invalid = true;
+        }
+        if !cfg!(windows) {
+            saved.card = Card::Automatic;
+            if matches!(
+                saved.presentation,
+                Presentation::LowLatency | Presentation::Compatibility
+            ) {
+                saved.presentation = Presentation::Synchronized;
+                invalid = true;
+            }
+        }
+        (saved, invalid)
+    }
+
+    fn backend(self) -> Option<wgpu::Backends> {
+        match self.rendering {
+            Rendering::Egl => Some(wgpu::Backends::GL),
+            Rendering::Vulkan => Some(wgpu::Backends::VULKAN),
+            Rendering::Metal => Some(wgpu::Backends::METAL),
+            Rendering::Direct3D => Some(wgpu::Backends::DX12),
+            Rendering::Software if cfg!(windows) => Some(wgpu::Backends::DX12),
+            Rendering::Automatic
+                if cfg!(windows)
+                    && (self.card != Card::Automatic
+                        || matches!(
+                            self.presentation,
+                            Presentation::LowLatency | Presentation::Compatibility
+                        )) =>
+            {
+                Some(wgpu::Backends::DX12)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -189,6 +341,7 @@ enum Mode {
     Saved,
     Safe,
     SafeFallback,
+    SoftwareFallback,
     Recovered,
     Interrupted,
     Deferred,
@@ -208,6 +361,8 @@ const SOFTWARE_UNAVAILABLE_NOTICE: &str =
     "Software OpenGL is unavailable on this backend. This run uses automatic OpenGL.";
 const SAFE_FALLBACK_NOTICE: &str =
     "Safe graphics could not initialize with the software request. This run uses automatic OpenGL.";
+const SOFTWARE_FALLBACK_NOTICE: &str =
+    "Default graphics failed to initialize. This run requests software rendering.";
 const SOFTWARE_REQUEST_NOTICE: &str =
     "Software OpenGL was requested. The selected driver may still use hardware acceleration.";
 const RECOVERY_NOTICE: &str =
@@ -218,7 +373,11 @@ const DEFERRED_NOTICE: &str =
 
 impl Startup {
     pub(crate) fn load(root: Option<&Path>, safe: bool) -> Self {
-        Self::load_for_backend(root, safe, cfg!(all(target_os = "linux", panic = "unwind")))
+        Self::load_for_backend(
+            root,
+            safe,
+            cfg!(any(windows, all(target_os = "linux", panic = "unwind"))),
+        )
     }
 
     fn load_for_backend(root: Option<&Path>, safe: bool, software_available: bool) -> Self {
@@ -230,23 +389,9 @@ impl Startup {
         };
         if let Some(path) = &startup.file {
             match fs::read(path) {
-                Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(StoredOptions::Current(saved)) => startup.saved = saved,
-                    Ok(StoredOptions::Legacy(presentation)) => {
-                        startup.saved.presentation = presentation;
-                    }
-                    Err(_) => startup.invalid = true,
-                },
+                Ok(bytes) => (startup.saved, startup.invalid) = Options::read(&bytes),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => startup.invalid = true,
-            }
-            // CGL reports an unavailable accelerated pixel format as an error. The
-            // pinned EGL/WGL paths can supply an empty iterator to eframe's config picker.
-            if !cfg!(target_os = "macos")
-                && startup.saved.rendering == Rendering::HardwareAccelerated
-            {
-                startup.saved.rendering = Rendering::Automatic;
-                startup.invalid = true;
             }
             if !safe
                 && startup.saved != Options::default()
@@ -261,7 +406,7 @@ impl Startup {
     fn effective(&self) -> Options {
         let mut options = match self.mode {
             Mode::Saved => self.saved,
-            Mode::Safe => Options {
+            Mode::Safe | Mode::SoftwareFallback => Options {
                 rendering: Rendering::Software,
                 ..Options::default()
             },
@@ -272,18 +417,83 @@ impl Startup {
         if !self.software_available && options.rendering == Rendering::Software {
             options.rendering = Rendering::Automatic;
         }
+        if !options.rendering.allows_card() {
+            options.card = Card::Automatic;
+        }
+        if options.rendering == Rendering::Wgl
+            && matches!(
+                options.presentation,
+                Presentation::LowLatency | Presentation::Compatibility
+            )
+        {
+            options.presentation = Presentation::Synchronized;
+        }
         options
     }
 
     pub(crate) fn configure(&self, options: &mut eframe::NativeOptions) {
         let effective = self.effective();
         options.renderer = eframe::Renderer::Glow;
-        options.vsync = effective.presentation == Presentation::Synchronized;
+        options.vsync = effective.presentation != Presentation::Immediate;
         options.hardware_acceleration = match effective.rendering {
             Rendering::HardwareAccelerated => eframe::HardwareAcceleration::Required,
             // The Mesa process environment selects software. A glutin Off filter
             // can discard it because EGL checks the config caveat instead.
-            Rendering::Automatic | Rendering::Software => eframe::HardwareAcceleration::Preferred,
+            _ => eframe::HardwareAcceleration::Preferred,
+        };
+        #[cfg(target_os = "linux")]
+        if mesa::use_x11(effective.rendering) {
+            options.event_loop_builder = Some(Box::new(|builder| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                builder.with_x11();
+            }));
+        }
+        let Some(backends) = effective.backend() else {
+            return;
+        };
+        options.renderer = eframe::Renderer::Wgpu;
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
+        setup.instance_descriptor.backends = backends;
+        setup.power_preference = match effective.card {
+            Card::Automatic => wgpu::PowerPreference::None,
+            Card::PowerSaving => wgpu::PowerPreference::LowPower,
+            Card::HighPerformance => wgpu::PowerPreference::HighPerformance,
+        };
+        if effective.rendering == Rendering::Software {
+            setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+                adapters
+                    .iter()
+                    .find(|adapter| {
+                        adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                            && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+                    })
+                    .cloned()
+                    .ok_or_else(|| "No compatible software adapter".into())
+            }));
+        }
+        if backends == wgpu::Backends::DX12 {
+            let dx = &mut setup.instance_descriptor.backend_options.dx12;
+            match effective.presentation {
+                Presentation::LowLatency => {
+                    dx.latency_waitable_object = wgpu::wgt::Dx12UseFrameLatencyWaitableObject::Wait
+                }
+                Presentation::Compatibility => {
+                    dx.presentation_system = wgpu::wgt::Dx12SwapchainKind::DxgiFromHwnd;
+                    dx.latency_waitable_object = wgpu::wgt::Dx12UseFrameLatencyWaitableObject::None;
+                }
+                _ => {}
+            }
+        }
+        options.wgpu_options.wgpu_setup = setup.into();
+        options.wgpu_options.present_mode = match effective.presentation {
+            Presentation::Immediate => wgpu::PresentMode::AutoNoVsync,
+            Presentation::Compatibility => wgpu::PresentMode::Fifo,
+            Presentation::LowLatency | Presentation::Synchronized => wgpu::PresentMode::AutoVsync,
+        };
+        options.wgpu_options.desired_maximum_frame_latency = match effective.presentation {
+            Presentation::LowLatency => Some(1),
+            Presentation::Compatibility => Some(2),
+            _ => None,
         };
     }
 
@@ -295,13 +505,34 @@ impl Startup {
         let mut app_started = false;
         #[cfg(target_os = "linux")]
         let result =
-            if self.effective().rendering == Rendering::Software && mesa::in_software_process() {
+            if self.effective().rendering == Rendering::Glx && !adapters::x11_available(true) {
+                Err(eframe::Error::OpenGL(
+                    "GLX requires an X11 display with GLX support"
+                        .to_owned()
+                        .into(),
+                ))
+            } else if self.effective().backend().is_none() {
                 mesa::catch_empty_config(&mut app_started, |started| attempt(self.clone(), started))
             } else {
                 attempt(self.clone(), &mut app_started)
             };
         #[cfg(not(target_os = "linux"))]
         let result = attempt(self.clone(), &mut app_started);
+        #[cfg(target_os = "linux")]
+        if !app_started
+            && matches!(
+                result,
+                Err(eframe::Error::WinitEventLoop(
+                    winit::error::EventLoopError::Os(_)
+                ))
+            )
+            && !mesa::use_x11(self.effective().rendering)
+            && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_SOCKET").is_some())
+            && adapters::x11_available(false)
+        {
+            return mesa::retry_x11(&self);
+        }
         if self.mode == Mode::Safe
             && self.effective().rendering == Rendering::Software
             && !app_started
@@ -313,6 +544,18 @@ impl Startup {
             return attempt(self, &mut app_started);
         }
         let Some(pending) = self.pending.take() else {
+            if !app_started
+                && self.software_available
+                && self.mode != Mode::SafeFallback
+                && self.saved.rendering != Rendering::Software
+                && self.effective() == Options::default()
+                && let Err(error) = &result
+                && is_graphics_error(error)
+            {
+                eprintln!("Could not initialize default graphics: {error}");
+                self.mode = Mode::SoftwareFallback;
+                return attempt(self, &mut app_started);
+            }
             return result;
         };
         if !pending.is_active() {
@@ -339,7 +582,7 @@ impl Startup {
             return Err(error);
         }
         self.mode = Mode::Recovered;
-        attempt(self, &mut app_started)
+        self.launch(attempt)
     }
 
     fn prepare_pending(&mut self) {
@@ -412,7 +655,10 @@ impl Startup {
 fn is_graphics_error(error: &eframe::Error) -> bool {
     matches!(
         error,
-        eframe::Error::NoGlutinConfigs(..) | eframe::Error::Glutin(_) | eframe::Error::OpenGL(_)
+        eframe::Error::NoGlutinConfigs(..)
+            | eframe::Error::Glutin(_)
+            | eframe::Error::OpenGL(_)
+            | eframe::Error::Wgpu(_)
     )
 }
 
@@ -488,6 +734,7 @@ fn write_options(file: &Path, options: Options) -> io::Result<()> {
 pub(super) struct Graphics {
     startup: Startup,
     driver: Option<Driver>,
+    adapters: Probe,
     pub(super) save_error: Option<String>,
     pub(super) frame_rate: FrameRate,
 }
@@ -506,16 +753,54 @@ impl Graphics {
     ) -> Options {
         use glow::HasContext as _;
 
-        self.driver = creation.gl.as_ref().map(|gl| {
-            // eframe calls its app creator with the OpenGL context current on this thread.
-            unsafe {
-                Driver {
-                    renderer: gl.get_parameter_string(glow::RENDERER),
-                    vendor: gl.get_parameter_string(glow::VENDOR),
-                    version: gl.get_parameter_string(glow::VERSION),
+        self.adapters = Probe::Idle;
+        self.driver = if let Some(state) = &creation.wgpu_render_state {
+            let info = state.adapter.get_info();
+            let api = match info.backend {
+                wgpu::Backend::Gl => "EGL",
+                wgpu::Backend::Vulkan => "Vulkan",
+                wgpu::Backend::Metal => "Metal",
+                wgpu::Backend::Dx12 => "Direct3D 12",
+                other => other.to_str(),
+            };
+            let device = match info.device_type {
+                wgpu::DeviceType::Cpu => "CPU",
+                wgpu::DeviceType::IntegratedGpu => "Integrated GPU",
+                wgpu::DeviceType::DiscreteGpu => "Discrete GPU",
+                wgpu::DeviceType::VirtualGpu => "Virtual GPU",
+                wgpu::DeviceType::Other => "",
+            };
+            Some(Driver {
+                renderer: info.name,
+                vendor: api.into(),
+                version: [device, &info.driver, &info.driver_info]
+                    .into_iter()
+                    .filter(|field| !field.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            })
+        } else {
+            creation.gl.as_ref().map(|gl| {
+                // eframe calls its app creator with the OpenGL context current on this thread.
+                unsafe {
+                    Driver {
+                        renderer: gl.get_parameter_string(glow::RENDERER),
+                        vendor: gl.get_parameter_string(glow::VENDOR),
+                        version: format!(
+                            "{} · {}",
+                            adapters::current_opengl_api(),
+                            gl.get_parameter_string(glow::VERSION)
+                        ),
+                    }
                 }
-            }
-        });
+            })
+        };
+        if let Some(driver) = &self.driver {
+            eprintln!(
+                "Graphics · {} · {} · {}",
+                driver.renderer, driver.vendor, driver.version
+            );
+        }
         let saved = startup.saved;
         self.startup = startup;
         saved
@@ -531,6 +816,7 @@ impl Graphics {
             Mode::Interrupted => Some(INTERRUPTION_NOTICE),
             Mode::Deferred => Some(DEFERRED_NOTICE),
             Mode::SafeFallback => Some(SAFE_FALLBACK_NOTICE),
+            Mode::SoftwareFallback => Some(SOFTWARE_FALLBACK_NOTICE),
             Mode::Saved | Mode::Safe => None,
         }
     }
@@ -540,6 +826,9 @@ impl Graphics {
         ctx: &egui::Context,
         previous_frame: Option<f32>,
     ) {
+        if matches!(self.adapters, Probe::Running(..)) {
+            self.adapters.poll(ctx);
+        }
         if let Some(pending) = &self.startup.pending {
             if previous_frame.is_some() {
                 pending.complete();
@@ -560,8 +849,10 @@ impl Graphics {
         self.startup.file.is_some()
             && self.startup.mode != Mode::Deferred
             && options != self.startup.effective()
-            && !(matches!(self.startup.mode, Mode::Recovered | Mode::Interrupted)
-                && options == self.startup.saved)
+            && !(matches!(
+                self.startup.mode,
+                Mode::Recovered | Mode::Interrupted | Mode::SoftwareFallback
+            ) && options == self.startup.saved)
     }
 
     pub(super) fn save(&mut self, options: Options) -> io::Result<()> {
@@ -571,7 +862,7 @@ impl Graphics {
     }
 
     pub(super) fn show(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         language: Language,
         options: &mut Options,
@@ -593,17 +884,17 @@ impl Graphics {
             ui.small(tr(SOFTWARE_UNAVAILABLE_NOTICE));
         } else if self.startup.mode == Mode::Safe {
             ui.small(tr(
-                "Safe graphics requests software OpenGL for this launch.",
+                "Safe graphics requests software rendering for this launch.",
             ));
         }
-        if self.startup.effective().rendering == Rendering::Software {
+        if !cfg!(windows) && self.startup.effective().rendering == Rendering::Software {
             ui.small(tr(SOFTWARE_REQUEST_NOTICE));
         }
         if let Some(notice) = self.recovery_notice() {
             ui.label(tr(notice));
             if matches!(
                 self.startup.mode,
-                Mode::Recovered | Mode::Interrupted | Mode::Deferred
+                Mode::Recovered | Mode::Interrupted | Mode::Deferred | Mode::SoftwareFallback
             ) {
                 ui.small(tr(
                     "Choose new graphics settings and apply them before restarting.",
@@ -619,37 +910,77 @@ impl Graphics {
         }
         ui.separator();
         ui.strong(tr("Rendering"));
+        let adapters = self.adapters.poll(ui.ctx());
+        let has = |method| adapters.is_some_and(|a| a.methods.contains(&method));
         ui.add_enabled_ui(self.startup.file.is_some(), |ui| {
             ui.radio_value(
                 &mut options.rendering,
                 Rendering::Automatic,
-                tr("Automatic OpenGL"),
+                tr("Automatic"),
             );
+            for (method, label) in [
+                (Rendering::Direct3D, "Direct3D 12"),
+                (Rendering::Metal, "Metal"),
+                (Rendering::Egl, "EGL"),
+                (Rendering::Glx, "GLX"),
+                (Rendering::Vulkan, "Vulkan"),
+            ] {
+                if has(method) {
+                    ui.radio_value(&mut options.rendering, method, label);
+                }
+            }
+            if cfg!(windows) {
+                ui.radio_value(&mut options.rendering, Rendering::Wgl, "OpenGL (WGL)");
+            }
             if cfg!(target_os = "macos") {
+                ui.radio_value(&mut options.rendering, Rendering::OpenGl, "OpenGL");
                 ui.radio_value(
                     &mut options.rendering,
                     Rendering::HardwareAccelerated,
                     tr("Require hardware-accelerated OpenGL"),
                 );
             }
-            if self.startup.software_available {
+            if self.startup.software_available && (!cfg!(windows) || has(Rendering::Software)) {
                 ui.radio_value(
                     &mut options.rendering,
                     Rendering::Software,
-                    tr("Request software OpenGL"),
+                    tr(if cfg!(windows) {
+                        "Software rendering (CPU)"
+                    } else {
+                        "Request software OpenGL"
+                    }),
                 );
             }
+            if adapters.is_none() {
+                ui.small(tr("Checking graphics adapters…"));
+            }
+            if cfg!(windows) && adapters.is_some_and(|a| a.can_choose_card) {
+                ui.separator();
+                ui.strong(tr("Graphics card"));
+                ui.add_enabled_ui(options.rendering.allows_card(), |ui| {
+                    ui.radio_value(&mut options.card, Card::Automatic, tr("Automatic"));
+                    ui.radio_value(&mut options.card, Card::PowerSaving, tr("Power saving"));
+                    ui.radio_value(
+                        &mut options.card,
+                        Card::HighPerformance,
+                        tr("High performance"),
+                    );
+                });
+                if !options.rendering.allows_card() {
+                    ui.small(tr(
+                        "Graphics card selection requires Automatic or Direct3D 12.",
+                    ));
+                }
+            }
         });
-        ui.small(tr("This build uses OpenGL with system-selected drivers."));
         ui.separator();
         ui.strong(tr("Frame presentation"));
-        ui.label(tr(
-            if self.startup.effective().presentation == Presentation::Synchronized {
-                "This run requests vertical sync."
-            } else {
-                "This run requests immediate presentation."
-            },
-        ));
+        ui.label(tr(match self.startup.effective().presentation {
+            Presentation::Synchronized => "This run requests vertical sync.",
+            Presentation::Immediate => "This run requests immediate presentation.",
+            Presentation::LowLatency => "This run requests low latency.",
+            Presentation::Compatibility => "This run requests compatibility mode.",
+        }));
         ui.add_enabled_ui(self.startup.file.is_some(), |ui| {
             ui.radio_value(
                 &mut options.presentation,
@@ -661,6 +992,21 @@ impl Graphics {
                 Presentation::Immediate,
                 tr("Immediate"),
             );
+            if cfg!(windows)
+                && options.rendering != Rendering::Wgl
+                && (options.rendering != Rendering::Automatic || has(Rendering::Direct3D))
+            {
+                ui.radio_value(
+                    &mut options.presentation,
+                    Presentation::LowLatency,
+                    tr("Low latency"),
+                );
+                ui.radio_value(
+                    &mut options.presentation,
+                    Presentation::Compatibility,
+                    tr("Compatibility"),
+                );
+            }
         });
         ui.small(tr(
             "Applies after restarting. The display driver controls swap timing.",
@@ -716,6 +1062,175 @@ mod tests {
 
     fn rejected_open_gl() -> eframe::Error {
         eframe::Error::OpenGL("synthetic renderer failure".to_owned().into())
+    }
+
+    fn wgpu_setup(options: &eframe::NativeOptions) -> &egui_wgpu::WgpuSetupCreateNew {
+        assert_eq!(options.renderer, eframe::Renderer::Wgpu);
+        let egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_options.wgpu_setup else {
+            panic!("the selected backend needs its own device");
+        };
+        setup
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f0038_selects_only_the_requested_api_and_preserves_existing_values() {
+        let root = tempfile::tempdir().unwrap();
+        let load = |rendering: &str| {
+            fs::write(root.path().join("graphics.json"), format!(
+                r#"{{"rendering":"{rendering}","card":"power-saving","presentation":"immediate"}}"#
+            )).unwrap();
+            let startup = Startup::load(Some(root.path()), false);
+            assert!(!native(&startup).vsync);
+            startup
+        };
+        for (id, backend) in [
+            (" EGL ", wgpu::Backends::GL),
+            ("vulkan", wgpu::Backends::VULKAN),
+        ] {
+            let options = native(&load(id));
+            let setup = wgpu_setup(&options);
+            assert_eq!(setup.instance_descriptor.backends, backend);
+            assert_eq!(setup.power_preference, wgpu::PowerPreference::None);
+            assert_eq!(
+                options.wgpu_options.present_mode,
+                wgpu::PresentMode::AutoNoVsync
+            );
+        }
+        let glx = native(&load("glx"));
+        assert_eq!(glx.renderer, eframe::Renderer::Glow);
+        assert!(glx.event_loop_builder.is_some());
+        for id in ["metal", "wgl", "angle", "", "automatic"] {
+            let options = native(&load(id));
+            assert_eq!(options.renderer, eframe::Renderer::Glow);
+            assert!(options.event_loop_builder.is_none());
+        }
+        assert_eq!(load("cpu").effective(), load("software").effective());
+    }
+
+    #[test]
+    fn f2119_native_card_and_presentation_requests_reach_the_renderer() {
+        for (card, expected) in [
+            (Card::PowerSaving, wgpu::PowerPreference::LowPower),
+            (
+                Card::HighPerformance,
+                wgpu::PowerPreference::HighPerformance,
+            ),
+        ] {
+            let mut startup = Startup {
+                saved: Options {
+                    rendering: Rendering::Direct3D,
+                    card,
+                    presentation: Presentation::LowLatency,
+                },
+                ..Startup::default()
+            };
+            let options = native(&startup);
+            let setup = wgpu_setup(&options);
+            assert_eq!(setup.instance_descriptor.backends, wgpu::Backends::DX12);
+            assert_eq!(setup.power_preference, expected);
+            assert_eq!(options.wgpu_options.desired_maximum_frame_latency, Some(1));
+            startup.saved.presentation = Presentation::Compatibility;
+            let options = native(&startup);
+            assert_eq!(options.wgpu_options.present_mode, wgpu::PresentMode::Fifo);
+            assert_eq!(options.wgpu_options.desired_maximum_frame_latency, Some(2));
+            startup.saved.rendering = Rendering::Metal;
+            let options = native(&startup);
+            assert_eq!(
+                wgpu_setup(&options).instance_descriptor.backends,
+                wgpu::Backends::METAL
+            );
+            assert_eq!(
+                wgpu_setup(&options).power_preference,
+                wgpu::PowerPreference::None
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn f2119_failed_wgpu_and_default_start_try_software_once_before_giving_up() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("graphics.json");
+        let saved = br#"{"rendering":"vulkan","presentation":"immediate"}"#;
+        fs::write(&file, saved).unwrap();
+        let mut attempts = Vec::new();
+        let result = Startup::load(Some(root.path()), false).launch(|attempt, _| {
+            let method = attempt.effective().rendering;
+            attempts.push(method);
+            if method == Rendering::Vulkan {
+                return Err(egui_wgpu::WgpuError::NoSurfaceFormatsAvailable.into());
+            }
+            Err(rejected_open_gl())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            attempts,
+            [Rendering::Vulkan, Rendering::Automatic, Rendering::Software]
+        );
+        assert_eq!(fs::read(file).unwrap(), saved);
+        assert!(!root.path().join(Pending::FILE_NAME).exists());
+        assert_eq!(
+            Startup::load(Some(root.path()), false).effective(),
+            Options::default()
+        );
+    }
+
+    #[test]
+    fn f2119_unavailable_rendering_does_not_discard_valid_presentation() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("graphics.json");
+        for rendering in [r#""invalid""#, "true", "42", "[]"] {
+            let text = format!(r#"{{"rendering":{rendering},"presentation":"immediate"}}"#);
+            fs::write(&file, &text).unwrap();
+            let startup = Startup::load(Some(root.path()), false);
+            assert!(startup.invalid);
+            assert!(!native(&startup).vsync);
+            assert_eq!(native(&startup).renderer, eframe::Renderer::Glow);
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f0038_graphics_apply_and_restart_selects_a_linux_renderer() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        let mut settings = Settings::default();
+        settings.graphics.startup = Startup::load(Some(root.path()), false);
+        settings.open_graphics();
+        let without_adapters = settings_frame(&ctx, &mut settings, vec![]);
+        assert!(!settings_nodes(&without_adapters).any(|(_, node)| {
+            matches!(
+                node.label(),
+                Some("EGL" | "GLX" | "Vulkan" | "Metal" | "Graphics card")
+            )
+        }));
+        settings.graphics.adapters = Probe::Ready(adapters::Adapters {
+            methods: vec![Rendering::Egl, Rendering::Glx, Rendering::Vulkan],
+            ..Default::default()
+        });
+        let view = settings_frame(&ctx, &mut settings, vec![]);
+        assert!(settings_nodes(&view).any(|(_, node)| node.label() == Some("GLX")));
+        let view = settings_click(&ctx, &mut settings, &view, "EGL");
+        settings_click(&ctx, &mut settings, &view, "Cancel");
+        assert!(!root.path().join("graphics.json").exists());
+        settings.open_graphics();
+        let view = settings_frame(&ctx, &mut settings, vec![]);
+        let view = settings_click(&ctx, &mut settings, &view, "Vulkan");
+        settings_click(&ctx, &mut settings, &view, "Apply and restart");
+        assert_eq!(
+            settings.take_settings_restart(),
+            Some(crate::settings::Restart::Graphics)
+        );
+        let next = native(&Startup::load(Some(root.path()), false));
+        assert_eq!(next.renderer, eframe::Renderer::Wgpu);
+        assert_eq!(
+            native(&settings.graphics.startup).renderer,
+            eframe::Renderer::Glow
+        );
     }
 
     #[test]
@@ -803,7 +1318,14 @@ mod tests {
                 })
                 .is_err()
         );
-        assert_eq!(attempts, if cfg!(target_os = "linux") { 2 } else { 1 });
+        assert_eq!(
+            attempts,
+            if cfg!(any(target_os = "linux", windows)) {
+                2
+            } else {
+                1
+            }
+        );
         assert_eq!(fs::read(&receipt).unwrap(), recorded_failure);
 
         let ctx = Context::default();
@@ -957,6 +1479,7 @@ mod tests {
             Mode::Interrupted,
             Mode::Deferred,
             Mode::SafeFallback,
+            Mode::SoftwareFallback,
         ] {
             assert_eq!(
                 mesa::fallback_mode(OsStr::new(mesa::fallback_phase(mode))),
@@ -1285,22 +1808,31 @@ mod tests {
             let mut settings = Settings::default();
             settings.graphics.startup =
                 Startup::load_for_backend(Some(root.path()), true, software_available);
+            settings.graphics.adapters = Probe::Ready(adapters::Adapters {
+                methods: vec![Rendering::Software],
+                ..Default::default()
+            });
             settings.open_graphics();
 
             let view = settings_frame(&ctx, &mut settings, vec![]);
+            let label = if cfg!(windows) {
+                "Software rendering (CPU)"
+            } else {
+                "Request software OpenGL"
+            };
             let view = if software_available {
-                assert!(settings_nodes(&view).any(|(_, node)| {
-                    node.value().or_else(|| node.label()) == Some(SOFTWARE_REQUEST_NOTICE)
-                }));
-                settings_click(&ctx, &mut settings, &view, "Request software OpenGL")
+                assert!(
+                    cfg!(windows)
+                        || settings_nodes(&view).any(|(_, node)| {
+                            node.value().or_else(|| node.label()) == Some(SOFTWARE_REQUEST_NOTICE)
+                        })
+                );
+                settings_click(&ctx, &mut settings, &view, label)
             } else {
                 assert!(settings_nodes(&view).any(|(_, node)| {
                     node.value().or_else(|| node.label()) == Some(SOFTWARE_UNAVAILABLE_NOTICE)
                 }));
-                assert!(
-                    !settings_nodes(&view)
-                        .any(|(_, node)| node.label() == Some("Request software OpenGL"))
-                );
+                assert!(!settings_nodes(&view).any(|(_, node)| node.label() == Some(label)));
                 view
             };
             let draft = settings_click(&ctx, &mut settings, &view, "Immediate");

@@ -471,14 +471,18 @@ impl Language {
             "In use" => "使用中",
             "Renderer details unavailable" => "描画器の詳細を取得できません",
             "Rendering" => "描画方式",
-            "Automatic OpenGL" => "OpenGL（自動）",
-            "Require hardware-accelerated OpenGL" => "ハードウェアアクセラレーションを必須にする",
-            "This build uses OpenGL with system-selected drivers." => {
-                "このビルドは、システムが選択したドライバーで OpenGL を使います。"
+            "Checking graphics adapters…" => "描画アダプターを確認中…",
+            "Graphics card" => "グラフィックスカード",
+            "Power saving" => "省電力",
+            "High performance" => "高パフォーマンス",
+            "Graphics card selection requires Automatic or Direct3D 12." => {
+                "カードを選ぶには「自動」または Direct3D 12 を選択してください。"
             }
+            "Require hardware-accelerated OpenGL" => "ハードウェアアクセラレーションを必須にする",
+            "Software rendering (CPU)" => "ソフトウェア描画（CPU）",
             "Request software OpenGL" => "ソフトウェア OpenGL を要求",
-            "Safe graphics requests software OpenGL for this launch." => {
-                "セーフ起動では今回のみソフトウェア OpenGL を要求します。"
+            "Safe graphics requests software rendering for this launch." => {
+                "セーフ起動では今回のみソフトウェア描画を要求します。"
             }
             "Software OpenGL was requested. The selected driver may still use hardware acceleration." => {
                 "ソフトウェア OpenGL を要求しました。選択されたドライバーがハードウェアアクセラレーションを使う場合があります。"
@@ -487,7 +491,10 @@ impl Language {
                 "このバックエンドではソフトウェア OpenGL を利用できないため、今回は自動設定を使います。"
             }
             "Safe graphics could not initialize with the software request. This run uses automatic OpenGL." => {
-                "セーフ起動でソフトウェア OpenGL を初期化できなかったため、今回は自動設定を使います。"
+                "セーフ起動でソフトウェア描画を初期化できなかったため、今回は自動設定を使います。"
+            }
+            "Default graphics failed to initialize. This run requests software rendering." => {
+                "既定の描画方式を初期化できなかったため、今回はソフトウェア描画を要求しています。"
             }
             "Saved graphics settings failed to initialize. This run uses default graphics settings." => {
                 "保存済みのグラフィックス設定で初期化できなかったため、今回は既定の設定を使います。"
@@ -508,6 +515,10 @@ impl Language {
             "Frame presentation" => "フレーム表示",
             "This run requests vertical sync." => "この起動では垂直同期を要求しています。",
             "This run requests immediate presentation." => "この起動では即時表示を要求しています。",
+            "This run requests low latency." => "この起動では低遅延を要求しています。",
+            "This run requests compatibility mode." => "この起動では互換モードを要求しています。",
+            "Low latency" => "低遅延",
+            "Compatibility" => "互換モード",
             "Vertical sync (default)" => "垂直同期（既定）",
             "Immediate" => "即時表示",
             "Applies after restarting. The display driver controls swap timing." => {

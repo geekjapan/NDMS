@@ -72,6 +72,7 @@ fn native_editor_routes_keys_and_restores_parent_focus() {
     let result = eframe::run_native(
         PARENT,
         eframe::NativeOptions {
+            renderer: eframe::Renderer::Glow,
             viewport: egui::ViewportBuilder::default().with_inner_size([400.0, 300.0]),
             persistence_path: Some(scratch.path().join("viewport.ron")),
             event_loop_builder: Some(Box::new(|builder| {
