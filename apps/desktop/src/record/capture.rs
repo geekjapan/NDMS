@@ -3809,6 +3809,54 @@ mod tests {
     }
 
     #[test]
+    fn f0901_output_loss_before_the_first_ui_tick_keeps_rendered_bus_frames() {
+        use crate::record::{Phase, RecordingAction};
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_project::ProjectDocument;
+
+        let ctx = Context::default();
+        let scratch = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "tracks": [{"type": 0, "armed": true, "recordInput": -1}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(scratch.path().to_owned());
+        app.playback
+            .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+        app.playback.beat = 1.0;
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(app.playback.playing, "{:?}", app.recording.message);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.playback.input_clock().unwrap().1 < 24_512 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.playback.replace_project();
+        while app.recording.capturing() && Instant::now() < deadline {
+            app.recording_tick(&ctx);
+            std::thread::yield_now();
+        }
+        let Phase::Review(review) = &app.recording.phase else {
+            panic!("lost the first rendered block: {:?}", app.recording.message);
+        };
+        assert!(review.report.problem.is_some());
+        let [take] = review.recording.takes() else {
+            panic!("expected one interrupted take");
+        };
+        assert_eq!(take.start_frame, 24_000);
+        assert!(take.frame_count >= 512);
+        assert_eq!(take.audio[0].missing_frames, 0);
+        assert!(!app.playback.playing);
+        assert_eq!(app.playback.beat, 1.0);
+    }
+
+    #[test]
     fn arrangement_internal_bus_stop_reports_playback_failure_and_retains_the_prefix() {
         use crate::record::Phase;
         use eframe::egui::Context;
