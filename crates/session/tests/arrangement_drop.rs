@@ -242,3 +242,92 @@ fn invalid_last_placement_preserves_all_rows_and_the_redo_stack() {
     session.redo(stamp).unwrap();
     assert_eq!(session.document().manifest(), &after);
 }
+
+#[test]
+fn device_automation_notice_only_follows_a_committed_unlocked_cross_layout_move() {
+    for (locked, copy, matching, beat, notice) in [
+        (false, false, false, 1., true),
+        (true, false, false, 1., false),
+        (false, true, false, 1., false),
+        (false, false, true, 1., false),
+        (false, false, false, 4., false),
+    ] {
+        let doc = ProjectDocument::new();
+        let mut data = doc.manifest().clone();
+        data["tracks"] = json!([
+            {"type":1,"instrument":{"kind":0},"midiClips":[{"startBeat":0,"lengthBeats":2}],
+             "automation":[{"target":2,"deviceIndex":-1,"paramIndex":2,"points":[{"beat":beat,"value":0.5}]}]},
+            {"type":1,"instrument":{"kind":if matching {0} else {1}}}
+        ]);
+        let mut session = ProjectSession::new(doc.with_manifest(data).unwrap());
+        if locked {
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::SetAutomationLock { enabled: true }],
+                )
+                .unwrap();
+        }
+        let source = session.track_id(0).unwrap();
+        let clips = vec![(
+            session.clip_id(source, ClipKind::Midi, 0).unwrap(),
+            session.track_id(1).unwrap(),
+            6.,
+        )];
+        let command = if copy {
+            Command::DuplicateClipBlock {
+                clips,
+                linked: false,
+                manual_tempo: None,
+            }
+        } else {
+            session.arrangement_move(clips)
+        };
+        let preview = session.preview(session.stamp(), &[command]).unwrap();
+        assert!(!session.move_kept_device_automation());
+        let stamp = session.commit_preview(preview).unwrap();
+        assert_eq!(session.move_kept_device_automation(), notice);
+        let rows = &session.document().manifest()["tracks"];
+        if matching {
+            assert_eq!(rows[1]["automation"][0]["points"][0]["beat"], 7.);
+        } else {
+            assert_eq!(rows[0]["automation"][0]["points"][0]["beat"], beat);
+        }
+        session.undo(stamp).unwrap();
+        assert!(!session.move_kept_device_automation());
+        session.redo(session.stamp()).unwrap();
+        assert!(!session.move_kept_device_automation());
+    }
+}
+
+#[test]
+fn colliding_moved_automation_rejects_the_whole_edit_and_preserves_redo() {
+    let doc = ProjectDocument::new();
+    let mut data = doc.manifest().clone();
+    data["tracks"] = json!([{"type":1, "midiClips":[{"startBeat":0,"lengthBeats":1},{"startBeat":2,"lengthBeats":1}],
+        "automation":[{"target":0,"points":[{"beat":0.25,"value":0.4},{"beat":2.25,"value":0.8}]}]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(data).unwrap());
+    let before = session.document().manifest().clone();
+    let id = session.track_id(0).unwrap();
+    let clips = (0..2)
+        .map(|index| (session.clip_id(id, ClipKind::Midi, index).unwrap(), id, 5.))
+        .collect();
+    let cmd = session.arrangement_move(clips);
+    let locked = session
+        .apply(
+            session.stamp(),
+            &[Command::SetAutomationLock { enabled: true }],
+        )
+        .unwrap();
+    assert!(session.automation_locked());
+    let stamp = session.undo(locked).unwrap();
+    assert!(matches!(
+        session.apply(stamp, &[cmd]),
+        Err(SessionError::InvalidEdit(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.move_kept_device_automation());
+    session.redo(stamp).unwrap();
+    assert!(session.automation_locked());
+}

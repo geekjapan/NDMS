@@ -25,7 +25,46 @@ impl Visibility {
     }
 }
 
+pub(crate) fn automation_notice(
+    session: &ProjectSession,
+    commands: &[Command],
+) -> Option<&'static str> {
+    if session.move_kept_device_automation() {
+        Some(
+            "Device automation stayed on the source track. Only volume and pan followed the clips.",
+        )
+    } else if let [Command::SetAutomationLock { enabled }] = commands {
+        Some(if *enabled {
+            "Envelopes locked. Clip moves keep automation in place."
+        } else {
+            "Envelopes follow clips."
+        })
+    } else {
+        None
+    }
+}
+
 impl Arrangement {
+    pub(super) fn lock_envelopes(
+        &self,
+        ui: &mut Ui,
+        header: Rect,
+        session: &ProjectSession,
+        commands: &mut Vec<Command>,
+    ) {
+        let locked = session.automation_locked();
+        let rect = Rect::from_center_size(header.right_center() - vec2(115., 0.), vec2(62., 20.));
+        if ui
+            .place(rect, Button::new("Lock").selected(locked))
+            .on_hover_text(
+                "Lock envelopes to keep automation in place when moving or copying clips",
+            )
+            .clicked()
+        {
+            commands.push(Command::SetAutomationLock { enabled: !locked });
+        }
+    }
+
     pub(crate) fn set_automation_mode(&mut self, on: bool) {
         self.automation_mode = on;
         self.automation.flipped.clear();

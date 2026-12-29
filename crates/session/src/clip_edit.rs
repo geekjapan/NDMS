@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
-use crate::{ClipAdsr, ClipId, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, SessionError};
+use crate::{
+    ClipAdsr, ClipEnvelopePoint, ClipId, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command,
+    SessionError,
+};
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
@@ -111,21 +114,22 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if points.is_empty() {
                 data.remove(field);
             } else {
-                let original = data.get(field).and_then(Value::as_array);
-                let values = points
-                    .iter()
-                    .map(|point| {
-                        original
-                            .and_then(|rows| {
-                                rows.iter().find(|row| {
-                                    row["beat"].as_f64().unwrap_or(0.0) == point.beat
-                                        && row["value"].as_f64() == Some(point.value)
-                                        && row["curve"].as_f64().unwrap_or(0.0) == point.curve
-                                })
-                            })
-                            .cloned()
-                            .unwrap_or_else(|| json!(point))
-                    })
+                let previous = data
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| {
+                        let point = ClipEnvelopePoint {
+                            beat: row["beat"].as_f64().unwrap_or(0.0),
+                            value: row["value"].as_f64()?,
+                            curve: row["curve"].as_f64().unwrap_or(0.0),
+                        };
+                        Some((point, row))
+                    });
+                let values = ClipEnvelopePoint::match_occurrences(points, previous)
+                    .zip(points)
+                    .map(|(row, point)| row.cloned().unwrap_or_else(|| json!(point)))
                     .collect();
                 data.insert(field.into(), Value::Array(values));
             }

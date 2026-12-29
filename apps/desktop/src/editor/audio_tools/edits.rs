@@ -25,8 +25,8 @@ impl Bounds {
         self.min() + height * (1.0 - self.min())
     }
 
-    fn shows(self, beat: f64) -> bool {
-        (0.0..=self.length).contains(&beat)
+    pub(super) fn shows(self, beat: f64) -> bool {
+        (0.0..=self.length + 1e-9).contains(&beat)
     }
 }
 

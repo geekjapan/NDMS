@@ -431,3 +431,36 @@ fn drag_copy_transfers_device_automation_only_to_matching_layouts() {
         );
     }
 }
+
+#[test]
+fn duplicate_range_carves_only_the_shortened_audio_landing_when_tempo_changes() {
+    let (_root, session) = fixture(
+        json!({"startBeat":0,"lengthFrames":24000}),
+        json!([{"target":6,"points":[{"beat":0,"value":120.},{"beat":1,"value":120.},{"beat":2,"value":60.}]}]),
+    );
+    let mut data = session.document().manifest().clone();
+    let mut next = data["tracks"][0]["audioClips"][0].clone();
+    next["startBeat"] = json!(2.);
+    next["lengthFrames"] = json!(96000);
+    data["tracks"][0]["audioClips"]
+        .as_array_mut()
+        .unwrap()
+        .push(next);
+    let mut session = ProjectSession::new(session.document().clone().with_manifest(data).unwrap());
+    let before = session.document().manifest().clone();
+    let commands = session
+        .duplicate_arrangement_range(&[session.track_id(0).unwrap()], [0., 2.])
+        .unwrap();
+    session.apply(session.stamp(), &commands).unwrap();
+    let after = session.document().manifest().clone();
+    let clips = after["tracks"][0]["audioClips"].as_array().unwrap();
+    assert_eq!(clips.len(), 3);
+    assert_eq!(clips[1]["startBeat"], 2.5);
+    assert_eq!(clips[1]["lengthFrames"], 72000);
+    assert_eq!(clips[2]["startBeat"], 2.);
+    assert_eq!(clips[2]["lengthFrames"], 24000);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}

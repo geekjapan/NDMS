@@ -607,3 +607,120 @@ fn sub_sample_audio_overhang_does_not_leave_a_fragment_on_a_section_edit() {
         }
     }
 }
+
+#[test]
+fn empty_section_duplicate_inserts_a_gap_without_losing_takes_or_automation() {
+    let temp = tempfile::tempdir().unwrap();
+    let sample = temp.path().join("take.wav");
+    Audio {
+        sample_rate: 8000,
+        frames: vec![[0.; 2]; 8000],
+    }
+    .write_wav_with_channels(&sample, 1)
+    .unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(temp.path(), &sample)
+        .unwrap();
+    let mut session = fixture(
+        doc,
+        project(),
+        json!([
+            {"type":0,"takes":[{"sample":sample,"originBeat":8,"lengthFrames":8000,"id":9,"group":1,"number":1}],
+             "audioClips":[{"sample":sample,"startBeat":8,"lengthFrames":8000,"takeId":9}]},
+            {"type":1,"midiClips":[{"startBeat":4,"lengthBeats":8,"notes":[
+                {"start":1,"length":0.2,"pitch":55},{"start":5,"length":0.2,"pitch":57}
+            ]}],"automation":[{"target":0,"points":[{"beat":5,"value":0.1},{"beat":9,"value":0.9}]}]}
+        ]),
+    );
+    let before = manifest(&session).clone();
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0);
+    apply(&mut session, Command::DuplicateEmptySection { index: 1 });
+    let after = manifest(&session).clone();
+    let markers = &after["sections"];
+    assert_eq!(markers[2]["name"], "B");
+    assert_eq!(markers[2]["extension"], true);
+    assert_eq!(markers[2]["start"], 8.);
+    assert_eq!(markers[3]["start"], 12.);
+    assert_eq!(session.clip_id(track, ClipKind::Audio, 0), clip);
+    let audio = &after["tracks"][0];
+    assert_eq!(audio["takes"][0]["originBeat"], 12.);
+    assert_eq!(audio["audioClips"][0]["startBeat"], 12.);
+    assert_eq!(audio["audioClips"][0]["takeId"], 9);
+    let midi = &after["tracks"][1];
+    assert_eq!(placed_notes(midi), [(55, 5.), (57, 13.)]);
+    let points = &midi["automation"][0]["points"];
+    near(value_at(points, 10.), 0.7);
+    near(value_at(points, 13.), 0.9);
+    assert_eq!(
+        after["master"]["automation"][0],
+        before["master"]["automation"][0]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &after);
+    let path = temp.path().join("gap.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(reopened.manifest()["sections"], after["sections"]);
+    let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["takeId"], 9);
+    assert!(
+        reopened
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .unwrap()
+            .is_file()
+    );
+}
+
+#[test]
+fn deleting_a_marker_preserves_the_other_identical_marker_with_its_own_metadata() {
+    let mut session = fixture(
+        ProjectDocument::new(),
+        json!([
+            {"start":0,"length":4,"name":"same","extra":1},
+            {"start":0,"length":4,"name":"same","extra":2}
+        ]),
+        json!([{"type":0,"frozenState":"opaque"}]),
+    );
+    let before = manifest(&session).clone();
+    apply(&mut session, Command::DeleteSectionMarker { index: 0 });
+    assert_eq!(
+        manifest(&session)["sections"],
+        json!([before["sections"][1]])
+    );
+    assert_eq!(manifest(&session)["tracks"], before["tracks"]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
+}
+
+#[test]
+fn frozen_audio_rejects_content_edits_without_shifting_earlier_rows() {
+    let mut session = fixture(
+        ProjectDocument::new(),
+        project(),
+        json!([
+            {"type":1,"midiClips":[{"startBeat":5,"lengthBeats":2}]},
+            {"type":0,"frozenState":"opaque"}
+        ]),
+    );
+    let before = manifest(&session).clone();
+    let stamp = session.stamp();
+    for edit in [
+        Command::DuplicateEmptySection { index: 0 },
+        Command::DuplicateSectionWithContent { index: 0 },
+        Command::MoveSectionWithContent {
+            index: 0,
+            to_boundary: 2,
+        },
+        Command::DeleteSectionWithContent { index: 0 },
+    ] {
+        assert!(matches!(
+            session.apply(stamp, &[edit]),
+            Err(ndms_session::SessionError::InvalidEdit(_))
+        ));
+        assert_eq!(manifest(&session), &before);
+        assert!(!session.can_undo());
+    }
+}

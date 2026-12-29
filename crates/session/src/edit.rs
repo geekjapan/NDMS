@@ -59,6 +59,7 @@ pub(crate) struct Candidate<'a> {
     pub(crate) grouping_budget: Option<ndms_racks::RackReadBudget>,
     pub(crate) automation_overrides: Option<&'a HashSet<ManualTarget>>,
     pub(crate) automation_resumes: HashSet<ManualTarget>,
+    pub(crate) kept_device_automation: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -81,6 +82,7 @@ impl<'a> Candidate<'a> {
             grouping_budget: None,
             automation_overrides: None,
             automation_resumes: HashSet::new(),
+            kept_device_automation: false,
         }
     }
 
@@ -312,6 +314,7 @@ impl<'a> Candidate<'a> {
             | SetMeterMarker { .. }
             | DeleteMeterMarker { .. }
             | SetLoop { .. }
+            | SetAutomationLock { .. }
             | SetMetronome { .. }
             | SetClickPattern { .. }
             | SetMasterVolume { .. }
@@ -325,7 +328,9 @@ impl<'a> Candidate<'a> {
             UpdateSectionMarker { index, section } => {
                 crate::section_edit::update_marker(self, *index, section)?;
             }
-            MoveSectionWithContent { .. }
+            DeleteSectionMarker { index } => crate::section_edit::delete_marker(self, *index)?,
+            DuplicateEmptySection { .. }
+            | MoveSectionWithContent { .. }
             | DuplicateSectionWithContent { .. }
             | DeleteSectionWithContent { .. } => crate::section_edit::apply(self, command)?,
             InsertArrangementTime {
@@ -898,7 +903,13 @@ impl<'a> Candidate<'a> {
                 target,
                 beat,
                 point,
-            } => crate::curves::automation(self, *target, *beat, *point)?,
+            } => crate::curves::automation(self, *target, *beat, None, point.map(|p| (*beat, p)))?,
+            EditAutomationPointAt {
+                target,
+                beat,
+                occurrence,
+                point,
+            } => crate::curves::automation(self, *target, *beat, Some(*occurrence), *point)?,
             ClearMasterVolumeAutomation => {
                 if !self.manifest["masterVolumeAutomation"].is_null() {
                     list(&mut self.manifest, "masterVolumeAutomation")?.clear();

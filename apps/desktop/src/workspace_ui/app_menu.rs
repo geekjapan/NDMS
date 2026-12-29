@@ -327,6 +327,13 @@ impl Desktop {
                     ctx.request_repaint();
                     ui.close();
                 }
+                let mut sections = self.settings.current.arrangement_show_sections;
+                if ui.checkbox(&mut sections, tr("Sections")).changed() {
+                    actions.push(Action::ArrangementCommand(
+                        crate::arrangement::ArrangementCommand::ToggleSections,
+                    ));
+                    ui.close();
+                }
                 if ui
                     .checkbox(
                         &mut self.settings.current.arrangement_show_meter_track,
@@ -518,6 +525,14 @@ impl Desktop {
                 );
                 if self.view == View::Arrangement && !self.clip_maximized {
                     ui.separator();
+                    let mut locked = workspace.session.automation_locked();
+                    if ui.checkbox(&mut locked, tr("Lock envelopes")).changed() {
+                        actions.push(Action::PanelCommands(
+                            workspace.session.stamp(),
+                            vec![Command::SetAutomationLock { enabled: locked }],
+                        ));
+                        ui.close();
+                    }
                     for (label, action) in [
                         ("Cut clip", Cut),
                         ("Copy clip", Copy),

@@ -46,6 +46,9 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             start_beat,
             end_beat,
         } => set_loop(manifest, *enabled, *start_beat, *end_beat)?,
+        SetAutomationLock { enabled } => {
+            set_bool(&mut manifest["transport"], "automationLock", *enabled)?
+        }
         SetMetronome { enabled } => set_bool(&mut manifest["transport"], "metronomeOn", *enabled)?,
         SetClickPattern {
             bar,

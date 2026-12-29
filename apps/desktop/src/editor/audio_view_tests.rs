@@ -1926,3 +1926,152 @@ fn escape_during_envelope_amount_drag_preserves_the_time_selection() {
     );
     assert!(!session.can_undo());
 }
+
+#[test]
+fn envelope_reload_keeps_only_the_selected_occurrences_in_stable_order() {
+    use ndms_session::{ClipEnvelopeLane, ClipEnvelopePoint as Point};
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000,
+        "volumeEnvelope":[
+            {"beat":1., "value":0.2, "curve":0.25},
+            {"beat":1., "value":0.2, "curve":0.25},
+            {"beat":7., "value":0.4, "extra":"hidden"}
+        ]
+    }));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let at = line[0].lerp(*line.last().unwrap(), 0.5) - vec2(0.0, 20.0);
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+    );
+    let (_, commands) = view.draw(
+        &session,
+        0,
+        0.,
+        vec![envelope_key(Key::A, Modifiers::COMMAND)],
+    );
+    assert!(commands.is_empty());
+    let point = Point {
+        beat: 1.,
+        value: 0.2,
+        curve: 0.25,
+    };
+    let new_curve = Point {
+        curve: -0.5,
+        ..point
+    };
+    let new_value = Point {
+        value: 0.5,
+        ..point
+    };
+    let hidden = Point {
+        beat: 7.,
+        value: 0.4,
+        curve: 0.,
+    };
+    let clip = session
+        .clip_id(
+            session.track_id(0).unwrap(),
+            ndms_session::ClipKind::Audio,
+            0,
+        )
+        .unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetClipEnvelope {
+                clip,
+                lane: ClipEnvelopeLane::Volume,
+                points: vec![point, new_curve, point, new_value, point, hidden],
+            }],
+        )
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let (_, commands) = view.draw(
+        &session,
+        0,
+        0.,
+        vec![envelope_key(Key::Delete, Modifiers::NONE)],
+    );
+    let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
+        panic!("one envelope edit expected")
+    };
+    assert_eq!(points, &[new_curve, new_value, point, hidden]);
+    let after = session.apply(session.stamp(), &commands).unwrap();
+    let edited = session.document().manifest().clone();
+    assert_eq!(
+        edited["tracks"][0]["audioClips"][0]["volumeEnvelope"][3]["extra"],
+        "hidden"
+    );
+    let undone = session.undo(after).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+}
+
+#[test]
+fn drawing_after_coincident_points_keeps_order_and_a_later_line_keeps_the_new_selection() {
+    let mut session = session(json!({
+        "sample":SAMPLE, "startBeat":0, "lengthFrames":96_000,
+        "volumeEnvelope":[{"beat":1., "value":0.5}, {"beat":1., "value":0.5, "curve":0.3}]
+    }));
+    let mut view = EnvelopeView::new();
+    view.editor.grid_settings.snap = true;
+    let (output, _) = view.draw(&session, 0, 0., vec![]);
+    let (output, _) = view.click(&session, 0, 0., &output, "Envelope");
+    let (output, _) = view.click(&session, 0, 0., &output, "Draw");
+    let line = envelope_path(&output);
+    let from = line[0];
+    let to = *line.last().unwrap();
+    let point = from.lerp(to, 0.25) - vec2(0., 24.);
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(point), button(point, true)],
+    );
+    let (_, commands) = view.draw(&session, 0, 0., vec![button(point, false)]);
+    let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
+        panic!("draw inserts one point")
+    };
+    assert_eq!(points.len(), 3);
+    assert!(points.iter().all(|p| p.beat == 1.));
+    assert_eq!((points[0].curve, points[1].curve), (0., 0.3));
+    assert!(points[2].value > 0.5);
+    session.apply(session.stamp(), &commands).unwrap();
+
+    let (output, _) = view.draw(&session, 0, 0., vec![]);
+    view.click(&session, 0, 0., &output, "Line");
+    let a = from.lerp(to, 0.5);
+    let b = from.lerp(to, 0.75) + vec2(0., 16.);
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(a), button(a, true)],
+    );
+    let (_, commands) = view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(b), button(b, false)],
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let (_, commands) = view.draw(
+        &session,
+        0,
+        0.,
+        vec![envelope_key(Key::Delete, Modifiers::NONE)],
+    );
+    let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
+        panic!("the drawn point remains selected")
+    };
+    assert_eq!(points.len(), 4);
+    assert_eq!((points[0].curve, points[1].curve), (0., 0.3));
+    assert!(points[2].beat > 1.);
+}

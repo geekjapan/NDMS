@@ -101,6 +101,15 @@ impl ProjectSession {
         tracks: &[TrackId],
         bounds: [f64; 2],
     ) -> Result<Vec<ClipSnapshot>, SessionError> {
+        self.capture_range(tracks, bounds, true)
+    }
+
+    fn capture_range(
+        &self,
+        tracks: &[TrackId],
+        bounds: [f64; 2],
+        with_automation: bool,
+    ) -> Result<Vec<ClipSnapshot>, SessionError> {
         validate_bounds(bounds)?;
         let clock = self.playback_tempo()?;
         let mut media = SessionMedia::new(self.document(), clock);
@@ -118,19 +127,82 @@ impl ProjectSession {
                 };
                 ensure_unfrozen(row)?;
                 let (piece, _) = media.arrangement_slice(clip, &span, from, to, false)?;
-                let rounding = media.arrangement_rounding_seconds(&piece, &span, from, to);
-                let automation =
-                    capture_automation(manifest, &self.current.ids.0, track, from, to, rounding)?;
+                let automation = if with_automation {
+                    let rounding = media.arrangement_rounding_seconds(&piece, &span, from, to);
+                    Some(capture_automation(
+                        manifest,
+                        &self.current.ids.0,
+                        track,
+                        from,
+                        to,
+                        rounding,
+                    )?)
+                } else {
+                    None
+                };
                 let pos = ClipPosition {
                     track,
                     kind,
                     index,
                     session: false,
                 };
-                saved.push(self.capture_clip(pos, &piece, Some(automation))?);
+                saved.push(self.capture_clip(pos, &piece, automation)?);
             }
         }
         Ok(saved)
+    }
+
+    /// Repeat only the clips on rows touched by the selection. Unlike a section
+    /// insertion, this overwrites the next range and leaves automation in place.
+    pub fn duplicate_arrangement_range(
+        &self,
+        tracks: &[TrackId],
+        bounds: [f64; 2],
+    ) -> Result<Vec<Command>, SessionError> {
+        let saved = self.capture_range(tracks, bounds, false)?;
+        let [start, end] = bounds;
+        let length = end - start;
+        validate_bounds([end, end + length])?;
+        let mut media = SessionMedia::new(self.document(), self.playback_tempo()?);
+        let mut commands = Vec::new();
+        for group in saved.chunk_by(|a, b| a.source_track() == b.source_track()) {
+            let track = group[0].source_track();
+            let carve = |bounds| Command::CarveClipRange {
+                tracks: vec![track],
+                bounds,
+                cut: false,
+                manual_tempo: self.manual_tempo_bpm(),
+            };
+            // Natural-rate audio can cover a different beat span after a tempo change.
+            let mut spans = Vec::new();
+            let mut changed = false;
+            if group[0].kind() == ClipKind::Audio {
+                for clip in group {
+                    let mut piece = clip.0.clip.clone();
+                    let source = media
+                        .arrangement_clip(&piece, ClipKind::Audio, f64::INFINITY)?
+                        .unwrap();
+                    let at = clip.start_beat() + length;
+                    set_number(&mut piece, "startBeat", at, 0.)?;
+                    let placed = media
+                        .arrangement_clip(&piece, ClipKind::Audio, f64::INFINITY)?
+                        .unwrap();
+                    changed |= (placed.end - source.end - length).abs() > EDGE;
+                    spans.push([at, placed.end]);
+                }
+            }
+            if changed {
+                commands.extend(spans.into_iter().map(carve));
+            } else {
+                commands.push(carve([end, end + length]));
+            }
+            commands.extend(group.iter().map(|clip| Command::PasteClip {
+                track,
+                start_beat: clip.start_beat() + length,
+                clip: clip.clone(),
+            }));
+        }
+        Ok(commands)
     }
 }
 
@@ -226,6 +298,14 @@ pub(crate) enum BlockAction {
 }
 
 impl ProjectSession {
+    pub fn automation_locked(&self) -> bool {
+        self.document().manifest()["transport"]["automationLock"] == true
+    }
+
+    pub fn move_kept_device_automation(&self) -> bool {
+        self.kept_device_automation_at == Some(self.stamp)
+    }
+
     /// A lone clip with no automation or neighbours can move even when its media is offline.
     pub fn arrangement_move(&self, clips: Vec<(ClipId, TrackId, f64)>) -> Command {
         let tracks = &self.document().manifest()["tracks"];
@@ -307,6 +387,7 @@ pub(crate) fn place_block(
     }
     if matches!(action, BlockAction::Move) {
         for (&(track, from, to), (_, _, layout_matches, automation)) in sources.iter().zip(&saved) {
+            edit.kept_device_automation |= !*layout_matches && automation.bindings.is_some();
             land_automation(
                 &mut edit.manifest["tracks"][track],
                 [from, to],

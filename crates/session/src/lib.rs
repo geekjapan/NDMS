@@ -286,6 +286,7 @@ pub struct ProjectSession {
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
+    kept_device_automation_at: Option<Stamp>,
     velocity_wheel: Option<(Stamp, Stamp)>,
 }
 
@@ -354,6 +355,7 @@ pub struct EditPreview {
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
+    kept_device_automation: bool,
     automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
     local_audio_backing: Option<Arc<StagedAudioBacking>>,
@@ -502,6 +504,7 @@ impl ProjectSession {
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
             last_controller_edit: None,
+            kept_device_automation_at: None,
             velocity_wheel: None,
         }
     }
@@ -1171,6 +1174,7 @@ impl ProjectSession {
             .retain(|target| !preview.automation_resumes.contains(target));
         self.prune_manual_automation();
         self.stamp.revision = revision;
+        self.kept_device_automation_at = preview.kept_device_automation.then_some(self.stamp);
         Ok(self.stamp)
     }
 
@@ -1530,6 +1534,7 @@ impl Snapshot {
     ) -> Result<EditPreview, SessionError> {
         let mut prepared_samples = Vec::new();
         let mut automation_resumes = std::collections::HashSet::new();
+        let mut kept_device_automation = false;
         let snapshot = if empty {
             self.clone()
         } else {
@@ -1538,6 +1543,7 @@ impl Snapshot {
             change(&mut candidate)?;
             prepared_samples = std::mem::take(&mut candidate.prepared_samples);
             automation_resumes = std::mem::take(&mut candidate.automation_resumes);
+            kept_device_automation = candidate.kept_device_automation;
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
@@ -1557,6 +1563,7 @@ impl Snapshot {
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
+            kept_device_automation,
             automation_resumes,
             prepared_samples,
             local_audio_backing: None,

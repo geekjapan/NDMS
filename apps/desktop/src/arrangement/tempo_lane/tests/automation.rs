@@ -612,9 +612,18 @@ fn breakpoint_wins_over_segment_and_drag_stays_between_neighbours() {
     assert_eq!(points(&ui)[0]["beat"], 5.);
     assert!((points(&ui)[0]["value"].as_f64().unwrap() + 0.25).abs() < 1e-6);
     ui.app.dispatch(Action::Undo, &ui.ctx);
+    let original = points(&ui).to_vec();
     ui.drag(left, at(canvas, 9., -0.25), Modifiers::NONE);
-    assert!(points(&ui)[0]["beat"].as_f64().unwrap() < 8.);
-    assert_eq!(points(&ui)[1]["beat"], 8.);
+    // Nota clamps to the neighbour inclusively. Both endpoints keep their order.
+    let boundary = points(&ui).to_vec();
+    assert_eq!(boundary.len(), 2);
+    assert_eq!(boundary[0]["beat"], 8.);
+    assert!((boundary[0]["value"].as_f64().unwrap() + 0.25).abs() < 1e-6);
+    assert_eq!(boundary[1], original[1]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(points(&ui), original);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(points(&ui), boundary);
     ui.app.dispatch(Action::Undo, &ui.ctx);
     ui.click(left, PointerButton::Secondary);
     assert_eq!(points(&ui).len(), 1);

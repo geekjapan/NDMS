@@ -283,23 +283,23 @@ fn reorder_keeps_the_open_clip_and_output_destination() {
     assert!(paints_text(&reordered, "Lead / Phrase", SCREEN));
 }
 
-#[test]
-fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_labels() {
-    #[derive(Default)]
-    struct Profile(std::collections::BTreeMap<String, String>);
+#[derive(Default)]
+struct Profile(std::collections::BTreeMap<String, String>);
 
-    impl eframe::Storage for Profile {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.to_owned(), value);
-        }
-
-        fn flush(&mut self) {}
+impl eframe::Storage for Profile {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
     }
 
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_labels() {
     fn click(ui: &mut Harness, point: Pos2) {
         ui.frame(vec![Event::PointerMoved(point), pointer(point, true)]);
         ui.frame(vec![pointer(point, false)]);
@@ -639,6 +639,12 @@ fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
         json!([{"beat":5,"value":0.6}])
     );
     assert_eq!(src["automation"][1], before["tracks"][0]["automation"][1]);
+    assert!(
+        ui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| !n.error && n.message.contains("Device automation stayed"))
+    );
     assert_eq!(
         dst["automation"][0]["points"],
         json!([{"beat":1,"value":0.1},{"beat":4.5,"value":0.3,"curve":0.2}])

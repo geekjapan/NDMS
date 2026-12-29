@@ -247,6 +247,7 @@ pub(crate) enum SettingsPage {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandardCommand {
+    Arrangement(crate::arrangement::ArrangementCommand),
     Undo,
     Redo,
     Metronome,
@@ -256,14 +257,16 @@ pub(crate) enum StandardCommand {
     ShortcutSettings,
 }
 
+type StandardItem = (
+    StandardCommand,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<Shortcut>,
+);
+
 impl StandardCommand {
-    const ALL: [(
-        Self,
-        &'static str,
-        &'static str,
-        &'static str,
-        Option<Shortcut>,
-    ); 9] = [
+    const ALL: [StandardItem; 9] = [
         (
             Self::Undo,
             "Undo",
@@ -345,6 +348,7 @@ impl StandardCommand {
             }
             Self::Redo if workspace.session.can_redo() => Action::Redo,
             Self::Redo => return Err("Nothing to redo"),
+            Self::Arrangement(command) => Action::ArrangementCommand(command),
             Self::Metronome => Action::ToggleMetronome,
             Self::ShowPlayhead if desktop.arrangement_visible() => Action::ShowPlayhead,
             Self::ShowPlayhead => return Err("Show Arrangement to find the playhead."),
@@ -854,23 +858,33 @@ impl Desktop {
                 .and_then(|palette| palette.envelope_target)
                 == Some(context.target)
         });
-        let standard_commands =
-            StandardCommand::ALL.map(|(command, name, category, aliases, shortcut)| {
-                let disabled_reason = command
-                    .action(self, workspace, ctx.viewport_id())
-                    .err()
-                    .map(tr);
-                ResultItem::Command {
-                    command: PaletteCommand::Standard(command),
-                    category: tr(category),
-                    name: tr(name),
-                    aliases,
-                    enabled: disabled_reason.is_none(),
-                    disabled_reason,
-                    shortcut: shortcut.map_or_else(String::new, |shortcut| {
-                        self.settings.current.label(ctx, shortcut)
-                    }),
-                }
+        let standard_item = |(command, name, category, aliases, shortcut): StandardItem| {
+            let disabled_reason = command
+                .action(self, workspace, ctx.viewport_id())
+                .err()
+                .map(tr);
+            ResultItem::Command {
+                command: PaletteCommand::Standard(command),
+                category: tr(category),
+                name: tr(name),
+                aliases,
+                enabled: disabled_reason.is_none(),
+                disabled_reason,
+                shortcut: shortcut.map_or_else(String::new, |shortcut| {
+                    self.settings.current.label(ctx, shortcut)
+                }),
+            }
+        };
+        let standard_commands = StandardCommand::ALL.map(standard_item);
+        let arrangement_commands =
+            crate::arrangement::ArrangementCommand::ALL.map(|(command, name, category)| {
+                standard_item((
+                    StandardCommand::Arrangement(command),
+                    name,
+                    category,
+                    "arrangement",
+                    None,
+                ))
             });
         let envelope_commands =
             EnvelopeCommand::ALL.map(|(command, name, aliases)| ResultItem::Command {
@@ -923,6 +937,7 @@ impl Desktop {
                     commands
                         .into_iter()
                         .chain(standard_commands)
+                        .chain(arrangement_commands)
                         .chain(envelope_commands),
                     &mut self.palette_usage,
                 )

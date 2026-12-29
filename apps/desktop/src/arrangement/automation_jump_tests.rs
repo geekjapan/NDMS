@@ -7,13 +7,13 @@ use serde_json::json;
 use super::*;
 
 #[test]
-fn nested_arrangement_lane_paints_jumps_and_edits_only_unambiguous_points() {
+fn nested_arrangement_lane_edits_each_side_of_a_jump_and_keeps_range_order() {
     let ctx = Context::default();
     crate::theme::install_offscreen(&ctx, false);
     let doc = ProjectDocument::new();
     let points = json!([
-        {"beat":1,"value":1.2}, {"beat":3,"value":0.3,"curve":0.8},
-        {"beat":3,"value":1.7,"curve":-0.7}, {"beat":5,"value":1.25},
+        {"beat":1,"value":1.2}, {"beat":3,"value":0.3,"curve":0.8,"tag":"in"},
+        {"beat":3,"value":1.7,"curve":-0.7,"tag":"out"}, {"beat":5,"value":1.25},
         {"beat":30,"value":1.45}
     ]);
     let mut manifest = doc.manifest().clone();
@@ -132,11 +132,70 @@ fn nested_arrangement_lane_paints_jumps_and_edits_only_unambiguous_points() {
         )
         .1
     };
-    assert!(drag(incoming, incoming + vec2(0., -8.), Modifiers::NONE).is_empty());
+    let first = drag(incoming, incoming + vec2(0., -8.), Modifiers::NONE);
+    let second = drag(outgoing, outgoing + vec2(0., 8.), Modifiers::NONE);
     let jump = incoming.lerp(outgoing, 0.5);
-    assert!(drag(jump - vec2(24., 0.), jump + vec2(24., 0.), Modifiers::SHIFT).is_empty());
     assert!(drag(jump, jump + vec2(0., 8.), Modifiers::NONE).is_empty());
+    assert!(drag(jump - vec2(24., 0.), jump + vec2(24., 0.), Modifiers::SHIFT).is_empty());
+    let range = drag(jump, jump + vec2(0., 8.), Modifiers::NONE);
     let commands = drag(unique, unique + vec2(0., 8.), Modifiers::NONE);
+    let before = session.document().manifest().clone();
+    for (commands, changed_index) in [(first, 1), (second, 2), (range, 0)] {
+        assert!(!commands.is_empty(), "jump edit {changed_index}");
+        let updated = session.apply(session.stamp(), &commands).unwrap();
+        let edited = session.document().manifest().clone();
+        let at_jump: Vec<_> = edited["tracks"][2]["automation"][0]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["beat"].as_f64() == Some(3.))
+            .collect();
+        assert_eq!(at_jump.len(), 2);
+        for (i, row) in at_jump.iter().enumerate() {
+            assert_eq!(row["tag"], points[i + 1]["tag"]);
+            if changed_index == 0 && i == 1 {
+                // The end of the selection splits the outgoing curve at beat 3.5.
+                assert!((row["curve"].as_f64().unwrap() + 0.175).abs() < 1e-8);
+            } else {
+                assert_eq!(row["curve"], points[i + 1]["curve"]);
+            }
+            assert_eq!(
+                row["value"] != points[i + 1]["value"],
+                changed_index == 0 || changed_index == i + 1
+            );
+        }
+        let undone = session.undo(updated).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        let redone = session.redo(undone).unwrap();
+        assert_eq!(session.document().manifest(), &edited);
+        session.undo(redone).unwrap();
+    }
+    let right = |pressed| Event::PointerButton {
+        pos: outgoing,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &mut arrangement,
+        &session,
+        vec![Event::PointerMoved(outgoing), right(true)],
+        Modifiers::NONE,
+    );
+    let (_, delete) = frame(
+        &mut arrangement,
+        &session,
+        vec![right(false)],
+        Modifiers::NONE,
+    );
+    assert_eq!(delete.len(), 1);
+    let changed = session.apply(session.stamp(), &delete).unwrap();
+    let after = &session.document().manifest()["tracks"][2]["automation"][0]["points"];
+    assert_eq!(after[1], points[1]);
+    assert_eq!(after[2], points[3]);
+    session.undo(changed).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
     assert!(!commands.is_empty());
     let changed = session.apply(session.stamp(), &commands).unwrap();
     let after = &session.document().manifest()["tracks"][2]["automation"][0]["points"];

@@ -629,7 +629,7 @@ impl Controls {
                 items
                     .iter()
                     .map(|item| Item {
-                        selected: (0.0..=bounds.length).contains(&item.point.beat)
+                        selected: bounds.shows(item.point.beat)
                             && match action {
                                 Action::All => true,
                                 Action::Invert => !item.selected,
