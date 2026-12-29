@@ -177,21 +177,11 @@ impl Controls {
                 let response = response.labelled_by(text.id);
                 cv_control(ui, &text, index);
                 self.automation(ui, panel, index, &response, Some(response.id));
+                if !super::preview::valid_number_drag(&response, panel.stamp) {
+                    return response;
+                }
                 if let Some((value, released)) = touch {
-                    let value = scale.raw(display(value));
-                    if !released {
-                        panel.preview(index, value);
-                    }
-                    crate::record::parameters::touch(
-                        ui.ctx(),
-                        panel.stamp,
-                        Command::SetDeviceParameter {
-                            device: panel.card.id,
-                            index,
-                            value,
-                        },
-                        released,
-                    );
+                    panel.number_touch(index, scale.raw(display(value)), released);
                 }
                 let before = panel.commands.len();
                 if let Some(value) = commit {

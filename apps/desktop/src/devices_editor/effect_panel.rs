@@ -433,7 +433,8 @@ impl Panel<'_> {
             ui.data_mut(|data| data.remove::<(Stamp, Pos2)>(capture));
         }
         let dragged = response.dragged_by(primary);
-        let released = response.drag_stopped_by(primary);
+        let released =
+            response.drag_stopped_by(primary) && ui.input(|i| i.pointer.primary_released());
         let commit = released || response.clicked_by(primary);
         let gesture = ui
             .data(|d| d.get_temp::<(Stamp, Pos2)>(capture))
@@ -443,12 +444,7 @@ impl Panel<'_> {
                     start,
                     at: response.interact_pointer_pos()?,
                     commit,
-                    recording: (dragged || released).then(|| {
-                        (
-                            recorded,
-                            released && ui.input(|input| input.pointer.primary_released()),
-                        )
-                    }),
+                    recording: (dragged || released).then_some((recorded, released)),
                     reset: response.double_clicked_by(primary)
                         || (response.clicked_by(primary) && ui.input(|i| i.modifiers.alt)),
                 })

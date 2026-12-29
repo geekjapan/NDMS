@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{Context, Id};
+use eframe::egui::{Context, Id, Key, Response};
 use ndms_engine::{EffectId, NodeId};
 use ndms_session::{ProjectSession, Stamp};
 
@@ -17,7 +17,55 @@ pub(crate) fn take_effect_previews(ctx: &Context, session: &ProjectSession) -> V
         .unwrap_or_default()
 }
 
+pub(in crate::devices_editor) fn valid_number_drag(response: &Response, stamp: Stamp) -> bool {
+    if !response.is_pointer_button_down_on() && !response.dragged() && !response.drag_stopped() {
+        return true;
+    }
+    let ctx = &response.ctx;
+    let key = response.id.with("effect-number-press");
+    let (pressed, cancelled) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            !i.focused
+                || i.key_pressed(Key::Escape)
+                || i.pointer.secondary_pressed()
+                || response.drag_stopped() && !i.pointer.primary_released(),
+        )
+    });
+    let valid = ctx.data_mut(|data| {
+        if pressed && response.is_pointer_button_down_on() {
+            data.insert_temp(key, stamp);
+        }
+        let valid = !cancelled && response.enabled() && data.get_temp::<Stamp>(key) == Some(stamp);
+        if !valid || response.drag_stopped() || response.clicked() {
+            data.remove::<Stamp>(key);
+        }
+        valid
+    });
+    if !valid && response.dragged() {
+        ctx.stop_dragging();
+    }
+    valid
+}
+
 impl Panel<'_> {
+    pub(super) fn number_touch(&self, index: usize, value: f64, released: bool) {
+        if crate::record::parameters::graph_recording(&self.ctx, self.stamp) {
+            crate::record::parameters::touch(
+                &self.ctx,
+                self.stamp,
+                ndms_session::Command::SetDeviceParameter {
+                    device: self.card.id,
+                    index,
+                    value,
+                },
+                released,
+            );
+        } else if !released {
+            self.preview(index, value);
+        }
+    }
+
     pub(super) fn preview(&self, index: usize, value: f64) {
         if !matches!(super::kind(self.card), Some(1 | 3 | 11))
             || self.card.value["bypassed"] == true
@@ -185,3 +233,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod drag;
