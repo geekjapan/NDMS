@@ -248,7 +248,19 @@ fn f0038_saved_device_falls_back_to_the_default_before_silence() {
     output.unwrap();
     // A device that is busy or refuses the format is replaced by the default in its own format.
     let (tried, output) = attempts(vec![backend_error("open output", "device busy")]);
-    assert_eq!(tried, [saved.clone(), plain]);
+    assert_eq!(tried, [saved.clone(), plain.clone()]);
+    output.unwrap();
+    // A device without the chosen rate stays in use at its own rate.
+    let own_rate = OutputSettings {
+        sample_rate: None,
+        ..saved.clone()
+    };
+    let unsupported = || IoError::UnsupportedOutputConfig;
+    let (tried, output) = attempts(vec![unsupported()]);
+    assert_eq!(tried, [saved.clone(), own_rate.clone()]);
+    output.unwrap();
+    let (tried, output) = attempts(vec![unsupported(), unsupported()]);
+    assert_eq!(tried, [saved.clone(), own_rate, plain.clone()]);
     output.unwrap();
     let (tried, output) = attempts(vec![IoError::OverlappingCue]);
     assert_eq!(tried, [saved.clone()]);

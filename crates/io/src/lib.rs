@@ -276,11 +276,21 @@ pub struct OutputSettings {
 impl OutputSettings {
     /// What playback asks for after these settings failed. As in Nota, a missing device becomes
     /// the system default (CoreAudioDriver_mac.mm:528, MiniaudioDriver.cpp:78) and any other
-    /// failure the system default in its own format (MiniaudioDriver.cpp:114). None means that
-    /// only a silent output is left.
+    /// failure the system default in its own format (MiniaudioDriver.cpp:114). Nota resamples
+    /// for a device without the chosen rate, so such a device stays and runs at its own rate.
+    /// None means that only a silent output is left.
     pub fn after_failure(&self, error: &IoError) -> Option<Self> {
         if !error.is_output_failure() {
             return None;
+        }
+        if self.device_id.is_some()
+            && self.sample_rate.is_some()
+            && matches!(error, IoError::UnsupportedOutputConfig)
+        {
+            return Some(Self {
+                sample_rate: None,
+                ..self.clone()
+            });
         }
         let missing = self.device_id.is_some()
             && matches!(

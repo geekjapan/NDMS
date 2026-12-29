@@ -289,6 +289,15 @@ fn f0035_fallback_edits_leave_the_saved_device_alone() {
     assert_eq!(route.in_use().buffer_frames, Some(512));
     assert_eq!(route.settings.buffer_frames, Some(512));
 
+    // A device without the saved rate stays in use.
+    route.attempt = Attempt::first(&route).after(&IoError::UnsupportedOutputConfig);
+    assert_eq!(route.in_use().device_id.as_deref(), Some(SAVED));
+    assert_eq!(route.in_use().sample_rate, None);
+    assert_eq!(
+        route.fallback_notice().unwrap(),
+        "The saved audio output failed: audio device has no supported PCM output configuration. Using it at its own sample rate."
+    );
+
     // Invalid settings would fail on every device, so they end the search.
     assert!(
         Attempt::first(&route)

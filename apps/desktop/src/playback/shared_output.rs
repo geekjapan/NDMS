@@ -88,17 +88,19 @@ impl OutputRoute {
     pub(super) fn fallback_notice(&self) -> Option<String> {
         let attempt = self.attempt.as_ref();
         let silent = attempt.is_some_and(|attempt| attempt.silent);
+        let kept = attempt.is_none_or(|attempt| attempt.settings.device_id.is_some());
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let OutputMode::WasapiSharedFallback(reason) = &self.mode {
             let status = match attempt {
                 _ if silent => SILENT,
-                Some(_) => "Using the WASAPI default output.",
-                None => "Using WASAPI shared output.",
+                _ if kept => "Using WASAPI shared output.",
+                _ => "Using the WASAPI default output.",
             };
             return Some(format!("{}. {status}", reason.trim_end_matches('.')));
         }
         let problem = attempt?.problem.as_ref()?.trim_end_matches('.');
         let (chosen, status) = match (&self.settings, silent) {
+            (_, false) if kept => ("saved audio", "Using it at its own sample rate."),
             (_, false) => ("saved audio", "Using the system default output."),
             (settings, true) if settings.device_id.is_some() => ("saved audio", SILENT),
             (_, true) => ("system default", SILENT),

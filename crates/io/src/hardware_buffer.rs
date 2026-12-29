@@ -1,8 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! What opening an output does with the hardware buffer size that the user chose.
+//! What opening an output does with the hardware clock and buffer size that the user chose.
 
 use crate::{IoError, verify_setting};
+
+/// The rate to set on the device before it starts (CoreAudioDriver_mac.mm:131-138). The output
+/// unit converts when the device keeps its own rate, as Bluetooth devices always do.
+pub(super) fn rate_to_set(
+    requested: Option<u32>,
+    nominal: u32,
+    bluetooth: impl FnOnce() -> bool,
+    available: impl FnOnce() -> Vec<[f64; 2]>,
+) -> Option<u32> {
+    // CoreAudioDevice_mac.h:49
+    let offers = |rate| {
+        available()
+            .iter()
+            .any(|[min, max]| (min - 0.5..=max + 0.5).contains(&f64::from(rate)))
+    };
+    requested.filter(|&rate| rate != nominal && !bluetooth() && offers(rate))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intent {
@@ -72,6 +89,13 @@ impl HardwareBuffer {
             } => Some(frames),
         };
         verify_setting("buffer frames", expected, current)
+    }
+
+    /// This application changed the device clock after the inspection.
+    pub(super) fn device_changed(&mut self, current: Option<u32>) {
+        if let (Self::Change { previous, .. }, Some(current)) = (self, current) {
+            *previous = current;
+        }
     }
 
     /// Set the size, then start the stream. `start` receives the size it must verify.
@@ -154,6 +178,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn f0033_opening_sets_the_chosen_rate_on_a_device_that_offers_it() {
+        let card = || vec![[44_100.0; 2], [48_000.0; 2], [88_200.0, 96_000.0]];
+        let set = |requested, bluetooth| rate_to_set(requested, 48_000, || bluetooth, card);
+        assert_eq!(set(Some(96_000), false), Some(96_000));
+        assert_eq!(set(Some(44_100), false), Some(44_100));
+        assert_eq!(set(Some(96_000), true), None);
+        assert_eq!(set(Some(48_000), false), None);
+        assert_eq!(set(Some(192_000), false), None);
+        assert_eq!(set(None, false), None);
+    }
+
     // CoreAudioDriver_mac.mm:139-144 sets the size on every open without checking the result,
     // and :221-229 reports the size that the device then uses.
     #[test]
@@ -216,6 +252,20 @@ mod tests {
         assert_eq!(device.0.get(), 256);
         start(|| Ok(())).unwrap();
         assert_eq!(device.0.get(), 64);
+
+        // A clock change by this application is no conflict.
+        let mut change =
+            HardwareBuffer::prepare(Intent::Change, Some(128), Some(64), |_| Ok(())).unwrap();
+        device.0.set(256);
+        change.device_changed(Some(256));
+        change
+            .start(
+                || Some(device.0.get()),
+                |frames| device.set(frames),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(device.0.get(), 128);
 
         // The user hears about a size that the device refuses.
         assert!(device.open(Intent::Change, 100).is_err());
