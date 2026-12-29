@@ -216,6 +216,42 @@ fn ceiling_tabs_show_peak_holds_and_dispatch_distinct_transient_resets() {
 }
 
 #[test]
+fn small_levels_keep_the_graph_and_mode_but_hide_the_large_tabs() {
+    for (kind, view, tab, action, index, value) in [
+        (14, 11, "Reduction", "Glue", 4, 2.0),
+        (18, 10, "Meters", "Manual", 2, 0.0),
+    ] {
+        let ctx = editor::test_context();
+        let mut song = panel_tests::session(kind);
+        let device = song
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap();
+        check_edit(
+            &mut song,
+            &[Command::SetDeviceParameter {
+                device,
+                index: view,
+                value: 1.,
+            }],
+        );
+        let (frame, edits) = panel_tests::frame_with_live(&ctx, &song, vec![], 164., None);
+        assert!(edits.is_empty());
+        assert!(panel_tests::plot(&frame).width() < 164.);
+        assert!(editor::find_text_position(&frame.shapes, tab).is_none());
+        editor::text_position(&frame.shapes, action);
+        let edits = press(&ctx, &song, action);
+        check_edit(&mut song, &edits);
+        let row = &song.document().manifest()["tracks"][0]["devices"][0];
+        assert_eq!(row["params"][index], value);
+        assert_eq!(row["params"][view], 1.);
+    }
+}
+
+#[test]
 fn ceiling_standards_select_native_lufs_without_changing_the_limiter() {
     let ctx = editor::test_context();
     let mut song = panel_tests::session(14);

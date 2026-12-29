@@ -7,7 +7,11 @@ use std::collections::VecDeque;
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui};
 use ndms_session::{Command, Stamp};
 
-use super::{Panel, compact::Controls, tabs};
+use super::{
+    Panel,
+    compact::{Controls, Scale},
+    tabs,
+};
 use crate::devices_editor::parameters::graph_entry::{self, Edit, Field};
 use crate::mixer::parse_parameter_quantity;
 use crate::theme::{AMBER, DANGER, GRID, INK, MUTED, SUBTLE};
@@ -125,13 +129,40 @@ fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
     super::super::parameters::cv_control(ui, &response, index);
 }
 
-pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let scope = panel
+fn ceiling_scope<'a>(panel: &Panel<'a>) -> &'a [f32] {
+    panel
         .scope
         .get(..CEILING_HEADER)
         .filter(|scope| scope[20] > 0.0 && panel.card.value["bypassed"] != true)
         .map(|_| panel.scope)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+const CHARACTERS: &[&str] = &["Clean", "Punch", "Glue"];
+
+pub(super) fn small_ceiling(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let scope = ceiling_scope(panel);
+    ceiling_level(ui, panel, scope, true);
+    controls.segments(ui, panel, 4, "Character", CHARACTERS);
+    ui.label(format!(
+        "GR {} · S {}",
+        readout(scope, 9, "dB"),
+        readout(scope, 4, "LUFS")
+    ));
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 1, ("Gain dB", "db"), Scale::Native, 1);
+        controls.number(ui, panel, 0, ("Ceiling dB", "db"), Scale::Native, 1);
+        let release = if panel.value(3) > 0.5 {
+            "Auto release ms"
+        } else {
+            "Release ms"
+        };
+        controls.number(ui, panel, 2, (release, "ms"), Scale::Native, 1);
+    });
+}
+
+pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let scope = ceiling_scope(panel);
     let controls = Controls::new(panel);
     match tabs(ui, &["Level", "Reduction", "Loudness"]) {
         1 => {
@@ -150,8 +181,8 @@ pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
             ceiling_holds(ui, panel, scope, 1, "Reset loudness");
         }
         _ => {
-            ceiling_level(ui, panel, scope);
-            controls.segments(ui, panel, 4, "Character", &["Clean", "Punch", "Glue"]);
+            ceiling_level(ui, panel, scope, false);
+            controls.segments(ui, panel, 4, "Character", CHARACTERS);
             ui.horizontal_wrapped(|ui| {
                 toggle(ui, panel, &controls, 7, "True Peak", panel.value(7) > 0.5);
                 toggle(ui, panel, &controls, 8, "Delta", panel.value(8) > 0.5);
@@ -294,7 +325,7 @@ fn readout(scope: &[f32], index: usize, unit: &str) -> String {
         .map_or("—".into(), |value| format!("{value:.1} {unit}"))
 }
 
-fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
+fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], small: bool) {
     let Some(plot) = panel.plot(ui, HEIGHT, "Drag the ceiling line · double-click to reset")
     else {
         return;
@@ -357,6 +388,10 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
     line(&p, rect, rect.bottom(), GRID);
     line(&p, rect, cy, AMBER);
     axis(&p, plot.rect, "−4 s");
+    panel.pad_fields(ui, &plot, [0]);
+    if small {
+        return;
+    }
     let unit = if panel.value(7) > 0.5 { "dBTP" } else { "dBFS" };
     ui.label(format!("Ceiling {ceiling:.1} {unit}"));
     legend(
@@ -387,7 +422,6 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
     if let Some(over) = scope.get(13) {
         ui.weak(format!("Over ceiling {:.1}% · last 4 s", over * 100.0));
     }
-    panel.pad_fields(ui, &plot, [0]);
 }
 
 fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
@@ -599,23 +633,12 @@ impl LevelHistory {
     }
 }
 
-pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let scope = panel
-        .scope
-        .get(..21)
-        .filter(|scope| scope[17] > 0.0 && scope.iter().all(|sample| sample.is_finite()))
-        .unwrap_or_default();
-    let reference = panel.card.value["sidechainSource"].as_u64().is_some();
-    let bypassed = panel.card.value["bypassed"] == true;
-    let manual_target = -36.0 + 36.0 * panel.value(0) as f32;
-    let target = scope
-        .get(7)
-        .filter(|&&reference_lufs| reference && reference_lufs > -119.0)
-        .map_or(manual_target, |_| scope[3]);
-    let tab = tabs(ui, &["Loudness", "Meters"]);
-    let now = ui.input(|input| input.time);
-    let id = ui.id().with(("level-history", panel.card.id));
-    let read = !bypassed && !scope.is_empty();
+fn manual_value(db: f64, max: f64) -> f64 {
+    0.5 + (db.clamp(-max, max) * 10.0).round_ties_even() / 480.0
+}
+
+fn level_action(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
+    let read = !scope.is_empty();
     if panel.value(2) >= 0.5 {
         if ui
             .add_enabled(read, egui::Button::new("Reset"))
@@ -629,10 +652,60 @@ pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
         .on_hover_text("Set the manual gain to match the measured input")
         .clicked()
     {
-        let max = panel.value(6) * 24.0;
         let trim = (panel.value(3) - 0.5) * 24.0;
-        let gain = (f64::from(scope[3]) - f64::from(scope[9]) - trim).clamp(-max, max);
-        panel.set(9, 0.5 + (gain * 10.0).round_ties_even() / 480.0);
+        let gain = f64::from(scope[3]) - f64::from(scope[9]) - trim;
+        panel.set(9, manual_value(gain, panel.value(6) * 24.));
+    }
+}
+
+fn gain_mode(ui: &mut Ui, panel: &mut Panel<'_>, level: Option<f64>) {
+    let manual = panel.value(2) < 0.5;
+    ui.horizontal_wrapped(|ui| {
+        if ui.selectable_label(manual, "Manual").clicked() && !manual {
+            if let Some(level) = level {
+                panel.set(9, manual_value(level, panel.value(6) * 24.));
+            }
+            panel.set(2, 0.0);
+        }
+        if ui.selectable_label(!manual, "Auto").clicked() && manual {
+            panel.set(2, 1.0);
+        }
+    });
+}
+
+pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let controls = Controls::new(panel);
+    level_card(ui, panel, &controls, false);
+}
+
+pub(super) fn small_level(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    level_card(ui, panel, controls, true);
+}
+
+fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bool) {
+    let scope = panel
+        .scope
+        .get(..21)
+        .filter(|scope| scope[17] > 0.0 && scope.iter().all(|sample| sample.is_finite()))
+        .unwrap_or_default();
+    let reference = panel.card.value["sidechainSource"].as_u64().is_some();
+    let bypassed = panel.card.value["bypassed"] == true;
+    let manual_target = -36.0 + 36.0 * panel.value(0) as f32;
+    let target = scope
+        .get(7)
+        .filter(|&&reference_lufs| reference && reference_lufs > -119.0)
+        .map_or(manual_target, |_| scope[3]);
+    let tab = if small {
+        0
+    } else {
+        tabs(ui, &["Loudness", "Meters"])
+    };
+    let now = ui.input(|input| input.time);
+    let id = ui.id().with(("level-history", panel.card.id));
+    let read = !bypassed && !scope.is_empty();
+    let scope = if read { scope } else { &[] };
+    if !small {
+        level_action(ui, panel, scope);
     }
     let history = ui.data_mut(|data| {
         if !read {
@@ -650,9 +723,34 @@ pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
         history.push(now, [scope[2], scope[11], target]);
         (tab == 0).then(|| history.clone())
     });
-    let controls = Controls::new(panel);
     if tab == 0 {
-        level_loudness(ui, panel, history.as_ref(), now, target, reference);
+        level_loudness(ui, panel, history.as_ref(), now, target, reference, small);
+        if small {
+            gain_mode(ui, panel, scope.get(12).copied().map(f64::from));
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!reference, |ui| {
+                    controls.number(
+                        ui,
+                        panel,
+                        0,
+                        ("Target LUFS", "lufs"),
+                        Scale::Linear(36., -36.),
+                        1,
+                    );
+                });
+                controls.number(ui, panel, 3, ("Trim dB", "db"), Scale::Linear(24., -12.), 1);
+                controls.number(ui, panel, 5, ("Window s", "s"), Scale::Log(0.4, 10.), 1);
+                controls.number(
+                    ui,
+                    panel,
+                    6,
+                    ("Max gain dB", "db"),
+                    Scale::Linear(24., 0.),
+                    1,
+                );
+            });
+            return;
+        }
         controls.segments(ui, panel, 1, "Scale", &["Mom", "Short", "Integ"]);
         if bypassed {
             ui.label("Bypass");
@@ -691,12 +789,12 @@ pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
                 "Integrated · gated",
             ][(panel.value(1) * 2.).round() as usize],
         );
-        level_meters(ui, panel, if read { scope } else { &[] }, target);
+        level_meters(ui, panel, scope, target);
         controls.segments(ui, panel, 4, "Response", &["Fast", "Slow"]);
         toggle(
             ui,
             panel,
-            &controls,
+            controls,
             7,
             "True-peak safe",
             panel.value(7) >= 0.5,
@@ -719,13 +817,12 @@ pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
         };
         ui.weak(reason);
     }
-    correction(ui, panel, if read { scope } else { &[] }, bypassed);
+    correction(ui, panel, scope, bypassed);
 }
 
 fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool) {
     let manual = panel.value(2) < 0.5;
     let max = panel.value(6) * 24.0;
-    let normalize = |db: f64| 0.5 + (db.clamp(-max, max) * 10.0).round_ties_even() / 480.0;
     let level = scope.get(12).copied().map(f64::from);
     let gain = (panel.value(9) - 0.5) * 48.0;
     let mut db = if bypassed {
@@ -758,7 +855,11 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
         {
             let fine = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
             let delta = f64::from(g.start.y - g.at.y) / 140.0 * 2.0 * max;
-            db = (panel.edit(g, 9, normalize(gain + delta * if fine { 0.1 } else { 1.0 })) - 0.5)
+            db = (panel.edit(
+                g,
+                9,
+                manual_value(gain + delta * if fine { 0.1 } else { 1.0 }, max),
+            ) - 0.5)
                 * 48.0;
         }
         let bar = plot.rect.shrink(3.0);
@@ -789,17 +890,7 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
                 .on_hover_cursor(egui::CursorIcon::ResizeVertical);
         }
         ui.vertical(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(manual, "Manual").clicked() && !manual {
-                    if let Some(level) = level {
-                        panel.set(9, normalize(level));
-                    }
-                    panel.set(2, 0.0);
-                }
-                if ui.selectable_label(!manual, "Auto").clicked() && manual {
-                    panel.set(2, 1.0);
-                }
-            });
+            gain_mode(ui, panel, level);
             if bypassed {
                 ui.weak("Correction off");
             } else if manual {
@@ -854,6 +945,7 @@ fn level_loudness(
     now: f64,
     target: f32,
     reference: bool,
+    small: bool,
 ) {
     let label = if reference {
         "Reference track controls the target"
@@ -927,8 +1019,12 @@ fn level_loudness(
         dashed_line(&p, rect, loudness_y(target), AMBER);
     }
     axis(&p, plot.rect, "−8 s");
-    target_menu(ui, panel, Target::Level { reference }, target);
-    legend(ui, &[("In", SUBTLE), ("Out", INK), ("Target", AMBER)]);
+    if !small || reference {
+        target_menu(ui, panel, Target::Level { reference }, target);
+    }
+    if !small {
+        legend(ui, &[("In", SUBTLE), ("Out", INK), ("Target", AMBER)]);
+    }
     if !reference {
         panel.pad_fields(ui, &plot, [0]);
     }

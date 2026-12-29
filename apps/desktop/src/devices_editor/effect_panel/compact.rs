@@ -6,7 +6,8 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, beat_repeat, compressor, delay, levels, orbit, reverb, utility, valve,
+    vintage,
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
@@ -27,6 +28,8 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         8 => vintage::small,
         9 => orbit::small,
         11 => beat_repeat::small,
+        14 => levels::small_ceiling,
+        18 => levels::small_level,
         _ => return None,
     })
 }
