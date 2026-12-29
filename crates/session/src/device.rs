@@ -800,7 +800,11 @@ impl DeviceKind {
                 }
                 // shortcut: larger native states have no script snapshot until parameter-only decoding is available.
                 let state = read_native_state_with_limit(document, node, 256 * 1024).ok()?;
-                ndms_instruments::parameter_values(kind, state.as_deref()).ok()?
+                if kind == 10 {
+                    ndms_instruments::grain_controls(&node["sampler"], state.as_deref()).ok()?
+                } else {
+                    ndms_instruments::parameter_values(kind, state.as_deref()).ok()?
+                }
             }
         };
         Some(values.into_iter().map(f64::from).collect())
@@ -997,9 +1001,17 @@ fn write_parameter(
     }
     if pos.kind == DeviceKind::Instrument && code != 1 {
         let old_state = read_native_state(edit, pos)?;
-        let values = ndms_instruments::parameter_values(code, old_state.as_deref())?;
+        let values = if code == 10 {
+            ndms_instruments::grain_controls(&node["sampler"], old_state.as_deref())?
+        } else {
+            ndms_instruments::parameter_values(code, old_state.as_deref())?
+        };
         if values[index] == value as f32 {
             return Ok(false);
+        }
+        if code == 10 && node["sampler"]["params"].get(index).is_some() {
+            get_mut(edit, pos)?["sampler"]["params"][index] = json!(value);
+            return Ok(true);
         }
         let bytes = ndms_instruments::with_parameter_value(
             code,

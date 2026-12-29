@@ -204,7 +204,7 @@ impl RoutingEdit {
                 if crate::devices_editor::instrument_control_kind(next) != Some(kind) {
                     return false;
                 }
-                let same_source = if kind == 1 {
+                let same_source = if matches!(kind, 1 | 10) {
                     same_except(old, next, &["state", "sampler"])
                         && same_except(&old["sampler"], &next["sampler"], &["params"])
                 } else {
