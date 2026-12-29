@@ -572,5 +572,6 @@ fn spectrum_grab_drag_clamps_gain_and_respects_band_capacity() {
     assert!(drive(&song, click(start)).1.is_empty());
 }
 
+mod graph;
 mod menu;
 mod speed;

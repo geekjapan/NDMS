@@ -32,7 +32,7 @@ pub(super) fn show(
     bands: &mut [Band; 8],
     selection: &mut Selection,
     reference: Option<&[f32; POINTS]>,
-) {
+) -> bool {
     let height = match choice(panel, layout.view) {
         VIEW_SMALL => 122.0,
         VIEW_XL => 254.0,
@@ -44,7 +44,7 @@ pub(super) fn show(
         EQ_PLOT_LABEL
     };
     let Some(plot) = panel.plot(ui, height, label) else {
-        return;
+        return false;
     };
     let piano = panel.value(layout.piano) >= 0.5;
     let rect = Rect::from_min_max(
@@ -52,7 +52,7 @@ pub(super) fn show(
         plot.rect.max - egui::vec2(8.0, 20.0),
     );
     if rect.width() < 16.0 {
-        return;
+        return false;
     }
     let axis = Axis {
         rect,
@@ -72,13 +72,21 @@ pub(super) fn show(
         selection,
         &analyzer,
     );
-    let plot_id = ui.id().with(EQ_PLOT_LABEL);
-    let focused = ui.memory(|m| m.has_focus(plot_id));
+    let plot_id = plot.response.id;
+    let focused =
+        plot.response.has_focus() && ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx());
+    if focused && crate::arrangement::delete_pressed(ui) {
+        for b in 0..8 {
+            if selection.contains(b) {
+                panel.set(b * layout.stride, 0.);
+            }
+        }
+    }
     let free = bands.iter().position(|band| !band.on);
     let keyboard = keyboard_peak(
         ui,
         axis,
-        focused && analyzer.grab.is_some() && free.is_some(),
+        (focused && analyzer.grab.is_some() && free.is_some()).then_some(plot_id),
         bands[selection.band],
         hover,
     );
@@ -113,7 +121,7 @@ pub(super) fn show(
     let band_labels = (panel.value(layout.labels) >= 0.5)
         .then(|| labels::read(ui, panel).ok())
         .flatten();
-    curves.draw_handles(
+    let labels = curves.draw_handles(
         &p,
         axis,
         panel,
@@ -121,6 +129,18 @@ pub(super) fn show(
         bands,
         (*selection, band_labels.as_ref()),
     );
+    let mut rename = false;
+    for (b, bounds) in labels.into_iter().enumerate() {
+        if let Some(bounds) = bounds
+            && ui
+                .interact(bounds, plot_id.with(("label", b)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            selection.select(b);
+            rename = true;
+        }
+    }
     if let Some(peak) = peak {
         if keyboard.is_none() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -162,6 +182,7 @@ pub(super) fn show(
         );
     }
     band_fields(ui, panel, layout, &plot, axis, bands, selection);
+    rename
 }
 
 fn band_fields(
@@ -284,10 +305,12 @@ fn interact(
             i.key_pressed(egui::Key::Escape),
         )
     });
-    if let Some((start, at_press)) = pressed.filter(|_| ui.is_enabled() && hover.is_some()) {
-        if !layout.is_dynamic() {
-            ui.memory_mut(|m| m.request_focus(ui.id().with(EQ_PLOT_LABEL)));
-        }
+    if let Some((start, at_press)) = pressed.filter(|_| {
+        ui.is_enabled()
+            && hover.is_some()
+            && (plot.response.is_pointer_button_down_on() || plot.response.clicked_by(primary))
+    }) {
+        plot.response.request_focus();
         let hit = target(
             start,
             axis,
@@ -400,7 +423,7 @@ fn interact(
                         0
                     };
                     for (b, band) in bands.iter().enumerate() {
-                        if rect.contains(band.node(axis)) {
+                        if band.on && rect.contains(band.node(axis)) {
                             group |= 1 << b;
                         }
                     }
@@ -461,18 +484,18 @@ fn interact(
 fn keyboard_peak(
     ui: &Ui,
     axis: Axis,
-    focused: bool,
+    focused: Option<egui::Id>,
     selected: Band,
     hover: Option<Pos2>,
 ) -> Option<f32> {
     let key = ui.id().with("spectrum-keyboard");
-    if !focused || !ui.is_enabled() {
+    let Some(id) = focused else {
         ui.data_mut(|data| data.remove::<f32>(key));
         return None;
-    }
+    };
     ui.memory_mut(|m| {
         m.set_focus_lock_filter(
-            ui.id().with(EQ_PLOT_LABEL),
+            id,
             egui::EventFilter {
                 horizontal_arrows: true,
                 ..Default::default()
@@ -980,7 +1003,8 @@ impl Curves {
         layout: Layout,
         bands: &[Band; 8],
         (selection, names): (Selection, Option<&[String; 8]>),
-    ) {
+    ) -> [Option<Rect>; 8] {
+        let mut hits = [None; 8];
         let solo = choice(panel, layout.solo).checked_sub(1);
         let labels = axis.rect.width() >= 110.0 && panel.value(layout.labels) >= 0.5;
         for b in (0..8)
@@ -1032,8 +1056,19 @@ impl Curves {
                     axis.rect.left(),
                     (axis.rect.right() - galley.size().x).max(axis.rect.left()),
                 );
-                p.galley(egui::pos2(x, at.y - 8.0 - galley.size().y), galley, color);
+                let above = at.y - 10. - galley.size().y;
+                let y = if above < axis.rect.top() {
+                    at.y + 10.
+                } else {
+                    above
+                };
+                let bounds = Rect::from_min_size(egui::pos2(x, y), galley.size());
+                if active && names.is_some() {
+                    hits[b] = Some(bounds);
+                }
+                p.galley(bounds.min, galley, color);
             }
         }
+        hits
     }
 }

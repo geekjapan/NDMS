@@ -304,7 +304,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             let reference = (has_track_device && !layout.is_dynamic())
                 .then(|| matching::reference(ui, panel.stamp.generation))
                 .flatten();
-            graph::show(
+            let rename = graph::show(
                 ui,
                 panel,
                 layout,
@@ -316,7 +316,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             controls::band(ui, panel, layout, view, selected.band, bands[selected.band]);
             if has_track_device {
                 let labels = labels::read(ui, panel);
-                labels::show(ui, panel, selected.band, &labels);
+                labels::show(ui, panel, selected.band, &labels, rename);
             }
             if view != VIEW_SMALL {
                 controls::engine(ui, panel, layout, view);
