@@ -1008,7 +1008,14 @@ fn f1817_holding_space_does_not_retrigger_or_stop_the_preview() {
 
 fn activate_device(ctx: &Context, app: &mut Desktop, tab: Tab, label: &str) {
     app.browser.tab = tab;
-    search_devices(ctx, app, label);
+    // Keep the query distinct from the result label when locating the button.
+    let query = match label {
+        "EQ-8" => "Master Til",
+        "Aurora" => "Auror",
+        "Arp" => "Ar",
+        _ => unreachable!(),
+    };
+    search_devices(ctx, app, query);
     let frame = desktop_draw(ctx, app, vec![]);
     let pos = text_position(&frame, label).unwrap_or_else(|| panic!("missing {label}"));
     row_click(ctx, app, pos, false);
@@ -1033,7 +1040,8 @@ fn fx_without_selection_creates_only_an_audio_track_in_one_edit() {
     assert_eq!(ws.selected_track(), Some(ws.session.track_id(1).unwrap()));
     assert_eq!(audio["type"], 0);
     assert_eq!(audio["devices"][0]["builtinKind"], 0);
-    assert!(crate::song::array(&audio["clips"]).is_empty());
+    assert!(crate::song::array(&audio["midiClips"]).is_empty());
+    assert!(crate::song::array(&audio["audioClips"]).is_empty());
     assert_eq!(after["tracks"][0], before["tracks"][0]);
     ws.session.undo(ws.session.stamp()).unwrap();
     assert_eq!(*ws.session.document().manifest(), before);
@@ -1059,6 +1067,10 @@ fn fx_without_selection_uses_the_last_successful_instrument_until_undone() {
             assert_eq!(
                 ws.selected_track(),
                 Some(ws.session.track_id(index).unwrap())
+            );
+            assert_eq!(
+                ws.session.document().manifest()["tracks"][index]["instrument"]["kind"],
+                5
             );
             ws.arrangement.selection = None;
             let before = ws.session.document().manifest().clone();
