@@ -27,6 +27,133 @@ fn point(beat: f64, value: f64) -> AutomationBreakpoint {
     }
 }
 
+fn render(doc: &ProjectDocument) -> Vec<[f32; 2]> {
+    let mut samples = vec![[0.; 2]; 12288];
+    assert!(ndms_engine::Renderer::render_audition(doc, 48000, &mut samples, || false).unwrap());
+    samples
+}
+
+#[test]
+fn sampler_recording_keeps_the_binary_program_and_uses_its_start_before_the_gesture() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source.nota");
+    std::fs::create_dir_all(root.join("samples")).unwrap();
+    std::fs::create_dir(root.join("plugin-states")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48000,
+        frames: (0..16384)
+            .map(|i| [(i % 53 - 26) as f32 / 128.; 2])
+            .collect(),
+    }
+    .write_pcm16(&root.join("samples/test.wav"))
+    .unwrap();
+    let sampler = json!({"sample":"samples/test.wav","rootNote":60,"params":[1,0.5,0.5,0.5,0]});
+    let mut program = ndms_instruments::SamplerProgram::default();
+    program.set_cuts(vec![1024, 3072]);
+    let state = ndms_instruments::sampler_program_state(&sampler, None, &program).unwrap();
+    let state = ndms_instruments::sampler_control_state(&sampler, &state, 4, 0.125).unwrap();
+    std::fs::write(root.join("plugin-states/sampler.bin"), &state).unwrap();
+    let manifest = json!({"formatVersion":39, "tracks":[{
+        "type":1, "instrument":{"kind":1,"state":"plugin-states/sampler.bin","sampler":sampler},
+        "midiClips":[{"startBeat":0,"lengthBeats":0.5,"notes":[
+            {"pitch":60,"start":0,"length":0.2,"velocity":1.0},
+            {"pitch":60,"start":0.25,"length":0.2,"velocity":1.0}
+        ]}]
+    }]});
+    std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+    let mut s = ProjectSession::new(ProjectDocument::open(&root).unwrap());
+    let before = s.document().clone();
+    let original = render(&before);
+    let track = s.track_id(0).unwrap();
+    let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let command = Command::SetDeviceParameter {
+        device,
+        index: 4,
+        value: 0.5,
+    };
+    let writes = [(command, vec![point(0.0625, 0.25), point(0.125, 0.5)])];
+    let (preview, _) = s
+        .command_snapshot()
+        .prepare_recorded_parameters(&writes)
+        .unwrap();
+    assert_eq!(s.document().manifest(), before.manifest());
+    s.apply_recorded_parameters(s.stamp(), &writes).unwrap();
+    let recorded = s.document().clone();
+    let lane = &lanes(&s)[0];
+    assert_eq!(lane["pluginParamId"], "start");
+    assert_eq!(lane["points"][0]["beat"], 0.0625);
+    assert_eq!(lane["points"][0]["value"], 0.125);
+    assert_eq!(lane["points"][1]["value"], 0.25);
+    assert_eq!(lane["points"][2]["value"], 0.5);
+    let pcm = render(&recorded);
+    assert_eq!(pcm, render(preview.document()));
+    assert!(pcm[..6000].iter().any(|frame| frame[0].abs() > 0.01));
+    assert_eq!(pcm[..6000], original[..6000]);
+    assert!(pcm[6000..].iter().any(|frame| frame[0].abs() > 0.01));
+    assert_ne!(pcm[6000..], original[6000..]);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(s.document().manifest(), before.manifest());
+    assert_eq!(render(s.document()), original);
+    s.redo(s.stamp()).unwrap();
+    assert_eq!(s.document().manifest(), recorded.manifest());
+    let path = temp.path().join("copy.nota");
+    ndms_storage::save_as(s.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(reopened.manifest()["tracks"][0]["automation"], *lanes(&s));
+    assert_eq!(render(&reopened), pcm);
+    let expected = ndms_instruments::sampler_control_state(&sampler, &state, 4, 0.5).unwrap();
+    for doc in [s.document(), &reopened] {
+        let node = &doc.manifest()["tracks"][0]["instrument"];
+        assert_eq!(
+            ndms_instruments::capture_sampler_state(doc, node).unwrap(),
+            expected
+        );
+        assert!(
+            DeviceKind::Instrument
+                .builtin_parameter_values(doc, node)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.join("plugin-states/sampler.bin")).unwrap(),
+        state
+    );
+}
+
+#[test]
+fn invalid_sampler_state_cannot_leave_a_partially_recorded_lane() {
+    for state in [b"SLC2".to_vec(), vec![0; 4097]] {
+        let (doc, reference) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+        let doc = doc
+            .with_manifest(json!({"formatVersion":39,"tracks":[{
+                "type":1, "instrument":{"kind":1,"state":reference}
+            }]}))
+            .unwrap();
+        let mut s = ProjectSession::new(doc.clone());
+        let track = s.track_id(0).unwrap();
+        let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let writes = [
+            (
+                Command::SetVolume { track, value: 0.5 },
+                vec![point(0., 0.5)],
+            ),
+            (
+                Command::SetDeviceParameter {
+                    device,
+                    index: 4,
+                    value: 0.25,
+                },
+                vec![point(1., 0.25)],
+            ),
+        ];
+        let stamp = s.stamp();
+        assert!(s.apply_recorded_parameters(stamp, &writes).is_err());
+        assert_eq!(s.stamp(), stamp);
+        assert_eq!(s.document().manifest(), doc.manifest());
+        assert!(!s.can_undo());
+    }
+}
+
 #[test]
 fn named_filter_record_edit_take_over_resume_and_reopen() {
     let mut s = session(json!([]));
@@ -88,13 +215,6 @@ fn named_filter_record_edit_take_over_resume_and_reopen() {
     ndms_storage::save_as(s.document(), &path).unwrap();
     let reopened = ProjectDocument::open(&path).unwrap();
     assert_eq!(reopened.manifest()["tracks"][0]["automation"], replaced);
-    let render = |doc: &ProjectDocument| {
-        let mut samples = vec![[0.; 2]; 12288];
-        assert!(
-            ndms_engine::Renderer::render_audition(doc, 48000, &mut samples, || false).unwrap()
-        );
-        samples
-    };
     let automated = render(&reopened);
     assert_eq!(automated, render(s.document()));
     s.apply(s.stamp(), &[edit(Edit::Remove { index: 0 })])
