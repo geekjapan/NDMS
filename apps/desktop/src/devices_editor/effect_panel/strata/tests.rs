@@ -638,6 +638,32 @@ fn saved_layer_previews_and_queues_without_live_audio() {
 }
 
 #[test]
+fn rack_strata_points_to_the_track_for_loop_recording() {
+    let ctx = test_context();
+    let song = session(15);
+    for view in [0.0, 1.0] {
+        let value = serde_json::json!({"builtinKind": 15, "params": [100, 0, 1, 1, 0, 0, 0, view]});
+        let stage = DeviceKind::Audio;
+        let params = parameters(stage, &value, None).unwrap();
+        let card = Card {
+            id: serde_json::from_value(serde_json::json!(0)).unwrap(),
+            stage,
+            slot: 0,
+            value: &value,
+        };
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::super::show(ui, card, &song, &params, &mut vec![], None, None);
+            });
+        });
+        text_position(
+            &output.shapes,
+            "Loop recording needs Strata on the track, outside a rack",
+        );
+    }
+}
+
+#[test]
 fn gain_drag_emits_once_for_the_original_take_and_mute_targets_one_layer() {
     let ctx = test_context();
     ctx.enable_accesskit();

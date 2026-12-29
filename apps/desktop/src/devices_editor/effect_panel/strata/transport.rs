@@ -176,6 +176,11 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
         });
     }
     if !live {
-        ui.weak("Start playback with Strata enabled");
+        let on_track = panel.session.audio_device_slot(panel.card.id).is_some();
+        ui.weak(if on_track {
+            "Start playback with Strata enabled"
+        } else {
+            "Loop recording needs Strata on the track, outside a rack"
+        });
     }
 }
