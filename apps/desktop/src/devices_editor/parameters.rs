@@ -274,7 +274,7 @@ pub(super) fn instrument_control(
         return;
     }
     cv_control(ui, response, index);
-    let Some(kind) = builtin_kind(DeviceKind::Instrument, card.value) else {
+    let Some(kind) = super::instrument_control_kind(card.value) else {
         return;
     };
     let Some(name) = ndms_instruments::named_automation_parameter(kind, index) else {
@@ -343,7 +343,11 @@ pub(super) fn parameters(
     value: &Value,
     native: Option<&Result<Vec<f32>, String>>,
 ) -> Result<Vec<Parameter>, String> {
-    let Some(kind) = builtin_kind(stage, value) else {
+    let kind = match stage {
+        DeviceKind::Instrument if native.is_some() => super::instrument_control_kind(value),
+        _ => builtin_kind(stage, value),
+    };
+    let Some(kind) = kind else {
         return Ok(Vec::new());
     };
     let params = &value["params"];
@@ -534,7 +538,7 @@ pub(super) fn automatable_controls(
                     .collect()
             })
             .unwrap_or_default(),
-        DeviceKind::Instrument => builtin_kind(stage, node)
+        DeviceKind::Instrument => super::instrument_control_kind(node)
             .and_then(|kind| {
                 ndms_instruments::REGISTRATIONS
                     .iter()

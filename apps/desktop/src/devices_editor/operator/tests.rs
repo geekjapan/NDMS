@@ -333,3 +333,17 @@ fn instrument_lane_picker_and_engine_agree_on_every_continuous_control() {
         assert_eq!(available, named, "{}", row.slug);
     }
 }
+
+#[test]
+fn implicit_synth_exposes_the_same_lanes_as_an_explicit_synth() {
+    let session = project();
+    let controls = |node| {
+        parameters::automation_parameters(session.document(), DeviceKind::Instrument, &node)
+            .collect::<Vec<_>>()
+    };
+    let explicit = controls(json!({"kind":0}));
+    assert!(!explicit.is_empty());
+    assert_eq!(controls(json!(null)), explicit);
+    assert_eq!(controls(json!({})), explicit);
+    assert!(controls(json!({"pluginId":"external"})).is_empty());
+}

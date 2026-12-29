@@ -139,15 +139,18 @@ impl RoutingEdit {
                     return false;
                 }
                 let (old, next) = (&old["instrument"], &next["instrument"]);
-                let Some(kind) = crate::devices_editor::builtin_kind(DeviceKind::Instrument, old)
-                else {
+                let Some(kind) = crate::devices_editor::instrument_control_kind(old) else {
                     return false;
                 };
+                if crate::devices_editor::instrument_control_kind(next) != Some(kind) {
+                    return false;
+                }
                 let same_source = if kind == 1 {
                     same_except(old, next, &["state", "sampler"])
                         && same_except(&old["sampler"], &next["sampler"], &["params"])
                 } else {
-                    same_except(old, next, &["state"])
+                    // The first edit can materialize the implicit Synth as kind 0.
+                    same_except(old, next, &["state", "kind"])
                 };
                 old["bypassed"] != true
                     && same_source
@@ -253,7 +256,7 @@ fn instrument_overrides(session: &ProjectSession) -> usize {
         .iter()
         .enumerate()
         .map(|(i, owner)| {
-            if !crate::devices_editor::builtin_kind(DeviceKind::Instrument, &owner["instrument"])
+            if !crate::devices_editor::instrument_control_kind(&owner["instrument"])
                 .is_some_and(ndms_instruments::supports_control_edits)
             {
                 return 0;
@@ -320,6 +323,33 @@ fn rows(value: &Value) -> &[Value] {
 mod tests {
     use super::*;
     use ndms_session::{Command, DeviceKind};
+
+    #[test]
+    fn implicit_synth_controls_survive_the_first_edit_and_undo() {
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "tracks":[{"type":1}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let before = RoutingEdit::before(&session);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 5,
+                    value: 0.18,
+                }],
+            )
+            .unwrap();
+        assert!(before.instrument_controls(&session));
+        let edited = RoutingEdit::before(&session);
+        session.undo(session.stamp()).unwrap();
+        assert!(edited.instrument_controls(&session));
+    }
 
     #[test]
     fn midi_card_size_keeps_rendering_until_a_musical_parameter_changes() {

@@ -269,10 +269,7 @@ pub(crate) fn apply(
         BuiltinAutomationEdit::Add { key } => *key,
         BuiltinAutomationEdit::AddInstrumentParameter { id } => {
             let node = &owner["instrument"];
-            let code = node["kind"]
-                .as_i64()
-                .and_then(|code| i32::try_from(code).ok())
-                .ok_or_else(unavailable)?;
+            let code = device::code(node, DeviceKind::Instrument)?;
             let parameter = builtin_instrument_parameter_index(code, id).ok_or_else(unavailable)?;
             AutomationLaneKey(2, -1, parameter as i64)
         }

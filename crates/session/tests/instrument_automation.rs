@@ -161,3 +161,43 @@ fn structural_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
     );
     assert_eq!(lanes(&s), &json!([]));
 }
+
+#[test]
+fn implicit_synth_accepts_named_curves_without_materializing_a_patch() {
+    let mut s = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[{"type":1}]
+            }))
+            .unwrap(),
+    );
+    let track = s.track_id(0).unwrap();
+    let index = builtin_instrument_parameter_index(0, "cutoff").unwrap();
+    let edit = |action| Command::EditBuiltinAutomation {
+        track: Some(track),
+        expected: AutomationLaneKey(2, -1, index as i64),
+        action,
+    };
+    s.apply(
+        s.stamp(),
+        &[edit(Edit::AddInstrumentParameter {
+            id: "cutoff".into(),
+        })],
+    )
+    .unwrap();
+    s.apply(
+        s.stamp(),
+        &[edit(Edit::Replace {
+            index: 0,
+            points: vec![point(0., 0.25)],
+        })],
+    )
+    .unwrap();
+    assert_eq!(lanes(&s)[0]["pluginParamId"], "cutoff");
+    assert_eq!(lanes(&s)[0]["points"][0]["value"], 0.25);
+    assert!(
+        s.document().manifest()["tracks"][0]
+            .get("instrument")
+            .is_none()
+    );
+}
