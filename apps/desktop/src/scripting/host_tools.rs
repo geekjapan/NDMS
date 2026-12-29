@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::Desktop;
+use ndms_scripts::{HostContinuation, HostStep};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
@@ -11,10 +12,14 @@ pub(super) struct Access {
     version: u64,
     names: Vec<&'static str>,
     lease: Arc<()>,
+    saved: Option<ndms_mcp::ScriptPluginState>,
 }
 
 impl Access {
     fn set(&mut self, version: u64, name: &'static str, enabled: bool) {
+        if version != self.version || name == "set_plugin_state" {
+            self.saved = None;
+        }
         if version != self.version {
             self.names.clear();
             self.version = version;
@@ -32,7 +37,19 @@ impl Access {
         }
     }
 
-    pub(super) fn controls(&mut self, ui: &mut Ui, server: Option<&McpServer>, stamp: Stamp) {
+    pub(super) fn controls(
+        &mut self,
+        ui: &mut Ui,
+        server: Option<&McpServer>,
+        stamp: Stamp,
+        active: Option<&Running>,
+    ) {
+        // Finishing a scan or package operation republishes the catalog. The
+        // already-approved result pass has no host access. Refresh the grants
+        // before the next run, without invalidating this receipt mid-frame.
+        if active.is_some_and(Running::reading_result) {
+            return;
+        }
         let (version, names) = server
             .map(|server| server.script_host_tools(stamp))
             .unwrap_or_default();
@@ -41,7 +58,8 @@ impl Access {
         }
         if !names.is_empty() {
             ui.collapsing("Local host permissions", |ui| {
-                ui.label("Review one request per Run. The console shows the result after completion. Closing Scripts ends access.");
+                ui.label(format!("Confirm each request separately, up to {} per run. Closing Scripts ends access.", ndms_scripts::MAX_HOST_REQUESTS));
+                ui.label("The script runs again on its original snapshot with each confirmed result. It may ask for another operation. Stopping leaves completed requests in place.");
                 for name in names {
                     let label = match name {
                         "controller_inject" => "Send MIDI to a virtual test port",
@@ -50,6 +68,13 @@ impl Access {
                         "export_stems" => "Request a stem export to a new folder",
                         "convert_audio_to_midi" => "Request local audio to MIDI conversion",
                         "separate_stems" => "Request local stem separation",
+                        "install_downloads" => "Request local skill or sample pack installation",
+                        "remove_downloads" => "Request removal of managed skills or sample packs",
+                        "save_preset" => "Request a new Browser preset",
+                        "scan_sample_packs" => "Request Mosaic presets for installed packs",
+                        "open_plugin_editor" => "Request opening an approved plug-in editor",
+                        "close_plugin_editor" => "Request closing an approved plug-in editor",
+                        "set_plugin_state" => "Remember the selected plug-in state for a confirmed restore",
                         _ => continue,
                     };
                     let mut enabled = self.names.contains(&name);
@@ -61,22 +86,80 @@ impl Access {
         }
     }
 
+    pub(super) fn select_state(
+        &mut self,
+        saved: ndms_mcp::ScriptPluginState,
+        run: ScriptRun,
+    ) -> Result<ScriptRun, ScriptError> {
+        if !self.names.contains(&"set_plugin_state") {
+            return Ok(run);
+        }
+        self.saved = Some(saved);
+        run.with_host_tools(&["set_plugin_state"], Arc::downgrade(&self.lease))
+    }
+
     pub(super) fn attach(&self, run: ScriptRun) -> Result<ScriptRun, ScriptError> {
         if self.names.is_empty() {
             return Ok(run);
         }
-        run.with_host_tools(&self.names, Arc::downgrade(&self.lease))
+        let offered = self
+            .names
+            .iter()
+            .copied()
+            .filter(|&name| name != "set_plugin_state" || self.saved.is_some())
+            .collect::<Vec<_>>();
+        run.with_host_tools(&offered, Arc::downgrade(&self.lease))
     }
 }
 
 pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2] {
+    if matches!(name, "install_downloads" | "remove_downloads") {
+        ui.strong(if name == "remove_downloads" {
+            "Review removal of managed packages?"
+        } else {
+            "Review a local package install or update?"
+        });
+        ui.monospace(args.to_string());
+        ui.label(
+            "Select each package in the next dialog. Project undo does not cover package changes.",
+        );
+        return ["Review packages", "Cancel"];
+    }
+    if matches!(name, "open_plugin_editor" | "close_plugin_editor") {
+        ui.strong(if name == "open_plugin_editor" {
+            "Review opening a native plug-in editor?"
+        } else {
+            "Review closing the plug-in editor without saving?"
+        });
+        ui.monospace(args.to_string());
+        return ["Review editor", "Cancel"];
+    }
+    if name == "set_plugin_state" {
+        ui.strong("Restore the state previously shared for this plug-in?");
+        ui.label(format!(
+            "Track {} · device {}. This replaces its saved settings. You can undo the change.",
+            args["trackId"], args["deviceIndex"]
+        ));
+        return ["Restore plug-in state", "Cancel"];
+    }
+    if name == "save_preset" {
+        ui.strong("Review a new Browser preset?");
+        ui.monospace(args.to_string());
+        ui.label("Confirm the device in the next dialog. Saving a preset is outside project undo.");
+        return ["Review preset", "Cancel"];
+    }
+    if name == "scan_sample_packs" {
+        ui.strong("Review a scan of the shared Samples folder?");
+        ui.label("After approval, new Mosaic presets are written outside project undo. Existing presets are kept.");
+        return ["Review scan", "Cancel"];
+    }
     if matches!(name, "export_master" | "export_stems") {
         ui.strong(if name == "export_master" {
             "Review a master export?"
         } else {
             "Review a stem export?"
         });
-        ui.label("Choose a new destination in the next dialog. Export stops playback. The script console receives only a receipt or file count.");
+        ui.label("Choose a new destination in the next dialog. Export stops playback. The script receives only a receipt or file count.");
         ui.monospace(args.to_string());
         return ["Review export", "Cancel"];
     }
@@ -86,7 +169,7 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         } else {
             "Review audio to MIDI conversion?"
         });
-        ui.label("Confirm the source clip in the next dialog. Only track IDs, clip index or note count appear in the console.");
+        ui.label("Confirm the source clip in the next dialog. The script receives only track IDs, clip index or note count.");
         ui.monospace(args.to_string());
         return ["Review analysis", "Cancel"];
     }
@@ -106,11 +189,94 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
 
 type Reply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
 
+enum Phase {
+    Owner(Reply, Option<HostContinuation>),
+    Result(mpsc::Receiver<Result<HostStep, ScriptError>>),
+}
+
 pub(super) struct Running {
     outcome: RunResult,
-    reply: Reply,
+    run: Box<Pending>,
+    phase: Phase,
+    completed: usize,
     export: bool,
     lease: Weak<()>,
+}
+
+impl Running {
+    pub(super) fn reading_result(&self) -> bool {
+        matches!(self.phase, Phase::Result(_))
+    }
+
+    pub(super) fn cancel(self) -> String {
+        self.run.cancel.cancel();
+        if self.reading_result() {
+            "Host operation completed. Script result cancelled.".into()
+        } else if self.completed > 0 {
+            "Request cancelled. Earlier operations still apply.".into()
+        } else {
+            "Script host request cancelled.".into()
+        }
+    }
+
+    fn poll(
+        &mut self,
+        stamp: Stamp,
+        current: bool,
+        ctx: &Context,
+    ) -> Option<Result<HostStep, String>> {
+        let after_commit =
+            |reason: &str| format!("Host operation completed. Script result unavailable. {reason}");
+        match &mut self.phase {
+            Phase::Owner(reply, next) => {
+                let (completed, value) = match reply()? {
+                    Ok(receipt) => receipt,
+                    Err(error) if self.completed > 0 => {
+                        return Some(Err(format!("{error} Earlier operations still apply.")));
+                    }
+                    Err(error) => return Some(Err(error)),
+                };
+                if !current || stamp != completed {
+                    return Some(Err(after_commit("Permission or project changed.")));
+                }
+                self.run.stamp = completed;
+                let Some(next) = next.take() else {
+                    return Some(Ok(HostStep::Complete(
+                        value,
+                        std::mem::take(&mut self.outcome.log),
+                    )));
+                };
+                self.outcome.result = value;
+                let (tx, rx) = mpsc::sync_channel(1);
+                let receipt = self.outcome.result.clone();
+                let ctx = ctx.clone();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("script-result".into())
+                    .spawn(move || {
+                        let _ = tx.send(next.resume(receipt));
+                        ctx.request_repaint();
+                    })
+                {
+                    return Some(Err(after_commit(&error.to_string())));
+                }
+                self.phase = Phase::Result(rx);
+                None
+            }
+            Phase::Result(rx) => {
+                if !current || stamp != self.run.stamp {
+                    return Some(Err(after_commit("Permission or project changed.")));
+                }
+                match rx.try_recv() {
+                    Ok(Ok(step)) => Some(Ok(step)),
+                    Ok(Err(error)) => Some(Err(after_commit(&error.to_string()))),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(after_commit("Worker stopped.")))
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ScriptPanel {
@@ -122,8 +288,15 @@ impl ScriptPanel {
         if let Some(review) = self.review.as_mut() {
             review.host_tools.revoke();
         }
-        if self.host_job.take().is_some() {
-            self.feedback = Some(Err("Script host request cancelled.".into()));
+        if self
+            .confirmation
+            .take_if(|c| c.staged.host_request().is_some())
+            .is_some()
+        {
+            self.feedback = Some(Err("Script host permission was withdrawn.".into()));
+        }
+        if let Some(job) = self.host_job.take() {
+            self.feedback = Some(Err(job.cancel()));
         }
     }
 
@@ -134,22 +307,53 @@ impl ScriptPanel {
         let stamp = session.stamp();
         let current = job.lease.strong_count() != 0
             && self.review.as_ref().is_some_and(|review| {
-                review
-                    .approval
-                    .as_ref()
-                    .is_some_and(|host| host.is_approved(job.outcome.fingerprint))
+                review.bundle.fingerprint() == job.outcome.fingerprint
+                    && review
+                        .approval
+                        .as_ref()
+                        .is_some_and(|host| host.is_approved(job.outcome.fingerprint))
                     && review.verify(session).is_ok()
             });
-        let result = (job.reply)();
+        let result = job.poll(stamp, current, ctx);
         self.feedback = Some(match result {
             Some(Err(error)) => Err(error),
-            Some(Ok((completed, value))) if current && completed == stamp => {
-                let edited = job.outcome.stamp != completed;
-                job.outcome.stamp = completed;
-                job.outcome.result = value;
-                Ok(Completion::run(job.outcome, edited))
+            Some(Ok(HostStep::Review(next))) => match next.at_completion(stamp) {
+                Ok(staged) => {
+                    self.confirmation = Some(RunConfirmation {
+                        id: NEXT_CONFIRMATION.fetch_add(1, Ordering::Relaxed),
+                        run: *job.run,
+                        staged,
+                        version_writer: None,
+                        theme: None,
+                    });
+                    self.feedback = None;
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(error) => Err(error.to_string()),
+            },
+            Some(Ok(HostStep::Complete(value, log))) => {
+                job.outcome.log = log;
+                if !value.is_null() && value != job.outcome.result {
+                    if !job.outcome.result.is_null() {
+                        job.outcome
+                            .log
+                            .insert(0, format!("Host result · {}", job.outcome.result));
+                    }
+                    job.outcome.result = value;
+                }
+                let edited = job.outcome.stamp != stamp;
+                job.outcome.stamp = stamp;
+                if job.completed == 0 {
+                    Ok(Completion::run(job.outcome, edited))
+                } else {
+                    Ok(Completion {
+                        outcome: job.outcome,
+                        effect: CompletionEffect::HostSequence,
+                    })
+                }
             }
-            None if current && stamp == job.outcome.stamp => {
+            None if current && stamp == job.run.stamp => {
                 self.host_job = Some(job);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 return;
@@ -183,13 +387,13 @@ impl Desktop {
                 || self.parameter_recording_pending()
                 || self.settings.is_open()
             {
-                return Err("The host is busy. Run the script again.".into());
+                return Err("Script stopped because the host is busy.".into());
             }
             self.sync_mcp_grants().map_err(|e| e.to_string())?;
             let workspace = self.workspace.as_mut().ok_or("Project closed.")?;
             let session = &mut workspace.session;
             if action.stamp != session.stamp() || run.stamp != action.stamp {
-                return Err("The project changed. Run the script again.".into());
+                return Err("Script stopped because the project changed.".into());
             }
             let review = self.scripts.verified_review(session)?;
             let host = review
@@ -198,29 +402,85 @@ impl Desktop {
                 .ok_or("Script approval was revoked.")?;
             let server = self.mcp.server.as_ref().ok_or("Local host disconnected.")?;
             let (name, args) = staged.host_request().expect("matched host request");
+            if name == "set_plugin_state" {
+                if self.device_editor.has_plugin_editor()
+                    || self.playback.playing
+                    || self.recording.busy()
+                {
+                    return Err(
+                        "Stop playback and close the plug-in editor before restoring state.".into(),
+                    );
+                }
+                let saved = review
+                    .host_tools
+                    .saved
+                    .as_ref()
+                    .ok_or("Share the selected plug-in state first.")?;
+                let args = args.clone();
+                let mut outcome = host
+                    .authorize_host_request(session, staged, &run.cancel)
+                    .map_err(|e| e.to_string())?;
+                outcome.stamp = server.restore_script_plugin_state(
+                    session,
+                    review.host_tools.version,
+                    saved,
+                    &args,
+                )?;
+                let edited = action.stamp != outcome.stamp;
+                self.scripts.feedback = Some(Ok(Completion::run(outcome, edited)));
+                if edited {
+                    self.revision_changed(ctx);
+                }
+                return Ok(None);
+            }
             let (request, reply) = server.script_host_request(
                 action.stamp,
                 review.host_tools.version,
                 name,
                 args.clone(),
             )?;
-            let outcome = host
-                .authorize_host_request(session, staged, &run.cancel)
+            let completed = staged.completed_host_requests();
+            let (outcome, next) = host
+                .authorize_with_continuation(session, staged, &run.cancel)
                 .map_err(|e| e.to_string())?;
             let lease = Arc::downgrade(&review.host_tools.lease);
             self.scripts.host_job = Some(Running {
                 outcome,
+                run: Box::new(run),
                 export: matches!(request.action(), ndms_mcp::HostAction::Export(_)),
-                reply,
+                phase: Phase::Owner(reply, next),
+                completed,
                 lease,
             });
-            Ok(request)
+            Ok(Some(request))
         })();
         match result {
-            Ok(request) => {
+            Ok(None) => {}
+            Ok(Some(request)) => {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                let queued_virtual_midi = matches!(
+                    request.action(),
+                    ndms_mcp::HostAction::Controller(ndms_mcp::ControllerAction::Inject { .. })
+                );
                 self.route_mcp_request(ctx, request);
                 if let Some(workspace) = &self.workspace {
                     self.scripts.poll_host(&workspace.session, ctx);
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if queued_virtual_midi
+                    && self
+                        .scripts
+                        .host_job
+                        .as_ref()
+                        .is_some_and(Running::reading_result)
+                {
+                    self.poll_midi_controller(ctx);
+                    if let (Some(job), Some(workspace)) =
+                        (&mut self.scripts.host_job, &self.workspace)
+                        && workspace.session.stamp().generation == action.stamp.generation
+                    {
+                        job.run.stamp = workspace.session.stamp();
+                    }
                 }
             }
             Err(error) => self.scripts.feedback = Some(Err(error)),

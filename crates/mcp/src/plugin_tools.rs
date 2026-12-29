@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::tools::{index, track_id};
 
-const MAX_STATE: usize = 32 * 1024;
+pub(crate) const MAX_STATE: usize = 32 * 1024;
 const STATE_RECEIPTS: usize = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +76,20 @@ pub(crate) struct PluginPublication {
     receipts: Mutex<VecDeque<StateReceipt>>,
 }
 
+/// One owner-selected snapshot. Local scripts cannot use MCP clients' restore receipts.
+pub struct ScriptPluginState {
+    pub(crate) lease: std::sync::Weak<()>,
+    pub(crate) device: DeviceId,
+    pub(crate) plugin: PluginId,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl ScriptPluginState {
+    pub fn base64(&self) -> String {
+        crate::protocol::encode_base64(&self.bytes)
+    }
+}
+
 struct StateReceipt {
     device: DeviceId,
     plugin: PluginId,
@@ -91,7 +105,7 @@ pub struct PluginAddress {
 }
 
 impl PluginAddress {
-    fn parse(args: &Value) -> Result<Self, String> {
+    pub(crate) fn parse(args: &Value) -> Result<Self, String> {
         let audio_index = if args["deviceIndex"].as_i64() == Some(-1) {
             None
         } else {
@@ -128,6 +142,28 @@ impl PluginEditorAction {
             address: PluginAddress::parse(args)?,
             open: name == "open_plugin_editor",
         })
+    }
+}
+
+impl crate::HostRequest {
+    /// Local and remote editor requests both require the exact published device.
+    pub fn approved_editor_target(&self, session: &ProjectSession) -> Option<PluginId> {
+        let crate::HostAction::PluginEditor(action) = self.action() else {
+            return None;
+        };
+        let state = self.publications.lock().expect("MCP catalog lock");
+        let plugins = state.host.plugins.as_ref()?;
+        if self.stamp != session.stamp()
+            || self.version != state.host.version
+            || plugins.generation != self.stamp.generation
+            || !plugins.permissions.editors
+        {
+            return None;
+        }
+        plugins
+            .target(action.address, session)
+            .ok()
+            .map(|(_, plugin, _)| plugin)
     }
 }
 

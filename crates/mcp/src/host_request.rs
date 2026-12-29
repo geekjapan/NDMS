@@ -184,6 +184,19 @@ pub struct DownloadCatalog {
 }
 
 impl DownloadCatalog {
+    pub(crate) fn offers_script_download(&self, name: &str, tools: &crate::Toolsets) -> bool {
+        !self.stale
+            && self.entries.iter().any(|entry| {
+                entry.source != DownloadSource::Plugins
+                    && tools.includes(entry.source.group())
+                    && if name == "install_downloads" {
+                        entry.available
+                    } else {
+                        entry.installed_version.is_some()
+                    }
+            })
+    }
+
     pub fn new(entries: Vec<DownloadEntry>, stale: bool) -> io::Result<Self> {
         let mut keys = BTreeSet::new();
         if entries.len() > 4096

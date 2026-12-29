@@ -12,8 +12,10 @@
     if (typeof value === 'number' && !finite(value)) throw new InvalidNumber('Expected a finite number');
     return value;
   };
+  // A staged owner request has no value yet. Stop before dependent JS runs.
+  const awaitingHost = create(null);
   for (const [operation, fields] of [...edits, ...destructive]) {
-    nota[operation] = args => stage(operation, fields.length === 0 || operation === 'back_to_arrangement' || operation === 'save_version' ? args ?? {} : args, checkNumber);
+    nota[operation] = args => stage(operation, fields.length === 0 || operation === 'back_to_arrangement' || operation === 'save_version' ? args ?? {} : args, checkNumber, awaitingHost);
   }
   for (const [name] of userTools) {
     nota[name] = args => callUserTool(name, args ?? {}, checkNumber);
@@ -77,7 +79,7 @@
     }
   }
   if (reads.some(([name]) => name === 'controller_sent')) {
-    nota.controller_sent = args => stage('controller_sent', args, checkNumber);
+    nota.controller_sent = args => stage('controller_sent', args, checkNumber, awaitingHost);
   }
   if (reads.some(([name]) => name === 'preview_theme')) {
     nota.preview_theme = args => stage('preview_theme', args, checkNumber);
@@ -251,6 +253,11 @@
     }
     if (!declaration) return null;
     const args = create(null);
-    return call(declaration.run, declaration.item, assign(args, given));
+    try {
+      return call(declaration.run, declaration.item, assign(args, given));
+    } catch (error) {
+      if (error === awaitingHost) return null;
+      throw error;
+    }
   };
 })

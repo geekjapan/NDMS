@@ -141,6 +141,13 @@ impl DeviceEditor {
             return None;
         }
         let selected = self.selected?;
+        if session.device_id(track, DeviceKind::Instrument, 0) == Some(selected)
+            && session
+                .plugin_id(selected)
+                .is_ok_and(|plugin| plugin.is_some())
+        {
+            return Some(selected);
+        }
         let row = session.track_index(track)?;
         let chain = crate::song::array(&session.document().manifest()["tracks"][row]["devices"]);
         (0..chain.len()).find_map(|slot| {

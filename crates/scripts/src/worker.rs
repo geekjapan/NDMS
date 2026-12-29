@@ -57,7 +57,8 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
 
 fn evaluate(mut request: Request) -> Outcome<Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
-    if !request.arguments.is_object()
+    if request.project.host_replies.len() > crate::MAX_HOST_REQUESTS
+        || !request.arguments.is_object()
         || request
             .project
             .shared_versions
@@ -202,9 +203,13 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     {
         return Err("a MIDI controller operation must be the only action in a run".into());
     }
-    if (state.theme_action.is_some() || state.host_request.is_some())
+    if state.answered.len() != state.project.host_replies.len() {
+        return Err("script skipped an approved host call".into());
+    }
+    let uses_host = state.host_request.is_some() || !state.answered.is_empty();
+    if (state.theme_action.is_some() || uses_host)
         && (!state.edits.is_empty()
-            || (state.theme_action.is_some() && state.host_request.is_some())
+            || (state.theme_action.is_some() && uses_host)
             || state.history.is_some()
             || state.transport_action.is_some()
             || state.midi_controller.is_some()
@@ -242,6 +247,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         midi_controller: state.midi_controller.take(),
         theme_action: state.theme_action.take(),
         host_request: state.host_request.take(),
+        answered: std::mem::take(&mut state.answered),
         granted_edits: std::mem::take(&mut state.granted_edits),
         used_user_tools: state
             .user_tools
@@ -295,6 +301,7 @@ struct Staging {
     midi_controller: Option<crate::MidiControllerAction>,
     theme_action: Option<crate::theme::Action>,
     host_request: Option<crate::host_tools::Request>,
+    answered: Vec<crate::host_tools::Request>,
     draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
@@ -1269,7 +1276,11 @@ fn install_bridge<'js>(
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         let sources = source_snapshot.clone();
-        move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
+        move |ctx: Ctx<'js>,
+              operation: String,
+              value: Value<'js>,
+              check_number: Function<'js>,
+              pending: rquickjs::function::Opt<Value<'js>>| {
             let theme_action = crate::theme::is_action(&operation);
             let host_request = crate::host_tools::access(&operation).is_some();
             let midi_control = crate::controller::is_control(&operation);
@@ -1367,7 +1378,7 @@ fn install_bridge<'js>(
                 if !direct
                     || state.accepting_declarations
                     || state.host_request.is_some()
-                    || arguments.len() > crate::host_tools::MAX_BYTES
+                    || arguments.len() > crate::host_tools::argument_limit(&operation)
                 {
                     return Err(state.reject(&ctx, "expected one direct host request"));
                 }
@@ -1389,8 +1400,32 @@ fn install_bridge<'js>(
                 ) {
                     return Err(state.reject(&ctx, "unapproved script host operation"));
                 }
+                if let Some(receipt) = state.project.host_replies.get(state.answered.len()) {
+                    if receipt.request != request || !request.needs_result() {
+                        return Err(
+                            state.reject(&ctx, "host request differs from the approved call")
+                        );
+                    }
+                    let value = ctx.json_parse(serialize(&receipt.value)?)?;
+                    state.answered.push(request);
+                    return Ok(value);
+                }
+                if state.answered.len() >= crate::MAX_HOST_REQUESTS {
+                    return Err(state.reject(&ctx, "host request limit reached"));
+                }
+                if !state.answered.is_empty() && !request.needs_result() {
+                    return Err(state.reject(&ctx, "plug-in requests must run separately"));
+                }
+                let result = if request.needs_result() {
+                    let marker = pending
+                        .0
+                        .ok_or_else(|| state.reject(&ctx, "missing host review"))?;
+                    Err(ctx.throw(marker))
+                } else {
+                    Ok(Value::new_null(ctx))
+                };
                 state.host_request = Some(request);
-                return Ok(Value::new_null(ctx));
+                return result;
             }
             if theme_action {
                 let access = state.declaration.as_ref().map(|tool| tool.can);
@@ -2327,6 +2362,9 @@ fn install_bridge<'js>(
     })?;
     let live_names: Vec<_> = live_reads.map(|(name, _)| *name).collect();
     let source_tool_names: Vec<_> = source_operations.map(|(name, _)| *name).collect();
+    let selected_instrument = source_snapshot
+        .as_ref()
+        .is_some_and(|s| s.shares_instrument());
     let tool_state = state.clone();
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
         if let Some(tool) = catalog.get(&name) {
@@ -2386,6 +2424,13 @@ fn install_bridge<'js>(
             script_definition(&catalog, &name)
         }
         .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
+        if name == "get_plugin_state" && selected_instrument {
+            tool["description"] = "Read the project-saved base64 state of the selected instrument shared for this local run.".into();
+            let index = &mut tool["inputSchema"]["properties"]["deviceIndex"];
+            index["minimum"] = (-1).into();
+            index["maximum"] = (-1).into();
+            index["description"] = "Use -1 for the shared instrument on this track.".into();
+        }
         if name == "create_midi_output_role" && !midi_output_edit {
             tool["description"] =
                 "Create an unbound project MIDI output role and return its id.".into();
@@ -2724,7 +2769,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     if crate::host_tools::access(name).is_some() {
         let mut tool = catalog.definition(name)?;
         tool["description"] = format!(
-            "{} Request one operation in a local tool. Returns null until owner confirmation. The script console shows the host result.",
+            "{} Each local request needs separate confirmation. Confirmed values are available on the original script snapshot.",
             tool["description"].as_str()?,
         ).into();
         return Some(tool);

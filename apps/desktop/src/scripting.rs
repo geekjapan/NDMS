@@ -263,6 +263,7 @@ enum CompletionEffect {
     Recorder,
     None,
     ProjectEdit,
+    HostSequence,
     VersionAnnotation,
     Playback,
 }
@@ -1816,7 +1817,9 @@ impl ScriptPanel {
                         );
                     });
                 }
-                review.host_tools.controls(ui, mcp_server, session.stamp());
+                review
+                    .host_tools
+                    .controls(ui, mcp_server, session.stamp(), self.host_job.as_ref());
                 let publication = mcp_server.and_then(McpServer::script_sample_publication);
                 if review.bundle.kind() == BundleScriptKind::JavaScript {
                     ui.add_enabled_ui(enabled && !busy && review.mosaic_import.is_none(), |ui| {
@@ -1890,7 +1893,7 @@ impl ScriptPanel {
                     if let Some(device) = plug_in
                         && mcp_scripting_available
                         && ui.add_enabled(enabled && !busy, theme::quiet_button("Run with selected plug-in state"))
-                            .on_hover_text("Share only the selected insert’s saved state with this run. Requires the plug-in catalog, script catalog access and saved-state permission. State can contain private settings.")
+                            .on_hover_text("Share only the selected plug-in’s saved state with this run. With restore permission, retain this snapshot until Scripts closes or access ends. State can contain private settings.")
                             .clicked()
                     {
                         intent = Some(Intent::RunWithPluginState(device));
@@ -1943,6 +1946,11 @@ impl ScriptPanel {
                     ui.strong(message);
                     [button, "Cancel"]
                 } else if let Some((name, args)) = confirmation.staged.host_request() {
+                    let completed = confirmation.staged.completed_host_requests();
+                    if completed > 0 {
+                        ui.strong(format!("Host request {}", completed + 1));
+                        ui.label("The script used earlier results. Cancelling stops here and keeps completed operations.");
+                    }
                     host_tools::prompt(ui, name, args)
                 } else if let Some(action) = confirmation.staged.midi_controller_action() {
                     use ndms_scripts::MidiControllerAction::*;
@@ -2263,11 +2271,17 @@ impl ScriptPanel {
                 });
             });
         }
-        if self.host_job.is_some() {
+        if let Some(job) = &self.host_job {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Waiting for the local host…");
-                if ui.button("Cancel request").clicked() {
+                let button = if job.reading_result() {
+                    ui.label("Host operation completed. Reading the script result…");
+                    "Cancel result"
+                } else {
+                    ui.label("Waiting for the local host…");
+                    "Cancel request"
+                };
+                if ui.button(button).clicked() {
                     intent = Some(Intent::Cancel);
                 }
             });
@@ -2330,6 +2344,9 @@ impl ScriptPanel {
                         }
                         CompletionEffect::ProjectEdit => {
                             "Edits applied. Undo reverts the entire run."
+                        }
+                        CompletionEffect::HostSequence => {
+                            "Host requests completed. Undo applies separately to project edits."
                         }
                         CompletionEffect::AwaitingRecorder { .. } => "Waiting for the recorder…",
                         CompletionEffect::Recorder => "Recorder request completed.",
@@ -2566,8 +2583,8 @@ impl ScriptPanel {
             Intent::StartWatch => self.start_event_watch(session)?,
             Intent::StopWatch => self.stop_event_watch(),
             Intent::Cancel => {
-                if self.host_job.take().is_some() {
-                    return Err("Script host request cancelled.".into());
+                if let Some(job) = self.host_job.take() {
+                    return Err(job.cancel());
                 }
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
@@ -2582,6 +2599,9 @@ impl ScriptPanel {
                     .take_if(|pending| pending.id == id)
                     .ok_or("This run is no longer awaiting confirmation.")?;
                 if !confirm {
+                    if staged.completed_host_requests() > 0 {
+                        return Err("Script stopped. Earlier operations still apply.".into());
+                    }
                     return Err("Script run cancelled.".into());
                 }
                 if run.stamp != session.stamp() {
@@ -2910,9 +2930,12 @@ impl ScriptPanel {
                         .live
                         .as_ref()
                         .ok_or("No current permission to read this plug-in state")?;
-                    let state = publication.selected_insert_state(session, device)?;
-                    inputs.selected_state = Some((device, state));
-                    run
+                    let state = publication.selected_plugin_state(session, device)?;
+                    inputs.selected_state = Some((device, state.base64()));
+                    review
+                        .host_tools
+                        .select_state(state, run)
+                        .map_err(|e| e.to_string())?
                 } else if share {
                     let device = inputs.shared_custom_source.take();
                     if require_device && device.is_none() {
@@ -3275,6 +3298,8 @@ impl ScriptPanel {
         if let Some(confirmation) = &self.confirmation {
             let stale = if confirmation.run.stamp != stamp {
                 Err("Run discarded because the project changed.".into())
+            } else if confirmation.staged.host_permission_expired() {
+                Err("Script stopped because host permission changed.".into())
             } else {
                 self.verified_review(session)
                     .and_then(|review| {

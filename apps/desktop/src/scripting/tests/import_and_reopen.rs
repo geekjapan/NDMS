@@ -356,8 +356,10 @@ fn a_sidecar_created_after_import_cannot_be_overwritten_by_saving_the_draft() {
 fn f2315_script_panel_grants_one_virtual_operation_and_shows_the_owner_receipt() {
     let (_root, _, project) = fixture(
         br#"tool({can:'change',run(){
-        if(typeof nota.controller_sent !== 'undefined') throw Error('extra read grant');
-        return nota.controller_inject({portName:'Demo',bytes:'B0 07 7F'});
+        const uid=nota.controller_inject({portName:'Demo',bytes:'B0 07 7F'});
+        if(typeof nota.controller_sent === 'undefined') return uid;
+        const feedback=nota.controller_sent({portName:uid.slice(5)});
+        return "confirmed " + uid + " " + typeof feedback;
     }});"#,
     );
     let (mut app, ctx) = desktop();
@@ -393,12 +395,32 @@ fn f2315_script_panel_grants_one_virtual_operation_and_shows_the_owner_receipt()
     assert!(!app.midi_monitor.has_test_port("test:Demo"));
     press(&mut app, &ctx, "Send to test port");
     assert!(app.midi_monitor.has_test_port("test:Demo"));
+    finish(&mut app, &ctx);
     assert_eq!(outcome(&app).result, "test:Demo");
     assert!(
         frame(&mut app, &ctx, None)
             .iter()
             .any(|(_, node)| { node.value().is_some_and(|text| text.contains("test:Demo")) })
     );
+    press(&mut app, &ctx, "Read and clear virtual test port feedback");
+    run(&mut app);
+    press(&mut app, &ctx, "Send to test port");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.scripts.host_job.is_some() {
+        assert!(Instant::now() < deadline);
+        app.tick_mcp(&ctx);
+        app.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.scripts.feedback.is_none());
+    assert!(
+        frame(&mut app, &ctx, None)
+            .iter()
+            .any(|(_, node)| node.value() == Some("Host request 2"))
+    );
+    press(&mut app, &ctx, "Read feedback");
+    finish(&mut app, &ctx);
+    assert_eq!(outcome(&app).result, "confirmed test:Demo string");
     app.scripts.suspend_interaction();
     run(&mut app);
     assert!(app.scripts.confirmation.is_none());

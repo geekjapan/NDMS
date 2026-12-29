@@ -259,3 +259,44 @@ fn assert_pack_browser(
     };
     assert_eq!(rows, expected);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Desktop {
+    pub(crate) fn share_script_download_fixture(
+        &mut self,
+        root: &std::path::Path,
+        source: &str,
+    ) -> Store {
+        let folder = root.join("mock");
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/downloads/mcp/sdk_probe.py");
+        assert!(
+            Command::new("python3")
+                .arg("-I")
+                .arg(script)
+                .args(["--source", source, "--fixtures"])
+                .arg(&folder)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut downloads = Downloads::new(Some(root));
+        downloads.initializing = false;
+        downloads.catalog = Some(
+            Catalog::load(
+                Source::file(&folder.join("index.json")).unwrap(),
+                &Cancellation::default(),
+            )
+            .unwrap(),
+        );
+        downloads.mcp.sources.insert(match source {
+            "skills" => DownloadSource::Skills,
+            "packs" => DownloadSource::Packs,
+            _ => unreachable!(),
+        });
+        downloads.mcp.install = true;
+        downloads.mcp.remove = true;
+        self.downloads = downloads;
+        self.downloads.store.clone().unwrap()
+    }
+}

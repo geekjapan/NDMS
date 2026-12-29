@@ -12,6 +12,7 @@ mod exchange;
 mod factory_kits;
 mod factory_presets;
 mod host_tools;
+pub use host_tools::{HostContinuation, HostReview, HostStep, MAX_HOST_REQUESTS};
 mod insert_macros;
 mod instrument_macros;
 mod library_directory;
@@ -901,6 +902,7 @@ impl ScriptHost {
                     midi_controller: None,
                     theme_actions: None,
                     host_tools: Vec::new(),
+                    host_replies: Vec::new(),
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -1034,6 +1036,9 @@ impl ScriptHost {
         let output = outcome.map_err(|failure| {
             failure.into_error(javascript_line_breaks(&run.request.source).count() + 1)
         })?;
+        if !output.answered.is_empty() {
+            return Err(ScriptError::Input("unexpected host replies"));
+        }
         if output.edits.len() > MAX_EDITS {
             return Err(ScriptError::Input("too many staged edits"));
         }
@@ -1065,15 +1070,7 @@ impl ScriptHost {
             && (!matches!(run.request.mode, RunMode::Run)
                 || (output.theme_action.is_some() && output.host_request.is_some())
                 || run.request.project.can_annotate_versions
-                || output.history.is_some()
-                || output.transport_action.is_some()
-                || output.midi_controller.is_some()
-                || output.version_request.is_some()
-                || output.draft.is_some()
-                || !output.edits.is_empty()
-                || !output.granted_edits.is_empty()
-                || !output.listeners.is_empty()
-                || output.stop_mode.is_some()
+                || !output.standalone()
                 || !output.result.is_null())
         {
             return Err(ScriptError::Input("expected one standalone owner request"));
@@ -1088,7 +1085,16 @@ impl ScriptHost {
                 .take()
                 .filter(|lease| lease.strong_count() != 0)
                 .ok_or(ScriptError::Input("host permission was withdrawn"))?;
-            Some((request, lease))
+            let input = request
+                .needs_result()
+                .then(|| serde_json::to_vec(&run.request))
+                .transpose()?;
+            Some(host_tools::Pending {
+                request,
+                lease,
+                input,
+                receipts: Vec::new(),
+            })
         } else {
             None
         };
@@ -1975,7 +1981,8 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
-        self.commit_tool(session, staged, cancel, None, CommitKind::HostRequest)
+        self.authorize_with_continuation(session, staged, cancel)
+            .map(|(outcome, _)| outcome)
     }
 
     /// Apply the single theme request after explicit owner confirmation.
@@ -2098,7 +2105,7 @@ impl ScriptHost {
                 "confirm this run's MIDI controller request first",
             ));
         }
-        if staged.host_request.is_some() != matches!(kind, CommitKind::HostRequest) {
+        if staged.host_request.is_some() != matches!(kind, CommitKind::HostRequest(_)) {
             return Err(ScriptError::Input("confirm this run's host request first"));
         }
         if staged.theme_action.is_some() != matches!(kind, CommitKind::Theme(_)) {
@@ -2167,11 +2174,23 @@ impl ScriptHost {
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
         mosaic::import::check_multisample(staged.multisample_access.as_ref())?;
-        if let Some((_, lease)) = &staged.host_request {
-            if staged.stamp != session.stamp() || lease.strong_count() == 0 {
+        if let CommitKind::HostRequest(next) = kind {
+            let pending = staged.host_request.as_ref().expect("matched host request");
+            if staged.stamp != session.stamp() || staged.host_permission_expired() {
                 return Err(ScriptError::Input("host permission or project changed"));
             }
-            return Ok(staged.into_result(session.stamp()));
+            if pending.input.is_none() {
+                return Ok(staged.into_result(session.stamp()));
+            }
+            let outcome = RunResult {
+                stamp: staged.stamp,
+                fingerprint: staged.fingerprint,
+                result: Value::Null,
+                draft: None,
+                log: Vec::new(),
+            };
+            *next = Some(HostContinuation::new(self.clone(), staged));
+            return Ok(outcome);
         }
         if let CommitKind::Theme(apply) = kind {
             let (action, lease) = staged.theme_action.take().expect("confirmed theme request");
@@ -2317,7 +2336,7 @@ enum CommitKind<'a> {
     History,
     Transport(u64, &'a mut TransportOwner<'a>),
     MidiController(&'a mut MidiControllerOwner<'a, Option<Value>>),
-    HostRequest,
+    HostRequest(&'a mut Option<HostContinuation>),
     Theme(&'a mut ThemeActionOwner<'a>),
     Version(&'a mut VersionOwner<'a>),
     Controller(Option<Stamp>),
@@ -2685,7 +2704,7 @@ pub struct StagedRun {
     playback: Option<PlaybackRequest>,
     midi_controller: Option<ControllerRequest>,
     theme_action: Option<(theme::Action, Weak<()>)>,
-    host_request: Option<(host_tools::Request, Weak<()>)>,
+    host_request: Option<host_tools::Pending>,
     draft: Option<EditorDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
@@ -2726,7 +2745,7 @@ impl StagedRun {
     pub fn host_request(&self) -> Option<(&str, &Value)> {
         self.host_request
             .as_ref()
-            .map(|(request, _)| (request.name.as_str(), &request.arguments))
+            .map(|pending| (pending.request.name.as_str(), &pending.request.arguments))
     }
 
     pub fn theme_action(&self) -> Option<(&str, &Value)> {

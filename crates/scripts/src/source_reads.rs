@@ -108,7 +108,7 @@ pub(crate) struct SourceSnapshot {
 struct SavedInsert {
     device: DeviceId,
     track: u32,
-    slot: usize,
+    slot: i32,
     base64: String,
 }
 
@@ -142,6 +142,11 @@ impl SourceSnapshot {
     #[cfg(feature = "worker")]
     pub(crate) fn has_device_source(&self) -> bool {
         self.devices.iter().any(|device| device.source.is_some())
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn shares_instrument(&self) -> bool {
+        self.insert.as_ref().is_some_and(|state| state.slot == -1)
     }
 
     fn valid(&self) -> bool {
@@ -192,7 +197,7 @@ impl ScriptRun {
         )
     }
 
-    /// Bind an explicitly reviewed, saved insert state to its current slot for just this invocation.
+    /// Bind an explicitly reviewed, saved plug-in state to its current slot for just this invocation.
     pub fn with_saved_insert_state(
         self,
         stamp: Stamp,
@@ -206,16 +211,19 @@ impl ScriptRun {
             .tracks
             .iter()
             .find_map(|track| {
+                if track.hosted_instrument == Some(device) {
+                    return Some((track.id, -1));
+                }
                 let slot = track
                     .audio_devices
                     .0
                     .as_ref()?
                     .iter()
                     .position(|d| d.id == Some(device) && d.hosted)?;
-                Some((track.id, slot))
+                Some((track.id, i32::try_from(slot).ok()?))
             })
             .ok_or(ScriptError::Input(
-                "saved state is not for a current plug-in insert",
+                "saved state is not for a current plug-in",
             ))?;
         self.with_reviewed_snapshot(
             stamp,
@@ -350,18 +358,20 @@ impl SourceSnapshot {
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
                 struct DeviceQuery {
                     track_id: u32,
-                    device_index: usize,
+                    device_index: i32,
                 }
                 let DeviceQuery {
                     track_id,
                     device_index,
                 } = serde_json::from_value(args).map_err(|_| "expected trackId and deviceIndex")?;
-                let device = project
+                let track = project
                     .tracks
                     .iter()
                     .find(|track| track.id == track_id)
-                    .and_then(|track| track.audio_devices.0.as_ref()?.get(device_index))
-                    .ok_or("Unknown insert")?;
+                    .ok_or("Unknown track")?;
+                let device = usize::try_from(device_index)
+                    .ok()
+                    .and_then(|slot| track.audio_devices.0.as_ref()?.get(slot));
                 if operation == "get_plugin_state" {
                     let grant = self
                         .insert
@@ -369,12 +379,15 @@ impl SourceSnapshot {
                         .filter(|v| {
                             v.track == track_id
                                 && v.slot == device_index
-                                && device.hosted
-                                && device.id == Some(v.device)
+                                && match device_index {
+                                    -1 => track.hosted_instrument == Some(v.device),
+                                    _ => device.is_some_and(|d| d.hosted && d.id == Some(v.device)),
+                                }
                         })
                         .ok_or("This plug-in state was not shared")?;
                     return Ok(json!(grant.base64));
                 }
+                let device = device.ok_or("Unknown insert")?;
                 if !custom_audio(device) {
                     return Err("The selected insert is not a Custom audio effect");
                 }
