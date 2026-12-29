@@ -140,7 +140,9 @@ impl Store {
 
     /// Only an explicitly selected, registered sample folder is a desktop install target.
     pub fn set_sample_folder(&mut self, root: Option<&Path>) {
-        self.sample_folder = root.map(Path::to_owned);
+        if self.sample_folder.as_deref() != root {
+            self.sample_folder = root.map(Path::to_owned);
+        }
     }
 
     pub fn installed(&self) -> Result<Vec<Installed>, Error> {

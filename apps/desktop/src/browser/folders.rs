@@ -134,6 +134,22 @@ impl BrowserState {
             .filter(|path| self.preferences.roots.contains(path))
     }
 
+    pub(crate) fn refresh_sample_folder(&mut self, ctx: &Context, root: PathBuf) {
+        if !self.preferences.roots.contains(&root)
+            || self.requests.iter().any(|r| matches!(r, Request::Refresh))
+        {
+            return;
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|path| path.starts_with(&root) && !path.is_file())
+        {
+            self.select_sample(None);
+        }
+        self.scan_folder(ctx, root);
+    }
+
     pub(super) fn configured_samples_folder(&self) -> Option<&PathBuf> {
         self.sample_pack_folder()
             .or_else(|| self.preferences.roots.first())

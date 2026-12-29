@@ -98,6 +98,7 @@ pub(crate) struct Downloads {
     source_input: String,
     installed: Vec<Installed>,
     roots_changed: bool,
+    changed_sample_folders: BTreeSet<PathBuf>,
     query: String,
     skill_query: String,
     kind: Option<Kind>,
@@ -181,6 +182,7 @@ impl Downloads {
             source_input: String::new(),
             installed: Vec::new(),
             roots_changed: false,
+            changed_sample_folders: BTreeSet::new(),
             query: String::new(),
             skill_query: String::new(),
             kind: None,
@@ -198,18 +200,35 @@ impl Downloads {
         }
     }
 
-    pub(crate) fn take_sample_roots(&mut self) -> Option<Vec<PathBuf>> {
-        if !std::mem::take(&mut self.roots_changed) {
-            return None;
+    pub(crate) fn set_sample_folder(&mut self, folder: Option<&Path>) {
+        if let Some(store) = &mut self.store {
+            store.set_sample_folder(folder);
         }
-        let store = self.store.as_ref()?;
-        Some(
-            self.installed
-                .iter()
-                .filter(|item| item.key.kind == Kind::SamplePack)
-                .map(|item| store.data_path(item))
-                .collect(),
-        )
+    }
+
+    pub(crate) fn sync_sample_roots(
+        &mut self,
+        ctx: &Context,
+        browser: &mut crate::browser::BrowserState,
+    ) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        if !std::mem::take(&mut self.roots_changed) {
+            return false;
+        }
+        // External paths in receipts must never become independent scan permissions.
+        let legacy = self
+            .installed
+            .iter()
+            .filter(|item| item.key.kind == Kind::SamplePack && item.sample_path().is_none())
+            .map(|item| store.data_path(item))
+            .collect();
+        for folder in std::mem::take(&mut self.changed_sample_folders) {
+            browser.refresh_sample_folder(ctx, folder);
+        }
+        browser.set_pack_roots(ctx, legacy);
+        true
     }
 
     pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool, language: Language) -> bool {
@@ -562,7 +581,11 @@ impl Downloads {
                                         ui.label(&item.attribution);
                                     }
                                     if item.key.kind == Kind::SamplePack {
-                                        ui.label("Available in the sample browser.");
+                                        if let Some(path) = item.sample_path() {
+                                            ui.label(path.display().to_string());
+                                        } else {
+                                            ui.label("Stored in the NDMS catalog.");
+                                        }
                                     } else if item.key.kind == Kind::Plugin {
                                         ui.label("Choose this bundle from the VST3 picker to review its contents before scanning.");
                                     }
@@ -704,6 +727,12 @@ impl Downloads {
                             ));
                         }
                         show_package(ui, item);
+                        if let Some(path) = plan.sample_path(&item.key) {
+                            ui.label("Install in");
+                            ui.label(path.display().to_string());
+                        } else if item.key.kind == Kind::SamplePack {
+                            ui.label("Install in the NDMS catalog.");
+                        }
                         ui.separator();
                     }
                     for item in plan.removed() {
@@ -713,8 +742,14 @@ impl Downloads {
                             item.version,
                             item.key.kind.label()
                         ));
+                        if let Some(path) = item.sample_path() {
+                            ui.label(path.display().to_string());
+                        }
                     }
                 });
+            if plan.prior_installations().iter().any(|old| plan.sample_path(&old.key).is_some()) {
+                ui.label("The previous pack stays in a hidden .ndms-retired folder in Downloaded. Modified packs cannot be replaced or removed.");
+            }
             ui.label(format!("Type {confirm} to continue."));
             crate::theme::text_edit(
                 ui,
@@ -858,6 +893,16 @@ impl Downloads {
     }
 
     fn set_installed(&mut self, items: Vec<Installed>) {
+        for item in self.installed.iter().chain(&items) {
+            if let Some(home) = item
+                .sample_path()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                && !(self.installed.contains(item) && items.contains(item))
+            {
+                self.changed_sample_folders.insert(home.to_owned());
+            }
+        }
         self.installed = items;
         self.roots_changed = true;
         self.selected_catalog.clear();
@@ -1137,6 +1182,180 @@ mod tests {
         }
         frame(vec![]);
         frame(vec![])
+    }
+
+    #[test]
+    fn f1775_review_and_import_a_pack_in_the_saved_samples_folder() {
+        use crate::{Desktop, Workspace, browser::AudioDrop};
+        use egui::{Event, accesskit};
+        use ndms_project::ProjectDocument;
+        use ndms_session::AudioImportTarget;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let samples = root.join("Samples");
+        let path = samples.join("Downloaded/First approved pack");
+        let audio = path.join("alpha.wav");
+        let source = root.join("fixture");
+        fs::create_dir(&samples).unwrap();
+        fs::create_dir(root.join("browser")).unwrap();
+        fs::write(
+            root.join("browser/settings.json"),
+            serde_json::json!({
+                "roots":[samples], "default_folder": samples
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/downloads/mcp/sdk_probe.py");
+        assert!(
+            std::process::Command::new("python3")
+                .arg("-I")
+                .arg(script)
+                .args(["--source", "packs", "--fixtures"])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let catalog = Catalog::load(
+            Source::file(&source.join("index.json")).unwrap(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut app = Desktop::empty(Some(&root), Vec::new());
+        app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+        app.browser.configure(Some(root.clone()));
+        app.browser_visible = true;
+        app.downloads_visible = true;
+        app.downloads.initializing = false;
+        let key = catalog.packages()[0].key.clone();
+        app.downloads.selected_catalog.insert(key.clone());
+        app.downloads.catalog = Some(catalog);
+
+        let frame = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()),
+            )
+        };
+        let wait = |app: &mut Desktop, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some((id, _)) = frame(app, vec![])
+                    .platform_output
+                    .accesskit_update
+                    .unwrap()
+                    .nodes
+                    .into_iter()
+                    .find(|(_, n)| n.label().or(n.value()) == Some(label) && !n.is_disabled())
+                {
+                    return id;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Missing {label} / {:?}",
+                    app.downloads.notice
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let click = |app: &mut Desktop, label| {
+            let target = wait(app, label);
+            frame(
+                app,
+                vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    target,
+                    action: accesskit::Action::Click,
+                    data: None,
+                })],
+            );
+        };
+        click(&mut app, "Review installation (1)");
+        wait(&mut app, "Type INSTALL to continue.");
+        wait(&mut app, &path.display().to_string());
+        assert!(!path.exists());
+        app.downloads.typed = "INSTALL".into();
+        click(&mut app, "Install");
+        wait(&mut app, "Installation complete.");
+        let saved = fs::read(&audio).unwrap();
+        assert_eq!(app.downloads.installed.len(), 1);
+        assert_eq!(
+            app.downloads.installed[0].sample_path(),
+            Some(path.as_path())
+        );
+        app.downloads_visible = false;
+        app.browser.locate_clip_file(audio.clone()).unwrap();
+        wait(&mut app, "alpha.wav");
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!session.can_undo());
+        let before = session.document().manifest().clone();
+        app.browser.request_drop(
+            AudioDrop::Library(audio.clone()),
+            session.stamp(),
+            AudioImportTarget::NewArrangementTrack { beat: 2.0 },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.workspace.as_ref().unwrap().session.can_undo() {
+            frame(&mut app, vec![]);
+            assert!(Instant::now() < deadline);
+        }
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let inserted = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &inserted);
+        let song = root.join("Imported.nota");
+        ndms_storage::save_as(session.document(), &song).unwrap();
+        let clip = &inserted["tracks"].as_array().unwrap().last().unwrap()["audioClips"][0];
+        assert_eq!(clip["name"], "alpha");
+        assert_eq!(clip["startBeat"], 2.0);
+        assert_eq!(fs::read(&audio).unwrap(), saved);
+
+        let mut unregistered = crate::browser::BrowserState::default();
+        let mut reopened_downloads = Downloads::new(Some(&root));
+        reopened_downloads.set_installed(Store::new(root.join("catalog")).installed().unwrap());
+        assert!(reopened_downloads.sync_sample_roots(&ctx, &mut unregistered));
+        assert!(!unregistered.in_approved_folder(&audio));
+
+        app.downloads_visible = true;
+        app.downloads.view = View::Installed;
+        app.downloads.selected_installed.insert(key);
+        click(&mut app, "Review removal (1)");
+        wait(&mut app, "Type REMOVE to continue.");
+        app.downloads.typed = "REMOVE".into();
+        click(&mut app, "Remove");
+        wait(&mut app, "Removal complete.");
+        assert!(!path.exists());
+        let reopened = ProjectDocument::open(&song).unwrap();
+        let saved_clip = &reopened.manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["audioClips"][0];
+        let embedded = reopened
+            .resolve_sample(saved_clip["sample"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            ndms_media::Audio::read(&embedded).unwrap().frames,
+            vec![[1. / 32768.; 2]; 48]
+        );
+        app.downloads_visible = false;
+        wait(&mut app, "0 files");
+        assert!(app.browser.in_approved_folder(&samples));
+        assert!(app.browser.locate_clip_file(audio).is_err());
     }
 
     #[test]
