@@ -16,7 +16,7 @@ use crate::devices_editor::{
 
 const PROGRAM: &str = "mosaic 1\nfile bundleSample:0\ngroup seq=2\ngroup\n\
     zone f=0 root=60 klo=56 khi=65 vlo=56 vhi=110 seq=1\n\
-    zone f=0 root=61 klo=56 khi=65 vlo=56 vhi=110 seq=2\n\
+    zone f=0 root=61 klo=56 khi=65 vlo=56 vhi=110 seq=2 xvil=56 xvih=68\n\
     zone f=0 g=1 root=64 klo=64 khi=67 vlo=68 vhi=113\n\
     zone f=0 root=60 klo=56 khi=65 vlo=56 vhi=110 trig=1\n";
 
@@ -1254,4 +1254,43 @@ fn mosaic_soundfont_failure_keeps_the_program_and_a_retry_embeds_the_samples() {
     assert_eq!(h.zones(), before);
     h.session.redo(h.session.stamp()).unwrap();
     assert_eq!(rendered_pcm(h.session.document()), pcm);
+}
+
+#[test]
+fn zone_rail_follows_the_selected_take_across_trigger_undo_and_redo() {
+    let mut h = Harness::new();
+    let before = h.zones();
+    let open = h.render();
+    text_position(&open.shapes, "C4 · Group 1 · rr 1/2");
+    text_position(&open.shapes, "Keys G♯3–F4 · Vel 56–110");
+    h.click(text_position(&open.shapes, "Next"));
+    text_position(&h.render().shapes, "C♯4 · Group 1 · rr 2/2");
+    h.click_edit("Release trigger");
+    text_position(&h.render().shapes, "C♯4 · release");
+    let mut expected = before.clone();
+    expected[1].release = true;
+    assert_eq!(h.zones(), expected);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), before);
+    text_position(&h.render().shapes, "C♯4 · Group 1 · rr 2/2");
+    h.session.redo(h.session.stamp()).unwrap();
+    text_position(&h.render().shapes, "C♯4 · release");
+    let next = text_position(&h.render().shapes, "Next");
+    // Deliver motion before pressing so the scroll area does not drag with the pointer.
+    assert!(h.frame(vec![Event::PointerMoved(next)]).1.is_empty());
+    h.click(next);
+    text_position(&h.render().shapes, "4 · C4");
+    let prev = text_position(&h.render().shapes, "Prev");
+    h.click(prev);
+    text_position(&h.render().shapes, "2 · C♯4");
+    text_position(&h.render().shapes, "Xf vel 12");
+    h.edit_number("Zone gain (dB)", -7.5);
+    expected[1].gain_db = -7.5;
+    assert_eq!(h.zones(), expected);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zone.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened =
+        Harness::with_session(ProjectSession::new(ProjectDocument::open(&path).unwrap()));
+    assert_eq!(reopened.zones(), expected);
 }

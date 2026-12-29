@@ -15,6 +15,7 @@ use crate::{editor::note_name, mixer, settings::Language, theme};
 mod groups;
 mod import;
 mod map;
+mod rail;
 #[cfg(test)]
 mod tests;
 mod waveform;
@@ -151,14 +152,23 @@ impl Editor {
                 .data(|data| data.get_temp::<Selection>(id))
                 .unwrap_or_default();
             import::show(ui, &mut self.import, key, commands);
+            // A trigger edit or history step can move the selected zone to the other view.
+            if let Some(zone) = selection.zone.and_then(|index| zones.get(index)) {
+                selection.release = zone.release;
+            } else if !zones.iter().any(|zone| zone.release == selection.release) {
+                selection.release = zones.first().is_some_and(|zone| zone.release);
+            }
             if !mini {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.selectable_value(&mut selection.groups, false, "Zones");
                     ui.selectable_value(&mut selection.groups, true, "Groups");
                     if !selection.groups {
-                        ui.selectable_value(&mut selection.release, false, "Attack");
-                        ui.selectable_value(&mut selection.release, true, "Release");
+                        for (release, label) in [(false, "Attack"), (true, "Release")] {
+                            ui.add_enabled_ui(zones.iter().any(|z| z.release == release), |ui| {
+                                ui.selectable_value(&mut selection.release, release, label);
+                            });
+                        }
                     }
                 });
                 if selection.groups {
@@ -206,33 +216,14 @@ impl Editor {
             }
             map.draw(ui, zones, &selection, gesture.as_ref(), activity);
             if !mini && let Some(index) = selection.zone {
-                let zone_label = |i: usize| format!("{} · {}", i + 1, note_name(zones[i].root));
-                ui.horizontal_wrapped(|ui| {
-                    let label = ui.label("Zone");
-                    egui::ComboBox::from_id_salt("zone-selection")
-                        .selected_text(zone_label(index))
-                        .width(ui.available_width().min(ui.spacing().combo_width))
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            for (i, zone) in zones.iter().enumerate() {
-                                if zone.release == selection.release {
-                                    ui.selectable_value(
-                                        &mut selection.zone,
-                                        Some(i),
-                                        zone_label(i),
-                                    );
-                                }
-                            }
-                        })
-                        .response
-                        .labelled_by(label.id);
-                });
-                let selected = selection.zone.unwrap_or(index);
+                let selected = rail::choose(ui, zones, index);
+                selection.zone = Some(selected);
                 let zone = zones[selected];
                 selection.group = zone.group;
                 let preview = gesture
                     .filter(|gesture| gesture.index == selected)
                     .map_or(zone, |gesture| gesture.preview);
+                let open_sample = rail::summary(ui, layout, preview);
                 ui.push_id((selected, stamp.revision), |ui| {
                     ui.add_enabled_ui(gesture.is_none(), |ui| {
                         let mut number = |name, value, range, speed, decimals| {
@@ -293,10 +284,13 @@ impl Editor {
                         }
                     });
                 });
-                ui.push_id(selected, |ui| {
+                let wave = ui.push_id(selected, |ui| {
                     self.waveform
                         .show(ui, session, (stamp, target, selected), commands);
                 });
+                if open_sample {
+                    wave.response.scroll_to_me(Some(egui::Align::Min));
+                }
             }
             ui.data_mut(|data| data.insert_temp(id, selection));
         });
