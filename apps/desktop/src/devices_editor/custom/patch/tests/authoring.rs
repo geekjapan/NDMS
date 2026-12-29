@@ -410,3 +410,66 @@ fn f2379_clear_instrument_voices_omits_the_key_and_restores_the_default() {
     ui.click("Convert to code");
     assert!(ui.draft().source.contains("voices: 8,"));
 }
+
+#[test]
+fn f2379_large_graph_rejects_extra_boxes_and_wires_without_dirtying_the_draft() {
+    use serde_json::json;
+    let mut graph = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"audioEffect",
+        "blocks":[{"id":"n","type":"value.number"},{"id":"out","type":"audio.out"}],
+        "layout":{"n":[0,200],"out":[200,200]}, "wires":[]
+    });
+    let ports: Vec<_> = (0..32).map(|i| format!("x{i}")).collect();
+    for index in 0..510 {
+        let id = format!("b{index}");
+        let block = if index < 64 {
+            for port in &ports {
+                graph["wires"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"from":"n.out","to":format!("{id}.{port}")}));
+            }
+            json!({"type":"formula","id":id,"inputs":ports,"outputs":["out"],"formula":"out = x0"})
+        } else {
+            json!({"type":"value.number","id":id})
+        };
+        graph["blocks"].as_array_mut().unwrap().push(block);
+        graph["layout"][&id] = json!([400, 0]);
+    }
+    assert_eq!(graph["blocks"].as_array().unwrap().len(), 512);
+    assert_eq!(graph["wires"].as_array().unwrap().len(), 2048);
+    let original = graph.to_string();
+    let mut ui = Headless::new(&original);
+    let limit =
+        "line 1, column 1: A device patch has at most 512 boxes, 2048 wires and 64 parameters";
+    ui.click("Select n");
+    ui.click("Duplicate box");
+    assert!(ui.shows_text(limit));
+    assert_eq!(ui.draft().source, original);
+    assert!(ui.find("n.value value").is_some());
+    ui.click("n.out output");
+    assert!(!ui.shows_text(limit));
+    ui.click("out.in input");
+    assert!(ui.shows_text(limit));
+    assert_eq!(ui.draft().source, original);
+    assert!(ui.control("Undo patch edit").1.is_disabled());
+}
+
+#[test]
+fn f2379_input_history_survives_more_than_32_changes_and_a_wire_edit() {
+    let mut ui = Headless::new(super::SOURCE);
+    ui.click("Select gain");
+    for n in 1..=35 {
+        ui.replace("gain.amount value", &format!("0.{n:02}"));
+    }
+    ui.click("Disconnect");
+    let last = ui.draft().source.clone();
+    for _ in 0..36 {
+        ui.click("Undo patch edit");
+    }
+    assert_eq!(ui.draft().source, super::SOURCE);
+    for _ in 0..36 {
+        ui.click("Redo patch edit");
+    }
+    assert_eq!(ui.draft().source, last);
+}

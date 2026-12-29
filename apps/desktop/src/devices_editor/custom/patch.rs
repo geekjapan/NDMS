@@ -147,6 +147,7 @@ impl Editor {
             Edit::Text { field, .. } => Some(*field),
             _ => None,
         };
+        let selection = self.selected.clone();
         if let Err(error) = self.apply(&mut document, edit, &patch) {
             self.error = Some(error);
             return false;
@@ -158,6 +159,7 @@ impl Editor {
             document.to_string()
         };
         if let Err(error) = DevicePatch::parse(&edited) {
+            self.selected = selection;
             self.error = Some(error.to_string());
             return false;
         }
