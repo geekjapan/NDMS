@@ -620,7 +620,7 @@ impl LocalPanel {
         let offer = pending.offer.take();
         self.pending = None;
         match result {
-            Ok(ModelReply::ToolCall { name, arguments }) => offer?
+            Ok(ModelReply::ToolCall { name, arguments, .. }) => offer?
                 .proposal(&name, arguments)
                 .map(|call| Reply::Tool(Box::new(call))),
             Ok(ModelReply::Text(_)) if offer.is_some() && target.is_some() => {

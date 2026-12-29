@@ -757,11 +757,135 @@ fn explicit_tool_requests_accept_only_one_offered_function_with_object_arguments
             )
         };
         assert!(
-            matches!(send(),Ok(ModelReply::ToolCall{name,arguments}) if name=="search_skills" && arguments==json!({"query":"filter"}))
+            matches!(send(),Ok(ModelReply::ToolCall{name,arguments,..}) if name=="search_skills" && arguments==json!({"query":"filter"}))
         );
         for _ in 0..3 {
             assert!(matches!(send(), Err(AssistantError::InvalidModelResponse)));
         }
         server.join().unwrap();
+    }
+}
+
+#[test]
+fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
+    use ndms_assistant::{ModelReply, ToolDescriptor};
+
+    let tool = ToolDescriptor {
+        name: "get_transport".into(),
+        group: "Project".into(),
+        description: "Read the tempo".into(),
+        schema: json!({"type":"object"}),
+        read_only: true,
+    };
+    for protocol in [LocalModelProtocol::OpenAi, LocalModelProtocol::Ollama] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let model = protocol
+            .model(listener.local_addr().unwrap(), "fixture")
+            .unwrap();
+        let mut chat = model.conversation("Check tempo").unwrap();
+        let server = thread::spawn(move || {
+            let openai = protocol == LocalModelProtocol::OpenAi;
+            let mut requests = vec![];
+            for message in [
+                json!({"tool_calls":[{"id":"call_xyz","type":"function","function":{"name":"get_transport","arguments":{}}}]}),
+                json!({"content":"Tempo confirmed"}),
+                json!({"content":"Fresh reply"}),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_request_at(
+                    &mut stream,
+                    if openai {
+                        "/v1/chat/completions"
+                    } else {
+                        "/api/chat"
+                    },
+                ));
+                let reply = if openai {
+                    json!({"choices":[{"message":message}]})
+                } else {
+                    json!({"message":message})
+                };
+                write_model_reply(&mut stream, &reply.to_string());
+            }
+            requests
+        });
+        let cancel = Cancellation::default();
+        let tools = std::slice::from_ref(&tool);
+        let ModelReply::ToolCall {
+            id,
+            name,
+            arguments,
+        } = chat.reply(tools, &cancel).unwrap()
+        else {
+            panic!()
+        };
+        chat.push_result(id, &name, &arguments, &json!({"bpm":123}))
+            .unwrap();
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert!(matches!(
+            chat.reply(tools, &cancelled),
+            Err(AssistantError::Cancelled)
+        ));
+        assert!(
+            matches!(chat.reply(tools, &cancel).unwrap(), ModelReply::Text(t) if t == "Tempo confirmed")
+        );
+        assert_eq!(
+            model.reply("Fresh request", &cancel).unwrap(),
+            "Fresh reply"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests[0]["messages"],
+            json!([{"role":"user","content":"Check tempo"}])
+        );
+        assert_eq!(
+            requests[2]["messages"],
+            json!([{"role":"user","content":"Fresh request"}])
+        );
+        let sent = &requests[1]["messages"];
+        assert_eq!(sent, &json!(chat.messages()));
+        assert_eq!(sent[0], requests[0]["messages"][0]);
+        assert_eq!(sent[1]["role"], "assistant");
+        let call = &sent[1]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "get_transport");
+        assert_eq!(sent[2]["role"], "tool");
+        assert_eq!(sent[2]["content"], r#"{"bpm":123}"#);
+        if protocol == LocalModelProtocol::OpenAi {
+            assert_eq!(call["function"]["arguments"], "{}");
+            assert_eq!(call["id"], "call_xyz");
+            assert_eq!(sent[2]["tool_call_id"], "call_xyz");
+        } else {
+            assert_eq!(call["function"]["arguments"], json!({}));
+            assert_eq!(sent[2]["tool_name"], "get_transport");
+        }
+    }
+}
+
+#[test]
+fn bounded_conversation_keeps_whole_pairs_and_never_resets_the_step_limit() {
+    let model = LocalModel::openai_compatible("127.0.0.1:1".parse().unwrap(), "fixture").unwrap();
+    let mut chat = model.conversation("Read state").unwrap();
+    for index in 0..25 {
+        chat.push_result(
+            None,
+            "get_device_state",
+            &json!({"index":index}),
+            &json!("合".repeat(8000)),
+        )
+        .unwrap();
+    }
+    assert_eq!(chat.steps(), 25);
+    assert!(matches!(
+        chat.push_result(None, "get_transport", &json!({}), &json!(1)),
+        Err(AssistantError::Limit(_))
+    ));
+    assert!(serde_json::to_vec(chat.messages()).unwrap().len() <= 64 * 1024);
+    assert_eq!(chat.messages()[0]["content"], "Read state");
+    let last = chat.messages().last().unwrap();
+    assert_eq!(last["tool_call_id"], "call_25");
+    assert!(last["content"].as_str().unwrap().ends_with("… (cut)"));
+    for pair in chat.messages()[1..].chunks(2) {
+        assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
     }
 }
