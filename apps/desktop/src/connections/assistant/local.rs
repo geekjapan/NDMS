@@ -532,6 +532,11 @@ impl LocalPanel {
                     "Send shares this message with {}",
                     self.destination()
                 )));
+                if matches!(outgoing, Outgoing::Chat(draft) if draft.compaction.is_some()) {
+                    ui.label(theme::secondary(
+                        "Send makes two requests there: a summary of the oldest messages, then this one.",
+                    ));
+                }
                 preview(ui, outgoing, offer.as_ref());
                 true
             }
