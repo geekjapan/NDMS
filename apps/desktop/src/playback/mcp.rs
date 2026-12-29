@@ -142,7 +142,7 @@ impl Playback {
         };
         let mut active_slots = Vec::new();
         if let Some(snapshot) = snapshot.filter(|s| s.playing) {
-            if !snapshot.session_available || self.slots.values().any(|slot| !slot.current) {
+            if !snapshot.session_available {
                 return None;
             }
             active_slots = slot_views(session, &self.slots)?;
@@ -335,7 +335,7 @@ fn slot_views(
     slots: &BTreeMap<usize, SlotState>,
 ) -> Option<Vec<SessionSlotView>> {
     let mut views = Vec::new();
-    for (&index, slot) in slots {
+    for (&index, slot) in slots.iter().filter(|(_, slot)| slot.current) {
         let track = session.track_id(index)?;
         if let Some(scene) = slot.active {
             views.push(SessionSlotView {

@@ -3390,6 +3390,10 @@ impl Playback {
                     match result {
                         Ok(None) => {
                             if let Some(slots) = slots {
+                                // The answers arrive together with the new graph.
+                                for &track in slots.keys() {
+                                    let _ = output.control().read_slot(target, track);
+                                }
                                 self.slots = slots;
                             }
                             self.listener_graph = match destination {
