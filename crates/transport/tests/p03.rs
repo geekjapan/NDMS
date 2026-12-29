@@ -405,7 +405,9 @@ fn render_splits_at_each_tempo_point() {
             splits[2].0,
             tempo.sample_at(0.12, sample_rate).ceil() as u32
         );
-        assert!((splits[1].1 - 162.0).abs() < 0.1);
+        // clockBpm, the average of a table interval (TempoMap.h:195, Transport.cpp:79).
+        assert!((splits[0].1 - 122.787_652_873_887_25).abs() < 1e-9);
+        assert!((splits[1].1 - 162.460_970_913_196_58).abs() < 1e-9);
         assert_eq!(splits[2].1, 180.0);
     }
 }

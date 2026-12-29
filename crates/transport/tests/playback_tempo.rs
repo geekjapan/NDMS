@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_transport::{TempoMap, TempoPoint};
+use ndms_transport::{MeterMap, PlaybackState, TempoMap, TempoPoint, Transport};
 
 fn point(beat: f64, bpm: f64, curve: f64) -> TempoPoint {
     TempoPoint { beat, bpm, curve }
@@ -141,6 +141,29 @@ fn the_playing_bpm_is_the_average_of_a_table_interval() {
             (7., 3.6521053206140515, 163., 163.),
         ],
     );
+}
+
+#[test]
+fn a_count_in_and_a_rendered_block_run_at_the_playing_bpm() {
+    // The count-in counts samplesPerBeat() (RenderSessionAndMonitor.cpp:641), and a block reads
+    // its tempo where it starts (Transport.cpp:17, 79). Both are clockBpm.
+    let tempo = TempoMap::from_points(&[point(0., 120., -0.5), point(0.16, 165., 0.)]).unwrap();
+    let mut transport = Transport::new(48_000., tempo, MeterMap::default()).unwrap();
+    transport.play_with_count_in(1, false).unwrap();
+    let mut counted = 0;
+    let mut bpm = Vec::new();
+    transport.process_block(96_100, |segment| {
+        if segment.state() == PlaybackState::CountIn {
+            counted += segment.frames;
+        } else {
+            bpm.push(segment.bpm());
+        }
+    });
+    assert_eq!(
+        counted,
+        (4_f64 * 60. * 48_000. / 120.0547216373558).round() as u32
+    );
+    close(bpm[0], 120.0547216373558, 1e-9);
 }
 
 #[test]
