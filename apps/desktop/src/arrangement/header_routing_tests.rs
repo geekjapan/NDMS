@@ -260,6 +260,72 @@ fn f1006_the_smallest_header_with_a_cue_key_still_picks_the_lanes_target() {
     assert!(picker.top() >= row.top() && picker.bottom() <= row.bottom());
 }
 
+/// ArrangementView.cs 2449 and 3203-3228: the type follows the name on its line, and the name gives
+/// way to it. Lines 2513-2517: a row under 50 px drops it in a column narrower than 200 px.
+#[test]
+fn a_row_without_a_type_line_names_the_type_after_the_track() {
+    let mut ui = Harness::new(48.);
+    let long = "A track name that is longer than its header";
+    replace_project(
+        &mut ui,
+        json!([
+            {"type": 0, "name": "Vox"},
+            {"type": 1, "name": long},
+            {"type": 3, "name": "Bus"},
+            {"type": 2, "name": "Room", "returnIndex": 0}
+        ]),
+    );
+    // Each text of the header with the span it covers.
+    let line = |frame: &FullOutput, row: &str, height: f32| {
+        let row = bounds(control(frame, &format!("Arrangement row height for {row}")).1);
+        let mut line = Vec::new();
+        for shape in &frame.shapes {
+            if let Shape::Text(text) = &shape.shape {
+                let area = text.visual_bounding_rect();
+                let above = row.center().y - height..row.center().y;
+                if area.right() < row.right() && above.contains(&area.center().y) {
+                    line.push((text.galley.text().to_owned(), area));
+                }
+            }
+        }
+        line
+    };
+    let find = |line: &[(String, egui::Rect)], text: &str| {
+        (line.iter().find(|(shown, _)| shown == text)).map(|(_, area)| *area)
+    };
+    let frame = ui.frame(vec![]);
+    for (name, kind) in [("Vox", "Audio"), (long, "MIDI")] {
+        let line = line(&frame, name, 54.0);
+        let (name, kind) = (find(&line, name).unwrap(), find(&line, kind).expect(kind));
+        assert!((kind.center().y - name.center().y).abs() < 3.0);
+        // A long name ends after a whole letter, so its own end may fall short of its room.
+        let gap = kind.left() - name.right();
+        assert!((6.0..16.0).contains(&gap), "{name:?} {kind:?}");
+        let mute = bounds(control(&frame, "M").1);
+        assert!(kind.right() < mute.left());
+    }
+    assert!(find(&line(&frame, "Bus", 54.0), "Group").is_none());
+    assert!(find(&line(&frame, "Room", 30.0), "Return").is_none());
+
+    for (width, height, shown) in [(204., 30., true), (190., 30., false), (190., 54., true)] {
+        let ws = ui.app.workspace.as_mut().unwrap();
+        ws.arrangement.sizing.set_all_heights(&ws.song, height);
+        let frame = ui.frame(vec![]);
+        let grip = bounds(control(&frame, "Arrangement header width").1).center();
+        ui.frame(vec![Event::PointerMoved(grip), pointer(grip, true)]);
+        let to = pos2(width, grip.y);
+        ui.frame(vec![Event::PointerMoved(to)]);
+        ui.frame(vec![pointer(to, false)]);
+        let frame = ui.frame(vec![]);
+        let line = line(&frame, "Vox", height);
+        assert_eq!(
+            find(&line, "Audio").is_some(),
+            shown,
+            "{width} x {height}: {line:?}"
+        );
+    }
+}
+
 const LINK: &str = "Arrangement link tracks in Bus";
 
 /// A group with automation beside a cued track, so its header holds every key it can have.

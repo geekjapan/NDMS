@@ -2815,8 +2815,8 @@ impl Arrangement {
         // Nota ArrangementView.cs 2407-2409: who plays the track takes the place of its type. A row
         // without a type line shows it after the name, which gives way first as in NameTagPanel.
         let type_line = !compact && !show_picker;
+        const NAME: f32 = 14.0;
         if let Some(names) = players.as_deref().filter(|_| !type_line) {
-            const NAME: f32 = 14.0;
             let pill = player_pill(
                 &painter.with_clip_rect(target),
                 Align2::RIGHT_CENTER,
@@ -2828,16 +2828,49 @@ impl Arrangement {
         }
         let indent =
             (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
+        let name_x = name_x + indent;
+        let name = if processing_audio {
+            processing
+        } else {
+            &track.title
+        };
+        let name_size = if compact { 11.0 } else { 13.0 };
+        let mut name_room = title_right - name_x - 5.0;
+        // ArrangementView.cs 2513-2517: a compact row drops the type in a narrow column.
+        let type_after_name = recordable
+            && players.is_none()
+            && !type_line
+            && !processing_audio
+            && (rect.height() >= 50.0 || rect.width() >= 200.0);
+        if type_after_name {
+            let width = |text: &str, size: f32| {
+                painter
+                    .layout_no_wrap(text.to_owned(), display(size), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            };
+            let tag = width(track.kind, 10.0) + 8.0;
+            if name_room - tag >= NAME {
+                name_room -= tag;
+                title(
+                    painter.with_clip_rect(target),
+                    pos2(
+                        name_x + width(name, name_size).min(name_room) + 8.0,
+                        rect.top() + title_y + 0.5,
+                    ),
+                    track.kind,
+                    tag,
+                    10.0,
+                    themed(MUTED),
+                );
+            }
+        }
         title(
             painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
-            pos2(name_x + indent, rect.top() + title_y),
-            if processing_audio {
-                processing
-            } else {
-                &track.title
-            },
-            title_right - name_x - 5.0 - indent,
-            if compact { 11.0 } else { 13.0 },
+            pos2(name_x, rect.top() + title_y),
+            name,
+            name_room,
+            name_size,
             themed(if processing_audio {
                 MUTED
             } else if compact_override {
