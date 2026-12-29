@@ -1243,6 +1243,11 @@ pub enum Command {
         device: DeviceId,
         source: Option<TrackId>,
     },
+    SetHostedSidechainLevels {
+        device: DeviceId,
+        gain_db: f64,
+        mix: f64,
+    },
     SetInstrumentSidechain {
         device: DeviceId,
         source: Option<TrackId>,

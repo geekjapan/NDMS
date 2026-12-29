@@ -925,6 +925,7 @@ impl<'a> Candidate<'a> {
             | SetDeviceFolded { .. }
             | SetTrackSidechain { .. }
             | SetDeviceSidechain { .. }
+            | SetHostedSidechainLevels { .. }
             | SetInstrumentSidechain { .. }
             | EditRhythm { .. }
             | SetSampleRoot { .. }

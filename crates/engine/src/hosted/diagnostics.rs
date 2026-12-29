@@ -189,6 +189,7 @@ mod tests {
         let project = ProjectDocument::open(temp.path()).unwrap();
         let info = Arc::new(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id,
                 name: "Synthetic effect".into(),
                 vendor: None,
@@ -446,6 +447,7 @@ mod tests {
         };
         let info = Arc::new(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id,
                 name: "Synthetic effect".into(),
                 vendor: None,
@@ -616,6 +618,7 @@ mod tests {
             },
             info: Arc::new(PluginInfo {
                 descriptor: PluginDescriptor {
+                    sidechain: None,
                     instrument: true,
                     id,
                     name: "Synthetic instrument".into(),
@@ -740,6 +743,7 @@ mod tests {
                 },
                 info: Arc::new(PluginInfo {
                     descriptor: PluginDescriptor {
+                        sidechain: None,
                         instrument: true,
                         id,
                         name: "Synthetic instrument".into(),
@@ -904,6 +908,7 @@ mod tests {
         let clock = Arc::new(HostedClock::prepare(&doc, f64::from(RATE)).unwrap());
         let info = |instrument| PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 instrument,
                 id,
                 name: "Synthetic worker".into(),

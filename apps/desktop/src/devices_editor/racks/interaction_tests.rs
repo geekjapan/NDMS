@@ -1407,6 +1407,7 @@ fn f1647_rack_plugin_submenu_places_a_bypassed_effect_without_a_host() {
         (PluginId::Vst3([24; 16]), "Fixture Instrument", true),
     ]
     .map(|(id, name, instrument)| PluginDescriptor {
+        sidechain: None,
         id,
         name: name.into(),
         instrument,

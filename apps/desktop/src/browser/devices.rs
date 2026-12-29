@@ -1266,6 +1266,7 @@ mod tests {
         let descriptors: Vec<_> = items
             .iter()
             .map(|(id, name, vendor)| PluginDescriptor {
+                sidechain: None,
                 id: *id,
                 instrument: false,
                 name: (*name).into(),

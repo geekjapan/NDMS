@@ -599,8 +599,65 @@ fn scan(
     Ok(receiver)
 }
 
+impl crate::devices_editor::DeviceEditor {
+    pub(crate) fn plugin_approval_revision(&self) -> u64 {
+        self.plugins.binaries.approval_revision
+    }
+
+    pub(crate) fn hosted_sidechain_name(
+        &self,
+        generation: u64,
+        row: &serde_json::Value,
+    ) -> Option<&str> {
+        if row["builtinKind"] != -1 {
+            return None;
+        }
+        let id = row["pluginId"].as_str()?.parse::<PluginId>().ok()?;
+        self.plugins.sidechain_name(generation, id)
+    }
+}
+
+impl super::PluginInspector {
+    pub(in crate::devices_editor) fn sidechain_name(
+        &self,
+        generation: u64,
+        id: PluginId,
+    ) -> Option<&str> {
+        if self.binaries.generation != Some(generation) {
+            return None;
+        }
+        let (item, _) = self.binaries.approved.get(&id)?;
+        (!item.instrument && item.sidechain.is_some()).then_some(item.name.as_str())
+    }
+}
+
 #[cfg(test)]
 impl crate::devices_editor::DeviceEditor {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn scan_test_effect(
+        &mut self,
+        session: &ProjectSession,
+        format: BinaryFormat,
+        variable: &str,
+    ) -> ApprovedBinary {
+        let path = PathBuf::from(std::env::var_os(variable).expect("self-built fixture"));
+        let staged = StagedBinary::stage(format, &path).unwrap();
+        let (binary, descriptors) = scan(worker("ndms-plugin-scan").unwrap(), staged, None)
+            .unwrap()
+            .recv_timeout(WORKER_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let inspector = &mut self.plugins.binaries;
+        inspector.generation = Some(session.stamp().generation);
+        inspector.approval_revision += 1;
+        for descriptor in descriptors {
+            inspector
+                .approved
+                .insert(descriptor.id, (descriptor, binary.clone()));
+        }
+        binary
+    }
+
     pub(crate) fn complete_test_vst3_scan(
         &mut self,
         ctx: &Context,
@@ -637,6 +694,7 @@ impl super::PluginInspector {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Fixture".into(),
                     vendor: None,
@@ -703,6 +761,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Gain".into(),
                     vendor: None,
@@ -739,8 +798,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| inspector.show(ui, &session, track, card, None));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        inspector.show(ui, &session, track, card, None, &mut vec![])
+                    });
                 },
             )
             .platform_output
@@ -832,6 +892,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Fixture".into(),
                     vendor: None,
@@ -939,6 +1000,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Gain".into(),
                     vendor: None,
@@ -1053,6 +1115,7 @@ mod tests {
             };
             let binary = StagedBinary::stage(format, &path).unwrap().approve();
             let descriptor = PluginDescriptor {
+                sidechain: None,
                 id: plugin,
                 name: "Fixture".into(),
                 vendor: None,
@@ -1121,6 +1184,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Old".into(),
                     vendor: None,
@@ -1267,6 +1331,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Review".into(),
                     vendor: None,
@@ -1304,6 +1369,7 @@ mod tests {
         let second = PluginId::Vst2(2);
         let unknown = PluginId::Vst2(3);
         let info = |id, name: &str| PluginDescriptor {
+            sidechain: None,
             id,
             name: name.into(),
             vendor: None,

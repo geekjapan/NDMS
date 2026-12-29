@@ -124,7 +124,9 @@ impl Insert {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            Self::Hosted(hosted) => hosted.process(frames, context.start_frame, &[]),
+            Self::Hosted(hosted) => {
+                hosted.process_with_sidechain(frames, context.start_frame, &[], context.sidechain)
+            }
         }
     }
 
@@ -1205,7 +1207,8 @@ impl Effects {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Insert::Hosted(hosted) = effect {
-            hosted.process(frames, start, &[]);
+            let key = effect_sidechain(tracks, key, 0, frames.len());
+            hosted.process_with_sidechain(frames, start, &[], key);
             return false;
         }
         let previews = self
@@ -1569,6 +1572,7 @@ fn prepare_insert(
                 midi_keys.connect(id, Some((chain, child)), route, doc, mode)?;
             }
             if !leaf.bypassed
+                && !leaf.is_hosted_effect()
                 && ndms_effects::builtin_accepts_sidechain(leaf.kind as u32) != Some(true)
             {
                 return Err(unsupported(location, "rack child audio sidechain"));

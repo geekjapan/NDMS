@@ -357,9 +357,9 @@ pub(super) fn renderer(
         Ok(())
     };
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
-    for track in list(routed_doc.manifest(), "tracks")?
+    for track in list(processing_doc.manifest(), "tracks")?
         .iter()
-        .chain(std::iter::once(&routed_doc.manifest()["master"]))
+        .chain(std::iter::once(&processing_doc.manifest()["master"]))
     {
         let instrument = &track["instrument"];
         let listening = instrument["kind"].as_i64() == Some(11);
@@ -368,10 +368,16 @@ pub(super) fn renderer(
             .chain(listening.then_some(instrument))
         {
             if device["bypassed"].as_bool() != Some(true) {
-                enable_part(
+                let tap = enable_part(
                     setting(device, "sidechainSource", -1)?,
                     setting(device, "sidechainPart", -1)?,
-                )?;
+                );
+                // A saved plug-in key may outlive its pad. An absent tap feeds silence.
+                if device["builtinKind"] != -1
+                    || matches!(tap, Err(RenderError::OutputAllocation(_)))
+                {
+                    tap?;
+                }
             }
         }
         for route in list(track, "nestedSidechains")? {

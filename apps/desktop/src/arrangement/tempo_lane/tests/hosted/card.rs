@@ -24,6 +24,7 @@ impl Fixture {
             },
             info: PluginInfo {
                 descriptor: PluginDescriptor {
+                    sidechain: None,
                     instrument,
                     id: PLUGIN,
                     name: "Fixture".into(),

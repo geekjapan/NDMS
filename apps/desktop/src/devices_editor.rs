@@ -290,6 +290,14 @@ struct Card<'a> {
 impl DeviceEditor {
     pub(crate) const MCP_PLUGINS_AVAILABLE: bool = false;
 
+    pub(crate) fn plugin_approval_revision(&self) -> u64 {
+        0
+    }
+
+    pub(crate) fn hosted_sidechain_name(&self, _generation: u64, _row: &Value) -> Option<&str> {
+        None
+    }
+
     pub(crate) fn has_plugin_editor(&self) -> bool {
         false
     }
@@ -1600,8 +1608,14 @@ impl DeviceEditor {
             )
         ))]
         if plugins::supported(card) {
-            self.plugins
-                .show(ui, chain.session, chain.track, card, modular_small);
+            self.plugins.show(
+                ui,
+                chain.session,
+                chain.track,
+                card,
+                modular_small,
+                commands,
+            );
             return;
         }
         if let Some(kind) = crate::custom_devices::kind(card.stage, card.value) {

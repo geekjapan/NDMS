@@ -374,11 +374,19 @@ pub(crate) fn apply(
                 .get(*chain)
                 .and_then(|chain| chain.effects.get(*slot))
                 .ok_or(SessionError::InvalidEdit("unknown rack sidechain effect"))?;
-            if !leaf.plugin_id.is_empty()
-                || !DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
+            let accepts = if leaf.plugin_id.is_empty() {
+                DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
                     leaf.params.get(index).copied()
                 })
-            {
+            } else {
+                use ndms_plugins::PluginId;
+                leaf.is_hosted_effect()
+                    && matches!(
+                        leaf.plugin_id.parse(),
+                        Ok(PluginId::Vst2(_) | PluginId::Vst3(_))
+                    )
+            };
+            if !accepts {
                 return Err(SessionError::InvalidEdit(
                     "rack child has no audio sidechain",
                 ));
