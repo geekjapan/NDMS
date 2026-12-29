@@ -35,10 +35,18 @@ pub(crate) struct StudioState {
     session_fold_id: Option<(u64, egui::Id)>,
     routing: routing::RoutingEditor,
     held: Option<launcher::HeldSlot>,
+    clipboard: Option<SlotClipboard>,
     authoring: authoring::Editor,
     clip_detail: authoring::Editor,
     detail_preview: Option<ClipDetailPreview>,
     selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy)]
+struct SlotClipboard {
+    source: authoring::SlotAddress,
+    clip: ClipId,
+    cut: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -434,7 +442,7 @@ impl StudioState {
                 grid.show(
                     ui,
                     runtime,
-                    (session, &mut self.held),
+                    (session, &mut self.held, &mut self.clipboard),
                     &mut edit,
                     track_menu,
                     (
@@ -493,7 +501,28 @@ impl StudioState {
                 Command::ClearSessionSlot { .. },
                 Command::CopySessionSlot { track, scene, .. },
             ]
+            | [Command::ClearSessionSlot { track, scene }]
             | [Command::CreateSessionMidiClip { track, scene, .. }] => {
+                if let Some(Command::CopySessionSlot {
+                    source_track,
+                    source_scene,
+                    move_slot: true,
+                    ..
+                }) = commands.last()
+                    && let Some(clipboard) = &mut self.clipboard
+                    && (clipboard.source.track, clipboard.source.scene)
+                        == (*source_track, *source_scene)
+                    && let Some(clip) = session.session_clip_id(*track, *scene)
+                {
+                    *clipboard = SlotClipboard {
+                        source: authoring::SlotAddress {
+                            track: *track,
+                            scene: *scene,
+                        },
+                        clip,
+                        cut: false,
+                    };
+                }
                 self.select_target(
                     session,
                     authoring::Target::Slot {
@@ -504,8 +533,13 @@ impl StudioState {
                 return Some(*track);
             }
             [Command::MoveSessionScene { to: scene, .. }]
-            | [Command::InsertSessionScene { scene }] => {
-                self.select_target(session, authoring::Target::Scene(*scene));
+            | [Command::InsertSessionScene { scene }]
+            | [Command::CaptureSessionScene { at: scene, .. }]
+            | [Command::DeleteSessionScene { scene }] => {
+                self.select_target(
+                    session,
+                    authoring::Target::Scene((*scene).min(scene_count(session).saturating_sub(1))),
+                );
                 return None;
             }
             [Command::DuplicateSessionScene { scene }] => {
@@ -543,10 +577,12 @@ impl StudioState {
                     scene,
                     settings,
                 },
-            ] if settings.color.is_some() => authoring::Target::Slot {
-                track: *track,
-                scene: *scene,
-            },
+            ] if settings.color.is_some() || settings.follow_bypass.is_some() => {
+                authoring::Target::Slot {
+                    track: *track,
+                    scene: *scene,
+                }
+            }
             [Command::SetSessionScene { scene, settings }] if settings.color.is_some() => {
                 authoring::Target::Scene(*scene)
             }

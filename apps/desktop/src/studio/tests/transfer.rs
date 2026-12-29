@@ -203,3 +203,72 @@ fn dragging_the_scene_handle_moves_the_row_and_selects_it() {
     grid.app.dispatch(Action::Undo, &grid.ctx);
     assert_eq!(grid.session().document().manifest(), &before);
 }
+
+impl Grid {
+    fn menu(&mut self, cell: &str, item: &str) {
+        let pos = self.point(cell);
+        for pressed in [true, false] {
+            self.frame(
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                Modifiers::NONE,
+            );
+        }
+        self.click(item);
+    }
+}
+
+#[test]
+fn cut_waits_for_paste_then_copies_from_the_successful_destination() {
+    let mut grid = Grid::new();
+    let before = grid.session().document().manifest().clone();
+    grid.menu("Lead · Keys · Scene 1", "Cut");
+    assert_eq!(grid.session().document().manifest(), &before);
+    grid.menu("Pad · Bass · Scene 2", "Paste and replace");
+    let moved = grid.session().document().manifest().clone();
+    assert_eq!(moved["tracks"][0]["sessionSlots"], json!([]));
+    assert_eq!(moved["tracks"][1]["sessionSlots"][0]["name"], "Lead");
+    grid.menu("Edit slot on Keys in scene 3", "Paste");
+    let tracks = &grid.session().document().manifest()["tracks"];
+    assert_eq!(tracks[0]["sessionSlots"][0]["scene"], 2);
+    assert_eq!(tracks[0]["sessionSlots"][0]["name"], "Lead");
+    assert_eq!(tracks[1]["sessionSlots"][0]["name"], "Lead");
+    grid.app.dispatch(Action::Undo, &grid.ctx);
+    assert_eq!(grid.session().document().manifest(), &moved);
+    grid.app.dispatch(Action::Undo, &grid.ctx);
+    assert_eq!(grid.session().document().manifest(), &before);
+}
+
+#[test]
+fn slot_and_scene_context_actions_undo_without_losing_clips() {
+    for (cell, action) in [
+        ("Lead · Keys · Scene 1", "Delete clip"),
+        ("Lead · Keys · Scene 1", "Bypass follow actions"),
+        ("Edit scene 1", "Delete scene"),
+        ("Edit scene 1", "Insert scene below"),
+        ("Edit scene 1", "Duplicate scene"),
+    ] {
+        let mut grid = Grid::new();
+        let before = grid.session().document().manifest().clone();
+        grid.menu(cell, action);
+        let after = grid.session().document().manifest();
+        let slots = &after["tracks"][0]["sessionSlots"];
+        match action {
+            "Delete clip" => assert_eq!(slots, &json!([])),
+            "Bypass follow actions" => assert_eq!(slots[0]["followBypass"], true),
+            "Delete scene" => assert_eq!(after["sceneCount"], 2),
+            "Insert scene below" => assert_eq!(after["tracks"][1]["sessionSlots"][0]["scene"], 2),
+            "Duplicate scene" => assert_eq!(slots[1]["name"], "Lead"),
+            _ => unreachable!(),
+        }
+        grid.app.dispatch(Action::Undo, &grid.ctx);
+        assert_eq!(grid.session().document().manifest(), &before);
+    }
+}
