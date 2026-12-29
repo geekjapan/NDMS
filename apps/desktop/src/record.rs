@@ -569,17 +569,27 @@ impl RecordingState {
                 ),
             )
         });
+        self.show_window(ui.ctx(), workspace, playback, settings, actions);
+    }
+
+    pub(crate) fn show_window(
+        &mut self,
+        ctx: &egui::Context,
+        workspace: Option<&Workspace>,
+        playback: &Playback,
+        settings: &AppSettings,
+        actions: &mut Vec<Action>,
+    ) {
         if !self.open {
             return;
         }
         let mut open = self.open;
         // The project bar draws this window before the transport claims its rows.
         // Start below the previous frame's transport, respecting any user position.
-        let position = egui::panel::PanelState::load(ui.ctx(), egui::Id::new("transport"))
-            .map_or_else(
-                || ui.ctx().content_rect().center(),
-                |bar| bar.rect.left_bottom() + egui::vec2(16.0, 16.0),
-            );
+        let position = egui::panel::PanelState::load(ctx, egui::Id::new("transport")).map_or_else(
+            || ctx.content_rect().center(),
+            |bar| bar.rect.left_bottom() + egui::vec2(16.0, 16.0),
+        );
         egui::Window::new("Recording")
             .id(egui::Id::new("ndms recording"))
             .open(&mut open)
@@ -587,7 +597,7 @@ impl RecordingState {
             .default_width(520.0)
             .max_width(560.0)
             .resizable(true)
-            .show(ui.ctx(), |ui| {
+            .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(460.0)
                     .show(ui, |ui| {

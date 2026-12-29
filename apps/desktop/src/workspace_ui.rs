@@ -757,6 +757,32 @@ impl Desktop {
         let tr = |s: &'static str| translation.text(s);
         egui::TopBottomPanel::top("project-bar")
             .exact_height(60.0)
+        if let Some(workspace) = &self.workspace
+            && !self.show_welcome
+            && ctx.input(|input| input.viewport().fullscreen == Some(true))
+        {
+            // The transport is the top edge of a full screen (MainWindow.axaml.cs:149-156).
+            // Only a menu bar that is shown stays above it (MainWindow.MenuButton.cs:118-119).
+            self.recording.show_window(
+                ctx,
+                Some(workspace),
+                &self.playback,
+                &self.settings,
+                actions,
+            );
+            if !self.collapsed_app_menu(ctx) {
+                egui::TopBottomPanel::top("menu-row")
+                    .frame(panel(
+                        worn_surface(PANEL, self.settings.preview().classic),
+                        16,
+                        2,
+                    ))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| self.app_menus(ui, actions, false, None))
+                    });
+            }
+            return;
+        }
             .frame(panel(
                 worn_surface(PANEL, self.settings.preview().classic),
                 16,
