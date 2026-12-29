@@ -344,6 +344,7 @@ struct Interaction {
     depth_drag: Option<DepthDrag>,
     entry: Option<Entry>,
     paint: Option<[Option<sequence::Step>; 16]>,
+    pitch: Option<sequence::PitchDrag>,
 }
 
 #[derive(Clone)]
@@ -476,6 +477,7 @@ pub(super) fn show(
             );
         } else {
             state.interaction.paint = None;
+            state.interaction.pitch = None;
         }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {

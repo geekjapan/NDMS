@@ -530,3 +530,64 @@ fn sequencer_highlight_follows_reverse_playback_and_stops_at_note_off() {
     renderer.process_live_preview(&mut [[0.0; 2]; 128], None);
     assert_eq!(highlighted(&mut h), None);
 }
+
+#[test]
+fn pitch_drag_keeps_the_pressed_step_and_preserves_ties_and_other_parameters() {
+    let mut h = Harness::new(248.0);
+    h.seed(&[
+        ("st2", 2.0 / 3.0),
+        ("sp2", 0.125),
+        ("sp16", 0.71),
+        ("dlytime", 0.723),
+    ]);
+    let before = instrument_values(&h.session);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Sequencer");
+    let (seq, _) = h.frame(vec![]);
+    position(&seq, "Pitch · ±24 st");
+    let first = position(&seq, "1");
+    let tie = position(&seq, "~");
+    let origin = seq
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.rect.center().y > first.y
+                    && r.fill == theme::color(theme::SOLO)
+                    && (r.rect.center().x - first.x).abs() < 2.0 =>
+            {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .expect("zero pitch on step 1");
+    let edits = h.drag(origin, Pos2::new(tie.x, first.y));
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    let mut expected = before.clone();
+    expected[parameter_index("sp1")] = 1.0;
+    assert_eq!(instrument_values(&h.session), expected);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
+    h.session.redo(h.session.stamp()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("pitch.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(instrument_values(&reopened), expected);
+    let at = Pos2::new(tie.x, origin.y + 12.0);
+    for value in [0.375, 0.5] {
+        let (_, edits) = h.frame(vec![
+            Event::PointerMoved(at),
+            pointer(at, true),
+            pointer(at, false),
+        ]);
+        h.apply(&edits);
+        expected[parameter_index("sp2")] = value;
+        assert_eq!(instrument_values(&h.session), expected);
+    }
+    h.frame(vec![Event::PointerMoved(origin), pointer(origin, true)]);
+    h.seed(&[("sp1", 0.75)]);
+    assert!(h.frame(vec![pointer(origin, false)]).1.is_empty());
+    assert_eq!(instrument_values(&h.session)[parameter_index("sp1")], 0.75);
+}

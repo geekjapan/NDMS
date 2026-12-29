@@ -17,6 +17,10 @@ pub(super) enum Step {
 impl Step {
     const BRUSHES: [Self; 4] = [Self::Note, Self::Ratchet, Self::Tie, Self::Rest];
 
+    fn read(param: &Parameter) -> Self {
+        Self::BRUSHES[(param.value().clamp(0.0, 1.0) * 3.0).round() as usize]
+    }
+
     fn normalized(self) -> f64 {
         f64::from(self as u8) / 3.0
     }
@@ -94,7 +98,22 @@ pub(super) fn show(
         4
     };
     let width = (ui.available_width() + 2.0) / columns as f32 - 2.0;
-    let paint = &mut state.interaction.paint;
+    let Some(pitches) = params.get(91..107) else {
+        return;
+    };
+    let lane = Lane {
+        steps,
+        pitches,
+        count,
+        play,
+        arp: (mode.value() * 2.0).round() == 2.0,
+    };
+    ui.label(theme::secondary(if lane.arp {
+        "Pitch · Arp uses held notes"
+    } else {
+        "Pitch · ±24 st"
+    }));
+
     let (pressed, down, released, alt, pointer) = ui.input(|input| {
         (
             input.pointer.primary_pressed(),
@@ -106,6 +125,7 @@ pub(super) fn show(
     });
     let brush = if alt { Step::Rest } else { state.brush };
     for (row, chunk) in steps.chunks(columns).enumerate() {
+        let paint = &mut state.interaction.paint;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().button_padding.x = 0.0;
@@ -114,9 +134,7 @@ pub(super) fn show(
                 let step = paint
                     .as_ref()
                     .and_then(|stroke| stroke[i])
-                    .unwrap_or_else(|| {
-                        Step::BRUSHES[(param.value().clamp(0.0, 1.0) * 3.0).round() as usize]
-                    });
+                    .unwrap_or_else(|| Step::read(param));
                 let (name, tint) = step.appearance();
                 let label = match step {
                     Step::Note => (i + 1).to_string(),
@@ -163,15 +181,186 @@ pub(super) fn show(
                 }
             }
         });
+        lane.draw(
+            ui,
+            card,
+            chain,
+            row * columns..(row + 1) * columns,
+            &mut state.interaction,
+            &mut set,
+        );
     }
     if !down
-        && let Some(stroke) = paint.take()
+        && let Some(stroke) = state.interaction.paint.take()
         && released
     {
         for (param, step) in steps.iter().zip(stroke) {
             if let Some(step) = step {
                 set(param, step.normalized());
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PitchDrag {
+    step: usize,
+    semitones: i32,
+}
+
+struct Lane<'a> {
+    steps: &'a [Parameter],
+    pitches: &'a [Parameter],
+    count: usize,
+    arp: bool,
+    play: Option<f32>,
+}
+
+impl Lane<'_> {
+    fn draw(
+        &self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        row: std::ops::Range<usize>,
+        interaction: &mut Interaction,
+        set: &mut impl FnMut(&Parameter, f64),
+    ) {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 112.0), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, theme::color(theme::WELL));
+        let center = rect.center().y;
+        for y in [center - 24.0, center, center + 24.0] {
+            painter.hline(
+                rect.x_range(),
+                y,
+                Stroke::new(1.0, theme::color(theme::LINE)),
+            );
+        }
+        let width = (rect.width() + 2.0) / row.len() as f32;
+        let (pressed, down, released, pointer) = ui.input(|input| {
+            (
+                input.pointer.primary_pressed(),
+                input.pointer.primary_down(),
+                input.pointer.primary_released(),
+                input.pointer.interact_pos(),
+            )
+        });
+        for (col, i) in row.clone().enumerate() {
+            let param = &self.pitches[i];
+            let x = rect.left() + col as f32 * width;
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(x, rect.top()),
+                egui::vec2(width - 2.0, rect.height()),
+            );
+            let response = ui
+                .interact(cell, ui.id().with(("pitch", i)), Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            instrument_control(ui, &response, card, chain, param.index);
+            let mut pitch = ((param.value() - 0.5) * 48.0).round() as i32;
+            if pressed && (response.is_pointer_button_down_on() || response.clicked()) {
+                interaction.pitch = Some(PitchDrag {
+                    step: i,
+                    semitones: pitch,
+                });
+            }
+            if let Some(drag) = &mut interaction.pitch
+                && drag.step == i
+            {
+                // egui counts clicks across widgets. Two quick edits in different
+                // columns must not reset the second pitch.
+                let reset = response.clicked() && {
+                    let id = ui.id().with("last-pitch-click");
+                    let now = ui.input(|input| input.time);
+                    let delay = ui
+                        .ctx()
+                        .options(|opts| opts.input_options.max_double_click_delay);
+                    ui.data_mut(|data| {
+                        if data
+                            .remove_temp::<(usize, f64)>(id)
+                            .is_some_and(|(step, time)| i == step && now - time < delay)
+                        {
+                            true
+                        } else {
+                            data.insert_temp(id, (i, now));
+                            false
+                        }
+                    })
+                };
+                if reset {
+                    drag.semitones = 0;
+                } else if let Some(p) = pointer {
+                    drag.semitones = ((center - p.y) * 0.5).round().clamp(-24.0, 24.0) as i32;
+                }
+                pitch = drag.semitones;
+                if !down {
+                    interaction.pitch = None;
+                    if released {
+                        set(param, 0.5 + f64::from(pitch) / 48.0);
+                    }
+                }
+            }
+            let label = format!("Step {} pitch · {pitch:+} st", i + 1);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Slider, ui.is_enabled(), &label)
+            });
+            response.on_hover_text(format!("{label} · Double-click to reset"));
+            let step = interaction
+                .paint
+                .as_ref()
+                .and_then(|stroke| stroke[i])
+                .unwrap_or_else(|| Step::read(&self.steps[i]));
+            if step != Step::Rest {
+                let opacity = if self.arp {
+                    0.38
+                } else if i < self.count {
+                    1.0
+                } else {
+                    0.28
+                };
+                let color = |tint| theme::color(tint).gamma_multiply(opacity);
+                let y = center - pitch as f32 * 2.0;
+                let bar = egui::Rect::from_center_size(
+                    egui::pos2(cell.center().x, y),
+                    egui::vec2(cell.width() - 4.0, 7.0),
+                );
+                painter.rect_filled(
+                    bar,
+                    2.5,
+                    color(if step == Step::Tie {
+                        theme::GREEN
+                    } else {
+                        theme::SOLO
+                    }),
+                );
+                if step == Step::Ratchet {
+                    painter.rect_filled(
+                        bar.translate(egui::vec2(0.0, 7.0))
+                            .shrink2(egui::vec2(0.0, 2.0)),
+                        1.0,
+                        color(theme::AMBER),
+                    );
+                }
+            }
+            if self.play == Some(i as f32) {
+                painter.vline(
+                    cell.center().x,
+                    rect.y_range(),
+                    Stroke::new(2.0, theme::color(theme::AMBER)),
+                );
+            }
+        }
+        if let Some(drag) = interaction.pitch
+            && row.contains(&drag.step)
+        {
+            painter.text(
+                rect.left_top() + egui::vec2(3.0, 2.0),
+                egui::Align2::LEFT_TOP,
+                format!("{} · {:+} st", drag.step + 1, drag.semitones),
+                egui::FontId::monospace(11.0),
+                theme::color(theme::AMBER),
+            );
         }
     }
 }
