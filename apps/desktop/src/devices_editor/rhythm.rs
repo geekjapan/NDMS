@@ -262,16 +262,27 @@ fn sound(
     edit: &mut impl FnMut(RhythmEdit),
 ) {
     let voice = state.selected_voice;
-    let sample = state.sample_sources[usize::from(voice)];
-    let reference = super::array(&card.value["voiceSamples"])
+    let asset = super::array(&card.value["voiceSamples"])
         .iter()
-        .find(|row| row["voice"].as_u64() == Some(u64::from(voice)))
-        .and_then(|row| row["sample"].as_str());
+        .filter(|row| row["voice"].as_u64() == Some(u64::from(voice)))
+        .find_map(|row| {
+            let path = row["sample"].as_str().filter(|path| !path.is_empty())?;
+            let name = row["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    let source = row["source"].as_str()?.rsplit(['/', '\\']).next()?;
+                    std::path::Path::new(source).file_stem()?.to_str()
+                })
+                .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or(path));
+            Some((name, path))
+        });
+    let sample = asset.is_some() && state.sample_sources[usize::from(voice)];
     ui.horizontal_wrapped(|ui| {
         for (label, next) in [("Synth", false), ("Sample", true)] {
             if ui
                 .add_enabled(
-                    !next || reference.is_some(),
+                    !next || asset.is_some(),
                     egui::Button::selectable(sample == next, label),
                 )
                 .clicked()
@@ -283,8 +294,7 @@ fn sound(
                 });
             }
         }
-        if let Some(reference) = reference {
-            let name = reference.rsplit('/').next().unwrap_or(reference);
+        if let Some((name, reference)) = asset {
             ui.add(egui::Label::new(theme::secondary(name)).truncate())
                 .on_hover_text(reference);
         }
