@@ -1098,3 +1098,91 @@ fn fx_without_selection_uses_the_last_successful_instrument_until_undone() {
         }
     }
 }
+
+fn hosted_descriptor(instrument: bool) -> PluginDescriptor {
+    PluginDescriptor {
+        id: if instrument {
+            PluginId::Vst3(*b"NDMSTESTNOTEV3T1")
+        } else {
+            PluginId::Vst2(0x4e444732)
+        },
+        name: "Fixture".into(),
+        vendor: Some("Synthetic".into()),
+        version: 1,
+        category: None,
+        instrument,
+    }
+}
+
+#[test]
+fn f1706_browser_restores_a_bypassed_plugin_and_state_without_audition_or_approval() {
+    use ndms_session::{DeviceKind, read_hosted_plugin_state};
+    for instrument in [false, true] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Presets);
+        app.browser.preferences.preset_preview.auto = true;
+        let descriptor = hosted_descriptor(instrument);
+        let plugin = descriptor.id;
+        let stage = if instrument {
+            DeviceKind::Instrument
+        } else {
+            DeviceKind::Audio
+        };
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        app.browser.preferences.presets = serde_json::from_value(json!([{
+            "name":"Saved fixture", "family":format!("{stage:?}"), "kind":-1, "params":[],
+            "plugin":{"id":plugin, "name":"Fixture", "stateBase64":"AID+"}
+        }]))
+        .unwrap();
+        assert!(app.browser.mcp_user_presets().is_empty());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let row = text_position(&frame, "Saved fixture").unwrap();
+        row_click(&ctx, &mut app, row, false);
+        assert_stopped(&ctx, &mut app);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        if instrument {
+            key_click(&ctx, &mut app, "Apply preset");
+        } else {
+            row_click(&ctx, &mut app, row, false);
+        }
+        let ws = app.workspace.as_mut().unwrap();
+        assert_eq!(ws.session.stamp().revision, stamp.revision + 1);
+        let track = ws.session.track_id(usize::from(instrument)).unwrap();
+        assert_eq!(ws.selected_track(), Some(track));
+        let session = &mut ws.session;
+        let device = session.device_id(track, stage, 0).unwrap();
+        let (_, node) = session.hosted_device(track, device, plugin).unwrap();
+        assert_eq!(node["bypassed"], true);
+        assert_eq!(node["preset"]["name"], "Saved fixture");
+        let reference = node["state"].as_str().unwrap().to_owned();
+        assert_eq!(
+            read_hosted_plugin_state(session.document(), plugin, &reference)
+                .unwrap()
+                .as_bytes(),
+            [0, 128, 254]
+        );
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        let after = session.document().manifest().clone();
+        if instrument {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert!(crate::song::array(&after["tracks"][1]["midiClips"]).is_empty());
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), after);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Saved.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let copy = ProjectDocument::open(&path).unwrap();
+        assert_eq!(
+            read_hosted_plugin_state(&copy, plugin, &reference)
+                .unwrap()
+                .as_bytes(),
+            [0, 128, 254]
+        );
+    }
+}
