@@ -8,6 +8,8 @@ use crate::devices_editor::{
 use ndms_engine::Renderer;
 use ndms_session::TrackKind;
 
+mod macros;
+
 fn click(
     ctx: &egui::Context,
     editor: &mut DeviceEditor,

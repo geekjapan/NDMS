@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Rack curve and mapping gestures follow Nota RackCard.MacroTab.cs and RackCard.Chains.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Stroke, Ui};
 use ndms_racks::{MacroMapping, RackKind, RackState};
 use ndms_session::{RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
@@ -210,7 +212,7 @@ impl Macros {
             egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
-                    if graphs {
+                    let position = if graphs {
                         let label = ui.label(theme::secondary("Macro level"));
                         let level = bar(
                             ui,
@@ -228,8 +230,11 @@ impl Macros {
                                 name: None,
                             });
                         }
-                        self.curve(ui, index, edit);
-                    }
+                        self.curve(ui, index, level.values[0], edit);
+                        Some(level.values[0])
+                    } else {
+                        None
+                    };
                     if let Some(name) = edit_name(ui, "Macro name", name, edit.stamp) {
                         edit.apply(RackEdit::SetMacro {
                             index,
@@ -251,31 +256,42 @@ impl Macros {
                         .enumerate()
                         .filter(|(_, mapping)| mapping.macro_index == index as i32)
                     {
-                        self.mapping(ui, id, mapping, edit, graphs);
+                        self.mapping(ui, id, mapping, edit, position);
                     }
                 });
         }
     }
 
-    fn curve(&self, ui: &mut Ui, index: usize, edit: &mut RackEditor<'_>) {
-        let entries = self
-            .mappings
+    fn targets_for(&self, index: usize) -> impl Iterator<Item = &MacroMapping> {
+        self.mappings
             .iter()
-            .filter(|mapping| mapping.macro_index == index as i32);
-        ui.label(theme::secondary(format!(
-            "Targets: {}",
-            entries.clone().count()
-        )));
-        let mut curves = entries.map(|mapping| mapping.curve);
-        let Some(first) = curves.next() else {
-            return;
-        };
-        let current = if curves.all(|curve| curve == first) {
-            first
-        } else {
-            -1
-        };
-        if let Some(curve) = mapping_curve(ui, "Macro curve", current) {
+            .filter(move |m| m.macro_index == index as i32)
+    }
+
+    fn common_curve(&self, index: usize) -> Option<MacroMapping> {
+        let mut entries = self.targets_for(index);
+        let first = entries.next()?;
+        entries
+            .all(|entry| entry.curve == first.curve)
+            .then_some(MacroMapping {
+                min: 0.0,
+                max: 1.0,
+                ..*first
+            })
+    }
+
+    fn curve(&self, ui: &mut Ui, index: usize, position: f32, edit: &mut RackEditor<'_>) {
+        let count = self.targets_for(index).count();
+        let current = self.common_curve(index);
+        ui.horizontal(|ui| {
+            if current.is_some() || count == 0 {
+                curve_preview(ui, current, position);
+            }
+            ui.label(theme::secondary(format!("Targets: {count}")));
+        });
+        if count > 0
+            && let Some(curve) = mapping_curve(ui, "Macro curve", current.map_or(-1, |m| m.curve))
+        {
             edit.apply(RackEdit::SetMacroCurve { index, curve });
         }
     }
@@ -327,6 +343,19 @@ impl Macros {
                 edit.confirm("Reassign", target.label.clone(), request);
             } else {
                 edit.apply(request);
+                if let Some(common) = self.common_curve(index)
+                    && common.curve > 0
+                    && let Some(&(curve, _)) = CURVES
+                        .iter()
+                        .find(|(curve, _)| *curve as i32 == common.curve)
+                {
+                    edit.apply(RackEdit::SetMapping {
+                        index: self.mappings.len(),
+                        min: None,
+                        max: None,
+                        curve: Some(curve),
+                    });
+                }
             }
             ui.close();
         }
@@ -370,7 +399,7 @@ impl Macros {
         index: usize,
         mapping: &MacroMapping,
         edit: &mut RackEditor<'_>,
-        graphs: bool,
+        position: Option<f32>,
     ) {
         let address = (mapping.chain, mapping.device, mapping.parameter);
         let target = self.targets.iter().find(|target| target.address == address);
@@ -390,7 +419,9 @@ impl Macros {
                     let mut min = f64::from(mapping.min);
                     let mut max = f64::from(mapping.max);
                     let span = target.max - target.min;
-                    if graphs && span > 0.0 {
+                    if let Some(position) = position
+                        && span > 0.0
+                    {
                         let original = [mapping.min, mapping.max]
                             .map(|value| ((value - target.min) / span).clamp(0.0, 1.0));
                         let label = ui.label(theme::secondary("Mapping range"));
@@ -402,16 +433,32 @@ impl Macros {
                             0.001,
                             theme::SOLO,
                         );
-                        range.response.labelled_by(label.id);
-                        if let Some(values) = range.committed {
-                            for ((after, before), bound) in
-                                values.into_iter().zip(original).zip([&mut min, &mut max])
-                            {
-                                if after != before {
-                                    *bound = f64::from(target.min + after * span);
-                                    range_changed = true;
-                                }
+                        let mut preview = *mapping;
+                        for ((after, before), bound) in range
+                            .values
+                            .into_iter()
+                            .zip(original)
+                            .zip([&mut preview.min, &mut preview.max])
+                        {
+                            if after != before {
+                                *bound = target.min + after * span;
                             }
+                        }
+                        let current = preview.value(position);
+                        let fraction = ((current - target.min) / span).clamp(0.0, 1.0);
+                        ui.painter().vline(
+                            range.axis.left() + fraction * range.axis.width(),
+                            range.axis.y_range(),
+                            Stroke::new(2.0, theme::color(theme::AMBER)),
+                        );
+                        range
+                            .response
+                            .labelled_by(label.id)
+                            .on_hover_text(format!("Current: {current:.3}"));
+                        if range.committed.is_some() {
+                            min = f64::from(preview.min);
+                            max = f64::from(preview.max);
+                            range_changed = true;
                         }
                     }
                     for (name, value) in
@@ -446,15 +493,37 @@ impl Macros {
     }
 }
 
+fn curve_preview(ui: &mut Ui, curve: Option<MacroMapping>, position: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 32.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3, theme::color(theme::WELL));
+    let plot = rect.shrink(4.0);
+    let point = |v| {
+        egui::pos2(
+            plot.left() + v * plot.width(),
+            plot.bottom() - curve.map_or(v, |m| m.value(v)) * plot.height(),
+        )
+    };
+    let points = (0..=16).map(|i| point(i as f32 / 16.0)).collect();
+    ui.painter().add(egui::Shape::line(
+        points,
+        Stroke::new(1.5, theme::color(theme::SOLO)),
+    ));
+    ui.painter().circle_filled(
+        point(position.clamp(0.0, 1.0)),
+        3.0,
+        theme::color(theme::AMBER),
+    );
+}
+
+const CURVES: [(RackMappingCurve, &str); 4] = [
+    (RackMappingCurve::Linear, "Linear"),
+    (RackMappingCurve::Exponential, "Exponential"),
+    (RackMappingCurve::Logarithmic, "Logarithmic"),
+    (RackMappingCurve::Smooth, "Smooth"),
+];
+
 fn mapping_curve(ui: &mut Ui, heading: &str, current: i32) -> Option<RackMappingCurve> {
-    use RackMappingCurve::{Exponential, Linear, Logarithmic, Smooth};
-    let options = [
-        (Linear, "Linear"),
-        (Exponential, "Exponential"),
-        (Logarithmic, "Logarithmic"),
-        (Smooth, "Smooth"),
-    ];
-    let title = options
+    let title = CURVES
         .iter()
         .find(|(curve, _)| *curve as i32 == current)
         .map_or(
@@ -468,7 +537,7 @@ fn mapping_curve(ui: &mut Ui, heading: &str, current: i32) -> Option<RackMapping
         .truncate()
         .selected_text(title)
         .show_ui(ui, |ui| {
-            for (curve, title) in options {
+            for (curve, title) in CURVES {
                 if ui
                     .selectable_label(curve as i32 == current, title)
                     .clicked()
