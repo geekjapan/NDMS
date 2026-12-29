@@ -406,6 +406,10 @@ impl Processor for Compressor {
         }
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.telemetry).is_some()
+    }
+
     fn enable_compressor_observation(&mut self) -> Option<CompressorObserver> {
         let telemetry = self
             .telemetry

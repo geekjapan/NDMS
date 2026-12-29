@@ -80,11 +80,32 @@ impl ArticulationSelection {
     }
 }
 
-#[derive(Default)]
+/// One CSS colour for each base of the track palette. An articulation without a colour of its
+/// own takes one of these, as in Nota `ArticulationColours.PaletteSlot`.
+pub type ArticulationPalette = [String; 9];
+
 pub(crate) struct State {
     pub(crate) selection: Option<ArticulationSelection>,
     stamp: Option<Stamp>,
     maps: BTreeMap<TrackId, Map>,
+    palette: ArticulationPalette,
+    repaint: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            stamp: None,
+            maps: BTreeMap::new(),
+            palette: [
+                "#7bc4ba", "#88abe1", "#be9fdf", "#ca9fb6", "#dcad88", "#b5bd80", "#80b3d8",
+                "#a3c09b", "#d49c92",
+            ]
+            .map(str::to_owned),
+            repaint: false,
+        }
+    }
 }
 
 struct Map {
@@ -112,11 +133,19 @@ impl PeerState {
 }
 
 impl State {
+    pub(crate) fn set_palette(&mut self, palette: ArticulationPalette) {
+        if self.palette != palette {
+            self.palette = palette;
+            self.repaint = true;
+        }
+    }
+
     pub(crate) fn refresh(&mut self, catalog: &Catalog, session: &ProjectSession) {
-        if self.stamp == Some(session.stamp()) {
+        if self.stamp == Some(session.stamp()) && !self.repaint {
             return;
         }
         self.stamp = Some(session.stamp());
+        self.repaint = false;
         self.maps = catalog
             .articulation_tracks()
             .filter_map(|(id, name)| {
@@ -156,16 +185,19 @@ impl State {
                         .and_then(|argb| u32::try_from(argb).ok())
                         .map_or_else(
                             || {
-                                // Nota ArticulationColours.PaletteSlot, base shades from the editor.
-                                const BASES: [&str; 9] = [
-                                    "#7bc4ba", "#88abe1", "#be9fdf", "#ca9fb6", "#dcad88",
-                                    "#b5bd80", "#80b3d8", "#a3c09b", "#d49c92",
-                                ];
-                                let index =
+                                let slot =
                                     item["sourceColorIndex"].as_i64().unwrap_or(i64::from(art));
-                                BASES[index.rem_euclid(BASES.len() as i64) as usize].to_owned()
+                                self.palette[slot.rem_euclid(self.palette.len() as i64) as usize]
+                                    .clone()
                             },
-                            |argb| format!("#{:06x}", argb & 0xff_ffff),
+                            |argb| {
+                                let [a, r, g, b] = argb.to_be_bytes();
+                                if a == u8::MAX {
+                                    format!("#{r:02x}{g:02x}{b:02x}")
+                                } else {
+                                    format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+                                }
+                            },
                         );
                     let default = map["defaultArticulationId"].as_u64() == Some(u64::from(art));
                     items.push(json!({"id":art,"name":name,"color":color,"default":default}));
@@ -348,7 +380,8 @@ fn phone_articulation_swatches_follow_source_index_then_id_across_reordering() {
         for (id, expected) in [
             (1, "#7bc4ba"),
             (2, "#be9fdf"),
-            (3, "#336699"),
+            // Nota MainWindow.Remote.cs 155-156 keeps the alpha of a colour of its own.
+            (3, "#33669980"),
             (7, "#d49c92"),
         ] {
             let item = row.iter().find(|item| item["id"] == id).unwrap();
@@ -357,4 +390,32 @@ fn phone_articulation_swatches_follow_source_index_then_id_across_reordering() {
         }
         items.reverse();
     }
+}
+
+/// Nota RemoteHub.Articulations.cs 66 asks the host for each colour, so a new theme reaches the
+/// swatches without an edit.
+#[test]
+fn phone_articulation_swatches_wear_the_hosts_palette() {
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"name":"Strings","articulationMap":{
+                "format":"nota-articulation-map","version":1,"defaultArticulationId":2,
+                "articulations":[{"id":2},{"id":3,"colorArgb":0x80336699u32},{"id":9}]
+            }}]
+        }))
+        .unwrap();
+    let session = ProjectSession::new(doc);
+    let catalog = Catalog::from_session(&session);
+    let track = session.track_id(0).unwrap();
+    let mut state = State::default();
+    state.refresh(&catalog, &session);
+    let light: ArticulationPalette = std::array::from_fn(|index| format!("#1000{index:02X}"));
+    state.set_palette(light);
+    state.refresh(&catalog, &session);
+    let colors: Vec<_> = state.maps[&track]
+        .items
+        .iter()
+        .map(|item| item["color"].as_str().unwrap())
+        .collect();
+    assert_eq!(colors, ["#100002", "#33669980", "#100000"]);
 }

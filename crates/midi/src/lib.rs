@@ -511,7 +511,7 @@ impl MidiTimeline {
                         note: note_index,
                     });
                 }
-                let nominal_end = tempo.playback_frame_at(clip.start + clip.length, sample_rate);
+                let nominal_end = tempo.beat_to_frame(clip.start + clip.length, sample_rate);
                 timeline.duration = timeline.duration.max(nominal_end);
                 let mut sink = clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX);
                 clip.schedule(

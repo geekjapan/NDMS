@@ -568,7 +568,7 @@ impl Modulation {
         effects: &mut Effects,
         tracks: &mut [TrackSource],
     ) -> usize {
-        let beat = tempo.playback_beat_at_sample(frame as f64, rate);
+        let beat = tempo.beat_at_sample(frame as f64, rate);
         let seconds = frame as f64 / rate;
         let (frames, tick, control_beat, control_sec, update_frames) = if self.program.has_links() {
             let span = self.timing.segment(limit, false, beat, seconds);

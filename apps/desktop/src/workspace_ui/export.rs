@@ -366,12 +366,10 @@ impl ExportForm {
 
 /// The frames of a beat range and the distance from the first one to the song position there.
 fn frame_range(tempo: &TempoMap, rate: u32, (start, end): (f64, f64)) -> (Range<u64>, f64) {
-    let mut tempo = tempo.clone();
-    tempo.prepare_playback();
-    let sample = tempo.playback_sample_at(start, f64::from(rate));
+    let sample = tempo.sample_at(start, f64::from(rate));
     let first = sample.round();
     // AudioExporter.FramesFor rounds the duration once, independently of the seek.
-    let seconds = |beat| tempo.playback_sample_at(beat, 1.0);
+    let seconds = |beat| tempo.sample_at(beat, 1.0);
     let frames = ((seconds(end) - seconds(start)) * f64::from(rate)).ceil() as u64;
     let start = first as u64;
     (start..start.saturating_add(frames), sample - first)

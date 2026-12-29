@@ -216,7 +216,6 @@ struct Delay {
 
 impl Delay {
     fn new(state: &DeviceState<'_>, spec: DspPrepareSpec) -> Result<Self, EffectError> {
-        state.reject_bytes()?;
         let params = normalized(state, DEFAULTS)?;
         let rate = spec.sample_rate;
         let need = (rate * 2.0) as usize + (rate * 0.12) as usize + 4;
@@ -329,11 +328,7 @@ impl Processor for Delay {
     }
 
     fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
-        let Some(previous) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
-            return false;
-        };
-        std::mem::swap(&mut self.meter, &mut previous.meter);
-        true
+        crate::swap_meter(self, previous, |effect| &mut effect.meter).is_some()
     }
 
     fn enable_scope_sampling(&mut self) {

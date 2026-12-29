@@ -78,8 +78,8 @@ impl ClipVolume {
     ) -> Self {
         Self {
             start_beat,
-            frames: tempo.playback_sample_at(start_beat, rate).ceil() as u64
-                ..tempo.playback_sample_at(start_beat + length, rate).ceil() as u64,
+            frames: tempo.sample_at(start_beat, rate).ceil() as u64
+                ..tempo.sample_at(start_beat + length, rate).ceil() as u64,
             curve,
         }
     }
@@ -96,7 +96,7 @@ impl ClipVolume {
             .saturating_sub(start)
             .min(output.len() as u64) as usize;
         for (offset, frame) in output[from..to].iter_mut().enumerate() {
-            let beat = tempo.playback_beat_at_sample((start + (from + offset) as u64) as f64, rate);
+            let beat = tempo.beat_at_sample((start + (from + offset) as u64) as f64, rate);
             let gain = self.curve.value_at(beat - self.start_beat).clamp(0.0, 1.0);
             frame[0] *= gain;
             frame[1] *= gain;
@@ -390,7 +390,7 @@ impl PlayedInstrument {
             return;
         }
         let clock = |frame| {
-            let beat = tempo.playback_beat_at_sample(frame as f64, rate);
+            let beat = tempo.beat_at_sample(frame as f64, rate);
             (beat, tempo.bpm_at(beat))
         };
         let mut cursor = 0;
@@ -726,7 +726,7 @@ impl MidiRender {
             .checked_sub(1)?;
         let (at, clock) = self.captured_clocks[index];
         let beat = if tempo.has_tempo_lane() {
-            tempo.playback_beat_at_sample(frame as f64, rate)
+            tempo.beat_at_sample(frame as f64, rate)
         } else {
             clock.beat + (frame - at) as f64 * clock.bpm / (60.0 * rate)
         };

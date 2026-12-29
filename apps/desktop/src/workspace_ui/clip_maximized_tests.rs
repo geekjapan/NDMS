@@ -314,8 +314,16 @@ fn f2008_session_clip_and_pattern_restore_the_split_from_menu_header_and_keyboar
 fn f2003_session_detaches_from_devices_without_editing_the_arrangement() {
     let mut h = Harness::session_clip();
     let first = h.frame(vec![]);
+    // MainWindow.Detail.cs:859 gives the editor the transport's tempo in either place.
+    let playhead = |h: &Harness| h.app.workspace.as_ref().unwrap().editor.playhead;
+    h.app.playback.beat = 1.25;
+    h.frame(vec![]);
+    assert_eq!(playhead(&h), 1.25);
     let devices = h.click(&first, "Devices");
     let floating = h.click(&devices, "Open detail in its own window");
+    h.app.playback.beat = 2.5;
+    h.frame(vec![]);
+    assert_eq!(playhead(&h), 2.5);
     assert!(node(&floating, "Dock clip editor").is_some());
     assert!(node(&floating, "Keys / Session only").is_some());
     assert!(node(&floating, "Open clips").is_none());

@@ -1312,9 +1312,8 @@ fn fractional_song_position_drives_mixer_automation_across_tempo_and_block_chang
         ]);
     });
     // Nota reads every song position from its table (Transport.h 90-91, TempoMap.h 111-130).
-    let mut tempo = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
-    tempo.prepare_playback();
-    let change = tempo.playback_sample_at(1.0, RATE);
+    let tempo = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
+    let change = tempo.sample_at(1.0, RATE);
     let start = change.round() as u64 - 67;
     for phase in [0.375, -0.375] {
         for chunk in [1, 31, 64, 512] {
@@ -1326,7 +1325,7 @@ fn fractional_song_position_drives_mixer_automation_across_tempo_and_block_chang
                 renderer.process_offline(block).unwrap();
                 count += block.len();
                 let last = (start + count as u64 - 1) as f64 + phase;
-                let pan = -tempo.playback_beat_at_sample(last, RATE) / 4.;
+                let pan = -tempo.beat_at_sample(last, RATE) / 4.;
                 assert!((f64::from(renderer.master_controls()[0]) - pan).abs() < 1e-7);
             }
         }

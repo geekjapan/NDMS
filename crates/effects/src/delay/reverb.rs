@@ -51,7 +51,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let params = normalized(state, DEFAULTS)?;
     let rate = spec.sample_rate;
     let scale = rate / 44100.0;
@@ -299,6 +298,10 @@ impl Processor for Reverb {
             header: 11,
             lengths: &LENGTHS,
         })
+    }
+
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.meter).is_some()
     }
 
     fn enable_scope_sampling(&mut self) {

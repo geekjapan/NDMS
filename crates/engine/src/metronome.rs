@@ -343,7 +343,7 @@ impl Metronome {
             let beat = if let Some(point) = point.filter(|_| !tempo.has_tempo_lane()) {
                 point.beat + (offset - point.offset) as f64 * point.bpm / (60.0 * self.rate)
             } else {
-                tempo.playback_beat_at_sample(frame.saturating_add(offset as u64) as f64, self.rate)
+                tempo.beat_at_sample(frame.saturating_add(offset as u64) as f64, self.rate)
             };
             let meter = point.map_or(session_meter, |point| point.meter);
             let (bar, local, accent) = self.pulse(beat, meter);

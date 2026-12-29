@@ -15,7 +15,6 @@ pub(crate) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let rate = spec.sample_rate;
     match id {
         "beat-repeat" => beat_repeat::prepare(state, rate),

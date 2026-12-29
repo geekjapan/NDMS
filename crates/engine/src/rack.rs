@@ -356,21 +356,6 @@ impl TrackInstrument {
         }
     }
 
-    pub(crate) fn supports_lfo_preview(&self) -> bool {
-        matches!(self, Self::Leaf(instrument) if instrument.supports_lfo_preview())
-    }
-
-    pub(crate) fn lfo_playback(
-        &self,
-        part: usize,
-        lfo: usize,
-    ) -> Option<ndms_instruments::LfoPlayback> {
-        match self {
-            Self::Leaf(instrument) => instrument.lfo_playback(part, lfo),
-            _ => None,
-        }
-    }
-
     pub(crate) fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
         match self {
             Self::Leaf(instrument) => instrument.sample_playheads(),
@@ -1044,7 +1029,7 @@ impl TrackMidi {
                     }
                     clock.session(start + point.offset as u64, point)
                 });
-                let beat = clock.playback_beat(frame);
+                let beat = clock.beat(frame);
                 let call = clock.call(segment, frame, 1);
                 span = span.min(call.left(frame));
                 let rolling = !matches!(sampling, Sampling::Stopped);

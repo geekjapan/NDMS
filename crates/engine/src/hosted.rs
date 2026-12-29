@@ -548,7 +548,7 @@ pub(crate) struct HostedClock {
 impl HostedClock {
     fn prepare(document: &ProjectDocument, rate: f64) -> Result<Self, RenderError> {
         let manifest = document.manifest();
-        let tempo = crate::prepare::playback_tempo(manifest)?;
+        let tempo = TempoMap::from_manifest(manifest)?;
         let loop_region =
             crate::prepare::loop_window(&manifest["transport"], &tempo, rate)?.map(|window| {
                 ndms_plugins::PluginLoop {
@@ -589,13 +589,13 @@ impl HostedClock {
         let frame = if playing { frame } else { stopped };
         let beat = self
             .tempo
-            .playback_beat_at_sample(frame as f64 + self.phase(), self.rate);
+            .beat_at_sample(frame as f64 + self.phase(), self.rate);
         let meter = self.meter.at_beat(beat + 1e-10).marker;
         let sample_position = i64::try_from(frame).unwrap_or(i64::MAX);
         ndms_plugins::PluginTransport {
             sample_position,
             beat_position: beat,
-            tempo: self.tempo.bpm_at(beat),
+            tempo: self.tempo.clock_bpm(beat),
             numerator: meter.numerator,
             denominator: meter.denominator,
             playing,

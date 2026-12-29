@@ -7,7 +7,7 @@ use ndms_session::session_scenes::fixed_take_beats;
 use serde_json::{Value, json};
 
 use super::{MAX_LANES, MidiLane, NotaResult, Take, drain_queued, lane, record_bus, setup_take};
-use crate::{session, state::Engine, track_io, transport::clock};
+use crate::{session, state::Engine, track_io};
 
 #[derive(Clone, Copy)]
 pub(crate) struct SlotTake {
@@ -294,7 +294,8 @@ fn activate(
             .map_err(|_| NotaResult::InvalidArg)?;
             if !immediate {
                 next.start_frame = frame;
-                next.start_beat = engine.beat_at_seconds(frame as f64 / engine.sample_rate());
+                let beat = engine.beat_at_seconds(frame as f64 / engine.sample_rate());
+                next.start_beat = super::launch_beat(engine, index, beat);
             }
         }
     } else if !engine.playing() {
@@ -672,8 +673,8 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
         return Ok(false);
     }
     if let Some(audio) = take.audio.iter().find(|lane| lane.track == slot.track) {
-        let maximum = ((clock::seconds_at(&take.tempo, slot.start_beat + length)
-            - clock::seconds_at(&take.tempo, slot.start_beat))
+        let maximum = ((take.tempo.seconds_at(slot.start_beat + length)
+            - take.tempo.seconds_at(slot.start_beat))
             * f64::from(take.rate))
         .round() as usize;
         let captured = audio
