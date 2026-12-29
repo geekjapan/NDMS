@@ -1432,9 +1432,18 @@ impl Renderer {
         child: Option<(usize, usize)>,
         parameter: u32,
     ) -> Option<f32> {
-        self.modulation
-            .as_ref()?
-            .audio_parameter(insert, child, parameter)
+        let output = match (insert.node, insert.slot, child) {
+            (NodeId::Track(track), None, Some((chain, slot))) => self
+                .tracks
+                .get(track)?
+                .rack_cv_output(None, chain, slot, parameter),
+            _ => self.effects.cv_output(insert, child, parameter),
+        };
+        output.or_else(|| {
+            self.modulation
+                .as_ref()?
+                .audio_parameter(insert, child, parameter)
+        })
     }
 
     pub fn cv_instrument_audio_parameter(
@@ -1445,9 +1454,14 @@ impl Renderer {
         slot: usize,
         parameter: u32,
     ) -> Option<f32> {
-        self.modulation
-            .as_ref()?
-            .instrument_audio_parameter(track, outer, chain, slot, parameter)
+        self.tracks
+            .get(track)?
+            .rack_cv_output(Some(outer), chain, slot, parameter)
+            .or_else(|| {
+                self.modulation
+                    .as_ref()?
+                    .instrument_audio_parameter(track, outer, chain, slot, parameter)
+            })
     }
 
     pub fn modulator_value(&self, node: NodeId, id: i32) -> Option<f32> {

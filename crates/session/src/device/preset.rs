@@ -167,13 +167,18 @@ fn controls(kind: DeviceKind, builtin: i32) -> Option<Vec<Control>> {
             }
             ndms_effects::builtin_parameters(builtin)?
                 .iter()
-                .map(|control| Control {
-                    name: control.name.into(),
-                    minimum: control.minimum,
-                    maximum: control.maximum,
-                    default: control.default,
-                    editable: control.flags & VIEW_FLAGS == 0,
-                    compare: control.flags & (VIEW_FLAGS | ParameterInfo::DISPLAY_STATE) == 0,
+                .enumerate()
+                .map(|(index, control)| {
+                    let editable = control.flags & VIEW_FLAGS == 0
+                        && ndms_effects::CvOutput::from_parameter(builtin, index).is_none();
+                    Control {
+                        name: control.name.into(),
+                        minimum: control.minimum,
+                        maximum: control.maximum,
+                        default: control.default,
+                        editable,
+                        compare: editable && control.flags & ParameterInfo::DISPLAY_STATE == 0,
+                    }
                 })
                 .collect()
         }

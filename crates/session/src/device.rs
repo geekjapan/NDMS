@@ -899,6 +899,9 @@ pub(crate) fn parameter_range_for_code(
     let (min, max) = match kind {
         DeviceKind::Audio => {
             let kind = u32::try_from(code).map_err(|_| missing())?;
+            if ndms_effects::CvOutput::from_parameter(kind, index).is_some() {
+                return Err(SessionError::InvalidEdit("CV output is read-only"));
+            }
             let parameter = ndms_effects::builtin_parameters(kind)
                 .and_then(|params| params.get(index))
                 .ok_or_else(missing)?;

@@ -13,7 +13,8 @@ const TELEMETRY: usize = 24;
 const HISTORY: usize = 128;
 const PATTERN_SCOPE: usize = TELEMETRY + 3 * HISTORY;
 const PUBLIC_SCOPE: usize = PATTERN_SCOPE + 8;
-const STEP_ONE: usize = 28;
+pub(crate) const PATTERN_OUT: usize = 27;
+const STEP_ONE: usize = PATTERN_OUT + 1;
 const VIEW: usize = STEP_ONE + 32;
 const DEFAULTS: [f32; VIEW + 1] = [
     0.457, 0.125, 0.175, 0.588, 0.63, 0.0, 0.5, 0.0, 0.301, 0.548, 0.0, 0.5, 0.0, 1.0, 0.0, 1.0,
@@ -56,7 +57,8 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     rate: f64,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    let params = parameters(state, DEFAULTS)?;
+    let mut params = parameters(state, DEFAULTS)?;
+    params[PATTERN_OUT] = DEFAULTS[PATTERN_OUT];
     let mut delay = Vec::new();
     let delay_len = (rate * 0.006).round() as usize + 2;
     delay
@@ -88,7 +90,9 @@ pub(crate) fn supports_authored_parameter(
 }
 
 fn supports_parameter(index: usize, pattern_retrigger: f32) -> bool {
-    index < DEFAULTS.len() && !matches!(index, 24 | 27) && (index != 16 || pattern_retrigger < 0.5)
+    index < DEFAULTS.len()
+        && !matches!(index, 24 | PATTERN_OUT)
+        && (index != 16 || pattern_retrigger < 0.5)
 }
 
 struct Shutter {
@@ -698,6 +702,11 @@ impl Processor for Shutter {
                 );
             }
         }
+        self.params[PATTERN_OUT] = if pattern {
+            1.0 - depth * (1.0 - self.pattern.value)
+        } else {
+            1.0
+        };
         if let Some(meter) = &mut self.meter {
             let end = context.start_frame.saturating_add(frames.len() as u64);
             meter.update_openings(end, bar * spb);
@@ -790,11 +799,7 @@ impl Processor for Shutter {
         let target = steps(p[16], 2);
         let count = [8, 16, 32][steps(p[22], 2)];
         let phase = self.pattern.phase as f32;
-        let value = if target == 0 {
-            1.0
-        } else {
-            1.0 - p[18] * (1.0 - self.pattern.value)
-        };
+        let value = p[PATTERN_OUT];
         let (step, _) = pattern_cell(phase * count as f32, count, p[21] * 0.375);
         output[PATTERN_SCOPE..PUBLIC_SCOPE].copy_from_slice(&[
             phase,
@@ -826,6 +831,7 @@ impl Processor for Shutter {
         self.gate = Gate::default();
         self.filter_state = [[0.0; 2]; 2];
         self.pattern = Pattern::default();
+        self.params[PATTERN_OUT] = DEFAULTS[PATTERN_OUT];
         self.midi_trigger = false;
     }
 
@@ -854,6 +860,10 @@ impl Processor for Shutter {
             return Some(STEP_ONE as u32 + step - 1);
         }
         parameter_index(&NAMES, key)
+    }
+
+    fn cv_output(&self, index: u32) -> Option<f32> {
+        (index as usize == PATTERN_OUT).then_some(self.params[PATTERN_OUT])
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
