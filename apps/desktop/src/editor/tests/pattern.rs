@@ -547,6 +547,31 @@ fn pattern_unsolo_recognizes_a_repainted_muted_hit_at_the_same_pitch_and_beat() 
     );
 }
 
+/// Pinned Nota moves a solo's remembered mutes with the row (PatternView.cs:320-322).
+#[test]
+fn pattern_repitching_a_row_during_a_solo_keeps_its_earlier_mute() {
+    let mut editor = PatternUi::new();
+    for (text, row) in [("01", "D4"), ("M", "C4"), ("S", "E4")] {
+        let position = editor.text(text, Some(row));
+        let edits = editor.click(position, Modifiers::NONE);
+        editor.apply(&edits);
+    }
+    let row = editor.text("C4", None);
+    editor.row_menu(row);
+    let up = editor.text("Octave up", None);
+    let edits = editor.click(up, Modifiers::NONE);
+    editor.apply(&edits);
+    assert_eq!(editor.notes()[0]["pitch"], 72);
+    let solo = editor.text("S", Some("E4"));
+    let edits = editor.click(solo, Modifiers::NONE);
+    editor.apply(&edits);
+    let muted: Vec<_> = array(editor.notes())
+        .iter()
+        .map(|note| note["muted"] == true)
+        .collect();
+    assert_eq!(muted, [true, true, false, false]);
+}
+
 #[test]
 fn pattern_solo_can_unmute_the_only_row_with_notes() {
     let mut editor = PatternUi::new();
