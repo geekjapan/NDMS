@@ -466,8 +466,8 @@ fn stored(bytes: Option<&[u8]>) -> Result<Option<StoredIr<'_>>, EffectError> {
     }))
 }
 
-/// Rack editors have the stored state but no live effect observer. Read the
-/// source envelope on the control thread without materializing the full IR.
+/// When the live observer is unavailable, read the stored source envelope
+/// on the control thread without materializing the full IR.
 pub struct ChamberIrPreview {
     pub name: String,
     pub seconds: f64,

@@ -203,3 +203,74 @@ fn rack_chamber_nested_drum_keeps_bypass_and_short_parameter_list_defaults() {
     song.undo(song.stamp()).unwrap();
     assert_eq!(song.rack_state(rack).unwrap(), original);
 }
+
+#[test]
+fn rack_chamber_uses_extra_peaks_only_for_the_ir_and_preserves_them_through_staging() {
+    for quad in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut initial = RackState::empty(RackKind::Audio);
+        initial.chains.push(Chain {
+            effects: vec![chamber()],
+            ..Chain::default()
+        });
+        let mut song = project(tmp.path(), &initial);
+        let track = song.track_id(0).unwrap();
+        let rack = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let ir = PreparedAudio::stage_chamber_ir(
+            Arc::new(pulse(128, [0.5, -0.25])),
+            if quad { 4 } else { 2 },
+            quad.then(|| Arc::new(pulse(1024, [0.75, -1.]))),
+        )
+        .unwrap();
+        assert!(ir.clone().with_chamber_peaks(vec![1.; 4095]).is_err());
+        assert!(ir.clone().with_chamber_peaks(vec![f32::NAN; 4096]).is_err());
+        let mut peaks = vec![0.; 4096];
+        peaks[64] = 1.;
+        let ir = ir.with_chamber_peaks(peaks).unwrap();
+        assert!(ir.streamed().is_err());
+        assert!(
+            song.document()
+                .with_prepared_audio_asset(ir.clone())
+                .is_err()
+        );
+        let stamp = song.stamp();
+        let other = PreparedSampleTarget::NewTrack {
+            kind: ndms_session::SampleInstrumentKind::Sampler,
+            name: "Other".into(),
+        };
+        assert!(matches!(
+            song.assign_prepared_sample(stamp, other, ir.clone(), 60, "Sample 1"),
+            Err(ndms_session::SessionError::InvalidEdit(
+                "multichannel audio requires a Chamber device"
+            ))
+        ));
+        assert_eq!(song.stamp(), stamp);
+        let destination = PreparedSampleTarget::RackChamber {
+            rack,
+            outer_chain: None,
+            chain: 0,
+            slot: 0,
+        };
+        let (after, _) = song
+            .assign_prepared_sample(stamp, destination, ir, 60, "Sample 1")
+            .unwrap();
+        let loaded = song.rack_state(rack).unwrap();
+        let state = loaded.chains[0].effects[0].payload.bytes().unwrap();
+        let preview = ndms_effects::ChamberIrPreview::from_state(state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.channels, if quad { 4 } else { 2 });
+        assert_eq!(preview.seconds, 4040. / 48000.);
+        let pcm = render(song.document());
+        // Chamber.cpp:569–598. The channel that triggered the trim is never convolved.
+        assert!(pcm[2048 + 8].iter().all(|s| s.abs() < 1e-5));
+        assert!(pcm[2048 + 72][0] > 0.001);
+        let saved = tmp.path().join("project.nota");
+        ndms_storage::save_as(song.document(), &saved).unwrap();
+        let undone = song.undo(after).unwrap();
+        assert_eq!(song.rack_state(rack).unwrap(), initial);
+        song.redo(undone).unwrap();
+        assert_eq!(render(song.document()), pcm);
+        assert_eq!(render(&ProjectDocument::open(&saved).unwrap()), pcm);
+    }
+}
