@@ -279,11 +279,8 @@ mod hosted {
         };
         let info = unit.info().clone();
         #[cfg(target_os = "macos")]
-        let supports_au_workgroup = objc2::available!(macos = 11.0)
-            && matches!(
-                info.descriptor.id,
-                PluginId::AppleLowPass | PluginId::AuInstrument { .. }
-            );
+        let supports_au_workgroup =
+            objc2::available!(macos = 11.0) && info.descriptor.id.audio_unit_codes().is_some();
         #[cfg(not(target_os = "macos"))]
         let supports_au_workgroup = false;
         wire::write(

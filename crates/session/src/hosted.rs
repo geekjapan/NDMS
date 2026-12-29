@@ -28,7 +28,7 @@ pub(crate) fn insert_instrument(
     plugin: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
-    if plugin.binary_format().is_none() {
+    if !plugin.supports_role(true) {
         return Err(SessionError::InvalidEdit(
             "hosted instruments require a binary plugin",
         ));
@@ -44,12 +44,9 @@ pub(crate) fn insert_instrument(
 fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
     match kind {
         DeviceKind::Audio => {
-            node["builtinKind"].as_i64() == Some(-1)
-                && !matches!(plugin, PluginId::AuInstrument { .. })
+            node["builtinKind"].as_i64() == Some(-1) && plugin.supports_role(false)
         }
-        DeviceKind::Instrument => {
-            node["kind"].as_i64() == Some(-1) && plugin.binary_format().is_some()
-        }
+        DeviceKind::Instrument => node["kind"].as_i64() == Some(-1) && plugin.supports_role(true),
         DeviceKind::Midi => false,
     }
 }
@@ -116,7 +113,7 @@ pub(crate) fn insert(
     plugin_id: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
-    if matches!(plugin_id, PluginId::AuInstrument { .. }) {
+    if !plugin_id.supports_role(false) {
         return Err(SessionError::InvalidEdit(
             "AU instruments require an instrument slot",
         ));
@@ -164,10 +161,8 @@ pub fn read_hosted_plugin_state(
 
 pub(crate) fn validate_state(plugin: PluginId, bytes: &[u8]) -> Result<(), SessionError> {
     if bytes.len() > 32 * 1024
-        || (matches!(
-            plugin,
-            PluginId::AppleLowPass | PluginId::AuInstrument { .. }
-        ) && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
+        || (plugin.audio_unit_codes().is_some()
+            && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
     {
         return Err(PluginError::InvalidState.into());
     }

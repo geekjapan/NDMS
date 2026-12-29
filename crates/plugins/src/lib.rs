@@ -157,11 +157,20 @@ impl FromStr for BinaryFormat {
     }
 }
 
+/// Parsed AUv2 effect codes. The stock Low Pass has a separate, non-binary identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AuEffectId {
+    kind: [u8; 4],
+    subtype: [u8; 4],
+    manufacturer: [u8; 4],
+}
+
 /// Stable component identity. A binary identity alone never authorizes loading a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum PluginId {
     AppleLowPass,
+    AuEffect(AuEffectId),
     AuInstrument {
         subtype: [u8; 4],
         manufacturer: [u8; 4],
@@ -171,6 +180,28 @@ pub enum PluginId {
 }
 
 impl PluginId {
+    /// Core Audio component type, subtype and manufacturer in FourCC byte order.
+    pub fn audio_unit_codes(self) -> Option<[[u8; 4]; 3]> {
+        match self {
+            Self::AppleLowPass => Some([*b"aufx", *b"lpas", *b"appl"]),
+            Self::AuEffect(id) => Some([id.kind, id.subtype, id.manufacturer]),
+            Self::AuInstrument {
+                subtype,
+                manufacturer,
+            } => Some([*b"aumu", subtype, manufacturer]),
+            Self::Vst2(_) | Self::Vst3(_) => None,
+        }
+    }
+
+    /// AU types fix the slot. VST roles come from the scanned descriptor.
+    pub fn supports_role(self, instrument: bool) -> bool {
+        match self {
+            Self::AppleLowPass | Self::AuEffect(_) => !instrument,
+            Self::AuInstrument { .. } => instrument,
+            Self::Vst2(_) | Self::Vst3(_) => true,
+        }
+    }
+
     /// Stable parameter id written for this backend's hosted automation.
     pub fn automation_parameter_id(self, id: u32) -> String {
         match self {
@@ -191,7 +222,7 @@ impl PluginId {
     pub fn binary_format(self) -> Option<BinaryFormat> {
         match self {
             Self::AppleLowPass => None,
-            Self::AuInstrument { .. } => Some(BinaryFormat::Au),
+            Self::AuEffect(_) | Self::AuInstrument { .. } => Some(BinaryFormat::Au),
             Self::Vst2(_) => Some(BinaryFormat::Vst2),
             Self::Vst3(_) => Some(BinaryFormat::Vst3),
         }
@@ -201,16 +232,16 @@ impl PluginId {
 impl fmt::Display for PluginId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AppleLowPass => formatter.write_str("au:aufx:lpas:appl"),
-            Self::AuInstrument {
-                subtype,
-                manufacturer,
-            } => write!(
-                formatter,
-                "au:aumu:{}:{}",
-                String::from_utf8_lossy(subtype),
-                String::from_utf8_lossy(manufacturer)
-            ),
+            Self::AppleLowPass | Self::AuEffect(_) | Self::AuInstrument { .. } => {
+                let [kind, subtype, manufacturer] = self.audio_unit_codes().ok_or(fmt::Error)?;
+                write!(
+                    formatter,
+                    "au:{}:{}:{}",
+                    String::from_utf8_lossy(&kind),
+                    String::from_utf8_lossy(&subtype),
+                    String::from_utf8_lossy(&manufacturer)
+                )
+            }
             Self::Vst2(id) => write!(formatter, "vst2:{id:08x}"),
             Self::Vst3(id) => {
                 formatter.write_str("vst3:")?;
@@ -231,7 +262,8 @@ impl FromStr for PluginId {
             return Ok(Self::AppleLowPass);
         }
         let unsupported = || PluginError::UnsupportedId(value.to_owned());
-        if let Some(id) = value.strip_prefix("au:aumu:") {
+        if let Some(id) = value.strip_prefix("au:") {
+            let (kind, id) = id.split_once(':').ok_or_else(unsupported)?;
             let (subtype, manufacturer) = id.split_once(':').ok_or_else(unsupported)?;
             let fourcc = |value: &str| {
                 let value: [u8; 4] = value.as_bytes().try_into().map_err(|_| unsupported())?;
@@ -243,10 +275,20 @@ impl FromStr for PluginId {
                 }
                 Ok(value)
             };
-            return Ok(Self::AuInstrument {
-                subtype: fourcc(subtype)?,
-                manufacturer: fourcc(manufacturer)?,
-            });
+            let subtype = fourcc(subtype)?;
+            let manufacturer = fourcc(manufacturer)?;
+            return match kind {
+                "aumu" => Ok(Self::AuInstrument {
+                    subtype,
+                    manufacturer,
+                }),
+                "aufx" | "aumf" => Ok(Self::AuEffect(AuEffectId {
+                    kind: fourcc(kind)?,
+                    subtype,
+                    manufacturer,
+                })),
+                _ => Err(unsupported()),
+            };
         }
         let (format, hex) = value.split_once(':').ok_or_else(unsupported)?;
         if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {

@@ -77,7 +77,7 @@ pub(super) fn apply(
         }
         RackEdit::AddHostedInstrumentChain { plugin_id } => {
             if !matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
-                || plugin_id.binary_format().is_none()
+                || !plugin_id.supports_role(true)
             {
                 return Err(SessionError::InvalidEdit(
                     "expected a rack and a binary instrument",

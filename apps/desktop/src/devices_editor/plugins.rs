@@ -1332,6 +1332,9 @@ pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
     {
         return None;
     }
+    if !plugin.supports_role(card.stage == DeviceKind::Instrument) {
+        return None;
+    }
     match card.stage {
         DeviceKind::Audio if card.value["builtinKind"].as_i64() == Some(-1) => Some(plugin),
         DeviceKind::Instrument

@@ -62,7 +62,7 @@ pub(super) fn info(
         .filter(|vendor| !vendor.trim().is_empty())
         .unwrap_or("Unknown vendor");
     let format = match plugin {
-        PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AU",
+        PluginId::AppleLowPass | PluginId::AuEffect(_) | PluginId::AuInstrument { .. } => "AU",
         PluginId::Vst2(_) => "VST2",
         PluginId::Vst3(_) => "VST3",
     };

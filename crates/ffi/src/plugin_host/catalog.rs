@@ -252,7 +252,9 @@ impl Entry {
     fn scanned(descriptor: ndms_plugins::PluginDescriptor, binary: Option<&Path>) -> Self {
         use ndms_plugins::PluginId;
         let format = match descriptor.id {
-            PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AudioUnit",
+            PluginId::AppleLowPass | PluginId::AuEffect(_) | PluginId::AuInstrument { .. } => {
+                "AudioUnit"
+            }
             PluginId::Vst2(_) => "VST2",
             PluginId::Vst3(_) => "VST3",
         };
@@ -478,6 +480,7 @@ pub(super) fn remember_verified_binary(
     descriptor: &ndms_plugins::PluginDescriptor,
 ) -> Result<(), NotaResult> {
     let format = match descriptor.id {
+        ndms_plugins::PluginId::AuEffect(_) if !descriptor.instrument => "AudioUnit",
         ndms_plugins::PluginId::Vst2(_) => "VST2",
         ndms_plugins::PluginId::Vst3(_) => "VST3",
         _ => return Err(NotaResult::InvalidArg),
