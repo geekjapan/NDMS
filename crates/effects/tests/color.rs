@@ -949,3 +949,44 @@ fn midi_key_scope_reports_the_raw_held_mask_during_silence_and_after_reset() {
     render_key(&mut color, &mut unrouted, &[(FRAMES, None)], BLOCK);
     assert!(peak_difference(&routed[4096..], &unrouted[4096..]) > 0.01);
 }
+
+#[test]
+fn vintage_wear_restart_wins_over_a_seek_without_flushing_delayed_audio() {
+    let mut effect = prepare(8, &[(5, 0.0), (6, 0.0), (7, 0.0)], 48_000, 128);
+    let observer = effect.enable_observation().unwrap();
+    let context = |start_frame| ProcessContext {
+        start_frame,
+        beat: start_frame as f64 / 24_000.0,
+        bpm: 120.0,
+        playing: true,
+        beats_per_bar: 4.0,
+        sidechain: None,
+    };
+    let mut block = [[0.0; 2]; 128];
+    block[0] = [0.5; 2];
+    effect.process(&mut block, context(0));
+    assert!(!effect.device_action(1, 0, 0.0));
+    assert!(!effect.device_action(0, 1, 0.0));
+    assert!(!effect.device_action(0, 0, 1.0));
+    HEAP_OPERATIONS.with(|counter| counter.set(Some(0)));
+    assert!(effect.device_action(0, 0, 0.0));
+    block.fill([0.0; 2]);
+    effect.process(&mut block, context(24_000));
+    assert_eq!(
+        HEAP_OPERATIONS.with(|counter| counter.replace(None)),
+        Some(0)
+    );
+
+    let mut scope = [0.0; 32];
+    assert_eq!(observer.read_scope(&mut scope), scope.len());
+    let increment = 128.0 * scope[6] / 48_000.0;
+    assert!((scope[27] - increment).abs() < 1e-6);
+    block.fill([0.0; 2]);
+    effect.process(&mut block, context(24_128));
+    assert!(block.iter().flatten().any(|s| s.abs() > 0.01));
+    observer.read_scope(&mut scope);
+    assert!((scope[27] - 2.0 * increment).abs() < 1e-6);
+    effect.process(&mut block, context(48_000));
+    observer.read_scope(&mut scope);
+    assert!((scope[27] - (scope[6] + increment).fract()).abs() < 1e-6);
+}

@@ -144,3 +144,31 @@ fn vintage_output_compares_even_and_odd_power_and_names_the_loudest_harmonic() {
     let unavailable = narrow(8, &scope, 2, show);
     assert!(editor::find_text_position(&unavailable.shapes, "clean").is_none());
 }
+
+#[test]
+fn vintage_wear_reset_only_targets_the_live_processor() {
+    use super::super::{Request, tests::frame_with_request};
+    let ctx = editor::test_context();
+    let song = session(8);
+    let initial = frame(&ctx, &song, vec![]).0;
+    select(&ctx, &song, &initial, "Wear");
+    let stopped = frame(&ctx, &song, vec![]).0;
+    assert!(editor::find_text_position(&stopped.shapes, "Reset wear").is_none());
+    let mut effect =
+        ndms_effects::Effect::prepare(&serde_json::json!({"builtinKind":8}), 48_000, 128).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let current =
+        |events| frame_with_request(&ctx, &song, events, 330.0, Some((48_000.0, &observer)));
+    let pos = editor::text_position(&current(vec![]).0.shapes, "Reset wear");
+    let (_, edits, request) = current(vec![
+        Event::PointerMoved(pos),
+        button(pos, true),
+        button(pos, false),
+    ]);
+    assert!(edits.is_empty());
+    let Some(Request::DeviceAction(action)) = request else {
+        panic!("missing live wear reset")
+    };
+    assert!(ndms_effects::accepts_live_action(8, action));
+    assert!(effect.device_action(action.id, action.index, action.value));
+}

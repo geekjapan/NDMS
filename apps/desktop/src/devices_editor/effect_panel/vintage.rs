@@ -181,7 +181,7 @@ impl WearView {
     }
 }
 
-fn selected_wear(ui: &mut Ui) -> WearView {
+fn selected_wear(ui: &mut Ui, panel: &mut Panel<'_>) -> WearView {
     let id = ui.id().with("wear-source");
     let mut selected = ui
         .data(|data| data.get_temp::<WearView>(id))
@@ -194,13 +194,22 @@ fn selected_wear(ui: &mut Ui) -> WearView {
         ] {
             ui.selectable_value(&mut selected, view, label);
         }
+        if panel.observer.is_some()
+            && panel.card.value["bypassed"] != true
+            && ui
+                .button("Reset wear")
+                .on_hover_text("Restart wow, flutter and crackle")
+                .clicked()
+        {
+            panel.device_action(0, 0, 0.0);
+        }
     });
     ui.data_mut(|data| data.insert_temp(id, selected));
     selected
 }
 
 fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let view = selected_wear(ui);
+    let view = selected_wear(ui, panel);
     let (depth, rate, name) = view.parameters();
     let graph_label = match view {
         WearView::Wow => "Drag ↔ wow rate · ↕ wow depth · double-click to reset",
