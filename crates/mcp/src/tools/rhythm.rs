@@ -163,10 +163,9 @@ fn pattern_text(row: &[RhythmStep; 16]) -> String {
 }
 
 fn sample_name(instrument: &Value, voice: usize) -> Option<&str> {
-    items(&instrument["voiceSamples"])
-        .iter()
-        .find(|sample| sample["voice"] == voice)
-        .and_then(|sample| sample["sample"].as_str())
+    let rows = items(&instrument["voiceSamples"]);
+    ndms_instruments::rhythm_voice_row(rows, voice)
+        .and_then(|row| rows[row]["sample"].as_str())
         .and_then(|reference| reference.rsplit(['/', '\\']).next())
         .filter(|name| !name.is_empty() && !name.contains(char::is_control))
 }

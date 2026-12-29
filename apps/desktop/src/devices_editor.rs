@@ -2118,7 +2118,14 @@ impl DeviceEditor {
                             },
                             &params,
                             commands,
-                            live.map_or(&[][..], |(scope, _, _)| scope),
+                            mosaic::Live {
+                                scope: observed,
+                                loaded: self
+                                    .device_meters
+                                    .as_ref()
+                                    .and_then(|m| m.instrument_reader(chain.session, chain.track))
+                                    .and_then(|(index, reader)| reader.mosaic(index)),
+                            },
                         ),
                         Some(18) => twin::show(
                             ui,

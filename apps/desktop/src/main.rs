@@ -1779,10 +1779,7 @@ impl Desktop {
                 let title = files::title(&path);
                 let mut message = format!("Saved {title}");
                 for warning in workspace.session.document().warnings() {
-                    if warning
-                        .split_once(": ")
-                        .is_some_and(|(_, detail)| detail.starts_with("missing plug-in ID."))
-                    {
+                    if warning.contains(": missing plug-in ID.") {
                         message.push_str(" · ");
                         message.push_str(warning);
                     }

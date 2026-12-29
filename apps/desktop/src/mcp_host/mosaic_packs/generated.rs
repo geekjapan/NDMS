@@ -220,7 +220,12 @@ mod tests {
         let assets =
             super::super::library::prepare_audio(Some(&destination.samples), &plan, || false)
                 .unwrap();
-        assert_eq!(assets[0].audio().frames, presets[0].samples[0].audio.frames);
+        assert_eq!(
+            ndms_media::Audio::read(assets[0].as_ref().unwrap().path())
+                .unwrap()
+                .frames,
+            presets[0].samples[0].audio.frames
+        );
     }
 
     #[test]
@@ -242,7 +247,12 @@ mod tests {
             let files =
                 super::super::library::prepare_audio(Some(&destination.samples), &plan, || false)
                     .unwrap();
-            assert_eq!(files[0].audio().frames, presets[0].samples[0].audio.frames);
+            assert_eq!(
+                ndms_media::Audio::read(files[0].as_ref().unwrap().path())
+                    .unwrap()
+                    .frames,
+                presets[0].samples[0].audio.frames
+            );
         }
     }
 

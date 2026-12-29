@@ -6,10 +6,10 @@ use std::ops::Range;
 
 use ndms_instruments::{
     Instrument, MOSAIC_SAMPLE_PREFIX, MosaicLayout, MosaicZoneLayout, MosaicZoneSample,
-    REGISTRATIONS, mosaic_zone_layout, read_mosaic_zone_sample, with_mosaic_program,
-    with_parameter_value,
+    REGISTRATIONS, mosaic_program_lines, mosaic_zone_layout, read_mosaic_zone_sample,
+    with_mosaic_program, with_parameter_value,
 };
-use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_project::{PreparedAudio, ProjectDocument, ProjectError, StagedWav};
 use ndms_racks::{Payload, RackKind, RackState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,8 +27,90 @@ pub use preset_load::{PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram};
 
 pub(crate) const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
 const MAX_PROGRAM_FILES: usize = 4096;
+
+/// One sample of a Mosaic import, decoded in memory or kept only as a private WAV file.
+#[derive(Clone, Debug)]
+pub enum MosaicSample {
+    Resident(PreparedAudio),
+    File(StagedWav),
+}
+
+impl From<PreparedAudio> for MosaicSample {
+    fn from(asset: PreparedAudio) -> Self {
+        Self::Resident(asset)
+    }
+}
+
+impl From<StagedWav> for MosaicSample {
+    fn from(asset: StagedWav) -> Self {
+        Self::File(asset)
+    }
+}
+
+impl MosaicSample {
+    fn reference(&self) -> Result<&str, SessionError> {
+        match self {
+            Self::Resident(asset) => asset.path(),
+            Self::File(asset) => asset.path(),
+        }
+        .to_str()
+        .ok_or(SessionError::InvalidEdit(
+            "prepared sample has non-UTF-8 reference",
+        ))
+    }
+
+    fn frames(&self) -> usize {
+        match self {
+            Self::Resident(asset) => asset.audio().frames.len(),
+            Self::File(asset) => asset.frames(),
+        }
+    }
+
+    fn resident(&self) -> Option<&PreparedAudio> {
+        match self {
+            Self::Resident(asset) => Some(asset),
+            Self::File(_) => None,
+        }
+    }
+}
+
+fn grant_samples(
+    document: &ProjectDocument,
+    samples: &[MosaicSample],
+) -> Result<ProjectDocument, ProjectError> {
+    let files: Vec<_> = samples
+        .iter()
+        .filter_map(|sample| match sample {
+            MosaicSample::File(asset) => Some(asset),
+            MosaicSample::Resident(_) => None,
+        })
+        .collect();
+    for asset in &files {
+        asset.check_backing()?;
+    }
+    let mut document = document.with_staged_wavs(files);
+    for asset in samples.iter().filter_map(MosaicSample::resident) {
+        document = document.with_prepared_audio_asset(asset.clone())?;
+    }
+    Ok(document)
+}
+
+/// Prove that the player accepts the program. Samples kept as files would all have to be decoded
+/// for that on the editing thread, so the playback worker loads those.
+fn check_playable(
+    document: &ProjectDocument,
+    instrument: &Value,
+    state: &[u8],
+    samples: &[MosaicSample],
+) -> Result<(), SessionError> {
+    if samples.iter().all(|sample| sample.resident().is_some()) {
+        Instrument::prepare_with_state(document, instrument, Some(state), 48_000)?;
+    } else {
+        ndms_instruments::mosaic_program_summary(authoring_program(Some(state))?)?;
+    }
+    Ok(())
+}
 
 fn authoring_program(state: Option<&[u8]>) -> Result<&str, SessionError> {
     let text = ndms_instruments::mosaic_program_text(state)?;
@@ -58,7 +140,7 @@ fn is_mosaic(track: &Value) -> bool {
         && instrument["pluginId"].as_str().is_none_or(str::is_empty)
 }
 
-fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), SessionError> {
+fn validate_install(program: &str, samples: &[MosaicSample]) -> Result<(), SessionError> {
     const INVALID: SessionError =
         SessionError::InvalidEdit("Mosaic requires prepared bundle samples and at least one zone");
     if program.len() > MAX_PROGRAM_BYTES || samples.len() > MAX_PROGRAM_FILES {
@@ -69,7 +151,7 @@ fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), Sess
     let mut seen = vec![false; samples.len()];
     let mut zones = 0;
     let mut version = false;
-    for line in program.lines() {
+    for line in mosaic_program_lines(program) {
         let mut fields = line.split_ascii_whitespace();
         match fields.next() {
             Some("mosaic") if !version && fields.next() == Some("1") => version = true,
@@ -92,10 +174,10 @@ fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), Sess
     if !version || zones == 0 || seen.is_empty() || seen.into_iter().any(|used| !used) {
         return Err(INVALID);
     }
-    let frames = samples.iter().fold(0usize, |total, asset| {
-        total.saturating_add(asset.audio().frames.len())
-    });
-    if frames > MAX_PCM_FRAMES {
+    let frames = samples
+        .iter()
+        .fold(0usize, |total, asset| total.saturating_add(asset.frames()));
+    if frames > ndms_instruments::MAX_MOSAIC_PCM_FRAMES {
         return Err(SessionError::InvalidEdit(
             "Mosaic program exceeds its PCM frame limit",
         ));
@@ -205,7 +287,7 @@ impl ProjectSession {
         track: Option<TrackId>,
         name: &str,
         program: &str,
-        samples: Vec<PreparedAudio>,
+        samples: Vec<impl Into<MosaicSample>>,
         parameter_overrides: &[(&str, f32)],
     ) -> Result<(EditPreview, TrackId), SessionError> {
         self.prepare_mosaic_program(expected, track)?.prepare(
@@ -292,9 +374,10 @@ impl PreparedMosaicProgram {
         self,
         name: &str,
         program: &str,
-        samples: Vec<PreparedAudio>,
+        samples: Vec<impl Into<MosaicSample>>,
         parameter_overrides: &[(&str, f32)],
     ) -> Result<(EditPreview, TrackId), SessionError> {
+        let samples: Vec<_> = samples.into_iter().map(Into::into).collect();
         validate_install(program, &samples)?;
         let mut affected = None;
         let mut preview = self.snapshot.build_preview(
@@ -322,7 +405,11 @@ impl PreparedMosaicProgram {
             },
             false,
         )?;
-        preview.prepared_samples = samples;
+        preview.prepared_samples = samples
+            .iter()
+            .filter_map(MosaicSample::resident)
+            .cloned()
+            .collect();
         Ok((preview, affected.expect("preview selected a track")))
     }
 }
@@ -331,27 +418,23 @@ fn install_program(
     candidate: &mut Candidate<'_>,
     track: TrackId,
     program: &str,
-    samples: &[PreparedAudio],
+    samples: &[MosaicSample],
     overrides: &[(&str, f32)],
 ) -> Result<(), SessionError> {
     let index = checked_track(candidate, track)?;
     let instrument = &candidate.manifest["tracks"][index]["instrument"];
     let state = crate::device::read_native_state_from(&candidate.document, instrument)?;
     let state = program_state(state.as_deref(), program, overrides)?;
-    let mut document = candidate.document.as_ref().clone();
-    let mut references = Vec::with_capacity(samples.len());
-    for asset in samples {
-        let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
-            "prepared sample has non-UTF-8 reference",
-        ))?;
-        references.push(json!({"sample":path}));
-        document = document.with_prepared_audio_asset(asset.clone())?;
-    }
+    let document = grant_samples(&candidate.document, samples)?;
+    let references = samples
+        .iter()
+        .map(|asset| Ok(json!({"sample": asset.reference()?})))
+        .collect::<Result<_, SessionError>>()?;
     let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
     instrument["mosaicSamples"] = Value::Array(references);
     let mut checked = instrument.clone();
     checked["bypassed"] = json!(false);
-    Instrument::prepare_with_state(&document, &checked, Some(&state), 48_000)?;
+    check_playable(&document, &checked, &state, samples)?;
     store_program(candidate, index, document, &state)
 }
 
@@ -876,7 +959,9 @@ fn bundle_slot_tokens(text: &str) -> Option<ProgramFiles> {
         if fields.next() != Some("file") {
             continue;
         }
-        let source = fields.next()?;
+        let Some(source) = fields.next() else {
+            continue;
+        };
         let source = fields
             .find_map(|field| field.strip_prefix("copy="))
             .unwrap_or(source);
@@ -914,13 +999,13 @@ pub(crate) fn apply_rack(
 }
 
 fn script_mosaic_snapshot(text: &str) -> Result<String, SessionError> {
-    ndms_instruments::mosaic_program_summary(text)?;
+    let mut zones = mosaic_zone_layout(text)?.into_iter();
     if text.is_empty() {
         return Ok(String::new());
     }
 
     let mut snapshot = String::from("mosaic 1\n");
-    for line in text.lines() {
+    for line in mosaic_program_lines(text) {
         let mut fields = line.split_ascii_whitespace();
         let Some(record) = fields.next() else {
             continue;
@@ -929,13 +1014,17 @@ fn script_mosaic_snapshot(text: &str) -> Result<String, SessionError> {
             "file" => snapshot.push_str("file x\n"),
             "group" | "zone" => {
                 snapshot.push_str(record);
+                if record == "zone"
+                    && let Some(zone) = zones.next()
+                {
+                    snapshot.push_str(&format!(" f={}", zone.file));
+                }
                 // Keep only fields used to compute summaries or validate edits.
                 for field in fields {
                     if let Some((key, value)) = field.split_once('=')
                         && matches!(
                             key,
-                            "f" | "g"
-                                | "klo"
+                            "g" | "klo"
                                 | "khi"
                                 | "vlo"
                                 | "vhi"
@@ -1118,7 +1207,7 @@ impl ProgramLines {
             };
         }
         let mut program = Self {
-            lines: text.lines().map(str::to_owned).collect(),
+            lines: mosaic_program_lines(text).map(str::to_owned).collect(),
         };
         if program.count("group") == 0 {
             program.lines.push("group name=Group%201".into());
