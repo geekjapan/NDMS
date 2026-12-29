@@ -459,3 +459,36 @@ impl AutomationClock<'_> {
         }
     }
 }
+
+#[test]
+fn playback_table_requires_an_active_instrument_lane() {
+    use serde_json::json;
+
+    let mut manifest = json!({
+        "formatVersion":39, "transport":{"bpm":120},
+        "master":{"automation":[{"target":6,"points":[
+            {"beat":0,"value":120,"curve":-0.5}, {"beat":0.16,"value":165}
+        ]}]},
+        "tracks":[{"type":1, "instrument":{"kind":5}}]
+    });
+    let prepared = |manifest: &Value| {
+        let doc = ProjectDocument::new()
+            .with_manifest(manifest.clone())
+            .unwrap();
+        crate::Renderer::prepare(&doc, 48000)
+            .unwrap()
+            .tempo
+            .has_playback_table()
+    };
+    assert!(!prepared(&manifest));
+    manifest["tracks"][0]["automation"] = json!([{
+        "target":3, "deviceIndex":-1, "pluginParamId":"bend", "suppressRead":true,
+        "points":[{"beat":0,"value":0.2},{"beat":1,"value":0.8}]
+    }]);
+    assert!(!prepared(&manifest));
+    manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(false);
+    assert!(prepared(&manifest));
+    manifest["tracks"][0]["modulators"] = json!([{"id":0,"kind":4,"depth":0.2}]);
+    manifest["tracks"][0]["cvLinks"] = json!([{"source":0,"targetKind":1,"device":-1,"param":144}]);
+    assert!(!prepared(&manifest));
+}

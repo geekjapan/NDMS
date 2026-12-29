@@ -139,6 +139,81 @@ fn operator_bend_follows_the_mapped_grid_clock() {
 }
 
 #[test]
+fn sample_and_grid_lanes_on_separate_tracks_take_the_same_step() {
+    let doc = tempo_ramp(5);
+    let mut manifest = doc.manifest().clone();
+    let step = 0.15936187531350673; // Nota beatAt(3548 / 48000).
+    manifest["tracks"][0]["automation"][0]["points"] = json!([
+        {"beat":0, "value":0.125},
+        {"beat":step, "value":0.125}, {"beat":step, "value":0.875}
+    ]);
+    let mut operator = manifest["tracks"][0].clone();
+    operator["instrument"]["kind"] = json!(9);
+    manifest["tracks"].as_array_mut().unwrap().push(operator);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let exact = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
+    assert!(exact.sample_at(step, RATE) > 3548.01);
+    for (frames, expected) in [(3548, 0.125), (3549, 0.875)] {
+        for block in [73, 256] {
+            let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+            let mut pcm = vec![[0.; 2]; frames];
+            HEAP_OPS.set(Some(0));
+            for out in pcm.chunks_mut(block) {
+                renderer.process(out);
+            }
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            assert_eq!(renderer.instrument_automation_value(0, 144), Some(expected));
+            assert_eq!(renderer.instrument_automation_value(1, 43), Some(expected));
+            assert_eq!(
+                renderer.session_beat(),
+                exact.frame_to_beat(frames as u64, RATE)
+            );
+        }
+    }
+}
+
+#[test]
+fn fractional_seek_and_loop_restore_the_bend_at_the_song_phase() {
+    let rate = 48000.5;
+    let doc = tempo_ramp(5);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["automation"][0]["points"] = json!([
+        {"beat":0, "value":0}, {"beat":0.16, "value":1}
+    ]);
+    let exact = ndms_transport::TempoMap::from_manifest(&manifest).unwrap();
+    manifest["transport"]["loopOn"] = json!(true);
+    manifest["transport"]["loopStart"] = json!(exact.beat_at_sample(874.375, rate));
+    manifest["transport"]["loopEnd"] = json!(exact.beat_at_sample(3548.51, rate));
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&doc, rate).unwrap();
+    for (phase, beat) in [
+        (-0.375, 0.036562353630376465),
+        (0.375, 0.036593925887145884),
+    ] {
+        HEAP_OPS.set(Some(0));
+        renderer.seek_with_phase(874, phase, false);
+        renderer.process(&mut [[0.; 2]; 1]);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert_eq!(
+            renderer.instrument_automation_value(0, 144),
+            Some((beat / 0.16) as f32)
+        );
+    }
+    renderer.seek(0);
+    let mut pcm = [[0.; 2]; 3550];
+    for frames in [3550, 2674, 2674] {
+        HEAP_OPS.set(Some(0));
+        renderer.process(&mut pcm[..frames]);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert_eq!(renderer.position(), 875);
+        assert_eq!(
+            renderer.instrument_automation_value(0, 144),
+            Some((0.036593925887145884 / 0.16) as f32)
+        );
+    }
+}
+
+#[test]
 fn curved_bend_keeps_exact_steps_while_gain_cutoff_and_range_use_the_grid() {
     let lanes = json!([
         curved_bend(),
