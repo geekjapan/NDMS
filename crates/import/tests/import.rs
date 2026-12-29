@@ -406,6 +406,55 @@ fn rf64_preview_uses_ds64_for_metadata_seek_and_decode_limits() {
 }
 
 #[test]
+fn f1769_bounded_overview_includes_partial_peaks_and_cancels_between_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse.wav");
+    let mut header = vec![];
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![],
+    }
+    .write_wav_to(&mut header, 2)
+    .unwrap();
+    for total in [16_777_215_u32, 16_777_216, 16_777_217] {
+        let bytes = total * 8;
+        header[4..8].copy_from_slice(&(bytes + 36).to_le_bytes());
+        header[40..44].copy_from_slice(&bytes.to_le_bytes());
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&header).unwrap();
+        file.seek(SeekFrom::Start(44 + u64::from(bytes) - 8))
+            .unwrap();
+        file.write_all(&0.75f32.to_le_bytes()).unwrap();
+        file.write_all(&(-0.5f32).to_le_bytes()).unwrap();
+        drop(file);
+        let (head, peaks, _) = Preview::open(&path)
+            .unwrap()
+            .overview(1024, || false)
+            .unwrap();
+        assert_eq!(head.frames.len(), 1024);
+        assert_eq!(peaks.frame_count, u64::from(total));
+        for level in peaks.levels {
+            assert!(level.peaks.len() <= 4096);
+            assert_eq!(
+                level.peaks.len() as u64,
+                peaks.frame_count.div_ceil(level.frames_per_peak)
+            );
+            let last = level.peaks.last().unwrap();
+            assert_eq!((last.max[0], last.min[1]), (0.75, -0.5));
+        }
+    }
+    let blocks = std::cell::Cell::new(0);
+    let result = Preview::open(&path).unwrap().overview(1024, || {
+        blocks.set(blocks.get() + 1);
+        blocks.get() == 3
+    });
+    assert!(
+        matches!(result,Err(ImportError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+    );
+    assert_eq!(blocks.get(), 3);
+}
+
+#[test]
 fn seeks_to_tail_and_back_in_sparse_minute_long_stereo_wav() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("long.audio");

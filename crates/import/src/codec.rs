@@ -428,6 +428,36 @@ impl Preview {
         self.blocks.metadata()
     }
 
+    /// Scan the entire file for display and keep only a bounded prefix for playback.
+    pub fn overview(
+        self,
+        prefix_frames: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Audio, crate::Waveform, Option<WavEncoding>), ImportError> {
+        let encoding = match &self.blocks.source {
+            BlockSource::Wav(reader) => Some(reader.encoding()),
+            _ => None,
+        };
+        let mut prefix = Audio {
+            sample_rate: self.metadata().sample_rate,
+            frames: Vec::new(),
+        };
+        let mut peaks = crate::waveform::WaveformBuilder::preview();
+        self.blocks.read(|block| {
+            if cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
+            let take = block.frames.len().min(prefix_frames - prefix.frames.len());
+            prefix
+                .frames
+                .try_reserve(take)
+                .map_err(|_| ImportError::TooLarge)?;
+            prefix.frames.extend_from_slice(&block.frames[..take]);
+            peaks.push(&block.frames)
+        })?;
+        Ok((prefix, peaks.finish(), encoding))
+    }
+
     /// Return up to `count` stereo frames starting at the gapless sample position `start`.
     pub fn read_frames(&mut self, start: u64, count: usize) -> Result<Vec<[f32; 2]>, ImportError> {
         self.read_window(start, count, false)
