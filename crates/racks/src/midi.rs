@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use ndms_midi::{MidiEvent, MidiEventKind};
-use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain, MidiEffectKind};
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain, MidiEffectKind, MidiTail};
 use ndms_transport::TempoMap;
 use serde_json::json;
 
@@ -328,15 +328,33 @@ impl MidiRack {
     }
 
     pub fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
-        if !max_note_beats.is_finite() || max_note_beats < 0.0 {
+        self.tail_with_automation(MidiTail::new(max_note_beats), |_, _, _| None)
+            .map(|tail| tail.frames)
+    }
+
+    pub fn tail_with_automation(
+        &self,
+        input: MidiTail,
+        bounds: impl Fn(usize, usize, usize) -> Option<[f32; 2]>,
+    ) -> Option<MidiTail> {
+        if !input.note_beats.is_finite() || input.note_beats < 0.0 {
             return None;
         }
         if self.bypassed {
-            return Some(0);
+            return Some(input);
         }
-        self.branches.iter().try_fold(0, |tail, branch| {
-            Some(tail.max(branch.effects.tail_frames(max_note_beats)?))
-        })
+        let mut output = input;
+        if !self.thru {
+            output.note_beats = 0.;
+        }
+        for (chain, branch) in self.branches.iter().enumerate() {
+            let tail = branch
+                .effects
+                .tail_with_automation(input, |slot, param| bounds(chain, slot, param))?;
+            output.frames = output.frames.max(tail.frames);
+            output.note_beats = output.note_beats.max(tail.note_beats);
+        }
+        Some(output)
     }
 
     pub fn set_bypassed(&mut self, bypassed: bool) {

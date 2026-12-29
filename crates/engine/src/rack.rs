@@ -738,7 +738,7 @@ impl TrackMidi {
         let devices = track["midiEffects"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let automation = MidiAutomation::prepare(doc, track, devices, location)?;
+        let mut automation = MidiAutomation::prepare(doc, track, devices, location)?;
         let automated = automation.iter().any(MidiAutomation::active);
         let prepare_leaf = |track: &Value, first| {
             MidiChain::prepare(track, rate, tempo)
@@ -802,38 +802,7 @@ impl TrackMidi {
                 }
                 None | Some(Value::Null | Value::Bool(false)) => {
                     let state = load(doc, device, RackKind::Midi, &rack_location)?;
-                    for mapping in &state.mappings {
-                        let Some(macro_index) = usize::try_from(mapping.macro_index).ok() else {
-                            continue;
-                        };
-                        if mapping.device > -1000 || !automation[index].controls(macro_index) {
-                            continue;
-                        }
-                        let Some(child) = usize::try_from(mapping.chain)
-                            .ok()
-                            .and_then(|chain| state.chains.get(chain))
-                            .and_then(|chain| {
-                                chain.midi.get((-1000 - i64::from(mapping.device)) as usize)
-                            })
-                        else {
-                            continue;
-                        };
-                        let Some(kind) =
-                            ndms_midi_effects::MidiEffectKind::ALL.get(child.kind as usize)
-                        else {
-                            continue;
-                        };
-                        let parameter = mapping.parameter as usize;
-                        if !kind.automation_parameter_supported(parameter)
-                            || (*kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
-                                && matches!(parameter, 0 | 3))
-                        {
-                            return Err(RenderError::Unsupported {
-                                location: rack_location,
-                                feature: "MIDI rack macro automation changes a child with an unsupported event tail or editor setting".into(),
-                            });
-                        }
-                    }
+                    automation[index].prepare_rack(&state, &rack_location)?;
                     let rack = MidiRack::prepare(&state, rate, tempo)
                         .map_err(|source| error(&rack_location, source))?;
                     stages.push(MidiStage::Rack(index, Box::new(rack)));
@@ -925,16 +894,17 @@ impl TrackMidi {
             match stage {
                 MidiStage::Leaf(index, chain) => {
                     tail = chain.tail_with_automation(tail, |slot, parameter| {
-                        self.automation.get(index + slot)?.bounds(None, parameter)
+                        self.automation.get(index + slot)?.bounds(parameter)
                     })?;
                 }
                 MidiStage::Custom(_, custom) => {
                     tail.frames = tail.frames.checked_add(custom.tail_frames())?
                 }
-                MidiStage::Rack(_, rack) => {
-                    tail.frames = tail
-                        .frames
-                        .checked_add(rack.tail_frames(tail.note_beats)?)?
+                MidiStage::Rack(index, rack) => {
+                    let bounds = &self.automation[*index].rack_bounds;
+                    tail = rack.tail_with_automation(tail, |chain, slot, param| {
+                        bounds.get(chain, slot, param)
+                    })?;
                 }
             }
         }

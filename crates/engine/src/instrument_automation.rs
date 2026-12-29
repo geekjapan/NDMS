@@ -32,6 +32,7 @@ struct Lane {
 pub(crate) struct InstrumentAutomation {
     owns_lanes: bool,
     audio_tail: Option<u64>,
+    midi_bounds: crate::midi_automation::RackMidiBounds,
     lanes: Vec<Lane>,
     aurora_bends: Vec<Lane>,
 }
@@ -58,6 +59,7 @@ impl InstrumentAutomation {
         let mut prepared = Self {
             owns_lanes: false,
             audio_tail: None,
+            midi_bounds: Default::default(),
             lanes: Vec::new(),
             aurora_bends: Vec::new(),
         };
@@ -132,9 +134,12 @@ impl InstrumentAutomation {
                     }) else {
                         continue;
                     };
-                    if !kind.automation_parameter_supported(parameter)
-                        || (*kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
-                            && matches!(parameter, 0 | 3))
+                    if !kind.automation_parameter_playable(parameter)
+                        || !crate::midi_automation::valid_points(
+                            *kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
+                                && parameter == 2,
+                            &points,
+                        )
                     {
                         return Err(error("unsupported rack MIDI automation parameter"));
                     }
@@ -170,6 +175,23 @@ impl InstrumentAutomation {
             }
             let curve = Automation::new(points)
                 .map_err(|_| error("invalid instrument automation curve"))?;
+            if let Some(state) = &rack {
+                match address {
+                    Address::ChainMidi(chain, slot, index) => prepared.midi_bounds.insert(
+                        state,
+                        Some((chain, slot)),
+                        index,
+                        &curve,
+                        location,
+                    )?,
+                    Address::Macro(index) if matches!(instrument, TrackInstrument::Rack(rack, _) if rack.supports_macro(index)) => {
+                        prepared
+                            .midi_bounds
+                            .insert(state, None, index, &curve, location)?
+                    }
+                    _ => {}
+                }
+            }
             let target_kind = match (address, &rack) {
                 (Address::ChainInstrument(chain, _), Some(rack)) => {
                     i64::from(rack.chains[chain].instrument.kind)
@@ -237,7 +259,10 @@ impl InstrumentAutomation {
             return instrument.tail_frames(max_note_beats);
         };
         let midi = match instrument {
-            TrackInstrument::Rack(rack, _) => rack.midi_tail_frames(max_note_beats)?,
+            TrackInstrument::Rack(rack, _) => rack
+                .midi_tail_frames_with(max_note_beats, |chain, slot, param| {
+                    self.midi_bounds.get(chain, slot, param)
+                })?,
             _ => 0,
         };
         let release = last_note.checked_add(midi)?;

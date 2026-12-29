@@ -5,7 +5,7 @@
 use ndms_midi_effects::MidiEffectKind;
 use ndms_mixer::{Automation, Point};
 use ndms_project::ProjectDocument;
-use ndms_racks::RackKind;
+use ndms_racks::{RackKind, RackState};
 use serde_json::Value;
 
 use crate::{RenderError, instrument_automation::AutomationClock};
@@ -18,7 +18,64 @@ pub(crate) enum Sampling {
 }
 
 #[derive(Default)]
-pub(crate) struct MidiAutomation(Vec<Lane>);
+pub(crate) struct MidiAutomation {
+    lanes: Vec<Lane>,
+    pub(crate) rack_bounds: RackMidiBounds,
+}
+
+/// Macro values are normalized. MIDI child lanes use the device's own units.
+/// Resolve both in the same write order as playback, including reversed ranges.
+#[derive(Default)]
+pub(crate) struct RackMidiBounds(std::collections::BTreeMap<(usize, usize, usize), [f32; 2]>);
+
+impl RackMidiBounds {
+    pub(crate) fn insert(
+        &mut self,
+        rack: &RackState,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        curve: &Automation,
+        location: &str,
+    ) -> Result<(), RenderError> {
+        let range = curve_bounds(curve);
+        if let Some((chain, slot)) = child {
+            self.0.insert((chain, slot, parameter), range);
+            return Ok(());
+        }
+        for mapping in &rack.mappings {
+            if mapping.macro_index != parameter as i32 || mapping.device > -1000 {
+                continue;
+            }
+            let chain = mapping.chain as usize;
+            let slot = (-1000 - i64::from(mapping.device)) as usize;
+            let param = mapping.parameter as usize;
+            let Some(kind) = rack
+                .chains
+                .get(chain)
+                .and_then(|branch| branch.midi.get(slot))
+                .and_then(|device| MidiEffectKind::ALL.get(device.kind as usize))
+            else {
+                continue;
+            };
+            let Some(spec) = kind
+                .param(param)
+                .filter(|_| kind.automation_parameter_playable(param))
+            else {
+                return Err(RenderError::Unsupported {
+                    location: location.into(),
+                    feature: "MIDI rack macro automation parameter".into(),
+                });
+            };
+            let [a, b] = range.map(|v| mapping.value(v).clamp(spec.min, spec.max));
+            self.0.insert((chain, slot, param), [a.min(b), a.max(b)]);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, chain: usize, slot: usize, param: usize) -> Option<[f32; 2]> {
+        self.0.get(&(chain, slot, param)).copied()
+    }
+}
 
 struct Lane {
     child: Option<(usize, usize)>,
@@ -113,12 +170,6 @@ impl MidiAutomation {
                     continue;
                 };
                 kind = Some(i64::from(device.kind));
-                if kind == Some(0) && matches!(parameter, 0 | 3) {
-                    return Err(RenderError::Unsupported {
-                        location: location.into(),
-                        feature: "nested arpeggiator automation changes the event tail".into(),
-                    });
-                }
             }
             let within_device = match kind {
                 Some(6) if child.is_none() => parameter < 8,
@@ -133,15 +184,11 @@ impl MidiAutomation {
                     feature: "MIDI effect automation parameter".into(),
                 });
             }
-            if points
-                .iter()
-                .any(|point| point.beat < 0.0 || point.value.abs() > 1_000_000.0)
-                || points.windows(2).any(|pair| pair[0].beat > pair[1].beat)
-            {
+            if !valid_points(kind == Some(0) && parameter == 2, &points) {
                 return Err(invalid());
             }
             let curve = Automation::new(points).map_err(|_| invalid())?;
-            let params = &mut groups[index].0;
+            let params = &mut groups[index].lanes;
             if let Some(existing) = params
                 .iter_mut()
                 .find(|lane| lane.child == child && lane.parameter == parameter)
@@ -160,30 +207,32 @@ impl MidiAutomation {
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.0.iter().any(|lane| !lane.driven_by_cv)
+        self.lanes.iter().any(|lane| !lane.driven_by_cv)
     }
 
-    pub(crate) fn controls(&self, parameter: usize) -> bool {
-        self.0
-            .iter()
-            .any(|lane| lane.child.is_none() && lane.parameter == parameter)
+    pub(crate) fn prepare_rack(
+        &mut self,
+        rack: &RackState,
+        location: &str,
+    ) -> Result<(), RenderError> {
+        for lane in &self.lanes {
+            self.rack_bounds
+                .insert(rack, lane.child, lane.parameter, &lane.curve, location)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn bounds(
-        &self,
-        child: Option<(usize, usize)>,
-        parameter: usize,
-    ) -> Option<[f32; 2]> {
+    pub(crate) fn bounds(&self, parameter: usize) -> Option<[f32; 2]> {
         let lane = self
-            .0
+            .lanes
             .iter()
-            .find(|lane| lane.child == child && lane.parameter == parameter)?;
+            .find(|lane| lane.child.is_none() && lane.parameter == parameter)?;
         Some(curve_bounds(&lane.curve))
     }
 
     pub(crate) fn driven_by_cv(&mut self, child: Option<(usize, usize)>, parameter: usize) {
         if let Some(lane) = self
-            .0
+            .lanes
             .iter_mut()
             .find(|lane| lane.child == child && lane.parameter == parameter)
         {
@@ -199,7 +248,7 @@ impl MidiAutomation {
         span: &mut usize,
         mut set: impl FnMut(Option<(usize, usize)>, usize, f32),
     ) {
-        for lane in self.0.iter().filter(|lane| !lane.driven_by_cv) {
+        for lane in self.lanes.iter().filter(|lane| !lane.driven_by_cv) {
             let value = match sampling {
                 Sampling::Stopped => continue,
                 Sampling::BlockStart => lane.curve.value_at(beat),
@@ -216,7 +265,15 @@ impl MidiAutomation {
     }
 }
 
-pub(crate) fn curve_bounds(curve: &Automation) -> [f32; 2] {
+pub(crate) fn valid_points(arp_free_rate: bool, points: &[Point]) -> bool {
+    let max = if arp_free_rate { 50. } else { 1_000_000. };
+    points
+        .iter()
+        .all(|point| point.beat >= 0. && (-1_000_000.0..=max).contains(&point.value))
+        && points.windows(2).all(|pair| pair[0].beat <= pair[1].beat)
+}
+
+fn curve_bounds(curve: &Automation) -> [f32; 2] {
     curve
         .points()
         .iter()

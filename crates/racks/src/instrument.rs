@@ -70,6 +70,7 @@ enum MacroTarget {
     Tune(usize),
     Decay(usize),
     Audio(usize, usize, u32),
+    Midi(usize, usize, usize, f32, f32),
     Leaf(usize, usize),
     Drum(usize, usize),
 }
@@ -93,6 +94,21 @@ fn macro_target(
             }
             _ => None,
         },
+        (device @ ..=-1000, parameter) if parameter >= 0 => {
+            let slot = (-1000 - i64::from(device)) as usize;
+            let spec = branch
+                .midi
+                .as_ref()?
+                .kind(slot)?
+                .param(parameter as usize)?;
+            Some(MacroTarget::Midi(
+                chain,
+                slot,
+                parameter as usize,
+                spec.min,
+                spec.max,
+            ))
+        }
         (slot, parameter) if slot >= 0 && parameter >= 0 => {
             let (slot, parameter) = (slot as usize, parameter as u32);
             let effect = branch.effects.get_mut(slot)?;
@@ -797,10 +813,22 @@ impl InstrumentRack {
     }
 
     pub fn midi_tail_frames(&self, max_note_beats: f64) -> Option<u64> {
+        self.midi_tail_frames_with(max_note_beats, |_, _, _| None)
+    }
+
+    pub fn midi_tail_frames_with(
+        &self,
+        max_note_beats: f64,
+        bounds: impl Fn(usize, usize, usize) -> Option<[f32; 2]>,
+    ) -> Option<u64> {
         let mut tail = 0;
-        for branch in &self.branches {
+        for (chain, branch) in self.branches.iter().enumerate() {
             if let Some(midi) = &branch.midi {
-                tail = tail.max(midi.tail_frames(max_note_beats)?);
+                let output = midi.tail_with_automation(
+                    ndms_midi_effects::MidiTail::new(max_note_beats),
+                    |slot, param| bounds(chain, slot, param),
+                )?;
+                tail = tail.max(output.frames);
             }
         }
         Some(tail)
@@ -902,6 +930,17 @@ impl InstrumentRack {
         self.macros.get(index).is_some_and(Option::is_some)
     }
 
+    pub fn supports_cv_macro(&self, index: usize) -> bool {
+        self.macros
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|bindings| {
+                bindings
+                    .iter()
+                    .all(|(_, target)| !matches!(target, MacroTarget::Midi(..)))
+            })
+    }
+
     pub fn set_macro(&mut self, index: usize, value: f32) {
         if !value.is_finite() {
             return;
@@ -930,6 +969,11 @@ impl InstrumentRack {
                 MacroTarget::Decay(chain) => {
                     if let Some(pad) = &mut self.branches[chain].pad {
                         pad.fall = pad_fall(value, self.rate);
+                    }
+                }
+                MacroTarget::Midi(chain, slot, parameter, min, max) => {
+                    if let Some(midi) = &mut self.branches[chain].midi {
+                        midi.set_parameter(slot, parameter, value.clamp(min, max));
                     }
                 }
                 MacroTarget::Audio(chain, slot, parameter) => {
