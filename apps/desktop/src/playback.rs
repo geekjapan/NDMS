@@ -7,7 +7,7 @@ mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
 mod dsp_monitor;
-mod external_midi;
+pub(crate) mod external_midi;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -2650,7 +2650,6 @@ impl Playback {
         }
         let previous_release = self.routing_release.take();
         self.withdraw_device_action();
-        self.external_midi.playing(false);
         // Unpublished revisions are folded into this graph even when their preparation failed.
         let routing_pending = self.pending.as_ref().is_some_and(|job| {
             job.hosted_attach.is_none()
@@ -2697,6 +2696,9 @@ impl Playback {
             } else {
                 GraphChange::Replace
             };
+        }
+        if !change.continues_midi_routes() {
+            self.external_midi.playing(false);
         }
         self.unpublished_non_routing_edit = (change != GraphChange::Routing).then_some(change);
         self.hosted_permissions
@@ -2965,11 +2967,17 @@ impl Playback {
             workers,
         } = graph;
         // A hosted attach inherits the live MIDI route at the callback boundary.
-        if hosted_attach.is_none()
-            && let Err(error) = self.external_midi.attach(session, &mut renderer)
-        {
-            self.setup_failed(format!("External MIDI output could not start: {error}"));
-            return;
+        if hosted_attach.is_some() {
+            self.external_midi.inherit_clock(&mut renderer);
+        } else {
+            let continuing = matches!(destination, GraphDestination::Publish { change, .. } if change.continues_midi_routes());
+            if let Err(error) = self
+                .external_midi
+                .attach(session, &mut renderer, continuing)
+            {
+                self.setup_failed(format!("External MIDI output could not start: {error}"));
+                return;
+            }
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
         let track_peaks = Some((target, renderer.observe_track_peaks()));
@@ -3239,7 +3247,10 @@ impl Playback {
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
         self.custom_permissions.release_unused_samples();
+        let hold_hosted_attach =
+            recording.transport || recording.strata || self.arrangement_bus_recording;
         if self.external_midi.graph_dirty
+            && !hold_hosted_attach
             && self.output.is_some()
             && self.pending.is_none()
             && self.hosted_install.is_none()
@@ -3247,8 +3258,6 @@ impl Playback {
             self.external_midi.graph_dirty = false;
             self.update_graph(ctx, session);
         }
-        let hold_hosted_attach =
-            recording.transport || recording.strata || self.arrangement_bus_recording;
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         // The panel rechecks the listener's grants and transport before publishing its result.
         if !matches!(
@@ -3436,6 +3445,8 @@ impl Playback {
             self.external_midi.playing(false);
             self.playing = false;
             self.peak = [0.0; 2];
+        } else if !self.playing && !playing && !self.preparing && snapshot.stamp == stamp(session) {
+            self.external_midi.monitor_stopped();
         } else if self.playing && playing {
             let session_active = self.session_transport_active(&snapshot);
             self.beat = if session_active

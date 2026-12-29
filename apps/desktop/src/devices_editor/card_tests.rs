@@ -360,7 +360,7 @@ fn external_midi_card_starts_unassigned_and_saves_a_role_with_undo() {
     tests::text_position(&shapes, "No output assigned");
     tests::text_position(&shapes, "Channel 1");
 
-    assert!(click(&mut editor, &session, "Choose output role").is_empty());
+    assert!(click(&mut editor, &session, "Choose output").is_empty());
     let edit = click(&mut editor, &session, "Stage Synth");
     assert_eq!(edit.len(), 1);
     session.apply_manual(session.stamp(), &edit).unwrap();
@@ -381,5 +381,5 @@ fn external_midi_card_starts_unassigned_and_saves_a_role_with_undo() {
     assert_eq!(*session.document().manifest(), original);
     let (shapes, commands) = tests::frame(&ctx, &mut editor, &session, track, None);
     assert!(commands.is_empty());
-    tests::text_position(&shapes, "Choose output role");
+    tests::text_position(&shapes, "Choose output");
 }
