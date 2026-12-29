@@ -134,7 +134,27 @@ fn rack_chamber_quad_replaces_only_the_addressed_ir_and_replays_after_reopen() {
     assert!(!song.can_undo());
     song.redo(undone).unwrap();
     assert_eq!(render(song.document()), pcm);
-    assert_eq!(render(&ProjectDocument::open(&saved).unwrap()), pcm);
+    let restored = ProjectSession::new(ProjectDocument::open(&saved).unwrap());
+    assert_eq!(render(restored.document()), pcm);
+    let id = restored
+        .device_id(restored.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let state = restored.rack_state(id).unwrap();
+    let bytes = state.chains[1].effects[1].payload.bytes().unwrap();
+    let preview = ndms_effects::ChamberIrPreview::from_state(bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview.name, "Sample 2");
+    assert_eq!(preview.channels, 4);
+    assert_eq!(preview.sample_rate, 48000.);
+    assert_eq!(preview.seconds, 3976. / 48000.);
+    let peaks: Vec<_> = preview
+        .peaks
+        .into_iter()
+        .filter(|peak| *peak > 0.)
+        .collect();
+    assert_eq!(peaks, [0.5, 0.5, 0.75, 1.]);
+    assert!(ndms_effects::ChamberIrPreview::from_state(&bytes[..bytes.len() - 1]).is_err());
 }
 
 #[test]

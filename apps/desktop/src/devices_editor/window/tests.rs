@@ -3042,21 +3042,43 @@ fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
     .write_wav(&path)
     .unwrap();
     let before = test.session().stamp();
-    let begin = |test: &mut DesktopTest| {
-        test.frame(vec![]);
-        let point =
-            crate::devices_editor::tests::text_position(&test.shapes, "IR waveform unavailable");
-        let button = |pressed| Event::PointerButton {
-            pos: point,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        test.frame(vec![Event::PointerMoved(point), button(true)]);
-        egui::DragAndDrop::set_payload(&test.ctx, crate::browser::BrowserAudio(path.clone()));
-        test.frame(vec![Event::PointerMoved(point)]);
-        let (_, edits) = test.frame(vec![button(false)]);
-        assert!(edits.is_empty());
+    let begin = |test: &mut DesktopTest, external| {
+        let (tree, _) = test.frame(vec![]);
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Impulse response · Drag to trim · Double-click to reset"))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap();
+        let point = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.) as f32,
+            ((bounds.y0 + bounds.y1) / 2.) as f32,
+        );
+        if external {
+            let (_, edits) = test.frame_with_drops(
+                vec![Event::PointerMoved(point)],
+                vec![egui::DroppedFile {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                }],
+            );
+            assert!(edits.is_empty());
+        } else {
+            let button = |pressed| Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            test.frame(vec![Event::PointerMoved(point), button(true)]);
+            egui::DragAndDrop::set_payload(&test.ctx, crate::browser::BrowserAudio(path.clone()));
+            test.frame(vec![Event::PointerMoved(point)]);
+            let (_, edits) = test.frame(vec![button(false)]);
+            assert!(edits.is_empty());
+        }
         let request = test
             .app
             .device_editor
@@ -3076,7 +3098,7 @@ fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
         let notice = test.app.notice.take().unwrap();
         assert_eq!(notice.error, error, "{}", notice.message);
     };
-    begin(&mut test);
+    begin(&mut test, false);
     finish(&mut test, false);
     assert_eq!(test.session().stamp().revision, before.revision + 1);
     let loaded = test.session().rack_state(test.rack).unwrap();
@@ -3090,7 +3112,13 @@ fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
     test.dispatch(vec![Action::Redo]);
     assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
     test.until_visible("Load IR…");
-    begin(&mut test);
+    crate::devices_editor::tests::text_position(&test.shapes, "48 kHz · stereo");
+    crate::devices_editor::tests::text_position(&test.shapes, "Sample 2");
+    assert!(
+        crate::devices_editor::tests::find_text_position(&test.shapes, "IR waveform unavailable")
+            .is_none()
+    );
+    begin(&mut test, true);
     test.app.device_editor.close_window();
     finish(&mut test, true);
     assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);

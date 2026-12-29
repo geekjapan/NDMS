@@ -15,6 +15,7 @@ use crate::{
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
+use ndms_effects::ChamberIrPreview;
 use ndms_session::{PreparedSampleTarget, Stamp};
 
 const IR: usize = 6;
@@ -28,56 +29,57 @@ const DAMPING: usize = 19;
 const FREEZE: usize = 24;
 const EQ_POSITION: usize = 36;
 const EQ_POSITIONS: [&str; 3] = ["Input", "Tail", "Output"];
-const IR_NAMES: [&str; 17] = [
-    "Concert Hall Wide",
-    "Stone Vault",
-    "Cathedral",
-    "Scoring Stage",
-    "Wood Chamber",
-    "Live Room",
-    "Drum Room",
-    "Tiled Bathroom",
-    "Vocal Plate",
-    "Bright Plate",
-    "Spring Tank",
-    "Car Park",
-    "Stairwell",
-    "Forest Clearing",
-    "Gated Room",
-    "Metal Tank",
-    "User IR",
-];
+const USER: usize = 16;
 
 mod panel;
 
-fn target(panel: &Panel<'_>) -> Option<PreparedSampleTarget> {
-    panel
-        .session
-        .device_order()
-        .any(|id| id == panel.card.id)
-        .then_some(PreparedSampleTarget::Chamber {
-            device: panel.card.id,
-        })
+struct IrSlot<'a> {
+    target: Option<PreparedSampleTarget>,
+    stored: Option<&'a ChamberIrPreview>,
+}
+
+impl IrSlot<'_> {
+    fn track(panel: &Panel<'_>) -> Self {
+        let device = panel.card.id;
+        Self {
+            target: panel
+                .session
+                .device_order()
+                .any(|id| id == device)
+                .then_some(PreparedSampleTarget::Chamber { device }),
+            stored: None,
+        }
+    }
+
+    fn selected(&self, panel: &Panel<'_>) -> Option<&ChamberIrPreview> {
+        self.stored
+            .filter(|_| choice(panel.value(IR), USER) == USER)
+    }
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    panel::large(ui, panel, target(panel));
+    panel::large(ui, panel, IrSlot::track(panel));
 }
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, c: &Controls) {
-    panel::mini(ui, panel, target(panel), c);
+    panel::mini(ui, panel, IrSlot::track(panel), c);
 }
 
 pub(super) fn rack(
     ui: &mut Ui,
     panel: &mut Panel<'_>,
     destination: PreparedSampleTarget,
+    stored: Option<&ChamberIrPreview>,
     small: bool,
 ) {
+    let slot = IrSlot {
+        target: Some(destination),
+        stored,
+    };
     if small {
-        panel::mini(ui, panel, Some(destination), &Controls::new(panel));
+        panel::mini(ui, panel, slot, &Controls::new(panel));
     } else {
-        panel::large(ui, panel, Some(destination));
+        panel::large(ui, panel, slot);
     }
 }
 
@@ -217,39 +219,56 @@ fn wave(ui: &Ui, rect: Rect, ink: Color32, height: impl Fn(f64) -> f32) {
     }
 }
 
-fn convolution(
-    ui: &mut Ui,
-    panel: &mut Panel<'_>,
-    target: Option<PreparedSampleTarget>,
-    c: &Controls,
-) {
-    let ir = choice(panel.value(IR), IR_NAMES.len() - 1);
+fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Controls) {
+    let ir = choice(panel.value(IR), USER);
+    let target = &slot.target;
+    let stored = slot.selected(panel);
+    let user = slot
+        .stored
+        .map(|ir| ir.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("User IR");
     let has_user = scope(panel, 16).map_or_else(
-        || panel.card.value["state"].is_string() || panel.card.value["hasUserIr"] == true,
+        || panel.card.value["state"].is_string() || slot.stored.is_some(),
         |v| v >= 0.5,
     );
     ui.horizontal_wrapped(|ui| {
-        let last = if has_user { 16 } else { 15 };
+        let last = if has_user { USER } else { USER - 1 };
         let step = |ui: &mut Ui, panel: &mut Panel<'_>, name, tip: &str, index: usize| {
             let response = ui.small_button(name).on_hover_text(tip);
             c.automation(ui, panel, IR, &response, None);
             if response.clicked() {
-                panel.set(IR, index.min(last) as f64 / 16.);
+                panel.set(IR, index.min(last) as f64 / USER as f64);
             }
         };
         step(ui, panel, "‹", "Previous IR", ir.saturating_sub(1));
         let picker = egui::ComboBox::from_id_salt("chamber-ir-preset")
             .width((ui.max_rect().width() - 72.).clamp(48., 156.))
             .truncate()
-            .selected_text(IR_NAMES[ir])
+            .selected_text(ChamberIrPreview::builtin(ir).map_or(user, |entry| entry.0))
             .show_ui(ui, |ui| {
-                for (i, name) in IR_NAMES.iter().enumerate() {
+                let mut group = "";
+                for i in 0..USER {
+                    let Some((name, category, length)) = ChamberIrPreview::builtin(i) else {
+                        continue;
+                    };
+                    if group != category {
+                        ui.weak(category);
+                        group = category;
+                    }
                     if ui
-                        .add_enabled(i <= last, Button::selectable(i == ir, *name))
+                        .selectable_label(i == ir, format!("{name}   {length:.1} s"))
                         .clicked()
                     {
-                        panel.set(IR, i as f64 / 16.);
+                        panel.set(IR, i as f64 / USER as f64);
                     }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_user, Button::selectable(ir == USER, user))
+                    .clicked()
+                {
+                    panel.set(IR, 1.0);
                 }
                 if target.is_some() && ui.button("Load impulse response…").clicked() {
                     panel.load_ir(None);
@@ -270,7 +289,7 @@ fn convolution(
         return;
     };
     let gesture = gesture.filter(|_| !egui::DragAndDrop::has_any_payload(ui.ctx()));
-    if let Some(target) = &target {
+    if let Some(target) = target {
         ClipSample::drop_on(ui, rect, target.clone());
         if let Some((
             crate::browser::AudioDrop::File(path) | crate::browser::AudioDrop::Library(path),
@@ -286,7 +305,7 @@ fn convolution(
         }
     }
 
-    let missing_user_ir = ir == IR_NAMES.len() - 1 && !has_user;
+    let missing_user_ir = ir == USER && !has_user;
     if missing_user_ir {
         ui.painter().with_clip_rect(rect).text(
             rect.center(),
@@ -319,7 +338,19 @@ fn convolution(
     }
 
     let reverse = panel.value(REVERSE) >= 0.5;
-    let observed = observed_ir(ui, panel);
+    let size = exp(panel.value(SIZE), 0.5, 2.0);
+    let max_seconds = [3.0, 6.0, 10.0][choice(panel.value(42), 2)];
+    let observed = observed_ir(ui, panel).or_else(|| {
+        let ir = stored?;
+        Some(ObservedIr {
+            stamp: panel.stamp,
+            generation: None,
+            seconds: ir.seconds,
+            kernel_seconds: ((end - start).max(0.) * ir.seconds * size).min(max_seconds),
+            source: ir.peaks,
+            shaped: None,
+        })
+    });
     let painter = ui.painter();
     if let Some(ir) = &observed {
         painter.hline(
@@ -330,10 +361,8 @@ fn convolution(
         wave(ui, source_rect, SOLO.gamma_multiply(0.35), |x| {
             peak(&ir.source, x)
         });
-        let size = exp(panel.value(SIZE), 0.5, 2.0);
         let end = end.max(start);
         let selected_seconds = (end - start) * ir.seconds * size;
-        let max_seconds = [3.0, 6.0, 10.0][choice(panel.value(42), 2)];
         let kernel_seconds = if gesture.is_some() {
             selected_seconds.min(max_seconds)
         } else {
@@ -402,8 +431,14 @@ fn convolution(
         }
         if let Some(ir) = &observed {
             ui.small(format!("IR {:.3} s", ir.seconds));
-            if let Some(channels) = scope(panel, 11).filter(|&n| matches!(n, 1.0 | 2.0 | 4.0)) {
-                if let Some(rate) = scope(panel, 10).filter(|rate| *rate > 0.) {
+            if let Some(channels) = scope(panel, 11)
+                .or_else(|| stored.map(|s| s.channels as f64))
+                .filter(|&n| matches!(n, 1.0 | 2.0 | 4.0))
+            {
+                if let Some(rate) = scope(panel, 10)
+                    .or_else(|| stored.map(|s| s.sample_rate))
+                    .filter(|rate| *rate > 0.)
+                {
                     let source = match channels {
                         4. => "4-ch",
                         2. => "stereo",

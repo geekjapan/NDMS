@@ -58,17 +58,12 @@ fn ir_controls(ui: &mut Ui, panel: &mut Panel<'_>, c: &Controls, small: bool) {
     });
 }
 
-pub(super) fn mini(
-    ui: &mut Ui,
-    panel: &mut Panel<'_>,
-    target: Option<PreparedSampleTarget>,
-    c: &Controls,
-) {
-    convolution(ui, panel, target, c);
+pub(super) fn mini(ui: &mut Ui, panel: &mut Panel<'_>, slot: IrSlot<'_>, c: &Controls) {
+    convolution(ui, panel, &slot, c);
     ir_controls(ui, panel, c, true);
 }
 
-pub(super) fn large(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedSampleTarget>) {
+pub(super) fn large(ui: &mut Ui, panel: &mut Panel<'_>, slot: IrSlot<'_>) {
     let c = Controls::new(panel);
     let tab = tabs(ui, &["Convolution", "Algorithm", "EQ · Mod", "Mix"]);
     super::super::space::layout(
@@ -76,10 +71,13 @@ pub(super) fn large(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedS
         panel,
         |ui, panel| match tab {
             0 => {
-                convolution(ui, panel, target, &c);
+                convolution(ui, panel, &slot, &c);
                 ir_controls(ui, panel, &c, false);
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(length) = scope(panel, 9).filter(|length| *length > 0.) {
+                    if let Some(length) = scope(panel, 9)
+                        .or_else(|| slot.selected(panel).map(|ir| ir.seconds))
+                        .filter(|length| *length > 0.)
+                    {
                         c.number(
                             ui,
                             panel,
