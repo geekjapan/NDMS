@@ -1742,6 +1742,14 @@ impl Renderer {
         self.tempo.set_sample_phase(phase);
         self.mixer.set_sample_phase(phase);
         self.effects.set_sample_phase(phase);
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.set_sample_phase(phase);
+                if let rack::TrackInstrument::Rack(rack, _) = &mut source.instrument {
+                    rack.midi_set_sample_phase(phase);
+                }
+            }
+        }
         if let Some(window) = &self.loop_window {
             self.loop_armed = self.position < window.end_frame(phase);
         }
@@ -2061,6 +2069,10 @@ impl Renderer {
                 let old_chain = &mut old.chain;
                 match (&mut next.instrument, &mut old.instrument) {
                     (TrackInstrument::Rack(rack, _), TrackInstrument::Leaf(old)) => {
+                        if midi_count != 0 {
+                            let (chain, boundary) = old_chain.leaf_at(midi_first)?;
+                            rack.seed_grouped_midi_pitches(chain.held_pitch_mask_at(boundary)?);
+                        }
                         self.effects.continue_strip(
                             &mut previous.effects,
                             id,
@@ -2574,6 +2586,7 @@ impl TrackSource {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstrumentKeys<'a> {
+    pub timeline: Option<&'a ndms_midi::MidiTimeline>,
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
     pub stopped: bool,
@@ -2679,6 +2692,7 @@ fn keyed_source<'a>(
     (
         target_track,
         InstrumentKeys {
+            timeline: None,
             pool: None,
             prepared: None,
             stopped: false,

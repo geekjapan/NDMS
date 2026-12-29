@@ -5,6 +5,9 @@
 #[cfg(test)]
 mod eligibility_tests;
 mod hosted;
+mod rack_midi;
+
+use rack_midi::{LaneKey, LaneKey::Flat as Address};
 
 use super::*;
 use crate::{
@@ -18,14 +21,13 @@ use crate::{
 };
 use eframe::egui::{self, Key, PointerButton};
 use ndms_session::{
-    AutomationBreakpoint as Breakpoint, AutomationLaneKey as Address, DeviceKind, ProjectSession,
-    TrackId,
+    AutomationBreakpoint as Breakpoint, AutomationLaneKey, DeviceKind, ProjectSession, TrackId,
 };
 use std::collections::HashMap;
 
-const VOLUME: Address = Address(0, -1, -1);
-const PAN: Address = Address(1, -1, -1);
-const TEMPO: Address = Address(6, -1, -1);
+const VOLUME: LaneKey = Address(0, -1, -1);
+const PAN: LaneKey = Address(1, -1, -1);
+const TEMPO: LaneKey = Address(6, -1, -1);
 const BEAT_EPSILON: f64 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +62,7 @@ struct Row {
 struct DeviceControls {
     kind: DeviceKind,
     slot: usize,
-    choices: Vec<(Address, Control)>,
+    choices: Vec<(LaneKey, Control)>,
 }
 
 #[derive(Clone)]
@@ -126,7 +128,7 @@ impl<'a> Owner<'a> {
         ui.separator();
     }
 
-    fn lane_key(&self, lane: &Value) -> Option<Address> {
+    fn lane_key(&self, lane: &Value) -> Option<LaneKey> {
         if lane["target"].as_i64() == Some(3) {
             let slot = lane["deviceIndex"].as_i64().unwrap_or(-1);
             if !control_automation::named_slot(lane, slot) {
@@ -155,12 +157,12 @@ impl<'a> Owner<'a> {
                     controls.instrument_slot(lane["pluginParamId"].as_str()?)? as i64,
                 ));
             }
-            return Address::named_instrument(self.node, lane);
+            return AutomationLaneKey::named_instrument(self.node, lane).map(LaneKey::from);
         }
-        Address::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
+        LaneKey::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
     }
 
-    fn points(&self, key: Address) -> Option<&[Value]> {
+    fn points(&self, key: LaneKey) -> Option<&[Value]> {
         if self.track.is_none() && key == VOLUME {
             return Some(array(
                 &self.session.document().manifest()["masterVolumeAutomation"],
@@ -176,7 +178,7 @@ impl<'a> Owner<'a> {
             || if matches!(key, Address(2, -1, _) | Address(3, _, _)) {
                 lane["suppressRead"] == true
             } else {
-                Address::concealed(lane)
+                AutomationLaneKey::concealed(lane)
             }
             || (!lane["points"].is_null() && !lane["points"].is_array())
         {
@@ -185,11 +187,11 @@ impl<'a> Owner<'a> {
         Some(array(&lane["points"]))
     }
 
-    fn automated(&self, key: Address) -> bool {
+    fn automated(&self, key: LaneKey) -> bool {
         self.points(key).is_some_and(|points| !points.is_empty())
     }
 
-    fn address(&self, target: AutomationTarget) -> Option<Address> {
+    fn address(&self, target: AutomationTarget) -> Option<LaneKey> {
         match target {
             AutomationTarget::Volume { track } if self.id() == Some(track) => Some(VOLUME),
             AutomationTarget::Pan { track } if self.id() == Some(track) => Some(PAN),
@@ -209,6 +211,17 @@ impl<'a> Owner<'a> {
             AutomationTarget::MasterDevice { index, param } if self.id().is_none() => {
                 Some(Address(2, index as i64, param as i64))
             }
+            AutomationTarget::RackMidi {
+                rack,
+                chain,
+                slot,
+                param,
+            } => Some(LaneKey::RackMidi {
+                host: self.rack_host(rack)?,
+                chain,
+                slot,
+                param,
+            }),
             AutomationTarget::Device { device, param } => {
                 let track = self.id()?;
                 for (kind, slots) in [
@@ -233,7 +246,7 @@ impl<'a> Owner<'a> {
         }
     }
 
-    fn base(&self, key: Address) -> Option<Control> {
+    fn base(&self, key: LaneKey) -> Option<Control> {
         let (target, name, range, value, levels) = match key {
             Address(3, slot, number) => {
                 let grant = self.grant(usize::try_from(slot).ok()?)?;
@@ -300,7 +313,7 @@ impl<'a> Owner<'a> {
         &self,
         kind: DeviceKind,
         slot: usize,
-    ) -> impl Iterator<Item = (Address, Control)> + '_ {
+    ) -> impl Iterator<Item = (LaneKey, Control)> + '_ {
         let (node, target, index) = match kind {
             DeviceKind::Instrument => (&self.node["instrument"], 2, -1),
             DeviceKind::Audio => (&self.node["devices"][slot], 2, slot as i64),
@@ -335,7 +348,7 @@ impl<'a> Owner<'a> {
         parameters
             .into_iter()
             .filter_map(move |(param, name, current, levels)| {
-                let key = Address(target, index, param as i64);
+                let key = AutomationLaneKey(target, index, param as i64);
                 let (low, high) = if custom {
                     (0., 1.)
                 } else {
@@ -348,7 +361,7 @@ impl<'a> Owner<'a> {
                     AutomationTarget::MasterDevice { index: slot, param }
                 };
                 Some((
-                    key,
+                    key.into(),
                     Control {
                         name,
                         lane: AutomationLane {
@@ -366,11 +379,11 @@ impl<'a> Owner<'a> {
         &self,
         ui: &mut Ui,
         row: &mut Row,
-        key: Option<Address>,
+        key: Option<LaneKey>,
         include_tempo: bool,
-    ) -> Option<Address> {
+    ) -> Option<LaneKey> {
         let mut picked = None;
-        let mut option = |ui: &mut Ui, id: Address, label: String, quick_access: bool| {
+        let mut option = |ui: &mut Ui, id: LaneKey, label: String, quick_access: bool| {
             let Some(points) = self.points(id) else {
                 return;
             };
@@ -381,7 +394,7 @@ impl<'a> Owner<'a> {
                 label.clone()
             };
             let response = ui
-                .push_id((quick_access, id.0, id.1, id.2), |ui| {
+                .push_id((quick_access, id), |ui| {
                     ui.selectable_label(key == Some(id), text)
                 })
                 .inner;
@@ -534,7 +547,7 @@ fn device_title(kind: DeviceKind, index: usize) -> String {
 }
 
 impl Row {
-    fn parameter(&mut self, owner: &Owner<'_>) -> Option<Address> {
+    fn parameter(&mut self, owner: &Owner<'_>) -> Option<LaneKey> {
         if self.hosted.is_some() {
             return None;
         }
@@ -564,7 +577,7 @@ impl Row {
         }
     }
 
-    fn select(&mut self, owner: &Owner<'_>, key: Address) {
+    fn select(&mut self, owner: &Owner<'_>, key: LaneKey) {
         self.clear_drag();
         self.edit.automation_range = None;
         self.hosted = None;
@@ -589,7 +602,7 @@ impl Row {
         Some((focus, slot.map_or(-1, |slot| slot as i64)))
     }
 
-    fn resolve(&mut self, owner: &Owner<'_>, key: Address) -> Option<Control> {
+    fn resolve(&mut self, owner: &Owner<'_>, key: LaneKey) -> Option<Control> {
         if let Some(control) = owner.base(key) {
             return Some(control);
         }
@@ -604,7 +617,7 @@ impl Row {
         owner: &Owner<'_>,
         kind: DeviceKind,
         slot: usize,
-    ) -> &[(Address, Control)] {
+    ) -> &[(LaneKey, Control)] {
         if let Some(index) = self
             .devices
             .iter()
@@ -613,6 +626,7 @@ impl Row {
             return &self.devices[index].choices;
         }
         let mut choices: Vec<_> = owner.controls(kind, slot).collect();
+        owner.rack_midi_controls(kind, slot, &mut choices);
         choices.sort_by_cached_key(|(key, _)| !owner.automated(*key));
         &self
             .devices

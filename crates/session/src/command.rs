@@ -372,6 +372,12 @@ pub enum AutomationTarget {
         device: DeviceId,
         param: usize,
     },
+    RackMidi {
+        rack: DeviceId,
+        chain: usize,
+        slot: usize,
+        param: usize,
+    },
     MasterVolume,
     MasterPan,
     MasterDevice {

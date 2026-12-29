@@ -1229,7 +1229,7 @@ impl PortResolver<'_> {
             Endpoint::InstrumentParameter { track, outer } => {
                 let supported = self
                     .instrument_rack(track, outer)
-                    .is_some_and(|rack| rack.supports_macro(parameter as usize));
+                    .is_some_and(|rack| rack.supports_cv_macro(parameter as usize));
                 let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
                 if !supported {
                     return Err(unsupported(

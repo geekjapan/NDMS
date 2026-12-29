@@ -625,7 +625,10 @@ pub(super) fn automatable_controls(
         parameters(stage, node, native.as_ref()).unwrap_or_default()
     };
     params.into_iter().filter(move |p| {
-        support.contains(&p.index) && p.high > p.low && p.snapshot && p.value.is_finite()
+        support.contains(&p.index)
+            && p.high > p.low
+            && (stage == DeviceKind::Midi || p.snapshot)
+            && p.value.is_finite()
     })
 }
 

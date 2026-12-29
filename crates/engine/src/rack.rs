@@ -472,9 +472,9 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
-                rack.process_routed_offline(
+                rack.process_routed_with_timeline(
                     frames,
-                    events,
+                    (events, keys.timeline),
                     ProcessContext {
                         start_frame: start,
                         beat,
@@ -667,16 +667,21 @@ impl TrackMidi {
         })
     }
 
-    pub(crate) fn child_cc_value(&self, rack: usize, chain: usize, slot: usize) -> Option<f32> {
+    pub(crate) fn child_step_cc(
+        &self,
+        rack: usize,
+        chain: usize,
+        slot: usize,
+    ) -> Option<&ndms_midi_effects::StepCc> {
         self.stages.iter().find_map(|stage| match stage {
-            MidiStage::Rack(index, stage) if *index == rack => stage.child_cc_value(chain, slot),
+            MidiStage::Rack(index, stage) if *index == rack => stage.child_step_cc(chain, slot),
             _ => None,
         })
     }
 
-    pub(crate) fn cc_value(&self, source: usize) -> Option<f32> {
+    pub(crate) fn step_cc(&self, source: usize) -> Option<&ndms_midi_effects::StepCc> {
         self.stages.iter().find_map(|stage| match stage {
-            MidiStage::Leaf(first, chain) => chain.cc_value(source.checked_sub(*first)?),
+            MidiStage::Leaf(first, chain) => chain.step_cc(source.checked_sub(*first)?),
             _ => None,
         })
     }
@@ -738,8 +743,7 @@ impl TrackMidi {
         let devices = track["midiEffects"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let automation = MidiAutomation::prepare(doc, track, devices, location)?;
-        let automated = automation.iter().any(MidiAutomation::active);
+        let mut automation = MidiAutomation::prepare(doc, track, devices, location)?;
         let prepare_leaf = |track: &Value, first| {
             MidiChain::prepare(track, rate, tempo)
                 .map(|chain| MidiStage::Leaf(first, chain))
@@ -748,10 +752,9 @@ impl TrackMidi {
                     source,
                 })
         };
-        if !automated
-            && !devices
-                .iter()
-                .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
+        if !devices
+            .iter()
+            .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
         {
             let leaf = prepare_leaf(track, 0)?;
             if matches!(&leaf, MidiStage::Leaf(_, chain) if chain.is_empty()) {
@@ -771,12 +774,6 @@ impl TrackMidi {
         for (index, device) in devices.iter().enumerate() {
             let kind = match device["kind"].as_i64() {
                 Some(kind @ (6 | 7)) => kind,
-                _ if automated => {
-                    leaf_track["midiEffects"] = Value::Array(vec![device.clone()]);
-                    stages.push(prepare_leaf(&leaf_track, index)?);
-                    first = index + 1;
-                    continue;
-                }
                 _ => continue,
             };
             if first < index {
@@ -802,38 +799,7 @@ impl TrackMidi {
                 }
                 None | Some(Value::Null | Value::Bool(false)) => {
                     let state = load(doc, device, RackKind::Midi, &rack_location)?;
-                    for mapping in &state.mappings {
-                        let Some(macro_index) = usize::try_from(mapping.macro_index).ok() else {
-                            continue;
-                        };
-                        if mapping.device > -1000 || !automation[index].controls(macro_index) {
-                            continue;
-                        }
-                        let Some(child) = usize::try_from(mapping.chain)
-                            .ok()
-                            .and_then(|chain| state.chains.get(chain))
-                            .and_then(|chain| {
-                                chain.midi.get((-1000 - i64::from(mapping.device)) as usize)
-                            })
-                        else {
-                            continue;
-                        };
-                        let Some(kind) =
-                            ndms_midi_effects::MidiEffectKind::ALL.get(child.kind as usize)
-                        else {
-                            continue;
-                        };
-                        let parameter = mapping.parameter as usize;
-                        if !kind.automation_parameter_supported(parameter)
-                            || (*kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
-                                && matches!(parameter, 0 | 3))
-                        {
-                            return Err(RenderError::Unsupported {
-                                location: rack_location,
-                                feature: "MIDI rack macro automation changes a child with an unsupported event tail or editor setting".into(),
-                            });
-                        }
-                    }
+                    automation[index].prepare_rack(&state, &rack_location)?;
                     let rack = MidiRack::prepare(&state, rate, tempo)
                         .map_err(|source| error(&rack_location, source))?;
                     stages.push(MidiStage::Rack(index, Box::new(rack)));
@@ -883,7 +849,7 @@ impl TrackMidi {
                     }
                 }
                 MidiStage::Custom(slot, _) | MidiStage::Rack(slot, _) if device == *slot => {
-                    stage.set_automated(child, parameter, value);
+                    stage.set_automated(0, child, parameter, value);
                     return;
                 }
                 _ => {}
@@ -901,6 +867,16 @@ impl TrackMidi {
             .all(|stage| !matches!(stage, MidiStage::Custom(..)))
     }
 
+    pub(crate) fn set_sample_phase(&mut self, phase: f64) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(_, chain) => chain.set_sample_phase(phase),
+                MidiStage::Rack(_, rack) => rack.set_sample_phase(phase),
+                MidiStage::Custom(..) => {}
+            }
+        }
+    }
+
     pub(crate) fn time_jump(&mut self, beats: f64) {
         for stage in &mut self.stages {
             match stage {
@@ -915,24 +891,31 @@ impl TrackMidi {
         self.stages.len() > 1
     }
 
-    pub(crate) fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
-        let mut sum = 0_u64;
+    pub(crate) fn preserves_note_lengths(&self) -> bool {
+        self.stages.iter().all(MidiStage::preserves_note_lengths)
+    }
+
+    pub(crate) fn tail(&self, max_note_beats: f64) -> Option<ndms_midi_effects::MidiTail> {
+        let mut tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         for stage in &self.stages {
-            let tail = match stage {
+            match stage {
                 MidiStage::Leaf(index, chain) => {
-                    let automation = self.automation.get(*index);
-                    chain.tail_frames_with_arp_bounds(
-                        max_note_beats,
-                        automation.and_then(|lanes| lanes.bound(0, f32::min)),
-                        automation.and_then(|lanes| lanes.bound(3, f32::max)),
-                    )
+                    tail = chain.tail_with_automation(tail, |slot, parameter| {
+                        self.automation.get(index + slot)?.bounds(parameter)
+                    })?;
                 }
-                MidiStage::Custom(_, custom) => Some(custom.tail_frames()),
-                MidiStage::Rack(_, rack) => rack.tail_frames(max_note_beats),
-            }?;
-            sum = sum.checked_add(tail)?;
+                MidiStage::Custom(_, custom) => {
+                    tail.frames = tail.frames.checked_add(custom.tail_frames())?
+                }
+                MidiStage::Rack(index, rack) => {
+                    let bounds = &self.automation[*index].rack_bounds;
+                    tail = rack.tail_with_automation(tail, |chain, slot, param| {
+                        bounds.get(chain, slot, param)
+                    })?;
+                }
+            }
         }
-        Some(sum)
+        Some(tail)
     }
 
     pub(crate) fn reset(&mut self) {
@@ -966,6 +949,7 @@ impl TrackMidi {
         (input, replays): (&mut [MidiEvent], &[crate::LiveMidiEvent]),
         (output, intermediate): (&mut Vec<MidiEvent>, &mut Vec<MidiEvent>),
     ) -> bool {
+        let mut clip_lengths = true;
         for (index, stage) in self.stages.iter_mut().enumerate() {
             if index != 0 {
                 std::mem::swap(output, intermediate);
@@ -976,24 +960,29 @@ impl TrackMidi {
                 intermediate.as_mut_slice()
             };
             output.clear();
-            let automation = self
-                .automation
-                .get(stage.slot())
-                .filter(|automation| !matches!(sampling, Sampling::Stopped) && automation.active());
+            // Keep adjacent leaves in one chain so each device sees the
+            // duration produced upstream, including an unknown live duration.
+            let automation = match stage {
+                _ if matches!(sampling, Sampling::Stopped) => &[][..],
+                MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
+                MidiStage::Rack(slot, _) | MidiStage::Custom(slot, _) => {
+                    std::slice::from_ref(&self.automation[*slot])
+                }
+            };
             let mut offset = 0;
             let mut note_limit = MAX_BLOCK_NOTES;
             while offset < frames {
                 let frame = start.saturating_add(u64::from(offset));
                 let beat = clock.beat(frame);
                 let mut span = (frames - offset) as usize;
-                if let Some(automation) = automation {
+                for (slot, automation) in automation.iter().enumerate() {
                     automation.apply(
                         (clock, sampling),
                         frame,
                         beat,
                         &mut span,
                         |child, parameter, value| {
-                            stage.set_automated(child, parameter, value);
+                            stage.set_automated(slot, child, parameter, value);
                         },
                     );
                 }
@@ -1009,7 +998,13 @@ impl TrackMidi {
                     (span, track, activity),
                     (piece, note_limit, track_panic),
                     (
-                        |note| timeline.arrangement_note_length_beats(note),
+                        |note| {
+                            if clip_lengths {
+                                timeline.arrangement_note_length_beats(note)
+                            } else {
+                                None
+                            }
+                        },
                         |event| replays.iter().any(|queued| queued.replays_note(event)),
                     ),
                     |mut event| {
@@ -1033,6 +1028,7 @@ impl TrackMidi {
                 source = remaining;
                 offset += span;
             }
+            clip_lengths &= stage.preserves_note_lengths();
             if let (Some(activity), MidiStage::Rack(slot, _)) = (activity, stage)
                 && output.iter().any(crate::instrument::is_activity_event)
             {
@@ -1044,17 +1040,25 @@ impl TrackMidi {
 }
 
 impl MidiStage {
-    fn slot(&self) -> usize {
+    fn preserves_note_lengths(&self) -> bool {
         match self {
-            Self::Leaf(slot, _) | Self::Rack(slot, _) | Self::Custom(slot, _) => *slot,
+            Self::Leaf(_, chain) => chain.preserves_note_lengths(),
+            Self::Rack(_, rack) => rack.preserves_note_lengths(),
+            Self::Custom(..) => false,
         }
     }
 
-    fn set_automated(&mut self, child: Option<(usize, usize)>, parameter: usize, value: f32) {
+    fn set_automated(
+        &mut self,
+        device: usize,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        value: f32,
+    ) {
         match (self, child) {
             (Self::Custom(_, custom), None) => custom.set_parameter(parameter as u32, value),
             (Self::Leaf(_, chain), None) => {
-                chain.set_parameter(0, parameter, value);
+                chain.set_parameter(device, parameter, value);
             }
             (Self::Rack(_, rack), None) => {
                 rack.set_macro(parameter, value);

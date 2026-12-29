@@ -3,7 +3,9 @@
 pub(crate) mod builtin;
 pub(crate) mod mapping;
 pub(crate) mod overrides;
+mod rack_midi;
 mod recording;
+use rack_midi::RackMidiLane;
 pub use recording::{ParameterCheckpoint, RecordedParameters};
 
 use serde_json::{Value, json};
@@ -21,6 +23,7 @@ struct LaneAddress {
     device: i64,
     param: i64,
     parameter_id: Option<ParameterId>,
+    rack_midi: Option<RackMidiLane>,
     range: (f64, f64),
     custom_before: Option<f64>,
 }
@@ -125,6 +128,14 @@ impl LaneAddress {
                 parameter_id = Some(ParameterId::Plugin(plugin, parameter));
                 (track, 3, index as i64, -1, (0.0, 1.0))
             }
+            RackMidi {
+                rack,
+                chain,
+                slot,
+                param,
+            } => {
+                return RackMidiLane::address(edit, rack, chain, slot, param);
+            }
             Device { device, param } => {
                 let pos = device::position(edit, device)?;
                 let node = device::get(edit, pos);
@@ -163,6 +174,7 @@ impl LaneAddress {
             device,
             param,
             parameter_id,
+            rack_midi: None,
             range,
             custom_before: None,
         })
@@ -217,6 +229,7 @@ impl LaneAddress {
             param,
             parameter_id,
             range: (0., 1.),
+            rack_midi: None,
             custom_before: Some(before),
         })
     }
@@ -236,10 +249,14 @@ impl LaneAddress {
             .enumerate()
             .filter(|(_, lane)| {
                 lane.is_object()
-                    && lane["chain"].is_null()
                     && lane["target"].as_i64().unwrap_or(0) == self.kind
                     && lane["deviceIndex"].as_i64().unwrap_or(-1) == self.device
-                    && if let Some(id) = &self.parameter_id {
+                    && if let Some(path) = &self.rack_midi {
+                        RackMidiLane::matches(lane, path.chain, path.slot)
+                            && lane["paramIndex"].as_i64() == Some(self.param)
+                    } else if !lane["chain"].is_null() {
+                        false
+                    } else if let Some(id) = &self.parameter_id {
                         id.matches(lane)
                     } else {
                         lane["slot"].is_null()
@@ -247,7 +264,7 @@ impl LaneAddress {
                     }
             });
         let first = matches.next();
-        if (self.parameter_id.is_some() || self.custom_before.is_some())
+        if (self.parameter_id.is_some() || self.custom_before.is_some() || self.rack_midi.is_some())
             && first.is_some_and(|(_, lane)| {
                 lane["suppressRead"] == true
                     || (self.parameter_id.is_none() && !lane["pluginParamId"].is_null())
@@ -265,6 +282,10 @@ impl LaneAddress {
 
     fn new_row(&self) -> Value {
         let mut row = json!({"target":self.kind, "deviceIndex":self.device, "paramIndex":self.param, "points":[]});
+        if let Some(path) = &self.rack_midi {
+            row["chain"] = json!(path.chain);
+            row["slot"] = json!(-1000 - path.slot as i64);
+        }
         if let Some(id) = &self.parameter_id {
             row["pluginParamId"] = match id {
                 ParameterId::Builtin(id) => json!(id),

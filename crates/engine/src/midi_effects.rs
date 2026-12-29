@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 
+use ndms_midi_effects::StepCc;
 use ndms_mixer::EffectId;
 use ndms_project::ProjectDocument;
 use ndms_racks::RackKind;
@@ -14,6 +15,8 @@ use crate::{
     MidiEffectObserver, NodeId, RenderError, Renderer, TrackSource, effects::Effects,
     instrument::PlayedInstrument, rack,
 };
+
+const _: () = assert!(crate::MIX_FRAMES <= StepCc::HISTORY_FRAMES);
 
 enum CcSource {
     Leaf(usize),
@@ -32,13 +35,20 @@ impl CcSource {
         }
     }
 
+    fn steps<'a>(&self, source: &'a PlayedInstrument) -> Option<&'a StepCc> {
+        match *self {
+            Self::Leaf(index) => source.chain.step_cc(index),
+            Self::MidiRack(index, chain, slot) => source.chain.child_step_cc(index, chain, slot),
+            Self::InstrumentRack(..) => None,
+        }
+    }
+
     fn read(&self, source: &PlayedInstrument) -> Option<f32> {
         match *self {
-            Self::Leaf(index) => source.chain.cc_value(index),
-            Self::MidiRack(index, chain, slot) => source.chain.child_cc_value(index, chain, slot),
             Self::InstrumentRack(outer, chain, slot) => {
                 source.instrument.rack(outer)?.child_cc_value(chain, slot)
             }
+            _ => self.steps(source).map(StepCc::latest),
         }
     }
 }
@@ -67,6 +77,24 @@ pub(crate) struct CcRoute {
 }
 
 impl CcRoute {
+    fn scale(&self, lane: f32) -> f32 {
+        self.min + self.width * (lane * self.depth).clamp(0., 1.)
+    }
+
+    pub(crate) fn insert_value(
+        &self,
+        source: &TrackSource,
+        frame: u64,
+        span: &mut usize,
+    ) -> Option<f32> {
+        if let TrackSource::Instrument(instrument) = source
+            && let Some(steps) = self.source.steps(instrument)
+        {
+            return Some(self.scale(steps.at(frame, span)));
+        }
+        self.value.get()
+    }
+
     pub(crate) fn insert_child(&self, insert: usize) -> Option<Option<(usize, usize)>> {
         match self.destination {
             Destination::Insert { slot, child } if slot == insert => Some(child),
@@ -351,10 +379,7 @@ fn effect_range(kind: i64, parameter: u32) -> Option<(f32, f32)> {
 // Rack MIDI runs during synthesis, so its CC lane here is from the previous pass.
 pub(crate) fn update_cc(routes: &[CcRoute], instrument: &mut PlayedInstrument) {
     for route in routes {
-        let value = route
-            .source
-            .read(instrument)
-            .map(|lane| route.min + route.width * (lane * route.depth).clamp(0.0, 1.0));
+        let value = route.source.read(instrument).map(|lane| route.scale(lane));
         route.value.set(value);
         if let (Destination::RackChild { outer, chain, slot }, Some(value)) =
             (route.destination, value)
