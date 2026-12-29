@@ -509,10 +509,10 @@ impl Arrangement {
                     / 12.)
                     .exp2();
                 let elapsed = *split_frame as f64 / f64::from(wave.sample_rate) / speed;
+                let start = song.tempo.playback_sample_at(source.start, 1.);
                 (
                     *clip,
-                    song.tempo
-                        .beat_at_seconds(song.tempo.seconds_at(source.start) + elapsed),
+                    song.tempo.playback_beat_at_sample(start + elapsed, 1.),
                 )
             }
             _ => return,
