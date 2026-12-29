@@ -23,8 +23,8 @@ pub use passes::{ProjectLoop, TakeFrame};
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, unroll_midi};
 pub use preview::{PreviewNote, TakePreview};
 pub use project::{
-    MidiReplay, ProjectTempo, RETURNED_NOTE_BEATS, SessionTempoAnchor, midi_recording_target,
-    select_saved_audio_take,
+    LeadIn, MidiReplay, ProjectTempo, RETURNED_NOTE_BEATS, SessionTempoAnchor,
+    midi_recording_target, select_saved_audio_take,
 };
 pub use slot_tempo::SlotTempo;
 pub use spool::{AudioTake, Recording, Take, recover};

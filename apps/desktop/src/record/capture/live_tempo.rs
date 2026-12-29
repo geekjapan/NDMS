@@ -314,6 +314,7 @@ impl Capture {
             previous: first.previous,
             held: last.held,
             region,
+            count_in: None,
         };
         if self.tempo.slot.is_some() {
             self.write_slot_tempo(change);
