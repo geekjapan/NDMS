@@ -262,7 +262,8 @@ const SOFTWARE_FALLBACK_NOTICE: &str =
     "Default graphics failed to initialize. This run uses CPU rendering.";
 const RECOVERY_NOTICE: &str =
     "Saved graphics settings failed to initialize. This run uses default graphics settings.";
-const INTERRUPTION_NOTICE: &str = "A previous startup with these graphics settings ended before its first frame was confirmed. This run uses default graphics settings.";
+const INTERRUPTION_NOTICE: &str =
+    "The previous start ended before its first frame. Graphics settings were reset to Automatic.";
 const DEFERRED_NOTICE: &str =
     "Graphics startup recovery is unavailable. This run uses default graphics settings.";
 
@@ -445,7 +446,7 @@ impl Startup {
 
         eprintln!("Could not initialize the saved graphics settings: {error}");
         if let Some(file) = self.failure_file() {
-            match write_options(&file, self.saved) {
+            match write_json(&file, self.saved) {
                 Ok(()) => pending.complete(),
                 Err(error) => eprintln!("Could not save the graphics startup failure: {error}"),
             }
@@ -481,6 +482,9 @@ impl Startup {
         match result {
             Ok((mode, pending)) => {
                 self.mode = mode;
+                if mode == Mode::Interrupted {
+                    self.saved = Options::default();
+                }
                 self.pending = pending.map(Rc::new);
             }
             Err(error) => {
@@ -503,7 +507,7 @@ impl Startup {
 
     fn save(&self, options: Options) -> io::Result<()> {
         let file = self.file.as_deref().ok_or(io::ErrorKind::NotFound)?;
-        write_options(file, options)?;
+        write_json(file, options)?;
         let root = file.parent().ok_or(io::ErrorKind::NotFound)?;
         let records = [
             root.join(Pending::FILE_NAME),
@@ -558,9 +562,29 @@ impl Pending {
     fn begin(root: &Path, lock: File, options: Options) -> io::Result<Option<Self>> {
         let path = root.join(Self::FILE_NAME);
         if Self::read(&path)? == Some(options) {
+            // The lock excludes live trials. Re-read the preferences because a
+            // different instance may have saved a new choice since our launch.
+            let config = root.join("graphics.json");
+            let bytes = fs::read(&config)?;
+            if Options::read(&bytes) != (options, false) {
+                return Err(io::Error::other(
+                    "Graphics preferences changed during recovery",
+                ));
+            }
+            let mut json = serde_json::from_slice::<serde_json::Value>(&bytes)?;
+            let defaults = serde_json::to_value(Options::default())?;
+            match (&mut json, defaults) {
+                (serde_json::Value::Object(map), serde_json::Value::Object(fields)) => {
+                    map.extend(fields);
+                    write_json(&config, json)?;
+                }
+                // The legacy format only stored the presentation string.
+                _ => write_json(&config, Options::default())?,
+            }
+            fs::remove_file(&path)?;
             return Ok(None);
         }
-        write_options(&path, options)?;
+        write_json(&path, options)?;
         Ok(Some(Self {
             lock: RefCell::new(Some(lock)),
             path,
@@ -592,7 +616,7 @@ impl Pending {
     }
 }
 
-fn write_options(file: &Path, options: Options) -> io::Result<()> {
+fn write_json(file: &Path, options: impl Serialize) -> io::Result<()> {
     let directory = file.parent().ok_or(io::ErrorKind::NotFound)?;
     fs::create_dir_all(directory)?;
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
@@ -757,7 +781,7 @@ impl Graphics {
             ui.label(tr(notice));
             if matches!(
                 self.startup.mode,
-                Mode::Recovered | Mode::Interrupted | Mode::Deferred | Mode::SoftwareFallback
+                Mode::Recovered | Mode::Deferred | Mode::SoftwareFallback
             ) {
                 ui.small(tr(
                     "Choose new graphics settings and apply them before restarting.",
@@ -1414,21 +1438,26 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            assert_eq!(fs::read(&marker).unwrap(), interrupted);
-            assert_eq!(fs::read(&config).unwrap(), br#""immediate""#);
+            if safe {
+                assert_eq!(fs::read(&marker).unwrap(), interrupted);
+                assert_eq!(fs::read(&config).unwrap(), br#""immediate""#);
+            } else {
+                assert!(!marker.exists());
+                assert_eq!(Startup::load(Some(path), false).saved, Options::default());
+            }
             assert!(!path.join("graphics-failed.json").exists());
         }
 
         let startup = Startup::load(Some(path), false);
-        startup.save(Options::default()).unwrap();
-        Startup::load(Some(path), false)
+        assert_eq!(startup.mode, Mode::Saved);
+        startup
+            .clone()
             .launch(|attempt, _| {
                 assert_eq!(attempt.mode, Mode::Saved);
                 assert!(native(&attempt).vsync);
                 Ok(())
             })
             .unwrap();
-        assert_eq!(fs::read(&marker).unwrap(), interrupted);
 
         startup.save(saved).unwrap();
         assert!(!marker.exists());
@@ -1438,6 +1467,39 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn f2119_interrupted_reset_preserves_other_fields_and_newer_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("graphics.json");
+        let marker = dir.path().join(Pending::FILE_NAME);
+        for concurrent in [false, true] {
+            let bytes = br#"{"rendering":"cpu","presentation":"immediate","extra":[1,2]}"#;
+            fs::write(&file, bytes).unwrap();
+            fs::write(&marker, bytes).unwrap();
+            let startup = Startup::load(Some(dir.path()), false);
+            if concurrent {
+                fs::write(&file, br#"{"presentation":"immediate","extra":[1,2]}"#).unwrap();
+            }
+            startup
+                .launch(|attempt, _| {
+                    assert!(matches!(attempt.mode, Mode::Interrupted | Mode::Deferred));
+                    assert_eq!(attempt.effective(), Options::default());
+                    Ok(())
+                })
+                .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(json["extra"], serde_json::json!([1, 2]));
+            let next = Startup::load(Some(dir.path()), false);
+            assert_eq!(next.saved.rendering, Rendering::Automatic);
+            assert_eq!(
+                next.saved.presentation == Presentation::Immediate,
+                concurrent
+            );
+            assert_eq!(marker.exists(), concurrent);
+        }
     }
 
     #[test]

@@ -528,8 +528,8 @@ impl Language {
             "Saved graphics settings failed to initialize. This run uses default graphics settings." => {
                 "保存済みのグラフィックス設定で初期化できなかったため、今回は既定の設定を使います。"
             }
-            "A previous startup with these graphics settings ended before its first frame was confirmed. This run uses default graphics settings." => {
-                "このグラフィックス設定での前回の起動は最初の描画完了を確認できずに終了したため、今回は既定の設定を使います。"
+            "The previous start ended before its first frame. Graphics settings were reset to Automatic." => {
+                "前回の起動で最初の描画を確認できなかったため、グラフィックス設定を自動に戻しました。"
             }
             "Graphics startup recovery is unavailable. This run uses default graphics settings." => {
                 "グラフィックス起動時の復旧を利用できないため、今回は既定の設定を使います。"
