@@ -12,7 +12,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
 
 use eframe::egui::{self, Ui};
-use ndms_session::preset::{self, GrainSource, PresetPatch, PresetTarget, RackPreset};
+use ndms_session::preset::{self, GrainSample, GrainSource, PresetPatch, PresetTarget, RackPreset};
 use ndms_session::{Command, DeviceId, DeviceKind, EditPreview, ProjectSession, Stamp, TrackId};
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -66,9 +66,46 @@ pub(super) struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    grain: Option<GrainSource>,
+    grain: Option<PortableGrain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rack: Option<PortableRack>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PortableGrain {
+    Factory(GrainSource),
+    Embedded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<GrainSource>,
+        #[serde(flatten, with = "GrainFile")]
+        sample: GrainSample,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "GrainSample", rename_all = "camelCase")]
+struct GrainFile {
+    root_note: u8,
+    #[serde(serialize_with = "encode_grain", deserialize_with = "decode_grain")]
+    wav: Arc<[u8]>,
+}
+
+fn encode_grain<S: Serializer>(wav: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&STANDARD.encode(wav))
+}
+
+fn decode_grain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+    let encoded = String::deserialize(deserializer)?;
+    let limit = ndms_project::MAX_STATE_BYTES;
+    if encoded.len() > limit.div_ceil(3) * 4 {
+        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    }
+    let wav = STANDARD.decode(encoded).map_err(de::Error::custom)?;
+    if wav.len() > limit {
+        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    }
+    Ok(wav.into())
 }
 
 #[derive(Clone)]
@@ -347,12 +384,18 @@ impl Preset {
         preset::valid_preset_name(&self.name).then_some(())?;
         let builtin = i32::try_from(self.kind).ok()?;
         let mut patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
-        if self.grain.is_some()
-            && (self.family != Family::Instrument || builtin != 10 || self.aurora.is_some())
-        {
-            return None;
+        if let Some(grain) = &self.grain {
+            if self.family != Family::Instrument || builtin != 10 || self.aurora.is_some() {
+                return None;
+            }
+            match grain {
+                PortableGrain::Factory(source) => patch.grain_source = Some(*source),
+                PortableGrain::Embedded { sample, source } => {
+                    patch.grain_sample = Some(sample.clone());
+                    patch.grain_source = *source;
+                }
+            }
         }
-        patch.grain_source = self.grain;
         Some(patch)
     }
 
@@ -450,24 +493,9 @@ impl Device<'_> {
             None
         };
         let grain = if self.family == Family::Instrument && self.kind == 10 {
-            let doc = session.document();
-            let index = session
-                .track_index(self.track)
-                .ok_or("Grain track is unavailable.")?;
-            let sampler = &doc.manifest()["tracks"][index]["instrument"]["sampler"];
-            let source =
-                GrainSource::from_sampler(sampler).ok_or("Grain source is unavailable.")?;
-            let info = session
-                .sample_instrument_info(self.track, ndms_session::SampleInstrumentKind::Grain)
-                .map_err(|error| error.to_string())?
-                .ok_or("Grain sample is unavailable.")?;
-            let (asset, root) = source.prepare().map_err(|error| error.to_string())?;
-            if info.sample_id != ndms_session::PreparedSampleInfo::id_for(asset.info())
-                || info.root != root
-            {
-                return Err("Grain sample or root note has changed.".into());
-            }
-            Some(source)
+            GrainSample::capture(session, self.track)
+                .map_err(|error| format!("Could not save Grain preset: {error}"))?
+                .map(|(sample, source)| PortableGrain::Embedded { sample, source })
         } else {
             None
         };

@@ -20,7 +20,8 @@ use super::{
 };
 
 mod grain;
-pub use grain::GrainSource;
+use grain::GrainInput;
+pub use grain::{GrainSample, GrainSource};
 mod rack;
 pub(super) use rack::apply as apply_rack;
 pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
@@ -44,6 +45,8 @@ pub struct PresetPatch {
     pub values: Vec<Option<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grain_source: Option<GrainSource>,
+    #[serde(skip)]
+    pub grain_sample: Option<GrainSample>,
     #[serde(skip)]
     aurora_tables: Option<PresetTables>,
 }
@@ -248,6 +251,7 @@ impl PresetPatch {
             builtin_kind,
             values,
             grain_source: None,
+            grain_sample: None,
             aurora_tables: None,
         })
     }
@@ -311,6 +315,7 @@ impl PresetPatch {
             builtin_kind,
             values,
             grain_source: None,
+            grain_sample: None,
             aurora_tables: None,
         })
     }
@@ -372,11 +377,7 @@ fn read_node(
 
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
     let builtin = code(device, kind)?;
-    // The browser also captures Aurora tables and verified built-in Grain sources.
-    let grain = builtin == 10 && GrainSource::from_sampler(&device["sampler"]).is_some();
-    if (kind == DeviceKind::Instrument
-        && !grain
-        && !matches!(builtin, 0 | 2 | 5..=9 | 11 | 13..=16))
+    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=11 | 13..=16))
         || (kind == DeviceKind::Audio && (builtin == 15 || !device["state"].is_null()))
     {
         return Err(UNSUPPORTED);
@@ -475,9 +476,16 @@ pub fn state(
 }
 
 impl PresetPatch {
+    fn grain_input(&self) -> Option<GrainInput<'_>> {
+        match &self.grain_sample {
+            Some(sample) => Some(GrainInput::Embedded(sample, self.grain_source)),
+            None => self.grain_source.map(GrainInput::Factory),
+        }
+    }
+
     fn validate(&self) -> Result<(), SessionError> {
         let controls = controls(self.kind, self.builtin_kind).ok_or(UNSUPPORTED)?;
-        if self.grain_source.is_some()
+        if self.grain_input().is_some()
             && (self.kind != DeviceKind::Instrument || self.builtin_kind != 10)
             || controls.len() != self.values.len()
             || controls
@@ -492,7 +500,7 @@ impl PresetPatch {
 
     pub fn rack_parameters(&self) -> Option<Vec<(usize, f32)>> {
         self.validate().ok()?;
-        (self.aurora_tables.is_none() && self.grain_source.is_none()).then(|| {
+        (self.aurora_tables.is_none() && self.grain_input().is_none()).then(|| {
             self.values
                 .iter()
                 .enumerate()
@@ -566,8 +574,8 @@ pub(super) fn apply(
             "preset needs a matching built-in device",
         ));
     }
-    if let Some(source) = patch.grain_source {
-        let (asset, root) = source.prepare()?;
+    if let Some(input) = patch.grain_input() {
+        let (asset, root, source) = input.prepare()?;
         let sample_id = crate::PreparedSampleInfo::id_for(asset.info());
         let id = edit.ids.0[track].id;
         crate::prepared_sample::InstrumentSample::new(
@@ -577,8 +585,15 @@ pub(super) fn apply(
             "Sample 1".to_owned(),
         )
         .install(edit, id)?;
-        get_mut(edit, pos)?["sampler"]["ndmsGrainSource"] =
-            json!({"id":source, "sampleId":sample_id});
+        let sampler = object(&mut get_mut(edit, pos)?["sampler"], "sampler")?;
+        if let Some(id) = source {
+            sampler.insert(
+                "ndmsGrainSource".into(),
+                json!({"id":id, "sampleId":sample_id}),
+            );
+        } else {
+            sampler.remove("ndmsGrainSource");
+        }
     }
     if let Some(tables) = &patch.aurora_tables {
         if kind != DeviceKind::Instrument || builtin != AURORA {

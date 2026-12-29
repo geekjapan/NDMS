@@ -2,6 +2,7 @@
 // Adapted from GrainSources.cs, GrainSourceLibrary.cs and KitDsp.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod sample;
 mod strikes;
 mod textures;
 mod tones;
@@ -16,6 +17,9 @@ use ndms_project::PreparedAudio;
 use serde::{Deserialize, Serialize};
 
 use crate::SessionError;
+
+pub(crate) use sample::GrainInput;
+pub use sample::GrainSample;
 
 const RATE: usize = 48_000;
 type Frame = [f64; 2];
@@ -103,7 +107,11 @@ impl GrainSource {
 
     /// Synthesize only on selection or audition, never during catalog enumeration or playback.
     pub fn prepare(self) -> Result<(PreparedAudio, u8), SessionError> {
-        let (id, _, root, seconds, render) = self.spec();
+        Ok((PreparedAudio::stage(self.pcm(), 2)?, self.spec().2))
+    }
+
+    fn pcm(self) -> Arc<Audio> {
+        let (id, _, _, seconds, render) = self.spec();
         // Keep only the last few immutable PCM buffers. Staging is project-specific.
         // The control thread releases the cache lock before generating or writing any samples.
         static RECENT: Mutex<Vec<(GrainSource, Arc<Audio>)>> = Mutex::new(Vec::new());
@@ -113,7 +121,7 @@ impl GrainSource {
             .iter()
             .find(|(key, _)| *key == self)
             .map(|(_, pcm)| pcm.clone());
-        let pcm = cached.unwrap_or_else(|| {
+        cached.unwrap_or_else(|| {
             let mut frames = vec![[0.0; 2]; samples(seconds)];
             render(&mut frames, &mut Rng::new(id));
             let extra = if matches!(self, Self::Sub | Self::SawBass | Self::FmGrowl) {
@@ -127,8 +135,7 @@ impl GrainSource {
             recent.insert(0, (self, pcm.clone()));
             recent.truncate(4);
             pcm
-        });
-        Ok((PreparedAudio::stage(pcm, 2)?, root))
+        })
     }
 }
 
