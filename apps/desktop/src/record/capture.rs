@@ -48,20 +48,21 @@ mod midi;
 ))]
 pub(super) use midi::set_input_frame;
 
+mod device;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use device::Input;
 use ndms_engine::{HardwareMonitorRoute, NodeId};
-use ndms_io::{
-    ChannelPair, Input, InputChannels, InputDevice, InputRoute, InputStatus, OutputMonitor,
-};
+use ndms_io::{ChannelPair, InputChannels, InputDevice, InputRoute, InputStatus, OutputMonitor};
 use ndms_realtime::{BusCapture, GraphStamp, SessionEvent, SessionEventKind};
 use ndms_recording::SessionWrap;
 use ndms_recording::{
-    AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
-    RecordingError, RecordingSpan as Range, SessionTempoAnchor, Source,
+    AudioRoute, CaptureStats, InputTime, MidiMode, MidiRoute, ProjectLoop, Recorder,
+    RecordingConfig, RecordingError, RecordingSpan as Range, SessionTempoAnchor, Source,
 };
 use ndms_session::{ProjectSession, SessionTakePlan, Stamp};
 use ndms_transport::TempoMap;
@@ -672,20 +673,6 @@ impl Session {
     }
 }
 
-fn use_output_clock(input: u32, output: u32, frames: i64, bus: bool) -> Result<bool, String> {
-    if input == output {
-        Ok(true)
-    } else if frames == 0 && !bus {
-        // Without pre-roll or a bus the physical input can record on its own clock.
-        Ok(false)
-    } else {
-        Err(
-            "Arrangement count-in requires the input and output to use the same sample rate."
-                .into(),
-        )
-    }
-}
-
 impl Capture {
     pub(super) fn start(
         root: &Path,
@@ -830,46 +817,17 @@ impl Capture {
             return Err("No armed input is available on the selected device.".into());
         }
         let device = device.filter(|_| !mappings.is_empty());
-        let rate = device.as_ref().map_or_else(
-            || {
-                bus.as_ref().map_or_else(
-                    || {
-                        slot.map_or_else(
-                            || {
-                                rolling.as_ref().map_or_else(
-                                    || count_in.as_ref().map_or(48_000, |plan| plan.rate),
-                                    |plan| plan.rate,
-                                )
-                            },
-                            |plan| plan.rate,
-                        )
-                    },
-                    |(rate, _)| *rate,
-                )
-            },
-            |device| device.config().sample_rate,
-        );
-        let count_in = match count_in {
-            Some(plan) if use_output_clock(rate, plan.rate, plan.frames, bus.is_some())? => {
-                Some(plan)
-            }
-            _ => None,
-        };
+        // The song's clock places the take. A device at another rate keeps its own samples, and
+        // only their length and position are converted (EngineRecording.cpp:206-212, 540-541).
+        let input_rate = device.as_ref().map(|device| device.config().sample_rate);
+        let rate = (bus.as_ref().map(|(rate, _)| *rate))
+            .or(slot.map(|plan| plan.rate))
+            .or(rolling.as_ref().map(|plan| plan.rate))
+            .or(count_in.as_ref().map(|plan| plan.rate))
+            .or(input_rate)
+            .unwrap_or(48_000);
+        let input_time = InputTime::new(rate, input_rate.unwrap_or(rate));
         let clock = count_in.as_ref().map(|plan| plan.clock.clone()).or(clock);
-        if rolling.as_ref().is_some_and(|plan| rate != plan.rate) {
-            return Err("Arrangement playback and the input must use the same sample rate.".into());
-        }
-        if slot.is_some_and(|plan| rate != plan.rate) {
-            return Err("The Session input and playback must use the same sample rate.".into());
-        }
-        if bus
-            .as_ref()
-            .is_some_and(|(output_rate, _)| rate != *output_rate)
-        {
-            return Err(
-                "The physical input and internal bus must use the same sample rate.".into(),
-            );
-        }
         let monitors: Vec<_> = selected_audio
             .iter()
             .filter(|(index, _)| settings.input_port.is_none() && tracks[*index]["monitor"] == true)
@@ -921,7 +879,11 @@ impl Capture {
             .into_iter()
             .map(|(track, (first, width))| (track, AudioSource::Physical(first, width)))
             .chain(bus_tracks)
-            .map(|(track, source)| source.route(track, settings))
+            .map(|(track, source)| {
+                let mut route = source.route(track, settings);
+                route.source = route.source.at_input_rate(input_time);
+                route
+            })
             .collect::<Vec<_>>();
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         if !midi_routes.is_empty() {
@@ -1043,14 +1005,16 @@ impl Capture {
         let audio_clock = match (&count_in, clock) {
             (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.frames)),
             (_, clock) => clock,
-        };
+        }
+        .map(|clock| clock.at_rate(rate));
+        let input_start = input_time.input_frame(span.start);
         let mut output_monitor = None;
         let input = device
             .map(|device| {
                 if let Some(output_rate) = monitor_rate.filter(|_| !monitors.is_empty()) {
                     let (input, outputs) = device.start_monitored_recording(
                         generation,
-                        span.start,
+                        input_start,
                         routes,
                         audio_clock,
                         (&monitors, output_rate),
@@ -1061,14 +1025,15 @@ impl Capture {
                 } else if slot.is_some() {
                     device.start_session_recording(
                         generation,
-                        span.start,
+                        input_start,
                         routes,
                         None,
                         audio_clock,
                     )
                 } else {
-                    device.start_recording(generation, span.start, routes, None, audio_clock)
+                    device.start_recording(generation, input_start, routes, None, audio_clock)
                 }
+                .map(|input| Input::new(input, input_time))
             })
             .transpose()
             .map_err(|error| {
@@ -1262,6 +1227,12 @@ impl Capture {
                 let _ = self.recorder.flush();
             }
         }
+    }
+
+    /// Block until the writer has taken in everything that the input has delivered.
+    #[cfg(test)]
+    pub(super) fn wait_for_audio(&self) {
+        assert!(self.recorder.flush(), "the recording writer stopped");
     }
 
     #[cfg(test)]
@@ -2045,7 +2016,10 @@ impl Capture {
 
     #[cfg(test)]
     pub(super) fn test_take_host_time(&self) -> Option<u64> {
-        self.count_in.as_ref()?.clock.host_time()
+        match &self.rolling {
+            Some(rolling) => rolling.timing.plan.clock.host_time(),
+            None => self.count_in.as_ref()?.clock.host_time(),
+        }
     }
 
     pub(super) fn count_in_waiting(&self) -> bool {
@@ -4867,15 +4841,6 @@ mod tests {
         let tempo = TempoMap::from_manifest(reopened.manifest()).unwrap();
         assert_eq!(tempo.beat_to_frame(start, 48_000), 200);
         assert_eq!(tempo.beat_to_frame(start + length, 48_000), 1_200);
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    #[test]
-    fn f0876_only_an_optional_session_clock_can_fall_back_to_input_rate() {
-        assert!(!super::use_output_clock(44_100, 48_000, 0, false).unwrap());
-        assert!(super::use_output_clock(48_000, 48_000, 0, false).unwrap());
-        assert!(super::use_output_clock(44_100, 48_000, 1, false).is_err());
-        assert!(super::use_output_clock(44_100, 48_000, 0, true).is_err());
     }
 
     #[test]

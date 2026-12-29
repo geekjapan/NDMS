@@ -13,7 +13,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::preview::TakePreview;
 use crate::spool::{AudioFrame, Event, LockedJournal, Spool, Stop, write_parameter_checkpoint};
-use crate::{CaptureStats, ProjectLoop, Recording, RecordingConfig, RecordingError};
+use crate::{CaptureStats, InputTime, ProjectLoop, Recording, RecordingConfig, RecordingError};
 
 const STOPPED: u64 = 1 << 63;
 
@@ -126,6 +126,7 @@ pub struct AudioInput {
     shared: Arc<Shared>,
     producer: Producer<AudioFrame>,
     route: usize,
+    time: InputTime,
     delay: u64,
     next_frame: u64,
 }
@@ -137,6 +138,7 @@ impl AudioInput {
     }
 
     /// Time is on the caller's common capture clock before physical latency compensation.
+    /// An input at another rate counts that clock in its own frames, as `InputTime` maps them.
     /// Returns the number of frames accepted for disk capture.
     pub fn push(&mut self, generation: u64, start_frame: u64, frames: &[[f32; 2]]) -> usize {
         self.push_frames(generation, start_frame, frames.len(), |index| frames[index])
@@ -164,7 +166,7 @@ impl AudioInput {
         if start_frame < self.next_frame {
             self.shared.invalid.fetch_add(1, Ordering::Relaxed);
         }
-        let bounds = self.shared.bounds();
+        let bounds = self.time.input_range(&self.shared.bounds());
         let raw_begin = start_frame
             .max(self.next_frame)
             .max(bounds.start.saturating_add(self.delay));
@@ -189,13 +191,14 @@ impl AudioInput {
             // Publish the corrected end even when no later packet can reveal the gap.
             self.shared
                 .overrun_end
-                .fetch_max(raw_end - self.delay, Ordering::Relaxed);
+                .fetch_max(self.time.clock_end(raw_end - self.delay), Ordering::Relaxed);
             self.shared
                 .overflow
                 .fetch_add((len - accepted) as u64, Ordering::Release);
         }
         self.shared.audio_end[self.route].store(
-            self.next_frame.saturating_sub(self.delay),
+            self.time
+                .clock_frame(self.next_frame.saturating_sub(self.delay)),
             Ordering::Release,
         );
         accepted
@@ -644,10 +647,13 @@ pub fn open_with_take_preview(
         .map(|route| route.track)
         .or_else(|| config.midi.first().map(|route| route.track))
         .ok_or(RecordingError::Config)?;
+    let route = config.audio.first();
     let preview = TakePreview::new(
         track,
-        config.begin(),
-        config.audio.first().map(|route| route.channels),
+        route.map_or(config.begin(), |route| {
+            route.time(config.sample_rate).input_frame(config.begin())
+        }),
+        route.map(|route| route.channels),
     );
     open_with_span(recovery_parent, config, manual_bpm, None, vec![preview])
 }
@@ -677,11 +683,13 @@ fn open_with_span(
     for (index, route) in config.audio.iter().enumerate() {
         let (producer, consumer) = RingBuffer::new(config.audio_queue_frames);
         consumers.push(consumer);
+        let time = route.time(config.sample_rate);
         audio.push(AudioInput {
             shared: shared.clone(),
             producer,
             route: index,
-            delay: route.source.delay(),
+            time,
+            delay: time.input_frame(route.source.delay()),
             next_frame: 0,
         });
     }

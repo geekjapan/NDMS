@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::preview::TakePreview;
 use crate::stream::{self, AudioWriter, wav_header};
-use crate::{CaptureStats, RecordingConfig, RecordingError};
+use crate::{CaptureStats, InputTime, RecordingConfig, RecordingError};
 
 const AUDIO_BYTES: usize = 16;
 pub(crate) const MAX_TAKES: usize = 4096;
@@ -445,7 +445,10 @@ pub struct Take {
 pub struct AudioTake {
     pub track: usize,
     pub path: PathBuf,
+    /// Length and losses at the sample rate of the file.
+    pub frame_count: u64,
     pub missing_frames: u64,
+    pub(crate) time: InputTime,
 }
 
 impl Recording {
@@ -610,9 +613,12 @@ impl Spool {
         };
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
             let incoming = queue.slots();
+            let bounds = rolling_bounds
+                .as_ref()
+                .map(|bounds| writer.input_range(bounds));
             for _ in 0..incoming {
                 let packet = queue.pop().map_err(|_| RecordingError::Worker)?;
-                if rolling_bounds
+                if bounds
                     .as_ref()
                     .is_none_or(|bounds| bounds.contains(&packet.frame))
                 {
@@ -873,12 +879,21 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             .min(passes.capacity(1)),
     );
     if count > MAX_TAKES as u64
-        || config
-            .audio
-            .iter()
-            .any(|route| largest_take > u64::from(u32::MAX - 36) / (4 * u64::from(route.channels)))
+        || config.audio.iter().any(|route| {
+            let time = route.time(config.sample_rate);
+            let frames = time.input_frame(largest_take) + time.frames_per_clock();
+            frames > u64::from(u32::MAX - 36) / (4 * u64::from(route.channels))
+        })
     {
         return Err(RecordingError::TakeSize);
+    }
+    if !streaming
+        && config
+            .audio
+            .iter()
+            .any(|route| !route.time(config.sample_rate).is_shared())
+    {
+        return Err(RecordingError::Data("audio journal rate"));
     }
     let assets = if streaming {
         audio_dir
@@ -897,8 +912,8 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         let range = capture_start..capture_start + frame_count;
         let mut takes_audio = Vec::with_capacity(config.audio.len());
         for (route_index, route) in config.audio.iter().enumerate() {
-            let (path, missing_frames) = if streaming {
-                stream::seal(&assets, index, route_index, frame_count, &config, partial)?
+            let audio = if streaming {
+                stream::seal(&assets, index, route_index, range.end, &config, partial)?
             } else {
                 let path = assets.join(format!("{index}-{route_index}.wav"));
                 let missing = legacy[route_index].render(
@@ -907,13 +922,15 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
                     route.channels,
                     range.clone(),
                 )?;
-                (path, missing)
+                AudioTake {
+                    track: route.track,
+                    path,
+                    frame_count,
+                    missing_frames: missing,
+                    time: route.time(config.sample_rate),
+                }
             };
-            takes_audio.push(AudioTake {
-                track: route.track,
-                path,
-                missing_frames,
-            });
+            takes_audio.push(audio);
         }
         takes.push(Take {
             start_frame: passes.arrangement_start(index),

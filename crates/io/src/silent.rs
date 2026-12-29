@@ -55,10 +55,12 @@ impl StepClock {
 
 impl Output {
     /// A silent output whose transport moves only on [`StepClock::step`], so that a test can
-    /// place an action between two blocks however slowly the machine runs.
+    /// place an action between two blocks however slowly the machine runs. It runs at the rate
+    /// that the renderer was prepared for.
     #[doc(hidden)]
     pub fn open_stepped(renderer: Renderer, stamp: GraphStamp) -> (Self, StepClock) {
-        let config = Self::negotiate_silent().config;
+        let mut config = Self::negotiate_silent().config;
+        config.sample_rate = renderer.whole_sample_rate().unwrap_or(config.sample_rate);
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());
         let (monitor, audition, monitor_endpoint) = monitor::connect();

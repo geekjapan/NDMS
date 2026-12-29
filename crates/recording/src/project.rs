@@ -17,7 +17,7 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
-use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap};
+use crate::{InputTime, MidiMode, RecordingError, SessionSpan, SessionWrap};
 
 /// The editable clip under the punch cursor, shared by the live roll and final placement.
 pub fn midi_recording_target(clips: &[Value], cue: f64) -> Option<usize> {
@@ -73,7 +73,7 @@ impl Recording {
                 let [audio] = selected.audio.as_slice() else {
                     return Err(RecordingError::Data("Session audio route"));
                 };
-                if audio.track != plan.track_index || selected.frame_count == audio.missing_frames {
+                if audio.track != plan.track_index || audio.frame_count == audio.missing_frames {
                     return Err(RecordingError::Empty);
                 }
                 (
@@ -325,7 +325,7 @@ impl Recording {
             let sample = sample_ref(&recorded.path)?;
             let mut clip = json!({
                 "sample": sample, "startBeat": start, "active": true,
-                "sourceOffsetFrames": 0, "lengthFrames": selected.frame_count, "gain": 1
+                "sourceOffsetFrames": 0, "lengthFrames": recorded.frame_count, "gain": 1
             });
             if self.config.loop_frames.is_some() {
                 let takes = array(&mut track["takes"])?;
@@ -338,7 +338,7 @@ impl Recording {
                     let audio = &take.audio[route_index];
                     takes.push(json!({
                         "id": id, "number": index + 1, "group": group, "sample": sample_ref(&audio.path)?,
-                        "originBeat": start, "sourceOffsetFrames": 0, "lengthFrames": take.frame_count
+                        "originBeat": start, "sourceOffsetFrames": 0, "lengthFrames": audio.frame_count
                     }));
                     if Some(index) == self.selected_take() {
                         clip["takeId"] = json!(id);
@@ -356,6 +356,14 @@ impl Recording {
         route: usize,
         timeline: &Timeline,
     ) -> Result<(), RecordingError> {
+        // Every pass counts the device's frames from the loop start, so that the end of one
+        // section is the start of the next: Nota EngineTakes.cpp:196-201.
+        let region = self.config.project_loop.as_ref();
+        let loop_start = region.map_or(0, |region| region.start_frame);
+        let loop_end = (self.config.loop_frames).map(|frames| loop_start + frames);
+        let first_frame = |take: &Take| take.audio[route].time.offset(loop_start, take.start_frame);
+        let beat =
+            |take: &Take, frame| timeline.source_beat(loop_start, frame, take.audio[route].time);
         let mut group = Vec::new();
         if self.takes.len() > 1 {
             let saved = array(&mut track["takes"])?;
@@ -363,11 +371,12 @@ impl Recording {
             let mut id = next_take_number(saved, "id")?;
             let mut number = next_take_number(saved, "number")?;
             for (index, take) in self.takes.iter().enumerate() {
-                let sample = sample_ref(&take.audio[route].path)?;
+                let audio = &take.audio[route];
+                let sample = sample_ref(&audio.path)?;
                 saved.push(json!({
                     "id": id, "number": number, "group": group_id, "sample": sample,
-                    "originBeat": timeline.beat(take.start_frame),
-                    "sourceOffsetFrames": 0, "lengthFrames": take.frame_count
+                    "originBeat": beat(take, first_frame(take)),
+                    "sourceOffsetFrames": 0, "lengthFrames": audio.frame_count
                 }));
                 group.push(id);
                 if index + 1 < self.takes.len() {
@@ -383,18 +392,28 @@ impl Recording {
         };
         let clips = array(&mut track["audioClips"])?;
         let first_clip = clips.len();
-        let mut covered_until = 0;
+        let mut covered_until = i64::MIN;
         for index in indices.rev() {
             let take = &self.takes[index];
-            let start = take.start_frame.max(covered_until);
-            let end = take.start_frame + take.frame_count;
+            let audio = &take.audio[route];
+            let first = first_frame(take);
+            let start = first.max(covered_until);
+            let mut end = first + audio.frame_count as i64;
+            let mut covered = end;
+            let stopped = take.start_frame + take.frame_count;
+            if loop_end.is_some_and(|loop_end| stopped >= loop_end) {
+                // Whole passes can differ by one input frame. None reaches past the loop's end
+                // or leaves a last frame there for an older pass.
+                covered = audio.time.offset(loop_start, stopped);
+                end = end.min(covered);
+            }
             if start >= end {
                 continue;
             }
             let mut clip = json!({
-                "sample": sample_ref(&take.audio[route].path)?,
-                "startBeat": timeline.beat(start), "active": true,
-                "sourceOffsetFrames": start - take.start_frame,
+                "sample": sample_ref(&audio.path)?,
+                "startBeat": beat(take, start), "active": true,
+                "sourceOffsetFrames": start - first,
                 "lengthFrames": end - start, "gain": 1
             });
             if let Some(id) = group.get(index) {
@@ -406,7 +425,7 @@ impl Recording {
                 previous["joinedEdges"] = json!(edges | 2);
                 clip["joinedEdges"] = json!(1);
             }
-            covered_until = end;
+            covered_until = covered;
             clips.push(clip);
         }
         Ok(())
@@ -843,6 +862,17 @@ impl Timeline {
 
     fn beat(&self, frame: u64) -> f64 {
         SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map)
+    }
+
+    /// The beat that lies a number of input frames after a clock frame.
+    fn source_beat(&self, origin: u64, input_frames: i64, time: InputTime) -> f64 {
+        let (frames, fraction) = time.clock_position(input_frames);
+        let frame = origin.saturating_add_signed(frames);
+        let beat = self.beat(frame);
+        if fraction == 0.0 {
+            return beat;
+        }
+        beat + fraction * (self.beat(frame + 1) - beat)
     }
 
     fn midi_beat(&self, start: u64, offset: i128) -> f64 {

@@ -99,6 +99,8 @@ pub struct InputClock {
 #[derive(Clone, Default)]
 pub struct RecordingClock {
     host_time: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Rate of the frames below when the input may run at another one.
+    rate: Option<u32>,
     frames_after_origin: i64,
     rolling_frame: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -108,6 +110,17 @@ impl RecordingClock {
     pub fn after_count_in(mut self, frames: i64) -> Self {
         self.frames_after_origin = frames;
         self
+    }
+
+    /// Declare the output rate that this clock's positions count at. An input at another rate
+    /// then places its own frames beside them, as `InputTime` maps them.
+    pub fn at_rate(mut self, rate: u32) -> Self {
+        self.rate = Some(rate);
+        self
+    }
+
+    fn input_time(&self, input_rate: u32) -> ndms_recording::InputTime {
+        ndms_recording::InputTime::new(self.rate.unwrap_or(input_rate), input_rate)
     }
 
     pub fn start(&self, host_time: u64) {
@@ -227,6 +240,7 @@ impl InputDevice {
     }
 
     /// Call only after the user explicitly starts recording. May trigger the system input prompt.
+    /// `start_frame` counts in this input's frames.
     pub fn start(
         self,
         generation: u64,

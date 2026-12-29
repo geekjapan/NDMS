@@ -358,9 +358,10 @@ impl Playback {
     pub(crate) fn connect_stepped_test_clock(
         &mut self,
         session: &ndms_session::ProjectSession,
+        rate: u32,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let renderer = ndms_engine::Renderer::prepare(session.document(), rate).unwrap();
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
         self.graph_target = Some(stamp);

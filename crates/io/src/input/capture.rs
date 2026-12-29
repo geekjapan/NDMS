@@ -226,6 +226,7 @@ impl Capture {
         if let Some((clock, rate)) = &self.output_clock
             && self.device_start.is_none()
         {
+            let time = clock.input_time(*rate);
             match samples {
                 Ok(data) if data.len() == frames.saturating_mul(self.channels) => {}
                 Ok(_) => {
@@ -244,8 +245,8 @@ impl Capture {
                 return;
             };
             if let Some(anchor) = clock.rolling_anchor() {
-                self.timeline_start = anchor.frame;
-                self.state.next_frame.store(anchor.frame, Relaxed);
+                self.timeline_start = time.input_frame(anchor.frame);
+                self.state.next_frame.store(self.timeline_start, Relaxed);
             }
             let offset = host_time
                 .filter(|host| *host != 0)
@@ -254,7 +255,10 @@ impl Capture {
                 self.state.fail(InputProblem::CaptureClock);
                 return;
             };
-            let offset = offset.saturating_sub(clock.frames_after_origin);
+            let lead_in = i64::try_from(time.input_frame(clock.frames_after_origin.unsigned_abs()))
+                .unwrap_or(i64::MAX)
+                * clock.frames_after_origin.signum();
+            let offset = offset.saturating_sub(lead_in);
             let skip = offset.unsigned_abs().min(frames as u64) as usize;
             if offset < 0 && skip == frames {
                 return;
@@ -1032,6 +1036,90 @@ mod tests {
                 [0.0; 2]
             ]
         );
+    }
+
+    /// The take counts at the output's rate and the device at its own. Both start at the same
+    /// moment, whichever callback carries it: Nota EngineRecordingAudio.cpp:285-335.
+    #[test]
+    fn a_device_at_another_rate_starts_beside_the_output_clock() {
+        for (output, input) in [(48_000, 44_100), (44_100, 96_000), (96_000, 48_000)] {
+            let time = ndms_recording::InputTime::new(output, input);
+            let host =
+                |frame: i64| (2_000_000_000 + frame * 1_000_000_000 / i64::from(input)) as u64;
+            // Joining playback at frame 7_000, or after a count-in of 7_000 frames.
+            for rolling in [true, false] {
+                let clock = crate::RecordingClock::default().at_rate(output);
+                let (start, first) = if rolling {
+                    assert!(clock.start_rolling(2_000_000_000, 7_000));
+                    (time.input_frame(7_000), 0)
+                } else {
+                    clock.start(2_000_000_000);
+                    (900, time.input_frame(7_000) as i64)
+                };
+                let clock = if rolling {
+                    clock
+                } else {
+                    clock.after_count_in(7_000)
+                };
+                let scratch = tempfile::tempdir().unwrap();
+                let config = RecordingConfig {
+                    generation: 5,
+                    sample_rate: input,
+                    start_frame: start,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: None,
+                    project_loop: None,
+                    audio: vec![AudioRoute {
+                        track: 0,
+                        channels: 1,
+                        source: Source::Physical {
+                            input_frames: 0,
+                            output_frames: 0,
+                        },
+                    }],
+                    midi: Vec::new(),
+                    session_slots: false,
+                    audio_queue_frames: 32_768,
+                    event_queue_capacity: 16,
+                };
+                let (mut stream, recorder) = open(scratch.path(), config).unwrap();
+                let route = InputRoute {
+                    channels: InputChannels::Mono(0),
+                    sink: stream.audio.remove(0),
+                };
+                let opened = if rolling { 0 } else { start };
+                let mut capture = Capture::new(1, 5, opened, vec![route], None).unwrap();
+                capture.sync_to_output(clock, input);
+                // Each sample holds its distance from the take's start in device frames.
+                let mut frame = first - 300;
+                for _ in 0..4 {
+                    let samples = (frame..frame + 256)
+                        .map(|frame| (frame - first) as f32 / 1_024.0)
+                        .collect::<Vec<_>>();
+                    capture.process(Some(frame), Some(host(frame)), 256, Ok(&samples));
+                    frame += 256;
+                }
+                let status = capture.state.status();
+                assert_eq!(status.problem, None);
+                assert_eq!(status.device_lost_frames, 0);
+                assert_eq!(status.next_frame, start + (frame - first) as u64);
+                let anchor = status.clock.unwrap();
+                assert_eq!(
+                    anchor.host_time,
+                    host(first + (anchor.frame - start) as i64)
+                );
+                drop(capture);
+                let recording = recorder.finish(status.next_frame).unwrap();
+                let take = &recording.takes()[0].audio[0];
+                assert_eq!(take.missing_frames, 0);
+                let audio = Audio::read(&take.path).unwrap();
+                assert_eq!(audio.frames.len(), (frame - first) as usize);
+                for (index, [left, _]) in audio.frames.iter().enumerate() {
+                    assert_eq!(*left, index as f32 / 1_024.0, "{input} into {output}");
+                }
+            }
+        }
     }
 
     #[test]

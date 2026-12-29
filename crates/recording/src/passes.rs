@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{RecordingConfig, RecordingSpan, spool::MAX_TAKES};
+use crate::{InputTime, RecordingConfig, RecordingSpan, spool::MAX_TAKES};
 
 /// Project loop positions at the recording sample rate.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -59,6 +59,36 @@ impl Passes {
     }
 }
 
+/// The passes of one audio lane, counted in the frames of its input.
+#[derive(Clone, Copy)]
+pub(crate) struct LanePasses {
+    clock: Passes,
+    pub(crate) time: InputTime,
+}
+
+impl LanePasses {
+    pub(crate) fn pass_at(self, frame: u64) -> u64 {
+        self.clock.pass_at(self.time.clock_frame(frame))
+    }
+
+    pub(crate) fn capture_start(self, pass: u64) -> Option<u64> {
+        Some(self.time.input_frame(self.clock.capture_start(pass)?))
+    }
+
+    /// Input frames from the start of a pass to its seam. Consecutive passes share the seam, so
+    /// their lengths can differ by a frame and no input is lost or repeated between them.
+    pub(crate) fn capacity(self, pass: u64) -> Option<u64> {
+        Some(self.end(pass) - self.capture_start(pass)?)
+    }
+
+    pub(crate) fn end(self, pass: u64) -> u64 {
+        self.clock
+            .capture_start(pass)
+            .and_then(|start| start.checked_add(self.clock.capacity(pass)))
+            .map_or(u64::MAX, |end| self.time.input_frame(end))
+    }
+}
+
 /// One capture frame's arrangement placement and the take that owns it.
 pub struct TakeFrame {
     pub index: usize,
@@ -99,8 +129,11 @@ impl RecordingSpan {
 }
 
 impl RecordingConfig {
-    pub(crate) fn audio_passes(&self) -> Passes {
-        self.passes(true)
+    pub(crate) fn audio_passes(&self, lane: usize) -> LanePasses {
+        LanePasses {
+            clock: self.passes(true),
+            time: self.audio[lane].time(self.sample_rate),
+        }
     }
 
     pub(crate) fn midi_passes(&self) -> Passes {

@@ -2543,3 +2543,5 @@ fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settin
 
 #[cfg(test)]
 mod hardware_tests;
+#[cfg(test)]
+mod input_rate_tests;

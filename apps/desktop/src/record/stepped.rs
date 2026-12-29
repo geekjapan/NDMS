@@ -12,7 +12,7 @@ use crate::Desktop;
 
 /// More transport than any of these tests needs. Reaching it means that the state never came.
 const MAX_BLOCKS: usize = 1_000;
-const BLOCK: u64 = 512;
+pub(super) const BLOCK: u64 = 512;
 
 pub(crate) struct SteppedClock {
     output: ndms_io::StepClock,
@@ -23,9 +23,13 @@ pub(crate) struct SteppedClock {
 
 impl SteppedClock {
     pub(crate) fn connect(app: &mut Desktop) -> Self {
+        Self::connect_at(app, 48_000)
+    }
+
+    pub(crate) fn connect_at(app: &mut Desktop, rate: u32) -> Self {
         let session = &app.workspace.as_ref().expect("open project").session;
         let mut clock = Self {
-            output: app.playback.connect_stepped_test_clock(session),
+            output: app.playback.connect_stepped_test_clock(session, rate),
             position: 0,
             input: 0,
         };
