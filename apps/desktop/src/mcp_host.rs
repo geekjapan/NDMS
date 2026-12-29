@@ -152,7 +152,10 @@ impl Grants {
         }
         if server.has_toolset("session") {
             ui.checkbox(&mut self.session, "Share Session playback positions");
-            ui.checkbox(&mut self.launch, "Allow Session commands during playback");
+            ui.checkbox(
+                &mut self.launch,
+                "Allow Session playback commands, including starting the clock",
+            );
         }
         if server.has_toolset("core") || server.has_toolset("session") {
             ui.checkbox(

@@ -577,7 +577,7 @@ impl SessionAudio {
                 has_stopped_slots: stopped.is_some_and(Renderer::has_active_or_pending_slots),
                 stopped_scene: stopped.and_then(Renderer::pending_scene),
                 start_on_accept: matches!(outcome, SessionOutcome::SlotGroupQueued { .. })
-                    || request.reviewed.is_some()
+                    || matches!(request.command, Command::Playback(_))
                         && matches!(
                             outcome,
                             SessionOutcome::Queued { .. } | SessionOutcome::SlotQueued { .. }

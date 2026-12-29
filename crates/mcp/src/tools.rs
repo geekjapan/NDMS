@@ -611,8 +611,8 @@ static TOOLS: &[Tool] = &[
     tool!("set_scene", ["session"], Change, "Update a scene's supplied metadata, leaving omitted properties unchanged.", "scene":"integer","name":"string?","color":"integer?","tempo":"number?","signature":"string?","followNextAfterBeats":"number?"),
     tool!("set_session_clip", ["session"], Change, "Update a filled Session clip's supplied launch and follow settings.", "trackId":"integer","scene":"integer","name":"string?","color":"integer?","launchMode":"string?","quantBeats":"number?","legato":"boolean?","loop":"boolean?","velocityAmount":"number?","followA":"string?","chanceA":"integer?","followB":"string?","chanceB":"integer?","followBeats":"number?","jumpScene":"integer?","followBypass":"boolean?"),
     tool!("set_session_slot_stop_button", ["session"], Change, "Set whether an empty Session slot stops the track on scene launch.", "trackId":"integer","scene":"integer","on":"boolean"),
-    tool!("launch_scene", ["session"], HostChange, "Launch a Session scene through the approved active playback engine.", "scene":"integer"),
-    tool!("launch_slot", ["session"], HostChange, "Launch a Session slot through the approved active playback engine. Nondefault velocity is accepted only when the owner supports it.", "trackId":"integer","scene":"integer","velocity":"number?" = 1),
+    tool!("launch_scene", ["session"], HostChange, "Launch a scene on the connected engine. If stopped, start only the Session clock.", "scene":"integer"),
+    tool!("launch_slot", ["session"], HostChange, "Launch a slot on the connected engine. If stopped, start only the Session clock. Nondefault velocity is accepted only when the owner supports it.", "trackId":"integer","scene":"integer","velocity":"number?" = 1),
     tool!("release_slot", ["session"], HostChange, "Release a Session slot's gate or repeat trigger.", "trackId":"integer","scene":"integer"),
     tool!("stop_scene", ["session"], HostChange, "Stop the Session clips belonging to a scene without returning to Arrangement.", "scene":"integer"),
     tool!(

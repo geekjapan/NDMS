@@ -149,7 +149,7 @@ impl Playback {
         let result = self
             .output
             .as_mut()
-            .filter(|_| self.playing)
+            .filter(|output| !self.external_midi.graph_dirty && output.is_available())
             .ok_or(HostRequestError::Unavailable)
             .and_then(|output| enqueue(output.control(), session, action));
         match result {
@@ -238,9 +238,6 @@ fn enqueue(
     action: SessionAction,
 ) -> Result<SessionRequestId, HostRequestError> {
     let current = control.snapshot();
-    if !current.playing {
-        return Err(HostRequestError::Unavailable);
-    }
     enqueue_current(control, session, action, current, false, None)
 }
 
@@ -331,6 +328,9 @@ pub(super) fn acknowledge(request: HostRequest, session: &ProjectSession, outcom
     };
     request.finish(result, session.stamp());
 }
+
+#[cfg(test)]
+mod launch;
 
 #[cfg(test)]
 mod tests {
@@ -632,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn session_commands_require_playback_and_read_the_confirmed_slot() {
+    fn session_commands_read_the_confirmed_slot_and_reject_an_outdated_graph() {
         let doc = ProjectDocument::new()
             .with_manifest(serde_json::json!({
                 "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
@@ -652,10 +652,6 @@ mod tests {
         };
         let renderer = Renderer::prepare(session.document(), 48000).unwrap();
         let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp(&session));
-        assert_eq!(
-            enqueue(&mut control, &session, launch),
-            Err(HostRequestError::Unavailable)
-        );
         control.play();
         audio.process(&mut [[0.; 2]; 1]);
         let launched = enqueue(&mut control, &session, launch).unwrap();
