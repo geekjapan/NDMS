@@ -44,6 +44,7 @@ pub(super) struct WordHit {
     pub(super) ordinal: usize,
     pub(super) coverage: f64,
     score: f64,
+    pub(super) full_matches: HashSet<usize>,
 }
 
 fn prefix(word: &str, length: usize) -> Option<&str> {
@@ -61,10 +62,17 @@ fn put(query: &mut Vec<(String, f64)>, term: String, weight: f64) {
 
 impl Bm25 {
     pub(super) fn add(&mut self, ordinal: usize, title: &str, heading: &str, body: &str) {
+        self.add_fields(
+            ordinal,
+            &[(title, 3.0, true), (heading, 2.0, true), (body, 1.0, false)],
+        );
+    }
+
+    pub(super) fn add_fields(&mut self, ordinal: usize, fields: &[(&str, f64, bool)]) {
         let doc = self.ordinals.len();
         self.ordinals.push(ordinal);
         let mut length = 0.0;
-        for (field, weight) in [(title, 3.0), (heading, 2.0), (body, 1.0)] {
+        for &(field, weight, in_heading) in fields {
             for term in terms(field) {
                 length += weight;
                 let postings = self.postings.entry(term).or_insert_with_key(|term| {
@@ -75,11 +83,12 @@ impl Bm25 {
                 });
                 if let Some(posting) = postings.last_mut().filter(|p| p.doc == doc) {
                     posting.frequency += weight;
+                    posting.in_heading |= in_heading;
                 } else {
                     postings.push(Posting {
                         doc,
                         frequency: weight,
-                        in_heading: weight > 1.0,
+                        in_heading,
                     });
                 }
             }
@@ -92,18 +101,22 @@ impl Bm25 {
             (self.lengths.iter().sum::<f64>() / self.lengths.len() as f64).max(1.0);
     }
 
-    fn query_terms(
+    pub(super) fn named_by(&self, doc: usize, term: &str) -> bool {
+        self.postings
+            .get(term)
+            .is_some_and(|hits| hits.iter().any(|hit| hit.doc == doc && hit.in_heading))
+    }
+
+    pub(super) fn query_terms(
         &self,
         question: &str,
+        filler: &str,
         cancel: &Cancellation,
     ) -> Result<Vec<(String, f64)>, AssistantError> {
         let mut query = Vec::new();
         for word in words(question).map(normalize).filter(|word| is_term(word)) {
             cancel.check()?;
-            if QUESTION_WORDS
-                .split_whitespace()
-                .any(|ignored| ignored == word)
-            {
+            if filler.split_whitespace().any(|ignored| ignored == word) {
                 continue;
             }
             let term = stem(&word);
@@ -148,7 +161,15 @@ impl Bm25 {
         question: &str,
         cancel: &Cancellation,
     ) -> Result<Vec<WordHit>, AssistantError> {
-        let query = self.query_terms(question, cancel)?;
+        let query = self.query_terms(question, QUESTION_WORDS, cancel)?;
+        self.score_words(&query, cancel)
+    }
+
+    pub(super) fn score_words(
+        &self,
+        query: &[(String, f64)],
+        cancel: &Cancellation,
+    ) -> Result<Vec<WordHit>, AssistantError> {
         let mut found = Vec::new();
         let mut scores: Vec<_> = (0..self.ordinals.len())
             .map(|_| Accumulator::default())
@@ -203,7 +224,7 @@ impl Bm25 {
         let mut ranked: Vec<_> = found
             .into_iter()
             .map(|doc| {
-                let score = &scores[doc];
+                let score = &mut scores[doc];
                 WordHit {
                     ordinal: self.ordinals[doc],
                     coverage: ((score.full_matches.len() as f64
@@ -211,6 +232,7 @@ impl Bm25 {
                         / count)
                         .min(1.0),
                     score: score.score,
+                    full_matches: std::mem::take(&mut score.full_matches),
                 }
             })
             .collect();
