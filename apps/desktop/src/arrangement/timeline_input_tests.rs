@@ -1092,5 +1092,41 @@ fn f1933_clip_menu_header_has_the_track_colour_first_and_the_kind_at_the_right()
     assert_ne!(clip(&ui)["active"], false);
 }
 
+/// ArrangementView.LaneControl.cs 1367-1373.
+#[test]
+fn f0170_the_menu_of_a_looped_clip_offers_to_consolidate_its_loops() {
+    let mut ui = Harness::new(28.0);
+    let doc = ui.workspace().session.document();
+    let mut data = doc.manifest().clone();
+    data["tracks"][0]["midiClips"][0]["loop"] =
+        json!({"begin": 0, "end": 2, "offset": 0, "duration": 4});
+    let doc = doc.with_manifest(data).unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    let mut shows = |clip: &str, label: &str| {
+        let shown = ui.frame(vec![]);
+        let at = bounds(control(&shown, clip).1).center();
+        let secondary = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        ui.frame(vec![Event::PointerMoved(at), secondary(true)]);
+        ui.frame(vec![secondary(false)]);
+        let menu = ui.frame(vec![]);
+        control(&menu, label);
+        let key = egui::Key::Escape;
+        ui.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    };
+    shows("Phrase", "Consolidate loops");
+    shows("Alternate", "Consolidate clips");
+}
+
 #[path = "clip_edit_tests.rs"]
 mod clip_edit_tests;
