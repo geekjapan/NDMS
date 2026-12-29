@@ -192,3 +192,67 @@ fn rack_knobs_update_only_matching_cv_bases_across_tracks_and_save() {
     assert_eq!(nota_rack_chain_midi_param_get(e, track, 0, 0, 2), 24.0);
     nota_engine_destroy(e);
 }
+
+#[test]
+fn midi_rack_macro_cv_reads_and_restores_rack_state() {
+    use crate::{
+        devices::midi::nota_track_add_midi_effect,
+        history::{nota_engine_redo, nota_engine_undo},
+        midi_rack::{
+            nota_midirack_chain_device_add, nota_midirack_macro_get, nota_midirack_macro_set,
+        },
+    };
+    let e = nota_engine_create();
+    let track = nota_engine_add_volt_synth_track(e);
+    assert_eq!(nota_track_add_midi_effect(e, track, 6), 0);
+    assert_eq!(nota_midirack_chain_device_add(e, track, 0, 0, 1), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    nota_midirack_macro_set(e, track, 0, 0, 0.375);
+    let connect = |index| nota_track_add_cv_link_to_target(e, track, lfo, 2, track, 0, index);
+    assert_eq!(connect(8), -1);
+    assert_eq!(connect(0), 0);
+    assert_eq!(nota_track_cv_link_base(e, track, 0), 0.375);
+    nota_midirack_macro_set(e, track, 0, 0, 0.625);
+    assert_eq!(nota_track_cv_link_base(e, track, 0), 0.625);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
+    assert_eq!(
+        nota_track_set_cv_link_base(e, track, 0, 0.25),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_midirack_macro_get(e, track, 0, 0), 0.25);
+    assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(nota_midirack_macro_get(e, track, 0, 0), 0.625);
+    assert_eq!(nota_track_cv_link_count(e, track), 1);
+    assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    assert_eq!(nota_midirack_macro_get(e, track, 0, 0), 0.25);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn invalid_midi_child_cv_is_rejected_before_the_next_note() {
+    let e = nota_engine_create();
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 0), 0);
+    assert_eq!(nota_rack_chain_midi_add(e, track, 0, 1), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    for (slot, param) in [
+        (-1, 0),
+        (-1001, 0),
+        (i32::MIN, 0),
+        (-1000, 6),
+        (-1000, i32::MAX),
+    ] {
+        assert_eq!(
+            nota_track_add_nested_cv_link(
+                e, track, 0, lfo, -1, -1, -1, -1, 2, track, -1, 0, slot, param,
+            ),
+            -1,
+            "slot={slot}, param={param}"
+        );
+    }
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
+    nota_engine_destroy(e);
+}

@@ -598,6 +598,48 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn midi_rack_macro_cv_uses_stored_macro_value() {
+        let mut state = ndms_racks::RackState::empty(ndms_racks::RackKind::Midi);
+        state.chains.push(Default::default());
+        state.macro_values[5] = 0.375;
+        let (project, reference) = ProjectDocument::new()
+            .with_plugin_state(&state.encode().unwrap())
+            .unwrap();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([
+            {"type":1,"instrument":{"kind":6},"modulators":[{"id":1,"kind":4}],
+             "midiEffects":[{"kind":6,"state":reference}]}
+        ]);
+        let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let device = CvDevice::Track {
+            id: session.device_id(track, DeviceKind::Midi, 0).unwrap(),
+        };
+        assert_eq!(session.cv_parameters(device).count(), 8);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditCv {
+                    edit: CvEdit::Connect {
+                        source: CvRouteSource::Modulator {
+                            owner: CvOwner::Track { track },
+                            id: 1,
+                        },
+                        target: CvParameter {
+                            device,
+                            parameter: 5,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"][0]["base"],
+            0.375
+        );
+    }
+
+    #[test]
     fn cv_targets_follow_midi_reordering_and_keep_authored_instrument_routes() {
         let project = ProjectDocument::new();
         let mut manifest = project.manifest().clone();
