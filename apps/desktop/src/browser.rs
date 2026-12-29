@@ -26,6 +26,7 @@ mod results;
 mod sample_index;
 mod sample_player;
 mod spectrum;
+pub(crate) mod system_trash;
 mod tags;
 mod track;
 mod user_dirs;
@@ -338,6 +339,7 @@ pub(crate) struct BrowserState {
     library_locations: OnceCell<user_dirs::Locations>,
     last_import_folder: Option<PathBuf>,
     folders: folders::Folders,
+    system_trash: system_trash::SystemTrash,
     pack_roots: Vec<PathBuf>,
     settings_error: Option<String>,
     dirty: bool,
@@ -1611,7 +1613,6 @@ impl BrowserState {
                 offset.clamp((top + row_spacing - height).max(0.0).min(top), top),
             );
         }
-        let default_folder = self.default_folder();
         let mut folder_action = None;
         let mut reveal_file = None;
         let mut dragging_kit = false;
@@ -1704,13 +1705,22 @@ impl BrowserState {
                             || folders::label(&self.preferences, row.path),
                             |entry| entry.name.as_str(),
                         );
-                        let mut name = if row.file.is_none() && !tree {
-                            egui::RichText::new(format!("▸ {title}"))
+                        let source =
+                            row.file.is_some() && self.clip_source.as_deref() == Some(row.path);
+                        let child = row.depth > 0
+                            || (self.files.mode == Mode::Browse
+                                && row.file.is_some_and(|file| file.bytes.is_some()));
+                        let mut name = if child {
+                            theme::secondary(title)
+                        } else if row.file.is_none() && !tree {
+                            theme::strong(format!("▸ {title}"), 12.0)
                         } else {
-                            egui::RichText::new(title)
+                            theme::strong(title, 12.0)
                         };
                         if !row.selectable() || self.folders.unavailable.contains(row.path) {
-                            name = name.color(theme::MUTED);
+                            name = name.color(theme::color(theme::SUBTLE));
+                        } else if source {
+                            name = name.color(theme::color(theme::AMBER));
                         }
                         let sense = if !row.selectable() {
                             Sense::hover()
@@ -1756,13 +1766,11 @@ impl BrowserState {
                                 .selected(Some(index) == selected)
                                 .truncate(),
                         );
-                        let source =
-                            row.file.is_some() && self.clip_source.as_deref() == Some(row.path);
                         if source {
                             ui.painter().vline(
                                 response.rect.left() + 2.0,
                                 response.rect.shrink(4.0).y_range(),
-                                Stroke::new(2.0, theme::AMBER),
+                                Stroke::new(2.0, theme::color(theme::AMBER)),
                             );
                         }
                         if let Some(file) = row.file
@@ -1814,12 +1822,7 @@ impl BrowserState {
                                 ui.close();
                             }
                             if self.preferences.roots.iter().any(|root| root == row.path)
-                                && let Some(action) = folders::folder_buttons(
-                                    ui,
-                                    row.path,
-                                    default_folder.map(PathBuf::as_path) == Some(row.path),
-                                    !self.folders.unavailable.contains(row.path),
-                                )
+                                && let Some(action) = self.folder_buttons(ui, row.path)
                             {
                                 folder_action = Some(action);
                                 ui.close();
@@ -2729,11 +2732,30 @@ impl BrowserState {
                 crate::file_reveal::reveal(&path)
             };
         }
+        let system_copy = matches!(action, presets::StorageAction::TrashWithSystemCopy(_));
+        if system_copy && self.system_trash.busy() {
+            return Err("A System Trash operation is still in progress.".into());
+        }
         let notice = action.move_preset(&mut self.preferences, &path)?;
         self.dirty = false;
         self.presets.clear_storage_selection();
         self.preset_preview.reset_selection();
         self.dismiss_device_audition();
+        if system_copy {
+            // A preset is one entry in shared settings. Only send a standalone copy,
+            // after committing the local move so OS failure cannot lose the preset.
+            let moved = self
+                .preferences
+                .preset_trash
+                .last()
+                .expect("preset just moved");
+            self.preferences
+                .revealable_path(&path)
+                .and_then(|settings| self.system_trash.send_preset_copy(&settings, moved))
+                .map_err(|error| {
+                    format!("Preset saved in Preset Trash. Could not send the copy: {error}")
+                })?;
+        }
         self.notice = Some(Ok(notice));
         Ok(())
     }
@@ -2753,6 +2775,12 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
+        if let Some((result, refresh_projects)) = self.system_trash.poll(ctx) {
+            self.notice = Some(result);
+            if refresh_projects {
+                self.refresh_projects();
+            }
+        }
         let generation = session.stamp().generation;
         self.sync_preset_preview_generation(generation);
         let (mut changed, preset_saved) =
@@ -2837,6 +2865,10 @@ impl BrowserState {
                     {
                         user_dirs::create_default_folder(&folder)
                             .and_then(|()| self.approve_folder(ctx, &folder))
+                            .map(|()| {
+                                self.preferences.default_folder =
+                                    self.preferences.roots.first().cloned()
+                            })
                     } else {
                         Ok(())
                     }

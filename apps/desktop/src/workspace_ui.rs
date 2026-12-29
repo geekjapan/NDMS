@@ -379,6 +379,8 @@ impl Desktop {
             actions.push(Action::Transition(Transition::Open(path)));
         }
         if self.modal.is_none() && !self.operation_modal_active() {
+            self.downloads
+                .set_sample_folder(self.browser.sample_pack_folder().map(PathBuf::as_path));
             if self.downloads.show(
                 ctx,
                 &mut self.downloads_visible,
@@ -389,8 +391,7 @@ impl Desktop {
                 self.analysis.show_model_manager();
                 ctx.request_repaint();
             }
-            if let Some(roots) = self.downloads.take_sample_roots() {
-                self.browser.set_pack_roots(ctx, roots);
+            if self.downloads.sync_sample_roots(ctx, &mut self.browser) {
                 self.settings.refresh_catalog_themes(ctx);
             }
             self.mcp_window(ctx, actions);

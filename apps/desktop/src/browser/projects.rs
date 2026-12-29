@@ -86,6 +86,7 @@ pub(super) struct Projects {
     sources: Sources,
     interactive: bool,
     show_trash: bool,
+    confirm_system_trash: Option<ProjectTarget>,
     open: Option<PathBuf>,
     action: Option<ProjectAction>,
     refresh_at: Option<Instant>,
@@ -390,6 +391,21 @@ impl BrowserState {
                             state.action = Some(action);
                             ui.close();
                         }
+                        if restorable
+                            && super::system_trash::SUPPORTED
+                            && ui
+                                .add_enabled(
+                                    !is_open
+                                        && revision.owned()
+                                        && !entry.recovery_issue
+                                        && !self.system_trash.busy(),
+                                    egui::Button::new("Move to System Trash…"),
+                                )
+                                .clicked()
+                        {
+                            state.confirm_system_trash = Some(target());
+                            ui.close();
+                        }
                     };
                     let row = if is_open || restorable {
                         let menu_area = ui.interact(
@@ -425,6 +441,30 @@ impl BrowserState {
                 }
             }
         });
+
+        if let Some(target) = state.confirm_system_trash.take()
+            && state.interactive
+            && state.show_trash
+            && target
+                .original_path()
+                .is_some_and(|original| self.project_trash_root_contains(&original))
+            && !target.is_at(current)
+        {
+            let dialog = egui::Modal::new("project-system-trash".into()).show(ui.ctx(), |ui| {
+                ui.set_max_width(420.0);
+                ui.heading("Move project to System Trash?");
+                ui.label(target.path.display().to_string());
+                ui.label("Restore from System Trash first, then from Project Trash. Emptying System Trash can permanently delete this project.");
+                ui.horizontal(|ui| {
+                    (ui.button("Cancel").clicked(), ui.button("Move to System Trash").clicked())
+                }).inner
+            });
+            if dialog.inner.1 {
+                self.notice = self.system_trash.start_project(target).err().map(Err);
+            } else if !dialog.inner.0 && !dialog.should_close() {
+                self.projects.confirm_system_trash = Some(target);
+            }
+        }
     }
 }
 

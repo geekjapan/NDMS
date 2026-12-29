@@ -949,6 +949,38 @@ mod tests {
     }
 
     #[test]
+    fn f1775_replacing_a_pack_discards_only_its_own_selected_preview() {
+        let (_scratch, path) = write_sample(8000, 1);
+        let root = path.parent().unwrap().to_owned();
+        let pack = root.join("Downloaded/Kit");
+        std::fs::create_dir_all(&pack).unwrap();
+        let selected = pack.join("hit.wav");
+        std::fs::rename(path, &selected).unwrap();
+        let ctx = Context::default();
+        let mut browser = super::super::BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.select_sample(Some(selected.clone()));
+        browser.sample_player.sample =
+            Some(Sample::decode(selected.clone(), &AtomicBool::new(false)).unwrap());
+        std::fs::remove_file(&selected).unwrap();
+        Audio {
+            sample_rate: 8000,
+            frames: vec![[0.25; 2]; 16000],
+        }
+        .write_wav(&selected)
+        .unwrap();
+        browser.refresh_sample_packs(&ctx, [root.join("Downloaded/Other")].into());
+        assert!(browser.sample_player.sample.is_some() && browser.sample_player.playing());
+        browser.refresh_sample_packs(&ctx, [pack.clone()].into());
+        assert!(browser.sample_player.sample.is_none());
+        assert!(!browser.sample_player.playing());
+        assert_eq!(browser.sample_player.source.as_ref(), Some(&selected));
+        std::fs::remove_file(&selected).unwrap();
+        browser.refresh_sample_packs(&ctx, [pack].into());
+        assert!(browser.selected.is_none() && browser.sample_player.source.is_none());
+    }
+
+    #[test]
     fn replay_reloads_a_selected_sample_replaced_in_place() {
         let (_scratch, path) = write_sample(8000, 1);
         let mut player = Player::default();

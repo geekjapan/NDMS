@@ -395,7 +395,7 @@ fn folded_path(path: &Path) -> String {
         .collect()
 }
 
-fn safe_path(path: &str) -> Result<PathBuf, Error> {
+pub(super) fn safe_path(path: &str) -> Result<PathBuf, Error> {
     if path.len() > 384
         || path.split('/').count() > 12
         || path.split('/').any(|part| {
