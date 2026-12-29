@@ -22,31 +22,38 @@ fn code_span(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn split_unescaped<'a>(text: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
+    let first = marker.chars().next()?;
+    let mut rest = text;
+    while let Some(i) = rest.find([first, '`', '\\']) {
+        rest = &rest[i..];
+        if let Some(next) = rest.strip_prefix(marker) {
+            return Some((&text[..text.len() - rest.len()], next));
+        }
+        rest = if let Some(escaped) = rest.strip_prefix('\\') {
+            let mut chars = escaped.chars();
+            chars.next();
+            chars.as_str()
+        } else if let Some((_, next)) = code_span(rest) {
+            next
+        } else if rest.starts_with('`') {
+            rest.trim_start_matches('`')
+        } else {
+            &rest[first.len_utf8()..]
+        };
+    }
+    None
+}
+
 pub(super) fn cells(line: &str) -> impl Iterator<Item = &str> {
     let mut line = line.trim().strip_prefix('|').unwrap_or(line);
     std::iter::from_fn(move || {
         if line.is_empty() {
             return None;
         }
-        let mut rest = line;
-        while let Some(i) = rest.find(['|', '`', '\\']) {
-            rest = &rest[i..];
-            if let Some(next) = rest.strip_prefix('|') {
-                let cell = &line[..line.len() - rest.len()];
-                line = next;
-                return Some(cell.trim());
-            }
-            rest = if let Some((_, next)) = code_span(rest) {
-                next
-            } else if let Some(next) = rest.strip_prefix('\\') {
-                let mut chars = next.chars();
-                chars.next();
-                chars.as_str()
-            } else {
-                rest.trim_start_matches('`')
-            };
-        }
-        Some(std::mem::take(&mut line).trim())
+        let (cell, rest) = split_unescaped(line, "|").unwrap_or((line, ""));
+        line = rest;
+        Some(cell.trim())
     })
 }
 
@@ -137,6 +144,10 @@ pub(super) fn inline(ui: &mut Ui, line: &str, mut bold: bool) -> Option<String> 
             if let Some((literal, rest)) = code_span(text) {
                 job.append(literal, 0.0, code.clone());
                 text = rest;
+            } else if text.starts_with('`') {
+                let rest = text.trim_start_matches('`');
+                job.append(&text[..text.len() - rest.len()], 0.0, format);
+                text = rest;
             } else if let Some(escaped) = text.strip_prefix('\\')
                 && escaped
                     .as_bytes()
@@ -152,7 +163,7 @@ pub(super) fn inline(ui: &mut Ui, line: &str, mut bold: bool) -> Option<String> 
                 italic = !italic;
                 text = rest;
             } else if let Some(rest) = text.strip_prefix("~~")
-                && (strike || rest.contains("~~"))
+                && (strike || split_unescaped(rest, "~~").is_some())
             {
                 strike = !strike;
                 text = rest;

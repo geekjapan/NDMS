@@ -25,6 +25,8 @@ fn reply_formats_prose_and_tables_but_leaves_code_and_escapes_literal() {
 
     ~~indented~~ https://code.test
 
+~~unfinished `~~code~~` and \~\~.
+
 [Manual](nota-manual:en/basics/projects) [unsafe](file:///tmp/a) http://x.test javascript:foo"#;
     let ctx = egui::Context::default();
     theme::install_offscreen(&ctx, false);
@@ -69,6 +71,7 @@ fn reply_formats_prose_and_tables_but_leaves_code_and_escapes_literal() {
         "```\n~~block~~ [link](https://code.test)",
         "~~fenced~~ https://code.test",
         "~~indented~~ https://code.test",
+        "~~unfinished ~~code~~ and ~~.",
     ] {
         assert!(visible.contains(literal), "{visible:?} lacks {literal:?}");
     }
