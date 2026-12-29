@@ -157,6 +157,54 @@ pub(super) fn drag(
 }
 
 #[test]
+fn f1898_light_crush_dial_follows_the_accent_through_drag_undo_and_reopen() {
+    use crate::theme::{self, Accent, Appearance, ColorMode};
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let original = song.document().manifest().clone();
+    let appearance = Appearance {
+        color_mode: ColorMode::Light,
+        accent: Accent::Violet,
+        ..Default::default()
+    };
+    theme::apply_appearance(&ctx, false, appearance);
+    let first = frame(&ctx, &song, vec![]).0;
+    let title = editor::text_position(&first.shapes, "Bits");
+    let field = editor::text_position(&first.shapes, "13.7 bit");
+    let knob = title.lerp(field, 0.5);
+    let accent = ctx.style().visuals.selection.stroke.color;
+    let live = |frame: &FullOutput| {
+        frame.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Path(path)
+            if path.stroke.width == 2.5 && path.stroke.color == egui::epaint::ColorMode::Solid(accent)
+                && path.visual_bounding_rect().expand(16.).contains(knob))
+    })
+    };
+    assert!(!live(&first));
+    assert!(live(&frame(&ctx, &song, vec![Event::PointerMoved(knob)]).0));
+    frame(&ctx, &song, vec![button(knob, true)]);
+    let end = knob - egui::vec2(0., 35.);
+    let (dragging, commands) = frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+    assert!(commands.is_empty());
+    assert!(live(&dragging));
+    let commands = frame(&ctx, &song, vec![button(end, false)]).1;
+    assert_eq!(commands.len(), 1);
+    song.apply(song.stamp(), &commands).unwrap();
+    let edited = song.document().manifest().clone();
+    assert_ne!(edited, original);
+    theme::apply(&ctx, true);
+    assert!(!live(&frame(&ctx, &song, vec![]).0));
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &original);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &edited);
+    assert_eq!(
+        reopen(&song).document().manifest()["tracks"],
+        edited["tracks"]
+    );
+}
+
+#[test]
 fn crush_dial_and_spectrum_handle_support_unit_edits_and_stale_cancel() {
     let ctx = editor::test_context();
     let mut song = session(12);

@@ -41,6 +41,82 @@ fn painted(output: &FullOutput, matches: impl Fn(&Shape) -> bool) -> bool {
 }
 
 #[test]
+fn f1898_piano_keys_device_cards_and_mixer_switch_with_the_palette_and_skin() {
+    use ThemePreviewSurface::*;
+    let ctx = Context::default();
+    let mut app = sample_desktop(false, PianoRoll);
+    let frame = |app: &mut Desktop, surface| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+                ..Default::default()
+            },
+            |ctx| draw(app, ctx, surface),
+        )
+    };
+    let check = |app: &mut Desktop, data: &serde_json::Value| {
+        let color = |role: &str| Color32::from_hex(data["colors"][role].as_str().unwrap()).unwrap();
+        let roll = frame(app, PianoRoll);
+        for key in ["KeyWhite", "KeyBlack"] {
+            assert!(
+                painted(&roll, |shape| matches!(shape, Shape::Rect(r)
+                if r.rect.size() == vec2(43.,12.) && r.fill == color(key))),
+                "{key} {}",
+                data["name"]
+            );
+        }
+        let device = frame(app, DeviceRack);
+        assert!(
+            painted(&device, |s| matches!(s, Shape::Rect(r)
+            if r.fill == color("SurfaceCard") && r.rect.width() > 60.)),
+            "device {}",
+            data["name"]
+        );
+        let mixer = frame(app, Mixer);
+        assert!(
+            painted(&mixer, |s| matches!(s, Shape::Rect(r)
+            if r.fill == color("Panel") && r.rect.height() > 50. && r.rect.width() < 220.)),
+            "mixer {}",
+            data["name"]
+        );
+    };
+    for classic in [false, true] {
+        app.settings.current.classic = classic;
+        for palette in theme::Palette::LIGHT
+            .into_iter()
+            .chain(theme::Palette::DARK)
+        {
+            let appearance = &mut app.settings.current.appearance;
+            if palette.is_light() {
+                appearance.color_mode = theme::ColorMode::Light;
+                appearance.light = palette;
+            } else {
+                appearance.color_mode = theme::ColorMode::Dark;
+                appearance.dark = Some(palette);
+            }
+            app.settings.apply_stored_appearance(&ctx);
+            check(&mut app, palette.data(classic));
+        }
+    }
+    let mut data = theme::Palette::StudioLight.data(false).clone();
+    data["id"] = json!("paint-fixture");
+    for (role, color) in [
+        ("KeyWhite", "#FFEEDD"),
+        ("KeyBlack", "#C4C5C6"),
+        ("SurfaceCard", "#FFF9FF"),
+        ("Panel", "#F8EEFF"),
+    ] {
+        data["colors"][role] = json!(color);
+    }
+    let skin = ThemeDraft::parse(&data.to_string()).unwrap();
+    let preview =
+        theme::SkinPreview::wear_user(&ctx, AppearanceLook::Classic, &skin, true).unwrap();
+    check(&mut app, &data);
+    drop(preview);
+    check(&mut app, theme::Palette::EmberGraphite.data(true));
+}
+
+#[test]
 fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels() {
     let ctx = Context::default();
     theme::install_offscreen(&ctx, false);

@@ -172,6 +172,57 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn f1898_studio_light_uses_distinct_meter_zones_in_each_look() {
+        let ctx = egui::Context::default();
+        let appearance = Appearance {
+            color_mode: ColorMode::Light,
+            ..Default::default()
+        };
+        for (classic, expected) in [
+            (
+                false,
+                [[0x3E, 0x9E, 0x4A], [0xC9, 0x8A, 0x12], [0xC8, 0x34, 0x3A]],
+            ),
+            (
+                true,
+                [[0x22, 0x69, 0x2B], [0x7A, 0x4F, 0], [0xB3, 0x26, 0x2C]],
+            ),
+        ] {
+            apply_appearance(&ctx, classic, appearance);
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rail = Rect::from_min_size(pos2(20., 20.), vec2(132., 10.));
+                    paint(
+                        ui,
+                        [rail, rail.translate(vec2(0., 12.))],
+                        (0, None),
+                        Some(MixerLevel {
+                            peak: [2., 0.],
+                            ..Default::default()
+                        }),
+                        true,
+                        false,
+                    );
+                });
+            });
+            let colors = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.rect.top() == 20. && rect.rect.width() < 132. =>
+                    {
+                        let [r, g, b, _] = rect.fill.to_array();
+                        Some([r, g, b])
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(colors, expected);
+        }
+    }
+
+    #[test]
     fn f1916_meter_colors_wear_and_revert_without_moving_the_db_zones() {
         let ctx = egui::Context::default();
         install_offscreen(&ctx, false);
