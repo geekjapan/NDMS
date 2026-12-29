@@ -241,7 +241,7 @@ struct Reference {
 
 impl Reference {
     fn playback(mut self) -> Self {
-        if let Some(slot) = self.copy.take() {
+        if let Some(slot) = self.copy {
             self.reference = format!("{MOSAIC_SAMPLE_PREFIX}{slot}");
             self.index = -1;
         }
@@ -297,7 +297,8 @@ impl Reference {
                 Ok(Some(canonical))
             }
             (Err(ProjectError::MissingSample(_)), None)
-                if self.reference.starts_with("samples:")
+                if self.copy.is_some()
+                    || self.reference.starts_with("samples:")
                     || (self.index >= 0 && !self.reference.starts_with(MOSAIC_SAMPLE_PREFIX)) =>
             {
                 Ok(None)

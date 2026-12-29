@@ -277,7 +277,13 @@ impl PreparedFactoryMosaicPreset {
                 let node = &candidate.manifest["tracks"][index]["instrument"];
                 let old = crate::device::read_native_state_from(&candidate.document, node)?
                     .ok_or(SessionError::InvalidEdit("Missing Mosaic program"))?;
-                let state = relink_state(candidate, index, &old, layout, path, &self.samples)?;
+                let mut state = relink_state(candidate, index, &old, layout, path, &self.samples)?;
+                let position = crate::identity::DevicePosition {
+                    track: index,
+                    kind: DeviceKind::Instrument,
+                    index: 0,
+                };
+                prune_program_slots(candidate, position, vec![&mut state], program_slots(&old))?;
                 register_samples(candidate, &self.samples);
                 let reference = candidate.stage_tracked_state(&state)?;
                 set_program_reference(candidate, index, reference)

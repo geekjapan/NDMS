@@ -736,21 +736,35 @@ pub(crate) fn rack_reset_slots(
     rack: &RackState,
     chain: usize,
 ) -> Result<BTreeSet<usize>, SessionError> {
-    let old = rack_mosaic_state(rack, chain)?;
-    Ok(authoring_program(Some(old))
+    Ok(program_slots(rack_mosaic_state(rack, chain)?))
+}
+
+fn program_slots(old: &[u8]) -> BTreeSet<usize> {
+    authoring_program(Some(old))
         .ok()
         .and_then(bundle_slot_tokens)
         .map(|files| files.slots)
         .into_iter()
         .flatten()
         .map(|(_, slot)| slot)
-        .collect())
+        .collect()
 }
 
 pub(crate) fn prune_reset_slots(
     candidate: &mut Candidate<'_>,
     position: crate::identity::DevicePosition,
     rack: &mut RackState,
+    removed: BTreeSet<usize>,
+) -> Result<(), SessionError> {
+    let mut programs = Vec::new();
+    rack_programs(rack, &mut programs);
+    prune_program_slots(candidate, position, programs, removed)
+}
+
+fn prune_program_slots(
+    candidate: &mut Candidate<'_>,
+    position: crate::identity::DevicePosition,
+    programs: Vec<&mut Vec<u8>>,
     mut removed: BTreeSet<usize>,
 ) -> Result<(), SessionError> {
     let node = crate::device::get(candidate, position);
@@ -760,8 +774,6 @@ pub(crate) fn prune_reset_slots(
     else {
         return Ok(());
     };
-    let mut programs = Vec::new();
-    rack_programs(rack, &mut programs);
     let Some(tokens) = programs
         .iter()
         .map(|state| bundle_slot_tokens(authoring_program(Some(state)).ok()?))
@@ -817,7 +829,7 @@ pub(crate) fn prune_reset_slots(
             *state = with_mosaic_program(Some(state), &program)?;
         }
     }
-    let node = crate::edit::object(crate::device::get_mut(candidate, position)?, "rack")?;
+    let node = crate::edit::object(crate::device::get_mut(candidate, position)?, "instrument")?;
     if kept.is_empty() {
         node.remove("mosaicSamples");
     } else {
