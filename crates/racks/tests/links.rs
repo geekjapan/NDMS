@@ -387,11 +387,23 @@ fn duplicating_or_removing_outer_chains_updates_nested_drum_addresses() {
                 {"host":-1,"chain":0,"index":0,"destDevice":-100000,"destChain":3,"destSlot":0,"param":0},
                 {"host":-1,"chain":1,"index":0,"destDevice":-100001,"destChain":2,"destSlot":1,"param":0}
              ],
+             "automation":[
+                {"target":2,"deviceIndex":-100000,"chain":3,"slot":0,"paramIndex":0},
+                {"target":2,"deviceIndex":-100001,"chain":2,"slot":1,"paramIndex":0}
+             ],
              "midiEffects":[{"kind":0,"ccDestDevice":-100001,"ccDestChain":2,"ccDestSlot":1,"ccDestParam":0}]},
             {}
         ]
     });
+    let lanes = |manifest: &Value| -> Vec<_> {
+        let rows = manifest["tracks"][0]["automation"].as_array().unwrap();
+        rows.iter()
+            .map(|lane| ["deviceIndex", "chain", "slot"].map(|field| lane[field].as_i64().unwrap()))
+            .collect()
+    };
     duplicate_chain(&mut manifest, owner, -1, 0, 2).unwrap();
+    // The lanes stay with the source. A copy starts without automation.
+    assert_eq!(lanes(&manifest), [[-100000, 3, 0], [-100002, 2, 1]]);
     let bus = &manifest["tracks"][0];
     let sidechains = nested_sidechains(bus).unwrap();
     assert_eq!(
@@ -415,6 +427,7 @@ fn duplicating_or_removing_outer_chains_updates_nested_drum_addresses() {
     assert_eq!(bus["midiEffects"][0]["ccDestDevice"], -100002);
 
     remap_chains(&mut manifest, owner, -1, &[Some(0), Some(1), None]).unwrap();
+    assert_eq!(lanes(&manifest), [[-100000, 3, 0]]);
     let bus = &manifest["tracks"][0];
     let sidechains = nested_sidechains(bus).unwrap();
     assert_eq!(
@@ -424,6 +437,13 @@ fn duplicating_or_removing_outer_chains_updates_nested_drum_addresses() {
             .collect::<Vec<_>>(),
         [-100000, -100001]
     );
+    // An edit of the pads moves the lanes inside that rack alone.
+    let pads = [Some(0), Some(2), Some(3), Some(1)];
+    remap_chains(&mut manifest, owner, -100000, &pads).unwrap();
+    assert_eq!(lanes(&manifest), [[-100000, 1, 0]]);
+    let pads = [Some(0), None, Some(1), Some(2)];
+    remap_chains(&mut manifest, owner, -100000, &pads).unwrap();
+    assert_eq!(lanes(&manifest), [[0; 3]; 0]);
     let cc = nested_cc_routes(bus).unwrap();
     assert_eq!(
         cc.iter().map(|route| route.dest_device).collect::<Vec<_>>(),
