@@ -145,7 +145,10 @@ impl Playback {
             ui.menu_button("Master plug-ins", |ui| {
                 for (slot, plugin) in entries {
                     let active = self.hosted_permissions.iter().any(|consent| {
-                        consent.owner == HostedOwner::Master(slot)
+                        Some(consent.owner)
+                            == session
+                                .master_audio_device_id(slot)
+                                .map(HostedOwner::Master)
                             && consent.id == plugin
                             && resolve_consent(session, consent).is_some()
                     });
@@ -217,7 +220,10 @@ impl Playback {
         {
             return Err("The master effect changed before approval.".into());
         }
-        let owner = HostedOwner::Master(slot);
+        let device = session
+            .master_audio_device_id(slot)
+            .ok_or("The master effect changed before approval.")?;
+        let owner = HostedOwner::Master(device);
         if !enabled {
             return Ok(self.revoke_hosted_owner(session, owner));
         }
@@ -627,7 +633,9 @@ mod tests {
         let plan = playback.hosted_plan(&session).unwrap();
         assert_eq!(plan.inserts[0].track, None);
         assert_eq!(plan.inserts[0].slot, Some(0));
-        assert!(matches!(plan.inserts[0].owner, HostedOwner::Master(0)));
+        assert!(
+            matches!(plan.inserts[0].owner, HostedOwner::Master(id) if Some(id) == session.master_audio_device_id(0))
+        );
         assert!(playback.mcp_hosted_automation(&session).is_empty());
         playback
             .set_master_hosted(&session, stamp, 0, plugin, None, false)

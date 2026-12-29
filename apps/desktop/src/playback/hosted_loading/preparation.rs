@@ -88,21 +88,35 @@ fn wait_for(app: &mut Desktop, ctx: &Context, condition: impl Fn(&Desktop) -> bo
 
 fn wait_ready(app: &mut Desktop, ctx: &Context, count: usize) {
     wait_for(app, ctx, |app| {
-        let entries = &app.playback.hosted_loads.entries;
-        for entry in entries {
-            if let Phase::Failed(error) = &entry.phase {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let mut statuses: Vec<_> = app
+            .playback
+            .hosted_load_status(session)
+            .into_values()
+            .collect();
+        for (slot, device) in array(&session.document().manifest()["master"]["devices"])
+            .iter()
+            .enumerate()
+        {
+            if let Some(status) = app.playback.hosted_loads.master_status(
+                session,
+                slot,
+                serde_json::from_value(device["pluginId"].clone()).unwrap(),
+            ) {
+                statuses.push(status);
+            }
+        }
+        for status in &statuses {
+            if let Status::Failed(error) = status {
                 panic!("unexpected failure: {error}");
             }
         }
-        entries.len() == count && entries.iter().all(|e| matches!(e.phase, Phase::Ready(_)))
+        statuses.len() == count
+            && statuses
+                .iter()
+                .all(|status| matches!(status, Status::Ready))
     });
     assert!(app.playback.output.is_none() && !app.playback.playing);
-    assert_eq!(
-        app.playback
-            .hosted_load_status(&app.workspace.as_ref().unwrap().session)
-            .len(),
-        count
-    );
 }
 
 #[test]
@@ -268,5 +282,65 @@ fn f1669_duplicate_has_its_own_approval_and_does_not_reload_the_original() {
                 .hosted_load_status(session)
                 .contains_key(&(track, source.device))
         );
+    });
+}
+
+#[test]
+fn f1669_master_consent_stays_with_the_approved_device_when_identical_effects_swap() {
+    with_host(|ctx, binary| {
+        let effect = PluginId::Vst2(42);
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "master":{"devices":[
+                    {"builtinKind":-1,"pluginId":effect,"pluginName":"First"},
+                    {"builtinKind":-1,"pluginId":effect,"pluginName":"Second"}
+                ]}
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let device = session.master_audio_device_id(0).unwrap();
+        let before = session.stamp();
+        app.playback
+            .set_master_hosted(session, before, 0, effect, Some(Some(binary.clone())), true)
+            .unwrap();
+        app.playback.hosted_approved(ctx, session);
+        wait_ready(&mut app, ctx, 1);
+        app.dispatch(
+            DesktopAction::Commands(vec![Command::MoveMasterDeviceCard { device, index: 1 }]),
+            ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.master_audio_device_id(1), Some(device));
+        let plan = app.playback.hosted_plan(session).unwrap();
+        assert_eq!(plan.inserts.len(), 1);
+        assert_eq!(plan.inserts[0].slot, Some(1));
+        assert!(
+            app.playback
+                .hosted_loads
+                .master_status(session, 0, effect)
+                .is_none()
+        );
+        assert!(matches!(
+            app.playback.hosted_loads.master_status(session, 1, effect),
+            Some(Status::Ready)
+        ));
+        assert!(
+            app.playback
+                .set_master_hosted(session, before, 0, effect, None, false)
+                .is_err()
+        );
+        app.dispatch(DesktopAction::Undo, ctx);
+        wait_ready(&mut app, ctx, 1);
+        app.dispatch(DesktopAction::Redo, ctx);
+        wait_ready(&mut app, ctx, 1);
+        assert_eq!(events().matches("open ").count(), 1);
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .set_master_hosted(session, session.stamp(), 1, effect, None, false)
+            .unwrap();
+        assert!(app.playback.hosted_loads.is_empty());
+        wait_for(&mut app, ctx, |_| events().contains("close"));
     });
 }

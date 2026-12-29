@@ -224,7 +224,7 @@ enum HostedOwner {
         track: TrackId,
         device: DeviceId,
     },
-    Master(usize),
+    Master(DeviceId),
     Rack {
         track: TrackId,
         rack: DeviceId,
@@ -1405,6 +1405,11 @@ enum HostedTarget<'a> {
     Rack(ndms_session::RackHostedPosition),
 }
 
+fn master_slot(session: &ProjectSession, device: DeviceId) -> Option<usize> {
+    (0..array(&session.document().manifest()["master"]["devices"]).len())
+        .find(|&index| session.master_audio_device_id(index) == Some(device))
+}
+
 fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option<HostedTarget<'a>> {
     if session.stamp().generation != consent.generation {
         return None;
@@ -1418,7 +1423,8 @@ fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option
                 effect,
             })
         }
-        HostedOwner::Master(index) => {
+        HostedOwner::Master(device) => {
+            let index = master_slot(session, device)?;
             let (_, _, effect) = session.hosted_effect(HostedEffect::Master(index), consent.id)?;
             Some(HostedTarget::Insert {
                 track: None,

@@ -361,12 +361,11 @@ impl Loads {
         slot: usize,
         plugin: PluginId,
     ) -> Option<Status> {
+        let owner = HostedOwner::Master(session.master_audio_device_id(slot)?);
         self.entries
             .iter()
             .find(|entry| {
-                entry.binding.owner == HostedOwner::Master(slot)
-                    && entry.binding.id == plugin
-                    && entry.matches(session)
+                entry.binding.owner == owner && entry.binding.id == plugin && entry.matches(session)
             })
             .map(Entry::status)
     }
@@ -438,8 +437,8 @@ impl Entry {
             HostedOwner::Track { track, device } => session
                 .hosted_device(track, device, self.binding.id)
                 .map(|(_, row)| row),
-            HostedOwner::Master(slot) => session
-                .hosted_effect(HostedEffect::Master(slot), self.binding.id)
+            HostedOwner::Master(device) => master_slot(session, device)
+                .and_then(|slot| session.hosted_effect(HostedEffect::Master(slot), self.binding.id))
                 .map(|(_, _, row)| row),
             HostedOwner::Rack {
                 track,
@@ -696,11 +695,13 @@ impl Playback {
         plugin: PluginId,
         action: Action,
     ) {
-        if checked == session.stamp() {
+        if checked == session.stamp()
+            && let Some(device) = session.master_audio_device_id(slot)
+        {
             self.hosted_loads.act(
                 ctx,
                 session,
-                HostedOwner::Master(slot),
+                HostedOwner::Master(device),
                 Some(plugin),
                 action,
             );
@@ -1568,7 +1569,7 @@ pub(super) mod tests {
             binding: HostedBinding {
                 track: None,
                 slot: Some(0),
-                owner: HostedOwner::Master(0),
+                owner: HostedOwner::Master(serde_json::from_value(json!(0)).unwrap()),
                 id: PluginId::Vst2(42),
                 state: None,
                 rack: None,
@@ -2034,7 +2035,7 @@ pub(super) mod tests {
             binding: HostedBinding {
                 track: None,
                 slot: Some(0),
-                owner: HostedOwner::Master(0),
+                owner: HostedOwner::Master(device),
                 id: plugin,
                 state: None,
                 rack: None,
@@ -2192,7 +2193,7 @@ pub(super) mod tests {
                 binding: HostedBinding {
                     track: None,
                     slot: Some(slot),
-                    owner: HostedOwner::Master(slot),
+                    owner: HostedOwner::Master(session.master_audio_device_id(slot).unwrap()),
                     id,
                     state: None,
                     rack: None,
@@ -2215,7 +2216,7 @@ pub(super) mod tests {
         loads.act(
             &ctx,
             &session,
-            HostedOwner::Master(1),
+            HostedOwner::Master(session.master_audio_device_id(1).unwrap()),
             Some(first),
             Action::GiveUp,
         );
@@ -2227,7 +2228,7 @@ pub(super) mod tests {
         loads.act(
             &ctx,
             &session,
-            HostedOwner::Master(1),
+            HostedOwner::Master(session.master_audio_device_id(1).unwrap()),
             Some(second),
             Action::GiveUp,
         );
