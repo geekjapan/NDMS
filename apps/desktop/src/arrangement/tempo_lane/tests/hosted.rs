@@ -575,3 +575,50 @@ fn f0988_return_filter_and_touch_edit_the_same_lane_without_changing_other_owner
     panel.ui.app.dispatch(Action::Redo, &panel.ui.ctx);
     assert_eq!(panel.ui.session().document().manifest(), &after);
 }
+
+#[test]
+fn f1016_touch_during_drag_keeps_only_the_exact_parameter_even_if_names_match() {
+    for parameter in [77, 43] {
+        let mut panel = Panel::new();
+        panel.filter("Channel", "Cutoff");
+        panel.select("Cutoff · 77");
+        let at = panel.find("Channel automation · Cutoff");
+        panel.double_click(at);
+        let before = panel.ui.session().document().manifest().clone();
+        let to = at + vec2(32., 12.);
+        panel.ui.time += 1.;
+        panel.frame(vec![
+            Event::PointerMoved(at),
+            pointer(at, PointerButton::Primary, true, Modifiers::NONE),
+        ]);
+        panel.frame(vec![Event::PointerMoved(to)]);
+        let focus = crate::devices_editor::HostedFocus {
+            stamp: panel.ui.session().stamp(),
+            track: panel.ui.session().track_id(0).unwrap(),
+            device: panel.device(),
+            plugin: PLUGIN,
+            parameter,
+            name: "Cutoff".into(),
+            normalized: 0.25,
+        };
+        let ws = panel.ui.app.workspace.as_mut().unwrap();
+        assert!(ws.arrangement.follow_hosted_control(&ws.session, focus));
+        panel.frame(vec![pointer(
+            to,
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )]);
+        let after = panel.ui.session().document().manifest();
+        if parameter == 77 {
+            let lanes = &after["tracks"][0]["automation"];
+            assert_eq!(lanes.as_array().unwrap().len(), 1);
+            assert_eq!(lanes[0]["pluginParamId"], "vst2-p77");
+            assert!(lanes[0]["points"][0]["value"].as_f64().unwrap() < 0.5);
+            panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
+            assert_eq!(panel.ui.session().document().manifest(), &before);
+        } else {
+            assert_eq!(after, &before);
+        }
+    }
+}
