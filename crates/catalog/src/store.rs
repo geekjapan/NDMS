@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod packs;
+
 use std::{
     borrow::Cow,
     collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +29,7 @@ const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    sample_folder: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -47,8 +50,17 @@ pub struct Installed {
     pub installed_at: u64,
     directory: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     plugin_bundle: Option<String>,
     primary_sha256: Option<String>,
+}
+
+impl Installed {
+    /// Informational only. Reading or modifying the folder requires separate user approval.
+    pub fn sample_path(&self) -> Option<&Path> {
+        self.sample_path.as_deref()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -60,6 +72,7 @@ struct Snapshot {
 pub struct Plan {
     root: PathBuf,
     previous: Snapshot,
+    packs: Option<Box<packs::Placement>>,
     change: Changes,
 }
 
@@ -119,7 +132,15 @@ pub struct Progress {
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            sample_folder: None,
+        }
+    }
+
+    /// Only an explicitly selected, registered sample folder is a desktop install target.
+    pub fn set_sample_folder(&mut self, root: Option<&Path>) {
+        self.sample_folder = root.map(Path::to_owned);
     }
 
     pub fn installed(&self) -> Result<Vec<Installed>, Error> {
@@ -130,7 +151,10 @@ impl Store {
     }
 
     pub fn data_path(&self, package: &Installed) -> PathBuf {
-        self.root.join(&package.directory)
+        package
+            .sample_path
+            .clone()
+            .unwrap_or_else(|| self.root.join(&package.directory))
     }
 
     /// Returns the staged bundle path for a separate interactive binary inspection.
@@ -302,14 +326,20 @@ impl Store {
                 "Installed packages or this selection would exceed the store limit",
             ));
         }
-        Ok(Plan {
+        Plan {
             root: self.root.clone(),
             previous,
+            packs: None,
             change: Changes::Acquire {
                 packages,
                 source: catalog.source.clone(),
                 sha256: catalog.sha256.clone(),
             },
+        }
+        .place_packs(if desktop {
+            self.sample_folder.as_deref()
+        } else {
+            None
         })
     }
 
@@ -340,10 +370,16 @@ impl Store {
                     .ok_or(Error::Unavailable)
             })
             .collect::<Result<_, _>>()?;
-        Ok(Plan {
+        Plan {
             root: self.root.clone(),
             previous,
+            packs: None,
             change: Changes::Remove(removed),
+        }
+        .place_packs(if desktop {
+            self.sample_folder.as_deref()
+        } else {
+            None
         })
     }
 
@@ -367,6 +403,11 @@ impl Store {
             return Err(Error::Changed);
         }
         self.collect_unreferenced(&snapshot);
+        let downloads = plan
+            .packs
+            .as_ref()
+            .map(|packs| packs.open(self.sample_folder.as_deref()))
+            .transpose()?;
         let mut staged = Vec::new();
         match plan.change {
             Changes::Acquire {
@@ -385,7 +426,17 @@ impl Store {
                         use std::os::unix::fs::PermissionsExt as _;
                         builder.permissions(fs::Permissions::from_mode(0o700));
                     }
-                    let directory = builder.tempdir_in(&self.root)?;
+                    let sample_path = plan
+                        .packs
+                        .as_ref()
+                        .and_then(|packs| packs.paths.get(&package.key))
+                        .cloned();
+                    let stage_root = if sample_path.is_some() {
+                        &downloads.as_ref().ok_or(Error::Changed)?.anchor
+                    } else {
+                        &self.root
+                    };
+                    let directory = builder.tempdir_in(stage_root)?;
                     let mut status = Progress {
                         package: package.name.clone(),
                         position: index + 1,
@@ -402,6 +453,10 @@ impl Store {
                     let (primary_sha256, plugin_bundle) = match primary {
                         Some(payload::Primary::DataSha256(hash)) => (Some(hash), None),
                         Some(payload::Primary::PluginBundle(bundle)) => (None, Some(bundle)),
+                        None if sample_path.is_some() => (
+                            Some(packs::mark(directory.path(), &package.key, cancel)?),
+                            None,
+                        ),
                         None => (None, None),
                     };
                     payload::sync_tree(directory.path())?;
@@ -418,6 +473,7 @@ impl Store {
                         catalog_sha256: sha256.clone(),
                         asset_source,
                         primary_sha256,
+                        sample_path,
                         plugin_bundle,
                         sha256: asset.sha256.clone(),
                         size: asset.size,
@@ -451,9 +507,21 @@ impl Store {
         candidate.as_file().sync_all()?;
         payload::sync_dir(&self.root)?;
         cancel.check()?;
+        let moves = if let (Some(downloads), Some(placement)) = (&downloads, &plan.packs) {
+            downloads.publish(
+                placement,
+                &plan.previous.installed,
+                &snapshot.installed,
+                cancel,
+            )?
+        } else {
+            packs::Moves::default()
+        };
+        cancel.check()?;
         candidate
             .persist(self.root.join(REGISTRY))
             .map_err(|error| error.error)?;
+        moves.commit();
         for directory in staged {
             let _ = directory.keep();
         }
@@ -498,7 +566,8 @@ impl Store {
         if !snapshot
             .installed
             .iter()
-            .all(|item| self.has_directory(item))
+            // A disconnected Samples volume must not invalidate unrelated packages.
+            .all(|item| item.sample_path.is_some() || self.has_directory(item))
         {
             return Err(Error::Invalid("Invalid installed catalog record"));
         }
@@ -525,6 +594,7 @@ impl Store {
         let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
         let mut keys = BTreeSet::new();
         let mut directories = BTreeSet::new();
+        let mut sample_paths = BTreeSet::new();
         if snapshot.installed.len() > MAX_RECEIPTS
             || snapshot.installed.iter().any(|item| {
                 !valid_id(&item.key.id)
@@ -534,6 +604,10 @@ impl Store {
                     || !valid_version(item.key.kind, &item.version)
                     || match item.key.kind {
                         Kind::Skill | Kind::Theme => item
+                            .primary_sha256
+                            .as_deref()
+                            .is_none_or(|hash| !valid_hash(hash)),
+                        Kind::SamplePack if item.sample_path.is_some() => item
                             .primary_sha256
                             .as_deref()
                             .is_none_or(|hash| !valid_hash(hash)),
@@ -547,6 +621,11 @@ impl Store {
                         }
                     }
                     || (item.key.kind != Kind::Plugin && item.plugin_bundle.is_some())
+                    || item.sample_path().is_some_and(|path| {
+                        item.key.kind != Kind::SamplePack
+                            || !packs::valid_path(path)
+                            || !sample_paths.insert(path)
+                    })
                     || !valid_directory(&item.directory)
                     || !directories.insert(&item.directory)
                     || !keys.insert(&item.key)
