@@ -12,9 +12,11 @@ use crate::rack_transactions::midi_learn;
 use crate::{Command, DeviceId, DeviceKind, PluginId, ProjectSession, SessionError, TrackId};
 
 use super::{
-    Address, Location, automation_address, bus_mut, clipboard::DeviceSnapshot, code, decode_index,
-    defaults, field, get, instrument::install_instrument, remap_bus,
-    validate_builtin_instrument_replacement,
+    Address, Location, automation_address, bus_mut,
+    clipboard::{self, DeviceSnapshot},
+    code, decode_index, defaults, field, get,
+    instrument::{clear_instrument_controls, install_instrument},
+    remap_bus, validate_builtin_instrument_replacement,
 };
 
 /// Moving onto the key source would turn the sidechain into a self-connection.
@@ -74,6 +76,13 @@ impl ProjectSession {
     ) -> Result<DeviceTransferResult, SessionError> {
         self.check_stamp(expected)?;
         let location = Location::resolve(&self.current.ids, device)?;
+        if (location.owner() == LinkOwner::Master || track == TrackId::MASTER)
+            && is_custom(location.node(self.document().manifest()), location.kind())
+        {
+            return Err(SessionError::InvalidEdit(
+                "use the desktop to move Custom devices to or from Master",
+            ));
+        }
         let mut budget = RackReadBudget::default();
         let mut check =
             |position: Location| check_placement(self, position, &mut budget, &approved);
@@ -158,7 +167,7 @@ fn check_placement(
         {
             Ok(())
         }
-        _ if kind.supports_builtin_effect(code) => Ok(()),
+        _ if kind.supports_builtin_effect(code) || clipboard::custom(kind, code) => Ok(()),
         _ => Err(SessionError::InvalidEdit("unsupported device transfer")),
     }
 }
@@ -182,20 +191,22 @@ fn check_rack(
                     return Err(unapproved());
                 }
             }
-            if matches!(
-                (kind, child.kind),
-                (DeviceKind::Audio, 28) | (DeviceKind::Instrument, 20) | (DeviceKind::Midi, 7)
-            ) {
-                return Err(SessionError::InvalidEdit(
-                    "Custom devices require local review",
-                ));
-            }
             if let Some(inner) = child.payload.rack() {
                 check_rack(inner, approved)?;
             }
         }
     }
     Ok(())
+}
+
+fn is_custom(row: &Value, kind: DeviceKind) -> bool {
+    row["pluginId"].is_null() && code(row, kind).is_ok_and(|code| clipboard::custom(kind, code))
+}
+
+/// Local approval follows the device ID, so a moved plug-in or program needs another one.
+/// A round trip must not revive a previous playback or state grant.
+fn needs_new_identity(row: &Value, kind: DeviceKind, policy: Policy) -> bool {
+    policy == Policy::Report && (!row["pluginId"].is_null() || is_custom(row, kind))
 }
 
 fn unapproved() -> SessionError {
@@ -340,8 +351,7 @@ pub(super) fn transfer(
         }
         list(bus_mut(&mut edit.manifest, owner), field(kind))?.remove(slot);
         let original = effect_ids(edit, owner, kind).remove(slot);
-        if policy == Policy::Report && !effect["pluginId"].is_null() {
-            // A round trip must not revive a previous playback or state grant.
+        if needs_new_identity(&effect, kind, policy) {
             DeviceId::new()
         } else {
             original
@@ -449,7 +459,20 @@ fn transfer_instrument(
         lane["chain"].as_u64().is_some()
             && (lane["deviceIndex"].is_null() || is_host(&lane["deviceIndex"]))
     };
-    if items(&edit.manifest["tracks"][destination]["automation"])
+    let mut detached = false;
+    if policy == Policy::Report {
+        // Nota leaves these links on the retired chains. Here they are addressed by
+        // position and would reach into the arriving instrument.
+        let routes = modulation_count(&edit.manifest);
+        clear_instrument_controls(&mut edit.manifest, destination, false);
+        select_rows(
+            &mut edit.manifest["tracks"][destination],
+            "automation",
+            false,
+            nested_lane,
+        )?;
+        detached = modulation_count(&edit.manifest) != routes;
+    } else if items(&edit.manifest["tracks"][destination]["automation"])
         .iter()
         .any(nested_lane)
     {
@@ -459,7 +482,6 @@ fn transfer_instrument(
     }
     let source_track = &mut edit.manifest["tracks"][source.track];
     let mut internal_cc = Vec::new();
-    let mut detached = false;
     for row in items(&source_track["nestedCcRoutes"])
         .iter()
         .filter(|row| is_host(&row["host"]))
@@ -514,7 +536,7 @@ fn transfer_instrument(
     let source_identity = &edit.ids.0[source.track];
     let source_track = source_identity.id;
     let instrument_id =
-        if copy || (policy == Policy::Report && !target["instrument"]["pluginId"].is_null()) {
+        if copy || needs_new_identity(&target["instrument"], DeviceKind::Instrument, policy) {
             DeviceId::new()
         } else {
             source_identity
@@ -560,7 +582,8 @@ fn merge_instrument_lane(target: &mut Vec<Value>, mut lane: Value) -> Result<(),
                 "paramIndex" | "points" => {
                     existing.insert(field, value);
                 }
-                "target" | "deviceIndex" | "pluginParamId" | "chain" => {}
+                // A held gesture belongs to the lane that stays.
+                "target" | "deviceIndex" | "pluginParamId" | "chain" | "suppressRead" => {}
                 _ if existing
                     .get(&field)
                     .is_some_and(|previous| previous != &value) =>
