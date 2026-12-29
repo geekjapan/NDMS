@@ -1009,6 +1009,57 @@ fn sampler_external_range_reanalyzes_transients_and_rejects_outdated_results() {
 }
 
 #[test]
+fn sampler_does_not_analyze_the_same_card_trim_again_when_no_cuts_changed() {
+    let mut h = Harness::with_audio(vec![[0.2; 2]; 4800]);
+    let mut program = h.program();
+    program.sliced = true;
+    h.set_program(program);
+    let (wave, _) = h.waveform();
+    let from = wave.left_center() + egui::vec2(1., 0.);
+    let to = wave.center();
+    for events in [
+        vec![Event::PointerMoved(from), button(from, true)],
+        vec![Event::PointerMoved(to)],
+        vec![button(to, false)],
+    ] {
+        assert!(h.frame(events).1.is_empty());
+    }
+    let edits = wait_for_analysis(&mut h);
+    h.apply(&edits);
+    assert!(h.program().cuts().is_empty());
+    assert_eq!(h.controls()[4], 0.5);
+    let (shapes, edits) = h.frame(vec![]);
+    assert!(edits.is_empty());
+    assert!(card_test::find_text_position(&shapes, "Analyzing…").is_none());
+}
+
+#[test]
+fn sampler_undo_of_disabled_trim_preserves_existing_cuts_on_enable() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.set_cuts(vec![-1000, 3000]);
+    h.set_program(program.clone());
+    h.waveform();
+    let device = h
+        .session
+        .device_id(h.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    h.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 5,
+        value: 0.5,
+    }]);
+    assert!(h.frame(vec![]).1.is_empty());
+    h.session.undo(h.session.stamp()).unwrap();
+    let (shapes, edits) = h.frame(vec![]);
+    assert!(edits.is_empty());
+    let edits = h.click(card_test::text_position(&shapes, "Slice"));
+    assert_eq!(edits.len(), 1, "undone trim requested a fresh analysis");
+    h.apply(&edits);
+    assert_eq!(h.program().cuts(), program.cuts());
+}
+
+#[test]
 fn sampler_external_trim_while_disabled_rebuilds_the_selected_grid_on_enable() {
     let mut h = Harness::new();
     let mut program = h.program();
