@@ -15,7 +15,7 @@ pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
 mod translations;
-mod updates;
+pub(crate) mod updates;
 pub(crate) use translations::Translation;
 #[cfg(test)]
 mod user_theme_tests;
@@ -435,6 +435,31 @@ impl Language {
                 "確認できませんでした。しばらくしてからもう一度お試しください。"
             }
             "Update available" => "新しいバージョン",
+            "Open the release page to update this copy of NDMS." => {
+                "この環境ではリリースページから更新できます。"
+            }
+            "Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit." => {
+                "別の信頼できる経路で入手した AppImage の SHA-256 を入力してください。検証した更新を終了時に適用します。"
+            }
+            "Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit." => {
+                "別の信頼できる経路で入手した artifact.json の SHA-256 を入力してください。検証した更新を終了時に適用します。"
+            }
+            "Download and update on quit" => "ダウンロードして終了時に更新",
+            "Downloading and verifying…" => "ダウンロード・検証中…",
+            "Checksum differs. Do not use this download." => {
+                "チェックサムが一致しません。この配布物は使用できません。"
+            }
+            "Verified. The update applies on clean exit. Restart now or continue working." => {
+                "検証が完了しました。正常終了時に更新を適用します。今すぐ再起動するか、作業を続けられます。"
+            }
+            "Download or validation failed. The current version is unchanged." => {
+                "ダウンロードまたは検証に失敗しました。現在の版を保持しています。"
+            }
+            "Verifying…" => "検証中…",
+            "Discard update" => "更新を破棄",
+            "Cancel download" => "ダウンロードを中止",
+            "Restart to update" => "再起動して更新",
+            "Try again" => "再試行",
             "About NDMS" => "NDMS について",
             "What's New" => "新着情報",
             "Changelog source" => "変更履歴の原文",
@@ -2384,6 +2409,7 @@ fn settings_page_button(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Restart {
+    Update,
     Language,
     Graphics,
 }
@@ -3132,6 +3158,7 @@ impl Settings {
                     )
                     .clicked();
                 let restart_kind = match self.page {
+                    Page::Updates if self.updates.ready() => Some(Restart::Update),
                     Page::Language if draft.language_restart_pending(&self.startup_translation) => {
                         Some(Restart::Language)
                     }

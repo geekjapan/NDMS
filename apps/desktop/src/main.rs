@@ -113,17 +113,10 @@ fn main() -> eframe::Result {
             }),
         )
     })?;
-    if let Some(restart) = restart.take() {
-        let result = std::env::current_exe().and_then(|exe| {
-            let mut command =
-                startup::restart_command(exe, restart.project, cli_safe_graphics, restart.settings);
-            #[cfg(target_os = "linux")]
-            settings::graphics::mesa::clear_restart_override(&mut command);
-            command.spawn()
-        });
-        if let Err(error) = result {
-            eprintln!("Could not restart NDMS: {error}");
-        }
+    if let Some(exit) = restart.take()
+        && let Err(error) = exit.finish(cli_safe_graphics)
+    {
+        eprintln!("Could not update or restart NDMS: {error}");
     }
     Ok(())
 }
@@ -232,9 +225,39 @@ enum Transition {
     RestartSettings(settings::Restart),
 }
 
-struct Restart {
-    project: Option<PathBuf>,
-    settings: settings::Restart,
+#[derive(Default)]
+struct AfterExit {
+    restart: Option<(settings::Restart, Option<PathBuf>)>,
+    update: Option<settings::updates::Ready>,
+}
+
+impl AfterExit {
+    fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
+        self.finish_with(cli_safe_graphics, |command| command.spawn().map(|_| ()))
+    }
+
+    fn finish_with(
+        mut self,
+        cli_safe_graphics: bool,
+        launch: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let exe = match &mut self.update {
+            Some(update) => update.apply()?,
+            None => std::env::current_exe()?,
+        };
+        if let Some((settings, project)) = self.restart {
+            let mut command = startup::restart_command(exe, project, cli_safe_graphics, settings);
+            #[cfg(target_os = "linux")]
+            settings::graphics::mesa::clear_restart_override(&mut command);
+            if let Err(error) = launch(&mut command) {
+                if let Some(mut update) = self.update {
+                    update.restore()?;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 enum SaveDestination {
@@ -599,7 +622,7 @@ struct Desktop {
     show_inspector: bool,
     exit_approved: bool,
     shutdown: shutdown::Shutdown,
-    restart: Rc<RefCell<Option<Restart>>>,
+    restart: Rc<RefCell<Option<AfterExit>>>,
     #[cfg(target_os = "macos")]
     mac_quit: Option<mac_quit::QuitMenu>,
     maximized_before_fullscreen: Option<bool>,
@@ -1184,9 +1207,9 @@ impl Desktop {
             }
             Transition::Quit | Transition::RestartSettings(_) => {
                 if let Transition::RestartSettings(settings) = transition {
-                    self.restart.replace(Some(Restart {
-                        project: self.path().map(Path::to_path_buf),
-                        settings,
+                    self.restart.replace(Some(AfterExit {
+                        restart: Some((settings, self.path().map(Path::to_path_buf))),
+                        update: None,
                     }));
                 }
                 self.approve_exit(ctx);

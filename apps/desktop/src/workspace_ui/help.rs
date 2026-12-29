@@ -155,7 +155,7 @@ pub(super) fn menu(
         actions.push(Action::OpenHelp(Dialog {
             page,
             source: Some(return_focus.unwrap_or(menu.response.id)),
-            releases: release_notes::Range::History,
+            releases: release_notes::Range::Current,
             initial_focus: true,
         }));
     } else if opened_docs
@@ -187,12 +187,24 @@ pub(super) fn version_button(
             format!("{tooltip} · {caption}"),
         )
     });
+    open_notes(ui, response, actions);
+}
+
+pub(super) fn welcome_notes(ui: &mut Ui, language: &Translation, actions: &mut Vec<Action>) {
+    let response = ui.link(format!(
+        "{} (v{VERSION})",
+        language.text(Page::WhatsNew.title())
+    ));
+    open_notes(ui, response, actions);
+}
+
+fn open_notes(ui: &Ui, response: egui::Response, actions: &mut Vec<Action>) {
     let response = opener_focus(ui, response);
     if response.clicked() {
         actions.push(Action::OpenHelp(Dialog {
             page: Page::WhatsNew,
             source: Some(response.id),
-            releases: release_notes::Range::History,
+            releases: release_notes::Range::Current,
             initial_focus: true,
         }));
     }

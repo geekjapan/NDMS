@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod managed;
 use super::{Preferences, Translation};
+use crate::Action;
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{Context, Ui};
+pub(crate) use managed::Ready;
+use managed::{Asset, Download, Installation};
 use semver::Version;
 use serde::Deserialize;
 use std::{
@@ -11,14 +15,30 @@ use std::{
 };
 
 const LATEST: &str = "https://api.github.com/repos/geekjapan/NDMS/releases/latest";
+const RETRY: Duration = Duration::from_secs(30 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, PartialEq)]
 enum Check {
     Empty,
     Current,
-    New(String),
+    New(Offer),
     Failed,
+}
+
+#[derive(Debug, PartialEq)]
+struct Offer {
+    tag: String,
+    asset: Option<Asset>,
+}
+
+#[derive(Default)]
+enum Transfer {
+    #[default]
+    Idle,
+    Downloading(Download),
+    Failed,
+    Ready(Ready),
 }
 
 #[derive(Deserialize)]
@@ -26,6 +46,8 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<serde_json::Value>,
 }
 
 fn compare(body: &[u8], installed: &str) -> Check {
@@ -33,6 +55,7 @@ fn compare(body: &[u8], installed: &str) -> Check {
         tag_name,
         draft: false,
         prerelease: false,
+        assets,
     }) = serde_json::from_slice(body)
     else {
         return Check::Failed;
@@ -45,7 +68,10 @@ fn compare(body: &[u8], installed: &str) -> Check {
         return Check::Failed;
     }
     if latest > current {
-        Check::New(tag_name)
+        Check::New(Offer {
+            asset: Asset::select(&tag_name, &assets),
+            tag: tag_name,
+        })
     } else {
         Check::Current
     }
@@ -87,12 +113,24 @@ fn latest() -> Check {
 pub(crate) struct Updates {
     pending: Option<Receiver<Check>>,
     outcome: Option<Check>,
+    last_check_failed: bool,
+    dismissed: bool,
     next: Option<Instant>,
+    installation: std::sync::OnceLock<Option<Installation>>,
+    approval: String,
+    transfer: Transfer,
+    #[cfg(test)]
+    fixture: Option<std::path::PathBuf>,
     #[cfg(test)]
     test_query: Option<fn() -> Check>,
 }
 
 impl Updates {
+    fn manual_check(&mut self, ctx: &Context) {
+        self.dismissed = false;
+        self.request(ctx);
+    }
+
     fn request(&mut self, ctx: &Context) {
         let query = latest;
         #[cfg(test)]
@@ -101,10 +139,10 @@ impl Updates {
     }
 
     fn request_with(&mut self, ctx: &Context, query: impl FnOnce() -> Check + Send + 'static) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.busy() {
             return;
         }
-        self.next = Some(Instant::now() + INTERVAL);
+        self.next = Some(Instant::now() + RETRY);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         match std::thread::Builder::new()
@@ -114,21 +152,48 @@ impl Updates {
                 ctx.request_repaint();
             }) {
             Ok(_) => self.pending = Some(rx),
-            Err(_) => self.outcome = Some(Check::Failed),
+            Err(_) => self.last_check_failed = true,
         }
     }
 
     pub(crate) fn poll(&mut self, ctx: &Context, prefs: &mut Preferences) {
+        if let Transfer::Downloading(job) = &self.transfer {
+            if !job.worker.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            if let Transfer::Downloading(job) = std::mem::take(&mut self.transfer) {
+                let cancelled = job.cancelled();
+                self.transfer = match job.worker.join() {
+                    _ if cancelled => Transfer::Idle,
+                    Ok(Ok(ready)) => Transfer::Ready(ready),
+                    _ => Transfer::Failed,
+                };
+            }
+        }
+        if self.ready() {
+            return;
+        }
         if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(result) => self.outcome = Some(result),
-                Err(TryRecvError::Disconnected) => self.outcome = Some(Check::Failed),
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => Check::Failed,
                 Err(TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_secs(1));
                     return;
                 }
+            };
+            self.last_check_failed = result == Check::Failed;
+            if !self.last_check_failed {
+                self.next = Some(Instant::now() + INTERVAL);
+                if self.outcome.as_ref() != Some(&result) {
+                    self.dismissed = false;
+                    self.approval.clear();
+                    self.transfer = Transfer::Idle;
+                }
+                prefs.last_update_check = Some(Utc::now().timestamp());
+                self.outcome = Some(result);
             }
-            prefs.last_update_check = Some(Utc::now().timestamp());
             self.pending = None;
         }
         if prefs.automatic_update_checks {
@@ -141,12 +206,141 @@ impl Updates {
         }
     }
 
-    pub(crate) fn link(&self, ui: &mut Ui, lang: &Translation) {
-        if let Some(Check::New(tag)) = &self.outcome {
-            ui.hyperlink_to(
-                format!("{} {tag}", lang.text("Update available")),
-                format!("https://github.com/geekjapan/NDMS/releases/tag/{tag}"),
-            );
+    pub(super) fn ready(&self) -> bool {
+        matches!(self.transfer, Transfer::Ready(_))
+    }
+
+    fn busy(&self) -> bool {
+        self.ready() || matches!(self.transfer, Transfer::Downloading(_))
+    }
+
+    pub(crate) fn shutdown(&mut self, shutdown: &mut crate::shutdown::Shutdown) {
+        self.pending = None;
+        if matches!(self.transfer, Transfer::Downloading(_))
+            && let Transfer::Downloading(job) = std::mem::take(&mut self.transfer)
+        {
+            job.cancel();
+            shutdown.join("update download", job.worker, |_| Ok(()));
+        }
+    }
+
+    pub(crate) fn take_ready(&mut self) -> Option<Ready> {
+        match std::mem::take(&mut self.transfer) {
+            Transfer::Ready(ready) => Some(ready),
+            _ => None,
+        }
+    }
+
+    fn installation(&self) -> Option<&Installation> {
+        self.installation
+            .get_or_init(Installation::running)
+            .as_ref()
+    }
+
+    pub(crate) fn notice(&mut self, ui: &mut Ui, lang: &Translation, actions: &mut Vec<Action>) {
+        let Some(Check::New(offer)) = &self.outcome else {
+            return;
+        };
+        if self.dismissed {
+            return;
+        }
+        if let Transfer::Downloading(job) = &self.transfer {
+            progress(ui, lang, job);
+            return;
+        }
+        if offer.asset.is_some() && self.installation().is_some() {
+            let label = match self.transfer {
+                Transfer::Ready(_) => "Restart to update",
+                Transfer::Failed => "Try again",
+                _ => "Update available",
+            };
+            if ui
+                .small_button(format!("{} {}", lang.text(label), offer.tag))
+                .clicked()
+            {
+                if self.ready() {
+                    actions.push(Action::Transition(crate::Transition::RestartSettings(
+                        super::Restart::Update,
+                    )));
+                } else {
+                    actions.push(Action::OpenUpdates { check: false });
+                }
+            }
+        } else {
+            release_link(ui, lang, offer);
+        }
+        if ui.small_button(lang.text("Later")).clicked() {
+            self.dismissed = true;
+        }
+    }
+
+    fn offer(&mut self, ui: &mut Ui, lang: &Translation) {
+        let Some(Check::New(offer)) = &self.outcome else {
+            return;
+        };
+        release_link(ui, lang, offer);
+        let (Some(asset), Some(installation)) = (&offer.asset, self.installation().cloned()) else {
+            ui.small(lang.text("Open the release page to update this copy of NDMS."));
+            return;
+        };
+        match &self.transfer {
+            Transfer::Downloading(job) => progress(ui, lang, job),
+            Transfer::Ready(_) => {
+                ui.label(lang.text(
+                    "Verified. The update applies on clean exit. Restart now or continue working.",
+                ));
+                if ui.button(lang.text("Discard update")).clicked() {
+                    self.transfer = Transfer::Idle;
+                    self.approval.clear();
+                }
+            }
+            Transfer::Idle | Transfer::Failed => {
+                ui.label(lang.text(if cfg!(target_os = "macos") {
+                    "Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit."
+                } else {
+                    "Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit."
+                }));
+                let hash = ui.add(
+                    eframe::egui::TextEdit::singleline(&mut self.approval)
+                        .hint_text("SHA-256")
+                        .char_limit(64)
+                        .desired_width(ui.available_width()),
+                );
+                hash.widget_info(|| {
+                    eframe::egui::WidgetInfo::labeled(
+                        eframe::egui::WidgetType::TextEdit,
+                        true,
+                        "SHA-256",
+                    )
+                });
+                let approved = asset.approved(&self.approval);
+                if !approved && self.approval.len() == 64 {
+                    ui.label(lang.text("Checksum differs. Do not use this download."));
+                }
+                let label = if matches!(self.transfer, Transfer::Failed) {
+                    "Try again"
+                } else {
+                    "Download and update on quit"
+                };
+                if ui
+                    .add_enabled(approved, eframe::egui::Button::new(lang.text(label)))
+                    .clicked()
+                {
+                    self.dismissed = false;
+                    self.last_check_failed = false;
+                    self.transfer = match Download::start(
+                        installation,
+                        asset.clone(),
+                        &self.approval,
+                        #[cfg(test)]
+                        self.fixture.clone(),
+                    ) {
+                        Ok(job) => Transfer::Downloading(job),
+                        Err(_) => Transfer::Failed,
+                    };
+                    ui.ctx().request_repaint();
+                }
+            }
         }
     }
 
@@ -171,16 +365,24 @@ impl Updates {
             })
             .unwrap_or_else(|| tr("Never").to_owned());
         ui.label(format!("{}  {time}", tr("Last check")));
+        ui.label(format!("NDMS v{}", env!("CARGO_PKG_VERSION")));
         let pending = self.pending.is_some();
         let status = if pending {
             tr("Checking for updates…")
+        } else if matches!(self.transfer, Transfer::Downloading(_)) {
+            tr("Downloading and verifying…")
+        } else if self.ready() {
+            tr("Restart to update")
+        } else if matches!(self.transfer, Transfer::Failed) {
+            tr("Download or validation failed. The current version is unchanged.")
+        } else if self.last_check_failed {
+            tr("Could not check for updates. Try again later.")
         } else {
             match self.outcome {
                 Some(Check::Empty) => tr("No public NDMS release was found."),
                 Some(Check::Current) => tr("NDMS is up to date."),
-                Some(Check::Failed) => tr("Could not check for updates. Try again later."),
                 Some(Check::New(_)) => tr("Update available"),
-                None => "",
+                None | Some(Check::Failed) => "",
             }
         };
         let status = ui.label(status);
@@ -188,15 +390,52 @@ impl Updates {
             node.set_live(eframe::egui::accesskit::Live::Polite);
         });
         if ui
-            .add_enabled(!pending, eframe::egui::Button::new(tr("Check now")))
+            .add_enabled(
+                !pending && !self.busy(),
+                eframe::egui::Button::new(tr("Check now")),
+            )
             .clicked()
         {
-            self.request(ui.ctx());
+            self.manual_check(ui.ctx());
         }
         if !pending {
-            self.link(ui, &lang);
+            self.offer(ui, &lang);
         }
     }
+}
+
+fn release_link(ui: &mut Ui, lang: &Translation, offer: &Offer) {
+    ui.hyperlink_to(
+        format!("{} {}", lang.text("Update available"), offer.tag),
+        format!(
+            "https://github.com/geekjapan/NDMS/releases/tag/{}",
+            offer.tag
+        ),
+    );
+}
+
+fn progress(ui: &mut Ui, lang: &Translation, job: &Download) {
+    ui.horizontal(|ui| {
+        let progress = job.progress();
+        if progress >= 1.0 {
+            ui.label(lang.text("Verifying…"));
+        } else {
+            ui.add(
+                eframe::egui::ProgressBar::new(progress)
+                    .desired_width(92.0)
+                    .show_percentage(),
+            );
+        }
+        if ui
+            .add_enabled(
+                !job.cancelled(),
+                eframe::egui::Button::new(lang.text("Cancel download")),
+            )
+            .clicked()
+        {
+            job.cancel();
+        }
+    });
 }
 
 impl super::Settings {
@@ -207,7 +446,7 @@ impl super::Settings {
         self.page = super::Page::Updates;
         self.reveal_settings_page = true;
         if check {
-            self.updates.request(ctx);
+            self.updates.manual_check(ctx);
         }
     }
 }
@@ -218,7 +457,12 @@ mod tests {
 
     impl Updates {
         pub(crate) fn mock_release_for_test(&mut self) {
-            self.test_query = Some(|| Check::New("v2.1.0".into()));
+            self.test_query = Some(|| {
+                Check::New(Offer {
+                    tag: "v2.1.0".into(),
+                    asset: None,
+                })
+            });
         }
 
         pub(crate) fn finish_check(&mut self, ctx: &Context, prefs: &mut Preferences) {
@@ -243,7 +487,10 @@ mod tests {
         };
         assert_eq!(
             result("v0.10.0", false, false),
-            Check::New("v0.10.0".to_owned())
+            Check::New(Offer {
+                tag: "v0.10.0".into(),
+                asset: None
+            })
         );
         for tag in ["0.9.0", "v0.1.99"] {
             assert_eq!(result(tag, false, false), Check::Current);
@@ -254,6 +501,25 @@ mod tests {
         assert_eq!(result("1.0.0", true, false), Check::Failed);
         assert_eq!(result("1.0.0", false, true), Check::Failed);
         assert_eq!(compare(b"{}", "0.9.0"), Check::Failed);
+    }
+
+    #[test]
+    fn f2079_failed_checks_preserve_the_last_success_and_the_available_release() {
+        let ctx = Context::default();
+        let mut prefs = Preferences::default();
+        let mut updates = Updates::default();
+        updates.mock_release_for_test();
+        updates.request(&ctx);
+        updates.finish_check(&ctx, &mut prefs);
+        prefs.last_update_check = Some(123);
+        updates.request_with(&ctx, || Check::Failed);
+        updates.finish_check(&ctx, &mut prefs);
+        assert_eq!(prefs.last_update_check, Some(123));
+        assert!(matches!(updates.outcome, Some(Check::New(_))));
+        updates.request_with(&ctx, || Check::Current);
+        updates.finish_check(&ctx, &mut prefs);
+        assert_eq!(updates.outcome, Some(Check::Current));
+        assert!(prefs.last_update_check.unwrap() > 123);
     }
 
     #[test]

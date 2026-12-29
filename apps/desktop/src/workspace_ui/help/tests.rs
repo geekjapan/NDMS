@@ -439,3 +439,269 @@ fn f1964_help_shows_the_check_then_opens_only_the_fixed_release_page() {
     view.frame(vec![]);
     control(&view.frame(vec![]), "今すぐ確認");
 }
+
+#[test]
+fn f1958_welcome_opens_current_notes_with_changes_credits_and_commit_links() {
+    let mut view = DesktopView::new(Language::English, vec2(1024.0, 780.0));
+    view.app.show_welcome = true;
+    view.app.settings.current.last_seen_version = Some(VERSION.into());
+    let welcome = view.frame(vec![]);
+    let open = control(&welcome, &format!("What's New (v{VERSION})"));
+    view.frame(vec![access(open, AccessAction::Click)]);
+    view.frame(vec![]);
+    let notes = view.frame(vec![]);
+    for label in ["All changes", "Added", "Fixed", "Contributors"] {
+        assert!(text(&notes, label).is_some(), "{label}");
+    }
+    control(&notes, "NDMS contributors");
+    let commit = control(&notes, "36c82b7e");
+    let clicked = view.frame_with_platform_output(vec![access(commit, AccessAction::Click)]);
+    let [egui::OutputCommand::OpenUrl(url)] = &clicked.platform_output.commands[..] else {
+        panic!("the change should open one commit");
+    };
+    assert_eq!(
+        url.url,
+        "https://github.com/geekjapan/NDMS/commit/36c82b7e6f56d7c198af6c3c6a6dada7be9863c1"
+    );
+    view.frame(vec![press(Key::Escape)]);
+    view.frame(vec![]);
+    assert_eq!(tree(&view.frame(vec![])).focus, open);
+}
+
+#[test]
+fn f1964_later_hides_the_notice_until_a_manual_check() {
+    let mut view = DesktopView::new(Language::English, vec2(1024.0, 780.0));
+    view.app.show_welcome = true;
+    let settings = &mut view.app.settings;
+    settings.updates.mock_release_for_test();
+    settings.open_updates(&view.ctx, true);
+    settings
+        .updates
+        .finish_check(&view.ctx, &mut settings.current);
+    view.frame(vec![]);
+    view.frame(vec![press(Key::Escape)]);
+    view.frame(vec![]);
+    let visible = view.frame(vec![]);
+    let later = control(&visible, "Later");
+    view.frame(vec![access(later, AccessAction::Click)]);
+    assert!(text(&view.frame(vec![]), "Update available v2.1.0").is_none());
+    let settings = &mut view.app.settings;
+    settings.open_updates(&view.ctx, true);
+    settings
+        .updates
+        .finish_check(&view.ctx, &mut settings.current);
+    view.frame(vec![]);
+    view.frame(vec![press(Key::Escape)]);
+    view.frame(vec![]);
+    control(&view.frame(vec![]), "Update available v2.1.0");
+    assert!(!view.app.settings.current.automatic_update_checks);
+}
+
+#[cfg(target_os = "linux")]
+mod update_flow {
+    use super::*;
+    use std::{
+        fs,
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    fn click(view: &mut DesktopView, label: &str) {
+        let out = view.frame(vec![]);
+        view.frame(vec![access(control(&out, label), AccessAction::Click)]);
+    }
+
+    fn fixture(root: &Path) -> DesktopView {
+        let mut view = DesktopView::new(Language::English, vec2(1250.0, 860.0));
+        view.app.replace(crate::project_template::new(), &view.ctx);
+        let digest = view.app.settings.updates.managed_fixture(root);
+        view.app.settings.open_updates(&view.ctx, false);
+        view.frame(vec![]);
+        approve(&mut view, digest);
+        view
+    }
+
+    fn approve(view: &mut DesktopView, digest: String) {
+        let prompt = view.frame(vec![]);
+        let label = "Download and update on quit";
+        assert!(text(&prompt, label).unwrap().is_disabled());
+        let input = tree(&prompt)
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == egui::accesskit::Role::TextInput && n.label() == Some("SHA-256")
+            })
+            .unwrap()
+            .0;
+        view.frame(vec![access(input, AccessAction::Focus)]);
+        view.frame(vec![Event::Paste(digest)]);
+        let out = view.frame(vec![]);
+        assert!(!text(&out, label).unwrap().is_disabled());
+        assert!(!view.app.settings.current.automatic_update_checks);
+    }
+
+    fn finish(view: &mut DesktopView) {
+        let settings = &mut view.app.settings;
+        settings
+            .updates
+            .finish_transfer(&view.ctx, &mut settings.current);
+    }
+
+    fn active(root: &Path) -> String {
+        let output = std::process::Command::new("/usr/bin/python3")
+            .args([
+                "-B",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/package/update.py"),
+                "status",
+            ])
+            .arg(root.join("sandbox"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["active"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
+    fn f1964_restart_waits_for_save_after_cancel_undo_redo_and_reopens_the_saved_project() {
+        let root = tempfile::tempdir().unwrap();
+        let mut view = fixture(root.path());
+        click(&mut view, "Download and update on quit");
+        finish(&mut view);
+        click(&mut view, "Apply");
+        view.frame(vec![]);
+        let track = view
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .track_id(1)
+            .unwrap();
+        view.app.dispatch(
+            Action::Commands(vec![ndms_session::Command::SetVolume {
+                track,
+                value: 0.24,
+            }]),
+            &view.ctx,
+        );
+        click(&mut view, "Restart to update v2.1.0");
+        view.frame(vec![]);
+        let occupied = root.path().join("Occupied.nota");
+        fs::write(&occupied, b"keep").unwrap();
+        crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(occupied.clone()));
+        click(&mut view, "Save");
+        assert!(view.app.dirty() && !view.app.exit_approved);
+        view.frame(vec![press(Key::Escape)]);
+        view.frame(vec![]);
+        assert!(view.app.restart.borrow().is_none());
+        assert_eq!(active(root.path()), VERSION);
+        view.app.dispatch(Action::Undo, &view.ctx);
+        assert!(!view.app.dirty());
+        view.app.dispatch(Action::Redo, &view.ctx);
+        assert!(view.app.dirty());
+        click(&mut view, "Restart to update v2.1.0");
+        view.frame(vec![]);
+        let project = root.path().join("--Saved copy.nota");
+        crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(project.clone()));
+        click(&mut view, "Save");
+        assert!(view.app.exit_approved && !view.app.dirty());
+        assert_eq!(fs::read(occupied).unwrap(), b"keep");
+        view.app.finish_shutdown();
+        assert_eq!(active(root.path()), VERSION);
+        let exit = view.app.restart.take().unwrap();
+        assert!(exit.update.is_some());
+        exit.finish(true).unwrap();
+        let marker = root.path().join("restarted");
+        let expected = format!("2.1.0\n--safe-graphics\n--\n{}\n", project.display());
+        let until = Instant::now() + Duration::from_secs(3);
+        while fs::read_to_string(&marker).unwrap_or_default() != expected {
+            assert!(
+                Instant::now() < until,
+                "unexpected restart: {:?}",
+                fs::read_to_string(&marker)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(active(root.path()), "2.1.0");
+        let saved = ndms_project::ProjectDocument::open(&project).unwrap();
+        assert!((saved.manifest()["tracks"][1]["volume"].as_f64().unwrap() - 0.24).abs() < 1e-6);
+    }
+
+    #[test]
+    #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
+    fn f2079_retry_cancel_and_quit_without_relaunch() {
+        let root = tempfile::tempdir().unwrap();
+        let mut view = fixture(root.path());
+        let image = root.path().join("fixture.AppImage");
+        let original = fs::read(&image).unwrap();
+        fs::write(&image, vec![0u8; original.len()]).unwrap();
+        click(&mut view, "Download and update on quit");
+        finish(&mut view);
+        assert_eq!(active(root.path()), VERSION);
+        let digest = ndms_catalog::sha256(&original);
+        fs::write(&image, original).unwrap();
+        click(&mut view, "Try again");
+        click(&mut view, "Cancel download");
+        finish(&mut view);
+        click(&mut view, "Download and update on quit");
+        finish(&mut view);
+        click(&mut view, "Discard update");
+        approve(&mut view, digest);
+        click(&mut view, "Download and update on quit");
+        finish(&mut view);
+        click(&mut view, "Apply");
+        view.app
+            .request_transition(crate::Transition::Quit, &view.ctx);
+        view.app.finish_shutdown();
+        view.app.restart.take().unwrap().finish(false).unwrap();
+        assert_eq!(active(root.path()), "2.1.0");
+        assert!(!root.path().join("restarted").exists());
+    }
+
+    #[test]
+    #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
+    fn f1964_rejected_relaunch_restores_the_original_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut view = fixture(root.path());
+        click(&mut view, "Download and update on quit");
+        finish(&mut view);
+        click(&mut view, "Apply and restart");
+        view.app.finish_shutdown();
+        let exit = view.app.restart.take().unwrap();
+        let result = exit.finish_with(false, |command| {
+            assert_eq!(active(root.path()), "2.1.0");
+            assert!(Path::new(command.get_program()).starts_with(root.path().join("sandbox")));
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(active(root.path()), VERSION);
+        assert!(!root.path().join("restarted").exists());
+    }
+
+    #[test]
+    #[ignore = "requires Linux cc, Python 3.11+, readelf and squashfs-tools"]
+    fn f1964_shutdown_failure_or_unexpected_exit_never_installs_or_relaunches() {
+        for approved in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut view = fixture(root.path());
+            click(&mut view, "Download and update on quit");
+            finish(&mut view);
+            if approved {
+                view.app.shutdown.failed("autosave");
+                click(&mut view, "Apply and restart");
+                assert!(view.app.exit_approved);
+            }
+            view.app.finish_shutdown();
+            assert!(view.app.restart.take().is_none());
+            assert_eq!(active(root.path()), VERSION);
+            assert!(!root.path().join("restarted").exists());
+        }
+    }
+}

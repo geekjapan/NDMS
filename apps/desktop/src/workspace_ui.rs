@@ -2607,7 +2607,9 @@ impl Desktop {
                         self.settings.current.last_seen_version.as_deref(),
                         actions,
                     );
-                    self.settings.updates.link(ui, &translation);
+                    if !self.settings.is_open() {
+                        self.settings.updates.notice(ui, &translation, actions);
+                    }
                     if let Some(fps) = self.settings.graphics_fps_label()
                         && ui.available_width() >= 100.0
                     {
@@ -2742,7 +2744,9 @@ impl Desktop {
                 let left = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
                         mark(ui, 49.0);
-                        self.settings.updates.link(ui, &translation);
+                        if !self.settings.is_open() {
+                            self.settings.updates.notice(ui, &translation, actions);
+                        }
                         ui.add_space(17.0);
                         ui.label(strong(tr("Open a project"), 48.0));
                         ui.add_space(6.0);
@@ -2775,10 +2779,13 @@ impl Desktop {
                                 }
                             }
                         });
-                        let docs = ui.link(tr("Documentation"));
-                        if project_focus(ui, docs).clicked() {
-                            documentation::Page::FirstTrack.open(ctx);
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let docs = ui.link(tr("Documentation"));
+                            if project_focus(ui, docs).clicked() {
+                                documentation::Page::FirstTrack.open(ctx);
+                            }
+                            help::welcome_notes(ui, &translation, actions);
+                        });
                     })
                     .response
                     .rect;
