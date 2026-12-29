@@ -215,7 +215,10 @@ pub(crate) fn insert_imported_audio(
 ) -> Result<(), SessionError> {
     let slot = Slot::resolve(edit, track, scene)?;
     slot.require_kind(ClipKind::Audio)?;
-    slot.vacant(edit)?;
+    let existing = match slot.index(edit)? {
+        Some(_) => Some(slot.existing(edit)?),
+        None => None,
+    };
     let tempo = edit
         .audio_clock()
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
@@ -227,6 +230,14 @@ pub(crate) fn insert_imported_audio(
         MAX_BEAT,
         "invalid Session audio file length",
     )?;
+    // A slot with a clip keeps its name, colour and launch settings (EngineSession.cpp:74).
+    if let Some(index) = existing {
+        let row = &mut edit.manifest["tracks"][slot.track][SLOTS][index];
+        row["lengthBeats"] = json!(length);
+        row["audio"] = clip;
+        edit.ids.0[slot.track].slots[index] = ClipIdentity::from_clip(row);
+        return Ok(());
+    }
     let mut row = json!({"lengthBeats": length, "audio": clip});
     if let Some(name) = name {
         row["name"] = json!(name);
@@ -734,13 +745,8 @@ impl SessionAudioDuration {
     /// Read geometry already retained for this document's exact sample grant.
     pub fn capture(document: &ProjectDocument, clip: &Value) -> Option<Self> {
         let path = Path::new(clip["sample"].as_str()?);
-        let (frames, sample_rate) = if let Some((sample, _)) = document.resident_sample(path) {
-            (sample.frames.len(), sample.sample_rate)
-        } else {
-            let sample = document.streamed_sample(path)?;
-            (sample.frames, sample.sample_rate)
-        };
-        audio_duration(clip, frames as u64, sample_rate)
+        let (frames, sample_rate) = crate::clip_edit::retained_extent(document, path)?;
+        audio_duration(clip, frames, sample_rate)
             .ok()
             .filter(|duration| duration.beats(60.).is_finite())
     }

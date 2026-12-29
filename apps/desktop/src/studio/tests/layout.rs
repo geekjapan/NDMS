@@ -364,19 +364,21 @@ fn session_local_audio_drop_keeps_original_source_after_save_as() {
         ((cell.x0 + cell.x1) / 2.0) as f32,
         ((cell.y0 + cell.y1) / 2.0) as f32,
     );
-    let drop_file = |view: &mut SessionView| {
+    let drop_files = |view: &mut SessionView, files: &[&std::path::Path]| {
+        let dropped = files.iter().map(|path| egui::DroppedFile {
+            path: Some(path.to_path_buf()),
+            ..Default::default()
+        });
         view.frame_with_files(
             vec![egui::Event::PointerMoved(point)],
             egui::Modifiers::NONE,
-            vec![egui::DroppedFile {
-                path: Some(source.clone()),
-                ..Default::default()
-            }],
+            dropped.collect(),
         )
         .0
         .audio_drop
     };
-    let (drop, actual_track, scene) = drop_file(&mut view).expect("drop on vacant audio slot");
+    let (drop, actual_track, scene) =
+        drop_files(&mut view, &[&source]).expect("drop on vacant audio slot");
     assert_eq!((actual_track, scene), (track, 1));
     let mut browser = BrowserState::default();
     browser.configure(Some(state.path().join("ndms")));
@@ -400,7 +402,12 @@ fn session_local_audio_drop_keeps_original_source_after_save_as() {
     }
     let after = view.session.stamp();
     assert_eq!(after.revision, before.revision + 1);
-    assert!(drop_file(&mut view).is_none());
+    // A slot with a clip takes the first of the files as well (SessionView.Grid.cs:444).
+    let other = local.path().join("Other.wav");
+    let (drop, actual_track, scene) =
+        drop_files(&mut view, &[&source, &other]).expect("drop on a filled audio slot");
+    assert_eq!((actual_track, scene), (track, 1));
+    assert!(matches!(drop, crate::browser::AudioDrop::File(path) if path == source));
     let project_path = state.path().join("session.nota");
     ndms_storage::save_as(view.session.document(), &project_path).unwrap();
     let reopened = ProjectDocument::open(&project_path).unwrap();
@@ -1116,10 +1123,11 @@ fn f0897_arrangement_sample_payload_fills_a_vacant_audio_session_slot() {
         Audio::read(&path).unwrap().frames[1_200],
         audio.frames[1_200]
     );
-    assert!(
-        release(&mut view).is_none(),
-        "occupied slots keep their clips"
-    );
+    // A filled slot takes the clip as well (MainWindow.Dnd.cs:75).
+    let Some((AudioDrop::Clip(_), target, 1)) = release(&mut view) else {
+        panic!("the filled audio slot did not accept the arrangement sample");
+    };
+    assert_eq!(target, track);
     view.session.undo(view.session.stamp()).unwrap();
     assert_eq!(view.session.document().manifest(), &original);
     assert!(!view.session.can_undo());

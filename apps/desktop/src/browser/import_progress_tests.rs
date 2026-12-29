@@ -552,6 +552,94 @@ fn f0945_imports_land_in_the_edited_song_and_only_fail_without_their_track() {
     assert_eq!(session.document().manifest()["transport"]["bpm"], 96.0);
 }
 
+/// MainWindow.AudioImport.cs:43 starts an import while another is running.
+#[test]
+fn f0903_files_dropped_during_an_import_land_after_it() {
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    let scratch = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = scratch.path().join(name);
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.4, -0.4]; 1024],
+        }
+        .write_wav(&path)
+        .unwrap();
+        path
+    };
+    let [first, second, third] = ["first.wav", "second.wav", "third.wav"].map(file);
+    let broken = scratch.path().join("broken.wav");
+    fs::write(&broken, b"a truncated synthetic WAV").unwrap();
+    let drop = |app: &mut Desktop, path: &Path, target| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let source = AudioDrop::File(path.to_owned());
+        app.browser.request_drop(source, stamp, target);
+        app.poll_panels(&ctx);
+        assert!(app.browser.importing_audio());
+    };
+    let new_track = |beat| AudioImportTarget::NewArrangementTrack { beat };
+    let clips = |app: &Desktop| -> Vec<(String, f64)> {
+        let tracks = &app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"];
+        (tracks.as_array().unwrap().iter())
+            .flat_map(|track| track["audioClips"].as_array().unwrap())
+            .map(|clip| {
+                (
+                    clip["name"].as_str().unwrap().into(),
+                    clip["startBeat"].as_f64().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    drop(&mut app, &first, new_track(2.0));
+    drop(&mut app, &broken, new_track(4.0));
+    drop(&mut app, &second, new_track(6.0));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let imports = app.browser.arrangement_audio_imports(session);
+    let queued: Vec<_> = imports
+        .queued
+        .iter()
+        .map(|import| (&*import.name, import.beat))
+        .collect();
+    assert_eq!(queued, [("broken.wav", 4.0), ("second.wav", 6.0)]);
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 96.0 }])
+        .unwrap();
+    wait_for_audio_import(&ctx, &mut app);
+    let landed = [("first".to_owned(), 2.0), ("second".to_owned(), 6.0)];
+    assert_eq!(clips(&app), landed);
+
+    // Losing one import's track leaves the others waiting.
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    drop(
+        &mut app,
+        &first,
+        AudioImportTarget::Arrangement { track, beat: 8.0 },
+    );
+    drop(&mut app, &third, new_track(1.0));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .apply(session.stamp(), &[Command::DeleteTrack { track }])
+        .unwrap();
+    wait_for_audio_import(&ctx, &mut app);
+    assert_eq!(
+        clips(&app),
+        [("second".to_owned(), 6.0), ("third".to_owned(), 1.0)]
+    );
+}
+
 #[test]
 fn f0945_import_rejects_deleted_or_replaced_wav_after_worker_finishes() {
     let ctx = Context::default();
