@@ -146,13 +146,14 @@ impl Edit {
 #[derive(Clone, Copy)]
 struct Ruler {
     origin: f64,
+    scale: f64,
     bar: u32,
     bpm: Option<f64>,
 }
 
 impl Ruler {
     fn format(self, beat: f64) -> String {
-        let song = self.origin + beat;
+        let song = self.origin + beat * self.scale;
         self.bpm.map_or_else(
             || Beats::Position.format(song, self.bar),
             |bpm| time_text(song * 60. / bpm, 3),
@@ -160,7 +161,7 @@ impl Ruler {
     }
 
     fn read(self, typed: &str, relative: bool) -> Option<f64> {
-        if let Some(bpm) = self.bpm {
+        let song = if let Some(bpm) = self.bpm {
             let (minutes, seconds) = match typed.split_once(':') {
                 Some((min, sec)) if min.bytes().all(|b| b.is_ascii_digit()) => {
                     (min.parse::<u32>().ok()?, sec)
@@ -175,16 +176,14 @@ impl Ruler {
             if typed.contains(':') && seconds >= 60. {
                 return None;
             }
-            let beats = (f64::from(minutes) * 60. + seconds) * bpm / 60.;
-            return beats
-                .is_finite()
-                .then_some(beats - if relative { 0. } else { self.origin });
-        }
-        if relative {
-            Beats::Duration.parse(typed, self.bar)
+            (f64::from(minutes) * 60. + seconds) * bpm / 60.
+        } else if relative {
+            Beats::Duration.parse(typed, self.bar)?
         } else {
-            Some(Beats::Position.parse(typed, self.bar)? - self.origin)
-        }
+            Beats::Position.parse(typed, self.bar)?
+        };
+        let beat = (song - if relative { 0. } else { self.origin }) / self.scale;
+        beat.is_finite().then_some(beat)
     }
 }
 
@@ -269,6 +268,7 @@ pub(super) fn section(
         return None;
     };
     let ruler = Ruler {
+        scale: material.song_scale(),
         origin: if target.session_slot.is_some() {
             0.
         } else {

@@ -111,6 +111,15 @@ impl<'a> Material<'a> {
             .map_or(self.origin + local, |(time, tempo)| time.song(tempo, local))
     }
 
+    // The point panel expresses a duration in song beats per material beat.
+    pub(super) fn song_scale(self) -> f64 {
+        if self.retained.is_some() && self.length > 0. {
+            (self.song_beat(self.length) - self.origin) / self.length
+        } else {
+            1.
+        }
+    }
+
     pub(in crate::editor) fn local_beat(self, song: f64) -> f64 {
         self.retained
             .map_or(song - self.origin, |(time, tempo)| time.local(tempo, song))
