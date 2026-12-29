@@ -36,6 +36,9 @@ pub(super) const INSPECTOR: Look = Look {
     playhead: 4.,
 };
 
+/// Below this a miniature cannot be read, and the cell keeps the name and length alone.
+const LEAST_HEIGHT: f32 = 8.;
+
 /// A clip's drawn content. It belongs to one project revision, like the grid that holds it.
 pub(super) enum Preview {
     Notes(Vec<NoteBar>),
@@ -99,7 +102,7 @@ impl Preview {
         assets: Option<&Assets>,
         slot: impl FnOnce() -> Option<&'s Value>,
     ) {
-        if !area.is_positive() || area.height() <= look.note {
+        if !area.is_positive() || area.height() < LEAST_HEIGHT {
             return;
         }
         let mut mesh = Mesh::default();

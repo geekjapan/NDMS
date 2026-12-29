@@ -17,13 +17,18 @@ struct Cells {
     runtime: StudioRuntime,
     assets: Assets,
     inspector: bool,
+    height: f32,
 }
 
 impl Cells {
     fn new() -> Self {
+        Self::with_scenes(2)
+    }
+
+    fn with_scenes(scenes: usize) -> Self {
         let document = ProjectDocument::new()
             .with_manifest(json!({
-                "formatVersion":39,"sceneCount":2,
+                "formatVersion":39,"sceneCount":scenes,
                 "tracks":[
                     {"type":1,"name":"Bass","sessionSlots":[
                         {"scene":0,"name":"Keys","lengthBeats":4,"notes":[
@@ -60,6 +65,7 @@ impl Cells {
             },
             assets,
             inspector: false,
+            height: 620.,
         }
     }
 
@@ -79,7 +85,7 @@ impl Cells {
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(940., 620.),
+                        egui::vec2(940., self.height),
                     )),
                     ..Default::default()
                 },
@@ -112,13 +118,14 @@ fn bounds(tree: &accesskit::TreeUpdate, label: &str) -> Rect {
     )
 }
 
-/// The rectangles of the only mesh drawn inside `cell`.
-fn bars(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<Rect> {
+/// The rectangles of the only mesh drawn inside `cell`, all of whose place is in view.
+fn bars(shapes: &[egui::epaint::ClippedShape], cell: Rect, place: Rect) -> Vec<Rect> {
     let mut meshes = shapes.iter().filter_map(|shape| match &shape.shape {
-        Shape::Mesh(mesh) if cell.contains_rect(shape.clip_rect) => Some(mesh),
+        Shape::Mesh(mesh) if cell.contains_rect(shape.clip_rect) => Some((mesh, shape.clip_rect)),
         _ => None,
     });
-    let mesh: &Mesh = meshes.next().expect("a miniature");
+    let (mesh, shown): (&Arc<Mesh>, _) = meshes.next().expect("a miniature");
+    assert_eq!(shown, place);
     assert!(meshes.next().is_none(), "one miniature in each cell");
     mesh.vertices
         .chunks(4)
@@ -168,7 +175,7 @@ fn cells_show_each_clips_name_length_and_content() {
     // starts after the clip's end (SessionView.Grid.cs:671-683).
     let cell = bounds(&tree, KEYS);
     let place = area(cell);
-    let notes = bars(&shapes, cell);
+    let notes = bars(&shapes, cell, place);
     assert_eq!(notes.len(), 2);
     let across = |part: f32| place.left() + part * place.width();
     near(
@@ -195,7 +202,7 @@ fn cells_show_each_clips_name_length_and_content() {
     // Peaks: 44 bars of the trimmed part, scaled to its loudest (SessionView.Grid.cs:752-764).
     let cell = bounds(&tree, LOOP);
     let place = area(cell);
-    let peaks = bars(&shapes, cell);
+    let peaks = bars(&shapes, cell, place);
     assert_eq!(peaks.len(), 44);
     let step = place.width() / 44.;
     near(
@@ -210,6 +217,43 @@ fn cells_show_each_clips_name_length_and_content() {
         &[peaks[3].height(), peaks[40].height()],
         &[place.height() / 4., place.height()],
     );
+}
+
+/// Eight scenes stay in view as long as their rows can shrink, whole in every row.
+#[test]
+fn cells_of_a_low_view_shrink_and_keep_their_content() {
+    let mut heights = Vec::new();
+    for height in [900., 620., 440.] {
+        let mut cells = Cells::with_scenes(8);
+        cells.height = height;
+        let (shapes, tree) = cells.paint();
+        let cell = bounds(&tree, KEYS);
+        for name in [
+            "Launch Keys on Bass in scene 1",
+            "Edit slot on Bass in scene 1",
+            "Launch Scene 1",
+            "Edit scene 1",
+        ] {
+            assert_eq!(bounds(&tree, name).y_range(), cell.y_range(), "{name}");
+        }
+        assert_eq!(texts(&shapes, cell), ["Keys", "1 bar"]);
+        let shown = shapes
+            .iter()
+            .find(|shape| {
+                matches!(&shape.shape, Shape::Mesh(_)) && cell.contains_rect(shape.clip_rect)
+            })
+            .expect("a miniature")
+            .clip_rect;
+        assert_eq!(bars(&shapes, cell, shown).len(), 2);
+        assert!(shown.height() >= 10.);
+        if height > 440. {
+            let last = bounds(&tree, "Edit slot on Bass in scene 8");
+            assert!(last.bottom() <= height - 8.);
+        }
+        heights.push(cell.height());
+    }
+    assert_eq!((heights[0], heights[2]), (58., 34.));
+    assert!((35.0..58.).contains(&heights[1]), "{heights:?}");
 }
 
 #[test]
@@ -248,9 +292,8 @@ fn a_playing_cell_shows_its_progress_until_another_clip_waits_to_take_over() {
             _ => None,
         })
         .expect("progress pie");
-    // Three quarters, clockwise from the top, leaves the upper left empty.
-    let last = pie.center();
-    assert!((pie.width() - 11.).abs() < 0.1 && (last.x - button.center().x).abs() < 0.1);
+    assert!((pie.width() - 11.).abs() < 0.1);
+    assert!((pie.center().x - button.center().x).abs() < 0.1);
 
     cells.slots().pending = vec![(track, 1)];
     let (shapes, tree) = cells.paint();
