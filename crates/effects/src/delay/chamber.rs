@@ -10,7 +10,8 @@ mod rebuild;
 
 use std::sync::Arc;
 
-use super::{Ring, Sleep, exp_map, finite, index, normalized, silent, tanh_precise};
+use super::{Ring, exp_map, finite, index, normalized, silent, tanh_precise};
+use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 const CHUNK: usize = 64;
@@ -152,11 +153,9 @@ pub(super) fn prepare(
         eq: std::array::from_fn(|_| Biquad::default()),
         eq_params: None,
         mix: Mix::default(),
-        algorithm_remaining: 0,
         algorithm_quiet: 0,
-        ramp_frames: 0,
-        call: (0, 0),
-        sleep: Sleep::default(),
+        tank: TankChunk::default(),
+        gate: SleepGate::default(),
     }))
 }
 
@@ -523,12 +522,9 @@ struct Chamber {
     eq: [Biquad; 4],
     eq_params: Option<[f32; 4]>,
     mix: Mix,
-    algorithm_remaining: usize,
     algorithm_quiet: usize,
-    ramp_frames: usize,
-    /// Frames since the start of the native call, and frames left in it.
-    call: (usize, usize),
-    sleep: Sleep,
+    tank: TankChunk,
+    gate: SleepGate,
 }
 
 impl Chamber {
@@ -551,6 +547,217 @@ impl Chamber {
             (high_cut < 0.999 && high < self.rate * 0.45).then(|| cut(high, self.rate, false)),
         ]) {
             filter.update(coefficients);
+        }
+    }
+
+    /// Process a span that begins at `position` in its call.
+    fn run(&mut self, frames: &mut [Frame], mut position: usize, call_end: usize) -> Block {
+        let ends = position + frames.len() == call_end;
+        let rate = self.rate;
+        let p = self.params;
+        let freeze = p[24] >= 0.5;
+        let conv_on = p[2] >= 0.5;
+        let algo_on = p[3] >= 0.5;
+        let wet_only = p[43] >= 0.5;
+        let serial = p[5] >= 0.5;
+        let eq_position = (p[36] * 2.0).round() as usize;
+        let out_gain = 10.0_f32.powf((-24.0 + 36.0 * p[39]) / 20.0);
+        let width = p[40] * 2.0;
+        let mono = if p[41] > 0.001 {
+            one_pole(exp_map(p[41], 30.0, 500.0), rate)
+        } else {
+            0.0
+        };
+        let duck = p[37] * 24.0;
+        let duck_release = (-1.0 / (exp_map(p[38], 20.0, 2000.0) * 0.001 * rate)).exp() as f32;
+        let duck_attack = (-1.0 / (0.003 * rate)).exp() as f32;
+        let conv_gain = if conv_on { (1.0 - p[0]).sqrt() } else { 0.0 };
+        let algo_gain = if algo_on { p[0].sqrt() } else { 0.0 };
+        let angle = p[1] * std::f32::consts::FRAC_PI_2;
+        let wet_mix = if wet_only { 1.0 } else { angle.sin() };
+        let dry_mix = if wet_only {
+            0.0
+        } else {
+            angle.cos() * (2.0 * p[4] * p[4])
+        };
+        let smooth = (1.0 - (-1.0 / (0.015 * rate)).exp()) as f32;
+        let glide = (1.0 - (-1.0 / (0.03 * rate)).exp()) as f32;
+        let conv_pre = (Predelay::target(p[11], p[12] >= 0.5, self.spb, rate)
+            - self.convolution.current.kernel.latency as f32)
+            .max(0.0);
+        let algo_pre = Predelay::target(p[20], p[21] >= 0.5, self.spb, rate);
+        let control = algo::Control::new(&p);
+        self.update_eq();
+
+        let mix = &mut self.mix;
+        if conv_on && !mix.conv_active {
+            mix.conv_active = true;
+            self.convolution.reset();
+        }
+        if algo_on && !mix.algo_active {
+            mix.algo_active = true;
+            self.algo.reset(false);
+        }
+        let mut output_peak = 0.0_f32;
+        let mut meter = [0.0_f32; 4];
+        let decay = (-(frames.len() as f64) / (0.3 * rate)).exp() as f32;
+        let mut feed_peak = 0.0_f32;
+        let feed_target: f32 = if freeze && p[25] < 0.5 { 0.0 } else { 1.0 };
+        let mut rest = &mut *frames;
+        while !rest.is_empty() {
+            let chunk = (CHUNK - position % CHUNK).min(call_end - position);
+            if position.is_multiple_of(CHUNK) {
+                for _ in 0..chunk {
+                    mix.output = smooth.mul_add(out_gain - mix.output, mix.output);
+                }
+            }
+            let passed = position % CHUNK;
+            if passed == 0 {
+                self.tank = TankChunk::default();
+                self.algo.start_chunk();
+            }
+            let taken = chunk.min(rest.len());
+            let (frames, after) = std::mem::take(&mut rest).split_at_mut(taken);
+            rest = after;
+            position += frames.len();
+            let mut conv = [[0.0; 2]; CHUNK];
+            let mut algo = [[0.0; 2]; CHUNK];
+            let mut algo_input = 0.0_f32;
+            for (i, frame) in frames.iter_mut().enumerate() {
+                *frame = frame.map(finite);
+                let peak = frame[0].abs().max(frame[1].abs());
+                if self.meter.is_some() {
+                    meter[3] = meter[3].max(peak);
+                }
+                let detector_coeff = if peak > mix.duck_env {
+                    duck_attack
+                } else {
+                    duck_release
+                };
+                mix.duck_env = detector_coeff.mul_add(mix.duck_env - peak, peak);
+                mix.feed = smooth.mul_add(feed_target - mix.feed, mix.feed);
+                let mut feed = frame.map(|sample| sample * mix.feed);
+                feed_peak = feed_peak.max(feed[0].abs()).max(feed[1].abs());
+                if eq_position == 0 {
+                    feed = equalize(&mut self.eq, feed);
+                }
+                if mix.conv_active {
+                    let input = self.predelay[0].tick(feed, conv_pre, glide);
+                    conv[i] = self.convolution.tick(input);
+                }
+                if mix.algo_active {
+                    let input = if serial && mix.conv_active {
+                        conv[i]
+                    } else {
+                        feed
+                    };
+                    algo[i] = self.predelay[1].tick(input, algo_pre, glide);
+                    algo_input = algo_input.max(algo[i][0].abs()).max(algo[i][1].abs());
+                }
+            }
+            let tank = &mut self.tank;
+            tank.input = tank.input.max(algo_input);
+            if mix.algo_active && (tank.input > 0.0 || freeze || self.algorithm_quiet < 4096) {
+                let mut silence = [[0.0; 2]; CHUNK];
+                let skipped = std::mem::take(&mut tank.skipped);
+                self.algo.process(&mut silence[..skipped], &control);
+                self.algo.process(&mut algo[..frames.len()], &control);
+                tank.output = algo[..frames.len()]
+                    .iter()
+                    .flatten()
+                    .fold(tank.output, |peak, &sample| peak.max(sample.abs()));
+                if taken == chunk {
+                    self.algo.end_chunk();
+                    if tank.input == 0.0 && tank.output < 1.0e-7 {
+                        self.algorithm_quiet += passed + chunk;
+                    } else {
+                        self.algorithm_quiet = 0;
+                    }
+                    if self.algorithm_quiet >= 4096 {
+                        self.algo.reset(false);
+                    }
+                }
+            } else {
+                tank.skipped += frames.len();
+            }
+            // Chamber measures the whole chunk before smoothing its target gain per sample.
+            let duck_target = if duck > 0.01 {
+                let db = linear_to_db(mix.duck_env.max(1.0e-6));
+                db_to_linear(-duck * ((db + 42.0) / 30.0).clamp(0.0, 1.0))
+            } else {
+                1.0
+            };
+            for (i, frame) in frames.iter_mut().enumerate() {
+                mix.conv = smooth.mul_add(conv_gain - mix.conv, mix.conv);
+                mix.algo = smooth.mul_add(algo_gain - mix.algo, mix.algo);
+                let mut wet: Frame = std::array::from_fn(|channel| {
+                    conv[i][channel].mul_add(mix.conv, algo[i][channel] * mix.algo)
+                });
+                if eq_position == 1 {
+                    wet = equalize(&mut self.eq, wet);
+                }
+                let mid = 0.5 * (wet[0] + wet[1]);
+                mix.width = smooth.mul_add(width - mix.width, mix.width);
+                let mut side = 0.5 * (wet[0] - wet[1]) * mix.width;
+                if mono > 0.0 {
+                    mix.bass[0] = mono.mul_add(side - mix.bass[0], mix.bass[0]);
+                    mix.bass[1] = mono.mul_add(mix.bass[0] - mix.bass[1], mix.bass[1]);
+                    side -= mix.bass[1];
+                }
+                mix.duck_gain = smooth.mul_add(duck_target - mix.duck_gain, mix.duck_gain);
+                mix.wet = smooth.mul_add(wet_mix - mix.wet, mix.wet);
+                mix.dry = smooth.mul_add(dry_mix - mix.dry, mix.dry);
+                let mut result = [mid + side, mid - side];
+                for (sample, dry) in result.iter_mut().zip(*frame) {
+                    let wet = soft_clip(*sample * mix.duck_gain) * mix.wet;
+                    if self.meter.is_some() {
+                        meter[0] = meter[0].max(wet.abs());
+                    }
+                    *sample = dry.mul_add(mix.dry, wet);
+                }
+                if eq_position == 2 {
+                    result = equalize(&mut self.eq, result);
+                }
+                *frame = result;
+            }
+            for frame in frames {
+                *frame = frame.map(|sample| finite(sample * mix.output));
+                output_peak = output_peak.max(frame[0].abs()).max(frame[1].abs());
+                if self.meter.is_some() {
+                    meter[1] = meter[1].max(frame[0].abs());
+                    meter[2] = meter[2].max(frame[1].abs());
+                }
+            }
+        }
+
+        if let Some(held) = &mut self.meter {
+            for (held, peak) in held.iter_mut().zip(meter) {
+                *held = peak.max(*held * decay);
+            }
+        }
+        if ends && !conv_on && mix.conv_active && mix.conv < 1.0e-4 {
+            mix.conv_active = false;
+            mix.conv = 0.0;
+            self.convolution.reset();
+        }
+        if ends && !algo_on && mix.algo_active && mix.algo < 1.0e-4 {
+            mix.algo_active = false;
+            mix.algo = 0.0;
+            self.algo.reset(false);
+        }
+        // Chamber.cpp allows a large convolution block and half a second for
+        // the FDN, even with zero-latency convolution.
+        let flight = f64::from(
+            self.predelay[0]
+                .current
+                .max(self.predelay[1].current)
+                .max(0.0),
+        ) + big_block(rate) as f64
+            + 0.5 * rate;
+        Block {
+            output_peak,
+            feed_peak,
+            flight: flight as usize,
         }
     }
 }
@@ -651,11 +858,11 @@ impl Processor for Chamber {
         std::mem::swap(&mut self.binary_state, &mut old.binary_state);
         std::mem::swap(&mut self.meter, &mut old.meter);
         std::mem::swap(&mut self.convolution, &mut old.convolution);
-        if self.mix.conv_active && !self.sleep.idle {
+        if self.mix.conv_active && !self.gate.is_asleep() {
             self.convolution.continue_from(&mut old.convolution);
         }
         self.preview_generation = (self.preview_generation + 1) % 1_000_000;
-        self.sleep = Sleep::default();
+        self.gate.stay_awake();
         true
     }
 
@@ -682,7 +889,7 @@ impl Processor for Chamber {
             if matches!(index, 6..=10 | 13 | 14 | 42 | 44) {
                 self.convolution.request(&self.params);
             }
-            self.sleep = Sleep::default();
+            self.gate.stay_awake();
         }
     }
 
@@ -704,7 +911,7 @@ impl Processor for Chamber {
 
     fn is_idle(&self) -> bool {
         // Pad auditions stop calling process entirely once every insert sleeps.
-        self.sleep.idle && self.params[24] < 0.5 && !self.has_pending_update()
+        self.gate.is_asleep() && self.params[24] < 0.5 && !self.has_pending_update()
     }
 
     fn scope_cpu_index(&self) -> Option<usize> {
@@ -766,7 +973,9 @@ impl Processor for Chamber {
                 let mut pcm = vec![[0.0; 2]; frames];
                 pcm[0] = [1.0; 2];
                 for chunk in pcm.chunks_mut(256) {
+                    preview.start_chunk();
                     preview.process(chunk, &control);
+                    preview.end_chunk();
                 }
                 let mut wave = [0.0; 512];
                 envelope(
@@ -823,10 +1032,8 @@ impl Processor for Chamber {
             .iter_mut()
             .for_each(|filter| filter.z = [[0.0; 2]; 2]);
         self.mix = Mix::default();
-        self.algorithm_remaining = 0;
         self.algorithm_quiet = 0;
-        self.call = (0, 0);
-        self.sleep = Sleep::default();
+        self.gate = SleepGate::default();
     }
 
     fn tail_frames(&self) -> u64 {
@@ -860,233 +1067,62 @@ impl Processor for Chamber {
     }
 
     fn set_ramp_frames(&mut self, frames: usize) {
-        self.ramp_frames = frames;
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
-        // Chamber counts its chunks from the start of the native call.
-        let call = crate::take_ramp_frames(&mut self.ramp_frames, frames.len()).max(frames.len());
-        let mut position = if self.call.1 == 0 { 0 } else { self.call.0 };
-        let call_end = position.saturating_add(call);
-        self.call = (position + frames.len(), call - frames.len());
-        let rate = self.rate;
+        let remaining = self.gate.enter(frames.len());
         if context.bpm.is_finite() && context.bpm > 0.0 {
-            self.spb = (rate * 60.0 / context.bpm).max(1.0);
+            self.spb = (self.rate * 60.0 / context.bpm).max(1.0);
         }
-        let p = self.params;
         if self
             .convolution
-            .install(self.mix.conv_active && !self.sleep.idle)
+            .install(self.mix.conv_active && !self.gate.is_asleep())
         {
             self.preview_generation = (self.preview_generation + 1) % 1_000_000;
         }
-        let in_silent = silent(frames);
-        let freeze = p[24] >= 0.5;
-        if in_silent && !freeze && self.sleep.idle {
+        let silent = silent(frames) && self.params[24] < 0.5;
+        if silent && self.gate.sleeps() {
+            self.gate.sleep();
             return;
         }
-        let conv_on = p[2] >= 0.5;
-        let algo_on = p[3] >= 0.5;
-        let wet_only = p[43] >= 0.5;
-        let serial = p[5] >= 0.5;
-        let eq_position = (p[36] * 2.0).round() as usize;
-        let out_gain = 10.0_f32.powf((-24.0 + 36.0 * p[39]) / 20.0);
-        let width = p[40] * 2.0;
-        let mono = if p[41] > 0.001 {
-            one_pole(exp_map(p[41], 30.0, 500.0), rate)
-        } else {
-            0.0
-        };
-        let duck = p[37] * 24.0;
-        let duck_release = (-1.0 / (exp_map(p[38], 20.0, 2000.0) * 0.001 * rate)).exp() as f32;
-        let duck_attack = (-1.0 / (0.003 * rate)).exp() as f32;
-        let conv_gain = if conv_on { (1.0 - p[0]).sqrt() } else { 0.0 };
-        let algo_gain = if algo_on { p[0].sqrt() } else { 0.0 };
-        let angle = p[1] * std::f32::consts::FRAC_PI_2;
-        let wet_mix = if wet_only { 1.0 } else { angle.sin() };
-        let dry_mix = if wet_only {
-            0.0
-        } else {
-            angle.cos() * (2.0 * p[4] * p[4])
-        };
-        let smooth = (1.0 - (-1.0 / (0.015 * rate)).exp()) as f32;
-        let glide = (1.0 - (-1.0 / (0.03 * rate)).exp()) as f32;
-        let conv_pre = (Predelay::target(p[11], p[12] >= 0.5, self.spb, rate)
-            - self.convolution.current.kernel.latency as f32)
-            .max(0.0);
-        let algo_pre = Predelay::target(p[20], p[21] >= 0.5, self.spb, rate);
-        let control = algo::Control::new(&p);
-        let algo_flight = control.flight_frames(rate);
-        self.update_eq();
-
-        let mix = &mut self.mix;
-        if conv_on && !mix.conv_active {
-            mix.conv_active = true;
-            self.convolution.reset();
+        let position = self.gate.call.offset();
+        let call_end = position + remaining;
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            replay(slept, remaining, context, |silence, _, left| {
+                self.run(silence, call_end - left, call_end);
+            });
+            self.meter = meter;
         }
-        if algo_on && !mix.algo_active {
-            mix.algo_active = true;
-            self.algo.reset(false);
-        }
-        let mut output_peak = 0.0_f32;
-        let mut meter = [0.0_f32; 4];
-        let decay = (-(frames.len() as f64) / (0.3 * rate)).exp() as f32;
-        let mut feed_peak = 0.0_f32;
-        let feed_target: f32 = if freeze && p[25] < 0.5 { 0.0 } else { 1.0 };
-        let mut rest = &mut *frames;
-        while !rest.is_empty() {
-            let chunk = (CHUNK - position % CHUNK).min(call_end - position);
-            if position.is_multiple_of(CHUNK) {
-                for _ in 0..chunk {
-                    mix.output = smooth.mul_add(out_gain - mix.output, mix.output);
-                }
-            }
-            let taken = chunk.min(rest.len());
-            let (frames, after) = std::mem::take(&mut rest).split_at_mut(taken);
-            rest = after;
-            position += frames.len();
-            let mut conv = [[0.0; 2]; CHUNK];
-            let mut algo = [[0.0; 2]; CHUNK];
-            let mut algo_input = 0.0_f32;
-            for (i, frame) in frames.iter_mut().enumerate() {
-                *frame = frame.map(finite);
-                let peak = frame[0].abs().max(frame[1].abs());
-                if self.meter.is_some() {
-                    meter[3] = meter[3].max(peak);
-                }
-                let detector_coeff = if peak > mix.duck_env {
-                    duck_attack
-                } else {
-                    duck_release
-                };
-                mix.duck_env = detector_coeff.mul_add(mix.duck_env - peak, peak);
-                mix.feed = smooth.mul_add(feed_target - mix.feed, mix.feed);
-                let mut feed = frame.map(|sample| sample * mix.feed);
-                feed_peak = feed_peak.max(feed[0].abs()).max(feed[1].abs());
-                if eq_position == 0 {
-                    feed = equalize(&mut self.eq, feed);
-                }
-                if mix.conv_active {
-                    let input = self.predelay[0].tick(feed, conv_pre, glide);
-                    conv[i] = self.convolution.tick(input);
-                }
-                if mix.algo_active {
-                    let input = if serial && mix.conv_active {
-                        conv[i]
-                    } else {
-                        feed
-                    };
-                    algo[i] = self.predelay[1].tick(input, algo_pre, glide);
-                    algo_input = algo_input.max(algo[i][0].abs()).max(algo[i][1].abs());
-                }
-            }
-            if mix.algo_active && (algo_input > 0.0 || freeze || self.algorithm_quiet < 4096) {
-                if algo_input > 0.0 {
-                    self.algorithm_remaining = algo_flight;
-                }
-                self.algo.process(&mut algo[..frames.len()], &control);
-                let peak = algo[..frames.len()]
-                    .iter()
-                    .flatten()
-                    .fold(0.0_f32, |peak, &sample| peak.max(sample.abs()));
-                if algo_input == 0.0 && peak < 1.0e-7 && self.algorithm_remaining == 0 {
-                    self.algorithm_quiet += frames.len();
-                } else {
-                    self.algorithm_quiet = 0;
-                }
-                self.algorithm_remaining = self.algorithm_remaining.saturating_sub(frames.len());
-                if self.algorithm_quiet >= 4096 {
-                    self.algo.reset(false);
-                }
-            }
-            // Chamber measures the whole chunk before smoothing its target gain per sample.
-            let duck_target = if duck > 0.01 {
-                let db = linear_to_db(mix.duck_env.max(1.0e-6));
-                db_to_linear(-duck * ((db + 42.0) / 30.0).clamp(0.0, 1.0))
-            } else {
-                1.0
-            };
-            for (i, frame) in frames.iter_mut().enumerate() {
-                mix.conv = smooth.mul_add(conv_gain - mix.conv, mix.conv);
-                mix.algo = smooth.mul_add(algo_gain - mix.algo, mix.algo);
-                let mut wet: Frame = std::array::from_fn(|channel| {
-                    conv[i][channel].mul_add(mix.conv, algo[i][channel] * mix.algo)
-                });
-                if eq_position == 1 {
-                    wet = equalize(&mut self.eq, wet);
-                }
-                let mid = 0.5 * (wet[0] + wet[1]);
-                mix.width = smooth.mul_add(width - mix.width, mix.width);
-                let mut side = 0.5 * (wet[0] - wet[1]) * mix.width;
-                if mono > 0.0 {
-                    mix.bass[0] = mono.mul_add(side - mix.bass[0], mix.bass[0]);
-                    mix.bass[1] = mono.mul_add(mix.bass[0] - mix.bass[1], mix.bass[1]);
-                    side -= mix.bass[1];
-                }
-                mix.duck_gain = smooth.mul_add(duck_target - mix.duck_gain, mix.duck_gain);
-                mix.wet = smooth.mul_add(wet_mix - mix.wet, mix.wet);
-                mix.dry = smooth.mul_add(dry_mix - mix.dry, mix.dry);
-                let mut result = [mid + side, mid - side];
-                for (sample, dry) in result.iter_mut().zip(*frame) {
-                    let wet = soft_clip(*sample * mix.duck_gain) * mix.wet;
-                    if self.meter.is_some() {
-                        meter[0] = meter[0].max(wet.abs());
-                    }
-                    *sample = dry.mul_add(mix.dry, wet);
-                }
-                if eq_position == 2 {
-                    result = equalize(&mut self.eq, result);
-                }
-                *frame = result;
-            }
-            for frame in frames {
-                *frame = frame.map(|sample| finite(sample * mix.output));
-                output_peak = output_peak.max(frame[0].abs()).max(frame[1].abs());
-                if self.meter.is_some() {
-                    meter[1] = meter[1].max(frame[0].abs());
-                    meter[2] = meter[2].max(frame[1].abs());
-                }
-            }
-        }
-
-        if let Some(held) = &mut self.meter {
-            for (held, peak) in held.iter_mut().zip(meter) {
-                *held = peak.max(*held * decay);
-            }
-        }
-        if !conv_on && mix.conv_active && mix.conv < 1.0e-4 {
-            mix.conv_active = false;
-            mix.conv = 0.0;
-            self.convolution.reset();
-        }
-        if !algo_on && mix.algo_active && mix.algo < 1.0e-4 {
-            mix.algo_active = false;
-            mix.algo = 0.0;
-            self.algorithm_remaining = 0;
-            self.algorithm_quiet = 0;
-            self.algo.reset(false);
-        }
-        // Chamber.cpp allows a large convolution block and half a second for
-        // the FDN, even with zero-latency convolution. Also guard sparse tails.
-        let flight = f64::from(
-            self.predelay[0]
-                .current
-                .max(self.predelay[1].current)
-                .max(0.0),
-        ) + big_block(rate) as f64
-            + 0.5 * rate;
-        let rings = mix.conv_active
-            && (self.convolution.current.kernel.remaining > 0 || self.convolution.count() > 1)
-            || mix.algo_active && self.algorithm_remaining > 0;
-        self.sleep.observe(
-            in_silent && !freeze && !rings,
-            output_peak,
-            feed_peak,
-            frames.len(),
-            flight as u64,
+        let block = self.run(frames, position, call_end);
+        self.gate.observe_tail(
+            silent && block.output_peak <= 1e-5,
+            block.feed_peak,
+            block.flight,
         );
     }
+}
+
+/// The chunk of a native call that the reverb tank is in. A span can end inside the chunk, but
+/// the tank stops and starts with whole chunks.
+#[derive(Default)]
+struct TankChunk {
+    input: f32,
+    output: f32,
+    skipped: usize,
+}
+
+struct Block {
+    output_peak: f32,
+    feed_peak: f32,
+    flight: usize,
 }
