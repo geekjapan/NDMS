@@ -437,3 +437,44 @@ fn synced_volt_steps_do_not_move_when_the_host_splits_a_block() {
         }
     }
 }
+
+#[test]
+fn removing_all_lanes_matches_resetting_controls_on_the_sounding_voice() {
+    for kind in [6, 7] {
+        let row = REGISTRATIONS.iter().find(|r| r.kind == kind).unwrap();
+        // Track graphs retain control values for the handoff between edits.
+        let track = json!({"instrument": {"kind": kind}});
+        let prepare = || Instrument::prepare(&ProjectDocument::new(), &track, RATE).unwrap();
+        let mut playing = prepare();
+        let mut restored = prepare();
+        let mut reference = prepare();
+        let mut actual = [[0.; 2]; 311];
+        let mut expected = actual;
+        no_allocations(|| {
+            for device in [&mut playing, &mut reference] {
+                device.process(&mut actual, &[note(0, 57, 91)]);
+                for (index, p) in row.parameters.iter().enumerate() {
+                    if p.id != "view" {
+                        // Fill all 42 matrix cells in the same slice.
+                        device.set_automated_parameter(
+                            index,
+                            if index % 2 == 0 { 0.44 } else { 0.56 },
+                        );
+                    }
+                }
+                device.process(&mut actual, &[]);
+                assert!(actual.iter().flatten().any(|v| v.abs() > 0.001));
+            }
+            restored.continue_midi_routing_from(&mut playing);
+            for (index, p) in row.parameters.iter().enumerate() {
+                if p.id != "view" {
+                    reference.set_automated_parameter(index, p.default);
+                }
+            }
+            restored.process(&mut actual, &[]);
+            reference.process(&mut expected, &[]);
+        });
+        assert!(actual.iter().flatten().any(|v| v.abs() > 0.001));
+        assert!(actual == expected, "{}", row.slug);
+    }
+}
