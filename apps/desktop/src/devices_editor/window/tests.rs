@@ -531,6 +531,7 @@ fn aurora_rack_child_opens_gui_and_params_and_edits_the_same_instrument() {
         .nodes
         .iter()
         .filter_map(|(id, node)| {
+            // Named after the parameter and stored 0–1, as Knob.cs:141-143 types it.
             if node.label() == Some("Osc1 Position") && node.supports_action(AccessAction::SetValue)
             {
                 Some((*id, node.bounds()?))
@@ -3037,7 +3038,7 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
             out = draw(vec![]);
         }
         if chain == 2 {
-            // Bass keeps its two envelopes on the Mod page.
+            // Bass keeps its two envelopes on the Mod page: BassInstrumentCard.cs:44.
             let page = text_position(&out.shapes, "Mod");
             let button = |pressed| Event::PointerButton {
                 pos: page,

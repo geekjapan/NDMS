@@ -741,6 +741,7 @@ mod tests {
         };
         let drive = endpoint(DeviceKind::Midi, 0, 0);
         let cutoff = endpoint(DeviceKind::Instrument, 0, 16);
+        // EngineCvTopology.cpp:72 refuses only the card size.
         let view = ndms_instruments::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == 6)

@@ -125,6 +125,7 @@ fn open(ctx: &Context, editor: &mut DeviceEditor, session: &ProjectSession) -> S
     let (_, edits) = frame(ctx, editor, session, click(&closed, "Physical"));
     assert!(edits.is_empty());
     let (opened, _) = frame(ctx, editor, session, vec![]);
+    // PhysicalInstrumentCard.cs:50 opens on the Exciter tab.
     let (_, edits) = frame(ctx, editor, session, click(&opened, "Resonator"));
     assert!(edits.is_empty());
     frame(ctx, editor, session, vec![]).0

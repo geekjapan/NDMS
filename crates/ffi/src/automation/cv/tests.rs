@@ -408,6 +408,7 @@ fn rack_cv_rejects_the_volt_card_size_and_keeps_pad_macros_distinct() {
             e, track, 0, lfo, -1, -1, -1, -1, 1, track, -1, chain, -1, param,
         )
     };
+    // EngineCvTopology.cpp:72 refuses only the card size.
     let view = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|entry| entry.kind == 6)
