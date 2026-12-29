@@ -971,7 +971,7 @@ raw	CC64
 raw	CV sends
 raw	CV {value:+.3}
 raw	Cabinet off
-raw	Call nota.create_multisample with folder \'published-samples\'. 
+raw	Call nota.create_multisample with folder \'published-samples\'.
 raw	Can delete project content. Destructive edits require confirmation.
 raw	Cancel
 raw	Cancel Learn
@@ -1231,7 +1231,7 @@ raw	Edits applied. Undo reverts the entire run.
 raw	Effect passes audio through until it loads.
 raw	Effective note offset
 raw	Effective note offset · track MIDI offset {extra:+.1} ms
-raw	Enable Library and Instruments for local MCP. In Audio analysis, enable 
+raw	Enable Library and Instruments for local MCP. In Audio analysis, enable
 raw	Enable Warp to snap samples.
 raw	Enable band
 raw	Enable bass mono at this frequency
@@ -1387,7 +1387,7 @@ raw	In {} dB · Out {} dB
 raw	In {} · Out {}
 raw	In {} · Out {} · TP {}
 raw	Inactive until approved
-raw	Include a picture of this plug-in window with its settings in the project and its history. 
+raw	Include a picture of this plug-in window with its settings in the project and its history.
 raw	Include members
 raw	Incomplete chord discarded
 raw	Init
@@ -1425,7 +1425,7 @@ raw	Its Arrangement clips, Session slots, and effects are removed.
 raw	Its clips, Session slots, and unselected effects are removed.
 raw	Jump to scene
 raw	Keep all cuts when the playable range changes.
-raw	Keep candidate audio for reviewed MCP loading before comparing samples. 
+raw	Keep candidate audio for reviewed MCP loading before comparing samples.
 raw	Keep model
 raw	Keep the zone map. Choose one SF2 or select several to match by name.
 raw	Keep zones and save the SF2 path and WAV copies in this project.
@@ -1474,7 +1474,7 @@ raw	Learn
 raw	Learn assignment
 raw	Learn {label}
 raw	Left
-raw	Legacy file · 
+raw	Legacy file ·
 raw	Length  ·  {length} beats
 raw	Level
 raw	Level match {:+.1} dB
@@ -1943,7 +1943,7 @@ raw	Remote Control…
 raw	Remote is stopped. Choose how clients can connect.
 raw	Remote stopped because the private network changed or could not be verified. Review the address and allowed clients, then confirm before restarting.
 raw	Remove
-raw	Remove approvals saved on this computer and deactivate 
+raw	Remove approvals saved on this computer and deactivate
 raw	Remove box
 raw	Remove cable
 raw	Remove chain instrument
@@ -2269,7 +2269,7 @@ raw	Temporary preview updated.
 raw	Test controller · {name}
 raw	TextHeading
 raw	TextStrong
-raw	The collection is unavailable. 
+raw	The collection is unavailable.
 raw	The destination collides with an existing breakpoint or starts before zero.
 raw	The library folder is scripting/devices/library under the NDMS data folder.
 raw	The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences.

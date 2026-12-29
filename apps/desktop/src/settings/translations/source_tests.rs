@@ -366,7 +366,8 @@ fn f2138_new_text_on_the_screen_is_translated_or_listed() {
             found.entry(text).or_insert_with(|| file.clone());
         }
     }
-    let line = |(kind, text): &(&str, String)| format!("{kind}\t{}", text.escape_debug());
+    let line =
+        |(kind, text): &(&str, String)| format!("{kind}\t{}", text.trim_end().escape_debug());
     if std::env::var_os("NDMS_LIST_UNTRANSLATED").is_some() {
         let lines: String = found.keys().map(|text| line(text) + "\n").collect();
         std::fs::write(root.join("settings/translations/untranslated.tsv"), lines).unwrap();
