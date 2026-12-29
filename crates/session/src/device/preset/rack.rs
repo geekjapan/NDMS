@@ -27,6 +27,8 @@ use crate::{device, edit::Candidate, identity::DevicePosition, rack_edit};
 use super::PresetTarget;
 
 mod custom;
+mod grain;
+pub use grain::RackGrainSample;
 
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("expected a built-in rack");
 const EXTERNAL_MOSAIC: SessionError =
@@ -39,6 +41,7 @@ const PROTECTED: SessionError = SessionError::InvalidEdit("rack contains hosted 
 pub struct RackPreset {
     pub state: Vec<u8>,
     pub samples: Vec<Vec<u8>>,
+    pub grain_samples: Vec<RackGrainSample>,
     pub custom_sources: BTreeMap<String, String>,
     pub bypassed: bool,
 }
@@ -88,14 +91,7 @@ pub fn capture_rack(
     check_grain_sources(&state, document, track, None)?;
 
     let mut samples = Vec::new();
-    let mut slots = BTreeMap::new();
-    visit_mosaic(&mut state, &mut |slot| {
-        if let Some(&index) = slots.get(&slot) {
-            return Ok(index);
-        }
-        let reference = node["mosaicSamples"][slot]["sample"]
-            .as_str()
-            .ok_or(EXTERNAL_MOSAIC)?;
+    let mut embed = |reference: &str| -> Result<usize, SessionError> {
         let (audio, channels) =
             if let Some((audio, channels)) = document.resident_sample(Path::new(reference)) {
                 (Arc::clone(audio), channels)
@@ -116,15 +112,28 @@ pub fn capture_rack(
         let mut wav = Vec::new();
         audio.write_wav_to(&mut wav, channels)?;
         let index = samples.len();
-        slots.insert(slot, index);
         samples.push(wav);
         Ok(index)
+    };
+    let mut slots = BTreeMap::new();
+    visit_mosaic(&mut state, &mut |slot| {
+        if let Some(&index) = slots.get(&slot) {
+            return Ok(index);
+        }
+        let reference = node["mosaicSamples"][slot]["sample"]
+            .as_str()
+            .ok_or(EXTERNAL_MOSAIC)?;
+        let index = embed(reference)?;
+        slots.insert(slot, index);
+        Ok(index)
     })?;
+    let grain_samples = grain::capture(&state, &node["rackGrainSamples"], embed)?;
     let state = state.encode()?;
     remaining.checked_sub(state.len()).ok_or(LIMIT)?;
     Ok(RackPreset {
         state,
         samples,
+        grain_samples,
         custom_sources,
         bypassed: node["bypassed"].as_bool().unwrap_or(false),
     })
@@ -184,6 +193,7 @@ fn apply_preset(
             if device::replaceable_rack(&before)
                 || edit.ids.1.contains_key(&rack)
                 || !node["mosaicSamples"].is_null()
+                || !node["rackGrainSamples"].is_null()
             {
                 return Err(PROTECTED);
             }
@@ -240,11 +250,13 @@ fn apply_preset(
         *used.get_mut(index).ok_or(EXTERNAL_MOSAIC)? = true;
         Ok(index)
     })?;
+    let grain_slots = grain::index(&state, &preset.grain_samples, &mut used)?;
     if !used.into_iter().all(|used| used) {
         return Err(EXTERNAL_MOSAIC);
     }
     let mut samples = Vec::with_capacity(preset.samples.len());
-    for wav in &preset.samples {
+    let mut grains = Vec::with_capacity(preset.grain_samples.len());
+    for (index, wav) in preset.samples.iter().enumerate() {
         if wav.len() > remaining {
             return Err(LIMIT);
         }
@@ -258,11 +270,15 @@ fn apply_preset(
         remaining = remaining.checked_sub(size.max(wav.len())).ok_or(LIMIT)?;
         let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
         let path = asset.path().to_str().ok_or(EXTERNAL_MOSAIC)?.to_owned();
+        if let Some(bindings) = grain_slots.get(&index) {
+            grain::restore(&mut grains, bindings, &asset)?;
+        } else {
+            samples.push(json!({"sample": path}));
+        }
         edit.document =
             std::borrow::Cow::Owned(edit.document.with_prepared_audio_asset(asset.clone())?);
-        edit.sample_prune_candidates.insert(path.clone());
+        edit.sample_prune_candidates.insert(path);
         edit.prepared_samples.push(asset);
-        samples.push(json!({"sample": path}));
     }
 
     let (track, index) = match target {
@@ -301,14 +317,16 @@ fn apply_preset(
             check_grain_sources(&before, &edit.document, track, None)?;
             if before == state
                 && samples.is_empty()
+                && grains.is_empty()
                 && node["mosaicSamples"].is_null()
+                && node["rackGrainSamples"].is_null()
                 && preset.bypassed == node["bypassed"].as_bool().unwrap_or(false)
             {
                 return Ok(());
             }
-            let old_samples: Vec<_> = node["mosaicSamples"]
-                .as_array()
+            let old_samples: Vec<_> = ["mosaicSamples", "rackGrainSamples"]
                 .into_iter()
+                .filter_map(|field| node[field].as_array())
                 .flatten()
                 .filter_map(|row| row["sample"].as_str().map(str::to_owned))
                 .collect();
@@ -339,6 +357,11 @@ fn apply_preset(
     rack_edit::stage(edit, position, &state)?;
     let row = crate::edit::object(device::get_mut(edit, position)?, "rack")?;
     row.insert("bypassed".into(), json!(preset.bypassed));
+    if grains.is_empty() {
+        row.remove("rackGrainSamples");
+    } else {
+        row.insert("rackGrainSamples".into(), Value::Array(grains));
+    }
     if samples.is_empty() {
         row.remove("mosaicSamples");
     } else {

@@ -225,6 +225,14 @@ fn browser_rack_preset_reopens_with_transient_mosaic_sample_and_no_original_gran
         ),
         ..Child::default()
     };
+    drum.chains.push(Chain {
+        trigger: 40,
+        instrument: Child {
+            kind: 10,
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
     let audio = Arc::new(Audio {
         sample_rate: 48_000,
         frames: vec![[0.25; 2], [-0.5; 2]],
@@ -237,6 +245,33 @@ fn browser_rack_preset_reopens_with_transient_mosaic_sample_and_no_original_gran
         .with_prepared_audio_asset(asset)
         .unwrap();
     let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::EditNestedDrumRack {
+                    rack: id,
+                    outer_chain: 0,
+                    edit: RackEdit::LoadGrainSource {
+                        chain: 1,
+                        source: GrainSource::Bits,
+                    },
+                },
+                Command::EditNestedDrumRack {
+                    rack: id,
+                    outer_chain: 0,
+                    edit: RackEdit::DuplicateChain { chain: 1, index: 2 },
+                },
+            ],
+        )
+        .unwrap();
+    let grain_path = session.document().manifest()["tracks"][0]["instrument"]["rackGrainSamples"]
+        [0]["sample"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let preset = save_through_browser(
         &mut session,
         DeviceKind::Instrument,
@@ -245,6 +280,16 @@ fn browser_rack_preset_reopens_with_transient_mosaic_sample_and_no_original_gran
     drop(session);
     drop(temporary);
     assert!(!source.exists());
+    assert!(!std::path::Path::new(&grain_path).exists());
+    let portable = &preset.rack.as_ref().unwrap().0;
+    assert_eq!(portable.samples.len(), 2);
+    assert_eq!(portable.grain_samples.len(), 2);
+    assert!(
+        portable
+            .grain_samples
+            .iter()
+            .all(|binding| binding.sample == 1)
+    );
 
     let mut destination = ProjectSession::new(ProjectDocument::new());
     let command = preset.rack_command(PresetTarget::NewTrack).unwrap();
@@ -261,6 +306,22 @@ fn browser_rack_preset_reopens_with_transient_mosaic_sample_and_no_original_gran
     assert!(reference.starts_with("samples/"));
     let audio_path = reopened.document().resolve_sample(reference).unwrap();
     assert_eq!(Audio::read(&audio_path).unwrap().frames, audio.frames);
+    let grains = &reopened.document().manifest()["tracks"][0]["instrument"]["rackGrainSamples"];
+    assert_eq!(grains[0]["sample"], grains[1]["sample"]);
+    assert_eq!(grains[0]["chain"], 1);
+    assert_eq!(grains[1]["chain"], 2);
+    assert_eq!(
+        GrainSource::from_sampler(&grains[0]),
+        Some(GrainSource::Bits)
+    );
+    let sample = grains[0]["sample"].as_str().unwrap();
+    assert!(sample.starts_with("samples/"));
+    assert_ne!(sample, reference);
+    let grain_path = reopened.document().resolve_sample(sample).unwrap();
+    let (expected, _) = GrainSource::Bits.prepare().unwrap();
+    assert!(
+        Audio::read(&grain_path).unwrap().frames == Audio::read(expected.path()).unwrap().frames
+    );
     let track = reopened.track_id(0).unwrap();
     let device = reopened
         .device_id(track, DeviceKind::Instrument, 0)
@@ -310,6 +371,7 @@ fn browser_rack_preset_failures_leave_presets_and_project_unchanged() {
     let mut preset = RackPreset {
         state: rack.encode().unwrap(),
         samples: vec![b"not a WAV".to_vec()],
+        grain_samples: Vec::new(),
         custom_sources: BTreeMap::new(),
         bypassed: false,
     };
@@ -837,6 +899,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
             rack: Some(PortableRack(Arc::new(RackPreset {
                 state: rack.encode().unwrap(),
                 samples: Vec::new(),
+                grain_samples: Vec::new(),
                 custom_sources: BTreeMap::new(),
                 bypassed: false,
             }))),
@@ -1151,6 +1214,7 @@ fn f1659_browser_confirms_dormant_rack_replacement_and_restores_exact_bytes() {
         rack: Some(PortableRack(Arc::new(RackPreset {
             state: incoming.encode().unwrap(),
             samples: vec![],
+            grain_samples: Vec::new(),
             custom_sources: BTreeMap::from([(fingerprint, SOURCE.into())]),
             bypassed: false,
         }))),
@@ -1316,6 +1380,7 @@ fn f1659_dormant_rack_replacement_refuses_live_and_unknown_destinations() {
     let replacement = RackPreset {
         state: example_rack(RackKind::Audio).encode().unwrap(),
         samples: vec![],
+        grain_samples: Vec::new(),
         custom_sources: BTreeMap::new(),
         bypassed: false,
     };

@@ -261,3 +261,90 @@ fn duplicating_a_parent_rebases_all_nested_samples_without_touching_siblings() {
     );
     assert_eq!(addresses(&session), [(-1, 1)]);
 }
+
+#[test]
+fn portable_rack_presets_restore_and_clear_grain_audio_even_when_state_bytes_match() {
+    use ndms_session::preset::{PresetTarget, capture_rack};
+    for outer in [None, Some(1)] {
+        let mut session = ProjectSession::new(grain_rack(outer.is_some()));
+        let track = session.track_id(0).unwrap();
+        let kind = DeviceKind::Instrument;
+        let empty = capture_rack(&session, track, kind, 0).unwrap();
+        let dry = play(session.document());
+        apply(&mut session, outer, load(0, GrainSource::Bits));
+        let expected = play(session.document());
+        let loaded = capture_rack(&session, track, kind, 0).unwrap();
+        assert_eq!(empty.state, loaded.state);
+        let install = |preset| Command::ApplyRackPreset {
+            target: PresetTarget::InPlace { track, index: 0 },
+            kind,
+            builtin_kind: if outer.is_none() { 4 } else { 3 },
+            preset: std::sync::Arc::new(preset),
+        };
+        session.apply(session.stamp(), &[install(empty)]).unwrap();
+        assert!(table(&session).is_null());
+        assert!(play(session.document()) == dry);
+        session.undo(session.stamp()).unwrap();
+        assert!(play(session.document()) == expected);
+        drop(session);
+        let mut dest = ProjectSession::new(grain_rack(outer.is_some()));
+        let request = Command::ApplyRackPreset {
+            target: PresetTarget::InPlace {
+                track: dest.track_id(0).unwrap(),
+                index: 0,
+            },
+            kind,
+            builtin_kind: if outer.is_none() { 4 } else { 3 },
+            preset: std::sync::Arc::new(loaded),
+        };
+        dest.apply(dest.stamp(), &[request]).unwrap();
+        assert_eq!(
+            GrainSource::from_sampler(&table(&dest)[0]),
+            Some(GrainSource::Bits)
+        );
+        assert!(play(dest.document()) == expected);
+        dest.undo(dest.stamp()).unwrap();
+        assert!(play(dest.document()) == dry);
+        dest.redo(dest.stamp()).unwrap();
+        assert!(play(dest.document()) == expected);
+    }
+}
+
+#[test]
+fn malformed_rack_preset_bindings_never_change_the_destination() {
+    use ndms_session::preset::{PresetTarget, capture_rack};
+    let mut source = ProjectSession::new(grain_rack(true));
+    apply(&mut source, Some(1), load(0, GrainSource::Bits));
+    let kind = DeviceKind::Instrument;
+    let valid = capture_rack(&source, source.track_id(0).unwrap(), kind, 0).unwrap();
+    let mut dest = ProjectSession::new(ProjectDocument::new());
+    let before = dest.document().manifest().clone();
+    let stamp = dest.stamp();
+    let mut invalid = valid.clone();
+    invalid.grain_samples.push(invalid.grain_samples[0].clone());
+    let reject = |dest: &mut ProjectSession, preset| {
+        let request = Command::ApplyRackPreset {
+            target: PresetTarget::NewTrack,
+            kind,
+            builtin_kind: 3,
+            preset: std::sync::Arc::new(preset),
+        };
+        assert!(dest.apply(stamp, &[request]).is_err());
+        assert_eq!(dest.document().manifest(), &before);
+        assert_eq!(dest.stamp(), stamp);
+    };
+    reject(&mut dest, invalid);
+    for field in 0..6 {
+        let mut invalid = valid.clone();
+        let row = &mut invalid.grain_samples[0];
+        match field {
+            0 => row.device_index = -1,
+            1 => row.device_index = i32::MIN,
+            2 => row.chain = usize::MAX,
+            3 => row.sample = usize::MAX,
+            4 => row.root_note = 128,
+            _ => row.source = Some(GrainSource::Sub),
+        }
+        reject(&mut dest, invalid);
+    }
+}

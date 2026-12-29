@@ -23,7 +23,7 @@ mod grain;
 pub use grain::GrainSource;
 mod rack;
 pub(super) use rack::apply as apply_rack;
-pub use rack::{RackPreset, capture_rack, rack_preset_label};
+pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
 
 const TAG: &str = "preset";
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("device preset is unavailable");

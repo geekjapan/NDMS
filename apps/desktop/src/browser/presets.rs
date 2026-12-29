@@ -80,6 +80,12 @@ struct RackFile {
     samples: Vec<String>,
     #[serde(
         default,
+        rename = "rackGrainSamples",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    grain_samples: Vec<preset::RackGrainSample>,
+    #[serde(
+        default,
         skip_serializing_if = "BTreeMap::is_empty",
         deserialize_with = "deserialize_custom_sources"
     )]
@@ -173,6 +179,7 @@ impl Serialize for PortableRack {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         RackFile {
             state: STANDARD.encode(&self.0.state),
+            grain_samples: self.0.grain_samples.clone(),
             samples: self
                 .0
                 .samples
@@ -207,6 +214,7 @@ impl<'de> Deserialize<'de> for PortableRack {
         };
         Ok(Self(Arc::new(RackPreset {
             state: decode(&file.state)?,
+            grain_samples: file.grain_samples,
             samples: file
                 .samples
                 .iter()
