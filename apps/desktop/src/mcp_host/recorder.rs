@@ -14,10 +14,11 @@ pub(super) fn allows_playback(
     session: &ProjectSession,
     action: SessionAction,
 ) -> bool {
-    if !recording.busy() || recording.session_capture() {
+    // Nota launches at any time, SessionTools.cs lines 307 to 321.
+    if !recording.busy() || recording.session_capture() || recording.only_writing_slot_takes() {
         return true;
     }
-    // Keep authorization, count-in, take finalization and non-Session recordings isolated.
+    // Keep authorization, count-in and non-Session recordings isolated.
     let mut takes = recording.slot_indicators().peekable();
     if takes.peek().is_none() || takes.any(|(_, _, pending)| pending) {
         return false;
@@ -103,7 +104,13 @@ impl Desktop {
         match recording_stop(action) {
             Some(RecorderAction::StopSlot { track }) => self.stop_slot_capture(Some(track)),
             Some(RecorderAction::Stop) => self.stop_slot_capture(None),
-            _ => (),
+            _ => match action {
+                SessionAction::LaunchSlot { track, .. } => {
+                    self.recording.supersede_landings(Some(track));
+                }
+                SessionAction::LaunchScene { .. } => self.recording.supersede_landings(None),
+                _ => (),
+            },
         }
     }
 

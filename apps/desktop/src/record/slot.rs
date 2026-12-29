@@ -349,6 +349,38 @@ impl RecordingState {
         self.capturing() || !self.slot_landings.is_empty()
     }
 
+    /// Every slot take has ended and only its file is still being written. The callback follows
+    /// none of them any more, so clips can start and stop as they do without a recording.
+    pub(crate) fn only_writing_slot_takes(&self) -> bool {
+        self.joining_slot.is_none()
+            && self.retry.is_none()
+            && self
+                .joined_slots
+                .iter()
+                .all(|slot| slot.capture().is_none())
+            && match &self.phase {
+                Phase::Finishing(..) => self.active_slot.is_some(),
+                Phase::Idle => !self.joined_slots.is_empty(),
+                _ => false,
+            }
+    }
+
+    /// A launch after a take has ended replaces the clip that the take would start.
+    pub(crate) fn supersede_landings(&mut self, track: Option<TrackId>) {
+        let covers = |other: TrackId| track.is_none_or(|track| track == other);
+        self.slot_landings.retain(|landing| !covers(landing.track));
+        if matches!(self.phase, Phase::Finishing(..))
+            && let Some(active) = &mut self.active_slot
+        {
+            active.suppress_landing |= covers(active.plan.track);
+        }
+        for slot in &mut self.joined_slots {
+            if matches!(slot.phase, JoinPhase::Finishing(..)) {
+                slot.active.suppress_landing |= covers(slot.active.plan.track);
+            }
+        }
+    }
+
     /// Journals on their way into the project, from one track's slot or the whole recording.
     pub(super) fn unsettled_takes(&self, track: Option<TrackId>) -> Vec<PathBuf> {
         if self.retry.is_some() {

@@ -690,10 +690,11 @@ impl Desktop {
                 let action = *action;
                 if recorder::allows_playback(&self.recording, &workspace.session, action) {
                     if self.playback.submit_session(&workspace.session, request)
-                        && !self.recording.busy()
-                        && self.recording.holds_transport()
+                        && (self.recording.only_writing_slot_takes()
+                            || !self.recording.busy() && self.recording.holds_transport())
                     {
-                        // A take may already be saved but still waiting to launch.
+                        // The take has ended. It is being written, or is saved but still
+                        // waiting to launch.
                         self.stop_session_landing(action);
                     }
                 } else if self.mcp.host.allow_recorder
