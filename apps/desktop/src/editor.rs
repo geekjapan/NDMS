@@ -1795,6 +1795,9 @@ impl Editor {
                 );
             }
         }
+        if timeline.is_some() && !previewing {
+            self.paint_ruler_edges(&painter, clips, grid);
+        }
         if strip > 0.0 {
             self.clip_strip(ui, clips, grid);
             clips.paint_references(&body, grid);

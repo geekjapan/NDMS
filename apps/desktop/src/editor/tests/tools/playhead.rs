@@ -8,14 +8,25 @@ impl Roll {
         position: f64,
         events: Vec<Event>,
     ) -> (Option<f64>, Vec<Command>) {
+        let (_, commands) = self.ruler_frame(position, events, Modifiers::NONE);
+        (self.editor.take_seek(), commands)
+    }
+
+    fn ruler_frame(
+        &mut self,
+        position: f64,
+        events: Vec<Event>,
+        modifiers: Modifiers,
+    ) -> (egui::FullOutput, Vec<Command>) {
         self.tick += 1;
         let mut commands = Vec::new();
         let song = Song::read(&self.session, &self.assets);
-        let _ = self.ctx.run(
+        let frame = self.ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
                 time: Some(f64::from(self.tick) / 60.),
                 events,
+                modifiers,
                 ..Default::default()
             },
             |ctx| {
@@ -35,7 +46,7 @@ impl Roll {
                 });
             },
         );
-        (self.editor.take_seek(), commands)
+        (frame, commands)
     }
 }
 
@@ -134,4 +145,186 @@ fn ruler_seeks_in_arrangement_beats_and_shift_keeps_marquee_on_the_line() {
         Some(6.)
     );
     assert_eq!(roll.transport_frame(6., vec![click(ruler, false)]).0, None);
+}
+
+#[test]
+fn ruler_trims_the_active_midi_clip_without_seeking_or_editing_its_notes() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    let selected = roll.editor.selected_notes.clone();
+    let edge = roll.at(4., 64) - vec2(4., PITCH_ROW * 0.5 + TIME_HEADER - 3.);
+    let end = edge - vec2(roll.reference.width() * 0.48, 0.);
+    for cancel in [true, false] {
+        for events in [
+            vec![Event::PointerMoved(edge), click(edge, true)],
+            vec![Event::PointerMoved(end)],
+        ] {
+            let (seek, edits) = roll.transport_frame(1., events);
+            assert!(
+                seek.is_none() && edits.is_empty(),
+                "trimming sought to {seek:?}"
+            );
+        }
+        if cancel {
+            roll.transport_frame(1., vec![press(Key::Escape)]);
+        }
+        let (seek, edits) = roll.transport_frame(1., vec![click(end, false)]);
+        assert!(seek.is_none());
+        assert_eq!(roll.editor.selected_notes, selected);
+        if cancel {
+            assert!(edits.is_empty());
+            assert!(!roll.session.can_undo());
+            continue;
+        }
+        assert!(matches!(
+            edits.as_slice(),
+            [Command::ResizeMidiClip {
+                length_beats: 3.5,
+                ..
+            }]
+        ));
+        roll.apply(&edits);
+        let mut expected = before.clone();
+        expected["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(3.5);
+        assert_eq!(roll.session.document().manifest(), &expected);
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &expected);
+    }
+}
+
+#[test]
+fn ruler_start_handle_tracks_alt_and_preserves_the_source_on_undo() {
+    let mut roll = Roll::new();
+    roll.selection.clip = Some(1);
+    let before = roll.session.document().manifest().clone();
+    let (frame, _) = roll.ruler_frame(5., vec![], Modifiers::NONE);
+    let edge = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.size() == vec2(5., 7.) => Some(r.rect.center()),
+            _ => None,
+        })
+        .expect("left edge");
+    let moved = edge + vec2(roll.reference.width() * 0.29, 0.);
+    roll.transport_frame(5., vec![Event::PointerMoved(edge), click(edge, true)]);
+    let (draft, edits) = roll.ruler_frame(5., vec![Event::PointerMoved(moved)], Modifiers::NONE);
+    assert!(edits.is_empty() && roll.editor.take_seek().is_none());
+    assert!(
+        draft
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "0.3.3"))
+    );
+    let (free, edits) = roll.ruler_frame(5., vec![], Modifiers::ALT);
+    assert!(edits.is_empty());
+    assert!(free.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::Rect(r) if r.rect.size() == vec2(5., 7.) && (r.rect.center().x - moved.x).abs() < 3.
+    )));
+    let (_, edits) = roll.ruler_frame(5., vec![click(moved, false)], Modifiers::ALT);
+    assert!(
+        matches!(edits.as_slice(), [Command::TrimMidiClipStart {start_beat, ..}] if (*start_beat - 4.29).abs() < 1e-5)
+    );
+    roll.apply(&edits);
+    let clip = &roll.session.document().manifest()["tracks"][0]["midiClips"][1];
+    assert!((clip["lengthBeats"].as_f64().unwrap() - 3.71).abs() < 1e-5);
+    assert!((clip["notes"][0]["start"].as_f64().unwrap() - 0.21).abs() < 1e-5);
+    assert_eq!(
+        roll.notes(0)[0],
+        before["tracks"][0]["midiClips"][0]["notes"][0]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn scrolled_track_ruler_discards_a_stale_drag_and_trims_only_the_active_clip() {
+    let mut roll = Roll::new();
+    roll.selection.clip = Some(1);
+    roll.editor.clip_panel.track_mode = true;
+    roll.transport_frame(5., vec![]);
+    roll.editor.zoom = 240.;
+    roll.editor.first = 3.;
+    let (frame, _) = roll.ruler_frame(5., vec![], Modifiers::NONE);
+    let handles = frame
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.size() == vec2(5., 7.) => Some(r.rect.center()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(handles.len(), 1, "only the active clip start is visible");
+    let edge = handles[0];
+    let moved = edge + vec2(60., 0.);
+    for stale in [true, false] {
+        roll.transport_frame(5., vec![Event::PointerMoved(edge)]);
+        roll.transport_frame(5., vec![click(edge, true)]);
+        let (draft, _) = roll.ruler_frame(5., vec![Event::PointerMoved(moved)], Modifiers::NONE);
+        assert!(
+            draft
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "0.3.3")),
+            "no trim preview, stale={stale}"
+        );
+        if stale {
+            roll.session
+                .apply(
+                    roll.session.stamp(),
+                    &[Command::SetNoteVelocity {
+                        note: roll.ids(0)[0],
+                        velocity: 0.65,
+                    }],
+                )
+                .unwrap();
+        }
+        let (seek, edits) = roll.transport_frame(5., vec![click(moved, false)]);
+        assert!(seek.is_none());
+        if stale {
+            assert!(edits.is_empty());
+            roll.undo();
+            continue;
+        }
+        let before = roll.session.document().manifest().clone();
+        roll.apply(&edits);
+        let clips = &roll.session.document().manifest()["tracks"][0]["midiClips"];
+        assert_eq!(clips[0], before["tracks"][0]["midiClips"][0]);
+        assert_eq!(clips[1]["startBeat"], 4.25);
+        assert_eq!(clips[1]["lengthBeats"], 3.75);
+        roll.undo();
+    }
+}
+
+#[test]
+fn ruler_stops_at_the_last_note_and_does_not_snap_a_stationary_click() {
+    let mut roll = Roll::new();
+    let edge = roll.at(4., 64) - vec2(4., PITCH_ROW * 0.5 + TIME_HEADER - 3.);
+    let end = edge - vec2(roll.reference.width() * 2., 0.);
+    roll.transport_frame(1., vec![Event::PointerMoved(edge), click(edge, true)]);
+    roll.transport_frame(1., vec![Event::PointerMoved(end)]);
+    let (_, edits) = roll.transport_frame(1., vec![click(end, false)]);
+    assert!(matches!(
+        edits.as_slice(),
+        [Command::ResizeMidiClip {
+            length_beats: 3.25,
+            ..
+        }]
+    ));
+    roll.apply(&edits);
+    let dir = tempfile::tempdir().unwrap();
+    let saved =
+        ndms_storage::save_as(roll.session.document(), &dir.path().join("trim.nota")).unwrap();
+    roll.session = ProjectSession::new(ProjectDocument::open(saved.root()).unwrap());
+    roll.selection.track = roll.session.track_id(0).unwrap();
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][0]["midiClips"][0]["lengthBeats"],
+        3.25
+    );
+    roll.transport_frame(1., vec![Event::PointerMoved(edge), click(edge, true)]);
+    let (seek, edits) = roll.transport_frame(1., vec![click(edge, false)]);
+    assert!(edits.is_empty() && seek.is_none());
 }
