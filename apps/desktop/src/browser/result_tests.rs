@@ -215,10 +215,10 @@ fn pending_scan_cannot_be_mistaken_for_a_finished_empty_library() {
         .scans
         .push((PathBuf::from("synthetic"), scan));
     let scanning = ui.frame(vec![]);
-    assert!(visible_text(&scanning, "Scanning folders…  0 files").is_some());
-    assert!(visible_text(&scanning, "0 files").is_none());
+    assert!(visible_text(&scanning, "Scanning folders…  1 item").is_some());
+    assert!(visible_text(&scanning, "1 item").is_none());
     ui.app.browser.scans.clear();
-    assert!(visible_text(&ui.frame(vec![]), "0 files").is_some());
+    assert!(visible_text(&ui.frame(vec![]), "1 item").is_some());
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "1",
         "Matching files and folders",
-        "0 files",
+        "1 item",
     );
     assert!(visible_text(&output, "Nota Kits").is_some());
     assert!(node_description(
@@ -339,7 +339,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "3",
         "Matching files and folders",
-        "0 files",
+        "3 items",
     );
     let output = ui.query("Search files and tags", "Loop");
     assert_count(
@@ -347,7 +347,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop",
         "13",
         "Matching files and folders",
-        "12 files",
+        "13 items",
     );
     assert!(visible_text(&output, "Loop 00.wav").is_some());
     let list = visible_text(&output, "Loop 00.wav").unwrap();
@@ -366,7 +366,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop 02",
         "2",
         "Matching files and folders",
-        "1 file",
+        "2 items",
     );
     assert!(visible_text(&output, "Loop 02.wav").is_some());
     assert!(!ui.app.browser.files_have_focus(&ui.ctx));
@@ -741,12 +741,18 @@ fn presets_count_and_filter_saved_rows_in_short_dock() {
     assert_count(
         &output,
         "Search presets",
-        "2",
+        "4",
         "Matching presets",
-        "2 presets",
+        "4 presets",
     );
     let output = ui.query("Search presets", "ＢＲＩＧＨＴ");
-    assert_count(&output, "ＢＲＩＧＨＴ", "1", "Matching presets", "1 preset");
+    assert_count(
+        &output,
+        "ＢＲＩＧＨＴ",
+        "3",
+        "Matching presets",
+        "3 presets",
+    );
     if visible_text(&output, "Bright fixture").is_none() {
         let branch = visible_text(&output, "Audio Effects").expect("visible preset category");
         ui.frame(vec![Event::PointerMoved(branch), scroll(-56.0)]);
@@ -799,9 +805,7 @@ fn f1788_search_known_projects_by_name_and_tempo_without_scanning_siblings() {
         )
         .unwrap();
         if known {
-            ui.app
-                .recent
-                .push(crate::workspace_ui::RecentProject::new(path));
+            ui.app.recent.record(path);
         }
     }
     ui.tab("Projects");
@@ -816,7 +820,7 @@ fn f1788_search_known_projects_by_name_and_tempo_without_scanning_siblings() {
     );
     assert!(visible_text(&output, "Test Two").is_some());
     assert!(visible_text(&output, "Test Three").is_none());
-    ui.app.recent.clear();
+    ui.app.recent = Default::default();
     let output = ui.frame(vec![]);
     assert!(visible_text(&output, "Test Two").is_none());
     assert!(ui.app.browser.preferences.projects_folder.is_none());

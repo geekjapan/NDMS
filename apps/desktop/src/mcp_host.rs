@@ -54,10 +54,11 @@ mod plugins;
 mod presets;
 mod preview;
 mod recorder;
-pub(crate) use recorder::recording_stop;
 mod samples;
 mod scene_capture;
 mod script_tools;
+#[cfg(test)]
+mod transfer;
 
 const SESSION_ACTIONS: &[SessionActionKind] = &[
     SessionActionKind::LaunchScene,
@@ -198,6 +199,9 @@ impl Grants {
             ui.checkbox(
                 &mut self.allow_recorder,
                 "Review recording and scene capture requests",
+            )
+            .on_hover_text(
+                "With playback commands allowed, this includes a stop that ends the current take.",
             );
         }
         if server.has_toolset("plugins")

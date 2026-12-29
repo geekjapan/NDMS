@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Stage, exp_map, note_frequency, phase_wrap, pitch_ratio, poly_blep, rate,
-    steps, velocity, wheel, xorshift32,
+    steps, xorshift32,
 };
 use crate::scope::IDLE_ENVELOPE_PAIR;
 use crate::{InstrumentError, Parameter, Registration, SynthScope, VoiceEngine, decode_params};
@@ -417,7 +417,7 @@ impl VoiceEngine for Monolith {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 pitch, velocity: v, ..
             } if pitch < 128 && v > 0.0 => {
@@ -435,19 +435,21 @@ impl VoiceEngine for Monolith {
                     self.note_off(pitch);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
+                ..
             } => {
                 self.voice.asleep = false;
-                self.mod_wheel = velocity(value);
+                self.mod_wheel = value;
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 let mask = 1 << event.channel.min(15);
-                if value >= 64 {
+                if value >= 0.5 {
                     self.voice.pedal_channels |= mask;
                 } else {
                     self.voice.pedal_channels &= !mask;
@@ -461,7 +463,11 @@ impl VoiceEngine for Monolith {
                     }
                 }
             }
-            MidiEventKind::PitchBend { value } => self.bend = 0.5 + wheel(value) * 0.5,
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.bend = 0.5 + value * 0.5,
             MidiEventKind::AllNotesOff => self.clear_notes(),
             _ => {}
         }

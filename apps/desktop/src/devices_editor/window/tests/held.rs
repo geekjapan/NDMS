@@ -749,7 +749,8 @@ impl Panel {
                             address: self.address,
                             chain,
                             parent,
-                            rack: None,
+                            effect_request: &mut None,
+                            meters: None,
                         },
                         &mut commands,
                         Editors {

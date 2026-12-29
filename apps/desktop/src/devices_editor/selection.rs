@@ -19,6 +19,7 @@ use super::{
     is_plugin, kind, rack_kind, stage_values, track_name,
     transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
 };
+use crate::theme::menu;
 
 #[derive(Default)]
 pub(super) struct ChainSelection {
@@ -245,8 +246,8 @@ impl DeviceEditor {
             return;
         }
         self.track_selection(Some((session.stamp().generation, TrackId::MASTER)));
-        self.refresh(session, Some(TrackId::MASTER));
         self.cancel_instrument_transfer();
+        self.refresh(session, Some(TrackId::MASTER));
         let manifest = session.document().manifest();
         let node = &manifest["master"];
         let chain = Chain {
@@ -293,14 +294,34 @@ impl DeviceEditor {
                                 .collect();
                             move_to_track_menu(ui, chain, &selected, commands);
                         });
+                        if self.is_selected(card.id) && kind(card) == Some(4) && !is_plugin(card) {
+                            let observer = self
+                                .device_meters
+                                .as_ref()
+                                .and_then(|m| m.effect(session, chain.track, card.slot))
+                                .map(|(_, observer)| observer);
+                            if let Some(gain) =
+                                super::effect_panel::master_gain_match(ui, card, observer)
+                            {
+                                self.effect_request = Some(super::EffectTarget {
+                                    stamp: session.stamp(),
+                                    track: chain.track,
+                                    device: card.id,
+                                    slot: card.slot,
+                                    request: super::EffectRequest::MasterUtilityGain(gain),
+                                });
+                            }
+                        }
                         if self.selected == Some(card.id) {
                             self.master_card(ui, card, chain, commands);
                         }
                     });
                 }
             });
-        self.racks
-            .show_confirmation(ui.ctx(), session, TrackId::MASTER, commands);
+        if ui.is_enabled() {
+            self.racks
+                .show_confirmation(ui.ctx(), session, TrackId::MASTER, commands);
+        }
     }
 
     pub(super) fn header_drag(
@@ -778,9 +799,14 @@ impl DeviceEditor {
             .iter()
             .any(|clip| takes_snapshot(chain, &selected, &snapshots, clip));
         if multiple {
-            crate::theme::menu::header(ui, &format!("{} devices selected", selected.len()), "");
+            menu::header(
+                ui,
+                &format!("{} devices selected", selected.len()),
+                None,
+                "",
+            );
         } else {
-            crate::theme::menu::header(ui, &card_name(card), &format!("#{}", card.slot + 1));
+            menu::header(ui, &card_name(card), None, &format!("#{}", card.slot + 1));
             single_device(self, ui);
         }
         if let Some(action) = clipboard::menu(ui, can_copy, can_paste, can_duplicate, false) {
@@ -884,7 +910,7 @@ impl DeviceEditor {
         } else {
             "Remove"
         };
-        if crate::theme::menu::delete(ui, label, !selected.is_empty()) {
+        if menu::delete(ui, menu::Object::Device, label, !selected.is_empty()) {
             self.remove_cards(chain, &selected, commands);
         }
     }

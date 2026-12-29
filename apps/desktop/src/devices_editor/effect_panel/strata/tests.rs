@@ -121,7 +121,7 @@ fn click(pos: Pos2, button: PointerButton) -> Vec<Event> {
 }
 
 #[test]
-fn strata_card_switch_sets_and_clears_tempo_from_the_loop() {
+fn strata_named_loop_controls_survive_undo_redo_and_reload() {
     let ctx = test_context();
     let mut song = session(15);
     let device = song
@@ -153,17 +153,286 @@ fn strata_card_switch_sets_and_clears_tempo_from_the_loop() {
         );
         (view, commands)
     };
-    let (view, commands) = frame(&song, Vec::new());
-    assert!(commands.is_empty());
-    let switch = text_position(&view.shapes, "Set tempo from loop");
-    for expected in [1.0, 0.0] {
+    for (name, index, expected) in [
+        ("Count-in 1 bar", 4, 1.0),
+        ("Set tempo from loop", 5, 1.0),
+        ("Set tempo from loop", 5, 0.0),
+        ("Reverse", 6, 1.0),
+        ("Off", 3, 0.0),
+        ("Bar", 3, 1.0),
+        ("1/4", 3, 2.0),
+    ] {
+        let before = song.document().manifest().clone();
+        let (view, commands) = frame(&song, Vec::new());
+        assert!(commands.is_empty());
+        let switch = text_position(&view.shapes, name);
         let (_, commands) = frame(&song, click(switch, PointerButton::Primary));
+        assert_eq!(commands.len(), 1);
         song.apply(song.stamp(), &commands).unwrap();
-        assert_eq!(
-            song.document().manifest()["tracks"][0]["devices"][0]["params"][5],
-            expected
-        );
+        let after = song.document().manifest().clone();
+        assert_eq!(after["tracks"][0]["devices"][0]["params"][index], expected);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), after);
+        if index == 3 {
+            let opened = super::super::tests::reopen(&song);
+            let node = &opened.document().manifest()["tracks"][0]["devices"][0];
+            assert_eq!(node["params"], after["tracks"][0]["devices"][0]["params"]);
+            check_reverse_loop(node, [1000, 71_999, 23_999][expected as usize]);
+        }
     }
+}
+
+fn check_reverse_loop(node: &serde_json::Value, frames: usize) {
+    let mut effect = Effect::prepare(node, 48_000, 256).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    assert!(effect.device_action(0, 0, 0.0));
+    feed(&mut effect, 72_000, |_| [0.875, -0.875]);
+    feed(&mut effect, 1000, pulse);
+    assert!(effect.device_action(2, 0, 0.0));
+    feed(&mut effect, frames - 1000, |i| pulse(i + 1000));
+    assert!(observer.strata_status().unwrap().queued);
+    let mut output = [[0.0; 2]; 6];
+    effect.process(&mut output, transport_context());
+    assert_eq!(
+        output,
+        std::array::from_fn(|i| pulse((frames - i) % frames))
+    );
+    let (_, samples) = observer.read_strata_layer(0).unwrap();
+    assert_eq!(samples.len(), frames);
+    assert!(
+        samples
+            .into_iter()
+            .enumerate()
+            .all(|(i, sample)| sample == pulse(i))
+    );
+}
+
+fn pulse(i: usize) -> [f32; 2] {
+    let sample = (1 + i % 101) as f32 / 256.0;
+    [sample, -sample]
+}
+
+fn transport_context() -> ndms_effects::ProcessContext<'static> {
+    ndms_effects::ProcessContext {
+        start_frame: 0,
+        beat: 0.0,
+        bpm: 120.0,
+        playing: true,
+        beats_per_bar: 3.0,
+        sidechain: None,
+    }
+}
+
+fn feed(effect: &mut Effect, frames: usize, signal: impl Fn(usize) -> [f32; 2]) {
+    let mut block = [[0.0; 2]; 256];
+    for start in (0..frames).step_by(block.len()) {
+        let n = (frames - start).min(block.len());
+        for (i, frame) in block[..n].iter_mut().enumerate() {
+            *frame = signal(start + i);
+        }
+        effect.process(&mut block[..n], transport_context());
+    }
+}
+
+#[test]
+fn small_strata_counts_in_cancels_and_shows_the_queued_transport() {
+    use crate::devices_editor::{
+        effect_panel::tests::frame_with_request, tests::find_text_position,
+    };
+
+    let ctx = test_context();
+    let mut song = session(15);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[4, 7].map(|index| Command::SetDeviceParameter {
+            device,
+            index,
+            value: 1.0,
+        }),
+    )
+    .unwrap();
+    let mut effect = Effect::prepare(
+        &song.document().manifest()["tracks"][0]["devices"][0],
+        48_000,
+        256,
+    )
+    .unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let draw = |events| frame_with_request(&ctx, &song, events, 146.0, Some((48_000.0, &observer)));
+    let press = |effect: &mut Effect, name| {
+        let pos = text_position(&draw(vec![]).0.shapes, name);
+        let (_, changes, request) = draw(click(pos, PointerButton::Primary));
+        assert!(changes.is_empty());
+        let Some(Request::DeviceAction(action)) = request else {
+            panic!("missing {name}")
+        };
+        assert!(effect.device_action(action.id, action.index, action.value));
+    };
+    text_position(&draw(vec![]).0.shapes, "Overdub\nafter a count-in");
+    press(&mut effect, "Record\nafter a count-in");
+    feed(&mut effect, 24_000, pulse);
+    let count = draw(vec![]).0;
+    text_position(&count.shapes, "−2");
+    text_position(&count.shapes, "Count-in");
+    assert!(find_text_position(&count.shapes, "Layer 1").is_none());
+    let disabled = text_position(&count.shapes, "Play");
+    assert!(draw(click(disabled, PointerButton::Primary)).2.is_none());
+    press(&mut effect, "Stop\ncancel count-in");
+    feed(&mut effect, 1, pulse);
+    assert_eq!(observer.strata_status().unwrap().layers, 0);
+    press(&mut effect, "Record\nafter a count-in");
+    feed(&mut effect, 72_000, |_| [0.0; 2]);
+    feed(&mut effect, 1_000, pulse);
+    text_position(&draw(vec![]).0.shapes, "Overdub\nclose, add layer 2");
+    press(&mut effect, "Play\nclose, then play");
+    feed(&mut effect, 256, pulse);
+    text_position(&draw(vec![]).0.shapes, "Play\nwaiting");
+    feed(&mut effect, 72_000 - 1_256 + 24_000, pulse);
+    let playing = draw(vec![]).0;
+    for text in ["1.2", "Record\nlayer 2 · loop top", "Play\nall layers"] {
+        text_position(&playing.shapes, text);
+    }
+    text_position(&playing.shapes, "Stop\nat the next bar");
+    press(&mut effect, "Overdub\nlayer 2 · next bar");
+    feed(&mut effect, 48_000, pulse);
+    let status = observer.strata_status().unwrap();
+    assert!(status.recording);
+    assert_eq!(status.layers, 2);
+    text_position(&draw(vec![]).0.shapes, "Overdub\nrecording");
+    for (quantize, stop) in [(0.0, "Stop\nnow"), (2.0, "Stop\nat the next beat")] {
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 3,
+                value: quantize,
+            }],
+        )
+        .unwrap();
+        let live = Some((48_000.0, &observer));
+        let (card, _, _) = frame_with_request(&ctx, &song, vec![], 146.0, live);
+        text_position(&card.shapes, stop);
+    }
+}
+
+#[test]
+fn maximum_length_strata_take_and_overdub_reopen_with_the_same_reversed_mix() {
+    use ndms_engine::{BuiltinDeviceAction, BuiltinDeviceOutcome, EffectId, NodeId, Renderer};
+
+    const FRAMES: usize = 48_000 * 16 - 1;
+    let mut song = session(15);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[(0, 50.), (2, 2.), (3, 0.), (4, 1.), (6, 1.), (7, 1.)].map(|(index, value)| {
+            Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            }
+        }),
+    )
+    .unwrap();
+    let mut effect = Effect::prepare(
+        &song.document().manifest()["tracks"][0]["devices"][0],
+        48_000,
+        256,
+    )
+    .unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let mut capture = |song: &mut ProjectSession, action| {
+        assert!(effect.device_action(action, 0, 0.0));
+        if action == 0 {
+            feed(&mut effect, 72_000, |_| [0.875, -0.875]);
+            feed(&mut effect, FRAMES, pulse);
+        } else {
+            feed(&mut effect, FRAMES, |_| [-0.25, 0.125]);
+        }
+        assert!(!observer.strata_status().unwrap().recording);
+        let bytes = observer
+            .read_strata_loop(ndms_project::MAX_STATE_BYTES)
+            .unwrap();
+        let edit = song
+            .command_snapshot()
+            .preview_strata_capture(device, Some(&bytes), None)
+            .unwrap();
+        song.commit_preview(edit).unwrap();
+        bytes
+    };
+    let first = capture(&mut song, 0);
+    let both = capture(&mut song, 1);
+    assert_eq!(both.len(), 12_288_028);
+    song.undo(song.stamp()).unwrap();
+    assert!(song.strata_state(device).unwrap().unwrap() == first);
+    song.redo(song.stamp()).unwrap();
+    assert!(song.strata_state(device).unwrap().unwrap() == both);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    drop(song);
+    drop(effect);
+    let opened = ProjectSession::new(ndms_project::ProjectDocument::open(&path).unwrap());
+    let id = opened
+        .device_id(opened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let bytes = opened.strata_state(id).unwrap().unwrap();
+    assert!(bytes == both);
+    let info =
+        ndms_session::StrataStateInfo::read(&mut bytes.as_slice(), bytes.len() as u64).unwrap();
+    assert_eq!((info.frames, info.bars, info.layers.len()), (FRAMES, 11, 2));
+    let ctx = test_context();
+    let (saved, _) = super::super::tests::frame(&ctx, &opened, vec![]);
+    text_position(&saved.shapes, "of 11 bars");
+    let mut renderer = Renderer::prepare(opened.document(), 48_000).unwrap();
+    renderer.enable_effect_observation();
+    let effect = EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    };
+    let observer = renderer.effect_observer(effect).unwrap();
+    let draw = |events| {
+        super::super::tests::frame_with_request(
+            &ctx,
+            &opened,
+            events,
+            260.0,
+            Some((48_000.0, observer)),
+        )
+    };
+    let stopped = draw(vec![]).0;
+    for text in ["Overdub\nlayer 3 · now", "Stop\nstopped"] {
+        text_position(&stopped.shapes, text);
+    }
+    let play = text_position(&stopped.shapes, "Play\nfrom the top");
+    let Some(Request::DeviceAction(action)) = draw(click(play, PointerButton::Primary)).2 else {
+        panic!("Play should resume the saved take")
+    };
+    assert_eq!(
+        renderer.run_builtin_device_action(BuiltinDeviceAction::Audio {
+            effect,
+            kind: 15,
+            action
+        }),
+        BuiltinDeviceOutcome::Applied
+    );
+    let mut output = vec![[0.0; 2]; FRAMES];
+    let mut tap = vec![[0.0; 2]; FRAMES];
+    renderer
+        .process_track_tap(&mut output, 0, &mut tap)
+        .unwrap();
+    for (i, frame) in tap.into_iter().enumerate() {
+        let [l, r] = pulse((FRAMES * 2 - 2 * i) % FRAMES);
+        assert_eq!(frame, [0.5 * l - 0.25, 0.5 * r + 0.125], "frame {i}");
+    }
+    assert!(output.iter().any(|s| s[0].abs() > 0.05));
 }
 
 #[test]
@@ -231,6 +500,27 @@ fn stratas_live_muted_layer_paints_its_wave_and_exports_original_stereo() {
         PointerButton::Primary,
     );
     assert!(run(&song, select).1.is_none());
+
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceBypass {
+            device: id,
+            bypassed: true,
+        }],
+    )
+    .unwrap();
+    let (bypassed, _) = run(&song, vec![]);
+    for (name, action) in [("Play", None), ("Undo layer", None), ("Clear", Some(5))] {
+        let press = click(
+            text_position(&bypassed.shapes, name),
+            PointerButton::Primary,
+        );
+        let id = run(&song, press).1.map(|request| match request {
+            Request::DeviceAction(action) => action.id,
+            _ => panic!("unexpected request for {name}"),
+        });
+        assert_eq!(id, action, "{name}");
+    }
 }
 
 #[test]
@@ -305,6 +595,14 @@ fn loop_export_uses_closed_snapshot_and_settings_at_selection() {
 #[test]
 fn saved_layer_previews_and_queues_without_live_audio() {
     let ctx = test_context();
+    let empty = session(15);
+    let (card, _) = frame(&ctx, &empty, vec![], None, &[]);
+    text_position(&card.shapes, "Start playback with Strata enabled");
+    let record = click(
+        text_position(&card.shapes, "Record"),
+        PointerButton::Primary,
+    );
+    assert!(frame(&ctx, &empty, record, None, &[]).1.is_none());
     let (doc, reference) = ndms_project::ProjectDocument::new()
         .with_plugin_state(&state_bytes())
         .unwrap();
@@ -328,6 +626,8 @@ fn saved_layer_previews_and_queues_without_live_audio() {
         std::thread::sleep(std::time::Duration::from_millis(1));
         latest = frame(&ctx, &song, vec![], None, &[]).0;
     };
+    text_position(&latest.shapes, "1.1");
+    text_position(&latest.shapes, "of 1 bar");
     let right_click = click(position, PointerButton::Secondary);
     assert!(frame(&ctx, &song, right_click, None, &[]).1.is_none());
     let (menu, _) = frame(&ctx, &song, vec![], None, &[]);
@@ -358,6 +658,32 @@ fn saved_layer_previews_and_queues_without_live_audio() {
     let audio = prepare().unwrap();
     assert_eq!(audio.sample_rate, decoded.sample_rate);
     assert_eq!(audio.frames, decoded.frames);
+}
+
+#[test]
+fn rack_strata_points_to_the_track_for_loop_recording() {
+    let ctx = test_context();
+    let song = session(15);
+    for view in [0.0, 1.0] {
+        let value = serde_json::json!({"builtinKind": 15, "params": [100, 0, 1, 1, 0, 0, 0, view]});
+        let stage = DeviceKind::Audio;
+        let params = parameters(stage, &value, None).unwrap();
+        let card = Card {
+            id: serde_json::from_value(serde_json::json!(0)).unwrap(),
+            stage,
+            slot: 0,
+            value: &value,
+        };
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::super::show(ui, card, &song, &params, &mut vec![], None, None);
+            });
+        });
+        text_position(
+            &output.shapes,
+            "Loop recording needs Strata on the track, outside a rack",
+        );
+    }
 }
 
 #[test]

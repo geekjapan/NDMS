@@ -344,6 +344,7 @@ impl Lanes {
         };
         let automation = AutomationLane {
             target: target_id,
+            device_lane: None,
             range: value_range,
             current: current.clamp(value_range[0], value_range[1]),
             levels,

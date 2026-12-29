@@ -7,12 +7,16 @@ use ndms_effects::STRATA_LAYER_GAIN;
 use ndms_media::Audio;
 use ndms_session::Stamp;
 
-use super::Panel;
+use super::{
+    Panel,
+    compact::{Controls, Scale},
+};
 use crate::theme::{AMBER, DANGER, GRID, LINE, MUTED, WELL};
 
 mod saved;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 const LAYERS: usize = 8;
 const BINS: usize = 96;
@@ -56,6 +60,15 @@ struct View<'a> {
     shade: u8,
 }
 
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    transport::show(ui, panel, true);
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 0, ("Feedback %", "%"), Scale::Native, 0);
+        controls.number(ui, panel, 1, ("Input dB", "db"), Scale::Native, 1);
+        controls.number(ui, panel, 2, ("Speed ×", "×"), Scale::Native, 2);
+    });
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let status = ui.id().with(("strata-export-failure", panel.card.id));
     ui.push_id(panel.card.id, |ui| layers(ui, panel, status));
@@ -63,50 +76,6 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         && stamp == panel.stamp
     {
         ui.colored_label(DANGER, message);
-    }
-}
-
-fn transport(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], count: usize) {
-    let counting = scope[30] > 0.0;
-    let mode = scope[0] as u32;
-    let full = count == LAYERS;
-    if counting {
-        ui.label(format!("Count-in · {:.0}", scope[30]));
-    } else if mode == 1 {
-        ui.colored_label(DANGER, "Recording first loop");
-    } else if count > 0 {
-        let bars = scope[1].max(1.0);
-        let position = scope[2].clamp(0.0, 1.0);
-        ui.label(format!(
-            "Bar {:.0}/{:.0} · {:.1} BPM",
-            (position * bars).floor().min(bars - 1.0) + 1.0,
-            bars,
-            scope[31]
-        ));
-        ui.add(egui::ProgressBar::new(position).desired_height(4.0));
-    }
-    let enabled = if counting {
-        [false, false, false, true]
-    } else if count == 0 {
-        [true, true, false, false]
-    } else {
-        [!full && mode != 3, !full && mode != 3, mode != 2, mode != 4]
-    };
-    ui.horizontal_wrapped(|ui| {
-        for (id, label) in ["Record", "Overdub", "Play", "Stop", "Undo layer", "Clear"]
-            .iter()
-            .enumerate()
-        {
-            let active = [1, 3, 2, 4].get(id) == Some(&mode);
-            let ready = enabled.get(id).copied().unwrap_or(count > 0);
-            let response = ui.add_enabled(ready, Button::new(*label).selected(active));
-            if response.clicked() {
-                panel.device_action(id as u32, 0, 0.0);
-            }
-        }
-    });
-    if let Some(command) = ["Record", "Overdub", "Play", "Stop"].get(scope[33] as i32 as usize) {
-        ui.weak(format!("Queued · {command}"));
     }
 }
 
@@ -170,6 +139,7 @@ fn controls(
 
 fn layers(ui: &mut Ui, panel: &mut Panel<'_>, status: egui::Id) {
     if panel.observer.is_none() {
+        transport::show(ui, panel, false);
         let Some(reference) = panel.card.value["state"].as_str() else {
             ui.weak("No recorded layers");
             return;
@@ -217,7 +187,7 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, status: egui::Id) {
         return;
     };
     let count = (scope[3] as usize).min(LAYERS);
-    transport(ui, panel, scope, count);
+    transport::show(ui, panel, false);
     if count == 0 {
         ui.weak("No recorded layers");
         return;

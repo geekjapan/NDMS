@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use ndms_session::{
     Command, ProjectSession, SessionError, SessionScenePatch, SessionSlotPatch,
-    SessionTimeSignature, Stamp, TrackId,
+    SessionTimeSignature, Stamp, TrackId, session_scenes,
 };
-use ndms_transport::MeterMap;
 use serde_json::{Value, json};
 
 use super::{clip_at, index, items, number, parse_notes, session_error, track_at};
@@ -143,13 +142,6 @@ pub(crate) fn snapshot(
             "followNextAfterBeats":(scene["follow"]==true).then(|| number(&scene["followBeats"],32.0))})
     }).collect::<Vec<_>>();
     let tracks = items(&manifest["tracks"]);
-    let meter = MeterMap::from_manifest(manifest).map_err(|_| "Project meter is invalid")?;
-    let bar_beats = f64::from(
-        meter
-            .at_bar(meter.bar_at_beat(runtime.position_beats))
-            .marker
-            .numerator,
-    );
     let mut playing = Vec::new();
     let mut runtime_slots = BTreeMap::new();
     for entry in &runtime.active_slots {
@@ -219,7 +211,10 @@ pub(crate) fn snapshot(
             let beats = take["beats"].as_u64().unwrap_or(0);
             let (mode, resolved) = match take["mode"].as_u64() {
                 Some(1) => ("open", 0.0),
-                Some(2) => ("fixed", bars as f64 * bar_beats + beats as f64),
+                Some(2) => (
+                    "fixed",
+                    session_scenes::fixed_take_beats(manifest, bars as f64, beats as f64),
+                ),
                 _ => continue,
             };
             prepared.push(json!({"trackId":id,"scene":scene,"mode":mode,"bars":bars,"beats":beats,"resolvedBeats":resolved}));

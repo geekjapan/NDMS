@@ -1007,28 +1007,8 @@ fn event_key(event: MidiEvent) -> (u32, u8) {
 
 fn priority(kind: MidiEventKind) -> u8 {
     match kind {
-        MidiEventKind::AllNotesOff => 0,
-        MidiEventKind::NoteOn { note_id, .. } | MidiEventKind::NoteOff { note_id, .. }
-            if note_id & (1 << 63) != 0 =>
-        {
-            5
-        }
-        MidiEventKind::NoteOff { .. }
-        | MidiEventKind::ArticulationAction(ndms_midi::ArticulationAction::KeyOff { .. }) => 1,
-        MidiEventKind::ControlChange {
-            controller: 64..=69,
-            value: 0,
-        } => 2,
-        MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
-        MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
-        MidiEventKind::ControlChange { .. }
-        | MidiEventKind::AddressedPedal { .. }
-        | MidiEventKind::ProgramChange { .. }
-        | MidiEventKind::PitchBend { .. }
-        | MidiEventKind::ChannelPressure { .. }
-        | MidiEventKind::PolyPressure { .. } => 4,
-        MidiEventKind::NoteOn { .. } => 6,
-        MidiEventKind::Expression { .. } => 7,
+        MidiEventKind::NoteOff { note_id, .. } if note_id & (1 << 63) != 0 => 5,
+        _ => kind.order_priority(),
     }
 }
 

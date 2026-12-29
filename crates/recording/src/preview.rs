@@ -225,6 +225,10 @@ impl TakePreview {
                 true
             }
             MidiEventKind::AllNotesOff
+            | MidiEventKind::Controller {
+                controller: 120 | 123,
+                ..
+            }
             | MidiEventKind::ControlChange {
                 controller: 120 | 123,
                 ..

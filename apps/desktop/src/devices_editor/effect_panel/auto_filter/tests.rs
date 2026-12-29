@@ -212,6 +212,7 @@ fn synthesized_effects_supply_live_graph_markers_and_readouts() {
             click(&ctx, &song, &loud, "Envelope");
             let envelope = observed_frame(&ctx, &song, 185.0, rate, &observer);
             assert!(text_matches(&envelope.shapes, |text| text.contains("1 onsets")).is_some());
+            editor::text_position(&envelope.shapes, "1 event · −24 dBFS");
             click(&ctx, &song, &envelope, "LFO");
         }
         let shown = observed_frame(&ctx, &song, 185.0, rate, &observer);

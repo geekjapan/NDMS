@@ -164,3 +164,30 @@ fn f1898_docked_timeline_roll_and_mixer_paint_no_stock_colour_in_studio_light() 
     check(&mut ui, "time ruler");
     assert_eq!(stock, BTreeSet::new());
 }
+
+#[test]
+fn f1898_remote_window_paints_no_stock_colour_in_studio_light() {
+    let mut ui = DesktopWindows::new();
+    apply_appearance(
+        &ui.ctx,
+        false,
+        Appearance {
+            color_mode: ColorMode::Light,
+            ..Default::default()
+        },
+    );
+    ui.app.dispatch(Action::OpenRemote, &ui.ctx);
+    ui.idle(ROOT);
+    ui.click(ROOT, "Private network · unencrypted HTTP");
+    ui.idle(ROOT);
+    let mut stock = stock_paint(&ui.root);
+    ui.click(ROOT, "Start on this computer");
+    ui.click(ROOT, "New pairing code");
+    ui.idle(ROOT);
+    let listening = ui.root.shapes.iter().any(
+        |entry| matches!(&entry.shape, Shape::Text(text) if text.galley.text().starts_with("Listening")),
+    );
+    assert!(listening);
+    stock.extend(stock_paint(&ui.root));
+    assert_eq!(stock, BTreeSet::new());
+}

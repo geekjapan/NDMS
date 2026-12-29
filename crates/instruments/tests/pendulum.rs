@@ -210,3 +210,105 @@ fn pendulum_observer_follows_reverse_and_stopped_rate_without_allocating() {
         assert_eq!(&stopped.held[..stopped.held_count], &[60, 67]);
     });
 }
+
+#[test]
+fn f2204_pendulum_scope_appends_cycle_and_strike_ages_without_moving_existing_fields() {
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+
+    let mut synth = prepare(8, DEFAULT, 39, RATE).unwrap();
+    let observer = synth.observe_synth_scope().unwrap();
+    synth.set_transport(0., 12_000., true);
+    synth.set_automated_parameter(1, 0.25);
+    synth.set_automated_parameter(6, 0.);
+    let mut frames = [[0.; 2]; 4800];
+    let mut data = [0.; PENDULUM_SCOPE_VALUES];
+    no_allocations(|| {
+        synth.process(&mut frames, &[note(0, 61, 97)]);
+        let count = observer.read(&mut data);
+        assert_eq!(count, PENDULUM_SCOPE_VALUES);
+        let full = PendulumSnapshot::read(&data).unwrap();
+        assert_eq!(full.swing_seconds, 0.5);
+        assert_eq!(full.since_note[0], 4799. / 48000.);
+        let mut legacy = [0.; 145];
+        assert_eq!(observer.read(&mut legacy), 145);
+        assert_eq!(legacy, data[..145]);
+        let old = PendulumSnapshot::read(&legacy).unwrap();
+        assert_eq!(old.beat, full.beat);
+        assert_eq!(old.held[0], 61);
+        assert_eq!(old.last_pitch, Some(61));
+        assert_eq!(old.balls[0].phase, full.balls[0].phase);
+        assert_eq!(old.levels, full.levels);
+        assert_eq!(old.generated_at(0.), Some(61));
+        assert!(old.since_note[0] > 0.16);
+        synth.set_automated_parameter(1, 0.5);
+        synth.process(&mut frames, &[]);
+        observer.read(&mut data);
+        let stopped = PendulumSnapshot::read(&data).unwrap();
+        assert_eq!(stopped.swing_seconds, 0.);
+        assert_eq!(stopped.since_note[0], 9599. / 48000.);
+    });
+}
+
+#[test]
+fn f2204_quantized_notes_stay_in_the_sixteenth_that_fires_them() {
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+    const SPB: f64 = 20_000.;
+    for start in [2.5, 7.25, 16., 100.] {
+        let mut synth = prepare(8, DEFAULT, 39, RATE).unwrap();
+        let observer = synth.observe_synth_scope().unwrap();
+        synth.set_automated_parameter(6, 0.5);
+        let mut frames = [[0.; 2]; 512];
+        let mut scope = [0.; PENDULUM_SCOPE_VALUES];
+        let mut fired = 0;
+        for block in 0..1500 {
+            let beat = start + f64::from(block * 512) / SPB;
+            synth.set_transport(beat, SPB, true);
+            let chord = [note(0, 60, 97), note(0, 67, 97)];
+            synth.process(&mut frames, if block == 0 { &chord } else { &[] });
+            observer.read(&mut scope);
+            let snapshot = PendulumSnapshot::read(&scope).unwrap();
+            // The last ball on a grid line owns its cell.
+            let since = |i: usize| (snapshot.since_note[i] * RATE as f32).round() as usize;
+            let latest = (0..snapshot.ball_count).min_by_key(|&i| (since(i), usize::MAX - i));
+            let ball = latest.unwrap();
+            if since(ball) < 512 {
+                let line = (beat + (512 - since(ball)) as f64 / SPB) * 4.;
+                assert!((line - line.round()).abs() < 1e-3);
+                assert_eq!(
+                    snapshot.generated_at(line.round() / 4.),
+                    snapshot.balls[ball].pitch,
+                    "start {start}, sixteenth {line}"
+                );
+                fired += 1;
+            }
+        }
+        assert!(fired > 30, "{fired}");
+    }
+}
+
+#[test]
+fn f2204_balls_drop_a_released_degree_until_the_grid_plays_them_again() {
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+    let mut synth = prepare(8, DEFAULT, 39, RATE).unwrap();
+    let observer = synth.observe_synth_scope().unwrap();
+    for (index, value) in [(1, 0.5), (5, 0.), (6, 0.5)] {
+        synth.set_automated_parameter(index, value);
+    }
+    synth.set_transport(0., 48_000., true);
+    let pitches = || {
+        let mut scope = [0.; PENDULUM_SCOPE_VALUES];
+        observer.read(&mut scope);
+        PendulumSnapshot::read(&scope)
+            .unwrap()
+            .balls
+            .map(|ball| ball.pitch)
+    };
+    let mut frames = vec![[0.; 2]; 12_000];
+    synth.process(&mut frames, &[note(0, 60, 97), note(0, 67, 97)]);
+    let [low, high] = [Some(60), Some(67)];
+    assert_eq!(pitches()[..4], [low, low, high, high]);
+    synth.process(&mut frames[..100], &[note(0, 67, 0)]);
+    assert_eq!(pitches()[..4], [low, low, None, None]);
+    synth.process(&mut frames, &[]);
+    assert_eq!(pitches()[..4], [low; 4]);
+}

@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Stroke, Ui};
 use ndms_engine::RackControl;
+use ndms_plugins::PluginId;
 use ndms_racks::{MacroMapping, RackKind, RackState};
 use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
@@ -14,12 +15,57 @@ use crate::devices_editor::Audition;
 use crate::{mixer, theme};
 
 const MAPPING_LIMIT: usize = 8192;
+const LOAD_HOSTED: &str = "Allow and load the plug-in to map its parameters.";
 
 pub(super) struct Macros {
     names: [String; 8],
     values: [f32; 8],
     mappings: Vec<MacroMapping>,
     targets: Vec<Target>,
+    hosted: Vec<Hosted>,
+}
+
+/// An external plug-in. Only its loaded worker knows its parameters.
+struct Hosted {
+    chain: usize,
+    slot: Option<usize>,
+    plugin: PluginId,
+    chain_name: String,
+}
+
+impl Hosted {
+    fn targets(&self, edit: &RackEditor<'_>) -> Option<Vec<Target>> {
+        let Self { chain, slot, .. } = *self;
+        let (name, parameters) = edit.hosted_parameters(chain, slot, self.plugin)?;
+        let title = match slot {
+            Some(slot) => format!("{} • {name} {}", self.chain_name, slot + 1),
+            None => format!("{} • {name}", self.chain_name),
+        };
+        Some(
+            parameters
+                .iter()
+                .enumerate()
+                .filter(|(_, info)| info.min.is_finite() && info.max.is_finite())
+                .map(|(parameter, info)| Target {
+                    label: format!("{title} • {}", info.name),
+                    address: (chain as i32, self.device(), parameter as i32),
+                    edit: RackMappingTarget::Hosted {
+                        chain,
+                        slot,
+                        plugin_id: self.plugin,
+                        parameter,
+                        parameter_count: parameters.len(),
+                    },
+                    min: info.min,
+                    max: info.max,
+                })
+                .collect(),
+        )
+    }
+
+    fn device(&self) -> i32 {
+        self.slot.map_or(-1, |slot| slot as i32)
+    }
 }
 
 struct Target {
@@ -75,6 +121,10 @@ impl RackControls {
             }
             return;
         }
+        if child.plugin.is_some() {
+            self.macros.map_hosted(ui, chain, address, edit);
+            return;
+        }
         let Ok(params) = &child.parameters else {
             ui.label(theme::secondary("No available controls."));
             return;
@@ -104,7 +154,7 @@ impl RackControls {
             {
                 available = true;
                 self.macros
-                    .pick_control(ui, edit, target, param.value() as f32, |ui| {
+                    .pick_control(ui, edit, target, Some(param.value() as f32), |ui| {
                         parameter_groups(ui, std::slice::from_ref(param), None, None, |_, _| {});
                     });
             }
@@ -126,6 +176,7 @@ impl Macros {
 
     pub(super) fn from_state(rack: &RackState, chains: &[ChainDetails]) -> Self {
         let mut targets = Vec::new();
+        let mut hosted = Vec::new();
         if matches!(rack.kind, RackKind::Audio | RackKind::Midi) {
             targets.push(Target {
                 label: "Rack selector".into(),
@@ -168,6 +219,23 @@ impl Macros {
                         max,
                     });
                 }
+            }
+
+            if rack.kind != RackKind::Midi {
+                let effects = row.effects.iter().enumerate();
+                hosted.extend(
+                    std::iter::once((None, &row.instrument))
+                        .chain(effects.map(|(slot, child)| (Some(slot), child)))
+                        .filter(|(_, child)| child.is_hosted_effect())
+                        .filter_map(|(slot, child)| {
+                            Some(Hosted {
+                                chain,
+                                slot,
+                                plugin: child.plugin_id.parse().ok()?,
+                                chain_name: label.clone(),
+                            })
+                        }),
+                );
             }
 
             let instrument = &row.instrument;
@@ -297,6 +365,7 @@ impl Macros {
             values: rack.macro_values,
             mappings: rack.mappings.clone(),
             targets,
+            hosted,
         }
     }
 
@@ -465,7 +534,7 @@ impl Macros {
             .find(|target| target.edit == destination)
         {
             let unheard = Audition::silent(edit.session);
-            self.pick_control(ui, edit, target, current, |ui| {
+            self.pick_control(ui, edit, target, Some(current), |ui| {
                 scalar(
                     ui,
                     label,
@@ -512,12 +581,47 @@ impl Macros {
         }
     }
 
+    fn map_hosted(
+        &self,
+        ui: &mut Ui,
+        chain: usize,
+        address: ChildAddress,
+        edit: &mut RackEditor<'_>,
+    ) {
+        let slot = (address.kind == DeviceKind::Audio).then_some(address.slot);
+        let targets = self
+            .hosted
+            .iter()
+            .find(|hosted| (hosted.chain, hosted.slot) == (chain, slot))
+            .and_then(|hosted| hosted.targets(edit));
+        let Some(targets) = targets else {
+            ui.label(theme::secondary("No available controls."))
+                .on_hover_text(LOAD_HOSTED);
+            return;
+        };
+        let height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical()
+            .id_salt("hosted-targets")
+            .max_height(230.0)
+            .show_rows(ui, height, targets.len(), |ui, rows| {
+                for target in &targets[rows] {
+                    self.pick_control(ui, edit, target, None, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), height],
+                            egui::Label::new(&target.label).truncate(),
+                        );
+                    });
+                }
+            });
+    }
+
+    /// Without a current value, the mapping covers the whole parameter range.
     fn pick_control(
         &self,
         ui: &mut Ui,
         edit: &mut RackEditor<'_>,
         target: &Target,
-        current: f32,
+        current: Option<f32>,
         draw: impl FnOnce(&mut Ui),
     ) {
         let Some(index) = edit.mapping else { return };
@@ -573,13 +677,13 @@ impl Macros {
                 edit.remove(target.label.clone(), RackEdit::RemoveMapping { index });
             } else {
                 let radius = 0.3 * (target.max - target.min);
-                self.assign(
-                    index,
-                    target,
-                    (current - radius).max(target.min),
-                    (current + radius).min(target.max),
-                    edit,
-                );
+                let (min, max) = current.map_or((target.min, target.max), |current| {
+                    (
+                        (current - radius).max(target.min),
+                        (current + radius).min(target.max),
+                    )
+                });
+                self.assign(index, target, min, max, edit);
             }
         }
     }
@@ -608,7 +712,12 @@ impl Macros {
         if self.mappings.len() >= MAPPING_LIMIT {
             return;
         }
-        ui.menu_button("Map macro", |ui| {
+        // A click in the filter must leave the menu open.
+        let menu = egui::containers::menu::MenuButton::new("Map macro").config(
+            egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        );
+        menu.ui(ui, |ui| {
             let key = ui.id().with("target-filter");
             let mut search = ui
                 .data(|data| data.get_temp::<String>(key))
@@ -617,9 +726,18 @@ impl Macros {
             ui.text_edit_singleline(&mut search).labelled_by(heading.id);
             let filter = search.to_lowercase();
             ui.data_mut(|data| data.insert_temp(key, search));
+            let loaded: Vec<_> = self
+                .hosted
+                .iter()
+                .map(|hosted| hosted.targets(edit))
+                .collect();
+            if loaded.iter().any(Option::is_none) {
+                ui.label(theme::secondary(LOAD_HOSTED));
+            }
             let choices: Vec<_> = self
                 .targets
                 .iter()
+                .chain(loaded.iter().flatten().flatten())
                 .filter(|target| target.label.to_lowercase().contains(&filter))
                 .collect();
             let row_height = ui.spacing().interact_size.y;
@@ -645,7 +763,16 @@ impl Macros {
         position: Option<f32>,
     ) {
         let address = (mapping.chain, mapping.device, mapping.parameter);
-        let target = self.targets.iter().find(|target| target.address == address);
+        let hosted = self
+            .hosted
+            .iter()
+            .find(|hosted| (hosted.chain as i32, hosted.device()) == (address.0, address.1));
+        let loaded = hosted.and_then(|hosted| hosted.targets(edit));
+        let target = self
+            .targets
+            .iter()
+            .chain(loaded.iter().flatten())
+            .find(|target| target.address == address);
         let title = target
             .map(|target| target.label.clone())
             .unwrap_or_else(|| {
@@ -707,15 +834,13 @@ impl Macros {
                     for (name, value) in
                         [("Mapping minimum", &mut min), ("Mapping maximum", &mut max)]
                     {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::secondary(name));
-                            let bounds = f64::from(target.min)..=f64::from(target.max);
-                            if let Some(changed) = mixer::number(ui, *value, bounds, 0.01, 3, name)
-                            {
-                                *value = changed;
-                                range_changed = true;
-                            }
-                        });
+                        // Side by side, a signed value is too wide inside a nested rack.
+                        ui.label(theme::secondary(name));
+                        let bounds = f64::from(target.min)..=f64::from(target.max);
+                        if let Some(changed) = mixer::number(ui, *value, bounds, 0.01, 3, name) {
+                            *value = changed;
+                            range_changed = true;
+                        }
                     }
                     let curve = mapping_curve(ui, "Mapping curve", mapping.curve);
                     if range_changed || curve.is_some() {
@@ -726,6 +851,8 @@ impl Macros {
                             curve,
                         });
                     }
+                } else if hosted.is_some() {
+                    ui.label(theme::secondary(LOAD_HOSTED));
                 } else {
                     ui.label(theme::secondary("Saved target is read-only."));
                 }

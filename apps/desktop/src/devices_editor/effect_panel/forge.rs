@@ -7,7 +7,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 use ndms_effects::{Effect, ProcessContext};
 
-use super::{Panel, oversampling, tabs};
+use super::Panel;
+use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
 const AMOUNT: usize = 0;
@@ -16,6 +17,12 @@ const LFO_DRIVE: usize = 7;
 const STAGE_TYPE: usize = 11;
 const STAGE_ON: usize = 15;
 const STAGE_STRIDE: usize = 5;
+const MODELS: [&str; 6] = ["Tube", "Diode", "Tape", "Fuzz", "Digital", "Fold"];
+const RATES: [&str; 4] = ["Off", "2×", "4×", "8×"];
+const ROUTES: [&str; 4] = ["Serial", "Parallel", "M/S", "Multiband"];
+const TRIM: Scale = Scale::Linear(24., -12.);
+const BIPOLAR: Scale = Scale::Linear(200., -100.);
+const WIDTH: Scale = Scale::Linear(200., 0.);
 const OVERSAMPLE: usize = 26;
 const PARAMETERS: usize = 37;
 const HEADER: usize = 32;
@@ -24,42 +31,228 @@ const POINTS: usize = 129;
 const CURVES: usize = HEADER + 4 * HARMONICS;
 const SCOPE: usize = CURVES + 8 * POINTS;
 
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let view = usize::from(choice(panel.value(ROUTING), 3) >= 2);
+    graph(ui, panel, view);
+    output(ui, panel, controls);
+}
+
+fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    number_row(ui, |ui| {
+        controls.number(
+            ui,
+            panel,
+            AMOUNT,
+            ("Amount dB", "db"),
+            Scale::Linear(30., 0.),
+            1,
+        );
+        controls.number(ui, panel, 2, ("Dry/wet %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 3, ("Out dB", "db"), Scale::Linear(48., -24.), 1);
+    });
+}
+
+fn active_stages(panel: &Panel<'_>) -> [bool; 3] {
+    [0, 1, 2].map(|stage| panel.value(STAGE_ON + stage * STAGE_STRIDE) >= 0.5)
+}
+
+fn role(route: usize, stage: usize) -> &'static str {
+    [
+        ["Serial"; 3],
+        ["Parallel"; 3],
+        ["Mid", "Side", "Mid + Side"],
+        ["Low < 180 Hz", "Mid", "High > 2.4 kHz"],
+    ][route][stage]
+}
+
+fn stage_levels(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: usize) {
+    let base = STAGE_TYPE + stage * STAGE_STRIDE;
+    let prefix = format!("S{}", stage + 1);
+    number_row(ui, |ui| {
+        controls.number(
+            ui,
+            panel,
+            base + 1,
+            (&format!("{prefix} drive %"), "%"),
+            PERCENT,
+            0,
+        );
+        controls.number(
+            ui,
+            panel,
+            base + 3,
+            (&format!("{prefix} feedback %"), "%"),
+            PERCENT,
+            0,
+        );
+        controls.number(
+            ui,
+            panel,
+            base + 2,
+            (&format!("{prefix} trim dB"), "db"),
+            TRIM,
+            1,
+        );
+    });
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let selection = oversampling(ui, panel, OVERSAMPLE, "OVERSAMPLE");
-    let active = [0, 1, 2].map(|stage| panel.value(STAGE_ON + stage * STAGE_STRIDE) >= 0.5);
-    if selection == 0
+    let controls = Controls::new(panel);
+    ui.label("OVERSAMPLE")
+        .on_hover_text("Oversampling reduces aliasing during saturation");
+    controls.segments(ui, panel, OVERSAMPLE, "Oversample", &RATES);
+    let active = active_stages(panel);
+    if choice(panel.value(OVERSAMPLE), 3) == 0
         && active.iter().enumerate().any(|(stage, &on)| {
             on && choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5) >= 4
         })
     {
         ui.label(RichText::new("Aliasing risk · Digital / Fold").color(AMBER));
     }
+    controls.segments(ui, panel, ROUTING, "Routing", &ROUTES);
     let route = choice(panel.value(ROUTING), 3);
-    let view = if route >= 2 {
-        ui.push_id("split-routing", |ui| {
-            tabs(ui, &["Stage 1", "Stage 2", "Stage 3"])
-        })
-        .inner
-            + 1
+    let id = ui.id().with("forge-stage");
+    let (mut stage, mut chain) = ui
+        .data(|d| d.get_temp::<(usize, bool)>(id))
+        .unwrap_or((0, true));
+    let split = route >= 2;
+    let wide = ui.available_width() >= 600.;
+    if !split && ui.selectable_label(chain, "Chain").clicked() {
+        chain = true;
+    }
+    if wide {
+        ui.columns(3, |columns| {
+            for (i, ui) in columns.iter_mut().enumerate() {
+                let tile = ui.group(|ui| {
+                    let model = MODELS[choice(panel.value(STAGE_TYPE + i * STAGE_STRIDE), 5)];
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(stage == i, format!("Stage {}", i + 1))
+                            .clicked()
+                        {
+                            stage = i;
+                            chain = false;
+                        }
+                        controls.toggle(
+                            ui,
+                            panel,
+                            STAGE_ON + i * STAGE_STRIDE,
+                            &format!("S{} on", i + 1),
+                        );
+                    });
+                    ui.label(format!("{model} · {}", role(route, i)));
+                    stage_levels(ui, panel, &controls, i);
+                });
+                if tile.response.contains_pointer()
+                    && ui.input(|input| input.pointer.primary_pressed())
+                {
+                    stage = i;
+                    chain = false;
+                }
+            }
+        });
     } else {
-        tabs(ui, &["Chain", "Stage 1", "Stage 2", "Stage 3"])
-    };
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in ["Stage 1", "Stage 2", "Stage 3"].into_iter().enumerate() {
+                let model = MODELS[choice(panel.value(STAGE_TYPE + i * STAGE_STRIDE), 5)];
+                if ui
+                    .selectable_label((split || !chain) && i == stage, name)
+                    .on_hover_text(model)
+                    .clicked()
+                {
+                    stage = i;
+                    chain = false;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in ["S1 on", "S2 on", "S3 on"].into_iter().enumerate() {
+                controls.toggle(ui, panel, STAGE_ON + i * STAGE_STRIDE, label);
+            }
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(id, (stage, chain)));
+    let view = if split || !chain { stage + 1 } else { 0 };
+    if wide {
+        ui.columns(2, |columns| {
+            graph_and_output(&mut columns[0], panel, &controls, view, route);
+            stage_controls(&mut columns[1], panel, &controls, stage);
+        });
+    } else {
+        graph_and_output(ui, panel, &controls, view, route);
+        stage_levels(ui, panel, &controls, stage);
+        stage_controls(ui, panel, &controls, stage);
+    }
+}
+
+fn graph_and_output(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    controls: &Controls,
+    view: usize,
+    route: usize,
+) {
     if let Some(stage) = view.checked_sub(1) {
-        let role = [
-            ["Serial"; 3],
-            ["Parallel"; 3],
-            ["Mid", "Side", "Mid + Side"],
-            ["Low < 180 Hz", "Mid", "High > 2.4 kHz"],
-        ][route][stage];
-        let model = ["Tube", "Diode", "Tape", "Fuzz", "Digital", "Fold"]
-            [choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5)];
+        let role = role(route, stage);
+        let model = MODELS[choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5)];
         ui.label(format!(
             "{role} · {model}{}",
-            if active[stage] { "" } else { " · off" }
+            if active_stages(panel)[stage] {
+                ""
+            } else {
+                " · off"
+            }
         ));
-    } else {
-        ui.label(["Serial", "Parallel", "Mid / Side", "Multiband"][route]);
     }
+    graph(ui, panel, view);
+    output(ui, panel, controls);
+    ui.collapsing("Global shape", |ui| {
+        number_row(ui, |ui| {
+            controls.number(ui, panel, 4, ("Master bias %", "%"), BIPOLAR, 0);
+            controls.number(ui, panel, 1, ("Master tone %", "%"), BIPOLAR, 0);
+            controls.number(ui, panel, 5, ("Master width %", "%"), WIDTH, 0);
+        });
+    });
+}
+
+fn stage_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: usize) {
+    let base = STAGE_TYPE + stage * STAGE_STRIDE;
+    let shape = 27 + stage * 3;
+    ui.label(format!("Shape · Stage {}", stage + 1));
+    ui.push_id(base, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let current = choice(panel.value(base), 5);
+            // ForgeMath.ChipAlgo orders the buttons by character, not by DSP index.
+            for model in [0, 2, 1, 3, 5, 4] {
+                let response = ui.selectable_label(current == model, MODELS[model]);
+                controls.automation(ui, panel, base, &response, None);
+                if response.clicked() {
+                    panel.set(base, model as f64 / 5.);
+                }
+            }
+        });
+        number_row(ui, |ui| {
+            controls.number(ui, panel, shape, ("Bias %", "%"), BIPOLAR, 0);
+            controls.number(ui, panel, shape + 1, ("Tone dB", "db"), TRIM, 1);
+            controls.number(ui, panel, shape + 2, ("Width %", "%"), WIDTH, 0);
+        });
+    });
+    ui.separator();
+    controls.segments(ui, panel, 10, "LFO rate", &["Free", "Sync"]);
+    let synced = panel.value(10) >= 0.5;
+    if synced {
+        controls.segments(ui, panel, 9, "Rate", &LFO_DIVISIONS);
+    }
+    number_row(ui, |ui| {
+        if !synced {
+            controls.number(ui, panel, 9, ("Rate Hz", "hz"), Scale::Log(0.05, 20.), 2);
+        }
+        controls.number(ui, panel, LFO_DRIVE, ("LFO → Drive %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 8, ("Env → Tone %", "%"), PERCENT, 0);
+    });
+}
+
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
     let Some(plot) = panel.plot(ui, 108.0, "Drag ↕ amount · double-click to reset") else {
         return;
     };
@@ -85,7 +278,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             plot.rect.shrink(5.0),
             scope,
             view,
-            active,
+            active_stages(panel),
             !bypassed && preview.is_none() && panel.value(LFO_DRIVE) > 0.005,
         );
         ui.label(format!("Amount +{:.1} dB", amount * 30.0));

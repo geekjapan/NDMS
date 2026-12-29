@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::{
+    any::Any,
     fs, io,
     path::Path,
     process::{Command, Stdio},
@@ -31,9 +32,13 @@ enum Item {
 }
 
 impl Item {
-    fn checked_path(&self) -> io::Result<(&Path, fs::File)> {
+    /// The path to move, and the opened item that stays checked until this value drops.
+    fn checked_path(&self) -> io::Result<(&Path, Box<dyn Any>)> {
         match self {
-            Self::Project(target) => Ok((&target.path, target.lock_for_system_trash()?)),
+            Self::Project(target) => {
+                let lock = target.lock_for_system_trash()?;
+                Ok((&target.path, Box::new(lock)))
+            }
             Self::Preset {
                 path,
                 directory,
@@ -45,7 +50,7 @@ impl Item {
                 if *identity != current {
                     return Err(io::Error::other("Preset file changed before the move."));
                 }
-                Ok((path, file))
+                Ok((path, Box::new(file)))
             }
         }
     }

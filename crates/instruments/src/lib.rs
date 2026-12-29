@@ -27,13 +27,14 @@ mod sampler;
 mod sampler_program;
 mod synth;
 mod twin;
+pub mod units;
 pub use twin::authoring as twin_authoring;
 
 mod scope;
 pub mod soundfont;
 mod volt;
 
-pub use scope::InstrumentScope;
+pub use scope::{InstrumentScope, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};

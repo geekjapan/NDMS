@@ -112,10 +112,12 @@ pub(super) enum SavedAction {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) query: String,
     pages: [Page; 3],
     last_instrument: Option<(u64, TrackId)>,
+    filter: tags::Filter,
     notice: Option<String>,
-    tag_editor: tags::Editor,
+    pub(super) tag_editor: tags::Editor,
     confirm_trash: Option<SavedEntry>,
     export: Option<Confirmation<SavedEntry>>,
     trash_page: Option<TrashPage>,
@@ -123,9 +125,7 @@ pub(super) struct State {
 
 #[derive(Clone, Default)]
 struct Page {
-    query: String,
     category: Option<&'static str>,
-    filter: tags::Filter,
     plugins: PluginView,
 }
 
@@ -222,7 +222,7 @@ impl PluginView {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
-    type_tags: bool,
+    pub(super) type_tags: bool,
     category_chips: bool,
     group_by_source: bool,
     favorites_first: bool,
@@ -325,6 +325,7 @@ impl Row {
         &self,
         stage: DeviceKind,
         page: &Page,
+        filter: &tags::Filter,
         options: &Preferences,
         query: &[&str],
     ) -> bool {
@@ -341,7 +342,7 @@ impl Row {
             && page
                 .category
                 .is_none_or(|category| category == self.category)
-            && page.filter.matches(
+            && filter.matches(
                 &options.tags,
                 &self.key,
                 options.favorites.contains(&self.key),
@@ -364,11 +365,67 @@ pub(super) fn palette_builtins(
         })
 }
 
+fn builtin_type(slug: &str) -> &'static str {
+    match slug {
+        "physical" => "Physical synth",
+        "aurora" => "Wavetable synth",
+        "volt" => "Analog synth",
+        "pendulum" => "Arp synth",
+        "operator" => "FM synth",
+        "grain" => "Granular synth",
+        "flux" => "Vector morph synth",
+        "rhythm" => "Drum machine",
+        "monolith" => "Mono synth",
+        "pentad" => "Poly synth",
+        "consort" => "Paraphonic synth",
+        "twin" => "Morphing poly",
+        "external-midi" => "Hardware synth",
+        "custom-instrument" => "Custom instrument",
+        "keys" => "Electric piano",
+        "mosaic" => "Multisample",
+        "eq3" => "3-band EQ",
+        "eq" => "8-band EQ",
+        "prism" => "Multiband dynamics",
+        "lens" => "Analyzer / scope",
+        "chamber" => "Hybrid reverb",
+        "auto-gain" => "Gain",
+        "shutter" => "Gate",
+        "amp" => "Amplifier",
+        "auto-filter" => "Envelope + LFO",
+        "vintage" => "Vintage saturator",
+        "forge" => "Saturator",
+        "auto-pan" => "Auto pan",
+        "flanger" => "Flanger",
+        "phaser" => "Phaser",
+        "chorus" => "Chorus",
+        "color" => "Color",
+        "custom-audio-effect" => "Custom",
+        "vocoder" => "Vocoder",
+        "shifter" => "Shifter",
+        "fusion" => "Fusion",
+        "auto-shift" => "Pitch correction",
+        "beat-repeat" => "Glitch repeats",
+        "crush" => "Bit crusher",
+        "dynamic-eq" => "Dynamic EQ",
+        "ceiling" => "Limiter",
+        "strata" => "Looper",
+        "arpeggiator" => "Step arpeggiator",
+        "chord" => "Stacked intervals",
+        "scale" => "Pitch quantize",
+        "note-length" => "Force note length",
+        "velocity" => "Velocity shaping",
+        "random" => "Random transpose",
+        "midi-effect-rack" => "Chains of MIDI effects",
+        "custom-midi-effect" => "Custom MIDI",
+        _ => "Built-in",
+    }
+}
+
 fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
-    let (categories, detail, prefix) = match stage {
-        DeviceKind::Instrument => (INSTRUMENTS, "Instrument", "instrument"),
-        DeviceKind::Audio => (AUDIO, "Audio effect", "audio"),
-        DeviceKind::Midi => (MIDI, "MIDI effect", "midi"),
+    let (categories, prefix) = match stage {
+        DeviceKind::Instrument => (INSTRUMENTS, "instrument"),
+        DeviceKind::Audio => (AUDIO, "audio"),
+        DeviceKind::Midi => (MIDI, "midi"),
     };
     let mut rows: Vec<_> = available_devices(stage)
         .into_iter()
@@ -391,7 +448,7 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
                 source: Source::Builtin(kind),
                 key: format!("{prefix}:{slug}"),
                 name,
-                detail,
+                detail: builtin_type(slug),
                 category: categories
                     .iter()
                     .find_map(|(name, slugs)| slugs.contains(&slug).then_some(*name))
@@ -426,6 +483,7 @@ fn visible_rows(
     rows: &mut Vec<Row>,
     stage: DeviceKind,
     page: &Page,
+    filter: &tags::Filter,
     options: &Preferences,
     terms: &[&str],
     visibility: &Visibility,
@@ -444,7 +502,7 @@ fn visible_rows(
         });
     }
 
-    rows.retain(|row| row.enabled(visibility) && row.matches(stage, page, options, terms));
+    rows.retain(|row| row.enabled(visibility) && row.matches(stage, page, filter, options, terms));
     if !groups.is_empty() {
         rows.sort_by_key(|row| {
             page.plugins
@@ -517,6 +575,38 @@ impl super::BrowserState {
     }
 }
 
+/// The menu beside the search box of every browser tab. `extra` adds the tab's own actions.
+pub(super) fn view_menu(
+    ui: &mut Ui,
+    options: &mut Preferences,
+    editor: &mut tags::Editor,
+    extra: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut changed = false;
+    let response = ui
+        .menu_button("⋮", |ui| {
+            for (option, label) in [
+                (&mut options.type_tags, "Show type tags"),
+                (&mut options.category_chips, "Show categories"),
+                (&mut options.group_by_source, "Group by source"),
+                (&mut options.favorites_first, "Favorites first"),
+            ] {
+                changed |= ui.checkbox(option, label).changed();
+            }
+            ui.separator();
+            extra(ui);
+            if ui.button("Edit Tags").clicked() {
+                editor.open = true;
+                ui.close();
+            }
+        })
+        .response;
+    project_focus(ui, response).widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Browser view options")
+    });
+    changed
+}
+
 fn effect_destination(
     session: &ProjectSession,
     track: Option<TrackId>,
@@ -541,6 +631,8 @@ impl State {
     pub(super) fn theme_preview(&self) -> Self {
         Self {
             pages: self.pages.clone(),
+            query: self.query.clone(),
+            filter: self.filter.clone(),
             ..Self::default()
         }
     }
@@ -568,68 +660,40 @@ impl State {
         }
         let title_label = ui.label(theme::strong(title, 15.0));
         ui.spacing_mut().interact_size.y = 20.0;
-        let count_rect = ui
-            .horizontal(|ui| {
-                let (count_rect, search) = results::search(
-                    ui,
-                    egui::TextEdit::singleline(&mut page.query)
-                        .id_salt(("device browser search", title))
-                        .char_limit(128),
-                    "Search devices",
-                    44.0,
-                );
-                search
-                    .labelled_by(title_label.id)
-                    .on_hover_text("Search devices by name, category, format, vendor, or tag");
-                let response = ui
-                    .menu_button("⋮", |ui| {
-                        changed |= ui
-                            .checkbox(&mut options.type_tags, "Show type tags")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut options.category_chips, "Show categories")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut options.group_by_source, "Group by source")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut options.favorites_first, "Favorites first")
-                            .changed();
-                        ui.separator();
-                        if saved.available() {
-                            if ui
-                                .add_enabled(!target.blocked, Button::new("Import device…"))
-                                .clicked()
-                            {
-                                saved_action = Some(SavedAction::Import);
-                                ui.close();
-                            }
-                            if ui.button("Refresh device library").clicked() {
-                                saved_action = Some(SavedAction::Refresh);
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(!target.blocked, Button::new("Open Library Trash…"))
-                                .clicked()
-                            {
-                                saved_action = Some(SavedAction::OpenTrash(None));
-                                ui.close();
-                            }
-                            ui.separator();
-                        }
-                        if ui.button("Edit Tags").clicked() {
-                            self.tag_editor.open = true;
-                            ui.close();
-                        }
-                    })
-                    .response;
-                let response = project_focus(ui, response);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Device view options")
+        let (count_rect, search) = results::search(
+            ui,
+            egui::TextEdit::singleline(&mut self.query).id_salt(("device browser search", title)),
+            "Search devices",
+            |ui| {
+                changed |= view_menu(ui, options, &mut self.tag_editor, |ui| {
+                    if !saved.available() {
+                        return;
+                    }
+                    if ui
+                        .add_enabled(!target.blocked, Button::new("Import device…"))
+                        .clicked()
+                    {
+                        saved_action = Some(SavedAction::Import);
+                        ui.close();
+                    }
+                    if ui.button("Refresh device library").clicked() {
+                        saved_action = Some(SavedAction::Refresh);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(!target.blocked, Button::new("Open Library Trash…"))
+                        .clicked()
+                    {
+                        saved_action = Some(SavedAction::OpenTrash(None));
+                        ui.close();
+                    }
+                    ui.separator();
                 });
-                count_rect
-            })
-            .inner;
+            },
+        );
+        search
+            .labelled_by(title_label.id)
+            .on_hover_text("Search devices by name, category, format, vendor, or tag");
         if stage != DeviceKind::Midi {
             page.plugins.filters(ui, &rows, target.plugin_visibility);
         }
@@ -654,7 +718,7 @@ impl State {
             page.category = None;
         }
 
-        page.filter.show(ui, &options.tags);
+        self.filter.show(ui, &options.tags);
 
         if let Some(recovery) = saved.recovery() {
             ui.label("Library over capacity. Move saved patches to Library Trash. If unrecognized files are taking up space, inspect the library folder, move those files aside, then refresh the device library.");
@@ -690,12 +754,13 @@ impl State {
             });
         }
 
-        let query = normalize(&page.query);
+        let query = normalize(&self.query);
         let terms: Vec<_> = query.split_whitespace().collect();
         visible_rows(
             &mut rows,
             stage,
             page,
+            &self.filter,
             options,
             &terms,
             target.plugin_visibility,
@@ -712,7 +777,7 @@ impl State {
                     entry.name, entry.description
                 ));
                 page.category.is_none_or(|category| category == "Custom")
-                    && page
+                    && self
                         .filter
                         .matches(&options.tags, &key, options.favorites.contains(&key))
                     && terms.iter().all(|term| {
@@ -728,12 +793,7 @@ impl State {
             saved_rows.sort_by_key(|entry| !options.favorites.contains(&entry.key()));
         }
 
-        let status_rect = ui
-            .allocate_space(egui::vec2(
-                ui.available_width(),
-                ui.text_style_height(&egui::TextStyle::Body),
-            ))
-            .1;
+        let mut status = results::reserve_status(ui);
         self.last_instrument = self.last_instrument.filter(|&(generation, track)| {
             generation == target.session.stamp().generation
                 && target.session.track_index(track).is_some()
@@ -775,7 +835,7 @@ impl State {
         let empty = if rows.is_empty() && saved_rows.is_empty() {
             let filtered = !terms.is_empty()
                 || page.category.is_some()
-                || page.filter != tags::Filter::All
+                || self.filter != tags::Filter::All
                 || page.plugins.format.is_some()
                 || page.plugins.vendor.is_some();
             let (label, hint) = match (filtered, stage) {
@@ -800,6 +860,7 @@ impl State {
         let mut builtin = 0;
         let mut plugins = 0;
         let mut preset_rows = 0;
+        let mut patches = 0;
         let mut list = egui::ScrollArea::vertical();
         if empty.is_some() {
             list = list.vertical_scroll_offset(0.0);
@@ -970,6 +1031,7 @@ impl State {
                     .id_salt((title, "saved-custom-devices"))
                     .default_open(true)
                     .show_unindented(ui, |ui| {
+                        patches = saved_rows.len();
                         for entry in &saved_rows {
                             let key = entry.key();
                             ui.push_id(&key, |ui| {
@@ -1075,30 +1137,36 @@ impl State {
         results::count(
             ui,
             count_rect,
-            builtin + plugins + preset_rows + saved_rows.len(),
+            builtin + plugins + preset_rows + patches,
             "Matching devices and presets",
         );
         let plugin_label = if plugins == 1 { "plug-in" } else { "plug-ins" };
-        ui.new_child(egui::UiBuilder::new().max_rect(status_rect))
-            .label(theme::secondary(format!(
-                "{builtin} built-in · {plugins} {plugin_label}"
-            )));
-        if !options.category_chips {
-            for page in &mut self.pages {
-                page.category = None;
-            }
-        }
-        if self.tag_editor.show(ui.ctx(), &mut options.tags) {
-            for page in &mut self.pages {
-                page.filter.retain_known(&options.tags);
-            }
-            changed = true;
-        }
+        status.label(theme::secondary(format!(
+            "{builtin} built-in · {plugins} {plugin_label}"
+        )));
         if let Some((path, entry)) = Confirmation::show(&mut self.export, ui) {
             saved_action = Some(SavedAction::Export(entry, path));
         }
         let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
         (changed, commands, trash_action.or(saved_action))
+    }
+
+    /// Applies what the view menu of any browser tab opened or switched off.
+    pub(super) fn finish_view_menu(
+        &mut self,
+        ctx: &egui::Context,
+        options: &mut Preferences,
+    ) -> bool {
+        if !options.category_chips {
+            for page in &mut self.pages {
+                page.category = None;
+            }
+        }
+        let changed = self.tag_editor.show(ctx, &mut options.tags);
+        if changed {
+            self.filter.retain_known(&options.tags);
+        }
+        changed
     }
 
     pub(super) fn confirm_trash(&mut self, entry: SavedEntry) {
@@ -1368,6 +1436,7 @@ mod tests {
                 &mut rows,
                 DeviceKind::Audio,
                 page,
+                &tags::Filter::All,
                 &options,
                 terms,
                 &Visibility::default(),

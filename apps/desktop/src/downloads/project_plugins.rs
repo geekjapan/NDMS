@@ -244,29 +244,37 @@ impl Downloads {
                 ui.separator();
                 let mut inspect = None;
                 for item in &self.installed {
-                    if item.key.kind == Kind::Plugin
-                        && provides(&item.vst3_names)
-                        && ui
+                    if item.key.kind != Kind::Plugin || !provides(&item.vst3_names) {
+                        continue;
+                    }
+                    let package = format!("{} {}", item.name, item.version);
+                    for bundle in item.plugin_bundles() {
+                        let label = if item.plugin_bundles().count() > 1 {
+                            format!("Review {bundle} from {package} for scanning")
+                        } else {
+                            format!("Review {package} for scanning")
+                        };
+                        if ui
                             .add_enabled(
                                 editor.can_review_discovered_plugins(session),
-                                egui::Button::new(format!(
-                                    "Review {} {} for scanning",
-                                    item.name, item.version
-                                )),
+                                egui::Button::new(label),
                             )
                             .on_hover_text(&item.publisher_source)
                             .clicked()
-                    {
-                        inspect = Some((item.key.clone(), store.data_path(item)));
+                        {
+                            inspect =
+                                Some((item.key.clone(), bundle.to_owned(), store.data_path(item)));
+                        }
                     }
                 }
-                if let Some((key, directory)) = inspect {
+                if let Some((key, bundle, directory)) = inspect {
                     self.project_plugins.review = Some(stamp);
                     self.start(ctx, move |cancel, _| {
                         cancel.check()?;
                         let staged = super::plugin::stage_installed(
                             &store,
                             &key,
+                            &bundle,
                             Some(&directory),
                             BinaryFormat::Vst3,
                         )?;

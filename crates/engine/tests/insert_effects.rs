@@ -428,6 +428,64 @@ fn a_pre_insert_detector_hears_a_key_muted_by_its_own_inserts() {
 }
 
 #[test]
+fn device_preview_swaps_only_the_requested_curve_without_heap_work() {
+    use ndms_engine::{MidiPreview, NodeId};
+
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav","startBeat":0}],
+                "devices":[{"builtinKind":4}],
+                "automation":[
+                    {"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":0}]},
+                    {"target":2,"deviceIndex":0,"paramIndex":8,"points":[{"beat":0,"value":1}]}
+                ]
+            }],
+            "master":{"devices":[{"builtinKind":4}], "automation":[
+                {"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":0}]}
+            ]}
+        }),
+        &[("level.wav", &[[0.25, 0.125]; 2048])],
+    );
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let mut plain = [[0.; 2]; 128];
+    renderer.process(&mut [[0.; 2]; 256]);
+    renderer.process(&mut plain);
+    assert!(plain[0][0] > 0.1 && plain[0][1] < -0.05);
+    let preview = |node, parameter| {
+        let mut manifest = doc.manifest().clone();
+        let owner = match node {
+            NodeId::Track(track) => &mut manifest["tracks"][track],
+            NodeId::Master => &mut manifest["master"],
+        };
+        owner["automation"][0]["points"][0]["value"] = json!(1);
+        MidiPreview::prepare_device_automation(
+            &doc.with_manifest(manifest).unwrap(),
+            f64::from(RATE),
+            node,
+            0,
+            parameter,
+        )
+    };
+    assert!(preview(NodeId::Track(0), 8).is_err());
+    let mut track = preview(NodeId::Track(0), 7).unwrap();
+    let mut master = preview(NodeId::Master, 7).unwrap();
+    assert!(!track.replaces(&master));
+    for edit in [&mut track, &mut master] {
+        let mut block = [[0.; 2]; 128];
+        HEAP_OPS.set(Some(0));
+        assert!(renderer.swap_midi_preview(edit));
+        renderer.process(&mut block);
+        assert_eq!(block, plain.map(|[l, r]| [-l, r]));
+        assert!(renderer.swap_midi_preview(edit));
+        renderer.process(&mut block);
+        assert_eq!(block, plain);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+    }
+}
+
+#[test]
 fn insert_automation_follows_fixed_grid_and_exact_breakpoints() {
     let input = [[0.25, -0.125]; 512];
     let point = |frame, value| json!({"beat":f64::from(frame) / 24_000.0,"value":value});

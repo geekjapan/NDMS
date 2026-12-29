@@ -51,11 +51,8 @@ impl DeviceEditor {
             return;
         }
         let layout = CardLayout {
-            dock: None,
-            in_window: false,
-            volt_view: None,
-            modular_small: None,
             xl: size == xl::Size::Xl,
+            ..CardLayout::default()
         };
         self.card_body(ui, card, chain, commands, layout);
     }

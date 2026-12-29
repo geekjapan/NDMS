@@ -1655,9 +1655,9 @@ fn route_pad(
     let tune = pad.tune.get() as i32;
     for event in input.iter().take(EVENT_CAPACITY) {
         let tuned = |pitch| (i32::from(pitch) + tune).clamp(0, 127) as u8;
-        let kind = match event.kind {
+        let kind = match event.kind.with_normalized_controller() {
             MidiEventKind::ArticulationAction(_)
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 64 | 66,
                 ..
             }
@@ -1730,7 +1730,7 @@ fn route_pad(
                 velocity,
             },
             MidiEventKind::AllNotesOff
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             } => MidiEventKind::AllNotesOff,
@@ -1885,6 +1885,10 @@ impl Mono {
                     }
                 }
                 MidiEventKind::AllNotesOff
+                | MidiEventKind::Controller {
+                    controller: 120 | 123,
+                    ..
+                }
                 | MidiEventKind::ControlChange {
                     controller: 120 | 123,
                     ..

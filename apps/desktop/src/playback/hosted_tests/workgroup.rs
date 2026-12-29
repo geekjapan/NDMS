@@ -14,6 +14,8 @@ fn graph(plan: &HostedPlan, session: &ProjectSession, root: &std::path::Path) ->
     )
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    // The shutdown answers of a loaded machine. They must be recorded all the same.
+    fs::write(root.join("slow"), []).unwrap();
     let binding = plan.inserts[0].clone();
     let (mut host, effect) = ndms_plugins::start_playback_for_callback(
         PlaybackConfig {
@@ -28,6 +30,7 @@ fn graph(plan: &HostedPlan, session: &ProjectSession, root: &std::path::Path) ->
     .unwrap();
     let cancelled = AtomicBool::new(false);
     let info = wait_ready(&mut host, binding.id, &cancelled).unwrap();
+    host.wait_for_shutdown();
     let ready = hosted_loading::Ready {
         binding,
         host,
