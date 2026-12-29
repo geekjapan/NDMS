@@ -20,6 +20,7 @@ use crate::{
     files,
 };
 
+pub(crate) mod rhythm;
 mod strata;
 pub(super) use strata::Capture;
 
@@ -67,13 +68,16 @@ impl EffectTarget {
     }
 }
 
-fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
+fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
     let input = ndms_import::decode_preview(path, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
         .map_err(|error| error.to_string())?;
-    let asset = PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
-        .map_err(|error| error.to_string())?;
+    PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
+        .map_err(|error| error.to_string())
+}
+
+fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
     assignment
-        .prepare(asset)
+        .prepare(decode_sample(path)?)
         .map(|(edit, _)| edit)
         .map_err(|error| error.to_string())
 }
@@ -462,6 +466,9 @@ impl Desktop {
     }
 
     pub(super) fn tick_card_job(&mut self, ctx: &Context) {
+        if let Err(error) = self.begin_rhythm_sample(ctx, rhythm::choose) {
+            self.error("Could not load the Rhythm sample", error);
+        }
         if let Some(drop) = crate::browser::ClipSampleDrop::take(ctx)
             && let Err(error) = self.begin_sample_drop(
                 ctx,

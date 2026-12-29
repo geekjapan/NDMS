@@ -11,6 +11,8 @@ use serde_json::json;
 use super::super::{Chain, find_card, parameters, tests};
 use super::{KIND, QUIET, Row, STEP_HEIGHT, VELOCITY_HEIGHT, show};
 
+mod samples;
+
 struct Panel {
     ctx: Context,
     session: ProjectSession,
@@ -45,6 +47,20 @@ impl Panel {
         session: &ProjectSession,
         events: Vec<Event>,
     ) -> (Vec<ClippedShape>, Vec<Command>) {
+        self.input(
+            session,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn input(
+        &self,
+        session: &ProjectSession,
+        input: RawInput,
+    ) -> (Vec<ClippedShape>, Vec<Command>) {
         let track = session.track_id(0).unwrap();
         let tracks = session.document().manifest()["tracks"].as_array().unwrap();
         let node = &tracks[0];
@@ -59,8 +75,7 @@ impl Panel {
                     Pos2::ZERO,
                     egui::vec2(self.width, 950.0),
                 )),
-                events,
-                ..Default::default()
+                ..input
             },
             |ctx| {
                 commands.clear();

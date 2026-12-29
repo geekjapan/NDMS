@@ -464,12 +464,20 @@ pub(crate) fn assign_sample(
     let instrument = &edit.manifest["tracks"][index]["instrument"];
     check_instrument(instrument)?;
     let voice_index = checked(voice, VOICES)?;
-    let row = voice_samples(instrument)?[voice_index].map(|sample| sample.row);
+    let previous = voice_samples(instrument)?[voice_index];
+    if let Some(sample) = previous
+        && edit
+            .document
+            .prepared_audio(std::path::Path::new(sample.reference))
+            .is_some()
+    {
+        edit.sample_prune_candidates
+            .insert(sample.reference.to_owned());
+    }
+    let row = previous.map(|sample| sample.row);
     let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
         "prepared sample has non-UTF-8 reference",
     ))?;
-    let sample = json!({"voice": voice, "sample": path, "synth": false, "name": name});
-    edit.document = Cow::Owned(edit.document.with_prepared_audio_asset(asset)?);
     let field = &mut edit.manifest["tracks"][index]["instrument"]["voiceSamples"];
     if field.is_null() {
         *field = json!([]);
@@ -477,11 +485,16 @@ pub(crate) fn assign_sample(
     let rows = field
         .as_array_mut()
         .ok_or(SessionError::MalformedField("voiceSamples"))?;
-    if let Some(row) = row {
-        rows[row] = sample;
-    } else {
-        rows.push(sample);
-    }
+    let row = row.unwrap_or_else(|| {
+        rows.push(json!({"voice": voice}));
+        rows.len() - 1
+    });
+    let sample = object(&mut rows[row], "voiceSamples")?;
+    sample.remove("source");
+    sample.insert("sample".into(), json!(path));
+    sample.insert("synth".into(), json!(false));
+    sample.insert("name".into(), json!(name));
+    edit.document = Cow::Owned(edit.document.with_prepared_audio_asset(asset)?);
     apply(
         edit,
         track,
