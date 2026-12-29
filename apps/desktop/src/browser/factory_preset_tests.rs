@@ -658,3 +658,68 @@ fn f1760_mosaic_drop_adds_a_playable_rack_chain_and_keeps_the_rack() {
         layout
     );
 }
+
+#[test]
+#[ignore = "synthesizes and reopens the samples of all ten Mosaic browser programs"]
+fn f1760_all_mosaic_browser_programs_keep_parameters_and_samples_on_disk() {
+    let ctx = context();
+    let mut checked = 0;
+    for row in ndms_session::preset::browser_factory_catalog().filter(|row| {
+        row.kind == DeviceKind::Instrument && row.builtin_kind == 17 && row.name() != "Init"
+    }) {
+        let expected = ndms_session::factory_mosaic_presets()
+            .iter()
+            .find(|program| program.name == row.name())
+            .unwrap();
+        let zones = expected.program().unwrap().samples.len();
+        assert_eq!(row.category, expected.folder);
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let before = session.document().manifest().clone();
+        device_drop::Source::Factory(row).queue(
+            &ctx,
+            session.stamp(),
+            device_drop::Target::NewTrack {
+                beat: 0.,
+                after: None,
+            },
+        );
+        let plan = take_mosaic_request(&ctx).plan(&session).unwrap();
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let applied = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &applied);
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Synthetic.nota");
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        let loaded = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let track = loaded.track_id(0).unwrap();
+        let state = ndms_session::preset::state(&loaded, track, row.kind, 0).sanitized();
+        assert_eq!(state.id, row.id);
+        assert!(!state.modified);
+        let document = loaded.document();
+        let device = &document.manifest()["tracks"][0]["instrument"];
+        let actual = ndms_instruments::read_parameter_values(document, device).unwrap();
+        assert_eq!(actual.len(), 34);
+        for ((id, value), saved) in expected.parameters().into_iter().zip(actual) {
+            assert!(
+                (value - saved).abs() < 1e-6,
+                "{} / {id}: {value} vs {saved}",
+                row.name()
+            );
+        }
+        assert_eq!(loaded.mosaic_layout(track).unwrap().zones.len(), zones);
+        let snapshot = loaded.command_snapshot();
+        for zone in 0..zones {
+            assert!(
+                snapshot.mosaic_zone_sample(track, zone).unwrap().is_some(),
+                "{} / {zone}",
+                row.name()
+            );
+        }
+        eprintln!("{} - {zones} zones", row.name());
+        checked += 1;
+    }
+    assert_eq!(checked, 10);
+}
