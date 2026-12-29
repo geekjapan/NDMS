@@ -1299,3 +1299,39 @@ fn f0897_held_clip_switches_to_session_and_drops_into_its_audio_slot() {
     let audio = Audio::read(&document.resolve_sample(source).unwrap()).unwrap();
     assert_eq!(audio.frames[1_000], [-0.25, 0.375]);
 }
+
+#[test]
+fn audio_copy_drag_never_hands_a_sample_to_a_device_and_preserves_the_trim() {
+    let ctx = Context::default();
+    let (_temp, mut app) = project(&ctx);
+    let start = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let sampler = start + vec2(18., ROW);
+    let other = start + vec2(0., ROW * 3.);
+    frame(&mut app, &ctx, 0., Vec::new());
+    frame(
+        &mut app,
+        &ctx,
+        0.01,
+        vec![
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::COMMAND,
+            },
+        ],
+    );
+    frame(&mut app, &ctx, 0.05, vec![Event::PointerMoved(sampler)]);
+    frame(&mut app, &ctx, 0.6, Vec::new());
+    assert!(!egui::DragAndDrop::has_payload_of_type::<ClipSample>(&ctx));
+    assert!(!app.devices_detail_visible);
+    frame(&mut app, &ctx, 0.7, vec![Event::PointerMoved(other)]);
+    frame(&mut app, &ctx, 0.8, vec![pointer(other, false)]);
+    let tracks = &session(&app).document().manifest()["tracks"];
+    assert_eq!(tracks[0]["audioClips"].as_array().unwrap().len(), 2);
+    assert_eq!(tracks[3]["audioClips"][0], tracks[0]["audioClips"][0]);
+    assert!(app.card_job.is_none());
+    app.dispatch(Action::Undo, &ctx);
+    assert!(session(&app).document().manifest()["tracks"][3]["audioClips"][0].is_null());
+}
