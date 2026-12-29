@@ -98,11 +98,19 @@ impl Compare {
             return;
         };
         group.restored.clear();
-        for (card, (stage, kind, old)) in restored.iter().zip(&group.original) {
-            if card.stage == *stage
-                && super::kind(*card) == *kind
-                && let Some(banks) = self.banks.get(old).cloned()
-            {
+        // Rack edits can insert or reorder other devices. Match each original
+        // at most once, in chain order, like the card signatures in Nota.
+        let mut remaining = group.original.clone();
+        for card in restored {
+            let kind = super::kind(*card);
+            let Some(index) = remaining
+                .iter()
+                .position(|(stage, code, _)| card.stage == *stage && kind == *code)
+            else {
+                continue;
+            };
+            let (_, _, old) = remaining.remove(index);
+            if let Some(banks) = self.banks.get(&old).cloned() {
                 group.restored.push(card.id);
                 self.banks.insert(card.id, banks);
             }
