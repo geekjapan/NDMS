@@ -28,6 +28,42 @@ pub(super) enum Target {
     Slot { track: TrackId, scene: usize },
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct SlotAddress {
+    pub track: TrackId,
+    pub scene: usize,
+}
+
+impl SlotAddress {
+    fn filled(self, session: &ProjectSession) -> bool {
+        session.session_clip_id(self.track, self.scene).is_some()
+    }
+
+    pub(super) fn transfer(
+        self,
+        session: &ProjectSession,
+        target: Self,
+        move_slot: bool,
+    ) -> Vec<Command> {
+        if self == target {
+            return Vec::new();
+        }
+        let Self { track, scene } = target;
+        let mut commands = Vec::new();
+        if target.filled(session) {
+            commands.push(Command::ClearSessionSlot { track, scene });
+        }
+        commands.push(Command::CopySessionSlot {
+            source_track: self.track,
+            source_scene: self.scene,
+            track,
+            scene,
+            move_slot,
+        });
+        commands
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     draft: Option<Draft>,
@@ -84,7 +120,8 @@ struct ClipFields {
     follow_after: String,
     jump_scene: String,
     bypass_follow: bool,
-    duplicate_scene: String,
+    destination_track: TrackId,
+    destination_scene: String,
     copy_beat: String,
 }
 
@@ -137,7 +174,7 @@ impl Editor {
                     change = draft.fields.show(
                         ui,
                         current && !recording && std::mem::take(&mut draft.focus),
-                        scene_count(session),
+                        session,
                     );
                 });
                 if let Some(error) = &draft.error {
@@ -212,7 +249,7 @@ impl Editor {
                                 _ => None,
                             },
                         ),
-                        |ui| draft.fields.show(ui, false, scene_count(session)),
+                        |ui| draft.fields.show(ui, false, session),
                     )
                     .inner
                 })
@@ -314,7 +351,7 @@ impl Draft {
                     let next = (scene + 1..scene_count(session))
                         .chain(0..scene)
                         .find(|candidate| !occupied.contains(candidate));
-                    SlotFields::Clip(Box::new(ClipFields::read(slot, next)))
+                    SlotFields::Clip(Box::new(ClipFields::read(slot, track, next)))
                 } else {
                     SlotFields::Empty {
                         can_create_midi: track_kind == 1,
@@ -348,7 +385,7 @@ impl Draft {
 type Changes = Option<Result<Vec<Command>, String>>;
 
 impl Fields {
-    fn show(&mut self, ui: &mut Ui, focus: bool, count: usize) -> Changes {
+    fn show(&mut self, ui: &mut Ui, focus: bool, session: &ProjectSession) -> Changes {
         match self {
             Self::Settings { quant, follow } => {
                 field(
@@ -408,10 +445,13 @@ impl Fields {
                             }])
                         })());
                     }
-                    ui.add_enabled(count < MAX_SCENES, egui::Button::new("Duplicate scene"))
-                        .on_hover_text("Duplicate the saved scene and its slots.")
-                        .clicked()
-                        .then(|| Ok(vec![Command::DuplicateSessionScene { scene }]))
+                    ui.add_enabled(
+                        scene_count(session) < MAX_SCENES,
+                        egui::Button::new("Duplicate scene"),
+                    )
+                    .on_hover_text("Duplicate the saved scene and its slots.")
+                    .clicked()
+                    .then(|| Ok(vec![Command::DuplicateSessionScene { scene }]))
                 })
                 .inner
             }
@@ -451,14 +491,14 @@ impl Fields {
                     }
                     stop_action
                 }
-                SlotFields::Clip(clip) => clip.show(ui, *track, *scene, count, focus),
+                SlotFields::Clip(clip) => clip.show(ui, *track, *scene, session, focus),
             },
         }
     }
 }
 
 impl ClipFields {
-    fn read(value: &Value, next: Option<usize>) -> Self {
+    fn read(value: &Value, track: TrackId, next: Option<usize>) -> Self {
         let length = number(&value["lengthBeats"], 4.);
         Self {
             original_length: length.clone(),
@@ -480,7 +520,8 @@ impl ClipFields {
                 .saturating_add(1))
             .to_string(),
             bypass_follow: value["followBypass"].as_bool().unwrap_or(false),
-            duplicate_scene: next.map_or_else(String::new, |scene| (scene + 1).to_string()),
+            destination_track: track,
+            destination_scene: next.map_or_else(String::new, |scene| (scene + 1).to_string()),
             copy_beat: "1".into(),
         }
     }
@@ -490,9 +531,10 @@ impl ClipFields {
         ui: &mut Ui,
         track: TrackId,
         scene: usize,
-        count: usize,
+        session: &ProjectSession,
         focus: bool,
     ) -> Changes {
+        let count = scene_count(session);
         field(ui, "Slot name", &mut self.name, "Automatic", focus);
         field(ui, "Clip length (beats)", &mut self.length, "4", false);
         select(ui, "Launch mode", &mut self.mode, LAUNCH_MODES);
@@ -525,32 +567,58 @@ impl ClipFields {
             return Some(self.commands(track, scene, count));
         }
         ui.separator();
+        let source = SlotAddress { track, scene };
+        self.destination_picker(ui, session, track);
         field(
             ui,
-            "Duplicate to scene",
-            &mut self.duplicate_scene,
+            "Destination scene",
+            &mut self.destination_scene,
             "Scene number",
             false,
         );
-        if ui
-            .button("Duplicate slot")
-            .on_hover_text("Duplicate the saved clip in this slot.")
-            .clicked()
-        {
-            return Some(
-                scene_number(&self.duplicate_scene, count).and_then(|target| {
-                    if target == scene {
-                        return Err("Choose a different scene to duplicate to.".into());
-                    }
-                    Ok(vec![Command::CopySessionSlot {
-                        source_track: track,
-                        source_scene: scene,
-                        track,
-                        scene: target,
-                        move_slot: false,
-                    }])
-                }),
-            );
+        let destination = scene_number(&self.destination_scene, count).map(|scene| SlotAddress {
+            track: self.destination_track,
+            scene,
+        });
+        let replace = destination
+            .as_ref()
+            .is_ok_and(|target| *target != source && target.filled(session));
+        let action = ui
+            .horizontal_wrapped(|ui| {
+                let duplicate = if replace {
+                    "Duplicate and replace"
+                } else {
+                    "Duplicate slot"
+                };
+                let move_label = if replace {
+                    "Move and replace"
+                } else {
+                    "Move slot"
+                };
+                if ui
+                    .button(duplicate)
+                    .on_hover_text("Duplicate the saved clip in this slot.")
+                    .clicked()
+                {
+                    Some(false)
+                } else if ui
+                    .button(move_label)
+                    .on_hover_text("Move the saved clip and clear the original slot.")
+                    .clicked()
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .inner;
+        if let Some(move_slot) = action {
+            return Some(destination.and_then(|target| {
+                if target == source {
+                    return Err("Choose a different slot.".into());
+                }
+                Ok(source.transfer(session, target, move_slot))
+            }));
         }
         field(
             ui,
@@ -570,6 +638,41 @@ impl ClipFields {
                     start_beat: beat - 1.,
                 }])
             })
+    }
+
+    fn destination_picker(&mut self, ui: &mut Ui, session: &ProjectSession, source: TrackId) {
+        let tracks = project_tracks(session);
+        let Some(index) = session.track_index(self.destination_track) else {
+            return;
+        };
+        let Some(from) = session.track_index(source) else {
+            return;
+        };
+        let kind = |row: &Value| row["type"].as_u64().unwrap_or(0);
+        let name = |i: usize| format!("{} · {}", i + 1, track_name(&tracks[i], i));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Destination track");
+            let response = egui::ComboBox::from_id_salt("session-destination")
+                .selected_text(name(index))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (i, row) in tracks.iter().enumerate() {
+                        if kind(row) == kind(&tracks[from])
+                            && let Some(id) = session.track_id(i)
+                        {
+                            ui.selectable_value(&mut self.destination_track, id, name(i));
+                        }
+                    }
+                })
+                .response;
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::ComboBox,
+                    response.enabled(),
+                    "Destination track",
+                )
+            });
+        });
     }
 
     fn commands(&self, track: TrackId, scene: usize, count: usize) -> Result<Vec<Command>, String> {

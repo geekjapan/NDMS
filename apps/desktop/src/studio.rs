@@ -478,10 +478,40 @@ impl StudioState {
     pub(crate) fn keep_selection_after_edit(
         &mut self,
         previous: Stamp,
-        current: Stamp,
+        session: &ProjectSession,
         commands: &[Command],
-    ) {
+    ) -> Option<TrackId> {
+        let current = session.stamp();
+        if previous.generation != current.generation
+            || previous.revision.checked_add(1) != Some(current.revision)
+        {
+            return None;
+        }
         let target = match commands {
+            [Command::CopySessionSlot { track, scene, .. }]
+            | [
+                Command::ClearSessionSlot { .. },
+                Command::CopySessionSlot { track, scene, .. },
+            ]
+            | [Command::CreateSessionMidiClip { track, scene, .. }] => {
+                self.select_target(
+                    session,
+                    authoring::Target::Slot {
+                        track: *track,
+                        scene: *scene,
+                    },
+                );
+                return Some(*track);
+            }
+            [Command::MoveSessionScene { to: scene, .. }]
+            | [Command::InsertSessionScene { scene }] => {
+                self.select_target(session, authoring::Target::Scene(*scene));
+                return None;
+            }
+            [Command::DuplicateSessionScene { scene }] => {
+                self.select_target(session, authoring::Target::Scene(scene + 1));
+                return None;
+            }
             [Command::EditSessionClip { track, scene, .. }] => authoring::Target::Slot {
                 track: *track,
                 scene: *scene,
@@ -520,16 +550,15 @@ impl StudioState {
             [Command::SetSessionScene { scene, settings }] if settings.color.is_some() => {
                 authoring::Target::Scene(*scene)
             }
-            _ => return,
+            _ => return None,
         };
         if let Some(selection) = &mut self.selection
             && selection.stamp == previous
             && selection.target == target
-            && previous.generation == current.generation
-            && previous.revision.checked_add(1) == Some(current.revision)
         {
             selection.stamp = current;
         }
+        None
     }
 
     pub(crate) fn keep_held_slot_after_routing(&mut self, stamp: Stamp) {

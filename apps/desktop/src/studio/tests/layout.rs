@@ -727,9 +727,9 @@ fn apply_length(view: &mut SessionView, track: TrackId, input: StudioInput, leng
         }]
     );
     let before = view.session.stamp();
-    let after = view.session.apply_manual(before, &input.commands).unwrap();
+    view.session.apply_manual(before, &input.commands).unwrap();
     view.studio
-        .keep_selection_after_edit(before, after, &input.commands);
+        .keep_selection_after_edit(before, &view.session, &input.commands);
     assert_eq!(
         view.studio.session_selection(&view.session),
         Some(SessionSelection::Slot { track, scene: 0 })
@@ -917,9 +917,9 @@ fn session_inspector_colors_toggle_inheritance_and_keep_the_edited_target() {
     let label = "Color 9 (Light)";
     let apply = |view: &mut SessionView, input: StudioInput| {
         let before = view.session.stamp();
-        let after = view.session.apply_manual(before, &input.commands).unwrap();
+        view.session.apply_manual(before, &input.commands).unwrap();
         view.studio
-            .keep_selection_after_edit(before, after, &input.commands);
+            .keep_selection_after_edit(before, &view.session, &input.commands);
     };
     let (_, tree) = view.frame(vec![]);
     let count = tree

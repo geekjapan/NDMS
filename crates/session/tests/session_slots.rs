@@ -867,3 +867,44 @@ fn session_lilt_state_follows_the_selected_note_through_bypass_and_undo() {
     );
     assert_eq!(session.note_lilt_bypassed(note), None);
 }
+
+#[test]
+fn failed_slot_replacement_retains_both_clips_their_ids_and_redo() {
+    let mut session = fixture(json!([
+        {"type":1,"articulationMap":{"articulations":[{"id":1}]},
+         "sessionSlots":[{"scene":0,"notes":[{"pitch":60,"length":1,"articulation":1}]}]},
+        {"type":1,"sessionSlots":[{"scene":2,"name":"Preserve","notes":[]}]}
+    ]));
+    let source_track = session.track_id(0).unwrap();
+    let track = session.track_id(1).unwrap();
+    apply(
+        &mut session,
+        &[Command::ClearSessionSlot { track, scene: 2 }],
+    );
+    session.undo(session.stamp()).unwrap();
+    let before = manifest(&session).clone();
+    let source = session.session_clip_id(source_track, 0).unwrap();
+    let destination = session.session_clip_id(track, 2).unwrap();
+    let stamp = session.stamp();
+    for move_slot in [false, true] {
+        let commands = [
+            Command::ClearSessionSlot { track, scene: 2 },
+            Command::CopySessionSlot {
+                source_track,
+                source_scene: 0,
+                track,
+                scene: 2,
+                move_slot,
+            },
+        ];
+        assert!(session.preview(stamp, &commands).is_err());
+        assert!(session.apply_manual(stamp, &commands).is_err());
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(manifest(&session), &before);
+        assert_eq!(session.session_clip_id(source_track, 0), Some(source));
+        assert_eq!(session.session_clip_id(track, 2), Some(destination));
+        assert!(session.can_redo());
+    }
+    session.redo(stamp).unwrap();
+    assert!(session.session_clip_id(track, 2).is_none());
+}

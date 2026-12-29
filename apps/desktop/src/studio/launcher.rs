@@ -20,7 +20,7 @@ use super::{
     StudioRuntime, index, label, project_tracks, scene_count, track_name,
 };
 
-use super::authoring::Target;
+use super::authoring::{SlotAddress, Target};
 
 mod slot_length;
 
@@ -1143,6 +1143,12 @@ impl SessionGrid {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GridDrag {
+    Slot(SlotAddress, TrackKind),
+    Scene(usize),
+}
+
 struct GridControls<'a> {
     session: &'a ProjectSession,
     runtime: &'a StudioRuntime,
@@ -1186,7 +1192,18 @@ impl GridControls<'_> {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Scene(scene);
             let launch = grid.show_scene(ui, scene, self.stamp, self.launch, self.input);
-            let edit = edit_button(ui, format!("Edit scene {}", scene + 1));
+            let edit = ui
+                .push_id((self.stamp.revision, scene), |ui| {
+                    edit_button(ui, format!("Edit scene {}", scene + 1))
+                        .interact(egui::Sense::drag())
+                })
+                .inner;
+            self.drag_cell(
+                ui,
+                GridDrag::Scene(scene),
+                Some(&edit),
+                launch.rect.union(edit.rect),
+            );
             if edit.clicked() {
                 *self.edit = Some(target);
             }
@@ -1231,10 +1248,16 @@ impl GridControls<'_> {
                 if launch_only { EDIT_WIDTH } else { width },
             );
             let body = filled.map(|slot| {
-                let response = ui.add_sized(
-                    [width - EDIT_WIDTH - EDIT_GAP, ROW_HEIGHT],
-                    Button::selectable(self.selected == Some(target), &slot.title).truncate(),
-                );
+                let response = ui
+                    .push_id((self.stamp.revision, track.id, scene), |ui| {
+                        ui.add_sized(
+                            [width - EDIT_WIDTH - EDIT_GAP, ROW_HEIGHT],
+                            Button::selectable(self.selected == Some(target), &slot.title)
+                                .sense(egui::Sense::click_and_drag())
+                                .truncate(),
+                        )
+                    })
+                    .inner;
                 let caption = format!("{} · {} · Scene {}", slot.title, track.name, scene + 1);
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -1353,12 +1376,102 @@ impl GridControls<'_> {
             let rect = edit
                 .as_ref()
                 .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
+            if editable {
+                self.drag_cell(
+                    ui,
+                    GridDrag::Slot(
+                        SlotAddress {
+                            track: track.id,
+                            scene,
+                        },
+                        track.kind,
+                    ),
+                    body.as_ref(),
+                    rect,
+                );
+            }
             if track.kind == TrackKind::Midi {
                 self.take_kit_drop(ui, rect, Some(track.id));
             }
             self.track_device_drop(ui, rect, track.id, scene);
             self.cell_focus(ui, target, &launch, body.as_ref(), edit.as_ref());
         });
+    }
+
+    fn drag_cell(&mut self, ui: &Ui, cell: GridDrag, handle: Option<&Response>, rect: Rect) {
+        if !ui.is_enabled() || self.runtime.session_recording || learning_launch(ui) {
+            return;
+        }
+        if let Some(handle) = handle
+            && handle.drag_started_by(egui::PointerButton::Primary)
+        {
+            handle.dnd_set_drag_payload((self.stamp, cell));
+            self.input.selection = Some(match cell {
+                GridDrag::Scene(scene) => Target::Scene(scene),
+                GridDrag::Slot(SlotAddress { track, scene }, _) => Target::Slot { track, scene },
+            });
+        }
+        if !ui.rect_contains_pointer(rect) {
+            return;
+        }
+        let Some(drag) = egui::DragAndDrop::payload::<(Stamp, GridDrag)>(ui.ctx()) else {
+            return;
+        };
+        if drag.0 != self.stamp {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return;
+        }
+        let (released, copy) = ui.input(|i| (i.pointer.primary_released(), i.modifiers.alt));
+        let (label, cursor) = match (drag.1, cell) {
+            (GridDrag::Slot(from, source_kind), GridDrag::Slot(to, kind))
+                if from != to && kind == source_kind =>
+            {
+                if released {
+                    self.input.commands = from.transfer(self.session, to, !copy);
+                }
+                let label = match (copy, handle.is_some()) {
+                    (true, true) => "Duplicate and replace",
+                    (false, true) => "Move and replace",
+                    (true, false) => "Duplicate slot",
+                    (false, false) => "Move slot",
+                };
+                (
+                    label,
+                    if copy {
+                        egui::CursorIcon::Copy
+                    } else {
+                        egui::CursorIcon::Move
+                    },
+                )
+            }
+            (GridDrag::Scene(from), GridDrag::Scene(to)) if from != to => {
+                if released {
+                    self.input
+                        .commands
+                        .push(Command::MoveSessionScene { from, to });
+                }
+                ("Move scene", egui::CursorIcon::Move)
+            }
+            _ => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                return;
+            }
+        };
+        if released {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+        } else {
+            ui.ctx().set_cursor_icon(cursor);
+            ui.painter()
+                .rect_stroke(rect, 4., Stroke::new(2., AMBER), egui::StrokeKind::Inside);
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
+                ui.layer_id(),
+                ui.id().with("session-drop"),
+                rect,
+            )
+            .at_pointer()
+            .show(|ui| ui.label(label));
+        }
     }
 
     fn cell_focus(
