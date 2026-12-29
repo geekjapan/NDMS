@@ -978,6 +978,19 @@ pub(crate) fn track_id(args: &Value) -> Result<TrackId, String> {
         .map_err(|_| "trackId must be a positive track id".into())
 }
 
+pub(crate) fn integer(args: &Value, key: &str) -> Result<i32, String> {
+    args[key]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| format!("Invalid {key}"))
+}
+
+fn optional_integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
+    (!args[key].is_null())
+        .then(|| integer(args, key))
+        .transpose()
+}
+
 pub(crate) fn index(args: &Value, key: &str) -> Result<usize, String> {
     args[key]
         .as_u64()

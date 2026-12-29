@@ -104,7 +104,7 @@ pub(crate) fn parse(
             kind,
         },
         "set_mosaic_zone" => {
-            if args["zone"].as_i64().is_none_or(|zone| zone >= 0) || args["remove"] == true {
+            if tools::integer(args, "zone")? >= 0 || args["remove"] == true {
                 return Err("sampleFile is only used when adding a Mosaic zone".into());
             }
             SampleDestination::MosaicZone {
@@ -269,9 +269,13 @@ impl HostRequest {
         }
         let target = action.target(session, beat);
         let detected_root = detected_root.filter(|&note| note < 128);
-        let root = detected_root
-            .filter(|_| action.detect_root)
-            .unwrap_or(action.root);
+        let root = match action.destination {
+            // Mosaic starts with a one-key zone at the detected pitch, then applies root and key edits.
+            SampleDestination::MosaicZone { .. } => detected_root.unwrap_or(60),
+            _ => detected_root
+                .filter(|_| action.detect_root)
+                .unwrap_or(action.root),
+        };
         let work = target.and_then(|target| {
             session
                 .prepare_sample_assignment(stamp, target, root, &action.display_name)

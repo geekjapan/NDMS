@@ -1044,11 +1044,10 @@ pub(crate) fn assign_zone(
             records.lines.push("group name=Group%201".into());
         }
         let mut fields = RecordFields::default();
-        let root = changes.root.unwrap_or(detected_root);
         fields.set("f", files);
-        fields.set("root", root);
-        fields.set("klo", root);
-        fields.set("khi", root);
+        fields.set("root", detected_root);
+        fields.set("klo", detected_root);
+        fields.set("khi", detected_root);
         fields.zone(changes, records.count("group"))?;
         let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
             "prepared sample has non-UTF-8 reference",

@@ -143,7 +143,7 @@ fn kit_tools_mosaic_edits_scope_samples_and_preserve_undo() {
     let reference = "ndms-sample:zone-fixture";
     let zone = |source| {
         json!({"trackId":track,"zone":-1,"sampleFile":source,
-        "root":"C♯4","keyLo":"C4","keyHi":"B3","group":0})
+        "root":"C♯4","keyLo":"C4","group":0})
     };
     let client = Client(server.local_addr());
     let no_grant = client.tool("set_mosaic_zone", zone(reference), None);
@@ -218,7 +218,7 @@ fn kit_tools_mosaic_edits_scope_samples_and_preserve_undo() {
                     assert!(!action.detect_root);
                     assert_eq!(before, session.stamp());
                     request
-                        .commit_sample_load(session, asset.clone(), None)
+                        .commit_sample_load(session, asset.clone(), Some(59))
                         .unwrap();
                 },
             );
@@ -242,6 +242,16 @@ fn kit_tools_mosaic_edits_scope_samples_and_preserve_undo() {
     assert!(program.contains("zone f=0 root=61 klo=59 khi=60"));
 
     owner(&mut server, &mut session, |client| {
+        for invalid in [
+            json!({"trackId":track,"zone":0,"gainDb":6,"group":u64::MAX}),
+            json!({"trackId":track,"zone":0,"remove":true,"root":"Q2"}),
+            json!({"trackId":track,"zone":0,"remove":true,"gainDb":-4}),
+            json!({"trackId":track,"zone":0,"gainDb":6,"loop":"invalid"}),
+        ] {
+            let denied = client.tool("set_mosaic_zone", invalid, None);
+            assert_eq!(denied["result"]["isError"], true);
+            assert_eq!(recent(&denied), recent(&reply));
+        }
         assert_eq!(
             result(&client.tool(
                 "set_mosaic_zone",
