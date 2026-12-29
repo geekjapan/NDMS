@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ndms_midi::MidiEventKind;
 
-const PEDALS: [u8; 3] = [64, 66, 67];
+pub(crate) const PEDALS: [u8; 3] = [64, 66, 67];
 const OWNERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,24 +77,24 @@ enum Dial {
     Pressure,
 }
 
-/// The keys that inputs hold down and the controllers they left away from rest.
+/// The keys that inputs hold down and where they left each controller.
 /// A take that starts now begins with them (render/RenderLiveMidi.cpp:645-705).
 #[derive(Clone, Default)]
 pub(crate) struct Down {
     keys: Vec<(Option<u64>, Input, MidiEventKind)>,
-    dials: Vec<(Input, Dial, MidiEventKind)>,
+    dials: Vec<(u64, Input, Dial, MidiEventKind)>,
 }
 
 impl Down {
-    /// Follow one message. `at` is when a key went down on a running transport.
-    pub(crate) fn fold(&mut self, at: Option<u64>, input: Input, kind: MidiEventKind) {
-        let (dial, resting) = match kind {
+    /// Follow one message. A key keeps when it went down if the transport is `rolling`.
+    pub(crate) fn fold(&mut self, at: u64, rolling: bool, input: Input, kind: MidiEventKind) {
+        let dial = match kind {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
             } => {
                 self.lift(input, pitch);
                 if velocity > 0.0 {
-                    self.keys.push((at, input, kind));
+                    self.keys.push((rolling.then_some(at), input, kind));
                 }
                 return;
             }
@@ -109,25 +109,20 @@ impl Down {
                 let (Some(high), Some(low)) = (self.dial(input, 101), self.dial(input, 100)) else {
                     return;
                 };
-                (Dial::Registered(high, low), false)
+                Dial::Registered(high, low)
             }
             MidiEventKind::ControlChange {
                 controller: 38 | 96..=99 | 121..,
                 ..
             } => return,
-            MidiEventKind::ControlChange { controller, value } => (
-                Dial::Controller(controller),
-                value == 0 && !matches!(controller, 100 | 101),
-            ),
-            MidiEventKind::PitchBend { value } => (Dial::Bend, value == 8192),
-            MidiEventKind::ChannelPressure { value } => (Dial::Pressure, value == 0),
+            MidiEventKind::ControlChange { controller, .. } => Dial::Controller(controller),
+            MidiEventKind::PitchBend { .. } => Dial::Bend,
+            MidiEventKind::ChannelPressure { .. } => Dial::Pressure,
             _ => return,
         };
         self.dials
-            .retain(|&(owner, moved, _)| (owner, moved) != (input, dial));
-        if !resting {
-            self.dials.push((input, dial, kind));
-        }
+            .retain(|&(_, owner, moved, _)| (owner, moved) != (input, dial));
+        self.dials.push((at, input, dial, kind));
     }
 
     pub(crate) fn clear(&mut self) {
@@ -141,7 +136,7 @@ impl Down {
             *at = at.filter(|&at| rolling_since.is_some_and(|start| at >= start));
             input.device = device;
         }
-        for (input, ..) in &mut self.dials {
+        for (_, input, ..) in &mut self.dials {
             input.device = device;
         }
         self
@@ -151,22 +146,23 @@ impl Down {
         self.keys.iter().copied()
     }
 
-    /// The messages that set the controllers again.
-    pub(crate) fn controllers(&self) -> Vec<(Input, MidiEventKind)> {
+    /// The messages that set the controllers again, each with when it was moved.
+    pub(crate) fn controllers(&self) -> Vec<(u64, (Input, MidiEventKind))> {
         let mut messages = Vec::new();
-        for &(input, dial, kind) in &self.dials {
+        for &(at, input, dial, kind) in &self.dials {
             if let Dial::Registered(high, low) = dial {
                 for (controller, value) in [(101, high), (100, low)] {
-                    messages.push((input, MidiEventKind::ControlChange { controller, value }));
+                    let select = MidiEventKind::ControlChange { controller, value };
+                    messages.push((at, (input, select)));
                 }
-                messages.push((input, kind));
+                messages.push((at, (input, kind)));
             }
         }
         messages.extend(
             self.dials
                 .iter()
-                .filter(|(_, dial, _)| !matches!(dial, Dial::Registered(..)))
-                .map(|&(input, _, kind)| (input, kind)),
+                .filter(|(_, _, dial, _)| !matches!(dial, Dial::Registered(..)))
+                .map(|&(at, input, _, kind)| (at, (input, kind))),
         );
         messages
     }
@@ -179,7 +175,7 @@ impl Down {
     }
 
     fn dial(&self, input: Input, controller: u8) -> Option<u8> {
-        self.dials.iter().find_map(|&(owner, dial, kind)| {
+        self.dials.iter().find_map(|&(_, owner, dial, kind)| {
             if (owner, dial) != (input, Dial::Controller(controller)) {
                 return None;
             }

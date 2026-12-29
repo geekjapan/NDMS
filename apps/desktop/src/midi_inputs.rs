@@ -100,7 +100,7 @@ impl Source {
             Delivery::Midi(MidiInputPoll::Event(packet)) => {
                 if !claimed && let Some((channel, kind)) = decode(packet.words()[0]) {
                     self.down
-                        .fold(Some(packet.host_time), Input { device: 0, channel }, kind);
+                        .fold(packet.host_time, true, Input { device: 0, channel }, kind);
                 }
             }
             Delivery::SurfaceClaimed(_)

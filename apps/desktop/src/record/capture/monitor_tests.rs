@@ -676,9 +676,19 @@ fn f0863_a_take_starts_with_the_controllers_that_are_away_from_rest() {
     let key = play_a_key(&mut studio, PORT);
     studio.stop();
     assert_eq!(studio.notes(0), [studio.landed(key, 0)]);
+    let expected = [
+        (1, 0., 80. / 127.),
+        (64, 0., 1.),
+        (128, 0., f64::from(ndms_midi::normalized_wheel(96 << 7))),
+    ];
+    assert_eq!(first_moves(&studio), expected);
+}
+
+/// Each controller of the take with its first beat and value.
+fn first_moves(studio: &Studio) -> Vec<(u64, f64, f64)> {
     let session = &studio.app.workspace.as_ref().unwrap().session;
     let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
-    let first: Vec<_> = crate::song::array(&clip["controllers"])
+    crate::song::array(&clip["controllers"])
         .iter()
         .map(|curve| {
             let first = |points: &str| curve[points][0].as_f64().unwrap();
@@ -688,13 +698,46 @@ fn f0863_a_take_starts_with_the_controllers_that_are_away_from_rest() {
                 first("values"),
             )
         })
-        .collect();
-    let expected = [
-        (1, 0., 80. / 127.),
-        (64, 0., 1.),
-        (128, 0., f64::from(ndms_midi::normalized_wheel(96 << 7))),
+        .collect()
+}
+
+/// EngineRuntime::liveCtlFor (render/RenderLiveMidi.cpp:733-762).
+#[test]
+fn f0863_a_take_starts_with_the_input_that_moved_a_controller_last() {
+    let (wheel, pedal) = (|value| [0xb0, 1, value], |value| [0xb0, 64, value]);
+    let cases = [
+        (vec![(OTHER, wheel(40)), (PORT, wheel(80))], Some((1, 80))),
+        (vec![(PORT, wheel(80)), (OTHER, wheel(40))], Some((1, 40))),
+        (
+            vec![(OTHER, wheel(80)), (PORT, wheel(9)), (PORT, wheel(0))],
+            None,
+        ),
+        (
+            vec![(PORT, [0xb3, 1, 80]), (PORT, wheel(9)), (PORT, wheel(0))],
+            None,
+        ),
+        // A pedal stays down while one input holds it.
+        (
+            vec![(OTHER, pedal(127)), (PORT, pedal(127)), (PORT, pedal(0))],
+            Some((64, 127)),
+        ),
     ];
-    assert_eq!(first, expected, "{clip}");
+    for (moves, expected) in cases {
+        let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+        for &(port, bytes) in &moves {
+            studio.send(port, bytes);
+        }
+        studio.run(5);
+        studio.record();
+        studio.run(10);
+        play_a_key(&mut studio, PORT);
+        studio.stop();
+        let expected: Vec<_> = expected
+            .map(|(controller, value)| (controller, 0., f64::from(value) / 127.))
+            .into_iter()
+            .collect();
+        assert_eq!(first_moves(&studio), expected, "{moves:?}");
+    }
 }
 
 /// A take writes the lane of a controller that moves (recording/RecordingMidiFold.cpp:91-133).

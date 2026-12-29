@@ -9,7 +9,7 @@ use ndms_midi::{
 };
 use ndms_recording::MidiInput as RecordingMidiInput;
 
-use crate::held_input::{Down, Held, Input, Press};
+use crate::held_input::{Down, Held, Input, PEDALS, Press};
 use crate::midi_inputs::{Delivery, Subscription, decode};
 use crate::settings::MpeInputPreferences;
 
@@ -50,8 +50,8 @@ struct Moment {
     frame: u64,
     /// Frames before the take, for a note that started earlier.
     pickup: Option<u64>,
-    /// The key or controller was down before the take.
-    held: bool,
+    /// When a key or controller that was down before the take was moved.
+    held: Option<u64>,
 }
 
 struct Played {
@@ -66,6 +66,18 @@ impl Played {
     fn sample(&self) -> i128 {
         i128::from(self.at.frame) - i128::from(self.at.pickup.unwrap_or(0))
     }
+
+    /// The controller and value that an input left before the take. Parameter selection and
+    /// data entry belong to their channel and are no controller of the instrument.
+    fn left_controller(&self) -> Option<(u8, f32)> {
+        self.at.held?;
+        match self.kind.with_normalized_controller() {
+            MidiEventKind::Controller {
+                controller, value, ..
+            } if !matches!(controller, 6 | 38 | 96..=101) => Some((controller, value)),
+            _ => None,
+        }
+    }
 }
 
 impl Lanes {
@@ -78,7 +90,30 @@ impl Lanes {
         }
     }
 
+    /// Of the inputs that moved a controller, a take starts with the last one, if that is away
+    /// from rest. A pedal is down while any input holds it (render/RenderLiveMidi.cpp:733-762).
+    fn settle(&mut self) {
+        let mut last = BTreeMap::new();
+        for (order, event) in self.played.iter().enumerate() {
+            if let Some((controller, _)) = event.left_controller() {
+                let moved = (event.at.held, order);
+                let last = last.entry((event.track, controller)).or_insert(moved);
+                *last = moved.max(*last);
+            }
+        }
+        let mut order = 0..;
+        self.played.retain(|event| {
+            let order = order.next();
+            event.left_controller().is_none_or(|(controller, value)| {
+                value != 0.0
+                    && (PEDALS.contains(&controller)
+                        || last.get(&(event.track, controller)).map(|last| last.1) == order)
+            })
+        });
+    }
+
     fn flush(&mut self) {
+        self.settle();
         self.played.sort_by_key(Played::sample);
         for event in self.played.drain(..) {
             let held = self.held.entry(event.track).or_default();
@@ -86,11 +121,9 @@ impl Lanes {
             held.play(event.input, event.kind, |channel, kind| {
                 // Only a move writes a lane, and the lane wins over the clip
                 // (recording/RecordingMidiFold.cpp:91-133, 157-167).
-                if event.at.held
-                    && let MidiEventKind::Controller { controller, .. } =
-                        kind.with_normalized_controller()
-                    && self.automated.contains(&(event.track, controller))
-                {
+                if event.left_controller().is_some_and(|(controller, _)| {
+                    self.automated.contains(&(event.track, controller))
+                }) {
                     return;
                 }
                 let events = [MidiEvent {
@@ -477,7 +510,7 @@ impl Source {
             input,
             kind,
         } = press;
-        let at = Some(at).filter(|&at| self.rolling_since.is_some_and(|start| at >= start));
+        let rolling = self.rolling_since.is_some_and(|start| at >= start);
         let gamepad = input == Input::GAMEPAD;
         let others = self
             .virtual_routes
@@ -493,8 +526,11 @@ impl Source {
                 continue;
             }
             match &mut routes.before {
-                Some(before) => before.fold(at, input, kind),
-                None => capture.held(&mut self.lanes, routes, at, (input, kind))?,
+                Some(before) => before.fold(at, rolling, input, kind),
+                None => {
+                    let at = rolling.then_some(at);
+                    capture.held(&mut self.lanes, routes, at, (input, kind))?;
+                }
             }
         }
         Ok(())
@@ -717,13 +753,13 @@ impl CaptureTime {
         if host_time < self.clock.host_time
             && let Some(before) = &mut routes.before
         {
-            before.fold(self.rolling.then_some(host_time), input, kind);
+            before.fold(host_time, self.rolling, input, kind);
             return Ok(());
         }
         self.start(lanes, routes)?;
         // The driver can deliver a packet from before the first moment after the take began.
         let host_time = host_time.max(self.clock.host_time);
-        self.place(lanes, routes, host_time, false, (input, kind))
+        self.place(lanes, routes, host_time, None, (input, kind))
     }
 
     /// Start the take on these inputs once its first moment has passed.
@@ -740,8 +776,8 @@ impl CaptureTime {
         let Some(before) = routes.before.take() else {
             return Ok(());
         };
-        for event in before.controllers() {
-            self.place(lanes, routes, self.clock.host_time, true, event)?;
+        for (at, event) in before.controllers() {
+            self.place(lanes, routes, self.clock.host_time, Some(at), event)?;
         }
         for (at, input, kind) in before.keys() {
             self.held(lanes, routes, at, (input, kind))?;
@@ -763,12 +799,13 @@ impl CaptureTime {
             None => 0,
         };
         if pickup <= 0 {
-            return self.place(lanes, routes, self.clock.host_time, true, event);
+            let start = self.clock.host_time;
+            return self.place(lanes, routes, start, Some(start), event);
         }
         let moment = Moment {
             frame: self.clock.frame,
             pickup: Some(pickup as u64),
-            held: true,
+            held: at,
         };
         self.route(lanes, routes, moment, event);
         Ok(())
@@ -779,7 +816,7 @@ impl CaptureTime {
         lanes: &mut Lanes,
         routes: &mut Routes,
         host_time: u64,
-        held: bool,
+        held: Option<u64>,
         event: (Input, MidiEventKind),
     ) -> Result<(), String> {
         let Some(offset) =
@@ -823,7 +860,7 @@ impl CaptureTime {
         lanes: &mut Lanes,
         routes: &mut Routes,
         frame: u64,
-        event: Option<(bool, (Input, MidiEventKind))>,
+        event: Option<(Option<u64>, (Input, MidiEventKind))>,
     ) {
         if let Some(gate) = &routes.gate
             && frame < gate.frame
@@ -832,7 +869,7 @@ impl CaptureTime {
         {
             physical.prime(input.channel, kind);
         }
-        let held = event.is_some_and(|(held, _)| held);
+        let held = event.and_then(|(held, _)| held);
         forward(
             &mut routes.gate,
             frame,
@@ -895,7 +932,7 @@ fn route_midi(
 ) {
     let mut push = |kind| {
         // A held key brings no expression until its player moves again.
-        if at.held && matches!(kind, MidiEventKind::Expression { .. }) {
+        if at.held.is_some() && matches!(kind, MidiEventKind::Expression { .. }) {
             return;
         }
         for &(track, channels) in tracks {
@@ -957,7 +994,7 @@ mod tests {
         word: u32,
     ) {
         let (channel, kind) = decode(word).unwrap();
-        let event = (false, (routes.input(channel), kind));
+        let event = (None, (routes.input(channel), kind));
         capture.forward(lanes, routes, frame, Some(event));
     }
 
@@ -1328,7 +1365,7 @@ mod tests {
                         Moment {
                             frame,
                             pickup,
-                            held: false,
+                            held: None,
                         },
                         (Input::GAMEPAD, kind),
                         None,
@@ -1473,7 +1510,7 @@ mod tests {
                 &mut lanes,
                 &mut routes[0],
                 frame,
-                Some((false, (Input::GAMEPAD, event))),
+                Some((None, (Input::GAMEPAD, event))),
             );
         }
         // Poll each input separately, as CaptureTime does for connected ports.
