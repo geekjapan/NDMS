@@ -48,6 +48,11 @@ enum Endpoint {
         track: usize,
         outer: Option<usize>,
     },
+    ChainInstrument {
+        track: usize,
+        outer: Option<usize>,
+        chain: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -258,7 +263,22 @@ impl Modulation {
                     if let TrackSource::Instrument(source) = &mut prepared[track] {
                         source
                             .automation
-                            .midi_driven_by_cv(chain, slot, parameter as usize);
+                            .chain_driven_by_cv(chain, Some(slot), parameter as usize);
+                    }
+                }
+                Endpoint::ChainInstrument {
+                    track,
+                    outer: None,
+                    chain,
+                }
+                | Endpoint::InstrumentParameter {
+                    track,
+                    outer: Some(chain),
+                } => {
+                    if let TrackSource::Instrument(source) = &mut prepared[track] {
+                        source
+                            .automation
+                            .chain_driven_by_cv(chain, None, parameter as usize);
                     }
                 }
                 _ => {}
@@ -415,6 +435,21 @@ impl Modulation {
                                 rack.set_chain_midi_parameter(
                                     chain,
                                     slot,
+                                    parameter as usize,
+                                    value,
+                                );
+                            }
+                        }
+                        Endpoint::ChainInstrument {
+                            track,
+                            outer,
+                            chain,
+                        } => {
+                            if let TrackSource::Instrument(source) = &mut tracks[track]
+                                && let Some(rack) = source.instrument.rack_mut(outer)
+                            {
+                                rack.set_chain_instrument_parameter(
+                                    chain,
                                     parameter as usize,
                                     value,
                                 );
@@ -610,9 +645,14 @@ fn address(
             chain,
             slot,
         },
-        (1, chain, None) if device == -1 => Endpoint::InstrumentParameter {
+        (1, None, None) if device == -1 => Endpoint::InstrumentParameter {
             track: instrument()?,
-            outer: chain,
+            outer: None,
+        },
+        (1, Some(chain), None) => Endpoint::ChainInstrument {
+            track: instrument()?,
+            outer: outer()?,
+            chain,
         },
         (2, None, None) if device >= 0 => Endpoint::Midi {
             track: instrument()?,
@@ -851,6 +891,52 @@ impl PortResolver<'_> {
                     None
                 };
                 (value, lane, Vec::new())
+            }
+            Endpoint::ChainInstrument {
+                track,
+                outer,
+                chain,
+            } => {
+                if outer.is_none() && self.instrument_rack(track, Some(chain)).is_some() {
+                    return self.read(Address {
+                        endpoint: Endpoint::InstrumentParameter {
+                            track,
+                            outer: Some(chain),
+                        },
+                        parameter,
+                    });
+                }
+                if self.instrument_rack(track, outer).is_none() {
+                    return Err(invalid("missing CV instrument rack"));
+                }
+                let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
+                let child = &state
+                    .chains
+                    .get(chain)
+                    .ok_or_else(|| invalid("missing CV instrument chain"))?
+                    .instrument;
+                let index = parameter as usize;
+                if !child.plugin_id.is_empty()
+                    || ndms_instruments::cv_parameter_id(child.kind, index).is_none()
+                {
+                    return Err(unsupported("non-modulatable rack instrument parameter"));
+                }
+                let values = ndms_instruments::parameter_values(
+                    child.kind,
+                    child.payload.bytes().filter(|data| !data.is_empty()),
+                )
+                .map_err(|source| RenderError::Instrument {
+                    location: "CV rack instrument".into(),
+                    source,
+                })?;
+                let initial = *values
+                    .get(index)
+                    .ok_or_else(|| invalid("invalid CV rack instrument parameter"))?;
+                (
+                    (Parameter { min: 0.0, max: 1.0 }, initial.clamp(0.0, 1.0)),
+                    None,
+                    Vec::new(),
+                )
             }
             Endpoint::InstrumentParameter { track, outer }
                 if outer.is_none()
