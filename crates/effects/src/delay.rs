@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod chamber;
-pub use chamber::{ChamberIrPreview, encode_chamber_ir};
+pub use chamber::{ChamberIrPreview, encode_chamber_ir, encode_cut_chamber_ir};
 mod history;
 mod reverb;
 pub use reverb::reverb_comb_wrap_selftest;
