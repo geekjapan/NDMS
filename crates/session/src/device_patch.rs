@@ -5,7 +5,7 @@
 mod catalog;
 pub mod faceplate;
 mod lower;
-pub use catalog::{Signal, list};
+pub use catalog::{Definition, Port, Signal, definitions, list};
 
 use std::collections::{HashMap, HashSet};
 

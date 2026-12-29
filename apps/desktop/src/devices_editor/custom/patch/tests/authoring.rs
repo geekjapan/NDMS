@@ -35,3 +35,43 @@ fn f2379_start_convert_back_and_history_keep_exact_source_for_each_kind() {
         assert_eq!(ui.draft().source, patch);
     }
 }
+
+#[test]
+fn f2379_palette_selection_move_duplicate_and_delete_are_one_step_each() {
+    let mut ui = Headless::new(super::SOURCE);
+    ui.click("Add box");
+    ui.click("Values");
+    assert!(ui.find("Add Gain").is_none());
+    ui.click("Add Formula");
+    let added = ui.graph();
+    assert_eq!(added["blocks"][4]["formula"], "out = x");
+    assert_eq!(added["blocks"][4]["id"], "formula1");
+    let start = ui.bounds("Select formula1").center();
+    let delta = eframe::egui::vec2(48.0, 26.0);
+    ui.pointer_drag(start, start + delta);
+    let moved = ui.graph();
+    assert_ne!(moved["layout"]["formula1"], added["layout"]["formula1"]);
+    assert!(
+        ui.bounds("Select formula1")
+            .center()
+            .distance(start + delta)
+            < 1.5
+    );
+    ui.click("Duplicate box");
+    let copied = ui.graph();
+    assert_eq!(copied["blocks"][5]["inputs"], serde_json::json!(["x"]));
+    assert_eq!(copied["blocks"][5]["id"], "formula2");
+    assert_eq!(copied["wires"], added["wires"]);
+    ui.click("Select gain");
+    ui.click("Remove box");
+    assert!(ui.graph()["layout"].get("gain").is_none());
+    assert_eq!(ui.graph()["wires"], serde_json::json!([]));
+    for revision in [copied, moved, added] {
+        ui.click("Undo patch edit");
+        assert_eq!(ui.graph(), revision);
+    }
+    ui.click("Undo patch edit");
+    assert_eq!(ui.draft().source, super::SOURCE);
+    ui.click("Redo patch edit");
+    assert_eq!(ui.graph()["blocks"][4]["id"], "formula1");
+}

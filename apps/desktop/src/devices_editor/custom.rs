@@ -819,7 +819,7 @@ fn edit_source(
         changed |= egui::ScrollArea::vertical()
             .id_salt("custom-patch-board")
             .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
-            .show(ui, |ui| editor.edit(ui, &mut draft.source))
+            .show(ui, |ui| editor.edit(ui, &mut draft.source, kind))
             .inner;
         egui::CollapsingHeader::new("Patch JSON")
             .default_open(true)
