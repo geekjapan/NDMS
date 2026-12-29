@@ -1142,3 +1142,94 @@ fn footer_wraps_inside_a_narrow_mixer_and_invalid_saved_heights_use_the_default(
     assert_eq!(view.edge(MIXER), wide);
     assert_eq!(view.app.settings.current.dock_sizes.mixer, Some(80.));
 }
+
+#[test]
+fn a_short_window_can_shrink_the_mixer_scroll_to_the_last_track_and_close_the_dock() {
+    use crate::settings::SessionGridOrientation;
+    use crate::studio::SessionSelection;
+    use eframe::egui::MouseWheelUnit;
+    use serde_json::json;
+
+    for page in [View::Arrangement, View::Session] {
+        let mut view = Harness::new(Preferences::default());
+        view.size = vec2(1280., 810.);
+        view.app.browser_visible = false;
+        view.app.view = page;
+        view.app.settings.current.session_grid = SessionGridOrientation::Across;
+        view.app.settings.current.dock_sizes.mixer = Some(370.);
+        let tracks: Vec<_> = (1..=10)
+            .map(|n| {
+                json!({
+                    "type":1, "name":format!("Channel {n}"),
+                    "midiClips":[{"startBeat":1, "lengthBeats":4, "name":format!("Phrase {n}")}]
+                })
+            })
+            .collect();
+        let doc = ndms_project::ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39, "tracks":tracks}))
+            .unwrap();
+        let workspace = Workspace::new(doc, &view.context, false);
+        let last_track = workspace.session.track_id(9).unwrap();
+        let original = workspace.session.document().manifest().clone();
+        view.app.workspace = Some(workspace);
+        let tall = view.edge(MIXER);
+        view.drag(MIXER, vec2(0., 140.), vec2(0., 1.));
+        let short = view.edge(MIXER);
+        assert!(short.top() > tall.bottom());
+        let (first, last) = if page == View::Arrangement {
+            ("Phrase 1", "Phrase 10")
+        } else {
+            (
+                "Edit slot on Channel 1 in scene 2",
+                "Edit slot on Channel 10 in scene 2",
+            )
+        };
+        let initial = view.frame(vec![]);
+        assert!(rect(&initial, last).is_none_or(|row| row.top() >= short.top()));
+        let at = rect(&initial, first).unwrap().center();
+        assert!(at.y < short.top(), "{first} at {at:?}, mixer {short:?}");
+        view.frame(vec![
+            Event::PointerMoved(at),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -2400.),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..10 {
+            view.frame(vec![]);
+        }
+        let target =
+            rect(&view.frame(vec![]), last).unwrap_or_else(|| panic!("could not scroll to {last}"));
+        assert!(
+            target.bottom() <= short.top(),
+            "{last} at {target:?}, mixer {short:?}"
+        );
+        let at = target.center();
+        for pressed in [true, false] {
+            let mut actions = vec![];
+            view.frame_with_actions(
+                vec![Event::PointerMoved(at), pointer(at, pressed)],
+                &mut actions,
+            );
+            for action in actions {
+                view.app.dispatch(action, &view.context);
+            }
+        }
+        let workspace = view.app.workspace.as_ref().unwrap();
+        if page == View::Arrangement {
+            let selected = workspace.arrangement.selection.unwrap();
+            assert_eq!(selected.track, last_track);
+            assert_eq!(selected.clip, Some(0));
+        } else {
+            assert!(matches!(
+                view.app.studio.session_selection(&workspace.session),
+                Some(SessionSelection::Slot { track, scene: 1 }) if track == last_track
+            ));
+        }
+        assert_eq!(workspace.session.document().manifest(), &original);
+        assert!(!workspace.session.can_undo());
+        view.activate("Hide mixer");
+        assert!(rect(&view.frame(vec![]), MIXER).is_none());
+    }
+}
