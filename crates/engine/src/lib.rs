@@ -7,6 +7,8 @@ mod effect_observation;
 mod effects;
 pub use effect_observation::{ActionSender, EffectId, EffectObserver, EffectReadback};
 pub use effects::InsertContinuation;
+mod continuity;
+pub use continuity::TrackMap;
 mod device_actions;
 pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};
 pub use ndms_effects::DeviceAction;
