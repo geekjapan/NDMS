@@ -106,9 +106,12 @@ enum View {
 pub(crate) struct Downloads {
     project_plugins: project_plugins::Panel,
     store: Option<Store>,
+    logs: Option<PathBuf>,
     initializing: bool,
     view: View,
     catalog: Option<Catalog>,
+    /// Plug-ins for this computer in the last catalog that listed plug-ins.
+    plugins: Option<Vec<Key>>,
     source_input: String,
     installed: Vec<Installed>,
     roots_changed: bool,
@@ -149,7 +152,7 @@ struct Worker {
 enum Outcome {
     Plugin(project_plugins::Ready),
     Catalog(Catalog, BTreeSet<Key>),
-    Installed(Vec<Installed>, &'static str),
+    Installed(Vec<Installed>, String),
     Review(Plan),
     Preview(Preview),
 }
@@ -199,6 +202,7 @@ impl Downloads {
         Self {
             project_plugins: project_plugins::Panel::default(),
             store: state_root.map(|root| Store::new(root.join("catalog"))),
+            logs: state_root.map(|root| root.join(crate::settings::storage::LOGS)),
             initializing: true,
             view: if state_root.is_some() {
                 View::Catalog
@@ -206,6 +210,7 @@ impl Downloads {
                 View::BuiltInSkills
             },
             catalog: None,
+            plugins: None,
             source_input: String::new(),
             installed: Vec::new(),
             roots_changed: false,
@@ -368,7 +373,7 @@ impl Downloads {
                     ui.label(language.text("Downloads need an NDMS storage folder."));
                 }
             });
-        self.show_confirmation(ctx);
+        self.show_confirmation(ctx, language);
         self.show_preview(ctx, language);
         manage_models
     }
@@ -664,6 +669,9 @@ impl Downloads {
                                         }
                                     } else if item.key.kind == Kind::Plugin {
                                         ui.label("Choose this bundle from the VST3 picker to review its contents before scanning.");
+                                        if let Some(text) = skipped_items(item, language) {
+                                            ui.label(text);
+                                        }
                                     }
                                 },
                             );
@@ -777,7 +785,7 @@ impl Downloads {
         );
     }
 
-    fn show_confirmation(&mut self, ctx: &Context) {
+    fn show_confirmation(&mut self, ctx: &Context, language: Language) {
         let Some(plan) = &self.confirmation else {
             return;
         };
@@ -809,7 +817,7 @@ impl Downloads {
                                 previous.name, previous.version
                             ));
                         }
-                        show_package(ui, item);
+                        show_reviewed_package(ui, item, language);
                         if let Some(path) = plan.sample_path(&item.key) {
                             ui.label("Install in");
                             ui.label(path.display().to_string());
@@ -858,19 +866,31 @@ impl Downloads {
             && let (Some(store), Some(plan)) = (self.store.clone(), self.confirmation.take())
         {
             let typed = std::mem::take(&mut self.typed);
+            let logs = self.logs.clone();
             self.start_job(ctx, includes_sample_pack(&plan), move |cancel, progress| {
-                store
-                    .apply(plan, &typed, cancel, progress)
-                    .map(|installed| {
-                        Outcome::Installed(
-                            installed,
-                            if confirm == "INSTALL" {
-                                "Installation complete."
-                            } else {
-                                "Removal complete."
-                            },
-                        )
-                    })
+                let added: BTreeSet<_> = plan
+                    .packages()
+                    .iter()
+                    .map(|item| item.key.clone())
+                    .collect();
+                let installed = store.apply(plan, &typed, cancel, progress)?;
+                let mut message = String::from(if confirm == "INSTALL" {
+                    "Installation complete."
+                } else {
+                    "Removal complete."
+                });
+                for item in installed.iter().filter(|item| added.contains(&item.key)) {
+                    if let Some(text) = skipped_items(item, Language::English) {
+                        let text = format!("{} {}: {text}", item.name, item.version);
+                        message.push('\n');
+                        message.push_str(&text);
+                        // The receipt keeps the same facts, so a log that fails loses nothing.
+                        if let Some(logs) = &logs {
+                            let _ = append_log(logs, &text);
+                        }
+                    }
+                }
+                Ok(Outcome::Installed(installed, message))
             });
         } else if modal.inner.1 || modal.should_close() {
             self.confirmation = None;
@@ -929,7 +949,9 @@ impl Downloads {
         if let Some(store) = self.store.clone() {
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                store.installed().map(|items| Outcome::Installed(items, ""))
+                store
+                    .installed()
+                    .map(|items| Outcome::Installed(items, String::new()))
             });
         }
     }
@@ -987,6 +1009,52 @@ impl Downloads {
         }
     }
 
+    fn set_catalog(&mut self, catalog: Catalog) {
+        let plugins = || {
+            let packages = catalog.packages().iter();
+            packages.filter(|package| package.key.kind == Kind::Plugin)
+        };
+        if catalog.source().registry_kind() == Some(Kind::Plugin) || plugins().next().is_some() {
+            self.plugins = Some(
+                plugins()
+                    .filter(|package| package.desktop_unavailable_reason().is_none())
+                    .map(|package| package.key.clone())
+                    .collect(),
+            );
+        }
+        self.catalog = Some(catalog);
+    }
+
+    /// Plug-ins from the loaded catalog that are not installed. `None` before the first catalog.
+    pub(crate) fn installable_plugins(&self) -> Option<usize> {
+        let missing = |key: &&Key| !self.installed.iter().any(|item| &item.key == *key);
+        Some(self.plugins.as_ref()?.iter().filter(missing).count())
+    }
+
+    /// Returns true when the user opens the Downloads window.
+    pub(crate) fn show_settings_page(
+        &self,
+        ui: &mut Ui,
+        window_open: bool,
+        language: Language,
+    ) -> bool {
+        ui.label(match self.installable_plugins() {
+            Some(count) => language
+                .text("Plug-ins you can install: {count}")
+                .replace("{count}", &count.to_string()),
+            None => language
+                .text(
+                    "Load the plug-in catalog in Downloads to count the plug-ins you can install.",
+                )
+                .into(),
+        });
+        let opened = ui.button(language.text("Open Downloads…")).clicked();
+        if window_open {
+            ui.small(language.text("Apply or cancel these settings to use Downloads."));
+        }
+        opened
+    }
+
     fn set_installed(&mut self, items: Vec<Installed>) {
         for item in self.installed.iter().chain(&items) {
             if let Some(pack) = item.sample_path()
@@ -1030,7 +1098,7 @@ impl Downloads {
                 if matches!(self.preview, Some(Preview::Theme { .. })) {
                     self.preview = None;
                 }
-                self.catalog = Some(catalog);
+                self.set_catalog(catalog);
                 self.selected_catalog.clear();
                 self.focus_package = None;
             }
@@ -1040,7 +1108,7 @@ impl Downloads {
                 }
                 self.set_installed(items);
                 if !message.is_empty() {
-                    self.notice = Some(Ok(message.into()));
+                    self.notice = Some(Ok(message));
                 }
             }
             Ok(Outcome::Review(plan)) => {
@@ -1060,6 +1128,34 @@ impl Drop for Downloads {
             worker.cancel.cancel();
         }
     }
+}
+
+/// Names what an archive had beside its plug-in, if anything was left out.
+fn skipped_items(item: &Installed, language: Language) -> Option<String> {
+    let skipped = &item.skipped;
+    if skipped.is_empty() {
+        return None;
+    }
+    let mut names = skipped.names.join(", ");
+    if skipped.count > skipped.names.len() {
+        names.push_str(", …");
+    }
+    let text =
+        language.text("Items outside the plug-in that were not installed ({count}): {names}");
+    Some(
+        text.replace("{count}", &skipped.count.to_string())
+            .replace("{names}", &names),
+    )
+}
+
+fn append_log(folder: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(folder)?;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("plugin-install.log"))?;
+    writeln!(log, "{line}")
 }
 
 fn included_skill(package: &Package) -> bool {
@@ -1231,6 +1327,17 @@ fn show_package(ui: &mut Ui, package: &Package) {
     }
 }
 
+/// Names what the installation agrees to, before the user confirms it.
+fn show_reviewed_package(ui: &mut Ui, package: &Package, language: Language) {
+    show_package(ui, package);
+    if package.opens_disk_image() {
+        ui.strong(
+            language
+                .text("Installing accepts the disk image's license agreement and opens the image."),
+        );
+    }
+}
+
 fn byte_label(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -1340,7 +1447,7 @@ mod tests {
             downloads.start_job(&ctx, tracks_folder, move |cancel, _| {
                 paused.recv().unwrap();
                 cancel.check()?;
-                Ok(Outcome::Installed(vec![], "Complete"))
+                Ok(Outcome::Installed(vec![], "Complete".into()))
             });
             downloads.set_sample_folder(Some(temp.path()));
             assert!(downloads.active.as_ref().unwrap().cancel.check().is_ok());
@@ -1690,43 +1797,182 @@ mod tests {
         assert!(!labels.contains("Effects"));
     }
 
-    #[test]
-    fn f1687_unavailable_plugins_follow_a_counted_heading() {
-        use egui::epaint::Shape;
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("index.json");
-        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+    fn plugin_entry(id: &str, platform: &str, file: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": format!("Fixture {id}"), "developer": "Example",
+            "license": "MIT", "repo": "https://example.invalid/fixture",
+            "provides": [{"format": "VST3", "name": id}],
+            "versions": [{"version": "1.0", "assets": {(platform): {
+                "url": file, "size": 1, "sha256": "00".repeat(32), "bundles": ["Test.vst3"]
+            }}}]
+        })
+    }
+
+    fn this_platform() -> &'static str {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
             ("macos", _) => "macos-universal",
             ("linux", "aarch64") => "linux-arm64",
             ("linux", _) => "linux-x64",
             ("windows", "aarch64") => "windows-arm64",
             _ => "windows-x64",
+        }
+    }
+
+    fn load_plugins(path: &Path, plugins: &[serde_json::Value]) -> Catalog {
+        let index = serde_json::json!({"schema": 1, "plugins": plugins});
+        fs::write(path, index.to_string()).unwrap();
+        Catalog::load(Source::file(path).unwrap(), &Cancellation::default()).unwrap()
+    }
+
+    /// Nota counts registry plug-ins with an asset for this computer that are not installed.
+    /// `PreferencesWindow.Store.cs:292-298`, `PreferencesWindow.cs:319-325`.
+    #[test]
+    fn f1687_settings_badge_counts_plugins_left_to_install() {
+        use egui::accesskit::{Action as Input, ActionRequest, Node, NodeId};
+        let root = tempfile::tempdir().unwrap();
+        let receipt = serde_json::json!({"installed": [{
+            "key": {"kind": "plugin", "id": "b"}, "name": "Fixture b", "version": "1.0",
+            "license": "MIT", "author": "Test", "attribution": "",
+            "publisherSource": "", "catalogSource": "", "assetSource": "",
+            "sha256": "00".repeat(32), "catalogSha256": "00".repeat(32), "size": 1,
+            "installedAt": 0, "directory": ".package-0123456789ab", "pluginBundle": "Test.vst3",
+        }]});
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = crate::Desktop::initialize(&ctx, vec![], None, None, Default::default());
+        app.downloads = Downloads::new(Some(root.path()));
+        app.downloads.initializing = false;
+        app.settings.open();
+        let frame = |app: &mut crate::Desktop, target: Option<NodeId>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: target
+                    .map(|target| {
+                        egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: Input::Click,
+                            target,
+                            data: None,
+                        })
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.settings_window(ctx, true, &mut vec![]))
         };
-        let entry = |id: &str, platform: &str| {
-            serde_json::json!({
-                "id": id, "name": format!("Fixture {id}"), "developer": "Example",
-                "license": "MIT", "repo": "https://example.invalid/fixture",
-                "provides": [{"format": "VST3", "name": id}],
-                "versions": [{"version": "1.0", "assets": {(platform): {
-                    "url": "fixture.tar.gz", "size": 1, "sha256": "00".repeat(32),
-                    "bundles": ["Test.vst3"]
-                }}}]
+        let show = |app: &mut crate::Desktop, target: Option<NodeId>| -> Vec<(NodeId, Node)> {
+            let output = frame(app, target);
+            output.platform_output.accesskit_update.unwrap().nodes
+        };
+        let drawn = |app: &mut crate::Desktop, text: &str| {
+            frame(app, None).shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
             })
         };
+        let find = |nodes: &[(NodeId, Node)], label: &str| {
+            let mut found = nodes.iter().filter(|(_, node)| node.label() == Some(label));
+            let (id, node) = found.next().unwrap_or_else(|| panic!("missing {label}"));
+            (*id, node.description().unwrap_or_default().to_owned())
+        };
+        let badge = |app: &mut crate::Desktop| find(&show(app, None), "Downloads").1;
+        let plain = "Plug-ins, sample packs, themes and skills";
+        assert_eq!(badge(&mut app), plain);
+
+        let path = root.path().join("index.json");
         let plugins = [
-            entry("a", "other"),
-            entry("b", platform),
-            entry("c", "other"),
+            plugin_entry("a", "other", "a.zip"),
+            plugin_entry("b", this_platform(), "b.zip"),
+            plugin_entry("c", this_platform(), "c.zip"),
         ];
-        fs::write(
-            &path,
-            serde_json::json!({"schema": 1, "plugins": plugins}).to_string(),
-        )
-        .unwrap();
+        app.downloads.set_catalog(load_plugins(&path, &plugins));
+        let count = |count| format!("{plain}\nPlug-ins you can install: {count}");
+        assert_eq!(badge(&mut app), count(2));
+        assert!(drawn(&mut app, "2"));
+        // Another registry does not list plug-ins, so the count stays.
+        let theme = load_theme_fixture(&root.path().join("themes.json"), theme_fixture());
+        app.downloads.set_catalog(theme);
+        assert_eq!(badge(&mut app), count(2));
+
+        let folder = root.path().join("catalog");
+        fs::create_dir_all(folder.join(".package-0123456789ab/Test.vst3")).unwrap();
+        fs::write(folder.join("installed.json"), receipt.to_string()).unwrap();
+        let store = app.downloads.store.clone().unwrap();
+        app.downloads.set_installed(store.installed().unwrap());
+        assert_eq!(badge(&mut app), count(1));
+        app.downloads
+            .set_catalog(load_plugins(&path, &plugins[..2]));
+        assert_eq!(badge(&mut app), plain);
+        assert!(!drawn(&mut app, "2") && !drawn(&mut app, "0"));
+
+        let page = find(&show(&mut app, None), "Downloads").0;
+        show(&mut app, Some(page));
+        let open = find(&show(&mut app, None), "Open Downloads…").0;
+        show(&mut app, Some(open));
+        assert!(app.downloads_visible && !app.settings.is_open());
+        // Settings that were not applied stay open.
+        app.downloads_visible = false;
+        app.settings.open();
+        app.settings.change_draft_for_test();
+        let open = find(&show(&mut app, None), "Open Downloads…").0;
+        show(&mut app, Some(open));
+        assert!(app.downloads_visible && app.settings.is_open());
+    }
+
+    /// `ArchiveUnpacker.UnpackDmg` answers the license prompt, so the review names it first.
+    #[test]
+    fn f1687_review_names_the_disk_image_license_before_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut nested = plugin_entry("nested", this_platform(), "nested.zip");
+        nested["versions"][0]["assets"][this_platform()]["inner"] = "Test.dmg".into();
+        let plugins = [
+            plugin_entry("image", this_platform(), "image.dmg"),
+            nested,
+            plugin_entry("folder", this_platform(), "folder.zip"),
+        ];
+        let catalog = load_plugins(&root.path().join("index.json"), &plugins);
+        for (language, sentence) in [
+            (
+                Language::English,
+                "Installing accepts the disk image's license agreement and opens the image.",
+            ),
+            (
+                Language::Japanese,
+                "導入すると、ディスクイメージの使用許諾に同意して展開します。",
+            ),
+        ] {
+            let mut named = Vec::new();
+            for package in catalog.packages() {
+                let output = click_labels(&[], |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| show_reviewed_package(ui, package, language));
+                });
+                if output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == sentence)
+                }) {
+                    named.push(package.key.id.as_str());
+                }
+            }
+            named.sort_unstable();
+            assert_eq!(named, ["image", "nested"]);
+        }
+    }
+
+    #[test]
+    fn f1687_unavailable_plugins_follow_a_counted_heading() {
+        use egui::epaint::Shape;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.json");
+        let plugins = [
+            plugin_entry("a", "other", "fixture.tar.gz"),
+            plugin_entry("b", this_platform(), "fixture.tar.gz"),
+            plugin_entry("c", "other", "fixture.tar.gz"),
+        ];
         let mut downloads = Downloads::new(Some(root.path()));
         let store = downloads.store.clone().unwrap();
-        downloads.catalog =
-            Some(Catalog::load(Source::file(&path).unwrap(), &Cancellation::default()).unwrap());
+        downloads.catalog = Some(load_plugins(&path, &plugins));
         let mut rows = |query: &str| {
             downloads.query = query.into();
             click_labels(&[], |ctx| {

@@ -23,6 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
+use crate::host_request::Progress;
 use crate::local_catalog::LocalCatalogs;
 use crate::protocol::{self, Call, Target};
 use crate::tools;
@@ -82,6 +83,10 @@ pub struct McpServer {
 enum Recording {
     Idle,
     Session,
+    /// Strata owns the running processor. `open` until its loop stops recording.
+    Loop {
+        open: bool,
+    },
     Automation,
 }
 
@@ -91,6 +96,7 @@ struct Pending {
     host_version: u64,
     observed: Option<Stamp>,
     claimed: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     reply: oneshot::Sender<Value>,
 }
 
@@ -954,6 +960,16 @@ impl McpServer {
         }
     }
 
+    /// Report the files loaded and in total for a track's Mosaic while its graph is prepared.
+    /// The counts apply to this revision only.
+    pub fn set_mosaic_loading(&mut self, loading: Option<(Stamp, TrackId, [usize; 2])>) {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .mosaic_loading = loading;
+    }
+
     /// Separately authorize control of monitoring previously approved record input.
     pub fn enable_monitor_control(&mut self, enabled: bool) {
         self.catalogs
@@ -1373,6 +1389,30 @@ impl McpServer {
         );
     }
 
+    /// Answer reads, Play and Stop while a Strata loop records or is being stored. The owner
+    /// reviews a stop that would end the loop, so `open` says whether it still records.
+    pub fn poll_during_loop_recording(
+        &mut self,
+        session: &mut ProjectSession,
+        transport: TransportView,
+        open: bool,
+        owner: impl FnMut(
+            &mut ProjectSession,
+            &mut TransportView,
+            ProjectOwnerCommand,
+        ) -> Result<(), String>,
+        host: impl FnMut(&mut ProjectSession, HostRequest),
+    ) {
+        self.poll_owner(
+            session,
+            transport,
+            owner,
+            |session, request| request.finish(Err(LOOP_RECORDING.into()), session.stamp()),
+            host,
+            Recording::Loop { open },
+        );
+    }
+
     /// Only the owner thread knows that a take is live, so this is where `stop` turns into a
     /// request to stop playback and finish the recording.
     fn review_take_stop(&self, target: &mut Target) {
@@ -1477,18 +1517,25 @@ impl McpServer {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
-                if recording == Recording::Session {
+                if matches!(
+                    recording,
+                    Recording::Session | Recording::Loop { open: true }
+                ) {
                     self.review_take_stop(&mut pending.call.target);
                 }
-                if recording == Recording::Session
-                    && !allowed_during_session_recording(&pending.call.target)
-                {
+                let refused = match recording {
+                    Recording::Session => (!allowed_during_session_recording(&pending.call.target))
+                        .then_some(SESSION_RECORDING),
+                    Recording::Loop { open } => {
+                        (!allowed_during_loop_recording(&pending.call.target, open))
+                            .then_some(LOOP_RECORDING)
+                    }
+                    Recording::Idle | Recording::Automation => None,
+                };
+                if let Some(reason) = refused {
                     let _ = pending.reply.send(protocol::tool_response(
                         pending.call.id,
-                        Err(
-                            "Only reads, Session playback and recording controls are available during an active take"
-                                .into(),
-                        ),
+                        Err(reason.into()),
                         Some(session.stamp()),
                     ));
                     continue;
@@ -1642,6 +1689,7 @@ impl McpServer {
                             version,
                             publications: self.catalogs.clone(),
                             owner_stamp: self.stamp.clone(),
+                            progress: pending.progress,
                             reply: pending.reply,
                         };
                         if request.is_cancelled() {
@@ -1688,12 +1736,32 @@ impl McpServer {
     }
 }
 
+const SESSION_RECORDING: &str =
+    "Only reads, Session playback and recording controls are available during an active take";
+const LOOP_RECORDING: &str = "Only reads, play and stop are available while Strata records a loop";
+
 fn stops_transport(target: &Target) -> bool {
     matches!(target, Target::Builtin(tool)
         if tool.access == crate::tools::Access::Transport && tool.name == "stop")
 }
 
-fn allowed_during_session_recording(target: &Target) -> bool {
+fn allowed_during_loop_recording(target: &Target, open: bool) -> bool {
+    reads(target)
+        || match target {
+            Target::Builtin(tool) if tool.access == crate::tools::Access::Transport => {
+                tool.name == "play" || tool.name == "stop" && !open
+            }
+            Target::Host {
+                action:
+                    HostAction::Recorder(crate::RecorderAction::StopTransport)
+                    | HostAction::FilePreview(crate::FilePreviewAction::Stop),
+                ..
+            } => true,
+            _ => false,
+        }
+}
+
+fn reads(target: &Target) -> bool {
     use crate::tools::Access;
     match target {
         Target::Builtin(tool) | Target::Automation(tool, _) | Target::Sidechain(tool, _) => {
@@ -1715,6 +1783,12 @@ fn allowed_during_session_recording(target: &Target) -> bool {
                     | Access::SampleInstrumentInfo
             )
         }
+        _ => false,
+    }
+}
+
+fn allowed_during_session_recording(target: &Target) -> bool {
+    match target {
         Target::Host {
             action:
                 HostAction::Recorder(
@@ -1731,7 +1805,7 @@ fn allowed_during_session_recording(target: &Target) -> bool {
             action: HostAction::Session(_) | HostAction::FilePreview(crate::FilePreviewAction::Stop),
             ..
         } => true,
-        _ => false,
+        _ => reads(target),
     }
 }
 
@@ -1785,6 +1859,7 @@ impl Drop for McpServer {
             catalogs.diagnostics = None;
             catalogs.host.midi_effects = None;
             catalogs.host.instruments = None;
+            catalogs.host.mosaic_loading = None;
             catalogs.host.set_appearance_view(None);
         }
         *self.stamp.lock().expect("MCP stamp lock") = None;
@@ -2067,6 +2142,7 @@ async fn queue_call(
     let expected = call.expected.or(observed);
     let (reply, mut response) = oneshot::channel();
     let claimed = Arc::new(AtomicBool::new(false));
+    let progress = Arc::<Progress>::default();
     if state
         .queue
         .try_send(Pending {
@@ -2075,6 +2151,7 @@ async fn queue_call(
             host_version,
             observed,
             claimed: claimed.clone(),
+            progress: progress.clone(),
             reply,
         })
         .is_err()
@@ -2086,7 +2163,14 @@ async fn queue_call(
     }
     if claimed.swap(true, Ordering::AcqRel) {
         if let Some((tool, version, approval)) = host.or(take_stop.filter(|stop| stop.2)) {
-            return wait_for_host(&state, id, response, tool, version, expected, approval).await;
+            let host = HostWait {
+                tool,
+                version,
+                observed: expected,
+                approval,
+                progress,
+            };
+            return wait_for_host(&state, id, response, host).await;
         }
         return timeout(STANDARD_FINISH_DEADLINE, response)
             .await
@@ -2097,14 +2181,25 @@ async fn queue_call(
     protocol::error(id, -32000, "Project owner timed out before dispatch")
 }
 
-async fn wait_for_host(
-    state: &HttpState,
-    id: Value,
-    mut response: oneshot::Receiver<Value>,
+struct HostWait {
     tool: &'static str,
     version: u64,
     observed: Option<Stamp>,
     approval: bool,
+    progress: Arc<Progress>,
+}
+
+async fn wait_for_host(
+    state: &HttpState,
+    id: Value,
+    mut response: oneshot::Receiver<Value>,
+    HostWait {
+        tool,
+        version,
+        observed,
+        mut approval,
+        progress,
+    }: HostWait,
 ) -> Value {
     let limit = if approval {
         APPROVAL_DEADLINE
@@ -2117,11 +2212,17 @@ async fn wait_for_host(
     loop {
         tokio::select! {
             result = &mut response => return result.unwrap_or_else(|_| protocol::error(id,-32000,"The project owner stopped")),
-            _ = &mut deadline => return protocol::error(id,-32000,"The project owner did not complete the request in time"),
+            _ = &mut deadline => {
+                if approval || !progress.reviewing() {
+                    return protocol::error(id,-32000,"The project owner did not complete the request in time");
+                }
+                approval = true;
+                deadline.set(state.analysis.deadline(APPROVAL_DEADLINE - DEADLINE, Duration::ZERO));
+            }
             _ = check.tick() => {
                 let current = *state.stamp.lock().expect("MCP stamp lock");
                 let catalogs = state.catalogs.lock().expect("MCP catalog lock");
-                if catalogs.host.version != version || !catalogs.host.enabled(tool) || current != observed {
+                if catalogs.host.version != version || !catalogs.host.enabled(tool) || !progress.applies(observed, current) {
                     if let Ok(value) = response.try_recv() {
                         return value;
                     }
