@@ -134,20 +134,32 @@ impl BrowserState {
             .filter(|path| self.preferences.roots.contains(path))
     }
 
-    pub(crate) fn refresh_sample_folder(&mut self, ctx: &Context, root: PathBuf) {
-        if !self.preferences.roots.contains(&root)
-            || self.requests.iter().any(|r| matches!(r, Request::Refresh))
-        {
+    pub(crate) fn refresh_sample_packs(&mut self, ctx: &Context, packs: BTreeSet<PathBuf>) {
+        if self.requests.iter().any(|r| matches!(r, Request::Refresh)) {
             return;
         }
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|path| path.starts_with(&root) && !path.is_file())
-        {
-            self.select_sample(None);
+        let mut roots = BTreeSet::new();
+        for pack in packs {
+            let Some(root) = pack.parent().and_then(Path::parent) else {
+                continue;
+            };
+            if !self.preferences.roots.iter().any(|path| path == root) {
+                continue;
+            }
+            if let Some(path) = &self.selected
+                && path.starts_with(&pack)
+            {
+                if super::sample_index::signature(path).is_some() {
+                    self.reload_sample(false);
+                } else {
+                    self.select_sample(None);
+                }
+            }
+            roots.insert(root.to_owned());
         }
-        self.scan_folder(ctx, root);
+        for root in roots {
+            self.scan_folder(ctx, root);
+        }
     }
 
     pub(super) fn configured_samples_folder(&self) -> Option<&PathBuf> {

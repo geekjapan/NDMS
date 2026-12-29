@@ -98,7 +98,7 @@ pub(crate) struct Downloads {
     source_input: String,
     installed: Vec<Installed>,
     roots_changed: bool,
-    changed_sample_folders: BTreeSet<PathBuf>,
+    changed_sample_packs: BTreeSet<PathBuf>,
     query: String,
     skill_query: String,
     kind: Option<Kind>,
@@ -115,7 +115,18 @@ pub(crate) struct Downloads {
     mcp: mcp::Sharing,
 }
 
+fn includes_sample_pack(plan: &Plan) -> bool {
+    plan.packages()
+        .iter()
+        .any(|item| item.key.kind == Kind::SamplePack)
+        || plan
+            .removed()
+            .iter()
+            .any(|item| item.key.kind == Kind::SamplePack)
+}
+
 struct Worker {
+    tracks_sample_folder: bool,
     result: mpsc::Receiver<Result<Outcome, Error>>,
     cancel: Cancellation,
     progress: Arc<Mutex<Option<Progress>>>,
@@ -182,7 +193,7 @@ impl Downloads {
             source_input: String::new(),
             installed: Vec::new(),
             roots_changed: false,
-            changed_sample_folders: BTreeSet::new(),
+            changed_sample_packs: BTreeSet::new(),
             query: String::new(),
             skill_query: String::new(),
             kind: None,
@@ -201,8 +212,24 @@ impl Downloads {
     }
 
     pub(crate) fn set_sample_folder(&mut self, folder: Option<&Path>) {
-        if let Some(store) = &mut self.store {
-            store.set_sample_folder(folder);
+        if !self
+            .store
+            .as_mut()
+            .is_some_and(|store| store.set_sample_folder(folder))
+        {
+            return;
+        }
+        if let Some(worker) = &self.active
+            && worker.tracks_sample_folder
+        {
+            worker.cancel.cancel();
+        }
+        if self.confirmation.as_ref().is_some_and(includes_sample_pack) {
+            self.confirmation = None;
+            self.typed.clear();
+            self.notice = Some(Err(
+                "Samples location changed. Review the selection again.".into()
+            ));
         }
     }
 
@@ -224,9 +251,7 @@ impl Downloads {
             .filter(|item| item.key.kind == Kind::SamplePack && item.sample_path().is_none())
             .map(|item| store.data_path(item))
             .collect();
-        for folder in std::mem::take(&mut self.changed_sample_folders) {
-            browser.refresh_sample_folder(ctx, folder);
-        }
+        browser.refresh_sample_packs(ctx, std::mem::take(&mut self.changed_sample_packs));
         browser.set_pack_roots(ctx, legacy);
         true
     }
@@ -520,7 +545,8 @@ impl Downloads {
         {
             let catalog = catalog.clone();
             let selected: Vec<_> = self.selected_catalog.iter().cloned().collect();
-            self.start(ctx, move |cancel, _| {
+            let packs = selected.iter().any(|key| key.kind == Kind::SamplePack);
+            self.start_job(ctx, packs, move |cancel, _| {
                 cancel.check()?;
                 let plan = store.plan_desktop_install(&catalog, &selected)?;
                 if catalog.source().registry_kind() == Some(Kind::Theme) {
@@ -630,7 +656,8 @@ impl Downloads {
             .clicked()
         {
             let selected: Vec<_> = self.selected_installed.iter().cloned().collect();
-            self.start(ctx, move |cancel, _| {
+            let packs = selected.iter().any(|key| key.kind == Kind::SamplePack);
+            self.start_job(ctx, packs, move |cancel, _| {
                 cancel.check()?;
                 store.plan_desktop_remove(&selected).map(Outcome::Review)
             });
@@ -775,7 +802,7 @@ impl Downloads {
             && let (Some(store), Some(plan)) = (self.store.clone(), self.confirmation.take())
         {
             let typed = std::mem::take(&mut self.typed);
-            self.start(ctx, move |cancel, progress| {
+            self.start_job(ctx, includes_sample_pack(&plan), move |cancel, progress| {
                 store
                     .apply(plan, &typed, cancel, progress)
                     .map(|installed| {
@@ -858,6 +885,17 @@ impl Downloads {
         + Send
         + 'static,
     ) {
+        self.start_job(ctx, false, operation);
+    }
+
+    fn start_job(
+        &mut self,
+        ctx: &Context,
+        tracks_sample_folder: bool,
+        operation: impl FnOnce(&Cancellation, &mut dyn FnMut(Progress)) -> Result<Outcome, Error>
+        + Send
+        + 'static,
+    ) {
         if self.active.is_some() {
             return;
         }
@@ -883,6 +921,7 @@ impl Downloads {
         match worker {
             Ok(_) => {
                 self.active = Some(Worker {
+                    tracks_sample_folder,
                     result,
                     cancel,
                     progress,
@@ -894,13 +933,10 @@ impl Downloads {
 
     fn set_installed(&mut self, items: Vec<Installed>) {
         for item in self.installed.iter().chain(&items) {
-            if let Some(home) = item
-                .sample_path()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
+            if let Some(pack) = item.sample_path()
                 && !(self.installed.contains(item) && items.contains(item))
             {
-                self.changed_sample_folders.insert(home.to_owned());
+                self.changed_sample_packs.insert(pack.to_owned());
             }
         }
         self.installed = items;
@@ -915,6 +951,9 @@ impl Downloads {
     fn poll(&mut self) {
         let Some(worker) = &self.active else { return };
         let result = match worker.result.try_recv() {
+            Ok(Ok(Outcome::Review(_))) if worker.cancel.check().is_err() => {
+                Err(Error::Cancelled.to_string())
+            }
             Ok(result) => result.map_err(|error| error.to_string()),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Err("Downloads worker stopped.".into()),
@@ -1185,6 +1224,33 @@ mod tests {
     }
 
     #[test]
+    fn f1775_changing_the_default_cancels_only_sample_operations() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        for tracks_folder in [true, false] {
+            let mut downloads = Downloads::new(Some(temp.path()));
+            downloads.set_sample_folder(Some(temp.path()));
+            let (resume, paused) = mpsc::sync_channel(1);
+            downloads.start_job(&ctx, tracks_folder, move |cancel, _| {
+                paused.recv().unwrap();
+                cancel.check()?;
+                Ok(Outcome::Installed(vec![], "Complete"))
+            });
+            downloads.set_sample_folder(Some(temp.path()));
+            assert!(downloads.active.as_ref().unwrap().cancel.check().is_ok());
+            downloads.set_sample_folder(None);
+            resume.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while downloads.active.is_some() {
+                downloads.poll();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(downloads.notice.as_ref().unwrap().is_err(), tracks_folder);
+        }
+    }
+
+    #[test]
     fn f1775_review_and_import_a_pack_in_the_saved_samples_folder() {
         use crate::{Desktop, Workspace, browser::AudioDrop};
         use egui::{Event, accesskit};
@@ -1286,6 +1352,13 @@ mod tests {
         wait(&mut app, "Type INSTALL to continue.");
         wait(&mut app, &path.display().to_string());
         assert!(!path.exists());
+        app.downloads.typed = "INSTALL".into();
+        app.downloads.set_sample_folder(None);
+        assert!(app.downloads.confirmation.is_none() && app.downloads.typed.is_empty());
+        assert!(!path.exists());
+        click(&mut app, "Review installation (1)");
+        wait(&mut app, "Type INSTALL to continue.");
+        wait(&mut app, &path.display().to_string());
         app.downloads.typed = "INSTALL".into();
         click(&mut app, "Install");
         wait(&mut app, "Installation complete.");
@@ -1585,6 +1658,7 @@ mod tests {
             .send(Ok(Outcome::Catalog(refreshed, BTreeSet::new())))
             .unwrap();
         downloads.active = Some(Worker {
+            tracks_sample_folder: false,
             result,
             cancel: Cancellation::default(),
             progress: Arc::default(),
