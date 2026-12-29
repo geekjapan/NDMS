@@ -56,6 +56,16 @@ fn state(ui: &Ui) -> Option<Arc<State>> {
         .flatten()
 }
 
+pub(crate) fn toggle(ctx: &Context) {
+    ctx.data_mut(|data| {
+        let id = Id::new(LEARN);
+        if let Some(state) = data.get_temp::<Option<Arc<State>>>(id).flatten() {
+            data.insert_temp(id, (state, Intent::Toggle));
+        }
+    });
+    ctx.request_repaint();
+}
+
 pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
     let state = state(ui);
     let armed = state.as_ref().is_some_and(|s| s.armed);
@@ -68,11 +78,8 @@ pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
             "Select a parameter, then move a hardware control. Click again to exit MIDI Learn.",
         )
         .on_disabled_hover_text("Connect a controller or enable a gamepad to use MIDI Learn.");
-    if response.clicked()
-        && let Some(state) = state
-    {
-        ui.data_mut(|data| data.insert_temp(Id::new(LEARN), (state, Intent::Toggle)));
-        ui.ctx().request_repaint();
+    if response.clicked() {
+        toggle(ui.ctx());
     }
     response.clicked()
 }

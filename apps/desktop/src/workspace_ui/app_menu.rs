@@ -663,6 +663,26 @@ impl Desktop {
         let docked = self.detail_docked();
         let prefs = &mut self.settings.current;
         match id {
+            MidiLearn => {
+                crate::midi_monitor::card_learn::toggle(ctx);
+                self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser_visible = true;
+                self.clip_maximized = false;
+            }
+            PopOutDetail => {
+                if let Some(ws) = &mut self.workspace {
+                    if !ws.editor.is_floating()
+                        && (self.devices_detail_visible
+                            || ws.arrangement.selection.is_none_or(|s| s.clip.is_none()))
+                    {
+                        prefs.detached_clip_show_devices = true;
+                    }
+                    ws.editor.toggle_floating(ctx);
+                    self.editor_visible = true;
+                    self.clip_maximized = false;
+                    self.devices_detail_visible = false;
+                }
+            }
             ShowScripts => self.toggle_scripts_dock(ctx),
             FocusNext | FocusPrevious => {
                 self.step_device(ctx, if id == FocusNext { 1 } else { -1 })

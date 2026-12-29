@@ -1495,17 +1495,7 @@ impl Editor {
             return;
         }
         if shortcut_pressed(ui, Modifiers::NONE, Key::Q) {
-            for member in members {
-                let Some(beat) = member.clip.arrangement_onset(member.note) else {
-                    continue;
-                };
-                let delta = self.tools.quantized_start(beat) - beat;
-                if delta.abs() > EPS
-                    && let Some((clip, start)) = clips.move_target(member, delta)
-                {
-                    shift_note(out, member, clip, start);
-                }
-            }
+            self.quantize_members(clips, members, out);
             return;
         }
         let absolute = focus.clip.target.clip.start + focus.note.start;
@@ -1896,5 +1886,84 @@ impl Editor {
         for clip in &clips.clips {
             generate.paint_clip(painter, grid, clips, *clip);
         }
+    }
+}
+
+impl Editor {
+    pub(crate) fn has_note_selection(&self) -> bool {
+        !self.selected_notes.is_empty()
+    }
+
+    fn quantize_members<'a>(
+        &self,
+        clips: &ClipSet<'a>,
+        members: Vec<RollNote<'a>>,
+        out: &mut Vec<Command>,
+    ) {
+        for member in members {
+            let Some(beat) = member.clip.arrangement_onset(member.note) else {
+                continue;
+            };
+            let delta = self.tools.quantized_start(beat) - beat;
+            if delta.abs() > EPS
+                && let Some((clip, start)) = clips.move_target(member, delta)
+            {
+                shift_note(out, member, clip, start);
+            }
+        }
+    }
+
+    pub(crate) fn roll_command(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        selection: Selection,
+        id: crate::settings::Shortcut,
+    ) -> Result<Vec<Command>, &'static str> {
+        use crate::settings::Shortcut::*;
+        if self.dragging_notes() || self.tools.active() || self.tools.generate.active() {
+            return Err("Finish the current note edit first.");
+        }
+        let target = SelectedClip::resolve(session, song, selection).ok_or("Select a MIDI clip")?;
+        let clips = ClipSet::new(target, self).ok_or("Select a MIDI clip")?;
+        let mut edits = Vec::new();
+        match id {
+            RollFitNotes => self.fit_notes = Some((session.stamp(), target.id)),
+            RollFold => edits.push(Command::SetPianoFold {
+                track: target.track.id,
+                on: target.track_data["pianoFold"] != true,
+            }),
+            RollQuantize => {
+                let members = self.selected_roll_notes(&clips, self.note);
+                self.quantize_members(&clips, members, &mut edits);
+                if edits.is_empty() {
+                    return Err("No selected notes need quantizing.");
+                }
+            }
+            RollOctaveUp | RollOctaveDown => {
+                let unlocked = clips
+                    .clips
+                    .iter()
+                    .filter(|clip| !clip.locked)
+                    .flat_map(|clip| {
+                        (0..clip.notes.len()).filter_map(move |index| clip.note(index))
+                    });
+                let delta = if id == RollOctaveUp { 12 } else { -12 };
+                for member in ClipSet::unique_notes(unlocked) {
+                    let pitch = (member.note.pitch as i16 + delta).clamp(0, 127) as u8;
+                    if member.note.pitch as u8 != pitch {
+                        edits.push(Command::SetNotePitch {
+                            note: member.id,
+                            pitch,
+                        });
+                    }
+                }
+                if edits.is_empty() {
+                    return Err("No unlocked notes can be transposed.");
+                }
+            }
+            _ => return Err("Select a piano roll command."),
+        }
+        Ok(edits)
     }
 }

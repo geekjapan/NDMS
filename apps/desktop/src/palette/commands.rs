@@ -19,6 +19,14 @@ pub(crate) type Item = (
 
 #[rustfmt::skip]
 pub(crate) const CATALOG: &[Item] = &[
+    (RollQuantize, "Quantize selected notes", "Piano roll", "roll.quantize", "quantise grid snap align 選択したノートをクオンタイズ 量子化"),
+    (RollOctaveUp, "Transpose notes up an octave", "Piano roll", "roll.octaveUp", "pitch shift ノートを1オクターブ上げる"),
+    (RollOctaveDown, "Transpose notes down an octave", "Piano roll", "roll.octaveDown", "pitch shift ノートを1オクターブ下げる"),
+    (RollFold, "Fold the piano roll", "Piano roll", "roll.fold", "fold scale rows drum pads names hide keys ピアノロールを折り畳む"),
+    (RollFitNotes, "Fit to notes", "Piano roll", "roll.fitNotes", "zoom vertical rows height ノートに合わせる"),
+    (RollRandomize, "Randomize", "Piano roll · Transform", "roll.randomize", "randomise notes clip tools variation ランダム化"),
+    (PopOutDetail, "Open detail in its own window", "View", "view.popOutDetail", "detach float pop out 詳細を別ウィンドウで表示"),
+    (MidiLearn, "MIDI Learn", "View", "view.midiLearn", "map controller MIDI学習"),
     (EditDuplicate, "Duplicate clips", "Edit", "edit.duplicate", "copy clone クリップを複製"),
     (EditSplit, "Split at playhead", "Edit", "edit.split", "cut slice 再生位置で分割"),
     (EditDuplicateTime, "Duplicate time", "Edit", "edit.duplicateTime", "repeat range 時間を複製"),
@@ -196,6 +204,26 @@ impl Desktop {
             };
         }
         Ok(match id {
+            RollFold | RollFitNotes | RollRandomize | RollQuantize | RollOctaveUp
+            | RollOctaveDown => {
+                if self.view != View::Arrangement {
+                    return Err("Select a MIDI clip in Arrangement first.");
+                }
+                let clip = Editor::palette_target(session, &workspace.song, arrangement.selection)
+                    .ok_or("Select a MIDI clip")?;
+                if id == RollQuantize && !workspace.editor.has_note_selection() {
+                    return Err("Select notes in the piano roll first.");
+                }
+                if id == RollRandomize {
+                    Action::OpenPaletteTransform(stamp, clip, "Randomize")
+                } else {
+                    Action::RollCommand(stamp, clip, id)
+                }
+            }
+            PopOutDetail if !workspace.editor.is_floating() && self.view != View::Arrangement => {
+                return Err("Open Arrangement first.");
+            }
+            PopOutDetail | MidiLearn => Action::WindowCommand(id),
             EditCopyAcross if self.view == View::Session => {
                 let (track, scene) = self
                     .studio
@@ -451,7 +479,12 @@ impl Shortcut {
         self.clip_default().is_none()
             && !matches!(
                 self,
-                EditPasteLinked
+                RollFold
+                    | RollFitNotes
+                    | RollQuantize
+                    | RollOctaveUp
+                    | RollOctaveDown
+                    | EditPasteLinked
                     | New
                     | Open
                     | Save

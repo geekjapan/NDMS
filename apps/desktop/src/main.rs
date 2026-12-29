@@ -401,6 +401,11 @@ enum Action {
     OpenScripts,
     Grid(edit_grid::GridTarget, settings::Shortcut),
     WindowCommand(settings::Shortcut),
+    RollCommand(
+        ndms_session::Stamp,
+        ndms_session::ClipId,
+        settings::Shortcut,
+    ),
     OpenPaletteSettings(settings::Page, egui::ViewportId),
     ShowWorkspaceView(View),
     RunPaletteCommand(settings::Shortcut, ndms_session::Stamp, egui::ViewportId),
@@ -3420,6 +3425,30 @@ impl Desktop {
             Action::OpenScripts => self.scripts_visible = true,
             Action::Grid(target, id) => self.settings.current.grid_mut(target).apply(id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
+            Action::RollCommand(stamp, clip, id) => {
+                if self.recording.busy() || self.view != View::Arrangement {
+                    return;
+                }
+                let Some(ws) = &mut self.workspace else {
+                    return;
+                };
+                let Some(selection) = ws.arrangement.selection else {
+                    return;
+                };
+                if ws.session.stamp() != stamp
+                    || editor::Editor::palette_target(&ws.session, &ws.song, Some(selection))
+                        != Some(clip)
+                {
+                    return;
+                }
+                match ws.editor.roll_command(&ws.session, &ws.song, selection, id) {
+                    Ok(commands) if commands.is_empty() => {
+                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx)
+                    }
+                    Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
+                    Err(reason) => self.status(reason),
+                }
+            }
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
             Action::MoveSession(step) => self.move_session_selection(step, ctx),

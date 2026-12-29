@@ -980,3 +980,41 @@ fn f2043_primary_secondary_and_hold_follow_rebindings_then_reset() {
     roll.choose(Key::Num2);
     assert!(!roll.click(anchor, Modifiers::NONE).is_empty());
 }
+
+#[test]
+fn f2043_fit_and_quantize_follow_the_grid_keys_and_preserve_note_expression() {
+    let mut roll = Roll::with_note_fixture(false, |notes| notes[0]["start"] = json!(0.53));
+    let initial = roll.session.document().manifest().clone();
+    let prefs = serde_json::from_value(json!({"shortcuts":{
+        "roll.quantize":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F6),
+        "roll.fitNotes":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F7)
+    }}))
+    .unwrap();
+    editor_keys::install(&roll.ctx, &prefs);
+    let note = roll.reference.center();
+    assert!(roll.click(note, Modifiers::NONE).is_empty());
+    roll.choose(Key::Q);
+    let before = roll.editor.pitch_row;
+    roll.choose(Key::F7);
+    assert_ne!(roll.editor.pitch_row, before);
+    let actual = roll.frame(vec![press(Key::F6)]).1;
+    assert_eq!(actual.len(), 1);
+    let expected = roll
+        .editor
+        .roll_command(
+            &roll.session,
+            &Song::read(&roll.session, &roll.assets),
+            roll.selection,
+            crate::settings::Shortcut::RollQuantize,
+        )
+        .unwrap();
+    assert_eq!(actual, expected);
+    roll.apply(&actual);
+    close(&roll.notes(0)[0]["start"], 0.5);
+    assert_eq!(
+        roll.notes(0)[0]["mpe"],
+        initial["tracks"][0]["midiClips"][0]["notes"][0]["mpe"]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &initial);
+}

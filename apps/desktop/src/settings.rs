@@ -380,6 +380,14 @@ pub enum Shortcut {
     MoveToTrackUp,
     #[serde(rename = "arr.moveToTrackDown")]
     MoveToTrackDown,
+    #[serde(rename = "roll.fitNotes")]
+    RollFitNotes,
+    #[serde(rename = "roll.randomize")]
+    RollRandomize,
+    #[serde(rename = "view.popOutDetail")]
+    PopOutDetail,
+    #[serde(rename = "view.midiLearn")]
+    MidiLearn,
     UserTool([u8; 16]),
 }
 
@@ -448,6 +456,7 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
                 .iter()
                 .filter_map(|&(id, name, ..)| {
                     (!COMMANDS.iter().any(|row| row.0 == id)
+                        && editor_keys::row(id).is_none()
                         && (id != MenuBar || crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY))
                         .then_some((id, name))
                 }),
@@ -885,6 +894,14 @@ impl Language {
             "Nudge clips right finely" => "クリップを少し右へ",
             "Move clips to track above" => "クリップを上のトラックへ",
             "Move clips to track below" => "クリップを下のトラックへ",
+            "Quantize selected notes" => "選択したノートをクオンタイズ 量子化",
+            "Transpose notes up an octave" => "ノートを1オクターブ上げる",
+            "Transpose notes down an octave" => "ノートを1オクターブ下げる",
+            "Fold the piano roll" => "ピアノロールを折り畳む",
+            "Fit to notes" => "ノートに合わせる",
+            "Randomize" => "ランダム化",
+            "Open detail in its own window" => "詳細を別ウィンドウで表示",
+            "MIDI Learn" => "MIDI学習",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {

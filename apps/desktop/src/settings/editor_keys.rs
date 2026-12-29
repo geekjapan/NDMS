@@ -35,6 +35,7 @@ pub(super) const ROWS: &[Row] = &[
     (RollVelocityDown, "Lower note velocity", "roll.velocityDown", Roll, KeyboardShortcut::new(Modifiers::ALT, Key::ArrowDown)),
     (RollVelocityUpFine, "Raise note velocity finely", "roll.velocityUpFine", Roll, KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::SHIFT), Key::ArrowUp)),
     (RollVelocityDownFine, "Lower note velocity finely", "roll.velocityDownFine", Roll, KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::SHIFT), Key::ArrowDown)),
+    (RollFitNotes, "Fit to notes", "roll.fitNotes", Roll, KeyboardShortcut::new(Modifiers::SHIFT, Key::F)),
     (RollFold, "Fold the piano roll", "roll.fold", Roll, KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::SHIFT), Key::F)),
     (RollQuantize, "Quantize notes", "roll.quantize", Roll, KeyboardShortcut::new(Modifiers::NONE, Key::Q)),
     (ClipToolSelect, "Primary tool · Select", "clip.tool.select", Roll, KeyboardShortcut::new(Modifiers::NONE, Key::Num1)),

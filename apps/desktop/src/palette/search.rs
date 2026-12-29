@@ -62,6 +62,7 @@ impl Palette {
         use super::{PaletteCommand::Standard, Shortcut::*, Suggestions::*};
         let priority = match self.suggestions {
             Session => &[LaunchScene, StopAll, InsertScene][..],
+            Piano => &[RollQuantize, RollOctaveUp, RollOctaveDown][..],
             Arrangement => &[EditDuplicate, EditSplit, Consolidate][..],
             NoTrack => &[NewInstrument, NewAudio][..],
             _ => &[],
@@ -84,16 +85,6 @@ impl Palette {
             }
             Some(UsageKey::Builtin(DeviceKind::Instrument, 6)) if self.suggestions == NoTrack => {
                 Some(Group::Suggested(2))
-            }
-            None if matches!(
-                item,
-                ResultItem::Transform {
-                    name: "Quantize",
-                    ..
-                }
-            ) && self.suggestions == Piano =>
-            {
-                Some(Group::Suggested(0))
             }
             Some(UsageKey::Builtin(DeviceKind::Audio, kind)) if self.suggestions == Effects => {
                 [1, 0, 2, 3, 17]

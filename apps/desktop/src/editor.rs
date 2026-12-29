@@ -142,6 +142,7 @@ pub(crate) struct Editor {
     clip_mode_target: Option<ClipId>,
     generation: Option<u64>,
     palette_transform: Option<(Stamp, ClipId, &'static str)>,
+    fit_notes: Option<(Stamp, ClipId)>,
 }
 
 struct KeyZoom {
@@ -313,6 +314,13 @@ impl Editor {
         if self.note_copy.take().is_some() {
             self.duplicate_feedback = Some(DUPLICATE_UNCONFIRMED);
         }
+    }
+
+    pub(crate) fn toggle_floating(&mut self, ctx: &Context) {
+        self.floating = !self.floating;
+        self.cancel_gestures();
+        audio_view::publish_editor_preview(ctx, None);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     pub(crate) fn set_lilt_models(&mut self, models: Option<crate::analysis::LiltModels>) {
@@ -1474,6 +1482,29 @@ impl Editor {
             row_height: self.pitch_row.unwrap_or(PITCH_ROW),
         };
         grid.scroll = grid.clamp_scroll(grid.scroll);
+        if self.fit_notes.take() == Some((target.session.stamp(), target.id))
+            || (keyboard
+                && !self.dragging_notes()
+                && !self.tools.active()
+                && shortcut_pressed(ui, Modifiers::SHIFT, Key::F))
+        {
+            let rows = clips
+                .pitch_notes()
+                .map(|note| pitches.near(note.pitch as u8));
+            let extremes = rows.fold(None, |range: Option<(usize, usize)>, row| {
+                Some(range.map_or((row, row), |(lo, hi)| (lo.min(row), hi.max(row))))
+            });
+            if let Some((lo, hi)) = extremes {
+                let height = if pad_rows.is_some() {
+                    PITCH_ROW
+                } else {
+                    canvas.height() / (hi - lo + 3) as f32
+                };
+                grid.zoom_rows(height, (lo + hi + 1) as f32 * 0.5, canvas.center().y);
+                self.pitch_row = Some(grid.row_height);
+                self.set_pitch_scroll(grid, grid.scroll);
+            }
+        }
         if fresh_preview {
             let note = self.tools.generate.preview_notes().next();
             if let Some(note) = note {

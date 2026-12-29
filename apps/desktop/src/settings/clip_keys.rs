@@ -55,20 +55,21 @@ impl Preferences {
                     Event::Paste(_) => EditPaste,
                     _ => return true,
                 };
-                if self.bindings(id).contains(&id.clip_default()) {
-                    pressed = Some(id);
-                }
-                false
+                self.bindings(id).contains(&id.clip_default())
             });
             for &(id, _) in KEYS {
-                if id == EditSplit && !selected {
+                if !self.is_edited(id) || id == EditSplit && !selected {
                     continue;
                 }
                 if self.consume(input, id) {
                     pressed.get_or_insert(id);
                 }
             }
-            if pressed.is_none() && selected && self.consume(input, Export) {
+            if pressed.is_none()
+                && selected
+                && self.is_edited(EditSplit)
+                && self.consume(input, Export)
+            {
                 return Some(Export);
             }
             if self.consume(input, EditPasteLinked) {

@@ -391,16 +391,6 @@ impl ResultItem<'_> {
                 }
                 format!("{name} {english} {code} {description} {category}")
             }
-            Self::Transform {
-                name: "Quantize", ..
-            } => format!(
-                "{name} {description} {category} roll.quantize quantise grid snap align 量子化"
-            ),
-            Self::Transform {
-                name: "Randomize", ..
-            } => format!(
-                "{name} {description} {category} roll.randomize randomise variation ランダム化"
-            ),
             Self::Tool(tool) => format!(
                 "{name} {description} {category} {} {}",
                 tool.declaration.name,
@@ -1311,6 +1301,7 @@ impl Palette {
                 workspace
                     .into_iter()
                     .flat_map(|_| Editor::palette_transforms())
+                    .filter(|(name, _)| *name != "Randomize")
                     .map(|(name, description)| ResultItem::Transform {
                         name,
                         description,
@@ -1527,18 +1518,6 @@ impl Palette {
                     button = button.shortcut_text(
                         theme::digits(shortcut, 10.0).color(theme::color(theme::MUTED)),
                     );
-                }
-                if let ResultItem::Transform {
-                    name: "Quantize", ..
-                } = item
-                {
-                    let shortcut =
-                        crate::settings::editor_keys::label(ui.ctx(), Modifiers::NONE, Key::Q);
-                    if !shortcut.is_empty() {
-                        button = button.shortcut_text(
-                            theme::digits(&shortcut, 10.0).color(theme::color(theme::MUTED)),
-                        );
-                    }
                 }
                 let mut row = ui.add_enabled(enabled, button);
                 if index == self.index {

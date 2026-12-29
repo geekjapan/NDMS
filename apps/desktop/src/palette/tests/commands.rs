@@ -407,3 +407,54 @@ fn f1880_palette_split_rejects_an_outdated_document_and_silence_requires_a_range
             .is_err()
     );
 }
+
+#[test]
+fn f1880_octave_fold_fit_and_midi_learn_reach_the_selected_clip_and_dock() {
+    let ctx = Context::default();
+    let mut app = clip_project(&ctx);
+    let before = project(&app).clone();
+    run(&mut app, &ctx, "roll.octaveUp");
+    let pitch =
+        |app: &Desktop| project(app)["tracks"][0]["midiClips"][0]["notes"][0]["pitch"].as_i64();
+    assert_eq!(pitch(&app), Some(76));
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &before);
+    run(&mut app, &ctx, "edit.redo");
+    assert_eq!(pitch(&app), Some(76));
+    run(&mut app, &ctx, "roll.octaveDown");
+    assert_eq!(pitch(&app), Some(64));
+    run(&mut app, &ctx, "roll.fold");
+    assert_eq!(project(&app)["tracks"][0]["pianoFold"], true);
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app)["tracks"][0]["pianoFold"], true);
+    assert_eq!(pitch(&app), Some(76));
+    run(&mut app, &ctx, "roll.fold");
+    assert_ne!(project(&app)["tracks"][0]["pianoFold"], true);
+    run(&mut app, &ctx, "roll.fitNotes");
+    assert!(app.editor_visible);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "Piano roll");
+    app.browser_visible = false;
+    run(&mut app, &ctx, "view.midiLearn");
+    assert!(app.browser_visible);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    assert_eq!(
+        node(&nodes, "Map").toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+}
+
+#[test]
+fn f1880_detach_and_dock_commands_keep_the_original_selection_without_an_edit() {
+    let ctx = Context::default();
+    let mut app = clip_project(&ctx);
+    let before = project(&app).clone();
+    run(&mut app, &ctx, "view.popOutDetail");
+    assert!(app.workspace.as_ref().unwrap().editor.is_floating());
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "Dock clip editor");
+    run(&mut app, &ctx, "view.popOutDetail");
+    assert!(!app.workspace.as_ref().unwrap().editor.is_floating());
+    assert_eq!(project(&app), &before);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}

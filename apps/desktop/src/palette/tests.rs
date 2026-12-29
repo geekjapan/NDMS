@@ -163,7 +163,7 @@ fn search_opens_existing_randomize_controls_only_for_the_selected_midi_clip() {
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(matches!(
         actions.as_slice(),
-        [Action::OpenPaletteTransform(_, _, "Randomize")]
+        [Action::RunPaletteCommand(Shortcut::RollRandomize, ..)]
     ));
     for action in actions {
         app.dispatch(action, &ctx);
