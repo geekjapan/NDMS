@@ -282,7 +282,7 @@ fn every_rack_macro_takes_a_lane_and_all_but_an_effect_rack_a_cable() {
                 _ => (-2, 0, [0.0, 1.0]),
             };
             rack.mappings.push(MacroMapping {
-                macro_index: index as i32,
+                macro_index: index,
                 chain: 0,
                 device,
                 parameter,
