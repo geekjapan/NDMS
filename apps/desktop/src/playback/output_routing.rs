@@ -108,6 +108,36 @@ impl OutputPairs {
     }
 }
 
+/// The master strip's output line (Nota MixerView.Cue.cs:39-48).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MainOutput {
+    #[default]
+    First,
+    Moved(ChannelPair),
+    /// The device lacks the chosen pair, so Main plays on its first one.
+    FellBack(ChannelPair),
+}
+
+impl MainOutput {
+    fn new(chosen: ChannelPair, live: Option<ChannelPair>) -> Self {
+        if live.is_some_and(|live| live != chosen) {
+            Self::FellBack(chosen)
+        } else if chosen == ChannelPair::default() {
+            Self::First
+        } else {
+            Self::Moved(chosen)
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::First => "Output".into(),
+            Self::Moved(pair) => format!("→ {}", pair_label(pair, &[])),
+            Self::FellBack(pair) => format!("{} unavailable", channel_label(pair)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CueMonitor {
     pub click: bool,
@@ -116,6 +146,18 @@ pub(crate) struct CueMonitor {
 }
 
 impl Playback {
+    pub(crate) fn main_output(&self) -> MainOutput {
+        let chosen = self
+            .output_device_id()
+            .and_then(|id| self.output_pairs.get(id))
+            .map_or(self.route.settings.pair, |pairs| pairs.main);
+        let live = self.output.as_ref().map(Output::config);
+        MainOutput::new(
+            chosen,
+            live.filter(|live| !live.is_silent()).map(|live| live.pair),
+        )
+    }
+
     pub(crate) fn cue_monitor(&self, session: &ProjectSession) -> CueMonitor {
         let click = self.configured_cue_pair().is_some()
             && self
@@ -525,6 +567,30 @@ mod tests {
             self.0.insert(key.to_owned(), value);
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn f0383_main_output_names_a_moved_pair_and_one_the_device_lacks() {
+        let first = ChannelPair::default();
+        let moved = ChannelPair { left: 2, right: 3 };
+        for (chosen, live, label) in [
+            (first, None, "Output"),
+            (first, Some(first), "Output"),
+            (moved, None, "→ Output 3/4"),
+            (moved, Some(moved), "→ Output 3/4"),
+            (moved, Some(first), "3/4 unavailable"),
+        ] {
+            assert_eq!(MainOutput::new(chosen, live).label(), label);
+        }
+        let mut playback = Playback::default();
+        playback.route.settings.device_id = Some("test:quad".into());
+        assert_eq!(playback.main_output(), MainOutput::First);
+        let pairs = OutputPairs {
+            main: moved,
+            cue: None,
+        };
+        playback.output_pairs.insert("test:quad".into(), pairs);
+        assert_eq!(playback.main_output(), MainOutput::Moved(moved));
     }
 
     #[test]

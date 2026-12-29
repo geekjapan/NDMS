@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod offline;
+
 use super::*;
 use crate::{Action as DesktopAction, Desktop, Workspace, devices_editor::HostedApproval};
 use ndms_plugins::{BinaryFormat, StagedBinary};
@@ -497,7 +499,7 @@ fn f1669_offline_restore_survives_timeout_cancellation_and_retry_before_first_au
         let live = first_audio(&mut app.playback, ctx, session);
         assert_eq!(events().matches("open ").count(), 3);
         let mut offline = plan
-            .prepare_offline(&document, 48_000, &AtomicBool::new(false))
+            .prepare_offline(&document, 48_000, &Default::default())
             .unwrap();
         let mut reference = [[0.0; 2]; 128];
         offline

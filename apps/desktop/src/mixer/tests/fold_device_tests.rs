@@ -263,7 +263,6 @@ fn f0383_scattered_tracks_keep_hierarchy_and_bus_targets() {
     assert_eq!(tracks[0]["sends"][0], 0.);
     assert_eq!(tracks[2]["sends"], Value::Null);
     assert!(!dock.session().can_undo());
-    let routed = dock.session().document().manifest().clone();
     dock.frame(vec![key(egui::Key::Escape)]);
     let frame = dock.frame(vec![]);
     dock.frame(vec![click(&frame, "Arm Lead")]);
@@ -271,9 +270,9 @@ fn f0383_scattered_tracks_keep_hierarchy_and_bus_targets() {
         dock.session().document().manifest()["tracks"][0]["armed"],
         true
     );
+    // Arming writes the live track, as a send does (EngineRecordingInputs.cpp:36-45).
+    assert!(!dock.session().can_undo());
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
-    assert_eq!(dock.session().document().manifest(), &routed);
-    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
     assert_eq!(
         dock.session().document().manifest()["tracks"][0]["armed"],
         true
@@ -450,6 +449,7 @@ fn f0383_hidden_peaks_latch_per_group_and_clear_on_click_or_expansion() {
                             beat: 0.,
                             master: None,
                             cue: Default::default(),
+                            main: Default::default(),
                         }),
                         CueOutput::Disabled,
                     );
