@@ -1735,6 +1735,62 @@ fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
 }
 
 #[test]
+fn f0268_audio_bars_keep_the_project_numerator_under_a_meter_marker() {
+    for warped in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = grid_session(&temp.path().join("source.nota"), warped);
+        let mut manifest = source.document().manifest().clone();
+        manifest["transport"]["meterMarkers"] = json!([{"bar":0,"numerator":3,"denominator":4}]);
+        let session = ProjectSession::new(source.document().with_manifest(manifest).unwrap());
+        let mut view = EnvelopeView::new();
+        view.ctx.style_mut(|style| style.animation_time = 0.);
+        view.editor.grid_settings = GridSettings::default();
+        for id in [
+            crate::settings::Shortcut::GridAdaptive,
+            crate::settings::Shortcut::GridWider,
+            crate::settings::Shortcut::GridWider,
+        ] {
+            view.editor.grid_settings.apply(id);
+        }
+        let (mut output, _) = view.draw(&session, 0, 4.03, vec![]);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|entry| matches!(&entry.shape, Shape::Text(t) if t.galley.text() == "1 bar"))
+        );
+        for label in ["Envelope", "Draw"] {
+            output = view.click(&session, 0, 4.03, &output, label).0;
+        }
+        let line = envelope_path(&output);
+        let point = line[0].lerp(*line.last().unwrap(), 0.4) + vec2(0., 35.);
+        view.draw(
+            &session,
+            0,
+            4.03,
+            vec![
+                Event::PointerMoved(point),
+                envelope_click(point, Modifiers::NONE, true),
+            ],
+        );
+        let (_, edits) = view.draw(
+            &session,
+            0,
+            4.03,
+            vec![envelope_click(point, Modifiers::NONE, false)],
+        );
+        let mut session = session;
+        session.apply(session.stamp(), &edits).unwrap();
+        // Beat 1.6 is nearer to 0 than to 4. A three-beat bar would take it to 3.
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"][0]["beat"],
+            0.0,
+            "warp {warped}"
+        );
+    }
+}
+
+#[test]
 fn f0268_warp_markers_and_brackets_snap_unless_alt_is_held_and_raw_trim_stays_free() {
     for (warped, marker) in [(true, true), (true, false), (false, false)] {
         let temp = tempfile::tempdir().unwrap();
@@ -1788,6 +1844,14 @@ fn f0268_warp_markers_and_brackets_snap_unless_alt_is_held_and_raw_trim_stays_fr
             assert!(!session.can_undo());
             session.redo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &after);
+
+            let saved = temp.path().join(format!("alt-{}.nota", mods.alt));
+            ndms_storage::save_as(session.document(), &saved).unwrap();
+            let reopened = ProjectDocument::open(&saved).unwrap();
+            let saved = &reopened.manifest()["tracks"][0]["audioClips"][0];
+            for key in ["warpMarkers", "warpPlayEnd", "lengthFrames", "extra"] {
+                assert_eq!(saved[key], clip[key], "{key} {mods:?}");
+            }
             session.undo(session.stamp()).unwrap();
         }
     }

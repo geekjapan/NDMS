@@ -211,6 +211,7 @@ impl McpServer {
             version,
             publications: self.catalogs.clone(),
             owner_stamp: self.stamp.clone(),
+            progress: Default::default(),
             reply,
         };
         let poll = Box::new(move || match receiver.try_recv() {

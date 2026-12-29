@@ -227,7 +227,7 @@ impl Trim {
         let snap = grid.settings.snap && !alt;
         let next = if snap { grid.snap(raw) } else { raw };
         let length = clip.end - clip.start;
-        let minimum = if snap { grid.step(original) } else { 0. };
+        let minimum = if snap { grid.step() } else { 0. };
         let minimum = minimum.max(0.0001).min(length);
         let target = clips.active.target;
         if let Some(scene) = target.session_slot {

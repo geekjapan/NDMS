@@ -27,7 +27,10 @@ mod velocity;
 mod velocity_wheel;
 pub(crate) mod warp;
 
-use crate::settings::editor_keys::{self, Scope};
+use crate::settings::{
+    Translation,
+    editor_keys::{self, Scope},
+};
 use std::collections::BTreeSet;
 
 use clip_set::{ClipSet, MultiClip};
@@ -48,10 +51,12 @@ use serde_json::Value;
 use crate::arrangement::{
     Arrangement, Selection, audio_split_supported, clip_document, clip_id, midi_loop,
 };
-use crate::edit_grid::{EditGrid, GridSettings, GridTarget, PhraseBars};
+use crate::edit_grid::{EditGrid, GridScale, GridSettings, GridTarget, PhraseBars, project_bar};
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::{color as themed, *};
 
+const MIN_ZOOM: f64 = 6.0;
+const MAX_ZOOM: f64 = 524_288.0;
 const PIANO_GUTTER: f32 = 44.0;
 const PITCH_ROW: f32 = 13.0;
 const MIN_PITCH_ROW: f32 = 6.0;
@@ -137,7 +142,7 @@ pub(crate) struct Editor {
     follow_end: f64,
     follow_origin: Option<f64>,
     pub(crate) grid_settings: GridSettings,
-    pub(crate) grid_scale: Option<crate::edit_grid::GridScale>,
+    pub(crate) grid_scale: Option<GridScale>,
     pub(crate) roll_grid_id: Option<egui::Id>,
     scale: scale::Scale,
     note_clipboard: tools::note_actions::Clipboard,
@@ -1133,7 +1138,7 @@ impl Editor {
                         preview_started,
                         &mut commands,
                     );
-                    self.grid_scale = Some(self.edit_grid(target).scale(clips.origin + self.first));
+                    self.grid_scale = Some(self.edit_grid(target).scale());
                 }
                 Page::Clip => self.audio(ui, target, assets, position, &mut commands),
                 Page::Pattern => {
@@ -1355,19 +1360,17 @@ impl Editor {
             if ui.button("Octave +").clicked() {
                 editor.high = editor.high.saturating_add(12).min(127);
             }
+            let zoom = if editor.zoom > 0.0 {
+                editor.zoom
+            } else {
+                f64::from(ui.available_width()) / (view.end - view.start)
+            };
             editor.grid_settings.control(
                 ui,
-                if editor.zoom > 0.0 {
-                    editor.zoom
-                } else {
-                    f64::from(ui.available_width()) / (view.end - view.start)
+                GridScale {
+                    zoom,
+                    bar: clips.bar_beats,
                 },
-                target
-                    .song
-                    .bars
-                    .at_beat(clips.origin + editor.first)
-                    .marker
-                    .beats_per_bar(),
                 true,
             );
             ui.add_enabled_ui(!editor.dragging_notes(), |ui| {
@@ -1641,11 +1644,11 @@ impl Editor {
             pos2(canvas.left(), canvas.bottom()),
         );
         let visible_width = f64::from(canvas.width());
-        let fit = (visible_width / (view.end - view.start)).clamp(4.0, 524_288.0);
+        let fit = (visible_width / (view.end - view.start)).clamp(MIN_ZOOM, MAX_ZOOM);
         self.zoom = if self.zoom <= 0.0 {
             fit
         } else {
-            self.zoom.clamp(4.0, 524_288.0)
+            self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
         };
         let mut grid = RollGeometry {
             canvas,
@@ -1824,7 +1827,7 @@ impl Editor {
             if (over_header || canvas.contains(pointer)) && (zoom - 1.0).abs() > f32::EPSILON {
                 let x = f64::from(pointer.x - canvas.left());
                 let beat = self.first + x / self.zoom;
-                self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
+                self.zoom = (self.zoom * f64::from(zoom)).clamp(MIN_ZOOM, MAX_ZOOM);
                 self.first = beat - x / self.zoom;
                 zoomed = true;
             } else if !(zoom_rows
@@ -2592,7 +2595,8 @@ impl Editor {
                         let members = self.selected_roll_notes(clips, self.note);
                         self.resize_with_keys(clips, &members, direction, out);
                     } else if roll_arrow(ui, Modifiers::NONE, key) {
-                        let start = original.start + direction * self.roll_key_step(clips);
+                        let start =
+                            original.start + direction * self.edit_grid(clips.active.target).step();
                         if self.selected_notes.len() > 1 {
                             let members = self.selected_note_indices(ids);
                             let delta =
@@ -2699,7 +2703,7 @@ impl Editor {
             last = last.max(start + length);
             sources.push((id, value, start, length, pitch));
         }
-        let step = self.edit_grid(target).step(target.clip.start + first);
+        let step = self.edit_grid(target).step();
         let span = if sources.len() == 1 {
             sources[0].3
         } else {
@@ -2749,7 +2753,8 @@ impl Editor {
         EditGrid {
             meter: &target.song.bars,
             settings: self.grid_settings,
-            zoom: self.zoom.max(4.0),
+            zoom: self.zoom.max(MIN_ZOOM),
+            bar: f64::from(project_bar(target.session)),
         }
     }
 
@@ -2831,10 +2836,7 @@ impl Editor {
     fn create_note(&self, target: SelectedClip<'_>, start: f64, pitch: u8) -> Command {
         let end = source_length(target);
         let start = self.snap(target, start).clamp(0.0, end - MIN_LENGTH);
-        let length = self
-            .edit_grid(target)
-            .step(target.clip.start + start)
-            .min(end - start);
+        let length = self.edit_grid(target).step().min(end - start);
         let (length, velocity) = self.draw_defaults.unwrap_or((length, 0.8));
         Command::CreateNote {
             clip: target.id,
@@ -3499,6 +3501,7 @@ impl Editor {
             reversed: *reverse,
         };
         let meter = audio_tools::local_meter(target);
+        let bar = f64::from(project_bar(target.session));
         let response = self.audio_tools.view.show(
             ui,
             window,
@@ -3509,12 +3512,15 @@ impl Editor {
                 ui.horizontal(|ui| {
                     self.grid_settings.control(
                         ui,
-                        played_width / material.length,
-                        meter.at_beat(0.).marker.beats_per_bar(),
+                        GridScale {
+                            zoom: played_width / material.length,
+                            bar,
+                        },
                         true,
                     );
                     if !envelope && !adsr_handles {
-                        ui.label(secondary("Enable Warp to snap samples."));
+                        let tr = Translation::shared(ui.ctx());
+                        ui.label(secondary(tr.text("Enable Warp to snap samples.")));
                     }
                 });
             },
@@ -3584,6 +3590,7 @@ impl Editor {
                 meter: &meter,
                 settings: self.grid_settings,
                 zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
+                bar,
             },
             clock: Some((clock, anchor)),
         };
@@ -3632,7 +3639,7 @@ impl Editor {
             painter.hline(row.x_range(), row.center().y, middle);
         }
         if envelope {
-            self.grid_scale = Some(edit_frame.grid.scale(0.));
+            self.grid_scale = Some(edit_frame.grid.scale());
             edit_frame.paint_grid(&painter);
         }
         let source_at = |x| window.mirror(axis.at(x));
@@ -4185,6 +4192,7 @@ fn draw_time_grid(
         meter: &target.song.bars,
         settings,
         zoom: grid.zoom,
+        bar: clips.bar_beats,
     }
     .lines(
         origin + grid.first,

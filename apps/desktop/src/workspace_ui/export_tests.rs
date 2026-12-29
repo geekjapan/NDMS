@@ -417,6 +417,30 @@ fn export_ranges_of_unmarked_songs_count_bars_by_the_numerator() {
     }
 }
 
+/// The tail is the hidden base numerator (ExportWindow.cs 48 and 217). The range counts the
+/// bars of the ruler. Nota counts it by the base too, and so exports other bars than the
+/// ones chosen on its ruler.
+#[test]
+fn marked_songs_export_the_bars_of_the_ruler_and_a_tail_of_the_base_numerator() {
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(5);
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 1, "numerator": 3, "denominator": 4}
+    ]);
+    manifest["transport"]["loopStart"] = json!(0.0);
+    manifest["transport"]["loopEnd"] = json!(10.0);
+    let workspace = Workspace::new(doc.with_manifest(manifest).unwrap(), &ctx, false);
+    let mut form = ExportForm::new(&workspace);
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "1.1.1 → 4.1.1 · 5.0 s");
+    control(&tree, "Estimated output · 7.5 s · ≈ 2.16 MB · one file");
+}
+
 #[test]
 fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
     check_default_release(4, 4, 102_000, "2.1 s · ≈ 0.61 MB");

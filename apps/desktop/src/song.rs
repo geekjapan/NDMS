@@ -603,7 +603,7 @@ fn required_export_rack_hosts(document: &ProjectDocument) -> Option<Vec<ExportRa
 // One slot per validation or playback request. Replacing a request detaches the old producer.
 #[derive(Default)]
 pub(crate) struct MosaicPreparation {
-    latest: Arc<std::sync::Mutex<Option<(MosaicAddress, MosaicProgress)>>>,
+    pub(crate) latest: Arc<std::sync::Mutex<Option<(MosaicAddress, MosaicProgress)>>>,
 }
 
 impl MosaicPreparation {

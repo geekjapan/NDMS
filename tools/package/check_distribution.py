@@ -13,7 +13,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from inventory import collect, collect_notices, release_documents, release_version, sha256, source
+from inventory import RUST_LIBRARY, collect, collect_notices, release_documents, release_version, sha256, source
 from native import glibc_symbols, text
 from package import (
     BUNDLE_ID, LINUX_LAUNCH_ASSETS, MANIFEST, TARGETS, artifact_name, file_inventory, file_names, layout,
@@ -162,15 +162,20 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None, loc
                         inferred_rust_sources=inferred_rust_sources, **cargo_options)
         if cargo != document["cargo_normal_and_build_dependencies"]:
             raise ValueError("Packaged Cargo dependency and notice inventory differs from source checkout")
-        # Older schema-1 builds predate the bundled faces. Decide from the verified checkout,
-        # never from keys the manifest could omit.
-        has_fonts = (notice_repo / "apps/desktop/fonts").exists() or bool(text(
-            "git", "ls-tree", "--name-only", checkout["checkout_commit"], "--", "apps/desktop/fonts",
-            cwd=repo,
-        ).strip())
-        bundled = collect_notices(notice_repo, reference, include_desktop_fonts=has_fonts)
+        # Older schema-1 builds predate the bundled faces and the Rust library notice.
+        # Decide from the verified checkout, never from keys the manifest could omit.
+        def in_source(path):
+            return (notice_repo / path).exists() or bool(text(
+                "git", "ls-tree", "--name-only", checkout["checkout_commit"], "--", path, cwd=repo,
+            ).strip())
+
+        has_fonts, has_library = in_source("apps/desktop/fonts"), in_source(RUST_LIBRARY)
+        bundled = collect_notices(notice_repo, reference, include_desktop_fonts=has_fonts,
+                                  include_rust_library=has_library)
         if not has_fonts and ("bundled_font_notices" in document or "bundled_desktop_fonts" in document):
             raise ValueError("Unexpected desktop font inventory for this source checkout")
+        if not has_library and "rust_library_notices" in document:
+            raise ValueError("Unexpected Rust library notice for this source checkout")
         for key, expected in bundled.items():
             if expected != document[key]:
                 raise ValueError(f"Packaged notice inventory differs from source checkout: {key}")

@@ -414,7 +414,14 @@ fn interact(
                     );
                 }
                 if g.commit {
+                    // Placing the band above also auditioned it.
+                    super::super::take_effect_previews(&panel.ctx, panel.session);
                     configure_band(panel, layout, b, bands[b], selection);
+                } else {
+                    // The free band is still off in the playing graph.
+                    for (index, value) in band_values(layout, b, bands[b]) {
+                        panel.preview(index, value);
+                    }
                 }
             }
             Target::Empty if double_clicked => {

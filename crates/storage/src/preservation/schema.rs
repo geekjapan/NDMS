@@ -349,7 +349,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             _ => Opaque,
         },
         "ScriptDraftDto" => match key {
-            "source" | "by" | "request" => Leaf,
+            "source" | "by" | "request" | "ndmsNew" => Leaf,
             _ => Opaque,
         },
         _ => Opaque,
