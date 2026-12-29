@@ -186,6 +186,7 @@ struct Scheduled {
     sample: f64,
     event: MidiEvent,
     order: usize,
+    clip_control: bool,
     articulation: articulation::Event,
 }
 
@@ -219,6 +220,8 @@ impl Scheduled {
     fn key(self) -> (u64, u8, usize) {
         let priority = match (self.articulation, self.event.kind) {
             (articulation::Event::Trigger { .. } | articulation::Event::Action { .. }, _) => 3,
+            // Nota dispatches the note queue before the clip expression queue at a tie.
+            _ if self.clip_control => 7,
             (_, event) => event.order_priority(),
         };
         (self.frame, priority, self.order)

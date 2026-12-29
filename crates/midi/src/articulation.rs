@@ -336,6 +336,7 @@ impl State {
         self.releases.push(Scheduled {
             frame,
             sample: f64::NAN,
+            clip_control: false,
             event,
             order: self.releases.len(),
             articulation: Event::None,
@@ -559,6 +560,7 @@ pub fn articulation_buffer_check() -> bool {
     let frame = 0;
     let output = |order, kind, articulation| Scheduled {
         sample: f64::NAN,
+        clip_control: false,
         event: MidiEvent {
             frame_offset: 0,
             track: 0,
@@ -603,6 +605,7 @@ pub fn articulation_pending_check() -> bool {
     entries.push(Scheduled {
         frame: 0,
         sample: f64::NAN,
+        clip_control: false,
         order: 0,
         articulation: Event::Trigger { momentary: false },
         event: MidiEvent {
@@ -617,6 +620,7 @@ pub fn articulation_pending_check() -> bool {
         entries.push(Scheduled {
             frame: 0,
             sample: f64::NAN,
+            clip_control: false,
             order: index + 1,
             articulation: Event::Action { hold: 960 },
             event: MidiEvent {
@@ -674,6 +678,7 @@ mod tests {
         entries.push(Scheduled {
             frame: 0,
             sample: f64::NAN,
+            clip_control: false,
             event: MidiEvent {
                 frame_offset: 0,
                 track: 0,
@@ -693,6 +698,7 @@ mod tests {
             entries.push(Scheduled {
                 frame: 0,
                 sample: f64::NAN,
+                clip_control: false,
                 event: MidiEvent {
                     kind,
                     frame_offset: 0,
