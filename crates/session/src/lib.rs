@@ -37,6 +37,8 @@ pub mod live_freeze;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
+mod song_midi;
+pub use song_midi::{CustomMidiParameter, SongMidiTarget};
 mod midi_input;
 pub use midi_input::{MidiInputPort, MidiInputRouting};
 mod midi_output_role;

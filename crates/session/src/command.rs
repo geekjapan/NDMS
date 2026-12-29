@@ -765,6 +765,11 @@ pub enum Command {
         target: crate::ControllerTarget,
         change: crate::ControllerOverride,
     },
+    SetSongMidiMapping {
+        target: crate::SongMidiTarget,
+        mapping: Option<crate::LaunchMapping>,
+        name: String,
+    },
     SetSessionLaunchMapping {
         target: crate::LaunchTarget,
         mapping: Option<crate::LaunchMapping>,

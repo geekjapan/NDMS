@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Per-project MidiLearnService.cs records at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use crate::{
+    ControllerTarget, DeviceId, DeviceKind, LaunchMapping, LaunchSource, ProjectSession,
+    SessionError, device,
+    edit::Candidate,
+    identity::DevicePosition,
+    launch_mapping::{editable, global, row_index},
+};
+use ndms_project::ProjectDocument;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CustomMidiParameter {
+    pub binding: [u8; 32],
+    pub parameter: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SongMidiTarget {
+    Mixer(ControllerTarget),
+    Device {
+        device: DeviceId,
+        parameter: usize,
+        custom: Option<CustomMidiParameter>,
+    },
+}
+
+// Nota uses the effect index for kind 0/2. An instrument has no effect slot.
+fn device_fields(kind: DeviceKind, slot: usize) -> (i64, i64) {
+    match kind {
+        DeviceKind::Audio => (0, slot as i64),
+        DeviceKind::Midi => (2, slot as i64),
+        DeviceKind::Instrument => (0, -1),
+    }
+}
+
+pub(crate) fn device_position(row: &Value) -> Option<DevicePosition> {
+    let track = row_index(row, "TrackIndex")?;
+    let (kind, index) = match (row["Kind"].as_i64()?, row["DeviceIndex"].as_i64()?) {
+        (0, -1) if row.get("NdmsCustom").is_some() => (DeviceKind::Instrument, 0),
+        (0, index) if index >= 0 => (DeviceKind::Audio, index as usize),
+        (2, index) if index >= 0 => (DeviceKind::Midi, index as usize),
+        _ => return None,
+    };
+    Some(DevicePosition { track, kind, index })
+}
+
+fn builtin(node: &Value, kind: DeviceKind) -> Option<i64> {
+    if !node["pluginId"].is_null() {
+        return None;
+    }
+    node[if kind == DeviceKind::Audio {
+        "builtinKind"
+    } else {
+        "kind"
+    }]
+    .as_i64()
+}
+
+fn allowed(target: ControllerTarget) -> bool {
+    matches!(
+        target,
+        ControllerTarget::Gain(_)
+            | ControllerTarget::Pan(_)
+            | ControllerTarget::Mute(_)
+            | ControllerTarget::Solo(_)
+            | ControllerTarget::Cue(_)
+            | ControllerTarget::CueLevel
+            | ControllerTarget::Master
+    )
+}
+
+impl ProjectSession {
+    pub fn song_midi_device(&self, device: DeviceId) -> Option<(crate::TrackId, DeviceKind, i32)> {
+        let pos = self.current.ids.device_position(device)?;
+        let node = device::node(self.document().manifest(), pos);
+        let code = i32::try_from(builtin(node, pos.kind)?).ok()?;
+        Some((self.track_id(pos.track)?, pos.kind, code))
+    }
+
+    pub fn song_midi_mappings(
+        &self,
+    ) -> impl Iterator<Item = (SongMidiTarget, LaunchMapping, &str)> + '_ {
+        self.document().midi_map_rows().iter().filter_map(|row| {
+            if !global(row) {
+                return None;
+            }
+            let mapping = LaunchMapping::read(row)?;
+            if matches!(mapping.source, LaunchSource::Gamepad(_)) {
+                return None;
+            }
+            let kind = row["Kind"].as_i64()?;
+            let target = if matches!(kind, 0 | 2) {
+                let pos = device_position(row)?;
+                let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
+                let node = device::node(self.document().manifest(), pos);
+                let code = builtin(node, pos.kind)?;
+                if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
+                    return None;
+                }
+                let custom = match row.get("NdmsCustom") {
+                    Some(c) => Some(serde_json::from_value(c.clone()).ok()?),
+                    None => None,
+                };
+                SongMidiTarget::Device {
+                    device,
+                    parameter: row_index(row, "ParamIndex")?,
+                    custom,
+                }
+            } else {
+                let target = ControllerTarget::resolve(
+                    kind,
+                    row.get("TrackIndex").map_or(Some(-1), Value::as_i64)?,
+                    self,
+                )?;
+                if !allowed(target) {
+                    return None;
+                }
+                SongMidiTarget::Mixer(target)
+            };
+            Some((
+                target,
+                mapping,
+                row["DisplayName"].as_str().unwrap_or_default(),
+            ))
+        })
+    }
+}
+
+pub(crate) fn edit(
+    candidate: &mut Candidate<'_>,
+    target: SongMidiTarget,
+    mapping: Option<LaunchMapping>,
+    name: &str,
+) -> Result<(), SessionError> {
+    if mapping.is_some_and(|m| !m.valid() || matches!(m.source, LaunchSource::Gamepad(_))) {
+        return Err(SessionError::InvalidEdit("invalid MIDI control"));
+    }
+    let (kind, track, slot, param, custom, builtin) = match target {
+        SongMidiTarget::Mixer(t) => {
+            if !allowed(t) {
+                return Err(SessionError::InvalidEdit("not a mixer target"));
+            }
+            let (kind, track) = t.address();
+            let track = track
+                .map(|t| candidate.track_index(t))
+                .transpose()?
+                .map_or(-1, |t| t as i64);
+            (kind, track, -1, -1, None, None)
+        }
+        SongMidiTarget::Device {
+            device,
+            parameter,
+            custom,
+        } => {
+            let pos = device::position(candidate, device)?;
+            let code = builtin(device::get(candidate, pos), pos.kind)
+                .ok_or(SessionError::InvalidEdit("missing built-in device"))?;
+            let (kind, slot) = device_fields(pos.kind, pos.index);
+            if parameter > i32::MAX as usize
+                || (pos.kind == DeviceKind::Instrument && custom.is_none())
+            {
+                return Err(SessionError::InvalidEdit("invalid device mapping"));
+            }
+            (
+                kind,
+                pos.track as i64,
+                slot,
+                parameter as i64,
+                custom,
+                Some(code),
+            )
+        }
+    };
+    let matches = |r: &Value| {
+        global(r)
+            && r["Kind"] == kind
+            && r.get("TrackIndex").map_or(Some(-1), Value::as_i64) == Some(track)
+            && r.get("DeviceIndex").map_or(Some(-1), Value::as_i64) == Some(slot)
+            && r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param)
+            && r.get("SourceKind").is_none_or(|k| k == 0 || k == 1)
+    };
+    let rows = editable(candidate.document.to_mut())?;
+    let Some(mapping) = mapping else {
+        rows.retain(|r| !matches(r));
+        return Ok(());
+    };
+    let (source, channel, number) = mapping.wire_source();
+    let mut update = json!({"Kind":kind,"TrackIndex":track,"DeviceIndex":slot,"ParamIndex":param,"SourceKind":source,
+        "Channel":channel,"Number":number,"RangeMin":mapping.min,"RangeMax":mapping.max,"Invert":mapping.invert,"DisplayName":name});
+    if let Some(binding) = custom {
+        update["NdmsCustom"] = json!(binding);
+    }
+    if let Some(code) = builtin {
+        update["NdmsBuiltin"] = json!(code);
+    }
+    if let Some(existing) = rows.iter_mut().find(|r| matches(r)) {
+        let fields = existing.as_object_mut().unwrap();
+        fields.remove("NdmsCustom");
+        fields.extend(update.as_object().unwrap().clone());
+    } else {
+        rows.push(update);
+    }
+    Ok(())
+}
+
+pub(crate) fn remap_devices(
+    document: &mut ProjectDocument,
+    track: usize,
+    kind: DeviceKind,
+    positions: &[Option<usize>],
+) -> Result<(), SessionError> {
+    let slot = |r: &Value| {
+        device_position(r)
+            .filter(|pos| pos.track == track && pos.kind == kind)
+            .map(|p| p.index)
+    };
+    if document.midi_map_rows().iter().any(|r| slot(r).is_some()) {
+        editable(document)?.retain_mut(|r| {
+            let Some(old) = slot(r) else {
+                return true;
+            };
+            let Some(Some(new)) = positions.get(old) else {
+                return false;
+            };
+            r["DeviceIndex"] = json!(device_fields(kind, *new).1);
+            true
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn move_slot(row: &mut Value, dest: DevicePosition) -> bool {
+    if device_position(row).is_none() {
+        return false;
+    }
+    row["DeviceIndex"] = json!(device_fields(dest.kind, dest.index).1);
+    true
+}

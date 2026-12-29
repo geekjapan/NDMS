@@ -582,6 +582,14 @@ impl<'a> Candidate<'a> {
                 self.sync_track_sidecars()?;
                 crate::controller_overrides::edit(self, *target, change)?;
             }
+            SetSongMidiMapping {
+                target,
+                mapping,
+                name,
+            } => {
+                self.sync_track_sidecars()?;
+                crate::song_midi::edit(self, *target, *mapping, name)?;
+            }
             SetSessionLaunchMapping { target, mapping } => {
                 self.sync_track_sidecars()?;
                 crate::launch_mapping::edit(self, *target, *mapping)?;
