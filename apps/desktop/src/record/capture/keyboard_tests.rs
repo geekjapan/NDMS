@@ -539,8 +539,12 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
                 .pressed_pitches(&app.workspace.as_ref().unwrap().session, track)
                 == Some(1 << 60)
         });
-        // Stopping before the take rolls cancels it.
-        until_rolling(&mut app, &ctx, 0.);
+        // A stop cancels the take until the transport is seen playing.
+        until_audio(
+            &mut app,
+            &ctx,
+            |app| matches!(&app.recording.phase, Phase::Capturing(capture) if !capture.count_in_waiting()),
+        );
         frame(&mut app, &ctx, vec![key(Key::A, false)]);
         let saved = finish(app, &ctx);
         let notes = saved["tracks"][0]["midiClips"][0]["notes"]
