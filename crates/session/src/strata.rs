@@ -5,16 +5,20 @@
 use std::io::Read;
 
 use ndms_project::MAX_STRATA_STATE_BYTES;
+use ndms_racks::{Payload, RackState};
 use serde_json::{Value, json};
 
+use crate::device::Location;
 use crate::edit::{Candidate, object};
-use crate::identity::DevicePosition;
+use crate::identity::Identities;
+use crate::rack_edit::{self, EffectSlot};
 use crate::{
     Command, CommandSnapshot, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError,
     Stamp, device,
 };
 
 const STRATA: i32 = 15;
+const NOT_STRATA: SessionError = SessionError::InvalidEdit("expected a built-in Strata effect");
 const MAX_RATE: i32 = 384_000;
 const MAX_LAYERS: i32 = 8;
 const HEADER_BYTES: usize = 20;
@@ -22,6 +26,25 @@ const LAYER_BYTES: usize = 12;
 const FRAME_BYTES: usize = 8;
 
 pub use ndms_effects::STRATA_LAYER_GAIN_DB;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StrataTarget {
+    /// A device on a track or on the Master.
+    Insert(DeviceId),
+    RackChild {
+        rack: DeviceId,
+        /// The Instrument Rack chain that holds a nested Drum Rack.
+        outer_chain: Option<usize>,
+        chain: usize,
+        slot: usize,
+    },
+}
+
+impl From<DeviceId> for StrataTarget {
+    fn from(device: DeviceId) -> Self {
+        Self::Insert(device)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StrataLayerEdit {
@@ -103,29 +126,30 @@ impl StrataStateInfo {
 }
 
 impl ProjectSession {
-    /// Reads the stored Strata blob by stable device ID, without decoding the PCM.
-    pub fn strata_state(&self, device: DeviceId) -> Result<Option<Vec<u8>>, SessionError> {
-        let pos = self
-            .current
-            .ids
-            .device_position(device)
-            .ok_or(SessionError::UnknownDevice(device))?;
-        let node = device::node(self.document().manifest(), pos);
-        require_strata(node, pos.kind)?;
-        read_state(self.document(), node)
+    /// Reads the stored Strata blob without decoding the PCM.
+    pub fn strata_state(
+        &self,
+        target: impl Into<StrataTarget>,
+    ) -> Result<Option<Vec<u8>>, SessionError> {
+        read_state(
+            self.document(),
+            self.document().manifest(),
+            &self.current.ids,
+            target.into(),
+        )
     }
 
     /// Stores a captured Strata state in one undoable edit, or clears it with `None`.
     pub fn set_strata_state(
         &mut self,
         expected: Stamp,
-        device: DeviceId,
+        target: impl Into<StrataTarget>,
         bytes: Option<&[u8]>,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let preview = self
             .command_snapshot()
-            .preview_strata_state(device, bytes)?;
+            .preview_strata_state(target, bytes)?;
         self.commit_preview(preview)
     }
 
@@ -133,14 +157,14 @@ impl ProjectSession {
     pub fn set_strata_layer(
         &mut self,
         expected: Stamp,
-        device: DeviceId,
+        target: impl Into<StrataTarget>,
         layer: usize,
         edit: StrataLayerEdit,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let preview = self
             .command_snapshot()
-            .preview_strata_layer(device, layer, edit)?;
+            .preview_strata_layer(target, layer, edit)?;
         self.commit_preview(preview)
     }
 }
@@ -148,24 +172,23 @@ impl ProjectSession {
 impl CommandSnapshot {
     pub fn preview_strata_state(
         self,
-        device: DeviceId,
+        target: impl Into<StrataTarget>,
         bytes: Option<&[u8]>,
     ) -> Result<EditPreview, SessionError> {
-        self.preview_strata_capture(device, bytes, None)
+        self.preview_strata_capture(target, bytes, None)
     }
 
     /// Stages the loop and optional baseline tempo in one undoable edit.
     pub fn preview_strata_capture(
         self,
-        device: DeviceId,
+        target: impl Into<StrataTarget>,
         bytes: Option<&[u8]>,
         bpm: Option<f64>,
     ) -> Result<EditPreview, SessionError> {
+        let target = target.into();
         self.current.build_preview(
             self.stamp,
             |candidate| {
-                let pos = device::position(candidate, device)?;
-                require_strata(device::get(candidate, pos), pos.kind)?;
                 let bytes = if let Some(bytes) = bytes {
                     let info = validate_state(bytes)?;
                     if (info.frames == 0) != info.layers.is_empty() {
@@ -178,7 +201,7 @@ impl CommandSnapshot {
                 if let (Some(bpm), Some(_)) = (bpm, bytes) {
                     candidate.apply_all(&[Command::SetTempo { bpm }])?;
                 }
-                replace_state(candidate, pos, bytes)
+                replace_state(candidate, target, bytes)
             },
             false,
         )
@@ -186,18 +209,21 @@ impl CommandSnapshot {
 
     pub fn preview_strata_layer(
         self,
-        device: DeviceId,
+        target: impl Into<StrataTarget>,
         layer: usize,
         edit: StrataLayerEdit,
     ) -> Result<EditPreview, SessionError> {
+        let target = target.into();
         self.current.build_preview(
             self.stamp,
             |candidate| {
-                let pos = device::position(candidate, device)?;
-                let node = device::get(candidate, pos);
-                require_strata(node, pos.kind)?;
-                let mut bytes = read_state(&candidate.document, node)?
-                    .ok_or(SessionError::InvalidEdit("Strata has no stored layers"))?;
+                let mut bytes = read_state(
+                    &candidate.document,
+                    &candidate.manifest,
+                    &candidate.ids,
+                    target,
+                )?
+                .ok_or(SessionError::InvalidEdit("Strata has no stored layers"))?;
                 let info = validate_state(&bytes)?;
                 let current = info
                     .layers
@@ -222,7 +248,7 @@ impl CommandSnapshot {
                     _ => return Ok(()),
                 };
                 bytes[offset..offset + word.len()].copy_from_slice(&word);
-                replace_state(candidate, pos, Some(&bytes))
+                replace_state(candidate, target, Some(&bytes))
             },
             false,
         )
@@ -231,26 +257,68 @@ impl CommandSnapshot {
 
 fn read_state(
     document: &ndms_project::ProjectDocument,
-    node: &Value,
+    manifest: &Value,
+    ids: &Identities,
+    target: StrataTarget,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    device::read_native_state_with_limit(document, node, MAX_STRATA_STATE_BYTES as u64)
+    match target {
+        StrataTarget::Insert(device) => {
+            let position = Location::resolve(ids, device)?;
+            let node = position.node(manifest);
+            require_strata(node, position.kind())?;
+            device::read_native_state_with_limit(document, node, MAX_STRATA_STATE_BYTES as u64)
+        }
+        StrataTarget::RackChild { rack, .. } => {
+            let position = Location::resolve(ids, rack)?;
+            let mut rack = rack_edit::read_at(document, position.node(manifest), position)?;
+            let state = rack_child(target, &mut rack)?.bytes();
+            Ok(state.filter(|bytes| !bytes.is_empty()).map(<[u8]>::to_vec))
+        }
+    }
+}
+
+fn rack_child(target: StrataTarget, rack: &mut RackState) -> Result<&mut Payload, SessionError> {
+    let StrataTarget::RackChild {
+        outer_chain,
+        chain,
+        slot,
+        ..
+    } = target
+    else {
+        return Err(NOT_STRATA);
+    };
+    let effect = EffectSlot {
+        outer_chain,
+        chain,
+        slot,
+    };
+    Ok(&mut effect.find(rack, STRATA).ok_or(NOT_STRATA)?.payload)
 }
 
 fn require_strata(node: &Value, kind: DeviceKind) -> Result<(), SessionError> {
     if kind != DeviceKind::Audio || device::code(node, kind)? != STRATA {
-        return Err(SessionError::InvalidEdit(
-            "expected a built-in Strata effect",
-        ));
+        return Err(NOT_STRATA);
     }
     Ok(())
 }
 
 fn replace_state(
     candidate: &mut Candidate<'_>,
-    pos: DevicePosition,
+    target: StrataTarget,
     bytes: Option<&[u8]>,
 ) -> Result<(), SessionError> {
-    let node = device::get(candidate, pos);
+    let device = match target {
+        StrataTarget::Insert(device) => device,
+        StrataTarget::RackChild { rack, .. } => {
+            return rack_edit::edit_effect(candidate, rack, |state| {
+                *rack_child(target, state)? = Payload::Bytes(bytes.unwrap_or_default().to_vec());
+                Ok(())
+            });
+        }
+    };
+    let position = Location::resolve(&candidate.ids, device)?;
+    let node = position.node(&candidate.manifest);
+    require_strata(node, position.kind())?;
     if bytes.is_none() && (node["state"].is_null() || node["state"].as_str() == Some("")) {
         return Ok(());
     }
@@ -258,15 +326,13 @@ fn replace_state(
     let reference = bytes
         .map(|bytes| candidate.stage_tracked_state_within(bytes, MAX_STRATA_STATE_BYTES))
         .transpose()?;
-    let fields = object(device::get_mut(candidate, pos)?, "Strata effect")?;
+    let fields = object(position.get_mut(candidate)?, "Strata effect")?;
     if let Some(reference) = reference {
         fields.insert("state".into(), json!(reference));
     } else {
         fields.remove("state");
     }
-    if let Some(previous) = previous {
-        candidate.state_prune_candidates.insert(previous);
-    }
+    candidate.state_prune_candidates.extend(previous);
     Ok(())
 }
 

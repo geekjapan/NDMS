@@ -361,42 +361,24 @@ pub(crate) fn assign(
             slot,
         } => {
             let pos = device::position(candidate, rack)?;
-            let row = device::get(candidate, pos);
-            let mut state = rack_edit::read_at(&candidate.document, row, pos)?;
-            if state.kind == RackKind::Midi
-                || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
-                || device::read_native_state_from(&candidate.document, row)?
-                    .is_some_and(|bytes| state.encode().ok().as_ref() != Some(&bytes))
-            {
-                return Err(SessionError::InvalidEdit(
-                    "existing rack state cannot be safely rewritten",
-                ));
-            }
-            let destination = match outer_chain {
-                Some(outer) => crate::rack_transactions::nested_drum(&mut state, outer)?,
-                None => &mut state,
+            let effect = rack_edit::EffectSlot {
+                outer_chain,
+                chain,
+                slot,
             };
-            let child = destination
-                .chains
-                .get_mut(chain)
-                .and_then(|chain| chain.effects.get_mut(slot))
-                .filter(|fx| {
-                    fx.kind == 20 && fx.plugin_id.is_empty() && fx.payload.bytes().is_some()
-                })
-                .ok_or(SessionError::InvalidEdit(
+            rack_edit::edit_effect(candidate, rack, |state| {
+                let child = effect.find(state, 20).ok_or(SessionError::InvalidEdit(
                     "target is not a built-in Chamber effect",
                 ))?;
-            let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
-            child
-                .params
-                .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
-            child.params[USER_IR_MODE] = 1.0;
-            let effect = json!({"builtinKind": child.kind, "params": child.params});
-            child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
-            if let Some(previous) = row["state"].as_str() {
-                candidate.state_prune_candidates.insert(previous.to_owned());
-            }
-            rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
+                let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
+                child
+                    .params
+                    .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
+                child.params[USER_IR_MODE] = 1.0;
+                let effect = json!({"builtinKind": child.kind, "params": child.params});
+                child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
+                Ok(())
+            })?;
             Ok(candidate.ids.0[pos.track].id)
         }
         PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
