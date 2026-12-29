@@ -400,7 +400,9 @@ fn read_external(doc: &ProjectDocument, entry: &Value) -> Result<Vec<f32>, Instr
         return Err(InstrumentError::Invalid("Aurora table frame layout"));
     }
     let mut samples = vec![[0.0, 0.0]; frames * SIZE];
-    reader.read_frames(0, &mut samples)?;
+    if reader.read_frames(0, &mut samples)? != samples.len() {
+        return Err(InstrumentError::Invalid("truncated Aurora wavetable"));
+    }
     Ok(samples
         .into_iter()
         .map(|[left, right]| 0.5 * (left + right))
@@ -449,7 +451,17 @@ pub fn capture_tables(
     instrument: &Value,
 ) -> Result<PresetTables, InstrumentError> {
     let state = load_state(doc, instrument)?;
-    let (_, mut slots) = decode_state(state.as_deref().unwrap_or_default())?;
+    let (_, trailer) = super::table::split_parameter_state(state.as_deref().unwrap_or_default())?;
+    PresetTables::from_bytes(portable_state(doc, instrument, trailer)?)
+}
+
+/// Resolve external tables into a self-contained native state for racks and device copies.
+pub fn portable_state(
+    doc: &ProjectDocument,
+    instrument: &Value,
+    state: &[u8],
+) -> Result<Vec<u8>, InstrumentError> {
+    let (params, mut slots) = decode_state(state)?;
     let mut external: [Option<ImportedTable>; 2] = [None, None];
     for (index, entry) in external_entries(instrument)?.into_iter().enumerate() {
         let Some(entry) = entry else { continue };
@@ -481,5 +493,5 @@ pub fn capture_tables(
             slot.table = Some(table.stored());
         }
     }
-    PresetTables::from_bytes(encode(&[], slots, false))
+    Ok(encode(params, slots, false))
 }

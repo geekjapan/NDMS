@@ -234,3 +234,58 @@ fn save_with_redo_only_table_and_rejected_edit_preserves_both_revisions() {
     s.undo(s.stamp()).unwrap();
     assert_eq!(render(s.document()), original);
 }
+
+#[test]
+fn native_rack_carries_pcm_and_ungroup_restores_wav_references() {
+    use ndms_racks::grouping::Family;
+    use ndms_session::RackEdit;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session();
+    change(&mut s, 0, 0, install("rack A", 0.5, 0));
+    change(&mut s, 0, 1, install("rack B", 0.5, 1));
+    change(&mut s, 0, 1, TableEdit::UseCustom(false));
+    let original = render(s.document());
+    let track = s.track_id(0).unwrap();
+    s.group_devices(s.stamp(), Some(track), (-1, 0), true, (-1, 0))
+        .unwrap();
+    assert_eq!(render(s.document()), original);
+    let rack = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    s.apply(
+        s.stamp(),
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::EditAuroraWavetable {
+                chain: 0,
+                osc: 0,
+                edit: install("child", -0.375, 2),
+            },
+        }],
+    )
+    .unwrap();
+    let changed = render(s.document());
+    assert_ne!(changed, original);
+    let bundle = dir.path().join("rack.nota");
+    save(&mut s, &bundle);
+    assert!(!bundle.join("samples").exists());
+    assert_eq!(render(s.document()), changed);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), original);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), original);
+    s.redo(s.stamp()).unwrap();
+    s.redo(s.stamp()).unwrap();
+    s.ungroup_rack(s.stamp(), Some(track), Family::Instrument, 0)
+        .unwrap();
+    assert_eq!(render(s.document()), changed);
+    save(&mut s, &dir.path().join("ungrouped.nota"));
+    let entries = &instrument(s.document())["wavetables"];
+    assert_eq!(entries[1]["sample"], SAMPLE);
+    assert_eq!(entries[1]["name"], "rack B");
+    assert_eq!(entries[1]["useCustom"], false);
+    assert_eq!(entries[0]["name"], "child");
+    assert_ne!(entries[0]["sample"], SAMPLE);
+    assert_eq!(render(s.document()), changed);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), changed);
+}
