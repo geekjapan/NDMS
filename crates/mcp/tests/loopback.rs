@@ -126,17 +126,22 @@ fn owner_at<R: Send>(
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
     let client = Client(server.local_addr());
+    let mut poll = || {
+        server.poll_with_transport(
+            session,
+            TransportView {
+                playing,
+                position_beats: 2.5,
+            },
+        );
+    };
+    // A request is refused if the last published revision is older than the session.
+    poll();
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
         let deadline = Instant::now() + TIMEOUT;
         while !handle.is_finished() && Instant::now() < deadline {
-            server.poll_with_transport(
-                session,
-                TransportView {
-                    playing,
-                    position_beats: 2.5,
-                },
-            );
+            poll();
             thread::sleep(Duration::from_millis(1));
         }
         handle.join().unwrap()
