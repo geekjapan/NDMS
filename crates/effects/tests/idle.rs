@@ -46,7 +46,6 @@ fn silent_inserts_wait_through_their_own_delay_before_reporting_idle() {
     for (kind, wait) in [
         (0, 16_384),
         (1, 16_384),
-        (4, 4 * RATE as usize),
         (6, 16_384 + 512),
         (7, 16_384),
         (10, 16_384 + 8192 + 4096),
@@ -224,4 +223,24 @@ fn shifter_tracks_delayed_wet_audio_even_when_mixed_out() {
     silence(&mut fx, 96_000);
     assert!(fx.is_idle());
     hit(&mut fx);
+}
+
+#[test]
+fn utility_accumulates_quiet_seconds_at_callback_boundaries() {
+    for (block, first_idle) in [
+        (64, 192_064),
+        (100, 192_100),
+        (128, 192_000),
+        (192, 192_000),
+        (256, 192_256),
+    ] {
+        let mut fx = Effect::prepare(&json!({"builtinKind":4}), RATE, block).unwrap();
+        let mut frames = vec![[0.; 2]; block];
+        for _ in (0..first_idle).step_by(block) {
+            assert!(!fx.is_idle(), "{block}");
+            fx.process(&mut frames, STOPPED);
+        }
+        assert!(fx.is_idle(), "{block}");
+        hit(&mut fx);
+    }
 }
