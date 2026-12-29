@@ -8,7 +8,7 @@ use super::{
     Panel,
     compact::{Controls, Scale},
 };
-use crate::theme::{GRID, SOLO, color as themed};
+use crate::theme::role;
 
 pub(super) fn layout(
     ui: &mut Ui,
@@ -89,13 +89,14 @@ impl Controls {
                         rect.center()
                             + egui::Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t)) * 13.
                     };
-                    for (end, ink) in [(1., themed(GRID)), (raw as f32, themed(SOLO))] {
+                    // Knob.cs:30-38
+                    for (end, ink) in [(1., role("KnobTrack")), (raw as f32, role("Accent"))] {
                         let points = (0..=32).map(|i| point(end * i as f32 / 32.)).collect();
                         painter.add(Shape::line(points, Stroke::new(2.5, ink)));
                     }
                     painter.line_segment(
                         [rect.center(), point(raw as f32)],
-                        Stroke::new(1.8, themed(SOLO)),
+                        Stroke::new(1.8, role("TextPrimary")),
                     );
                     let field = self.field(ui, panel, (index, raw), label, scale, decimals);
                     self.automation(ui, panel, index, &response, Some(field.id));
