@@ -9,7 +9,7 @@ use crate::{
     theme::{MUTED, numeric},
 };
 
-const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
+pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
 pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: usize) {
@@ -138,15 +138,7 @@ pub(super) fn band(
             let response = choice_box(ui, "Shape", &SHAPES, 0..SHAPES.len(), &mut shape);
             cv_control(ui, &response, base + 1);
             if shape != band.shape {
-                panel.set(base + 1, shape as f64);
-                let edited = Band { shape, ..band };
-                if dynamic && !edited.has_gain() {
-                    panel.set(base + 5, 0.0);
-                }
-                let slopes = edited.slope_choices();
-                if !slopes.is_empty() && !slopes.contains(&band.slope) {
-                    panel.set(layout.slope + selected, 0.0);
-                }
+                actions::Action::Shape(shape).apply(panel, layout, selected);
             }
             let slopes = band.slope_choices();
             if !slopes.is_empty() {
@@ -174,7 +166,12 @@ pub(super) fn band(
         });
         if dynamic && band.has_gain() {
             ui.horizontal_wrapped(|ui| {
-                menu(ui, panel, base + 5, "Mode", &MODES);
+                let mut mode = band.mode;
+                let response = choice_box(ui, "Mode", &MODES, 0..MODES.len(), &mut mode);
+                cv_control(ui, &response, base + 5);
+                if mode != band.mode {
+                    actions::Action::Mode(mode).apply(panel, layout, selected);
+                }
                 let range = band.range;
                 number(ui, panel, base + 7, "Range", range, (1, " dB"), 0.15);
                 let thr = panel.value(base + 6);

@@ -161,7 +161,7 @@ pub(super) fn show(
             INK,
         );
     }
-    band_fields(ui, panel, layout, &plot, axis, bands, hover);
+    band_fields(ui, panel, layout, &plot, axis, bands, selection);
 }
 
 fn band_fields(
@@ -171,26 +171,29 @@ fn band_fields(
     plot: &super::super::Plot,
     axis: Axis,
     bands: &[Band; 8],
-    hover: Option<Pos2>,
+    selection: &mut Selection,
 ) {
     use crate::devices_editor::parameters::{
         graph_entry::{self, Edit, Field},
         units::Quantity,
     };
-    let hit_band = hover.and_then(|p| {
-        nearest(
-            p,
-            bands
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.on)
-                .map(|(i, b)| (i, b.node(axis))),
-        )
-    });
+    let hit_band = plot
+        .response
+        .interact_pointer_pos()
+        .and_then(|p| nearest(p, bands.iter().enumerate().map(|(i, b)| (i, b.node(axis)))));
+    if plot.response.secondary_clicked()
+        && let Some(b) = hit_band
+    {
+        selection.select(b);
+    }
     let mut fields = Vec::with_capacity(24);
     let mut values = Vec::with_capacity(24);
     let mut hit = None;
-    for (b, band) in bands.iter().enumerate().filter(|(_, b)| b.on) {
+    for (b, band) in bands
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| b.on || *i == selection.band)
+    {
         if Some(b) == hit_band {
             hit = Some(fields.len());
         }
@@ -210,13 +213,22 @@ fn band_fields(
         push(base + 4, Quantity::Native("", 2));
     }
     let stamp = panel.stamp;
-    let changed = graph_entry::show(
+    let solo = choice(panel, layout.solo);
+    let mut choice = None;
+    let mut menu = |ui: &mut Ui, slot: usize| {
+        let b = values[slot].0 / layout.stride;
+        if let Some(action) = actions::menu(ui, layout, bands, b, solo) {
+            choice = Some((b, action));
+            ui.close();
+        }
+    };
+    let changed = graph_entry::show_with_menu(
         ui,
         &plot.response,
         (panel.card.id, stamp),
         plot.rect,
         &fields,
-        hit,
+        graph_entry::Menu::WithActions(hit, &mut menu),
         |slot, edit| {
             let (index, quantity) = values[slot];
             let before = panel.commands.len();
@@ -230,6 +242,9 @@ fn band_fields(
             panel.commands.len() != before
         },
     );
+    if let Some((b, action)) = choice {
+        action.apply(panel, layout, b);
+    }
     if let Some(owner) = changed {
         plot.carry_new_press(ui, stamp, owner);
     }

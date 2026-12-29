@@ -7,6 +7,7 @@ use ndms_session::Stamp;
 
 use super::{Gesture, Panel, fraction, frequency, kind};
 
+mod actions;
 mod controls;
 mod graph;
 mod labels;
