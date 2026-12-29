@@ -97,9 +97,12 @@ pub(super) fn show(
                 return analyzer.peak_at(axis, x);
             }
             let at = hover.filter(|pos| rect.contains(*pos))?;
-            matches!(target(at, axis, bands, false, piano), Target::Empty)
-                .then(|| analyzer.peak_at(axis, at.x))
-                .flatten()
+            matches!(
+                target(at, axis, bands, selection.band, false, piano),
+                Target::Empty
+            )
+            .then(|| analyzer.peak_at(axis, at.x))
+            .flatten()
         })
         .flatten();
     if focused
@@ -199,10 +202,12 @@ fn band_fields(
         graph_entry::{self, Edit, Field},
         units::Quantity,
     };
-    let hit_band = plot
-        .response
-        .interact_pointer_pos()
-        .and_then(|p| nearest(p, bands.iter().enumerate().map(|(i, b)| (i, b.node(axis)))));
+    let hit_band = plot.response.interact_pointer_pos().and_then(|p| {
+        match target(p, axis, bands, selection.band, false, false) {
+            Target::Band(b) | Target::Range(b) => Some(b),
+            _ => None,
+        }
+    });
     if plot.response.secondary_clicked()
         && let Some(b) = hit_band
     {
@@ -316,6 +321,7 @@ fn interact(
             start,
             axis,
             bands,
+            selection.band,
             layout.is_dynamic() && at_press.alt,
             piano,
         );
@@ -378,7 +384,7 @@ fn interact(
             }
             Target::Range(b) if layout.is_dynamic() && delta.y != 0.0 => {
                 let sense = if modifiers.shift { 0.15 } else { 1.0 };
-                let db = -2.0 * axis.range * f64::from(delta.y / axis.rect.height()) * sense;
+                let db = (axis.gain_at(g.at.y) - axis.gain_at(g.start.y)) * sense;
                 let band = &mut bands[b];
                 let base = b * layout.stride;
                 if band.mode == 0 && delta.y.abs() > 3.0 {
@@ -443,13 +449,7 @@ fn interact(
         }
     } else if drag.is_none()
         && let Some(pos) = hover.filter(|pos| axis.rect.contains(*pos))
-        && let Some(b) = nearest(
-            pos,
-            bands
-                .iter()
-                .enumerate()
-                .map(|(b, band)| (b, band.node(axis))),
-        )
+        && let Some(b) = hit_node(pos, axis, bands, selection.band)
     {
         let wheel = ui.input(|i| i.raw_scroll_delta.y);
         if ui.is_enabled() && wheel != 0.0 && wheel.is_finite() {
@@ -461,11 +461,15 @@ fn interact(
             let base = b * layout.stride;
             let band = bands[b];
             if layout.is_dynamic() && modifiers.alt && band.has_gain() {
-                if band.mode == 0 {
-                    panel.set(base + 5, if sense < 0.0 { 1.0 } else { 2.0 });
-                }
+                let range = if band.mode == 0 {
+                    let mode = if sense < 0. { 1 } else { 2 };
+                    panel.set(base + 5, mode as f64);
+                    actions::signed_range(band.range, mode)
+                } else {
+                    band.range
+                };
                 let step = if modifiers.shift { 0.25 } else { 1.0 };
-                panel.set(base + 7, band.range + f64::from(sense) * step);
+                panel.set(base + 7, range + f64::from(sense) * step);
             } else if band.has_q() {
                 let fine = modifiers.shift || modifiers.ctrl || modifiers.mac_cmd;
                 let factor = if fine { 1.03_f64 } else { 1.15_f64 };
@@ -1000,7 +1004,7 @@ impl Curves {
         bands: &[Band; 8],
         (selection, names): (Selection, Option<&[String; 8]>),
     ) -> [Option<Rect>; 8] {
-        let mut hits = [None; 8];
+        let mut label_colors = [None; 8];
         let solo = choice(panel, layout.solo).checked_sub(1);
         let labels = axis.rect.width() >= 110.0 && panel.value(layout.labels) >= 0.5;
         for b in (0..8)
@@ -1034,11 +1038,18 @@ impl Curves {
                 ),
             );
             if labels && (active || chosen || hot) {
+                label_colors[b] = Some(if active { color } else { MUTED });
+            }
+        }
+        // Keep labels in a stable order when selection changes the draw order of the nodes.
+        let mut hits = [None; 8];
+        for (b, color) in label_colors.into_iter().enumerate() {
+            if let Some(color) = color {
+                let at = bands[b].node(axis);
                 let text = names
                     .and_then(|names| names.get(b))
                     .filter(|name| !name.is_empty())
                     .map_or_else(|| (b + 1).to_string(), |name| format!("{} {name}", b + 1));
-                let color = if active { color } else { MUTED };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
                     crate::theme::numeric(9.0),
@@ -1052,19 +1063,33 @@ impl Curves {
                     axis.rect.left(),
                     (axis.rect.right() - galley.size().x).max(axis.rect.left()),
                 );
-                let above = at.y - 10. - galley.size().y;
-                let y = if above < axis.rect.top() {
-                    at.y + 10.
-                } else {
-                    above
+                let size = galley.size();
+                let below = at.y < axis.rect.top() + 0.34 * axis.rect.height();
+                let candidate = |step: usize| {
+                    let offset = 10. + (step / 2) as f32 * (size.y + 2.);
+                    let y = if step.is_multiple_of(2) == below {
+                        at.y + offset
+                    } else {
+                        at.y - offset - size.y
+                    };
+                    Rect::from_min_size(egui::pos2(x, y), size)
                 };
-                let bounds = Rect::from_min_size(egui::pos2(x, y), galley.size());
-                if active && names.is_some() {
-                    hits[b] = Some(bounds);
-                }
+                let Some(bounds) = (0..18).map(candidate).find(|rect| {
+                    axis.rect.contains_rect(*rect)
+                        && hits
+                            .iter()
+                            .flatten()
+                            .all(|other: &Rect| !other.intersects(rect.expand(1.)))
+                        && bands
+                            .iter()
+                            .all(|b| !rect.expand(8.).contains(b.node(axis)))
+                }) else {
+                    continue;
+                };
+                hits[b] = Some(bounds);
                 p.galley(bounds.min, galley, color);
             }
         }
-        hits
+        if names.is_some() { hits } else { [None; 8] }
     }
 }

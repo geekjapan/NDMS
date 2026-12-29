@@ -225,3 +225,65 @@ fn f1433_dynamic_node_sets_frequency_gain_and_thresholded_audio() {
     song.redo(song.stamp()).unwrap();
     assert_eq!(render(&card::reopen(&song), 1200.), duck);
 }
+
+#[test]
+fn f1330_f1433_split_labels_remain_separately_clickable() {
+    for (kind, stride, hz) in [(0, 5, 300.), (13, 10, 800.)] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        let device = song
+            .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        let channel = if kind == 0 {
+            EQ.channel
+        } else {
+            DYNAMIC.channel
+        };
+        set(
+            &mut song,
+            &[
+                (0, 1.),
+                (1, 2.),
+                (2, hz),
+                (3, 0.),
+                (channel, 3.),
+                (channel + 2, 4.),
+            ],
+        );
+        for (band, label) in [(0, "Left"), (2, "Right")] {
+            song.apply(
+                song.stamp(),
+                &[Command::SetEqBandLabel {
+                    device,
+                    band,
+                    expected: String::new(),
+                    label: label.into(),
+                }],
+            )
+            .unwrap();
+        }
+        let out = frame(&ctx, &song, vec![]).0;
+        let left = editor::text_position(&out.shapes, "1 Left");
+        let right = editor::text_position(&out.shapes, "3 Right");
+        assert!((left.y - right.y).abs() > 10.);
+        for (at, b) in [(left, 0), (right, 2)] {
+            assert!(frame(&ctx, &song, click(at)).1.is_empty());
+            frame(&ctx, &song, vec![]);
+            frame(&ctx, &song, vec![Event::Text("new".into())]);
+            let edits = frame(&ctx, &song, card::key(egui::Key::Enter, Modifiers::NONE)).1;
+            assert!(
+                matches!(&edits[..],[Command::SetEqBandLabel{band,..}] if *band==b),
+                "{edits:?}"
+            );
+        }
+        let at = node(&out, hz);
+        // From the left label, the next node press must reach the coincident right band.
+        frame(&ctx, &song, click(left));
+        let edits = drag(&ctx, &song, at, at - egui::vec2(0., 20.));
+        assert!(changed(&edits, stride * 2 + 3) > 0.);
+        let edits = drag(&ctx, &song, at, at - egui::vec2(0., 20.));
+        assert!(changed(&edits, 3) > 0.);
+        song.apply(song.stamp(), &edits).unwrap();
+        assert_eq!(params(&song)[stride * 2 + 3], 0.);
+    }
+}

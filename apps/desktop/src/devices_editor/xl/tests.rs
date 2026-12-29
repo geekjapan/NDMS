@@ -282,7 +282,7 @@ fn f1376_xl_dock_replaces_its_owner_and_can_pop_out() {
 fn f1330_f1433_eq_sizes_move_the_single_graph_and_expand_the_detached_inspector() {
     for (kind, index, details) in [(0, 63, "Pink target"), (13, 92, "3 ms lookahead")] {
         let mut song = ProjectSession::new(ProjectDocument::new().with_manifest(serde_json::json!({
-            "formatVersion":39,"tracks":[{"type":0, "devices":[{"builtinKind":kind}]},{"type":0}]
+            "formatVersion":39,"tracks":[{"type":0, "devices":[{"builtinKind":kind}]},{"type":0,"name":"Key bus"}]
         })).unwrap());
         let track = song.track_id(0).unwrap();
         let mut dock = Dock::new();
@@ -335,6 +335,26 @@ fn f1330_f1433_eq_sizes_move_the_single_graph_and_expand_the_detached_inspector(
             }
         };
         check_inspector(&expanded, xl);
+        let before_route = song.document().manifest().clone();
+        let press = |out: &FullOutput, name: &str| {
+            let at = editor::text_position(&out.shapes, name);
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, true),
+                pointer(at, false),
+            ]
+        };
+        dock.draw(&song, track, press(&expanded, "Internal"));
+        let (picker, _) = dock.draw(&song, track, vec![]);
+        let (_, edits) = dock.draw(&song, track, press(&picker, "Key bus"));
+        song.apply(song.stamp(), &edits).unwrap();
+        assert_eq!(
+            song.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
+            1
+        );
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before_route);
+        let (expanded, _) = dock.draw(&song, track, vec![]);
         let open = click_above(
             &expanded,
             "Open this device in a separate window",

@@ -12,6 +12,11 @@ pub(super) enum Action {
     Reset,
 }
 
+pub(super) fn signed_range(db: f64, mode: usize) -> f64 {
+    let size = if db.abs() < 0.05 { 6. } else { db.abs() };
+    if mode == 1 { -size } else { size }
+}
+
 impl Action {
     pub(super) fn apply(self, panel: &mut Panel<'_>, layout: Layout, b: usize) {
         let base = b * layout.stride;
@@ -35,8 +40,7 @@ impl Action {
                 let db = panel.value(base + 7);
                 panel.set(base + 5, mode as f64);
                 if mode != 0 {
-                    let size = if db.abs() < 0.05 { 6. } else { db.abs() };
-                    panel.set(base + 7, if mode == 1 { -size } else { size });
+                    panel.set(base + 7, signed_range(db, mode));
                 }
             }
             Self::Split(dst, first) => {

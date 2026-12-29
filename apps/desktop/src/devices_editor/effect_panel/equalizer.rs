@@ -399,17 +399,30 @@ fn nearest(pos: Pos2, points: impl Iterator<Item = (usize, Pos2)>) -> Option<usi
         .map(|(b, _)| b)
 }
 
-fn target(pos: Pos2, axis: Axis, bands: &[Band; 8], alt: bool, piano: bool) -> Target {
+// Split pairs initially share a point. On a tie, rotate away from the
+// selected band as in Eq8Views.Hit and DynamicEqCurve.Hit.
+fn hit_node(pos: Pos2, axis: Axis, bands: &[Band; 8], selected: usize) -> Option<usize> {
+    nearest(
+        pos,
+        (0..8).rev().map(|offset| {
+            let b = (selected + offset) % 8;
+            (b, bands[b].node(axis))
+        }),
+    )
+}
+
+fn target(
+    pos: Pos2,
+    axis: Axis,
+    bands: &[Band; 8],
+    selected: usize,
+    alt: bool,
+    piano: bool,
+) -> Target {
     if piano && pos.y > axis.rect.bottom() + 2.0 {
         return Target::Piano;
     }
-    if let Some(b) = nearest(
-        pos,
-        bands
-            .iter()
-            .enumerate()
-            .map(|(b, band)| (b, band.node(axis))),
-    ) {
+    if let Some(b) = hit_node(pos, axis, bands, selected) {
         return if alt && bands[b].has_gain() {
             Target::Range(b)
         } else {

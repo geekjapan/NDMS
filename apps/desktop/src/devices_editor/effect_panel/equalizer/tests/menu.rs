@@ -225,3 +225,31 @@ fn f1433_mode_restores_range_direction_and_solo_is_independent() {
     let menu = open(&ctx, &song, 800., 0.);
     assert_eq!(changed(&choose(&ctx, &song, &menu, "Solo band"), 82), 0.);
 }
+
+#[test]
+fn f1433_range_whisker_opens_the_band_menu_and_alt_wheel_uses_signed_range() {
+    let ctx = editor::test_context();
+    let mut song = session(13);
+    let initial = frame(&ctx, &song, vec![]).0;
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0., 20.),
+        modifiers: ALT,
+    };
+    let edits = custom_frame(
+        &ctx,
+        &song,
+        330.,
+        vec![Event::PointerMoved(node(&initial, 800.)), wheel],
+        ALT,
+        Scope::Partial(&[]),
+    )
+    .1;
+    assert_eq!(changed(&edits, 25), 2.);
+    assert_eq!(changed(&edits, 27), 7.);
+    song.apply(song.stamp(), &edits).unwrap();
+    let menu = open(&ctx, &song, 800., 7.);
+    assert_eq!(changed(&choose(&ctx, &song, &menu, "Solo band"), 82), 3.);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(render(&song, 800.), render(&session(13), 800.));
+}
