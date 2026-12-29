@@ -220,3 +220,258 @@ fn f1273_the_window_can_be_left_at_any_point_without_a_change() {
     assert!(bank.presets().is_empty());
     assert_eq!(bank.fonts.manifest(), before);
 }
+
+/// MainWindow.Mosaic.cs:42-58: the Mosaic that the folder was dropped on takes the first preset
+/// and keeps its clips and settings. Any other track leaves it to a new one.
+#[test]
+fn f1273_a_folder_dropped_on_a_mosaic_replaces_its_program_in_place() {
+    use crate::multisample::Card;
+
+    let mut bank = Sampling::new();
+    let track = bank.fonts.track(0);
+    bank.fonts.place("Keys.sf2", device_drop::Target::track(track));
+    let device = bank
+        .fonts
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let session = bank.fonts.session();
+    let volume = Command::SetDeviceParameter {
+        device,
+        index: 0,
+        value: 0.25,
+    };
+    session.apply(session.stamp(), &[volume]).unwrap();
+    let before = bank.fonts.manifest();
+    bank.open(Some(Card::Track(track)));
+    let place = "Presets will appear in Nota Mosaic → Packs → Grand Piano. The first one replaces the program on Plain.";
+    assert!(bank.texts().iter().any(|text| text == place));
+    bank.create();
+    assert_eq!(bank.fonts.kinds(), [17, 6, -9, 3, 4]);
+    let after = bank.fonts.manifest();
+    assert_eq!(after["tracks"][0]["midiClips"], before["tracks"][0]["midiClips"]);
+    let session = bank.fonts.session();
+    assert_eq!(session.mosaic_zone_layout(track).unwrap().len(), 5);
+    let layout = session.mosaic_layout(track).unwrap();
+    assert_eq!((layout.name.as_str(), layout.source_kind.as_str()), ("Piano", "folder"));
+    let settings = |document: &ProjectDocument| {
+        let instrument = &document.manifest()["tracks"][0]["instrument"];
+        ndms_instruments::read_parameter_values(document, instrument).unwrap()
+    };
+    assert!((settings(session.document())[0] - 0.25).abs() < 1e-6);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+
+    // The saved project plays the same without the samples it was made from.
+    let zones = session.mosaic_zone_layout(track).unwrap();
+    let saved = bank.fonts._dir.path().join("saved.nota");
+    let ctx = bank.fonts.ctx.clone();
+    assert!(bank.fonts.app.save_to(&ctx, &saved, false));
+    fs::remove_dir_all(bank.fonts.root.join("Grand Piano")).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&saved).unwrap());
+    let track = reopened.track_id(0).unwrap();
+    assert_eq!(reopened.mosaic_zone_layout(track).unwrap(), zones);
+    assert_eq!(reopened.mosaic_layout(track).unwrap().file_slots.len(), 5);
+
+    let mut bank = Sampling::new();
+    let edited = bank.fonts.track(1);
+    bank.open(Some(Card::Track(edited)));
+    bank.create();
+    assert_eq!(bank.fonts.kinds(), [0, 6, -9, 3, 4, 17]);
+}
+
+/// MosaicInstrumentCard.cs:1279-1284: an SFZ in the folder is the instrument itself.
+#[test]
+fn f1273_a_dropped_folder_with_an_sfz_loads_it_into_the_card() {
+    use crate::multisample::{Card, Request};
+
+    let mut bank = Sampling::new();
+    let piano = bank.fonts.root.join("Grand Piano");
+    fs::write(piano.join("Main.sfz"), "<region> sample=bell_C5.wav key=72").unwrap();
+    let track = bank.fonts.track(0);
+    let before = bank.fonts.manifest();
+    let stamp = bank.fonts.session().stamp();
+    let request = Request {
+        stamp,
+        inputs: vec![piano],
+        card: Some(Card::Track(track)),
+        from_library: true,
+    };
+    request.clone().queue(&bank.fonts.ctx);
+    bank.fonts
+        .wait(|app| app.workspace.as_ref().unwrap().session.stamp() != stamp);
+    assert_eq!(bank.fonts.kinds(), [17, 6, -9, 3, 4]);
+    let session = bank.fonts.session();
+    assert_eq!(session.mosaic_zone_layout(track).unwrap()[0].keys, [72, 72]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    // In a rack it stays in its chain, while a multisample gets a new track.
+    let rack = bank.fonts.track(3);
+    let device = bank
+        .fonts
+        .session()
+        .device_id(rack, DeviceKind::Instrument, 0)
+        .unwrap();
+    bank.fonts.place(
+        "Keys.sf2",
+        device_drop::Target::Rack {
+            track: rack,
+            rack: device_drop::RackTarget {
+                device,
+                outer_chain: None,
+                kind: ndms_racks::RackKind::Instrument,
+                placement: device_drop::RackPlacement::NewChain { pad: None },
+            },
+        },
+    );
+    let session = bank.fonts.session();
+    let device = session.device_id(rack, DeviceKind::Instrument, 0).unwrap();
+    let zones = |session: &ProjectSession| {
+        session.rack_mosaic_zone_layout_at(device, None, 0).unwrap()
+    };
+    let soundfont = zones(session);
+    let stamp = session.stamp();
+    let card = Card::Chain {
+        rack: device,
+        outer_chain: None,
+        chain: 0,
+    };
+    Request {
+        stamp,
+        card: Some(card),
+        ..request
+    }
+    .queue(&bank.fonts.ctx);
+    bank.fonts.wait(|app| app.modal.is_some());
+    bank.wait_for("Replace");
+    bank.click("Replace");
+    bank.fonts
+        .wait(|app| app.workspace.as_ref().unwrap().session.stamp() != stamp);
+    assert_ne!(zones(bank.fonts.session()), soundfont);
+    assert_eq!(zones(bank.fonts.session())[0].keys, [72, 72]);
+    fs::remove_file(bank.fonts.root.join("Grand Piano/Main.sfz")).unwrap();
+    let kinds = bank.fonts.kinds();
+    bank.open(Some(card));
+    bank.create();
+    assert_eq!(bank.fonts.kinds().len(), kinds.len() + 1);
+}
+
+/// The folder menu of BrowserView.cs:1773-1780. Only approved folders are read.
+#[test]
+fn f1273_a_folder_row_offers_the_window_and_can_be_dragged() {
+    use crate::multisample::Request;
+
+    let mut bank = Sampling::new();
+    bank.fonts.app.browser.select_tab(Tab::Files);
+    let root = bank.fonts.root.clone();
+    bank.fonts.app.browser.files.expanded.insert(root.clone());
+    let ctx = bank.fonts.ctx.clone();
+    bank.frame();
+    let row = label_position(&bank.frame(), "Grand Piano").expect("the folder row");
+    let button = |pressed, button| egui::Event::PointerButton {
+        pos: row,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let secondary = egui::PointerButton::Secondary;
+    let app = &mut bank.fonts.app;
+    desktop_frame(&ctx, app, vec![egui::Event::PointerMoved(row), button(true, secondary)]);
+    desktop_frame(&ctx, app, vec![button(false, secondary)]);
+    desktop_frame(&ctx, app, vec![]);
+    click_label(&ctx, app, "Create multisample…");
+    bank.wait_for("Create 2 presets");
+    bank.click("Cancel");
+
+    let row = label_position(&bank.frame(), "Grand Piano").expect("the folder row");
+    let app = &mut bank.fonts.app;
+    desktop_frame(&ctx, app, vec![egui::Event::PointerMoved(row), pointer_button(row, true)]);
+    let away = row + vec2(60.0, 40.0);
+    desktop_frame(&ctx, app, vec![egui::Event::PointerMoved(away)]);
+    desktop_frame(&ctx, app, vec![]);
+    let dragged = egui::DragAndDrop::payload::<mosaic::Folder>(&ctx).expect("a folder drag");
+    assert_eq!(dragged.0, root.join("Grand Piano"));
+    desktop_frame(&ctx, app, vec![pointer_button(away, false)]);
+
+    // A folder that nobody approved is not read, whoever asks for it.
+    let private = bank.fonts._dir.path().canonicalize().unwrap().join("Private");
+    fs::create_dir(&private).unwrap();
+    Request {
+        stamp: bank.fonts.session().stamp(),
+        inputs: vec![private],
+        card: None,
+        from_library: true,
+    }
+    .queue(&ctx);
+    assert!(bank.texts().is_empty());
+}
+
+/// As many files as one Mosaic holds. The window keeps answering while they are read, saved and
+/// loaded, and the project takes them in one step.
+#[test]
+fn f1273_a_very_large_folder_never_holds_up_the_window() {
+    let mut bank = Sampling::new();
+    let folder = bank.fonts._dir.path().canonicalize().unwrap().join("Large");
+    fs::create_dir(&folder).unwrap();
+    let audio = Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.2; 2]; 64],
+    };
+    let path = |index: u32| {
+        // 64 keys from C2, each with 64 round-robin steps.
+        let note = multisample_note(36 + index / 64);
+        folder.join(format!("grain_{note}_rr{}.wav", index % 64 + 1))
+    };
+    audio.write_wav(&path(0)).unwrap();
+    for index in 1..4096 {
+        fs::copy(path(0), path(index)).unwrap();
+    }
+    let before = bank.fonts.manifest();
+    crate::multisample::Request {
+        stamp: bank.fonts.session().stamp(),
+        inputs: vec![folder.clone()],
+        card: None,
+        from_library: false,
+    }
+    .queue(&bank.fonts.ctx);
+    // Every pass draws a frame. The window tells what it does until the work is done.
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let frames = |bank: &mut Sampling, done: &dyn Fn(&mut Sampling, &[String]) -> bool| {
+        let mut seen = Vec::new();
+        loop {
+            let texts = bank.texts();
+            if done(bank, &texts) {
+                return seen;
+            }
+            assert!(Instant::now() < deadline, "{texts:?}");
+            seen.push(texts);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let telling = |seen: &[Vec<String>], text: &str| {
+        let told = |texts: &&Vec<String>| texts.iter().any(|told| told.starts_with(text));
+        seen.iter().filter(told).count()
+    };
+    let read = frames(&mut bank, &|_, texts| {
+        texts.iter().any(|text| text == "Create 1 preset")
+    });
+    assert!(telling(&read, "Reading the files…") > 1);
+    assert!(bank.texts().iter().any(|text| text.starts_with("4096 files")));
+    let stamp = bank.fonts.session().stamp();
+    bank.click("Create 1 preset");
+    let saved = frames(&mut bank, &|bank, _| bank.fonts.session().stamp() != stamp);
+    assert!(telling(&saved, "Saving the presets") > 10, "{}", saved.len());
+    let track = bank.fonts.track(5);
+    let zones = bank.fonts.session().mosaic_zone_layout(track).unwrap();
+    assert_eq!(zones.len(), 4096);
+    let session = bank.fonts.session();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+fn multisample_note(key: u32) -> String {
+    ndms_mcp::multisample_note_name(u8::try_from(key).unwrap())
+}

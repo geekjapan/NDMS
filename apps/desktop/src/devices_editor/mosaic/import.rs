@@ -417,6 +417,16 @@ pub(super) fn show(
         }
         return;
     };
+    // One sample goes straight into a Mosaic that holds nothing (MosaicInstrumentCard.cs:1288).
+    if matches!(import.choice, Choice::Single)
+        && layout.zones.is_empty()
+        && import.poll(ui.ctx())
+        && let Phase::Ready((preset, _)) = &import.phase
+    {
+        commands.push(replace(key.1, preset.clone()));
+        *active = None;
+        return;
+    }
     if import.review(ui, "Replace program", |preset| {
         commands.push(replace(key.1, preset))
     }) {

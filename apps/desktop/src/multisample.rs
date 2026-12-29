@@ -113,7 +113,7 @@ impl Request {
         ctx.request_repaint();
     }
 
-    fn take(ctx: &Context) -> Option<Self> {
+    pub(crate) fn take(ctx: &Context) -> Option<Self> {
         ctx.data_mut(|data| data.remove_temp::<Option<Self>>(REQUEST.into()).flatten())
     }
 

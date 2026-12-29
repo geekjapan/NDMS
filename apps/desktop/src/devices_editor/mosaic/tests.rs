@@ -9,6 +9,7 @@ use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::json;
 
 use super::*;
+mod drops;
 mod picker;
 use crate::devices_editor::{
     DeviceEditor,
