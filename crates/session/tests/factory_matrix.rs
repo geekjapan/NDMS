@@ -278,6 +278,19 @@ fn expected_value(row: &CatalogRow, control: &Control, before: f32) -> f32 {
 #[test]
 #[ignore = "opens and renders every preset bundle"]
 fn shipped_parameter_presets_recall_in_session_and_survive_edits_and_reopen() {
+    verify_recall(shipped_rows());
+}
+
+#[test]
+#[ignore = "opens and renders every Grain and Pendulum preset bundle"]
+fn grain_and_pendulum_presets_survive_edit_history_and_reopen() {
+    verify_recall(
+        shipped_rows()
+            .filter(|row| row.kind == DeviceKind::Instrument && matches!(row.builtin_kind, 8 | 10)),
+    );
+}
+
+fn verify_recall(rows: impl Iterator<Item = CatalogRow>) {
     let folder = tempfile::tempdir().unwrap();
     let audio = PreparedAudio::stage(
         Arc::new(Audio {
@@ -293,7 +306,7 @@ fn shipped_parameter_presets_recall_in_session_and_survive_edits_and_reopen() {
         .iter()
         .map(|p| (p.id.as_str(), p))
         .collect();
-    for (case, row) in shipped_rows().enumerate() {
+    for (case, row) in rows.enumerate() {
         let preset = by_id[row.id.as_str()];
         let controls = control_table(&row);
         let mut target = json!({
@@ -443,10 +456,24 @@ fn shipped_parameter_presets_recall_in_session_and_survive_edits_and_reopen() {
                 .as_str()
                 .unwrap();
             let path = reopened.document().resolve_sample(source).unwrap();
-            assert_eq!(
-                Audio::read_with_channels(&path).unwrap().0.frames,
-                audio.audio().frames,
-                "{}",
+            let expected_audio = if let Some(source) = preset.grain_source {
+                let (asset, root) = source.prepare().unwrap();
+                assert_eq!(info(&reopened).root, root, "{}", row.id);
+                assert_eq!(
+                    ndms_session::preset::GrainSource::from_sampler(
+                        &device(reopened.document(), preset)["sampler"]
+                    ),
+                    Some(source),
+                    "{}",
+                    row.id
+                );
+                asset
+            } else {
+                audio.clone()
+            };
+            assert!(
+                Audio::read_with_channels(&path).unwrap().0.frames == expected_audio.audio().frames,
+                "unexpected saved sample for {}",
                 row.id
             );
         }
