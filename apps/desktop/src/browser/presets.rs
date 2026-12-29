@@ -437,6 +437,22 @@ impl Preset {
             }
             .patch();
         }
+        if self.family == Family::Sampler {
+            if builtin != 1
+                || self.params.is_empty()
+                || self.grain.is_some()
+                || self.aurora.is_some()
+            {
+                return None;
+            }
+            let mut values = DeviceKind::Instrument.builtin_parameter_defaults(builtin)?;
+            values
+                .get_mut(..self.params.len())?
+                .copy_from_slice(&self.params);
+            let mut patch = PresetPatch::from_values(DeviceKind::Instrument, builtin, &values)?;
+            patch.values[self.params.len()..].fill(None);
+            return Some(patch);
+        }
         let mut patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
         if let Some(grain) = &self.grain {
             if self.family != Family::Instrument || builtin != 10 || self.aurora.is_some() {
@@ -590,7 +606,7 @@ impl Device<'_> {
                 index: self.index,
             })?]);
         }
-        if preset.sampler.is_some() || self.shared_count == Some(preset.params.len()) {
+        if self.family == Family::Sampler || self.shared_count == Some(preset.params.len()) {
             let patch = preset.audition_patch()?;
             return Some(vec![Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace {
@@ -1469,7 +1485,7 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
             Family::Sampler,
             1,
             "Sampler",
-            &instrument["sampler"]["params"],
+            &Value::Null,
         ) {
             devices.push(device);
         }

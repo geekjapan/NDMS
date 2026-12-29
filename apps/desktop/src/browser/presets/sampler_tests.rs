@@ -516,6 +516,12 @@ fn f1136_sampler_old_controls_only_preset_keeps_the_loaded_program_and_source() 
     }))
     .unwrap();
     apply(&mut dest, &old);
+    let short = serde_json::from_value::<Preset>(json!({
+        "family":"Sampler","kind":1,"name":"Short","params":[0.375]
+    }))
+    .unwrap();
+    apply(&mut dest, &short);
+    controls[0] = 0.375;
     assert_eq!(
         dest.sampler_editor_program(track).unwrap(),
         (before, controls)
