@@ -159,6 +159,7 @@ impl ProfileEditor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LearnPicker {
     Mixer(Parameter),
+    Master,
     Cue,
     CueLevel,
     Device(device::Target),
@@ -967,7 +968,11 @@ impl Controller {
                     .map(|(session, track)| device::choices(session, track))
                     .unwrap_or_default()
             });
+            if !self.song.learn && self.picker == LearnPicker::Master {
+                self.picker = LearnPicker::default();
+            }
             let label = match self.picker {
+                LearnPicker::Master => "Master volume",
                 LearnPicker::Mixer(parameter) => parameter.label(),
                 LearnPicker::Cue => Parameter::Cue.label(),
                 LearnPicker::CueLevel => Parameter::CueLevel.label(),
@@ -986,6 +991,9 @@ impl Controller {
                             parameter.label(),
                         );
                     }
+                    if self.song.learn {
+                        ui.selectable_value(&mut self.picker, LearnPicker::Master, "Master volume");
+                    }
                     ui.selectable_value(&mut self.picker, LearnPicker::Cue, Parameter::Cue.label());
                     ui.selectable_value(
                         &mut self.picker,
@@ -1000,6 +1008,7 @@ impl Controller {
                     }
                 });
             let target = match self.picker {
+                LearnPicker::Master => session.map(|_| (LearnTarget::Master, "Song")),
                 LearnPicker::Mixer(parameter) => {
                     ui.add_enabled(
                         !self.song.learn,
@@ -1910,7 +1919,7 @@ impl Controller {
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
                                 }
-                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::CueLevel if learn_in_song => {
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel if learn_in_song => {
                                     learned_source = Some(signal.control);
                                     song::bind(session, signal.control, target)
                                         .map(|command| edits.song_mappings.push(command))

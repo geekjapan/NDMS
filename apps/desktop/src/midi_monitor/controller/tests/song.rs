@@ -87,14 +87,15 @@ fn frame(
                 .nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.label() == Some(label) && node.supports_action(Action::Click)
+                    node.label().or_else(|| node.value()) == Some(label)
+                        && node.supports_action(Action::Click)
                 })
                 .unwrap_or_else(|| {
                     panic!(
                         "{label} missing: {:?}",
                         tree.nodes
                             .iter()
-                            .filter_map(|(_, n)| n.label())
+                            .filter_map(|(_, n)| n.label().or_else(|| n.value()))
                             .collect::<Vec<_>>()
                     )
                 })
@@ -575,4 +576,24 @@ fn autosave_and_recovery_include_controller_only_edits_from_desktop_dispatch() {
     assert!(
         matches!(commands.as_slice(),[Command::SetPan{track,value}] if Some(*track)==session.track_id(2) && *value==1.0)
     );
+}
+
+#[test]
+fn learn_master_volume_from_the_song_picker_without_a_track_or_a_local_binding() {
+    let mut session = ProjectSession::new(ndms_project::ProjectDocument::new());
+    let ctx = context();
+    let mut input = controller();
+    for action in ["Save MIDI Learn in song", "Gain", "Master volume", "Learn"] {
+        frame(&mut input, &session, &ctx, Some(action));
+    }
+    let commands = poll(&mut input, &session, &[[0xb1, 49, 1]]);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    assert_eq!(session.document().midi_map_rows()[0]["Kind"], 7);
+    assert!(input.preferences.bindings.is_empty());
+    assert_eq!(
+        poll(&mut input, &session, &[[0xb1, 49, 127]]),
+        [Command::SetMasterVolume { volume: 1.5 }]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(poll(&mut input, &session, &[[0xb1, 49, 0]]).is_empty());
 }

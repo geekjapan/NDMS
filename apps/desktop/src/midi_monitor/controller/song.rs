@@ -271,6 +271,10 @@ pub(super) fn bind(
             SongMidiTarget::Mixer(track_target(track, param).ok_or("Select a mixer control.")?),
             param.label().to_owned(),
         ),
+        LearnTarget::Master => (
+            SongMidiTarget::Mixer(Target::Master),
+            "Master volume".to_owned(),
+        ),
         LearnTarget::CueLevel => (
             SongMidiTarget::Mixer(Target::CueLevel),
             "Cue level".to_owned(),

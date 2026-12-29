@@ -229,6 +229,7 @@ impl Parameter {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum LearnTarget {
+    Master,
     Selected(Parameter),
     Fixed(TrackId, Parameter),
     Device(device::Target),
@@ -803,6 +804,9 @@ impl Preferences {
         let (parameter, scope) = match target {
             LearnTarget::Rack(_) => return Err("Select a mute or solo button in the rack."),
             LearnTarget::Session(_) => return Err("Select a launch button in the Session grid."),
+            LearnTarget::Master => {
+                return Err("Use a MIDI CC or note and save in song to learn Master volume.");
+            }
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
             LearnTarget::Tool(pick) => {
                 if pick.stamp != session.stamp()
