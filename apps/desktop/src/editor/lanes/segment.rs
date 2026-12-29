@@ -53,28 +53,16 @@ impl Plot<'_> {
     }
 
     pub fn point_at(self, points: &[Point], p: Pos2) -> Option<usize> {
+        // ArrangementView.AutoEditor.PointAt chooses the first hit in lane order.
         points
             .iter()
-            .enumerate()
-            .filter_map(|(i, point)| {
-                let distance = self.pos(*point).distance_sq(p);
-                (distance <= 49.).then_some((i, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
+            .position(|point| self.pos(*point).distance_sq(p) <= 49.)
     }
 
     pub fn secondary_click(self, points: &[Point], p: Pos2, out: &mut Vec<Command>) -> bool {
         let target = self.lane.target;
         if let Some(index) = self.point_at(points, p) {
-            let beat = points[index].time;
-            if !jump_beats(points).any(|time| time == beat) {
-                out.push(Command::SetAutomationPoint {
-                    target,
-                    beat,
-                    point: None,
-                });
-            }
+            out.push(change_point(target, points, index, None));
             return true;
         }
         let Some(index) = self.hit(points, p) else {
@@ -82,14 +70,12 @@ impl Plot<'_> {
         };
         let left = points[index];
         if left.curve != 0. {
-            out.push(Command::SetAutomationPoint {
+            out.push(change_point(
                 target,
-                beat: left.time,
-                point: Some(AutomationPoint {
-                    value: left.value,
-                    curve: 0.,
-                }),
-            });
+                points,
+                index,
+                Some(Point { curve: 0., ..left }),
+            ));
         }
         true
     }
@@ -102,7 +88,7 @@ impl Plot<'_> {
         let i = points.partition_point(|a| a.time < beat).checked_sub(1)?;
         let (a, b) = (points[i], *points.get(i + 1)?);
         if (a.value - b.value).abs() < 1e-4
-            || i > 0 && points[i - 1].time == a.time
+            || a.time >= b.time
             || self.pos(a).distance_sq(p) <= 49.
             || self.pos(b).distance_sq(p) <= 49.
         {

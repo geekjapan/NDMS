@@ -975,31 +975,11 @@ impl Row {
         };
         let range = self.edit.automation_range;
         let hot = |p| range.is_some_and(|span| band(span).contains(p));
-        let on_jump = |p: Pos2| {
-            points.windows(2).any(|pair| {
-                if pair[0].time != pair[1].time {
-                    return false;
-                }
-                let [a, b] = [pos(pair[0]), pos(pair[1])];
-                Rect::from_two_pos(a, b).expand(7.).contains(p)
-            })
-        };
         let near = |p| plot.point_at(points, p);
 
         let mut painter = ui.painter().with_clip_rect(area);
         if overridden {
             painter.multiply_opacity(0.4);
-        }
-        if let Some(pointer) = response.hover_pos()
-            && (on_jump(pointer)
-                || (hot(pointer)
-                    && range.is_some_and(|[start, end]| {
-                        jump_beats(points).any(|time| (start..=end).contains(&time))
-                    })))
-        {
-            response
-                .clone()
-                .on_hover_text("Points sharing a beat are read-only.");
         }
         let gesture = self.edit.range_interaction(
             ui,
@@ -1056,28 +1036,28 @@ impl Row {
             {
                 self.clear_drag();
                 self.edit.automation_range = None;
-                let index = near(p);
-                let time = index.map_or_else(|| beat(p), |i| points[i].time);
-                let point = index.is_none().then(|| AutomationPoint {
-                    value: value(p, None),
-                    curve: 0.,
-                });
-                if !on_jump(p)
-                    && (index.is_some() || !points.iter().any(|point| point.time == time))
-                {
-                    out.push(Command::SetAutomationPoint {
-                        target: lane.target,
-                        beat: time,
-                        point,
-                    });
+                if let Some(index) = near(p) {
+                    out.push(change_point(lane.target, points, index, None));
+                } else {
+                    let time = beat(p);
+                    let count = beat_group(points, time).len();
+                    let point = Point {
+                        time,
+                        value: value(p, None),
+                        curve: 0.,
+                    };
+                    out.push(point_command(
+                        lane.target,
+                        time,
+                        (count > 0).then_some(count),
+                        Some(point),
+                    ));
                 }
             } else if response.is_pointer_button_down_on()
                 && let Some((press, bend)) = press
             {
                 self.edit.automation_range = None;
-                self.drag = if on_jump(press) {
-                    None
-                } else if let Some(index) = near(press) {
+                self.drag = if let Some(index) = near(press) {
                     Some(Drag::Point(index))
                 } else if bend {
                     plot.hit(points, press).map(|index| Drag::Bend {
@@ -1097,14 +1077,13 @@ impl Row {
                 let edited = view.to_mut();
                 match drag {
                     Drag::Point(index) => {
-                        // Beat-addressed changes cannot merge two points. Stop on the
-                        // last representable beat before a neighbour instead.
-                        let from = index
-                            .checked_sub(1)
-                            .map_or(0., |i| points[i].time.next_up());
-                        let to = points
-                            .get(index + 1)
-                            .map_or(f64::MAX, |pt| pt.time.next_down());
+                        let group = beat_group(points, points[index].time);
+                        let from = if group.len() > 1 {
+                            points[index].time
+                        } else {
+                            index.checked_sub(1).map_or(0., |i| points[i].time)
+                        };
+                        let to = points.get(group.end).map_or(f64::MAX, |pt| pt.time);
                         if from <= to {
                             edited[index].time = beat(p).clamp(from, to);
                         }
@@ -1125,27 +1104,34 @@ impl Row {
                                 gesture: (response.id, started),
                                 shift: edited[index].curve - a.curve,
                                 target: lane.target,
-                                commands: vec![Command::SetAutomationPoint {
-                                    target: lane.target,
-                                    beat: a.time,
-                                    point: Some(AutomationPoint {
-                                        value: a.value,
-                                        curve: edited[index].curve,
-                                    }),
-                                }],
+                                commands: vec![change_point(
+                                    lane.target,
+                                    points,
+                                    index,
+                                    Some(edited[index]),
+                                )],
                             });
                         }
                     }
                 }
-                if released {
-                    append_changes(lane.target, points, edited, out);
+                let (Drag::Point(index) | Drag::Bend { index, .. }) = drag;
+                if released && points[index] != edited[index] {
+                    out.push(change_point(
+                        lane.target,
+                        points,
+                        index,
+                        Some(edited[index]),
+                    ));
+                }
+                if points[index].time != edited[index].time {
+                    edited.sort_by(|a, b| a.time.total_cmp(&b.time));
                 }
             }
             if released {
                 self.drag = None;
             }
             if let Some(p) = response.hover_pos() {
-                if !hot(p) && !on_jump(p) && near(p).is_none() {
+                if !hot(p) && near(p).is_none() {
                     highlighted = highlighted.or_else(|| plot.hit(points, p));
                 }
                 if hot(p) || alt && highlighted.is_some() {

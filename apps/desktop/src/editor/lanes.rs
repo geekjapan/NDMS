@@ -698,48 +698,87 @@ fn jump_beats(points: &[Point]) -> impl Iterator<Item = f64> {
         .map(|group| group[0].time)
 }
 
+fn beat_group(points: &[Point], time: f64) -> std::ops::Range<usize> {
+    points.partition_point(|p| p.time < time)..points.partition_point(|p| p.time <= time)
+}
+
+fn point_command(
+    target: AutomationTarget,
+    beat: f64,
+    occurrence: Option<usize>,
+    point: Option<Point>,
+) -> Command {
+    let replacement = point.map(|p| {
+        (
+            p.time,
+            AutomationPoint {
+                value: p.value,
+                curve: p.curve,
+            },
+        )
+    });
+    if let Some(occurrence) = occurrence {
+        Command::EditAutomationPointAt {
+            target,
+            beat,
+            occurrence,
+            point: replacement,
+        }
+    } else {
+        Command::SetAutomationPoint {
+            target,
+            beat,
+            point: replacement.map(|(_, value)| value),
+        }
+    }
+}
+
+fn change_point(
+    target: AutomationTarget,
+    points: &[Point],
+    index: usize,
+    point: Option<Point>,
+) -> Command {
+    let beat = points[index].time;
+    let group = beat_group(points, beat);
+    let indexed = group.len() > 1 || point.is_some_and(|next| next.time != beat);
+    point_command(target, beat, indexed.then_some(index - group.start), point)
+}
+
 fn append_changes(
     target: AutomationTarget,
     before: &[Point],
     after: &[Point],
     out: &mut Vec<Command>,
 ) -> bool {
-    // The beat-addressed command cannot change individual points at a shared beat.
-    if !beat_groups(before)
-        .filter(|group| group.len() > 1)
-        .eq(beat_groups(after).filter(|group| group.len() > 1))
-    {
+    if !after.windows(2).all(|pair| pair[0].time <= pair[1].time) {
         return false;
     }
-    for point in beat_groups(before)
-        .filter(|group| group.len() == 1)
-        .flatten()
-    {
-        if after
-            .get(after.partition_point(|p| p.time < point.time))
-            .is_none_or(|p| p.time != point.time)
-        {
-            out.push(Command::SetAutomationPoint {
+    // Delete from the end of a run so that earlier occurrences keep their indices.
+    for group in beat_groups(before) {
+        let beat = group[0].time;
+        let retained = beat_group(after, beat).len();
+        for i in (retained..group.len()).rev() {
+            out.push(point_command(
                 target,
-                beat: point.time,
-                point: None,
-            });
+                beat,
+                (group.len() > 1).then_some(i),
+                None,
+            ));
         }
     }
-    for point in beat_groups(after)
-        .filter(|group| group.len() == 1)
-        .flatten()
-    {
-        let same = before.get(before.partition_point(|p| p.time < point.time)) == Some(point);
-        if !same {
-            out.push(Command::SetAutomationPoint {
-                target,
-                beat: point.time,
-                point: Some(AutomationPoint {
-                    value: point.value,
-                    curve: point.curve,
-                }),
-            });
+    for group in beat_groups(after) {
+        let beat = group[0].time;
+        let previous = &before[beat_group(before, beat)];
+        for (i, &point) in group.iter().enumerate() {
+            if previous.get(i) != Some(&point) {
+                out.push(point_command(
+                    target,
+                    beat,
+                    (group.len() > 1).then_some(i),
+                    Some(point),
+                ));
+            }
         }
     }
     true
