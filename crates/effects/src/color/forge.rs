@@ -268,6 +268,10 @@ impl Forge {
 }
 
 impl Processor for Forge {
+    fn is_idle(&self) -> bool {
+        self.quiet_frames > 16_384 + 1024
+    }
+
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Deferred)
     }
@@ -458,7 +462,7 @@ impl Processor for Forge {
         let attack = (-1.0 / (0.005 * self.rate)).exp() as f32;
         let release = (-1.0 / (0.150 * self.rate)).exp() as f32;
         let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
-        if silent && self.quiet_frames > 16_384 + 1024 {
+        if silent && self.is_idle() {
             if !sync {
                 self.phase = (self.phase + increment * frames.len() as f64).fract();
             }

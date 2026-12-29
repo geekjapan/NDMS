@@ -529,6 +529,10 @@ impl Fusion {
 }
 
 impl Processor for Fusion {
+    fn is_idle(&self) -> bool {
+        self.quiet >= self.settle_frames()
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let p = self.p;
         let key = context
@@ -843,7 +847,7 @@ impl Processor for Fusion {
     fn set_parameter(&mut self, index: u32, value: f32) {
         if self.supports_parameter(index) {
             self.p[index as usize] = value.clamp(0.0, 1.0);
-            if self.quiet >= self.settle_frames() {
+            if self.is_idle() {
                 self.reset_dsp();
             }
         }

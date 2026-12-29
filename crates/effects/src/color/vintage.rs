@@ -252,6 +252,10 @@ impl Vintage {
 }
 
 impl Processor for Vintage {
+    fn is_idle(&self) -> bool {
+        self.quiet_frames > 16_384 + DELAY
+    }
+
     fn reset(&mut self) {
         let meter = self.meter.take();
         *self = Self::from_params(self.params, self.rate);
@@ -519,7 +523,7 @@ impl Processor for Vintage {
         let idle_rng = hiss_level == 0.0 && crackle_level == 0.0 && wander == 0.0;
         let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
         self.os.set((os * 3.0).round() as usize);
-        if silent && idle_rng && self.quiet_frames > 16_384 + DELAY {
+        if silent && idle_rng && self.is_idle() {
             if !sync {
                 self.phase[0] = (self.phase[0] + wow_inc * frames.len() as f64).fract();
             }

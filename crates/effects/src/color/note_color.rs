@@ -553,6 +553,10 @@ impl Color {
 }
 
 impl Processor for Color {
+    fn is_idle(&self) -> bool {
+        self.idle
+    }
+
     fn reset(&mut self) {
         self.position = 0;
         self.midi_key_mask = self.midi_key_mask.map(|_| 0);

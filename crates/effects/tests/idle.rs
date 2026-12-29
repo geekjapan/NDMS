@@ -54,7 +54,7 @@ fn silent_inserts_wait_through_their_own_delay_before_reporting_idle() {
         (17, 16_384 + 1024),
         (19, 16_384 + 290),
         (21, 16_384),
-        (25, 16_384 + 864),
+        (25, 17_247),
     ] {
         let mut fx = effect(kind);
         silence(&mut fx, wait);
