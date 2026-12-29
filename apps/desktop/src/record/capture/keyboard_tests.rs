@@ -321,3 +321,130 @@ fn f0120_record_waits_for_the_armed_renderer_and_f0691_plays_on_that_track() {
     assert_eq!(saved["tracks"][0]["midiClips"][0]["notes"][0]["pitch"], 60);
     assert!(saved["tracks"][1]["midiClips"].is_null());
 }
+
+fn arm(app: &mut Desktop, ctx: &Context, index: usize, value: bool) {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(index).unwrap();
+    app.dispatch(
+        Action::PanelCommands(
+            session.stamp(),
+            vec![ndms_session::Command::SetArmed { track, value }],
+        ),
+        ctx,
+    );
+}
+
+#[test]
+fn f0377_arm_adds_a_live_destination_and_disarm_closes_only_its_own_take() {
+    let (ctx, mut app, _root) = fixture(json!([
+        {"type":1,"armed":true,"instrument":{"kind":0}},
+        {"type":1,"armed":true,"instrument":{"kind":0}},
+        {"type":1,"instrument":{"kind":0}}
+    ]));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let [a, b, c] = [0, 1, 2].map(|i| session.track_id(i).unwrap());
+    let original = session.stamp();
+    app.playback.connect_recording_test_clock(session);
+    until_audio(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+    });
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    until_audio(&mut app, &ctx, |app| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        [a, b]
+            .into_iter()
+            .all(|id| app.playback.pressed_pitches(session, id) == Some(1 << 60))
+    });
+    arm(&mut app, &ctx, 2, true);
+    arm(&mut app, &ctx, 0, false);
+    frame(&mut app, &ctx, vec![key(Key::D, true)]);
+    assert_eq!(app.playback.keyboard_pitches(), (1 << 60) | (1 << 64));
+    until_audio(&mut app, &ctx, |app| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), original);
+        app.playback.pressed_pitches(session, a) == Some(0)
+            && app.playback.pressed_pitches(session, b) == Some((1 << 60) | (1 << 64))
+            && app.playback.pressed_pitches(session, c) == Some(1 << 64)
+    });
+    frame(&mut app, &ctx, vec![key(Key::A, false), key(Key::D, false)]);
+    let saved = finish(app, &ctx);
+    let tracks = &saved["tracks"];
+    assert_eq!(tracks[0]["armed"], false);
+    assert_eq!(tracks[1]["armed"], true);
+    assert_eq!(tracks[2]["armed"], true);
+    let notes = |i: usize| tracks[i]["midiClips"][0]["notes"].as_array().unwrap();
+    assert_eq!(notes(0).len(), 1);
+    assert_eq!(notes(0)[0]["pitch"], 60);
+    assert_eq!(notes(1).len(), 2);
+    assert_eq!(notes(1)[1]["pitch"], 64);
+    assert!(notes(0)[0]["length"].as_f64().unwrap() < notes(1)[0]["length"].as_f64().unwrap());
+    assert!(tracks[2]["midiClips"].is_null());
+}
+
+#[test]
+fn f0377_disarming_the_last_arrangement_lane_finishes_its_recorded_note() {
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"armed":true}]));
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    std::thread::sleep(Duration::from_millis(10));
+    arm(&mut app, &ctx, 0, false);
+    assert!(!app.recording.accepts_live_input());
+    let saved = finish(app, &ctx);
+    assert_ne!(saved["tracks"][0]["armed"], true);
+    assert_eq!(saved["tracks"][0]["midiClips"][0]["notes"][0]["pitch"], 60);
+}
+
+#[test]
+fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
+    let (ctx, mut app, root) = fixture(json!([{"type":1,"armed":true},{"type":1,"armed":true}]));
+    frame(&mut app, &ctx, vec![key(Key::E, true)]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    let plan =
+        SessionTakePlan::from_stop(session, session.track_id(1).unwrap(), 0, 48000, 100, 240)
+            .unwrap();
+    let clock = ndms_io::RecordingClock::default();
+    let (capture, _) = Capture::start(
+        root.path(),
+        Origin::from_session(session),
+        session,
+        &app.recording.input_settings(&app.settings.current),
+        None,
+        Target::Slot(plan, Some(clock.clone())),
+    )
+    .unwrap();
+    clock.start(ndms_io::midi_host_time());
+    app.recording.phase = Phase::Capturing(Box::new(capture));
+    frame(&mut app, &ctx, vec![]);
+    std::thread::sleep(Duration::from_millis(20));
+    frame(&mut app, &ctx, vec![key(Key::E, false)]);
+    let Phase::Capturing(mut capture) = std::mem::take(&mut app.recording.phase) else {
+        panic!("expected a slot take")
+    };
+    let end = capture.now + 24000;
+    capture.stop_at(end);
+    capture.now = end;
+    let finished = capture.stop_streams().finish();
+    assert!(finished.report.problem.is_none());
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    finished
+        .recording
+        .unwrap()
+        .commit_session_slot(session, &plan)
+        .unwrap();
+    let saved = session.document().manifest().clone();
+    assert!(saved["tracks"][0]["sessionSlots"].is_null());
+    let notes = saved["tracks"][1]["sessionSlots"][0]["notes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pitch"], 63);
+    assert_eq!(notes[0]["start"], 0.);
+    assert!(notes[0]["length"].as_f64().unwrap() > 0.);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &saved);
+}
