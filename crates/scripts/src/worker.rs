@@ -2769,7 +2769,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     if crate::host_tools::access(name).is_some() {
         let mut tool = catalog.definition(name)?;
         tool["description"] = format!(
-            "{} Request one operation in a local tool. Returns null until owner confirmation. The script console shows the host result.",
+            "{} Each local request needs separate confirmation. Confirmed values are available on the original script snapshot.",
             tool["description"].as_str()?,
         ).into();
         return Some(tool);

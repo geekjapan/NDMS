@@ -781,3 +781,4 @@ fn f2315_script_packages_only_apply_the_selected_managed_items() {
 
 #[cfg(target_os = "linux")]
 mod plugins;
+mod sequence;

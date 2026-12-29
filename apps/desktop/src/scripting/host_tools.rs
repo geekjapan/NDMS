@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::Desktop;
+use ndms_scripts::{HostContinuation, HostStep};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
@@ -57,8 +58,8 @@ impl Access {
         }
         if !names.is_empty() {
             ui.collapsing("Local host permissions", |ui| {
-                ui.label("Review one request per Run. Closing Scripts ends access.");
-                ui.label("After confirmation, scripts can use the result on the original snapshot. They can print or return values only. A script error cannot undo a completed request.");
+                ui.label("Confirm each request separately. Closing Scripts ends access.");
+                ui.label("The script runs again on its original snapshot with each confirmed result. It may ask for another operation. Stopping leaves completed requests in place.");
                 for name in names {
                     let label = match name {
                         "controller_inject" => "Send MIDI to a virtual test port",
@@ -189,15 +190,15 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
 type Reply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
 
 enum Phase {
-    Owner(Reply, Option<Box<ndms_scripts::HostContinuation>>),
-    Result(mpsc::Receiver<Result<(Value, Vec<String>), ScriptError>>),
+    Owner(Reply, Option<HostContinuation>),
+    Result(mpsc::Receiver<Result<HostStep, ScriptError>>),
 }
 
 pub(super) struct Running {
     outcome: RunResult,
-    expected: Stamp,
+    run: Box<Pending>,
     phase: Phase,
-    cancel: Cancellation,
+    completed: usize,
     export: bool,
     lease: Weak<()>,
 }
@@ -208,9 +209,11 @@ impl Running {
     }
 
     pub(super) fn cancel(self) -> String {
-        self.cancel.cancel();
+        self.run.cancel.cancel();
         if self.reading_result() {
             "Host operation completed. Script result cancelled.".into()
+        } else if self.completed > 0 {
+            "Request cancelled. Earlier requests remain completed.".into()
         } else {
             "Script host request cancelled.".into()
         }
@@ -221,7 +224,7 @@ impl Running {
         stamp: Stamp,
         current: bool,
         ctx: &Context,
-    ) -> Option<Result<Stamp, String>> {
+    ) -> Option<Result<HostStep, String>> {
         let after_commit =
             |reason: &str| format!("Host operation completed. Script result unavailable. {reason}");
         match &mut self.phase {
@@ -233,18 +236,21 @@ impl Running {
                 if !current || stamp != completed {
                     return Some(Err(after_commit("Permission or project changed.")));
                 }
-                self.expected = completed;
-                self.outcome.result = value;
+                self.run.stamp = completed;
                 let Some(next) = next.take() else {
-                    return Some(Ok(completed));
+                    return Some(Ok(HostStep::Complete(
+                        value,
+                        std::mem::take(&mut self.outcome.log),
+                    )));
                 };
+                self.outcome.result = value;
                 let (tx, rx) = mpsc::sync_channel(1);
                 let receipt = self.outcome.result.clone();
                 let ctx = ctx.clone();
                 if let Err(error) = std::thread::Builder::new()
                     .name("script-result".into())
                     .spawn(move || {
-                        let _ = tx.send(next.finish(receipt));
+                        let _ = tx.send(next.resume(receipt));
                         ctx.request_repaint();
                     })
                 {
@@ -254,20 +260,11 @@ impl Running {
                 None
             }
             Phase::Result(rx) => {
-                if !current || stamp != self.expected {
+                if !current || stamp != self.run.stamp {
                     return Some(Err(after_commit("Permission or project changed.")));
                 }
                 match rx.try_recv() {
-                    Ok(Ok((value, log))) => {
-                        self.outcome.log = log;
-                        if !value.is_null() && value != self.outcome.result {
-                            self.outcome
-                                .log
-                                .insert(0, format!("Host result · {}", self.outcome.result));
-                            self.outcome.result = value;
-                        }
-                        Some(Ok(stamp))
-                    }
+                    Ok(Ok(step)) => Some(Ok(step)),
                     Ok(Err(error)) => Some(Err(after_commit(&error.to_string()))),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -288,6 +285,13 @@ impl ScriptPanel {
         if let Some(review) = self.review.as_mut() {
             review.host_tools.revoke();
         }
+        if self
+            .confirmation
+            .take_if(|c| c.staged.host_request().is_some())
+            .is_some()
+        {
+            self.feedback = Some(Err("Script host permission was withdrawn.".into()));
+        }
         if let Some(job) = self.host_job.take() {
             self.feedback = Some(Err(job.cancel()));
         }
@@ -300,21 +304,53 @@ impl ScriptPanel {
         let stamp = session.stamp();
         let current = job.lease.strong_count() != 0
             && self.review.as_ref().is_some_and(|review| {
-                review
-                    .approval
-                    .as_ref()
-                    .is_some_and(|host| host.is_approved(job.outcome.fingerprint))
+                review.bundle.fingerprint() == job.outcome.fingerprint
+                    && review
+                        .approval
+                        .as_ref()
+                        .is_some_and(|host| host.is_approved(job.outcome.fingerprint))
                     && review.verify(session).is_ok()
             });
         let result = job.poll(stamp, current, ctx);
         self.feedback = Some(match result {
             Some(Err(error)) => Err(error),
-            Some(Ok(completed)) => {
-                let edited = job.outcome.stamp != completed;
-                job.outcome.stamp = completed;
-                Ok(Completion::run(job.outcome, edited))
+            Some(Ok(HostStep::Review(next))) => match next.at_completion(stamp) {
+                Ok(staged) => {
+                    self.confirmation = Some(RunConfirmation {
+                        id: NEXT_CONFIRMATION.fetch_add(1, Ordering::Relaxed),
+                        run: *job.run,
+                        staged,
+                        version_writer: None,
+                        theme: None,
+                    });
+                    self.feedback = None;
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(error) => Err(error.to_string()),
+            },
+            Some(Ok(HostStep::Complete(value, log))) => {
+                job.outcome.log = log;
+                if !value.is_null() && value != job.outcome.result {
+                    if !job.outcome.result.is_null() {
+                        job.outcome
+                            .log
+                            .insert(0, format!("Host result · {}", job.outcome.result));
+                    }
+                    job.outcome.result = value;
+                }
+                let edited = job.outcome.stamp != stamp;
+                job.outcome.stamp = stamp;
+                if job.completed == 0 {
+                    Ok(Completion::run(job.outcome, edited))
+                } else {
+                    Ok(Completion {
+                        outcome: job.outcome,
+                        effect: CompletionEffect::HostSequence,
+                    })
+                }
             }
-            None if current && stamp == job.expected => {
+            None if current && stamp == job.run.stamp => {
                 self.host_job = Some(job);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 return;
@@ -335,9 +371,7 @@ impl Desktop {
         let Intent::ResolveEdits { id, confirm: true } = action.intent else {
             return false;
         };
-        let Some(RunConfirmation {
-            mut run, staged, ..
-        }) = self
+        let Some(RunConfirmation { run, staged, .. }) = self
             .scripts
             .confirmation
             .take_if(|pending| pending.id == id && pending.staged.host_request().is_some())
@@ -402,19 +436,17 @@ impl Desktop {
                 name,
                 args.clone(),
             )?;
-            // Pending cancels on drop. Transfer the token to the result pass, which
-            // also stops when the panel closes or the owner revokes the grant.
-            let cancel = std::mem::take(&mut run.cancel);
+            let completed = staged.completed_host_requests();
             let (outcome, next) = host
-                .authorize_with_continuation(session, staged, &cancel)
+                .authorize_with_continuation(session, staged, &run.cancel)
                 .map_err(|e| e.to_string())?;
             let lease = Arc::downgrade(&review.host_tools.lease);
             self.scripts.host_job = Some(Running {
                 outcome,
-                expected: action.stamp,
+                run: Box::new(run),
                 export: matches!(request.action(), ndms_mcp::HostAction::Export(_)),
-                phase: Phase::Owner(reply, next.map(Box::new)),
-                cancel,
+                phase: Phase::Owner(reply, next),
+                completed,
                 lease,
             });
             Ok(Some(request))
@@ -446,7 +478,7 @@ impl Desktop {
                         (&mut self.scripts.host_job, &self.workspace)
                         && workspace.session.stamp().generation == action.stamp.generation
                     {
-                        job.expected = workspace.session.stamp();
+                        job.run.stamp = workspace.session.stamp();
                     }
                 }
             }

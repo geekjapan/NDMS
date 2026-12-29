@@ -263,6 +263,7 @@ enum CompletionEffect {
     Recorder,
     None,
     ProjectEdit,
+    HostSequence,
     VersionAnnotation,
     Playback,
 }
@@ -1928,6 +1929,11 @@ impl ScriptPanel {
                     ui.strong(message);
                     [button, "Cancel"]
                 } else if let Some((name, args)) = confirmation.staged.host_request() {
+                    let completed = confirmation.staged.completed_host_requests();
+                    if completed > 0 {
+                        ui.strong(format!("Host request {}", completed + 1));
+                        ui.label("The script used earlier results. Cancelling stops here and keeps completed operations.");
+                    }
                     host_tools::prompt(ui, name, args)
                 } else if let Some(action) = confirmation.staged.midi_controller_action() {
                     use ndms_scripts::MidiControllerAction::*;
@@ -2322,6 +2328,9 @@ impl ScriptPanel {
                         CompletionEffect::ProjectEdit => {
                             "Edits applied. Undo reverts the entire run."
                         }
+                        CompletionEffect::HostSequence => {
+                            "Host requests completed. Undo applies separately to project edits."
+                        }
                         CompletionEffect::AwaitingRecorder { .. } => "Waiting for the recorder…",
                         CompletionEffect::Recorder => "Recorder request completed.",
                         CompletionEffect::VersionAnnotation => "Version annotation applied.",
@@ -2573,6 +2582,9 @@ impl ScriptPanel {
                     .take_if(|pending| pending.id == id)
                     .ok_or("This run is no longer awaiting confirmation.")?;
                 if !confirm {
+                    if staged.completed_host_requests() > 0 {
+                        return Err("Script stopped. Earlier requests remain completed.".into());
+                    }
                     return Err("Script run cancelled.".into());
                 }
                 if run.stamp != session.stamp() {
