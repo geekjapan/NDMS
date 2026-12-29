@@ -132,9 +132,26 @@ pub(crate) enum AudioDrop {
     Factory(kit_samples::Drag),
     Library(PathBuf),
     File(PathBuf),
+    Files(Vec<PathBuf>),
 }
 
 pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, egui::Pos2)> {
+    take_audio_drop_at(ui, rect, None)
+}
+
+pub(crate) fn take_arrangement_audio_drop(
+    ui: &Ui,
+    lane: egui::Rect,
+    row: egui::Rect,
+) -> Option<(AudioDrop, egui::Pos2)> {
+    take_audio_drop_at(ui, lane, Some(row))
+}
+
+fn take_audio_drop_at(
+    ui: &Ui,
+    rect: egui::Rect,
+    row: Option<egui::Rect>,
+) -> Option<(AudioDrop, egui::Pos2)> {
     if !ui.is_enabled() {
         return None;
     }
@@ -153,21 +170,40 @@ pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, e
             return Some((drop, point));
         }
     }
-    let has_audio = ui.input(|input| match input.raw.dropped_files.as_slice() {
-        [file] => file.path.as_deref().is_some_and(supported),
-        _ => false,
-    });
-    if !has_audio {
+    let is_audio = |file: &egui::DroppedFile| file.path.as_deref().is_some_and(supported);
+    if !ui.input(|input| {
+        let files = &input.raw.dropped_files;
+        (row.is_some() || files.len() == 1) && files.iter().any(is_audio)
+    }) {
         return None;
     }
-    let point = crate::midi_drop::external_drop_position(ui)?;
-    if !ui.clip_rect().intersect(rect).contains(point)
+    let mut point = crate::midi_drop::external_drop_position(ui)?;
+    if !ui
+        .clip_rect()
+        .intersect(row.unwrap_or(rect))
+        .contains(point)
         || ui.ctx().layer_id_at(point) != Some(ui.layer_id())
     {
         return None;
     }
-    let path = ui.input_mut(|input| input.raw.dropped_files.pop()?.path)?;
-    Some((AudioDrop::File(path), point))
+    // Dropping on either header starts at the visible left edge.
+    if !rect.contains(point) {
+        point.x = rect.left();
+    }
+    let mut paths: Vec<_> = ui.input_mut(|input| {
+        input
+            .raw
+            .dropped_files
+            .extract_if(.., |file| is_audio(file))
+            .filter_map(|file| file.path)
+            .collect()
+    });
+    let drop = if paths.len() == 1 {
+        AudioDrop::File(paths.pop()?)
+    } else {
+        AudioDrop::Files(paths)
+    };
+    Some((drop, point))
 }
 
 pub(crate) struct BrowserTarget<'a> {
@@ -205,6 +241,7 @@ enum Request {
     SavedDevice(devices::SavedAction),
     Folder(folders::Action),
     RevealFile(PathBuf),
+    DropFiles(Vec<PathBuf>, Destination),
     Prepare {
         source: PathBuf,
         from_library: bool,
@@ -218,6 +255,7 @@ struct Pending {
     original_source: Option<PathBuf>,
     destination: Destination,
     progress: Arc<Mutex<ImportPreview>>,
+    remaining: std::vec::IntoIter<PathBuf>,
 }
 
 pub(crate) struct PendingAudioTrack<'a> {
@@ -250,6 +288,7 @@ impl CommittedAudioImport {
 #[derive(Default)]
 pub(crate) struct ArrangementAudioImports<'a> {
     pub(crate) placeholder: Option<PendingAudioTrack<'a>>,
+    pub(crate) queued: Vec<PendingAudioTrack<'a>>,
     pub(crate) processing_tracks: Vec<TrackId>,
 }
 
@@ -739,6 +778,11 @@ impl BrowserState {
         let (source, from_library) = match drop {
             AudioDrop::Library(path) => (path, true),
             AudioDrop::File(path) => (path, false),
+            AudioDrop::Files(paths) => {
+                self.requests
+                    .push(Request::DropFiles(paths, Destination { stamp, target }));
+                return;
+            }
             AudioDrop::Clip(_) | AudioDrop::Factory(_) => return,
         };
         self.requests.push(Request::Prepare {
@@ -790,8 +834,21 @@ impl BrowserState {
         &self,
         session: &ProjectSession,
     ) -> ArrangementAudioImports<'_> {
+        let placeholder = self.pending_audio_track(session.stamp());
+        let mut queued = Vec::new();
+        if let (Some(first), Some(pending)) = (&placeholder, &self.pending) {
+            queued.extend(pending.remaining.as_slice().iter().filter_map(|path| {
+                Some(PendingAudioTrack {
+                    track: None,
+                    name: path.file_name()?.to_string_lossy(),
+                    beat: first.beat,
+                    preview: ImportPreview::default(),
+                })
+            }));
+        }
         ArrangementAudioImports {
-            placeholder: self.pending_audio_track(session.stamp()),
+            placeholder,
+            queued,
             processing_tracks: self
                 .committed_audio_imports
                 .iter()
@@ -898,6 +955,7 @@ impl BrowserState {
                     | Request::UseDefaultProjectsFolder
                     | Request::SavedDevice(_)
                     | Request::Prepare { .. }
+                    | Request::DropFiles(..)
             )
         });
         self.pending = None;
@@ -1233,21 +1291,12 @@ impl BrowserState {
                     .push(Request::Folder(folders::Action::Add(folders)));
             }
             if self.tab == Tab::Files {
-                files.retain(|path| !is_midi(path));
-                match files.len() {
-                    1 => {
-                        self.requests.push(Request::Prepare {
-                            source: files.pop().expect("one dropped file"),
-                            from_library: false,
-                            intent: Intent::Insert(Self::destination(
-                                session,
-                                selected_track,
-                                start_beat,
-                            )),
-                        });
-                    }
-                    0 => {}
-                    _ => self.notice = Some(Err("Drop one audio file at a time.".into())),
+                files.retain(|path| supported(path));
+                if !files.is_empty() {
+                    self.requests.push(Request::DropFiles(
+                        files,
+                        Self::destination(session, selected_track, start_beat),
+                    ));
                 }
             }
         }
@@ -3024,6 +3073,9 @@ impl BrowserState {
                         Err("The file is no longer in an approved Browser folder.".to_owned())
                     }
                 }
+                Request::DropFiles(paths, destination) => {
+                    self.prepare_dropped_files(session, paths.into_iter(), destination)
+                }
                 Request::Prepare {
                     source,
                     from_library,
@@ -3155,7 +3207,17 @@ impl BrowserState {
                     self.notice = Some(Ok(format!("Added {name}")));
                     Ok(())
                 });
-            if let Err(error) = result {
+            let next = if pending.remaining.len() > 0
+                && (result.is_ok() || pending.destination.stamp == session.stamp())
+            {
+                let destination =
+                    Self::destination(session, None, pending.destination.target.beat());
+                self.prepare_dropped_files(session, pending.remaining, destination)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result.and(next) {
+                ctx.request_repaint();
                 self.notice = Some(Err(error.clone()));
                 return Err(error);
             }
@@ -3225,6 +3287,36 @@ impl BrowserState {
                 ctx.request_repaint();
             }
         });
+    }
+
+    // Each file owns its preview and undo step. Only start the next decoder after
+    // the previous file settles, so it sees the revision produced by that edit.
+    fn prepare_dropped_files(
+        &mut self,
+        session: &ProjectSession,
+        mut paths: std::vec::IntoIter<PathBuf>,
+        mut destination: Destination,
+    ) -> Result<(), String> {
+        let mut outcome = Ok(());
+        while let Some(source) = paths.next() {
+            match self.prepare(session, source, false, Intent::Insert(destination)) {
+                Ok(()) => {
+                    self.pending
+                        .as_mut()
+                        .expect("pending audio insert")
+                        .remaining = paths;
+                    break;
+                }
+                Err(error) => {
+                    if self.pending.is_some() || destination.stamp != session.stamp() {
+                        return Err(error);
+                    }
+                    outcome = Err(error);
+                    destination = Self::destination(session, None, destination.target.beat());
+                }
+            }
+        }
+        outcome
     }
 
     fn prepare(
@@ -3319,6 +3411,7 @@ impl BrowserState {
             original_source,
             destination,
             progress,
+            remaining: Default::default(),
         });
         Ok(())
     }

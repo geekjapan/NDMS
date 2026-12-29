@@ -15,7 +15,7 @@ use ndms_transport::{MeterMap, TempoMap};
 use crate::browser::device_drop;
 use crate::browser::{
     ArrangementAudioImports, AudioDrop, ClipSample, ClipSampleDrop, PendingAudioTrack, kit_samples,
-    take_audio_drop,
+    take_arrangement_audio_drop,
 };
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
@@ -1150,6 +1150,7 @@ impl Arrangement {
         } = transport.into();
         let ArrangementAudioImports {
             placeholder,
+            queued,
             processing_tracks,
         } = pending_audio_track.unwrap_or_default();
         let links = GroupLinks::read(session);
@@ -1480,9 +1481,10 @@ impl Arrangement {
         let pending_audio_track = placeholder
             .as_ref()
             .filter(|pending| pending.track.is_none());
-        let pending_height = pending_audio_track.map_or(0.0, |_| ROW);
-        let reveal_pending = pending_audio_track.is_some() && !self.revealing_pending_audio;
-        self.revealing_pending_audio = pending_audio_track.is_some();
+        let pending_height =
+            (usize::from(pending_audio_track.is_some()) + queued.len()) as f32 * ROW;
+        let reveal_pending = pending_height > 0. && !self.revealing_pending_audio;
+        self.revealing_pending_audio = pending_height > 0.;
         let ghost_height = if self.drag.is_some_and(ClipDrag::moving) {
             let sources = selection
                 .iter()
@@ -1708,7 +1710,8 @@ impl Arrangement {
                     }
                     if (track.kind == "Audio"
                         || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
-                        && let Some((drop, pointer)) = take_audio_drop(ui, lane)
+                        && let Some((drop, pointer)) =
+                            take_arrangement_audio_drop(ui, lane, clips_row)
                     {
                         result.audio_drop = Some((
                             drop,
@@ -1848,11 +1851,14 @@ impl Arrangement {
                         &mut result.commands,
                     );
                 }
-                if let Some(pending) = pending_audio_track {
-                    let top = top + rows.bottom();
+                for (index, pending) in pending_audio_track.into_iter().chain(&queued).enumerate() {
+                    let top = top + rows.bottom() + index as f32 * ROW;
                     let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW);
-                    if reveal_pending {
+                    if reveal_pending && index == 0 {
                         ui.scroll_to_rect(row, None);
+                    }
+                    if !ui.is_rect_visible(row) {
+                        continue;
                     }
                     paint_pending_audio_track(
                         ui,
@@ -1977,7 +1983,9 @@ impl Arrangement {
                     self.snap_beat(song, scale.beat(timeline.x_range().clamp(pointer.x))),
                 ));
             }
-            if let Some((drop, pointer)) = take_audio_drop(ui, columns.split(below_tracks).1) {
+            if let Some((drop, pointer)) =
+                take_arrangement_audio_drop(ui, columns.split(below_tracks).1, below_tracks)
+            {
                 result.audio_drop = Some((
                     drop,
                     None,
