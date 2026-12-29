@@ -120,6 +120,102 @@ fn level_reports_the_active_gain_constraint_in_native_priority_order() {
 }
 
 #[test]
+fn level_uses_the_routed_track_until_a_standard_replaces_it_and_manual_match_uses_that_target() {
+    use ndms_engine::{EffectId, NodeId, Renderer};
+    use ndms_project::{PreparedAudio, ProjectDocument};
+    use serde_json::json;
+    let mut doc = ProjectDocument::new();
+    let mut tracks = vec![];
+    for amplitude in [0.1, 0.2] {
+        let audio = PreparedAudio::stage(
+            std::sync::Arc::new(ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: (0..96_000)
+                    .map(|i| [amplitude * ((i % 48) as f32 * std::f32::consts::TAU / 48.).sin(); 2])
+                    .collect(),
+            }),
+            2,
+        )
+        .unwrap();
+        tracks.push(json!({"type":0, "audioClips":[{"sample":audio.path(), "startBeat":0, "lengthFrames":96_000}]}));
+        doc = doc.with_prepared_audio_asset(audio).unwrap();
+    }
+    tracks[0]["devices"] = json!([{"builtinKind":18, "sidechainTapPre":true}]);
+    tracks[1]["name"] = json!("Reference");
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!(tracks);
+    let mut song = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let render = |song: &ProjectSession| {
+        let mut r = Renderer::prepare(song.document(), 48_000).unwrap();
+        r.enable_effect_observation();
+        r.process(&mut vec![[0.; 2]; 48_000]);
+        let mut scope = [0.; 21];
+        let observer = r
+            .effect_observer(EffectId {
+                node: NodeId::Track(0),
+                slot: Some(0),
+            })
+            .unwrap();
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert_eq!(scope[18], 1.);
+        scope
+    };
+    let ctx = editor::test_context();
+    click(&ctx, &song, "Target -14.0 LUFS");
+    let select = press(&ctx, &song, "Match track · Reference");
+    check_edit(&mut song, &select);
+    let routed = render(&song);
+    assert_eq!(routed[3], routed[7]);
+    // Nota ea4778c2 at 1 s. Input and reference prime at different gate thresholds.
+    for (index, expected) in [(3, -15.572968), (9, -21.566708), (12, 0.564798)] {
+        assert!((routed[index] - expected).abs() < 0.01, "{routed:?}");
+    }
+    click(&ctx, &song, "Ref -14.0 LUFS");
+    let standard = press(&ctx, &song, "−23 LUFS · EBU R128");
+    check_edit(&mut song, &standard);
+    let fixed = render(&song);
+    assert_eq!(fixed[7], -120.);
+    assert!((fixed[3] + 23.).abs() < 1e-5);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(render(&song), routed);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(render(&song), fixed);
+    let manual = press(&ctx, &song, "Manual");
+    check_edit(&mut song, &manual);
+    let scope = render(&song);
+    let (matched, request) = panel_tests::click_scope(&ctx, &song, &scope, level, "Match");
+    assert!(request.is_none());
+    check_edit(&mut song, &matched);
+    let output = render(&song);
+    assert!((output[10] + 23.).abs() < 0.051, "{output:?}");
+    eprintln!("reference {routed:?}, standard {fixed:?}, manual {output:?}");
+}
+
+#[test]
+fn ceiling_tabs_show_peak_holds_and_dispatch_distinct_transient_resets() {
+    let ctx = editor::test_context();
+    let song = panel_tests::session(14);
+    let scope = render_observation(14);
+    let stamp = song.stamp();
+    for (label, expected) in [("Reset peaks", 0), ("Reset loudness", 1)] {
+        if expected == 1 {
+            let (edits, request) =
+                panel_tests::click_scope(&ctx, &song, &scope, ceiling, "Loudness");
+            assert!(edits.is_empty() && request.is_none());
+        }
+        let frame = narrow_frame(&ctx, &song, &scope, ctx.input(|i| i.time) + 0.1, ceiling);
+        editor::text_position(&frame.shapes, &format!("Held TP {:.1} dBTP", scope[10]));
+        editor::text_position(&frame.shapes, &format!("Max GR {:.1} dB", scope[9]));
+        let (commands, request) = panel_tests::click_scope(&ctx, &song, &scope, ceiling, label);
+        assert!(commands.is_empty());
+        assert!(
+            matches!(request,Some(Request::DeviceAction(ndms_effects::DeviceAction{id,..})) if id==expected)
+        );
+    }
+    assert_eq!(song.stamp(), stamp);
+}
+
+#[test]
 fn ceiling_standards_select_native_lufs_without_changing_the_limiter() {
     let ctx = editor::test_context();
     let mut song = panel_tests::session(14);

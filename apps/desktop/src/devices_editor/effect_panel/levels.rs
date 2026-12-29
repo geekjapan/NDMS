@@ -129,7 +129,7 @@ pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
     let scope = panel
         .scope
         .get(..CEILING_HEADER)
-        .filter(|scope| scope[20] > 0.0)
+        .filter(|scope| scope[20] > 0.0 && panel.card.value["bypassed"] != true)
         .map(|_| panel.scope)
         .unwrap_or_default();
     let controls = Controls::new(panel);
@@ -145,7 +145,10 @@ pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
                 panel.value(3) > 0.5,
             );
         }
-        2 => ceiling_loudness(ui, panel, scope),
+        2 => {
+            ceiling_loudness(ui, panel, scope);
+            ceiling_holds(ui, panel, scope, 1, "Reset loudness");
+        }
         _ => {
             ceiling_level(ui, panel, scope);
             controls.segments(ui, panel, 4, "Character", &["Clean", "Punch", "Glue"]);
@@ -153,7 +156,29 @@ pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
                 toggle(ui, panel, &controls, 7, "True Peak", panel.value(7) > 0.5);
                 toggle(ui, panel, &controls, 8, "Delta", panel.value(8) > 0.5);
             });
+            ceiling_holds(ui, panel, scope, 0, "Reset peaks");
         }
+    }
+}
+
+fn ceiling_holds(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], action: u32, label: &str) {
+    ui.horizontal_wrapped(|ui| {
+        let peak = format!("Held TP {}", readout(scope, 10, "dBTP"));
+        if scope
+            .get(10)
+            .is_some_and(|tp| *tp > panel.value(0) as f32 + 0.05)
+        {
+            ui.colored_label(DANGER, peak);
+        } else {
+            ui.label(peak);
+        }
+        ui.label(format!("Max GR {}", readout(scope, 9, "dB")));
+    });
+    if ui
+        .add_enabled(!scope.is_empty(), egui::Button::new(label))
+        .clicked()
+    {
+        panel.device_action(action, 0, 0.0);
     }
 }
 
@@ -349,6 +374,19 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         readout(scope, 1, "dBFS"),
         readout(scope, 6, "dBTP")
     ));
+    ui.label(format!(
+        "Peak in {} · Peak out {}",
+        readout(scope, 7, "dBFS"),
+        readout(scope, 8, "dBFS")
+    ));
+    ui.label(format!(
+        "S {} · I {}",
+        readout(scope, 4, "LUFS"),
+        readout(scope, 5, "LUFS")
+    ));
+    if let Some(over) = scope.get(13) {
+        ui.weak(format!("Over ceiling {:.1}% · last 4 s", over * 100.0));
+    }
     panel.pad_fields(ui, &plot, [0]);
 }
 
@@ -400,6 +438,30 @@ fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
         readout(scope, 16, "ms"),
         readout(scope, 22, "samples")
     ));
+    if panel.value(8) > 0.5 {
+        ui.colored_label(AMBER, "Delta · input minus output");
+    } else {
+        let detector = if panel.value(7) > 0.5 {
+            "True peak ×4"
+        } else {
+            "Sample peak"
+        };
+        let source = if panel.card.value["sidechainSource"].as_u64().is_some() {
+            "External key"
+        } else {
+            "Internal key"
+        };
+        ui.label(format!("{detector} · {source}"));
+    }
+    if let Some(clips) = scope.get(19) {
+        if panel.value(3) > 0.5 {
+            ui.label(format!(
+                "Release range {:.0}–{:.0} ms",
+                scope[17], scope[18]
+            ));
+        }
+        ui.weak(format!("Transients reaching clip {clips:.0}"));
+    }
 }
 
 fn trace(p: &Painter, points: impl Iterator<Item = Option<Pos2>>, color: Color32, is_dashed: bool) {

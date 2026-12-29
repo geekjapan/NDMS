@@ -302,6 +302,10 @@ mod tests {
             (30, 28, "-6 st", 0.375),
             (30, 34, "0.5 s", 0.5),
             (10, 11, "50 ¢", 0.75),
+            (18, 1, "Short-term", 0.5),
+            (18, 1, "Integrated", 1.0),
+            (18, 4, "Fast", 0.0),
+            (18, 4, "Slow", 1.0),
             (18, 5, "2 s", 0.5),
         ] {
             let unit = Quantity::effect(kind, index, 44_100.).unwrap();
