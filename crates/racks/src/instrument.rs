@@ -40,7 +40,6 @@ struct Pad {
     tune: i32,
     fall: f32,
     gain: f32,
-    one_shot: bool,
 }
 
 struct Part {
@@ -544,7 +543,7 @@ impl InstrumentRack {
                 drum,
                 chain: index,
             });
-            let source = prepare_source(doc, chain, spec, tempo, depth, address, hosts)?;
+            let mut source = prepare_source(doc, chain, spec, tempo, depth, address, hosts)?;
             let loading = if source.is_none()
                 && hosts.allow_unavailable
                 && !chain.instrument.bypassed
@@ -556,9 +555,10 @@ impl InstrumentRack {
             } else {
                 None
             };
-            let one_shot =
-                matches!(&source, Some(Source::Instrument(leaf)) if leaf.plays_one_shot());
             let pad = if drum && chain.trigger >= 0 {
+                if let Some(Source::Instrument(leaf)) = &mut source {
+                    leaf.enable_sampler_pad();
+                }
                 if source.is_some() {
                     pad_groups[chain.trigger as usize] |= 1_u128 << index;
                 }
@@ -571,7 +571,6 @@ impl InstrumentRack {
                     tune: chain.tune.clamp(-48, 48),
                     fall: pad_fall(chain.decay, sample_rate),
                     gain: 0.0,
-                    one_shot,
                 })
             } else {
                 None
@@ -1463,7 +1462,7 @@ fn route_pad(
                 note_id,
                 pitch,
                 velocity: 0.0,
-            } if pitch == pad.trigger && !pad.one_shot => MidiEventKind::NoteOff {
+            } if pitch == pad.trigger => MidiEventKind::NoteOff {
                 note_id,
                 pitch: tuned(pitch),
                 velocity: 0,
@@ -1472,7 +1471,7 @@ fn route_pad(
                 note_id,
                 pitch,
                 velocity,
-            } if pitch == pad.trigger && !pad.one_shot => MidiEventKind::NoteOff {
+            } if pitch == pad.trigger => MidiEventKind::NoteOff {
                 note_id,
                 pitch: tuned(pitch),
                 velocity,
