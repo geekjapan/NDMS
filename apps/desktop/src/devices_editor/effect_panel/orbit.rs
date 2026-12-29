@@ -92,17 +92,6 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             );
         },
         |ui, panel, ()| {
-            let shape = if (panel.value(2) * 4.).round() == 4. {
-                "Glide"
-            } else {
-                "Shape"
-            };
-            ORBIT.large(
-                ui,
-                panel,
-                &controls,
-                vec![Dial::new(3, shape), Dial::new(5, "Dry/wet")],
-            );
             let hz = ORBIT.hz(panel);
             ui.label(format!("{hz:.2} Hz · Period {:.0} ms", 1000. / hz));
             let scope = live_scope(panel);
@@ -116,14 +105,30 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 } else {
                     format!("{:.1}", 20. * gain.log10())
                 };
+                let label = if scope.is_some() {
+                    format!("Out {channel} · {db} dB")
+                } else {
+                    format!("{channel} · —")
+                };
                 ui.add(
                     ProgressBar::new((peak + 60.) / 60.)
                         .desired_width(ui.available_width())
                         .fill(color)
-                        .text(format!("Out {channel} · {db} dB")),
+                        .text(label),
                 )
                 .on_hover_text(format!("Peak {peak:.1} dBFS"));
             }
+            let shape = if (panel.value(2) * 4.).round() == 4. {
+                "Glide"
+            } else {
+                "Shape"
+            };
+            ORBIT.large(
+                ui,
+                panel,
+                &controls,
+                vec![Dial::new(3, shape), Dial::new(5, "Dry/wet")],
+            );
         },
     );
 }
