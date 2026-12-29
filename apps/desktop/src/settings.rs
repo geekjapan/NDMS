@@ -2066,6 +2066,11 @@ impl Language {
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
             "Refresh" => "再検査",
+            "Refresh list" => "一覧を更新",
+            "This list was saved on {time}." => "{time} に保存した一覧です。",
+            "Could not reach the registry. This list was saved on {time}." => {
+                "配布元に接続できません。{time} に保存した一覧を表示しています。"
+            }
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",

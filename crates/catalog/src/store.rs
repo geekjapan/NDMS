@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod packs;
+pub(crate) mod space;
 
 use std::{
     borrow::Cow,
@@ -548,7 +549,9 @@ impl Store {
                         .and_then(|packs| packs.paths.get(&package.key))
                         .cloned();
                     let stage_root = if sample_path.is_some() {
-                        &downloads.as_ref().ok_or(Error::Changed)?.anchor
+                        let folder = &downloads.as_ref().ok_or(Error::Changed)?.anchor;
+                        space::check(&package, folder)?;
+                        folder
                     } else {
                         &self.root
                     };

@@ -35,6 +35,16 @@ pub enum Error {
     Confirmation(&'static str),
     #[error("The selected package cannot be acquired from this catalog")]
     Unavailable,
+    #[error(
+        "{name} needs {} of free space in your Samples folder, which has {}.",
+        store::space::readable(*.needed),
+        store::space::readable(*.free)
+    )]
+    Space {
+        name: String,
+        needed: u64,
+        free: u64,
+    },
     #[error("Could not read catalog source: {0}")]
     Source(ureq::Error),
     #[error("Invalid catalog or package metadata: {0}")]

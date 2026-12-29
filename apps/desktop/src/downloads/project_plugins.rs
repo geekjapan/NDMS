@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Downloads, Error, Kind, Outcome, Source, Store, View, load_catalog};
+use super::{Downloads, Error, Kind, Outcome, Source, Store, View};
 use crate::{Desktop, devices_editor::DeviceEditor};
 use eframe::egui::{self, Context, Ui};
 use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId, StagedBinary};
@@ -287,7 +287,7 @@ impl Downloads {
                     .on_hover_text(source.description())
                     .clicked()
                 {
-                    self.start(ctx, move |cancel, _| load_catalog(source, cancel));
+                    self.load_public(ctx, store.clone(), Kind::Plugin, false);
                     return;
                 }
                 let Some(catalog) = &self.catalog else { return };
