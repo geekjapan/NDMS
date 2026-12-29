@@ -197,6 +197,7 @@ pub struct InstrumentRack {
     part_frames: usize,
     ramp_frames: usize,
     latent: usize,
+    reported: usize,
     tail: u64,
     readback: Option<RackReadback>,
 }
@@ -628,6 +629,7 @@ impl InstrumentRack {
         let mut longest_beat = None;
         let mut tail = 0;
         let mut latent = 0;
+        let mut reported = 0;
         for (index, chain) in state.chains.iter().enumerate() {
             if ![chain.gain, chain.pan, chain.decay]
                 .into_iter()
@@ -742,6 +744,14 @@ impl InstrumentRack {
             latent = latent.max(effects.iter().fold(source_latency, |latency, effect| {
                 latency.saturating_add(effect.latency())
             }));
+            let source_reported = match &source {
+                Some(Source::Drum(nested)) => nested.reported_latency(),
+                Some(Source::Hosted(host)) => source_latency - host.pipeline_frames(),
+                _ => source_latency,
+            };
+            reported = reported.max(effects.iter().fold(source_reported, |latency, effect| {
+                latency.saturating_add(effect.reported_latency())
+            }));
             tail = tail.max(insert_tail);
             branches.push(Branch {
                 sampler: chain.instrument.kind == 1,
@@ -810,6 +820,7 @@ impl InstrumentRack {
             part_frames: 0,
             ramp_frames: 0,
             latent,
+            reported,
             readback: None,
             tail,
         })
@@ -958,6 +969,11 @@ impl InstrumentRack {
 
     pub fn latency_frames(&self) -> usize {
         self.latent
+    }
+
+    /// The latency without the time that plug-in workers add.
+    pub fn reported_latency(&self) -> usize {
+        self.reported
     }
 
     /// Set the signature's numerator for the next processing span.

@@ -183,6 +183,11 @@ pub(super) fn renderer(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
+    let prints_tracks = hosted.synchronous;
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     let hosted_mixer_doc = hosted.mixer_document(mixer_doc.as_ref().unwrap_or(doc))?;
     #[cfg(any(
         unix,
@@ -392,14 +397,20 @@ pub(super) fn renderer(
     }
     let mut enable_part = |source: i64, part: i64| -> Result<(), RenderError> {
         if let (Ok(source), Ok(part)) = (usize::try_from(source), usize::try_from(part)) {
-            match prepared.get_mut(source) {
-                Some(TrackSource::Instrument(instrument)) => instrument.enable_part_tap(part)?,
-                Some(TrackSource::Frozen { .. }) => {}
-                _ => {
-                    return Err(unsupported(
-                        "Sidechain",
-                        "a part without a source instrument",
-                    ));
+            // A key may outlive its part, or its instrument may be bypassed. Without a
+            // tap it reads silence (Nota RenderSessionAndMonitor.cpp:452-470).
+            if let Some(TrackSource::Instrument(instrument)) = prepared.get_mut(source) {
+                match instrument.enable_part_tap(part) {
+                    Err(
+                        RenderError::Unsupported { .. }
+                        | RenderError::Instrument {
+                            source:
+                                ndms_instruments::InstrumentError::Invalid(_)
+                                | ndms_instruments::InstrumentError::Unsupported(_),
+                            ..
+                        },
+                    ) => {}
+                    tapped => tapped?,
                 }
             }
         }
@@ -417,16 +428,10 @@ pub(super) fn renderer(
             .chain(listening.then_some(instrument))
         {
             if device["bypassed"].as_bool() != Some(true) {
-                let tap = enable_part(
+                enable_part(
                     setting(device, "sidechainSource", -1)?,
                     setting(device, "sidechainPart", -1)?,
-                );
-                // A saved plug-in key may outlive its pad. An absent tap feeds silence.
-                if device["builtinKind"] != -1
-                    || matches!(tap, Err(RenderError::OutputAllocation(_)))
-                {
-                    tap?;
-                }
+                )?;
             }
         }
         for route in list(track, "nestedSidechains")? {
@@ -607,8 +612,9 @@ pub(super) fn renderer(
     } else {
         None
     };
+    let mixer_input = mixer_input.as_ref().unwrap_or(mixer_doc);
     let mixer = Mixer::prepare_inserts_with_source_latency(
-        mixer_input.as_ref().unwrap_or(mixer_doc),
+        mixer_input,
         &tempo,
         sample_rate,
         MIX_FRAMES,
@@ -621,6 +627,33 @@ pub(super) fn renderer(
         },
         |id| effects.latency(id),
     )?;
+    // Printed audio keeps the latency that plug-ins report, not the block that their workers hold.
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    let tap_pipeline = if prints_tracks {
+        let reported = Mixer::prepare_inserts_with_source_latency(
+            mixer_input,
+            &tempo,
+            sample_rate,
+            MIX_FRAMES,
+            |index| match &prepared[index] {
+                TrackSource::Instrument(source) => {
+                    SourceLatency::Live(source.instrument.reported_latency()).into()
+                }
+                TrackSource::Frozen { latency, .. } => *latency,
+                _ => SourceLatency::Live(0).into(),
+            },
+            |id| effects.reported_latency(id),
+        )?;
+        let latency = |mixer: &Mixer, track| mixer.track_latency(track).unwrap_or(0);
+        (0..prepared.len())
+            .map(|track| latency(&mixer, track) - latency(&reported, track))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // A legacy capture can be shorter than its retained chain delay. Subtract
     // the baked delay from the route, never from the available PCM.
     let timeline_overflow =
@@ -675,6 +708,11 @@ pub(super) fn renderer(
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         hosted_clock,
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        tap_pipeline,
         #[cfg(unix)]
         audio_units,
         bypass_fade_track: None,
