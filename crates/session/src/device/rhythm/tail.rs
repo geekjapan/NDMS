@@ -316,6 +316,15 @@ impl<'a> Tail<'a> {
         self.effects[voice].iter().map(Fx::projection).collect()
     }
 
+    pub(super) fn macro_effects(&self) -> [Vec<Option<RhythmFx>>; VOICES] {
+        self.effects.each_ref().map(|chain| {
+            chain
+                .iter()
+                .map(|fx| fx.state.is_empty().then(|| fx.projection()))
+                .collect()
+        })
+    }
+
     pub(super) fn script_fx(&self) -> Result<[Vec<RhythmFx>; VOICES], SessionError> {
         let mut voices = std::array::from_fn(|_| Vec::new());
         for (voice, chain) in voices.iter_mut().zip(&self.effects) {

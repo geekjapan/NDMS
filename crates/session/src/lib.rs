@@ -90,8 +90,9 @@ pub use command::{
     TrackOutput, WarpMarker,
 };
 pub use device::rhythm::{
-    RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
-    RhythmState, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern, can_audition_rhythm,
+    RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
+    RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,
+    ScriptRhythmPattern, can_audition_rhythm,
 };
 pub use device::{
     automation_targets_instrument_slot, effect_uses_sidechain, preset, pristine_instrument,

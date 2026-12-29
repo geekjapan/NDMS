@@ -110,6 +110,9 @@ fn removing_an_unmapped_insert_reindexes_remaining_macros_and_preserves_opaque_d
         (4, true, 9.)
     );
     let macros = session.rhythm_macros(track).unwrap();
+    let editor = session.rhythm_macro_editor(track).unwrap();
+    assert_eq!(editor.macros, macros);
+    assert_eq!(editor.effects[0], [Some(fx[0].clone()), None]);
     assert_eq!(macros[0].name, "Drive");
     assert_eq!(macros[0].targets[0].device, 1);
     assert_eq!(macros[0].targets[0].minimum, -4.);

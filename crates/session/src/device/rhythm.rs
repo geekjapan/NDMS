@@ -345,6 +345,29 @@ pub(crate) fn read_fx(
     Ok(Tail::read(&bytes[layout.sources + layout.source_len..])?.voice(voice))
 }
 
+pub struct RhythmMacroEditor {
+    pub macros: Vec<RhythmMacro>,
+    /// Opaque inserts keep their slot but cannot receive parameter edits.
+    pub effects: [Vec<Option<RhythmFx>>; VOICES],
+}
+
+impl crate::ProjectSession {
+    pub fn rhythm_macro_editor(&self, track: TrackId) -> Result<RhythmMacroEditor, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let instrument = crate::rhythm_instrument(self.document(), index)?;
+        check_instrument(instrument)?;
+        let bytes = read_bytes(self.document(), instrument)?;
+        let layout = Layout::parse(&bytes)?;
+        let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
+        Ok(RhythmMacroEditor {
+            macros: tail.macros(&params(&bytes, layout))?,
+            effects: tail.macro_effects(),
+        })
+    }
+}
+
 pub(crate) fn read_macros(
     document: &ProjectDocument,
     instrument: &Value,
