@@ -22,7 +22,7 @@ mod pitch_wheel;
 pub use physical::physical_partials;
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
-pub use rhythm::render_rhythm_voice;
+pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
 mod sampler;
 mod sampler_program;
 mod synth;

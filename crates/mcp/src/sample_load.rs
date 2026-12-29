@@ -448,8 +448,7 @@ impl PreparedSampleLoad {
                     document.manifest()["tracks"][index]["instrument"]["voiceSamples"].as_array()
                 })
                 .and_then(|rows| {
-                    rows.iter()
-                        .find(|row| row["voice"].as_u64() == Some(u64::from(voice)))
+                    ndms_instruments::rhythm_voice_row(rows, voice.into()).map(|row| &rows[row])
                 })
                 .and_then(|row| row["sample"].as_str())
                 .is_some_and(|path| self.backing.matches(document, Path::new(path)));
