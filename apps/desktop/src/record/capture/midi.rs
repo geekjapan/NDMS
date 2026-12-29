@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ndms_io::{InputClock, InputStatus, IoError, MidiInputPoll};
 use ndms_midi::{
@@ -28,6 +28,8 @@ pub(super) struct Plan {
     pub ports: Vec<(i32, Vec<(usize, u16)>)>,
     pub gamepad_tracks: Vec<(usize, u16)>,
     pub virtual_tracks: Vec<(usize, u16)>,
+    /// Controllers with an automation lane, which wins over the take's clip.
+    pub automated: BTreeSet<(usize, u8)>,
 }
 
 enum VirtualTime {
@@ -35,9 +37,95 @@ enum VirtualTime {
     Held { pressed_while_playing: Option<u64> },
 }
 
+/// A controller, wheel or channel pressure left away from rest.
+struct HeldController {
+    port: u64,
+    channel: u8,
+    number: u8,
+    value: f32,
+    kind: MidiEventKind,
+}
+
+/// Controllers to record where the take begins, the last one moved at the end.
+/// Nota: RenderLiveMidi.cpp:672-702.
+#[derive(Default)]
+struct HeldControllers(Vec<HeldController>);
+
+impl HeldControllers {
+    /// Follow a move before the take begins. `recorded` moves are in the take already.
+    fn observe(
+        &mut self,
+        port: &mut PhysicalNotes,
+        channel: u8,
+        kind: MidiEventKind,
+        recorded: bool,
+    ) {
+        if !matches!(
+            kind,
+            MidiEventKind::ControlChange { .. }
+                | MidiEventKind::ChannelPressure { .. }
+                | MidiEventKind::PitchBend { .. }
+        ) {
+            return;
+        }
+        let id = port.note_id;
+        port.route(channel, kind, |kind| {
+            let MidiEventKind::Controller {
+                controller: number,
+                value,
+                ..
+            } = kind.with_normalized_controller()
+            else {
+                return;
+            };
+            if matches!(number, 6 | 38 | 96..=101 | 120..=127) {
+                return;
+            }
+            self.0
+                .retain(|held| (held.port, held.channel, held.number) != (id, channel, number));
+            if !recorded {
+                self.0.push(HeldController {
+                    port: id,
+                    channel,
+                    number,
+                    value,
+                    kind,
+                });
+            }
+        });
+    }
+
+    /// What one track starts with, from the inputs it listens to.
+    fn at_start(&self, accepts: impl Fn(u64, u8) -> bool) -> impl Iterator<Item = &HeldController> {
+        let mut chosen = BTreeMap::<u8, &HeldController>::new();
+        for held in self
+            .0
+            .iter()
+            .filter(|held| accepts(held.port, held.channel))
+        {
+            // One input letting go of a pedal does not lift it while another still holds it.
+            let pedal = matches!(held.number, 64 | 66 | 67);
+            if pedal
+                && held.value < 0.5
+                && chosen
+                    .get(&held.number)
+                    .is_some_and(|other| other.value >= 0.5)
+            {
+                continue;
+            }
+            chosen.insert(held.number, held);
+        }
+        chosen.into_values().filter(|held| held.value != 0.0)
+    }
+}
+
 pub(super) struct Source {
     sink: RecordingMidiInput,
     hardware: Vec<(Subscription, Routes)>,
+    hardware_seeded: bool,
+    rolling_since: Option<u64>,
+    held: Option<HeldControllers>,
+    automated: BTreeSet<(usize, u8)>,
     virtual_routes: BTreeMap<usize, Routes>,
     virtual_events: VecDeque<(VirtualTime, MidiEvent)>,
     keyboard_seeded: bool,
@@ -271,6 +359,10 @@ impl Source {
         Ok(Self {
             sink,
             hardware,
+            hardware_seeded: false,
+            rolling_since: None,
+            held: None,
+            automated: plan.automated,
             virtual_routes: plan
                 .virtual_tracks
                 .into_iter()
@@ -292,6 +384,106 @@ impl Source {
             output_clock,
             arrangement_lead_in,
         })
+    }
+
+    /// A key pressed since then starts at its press, not where the take begins.
+    pub(super) fn follow_rolling_since(&mut self, host_time: Option<u64>) {
+        self.rolling_since = host_time;
+    }
+
+    /// Keys still down join the take, and so does every controller away from rest.
+    fn seed_hardware(&mut self, capture: &CaptureTime, pickups: bool) -> Result<(), String> {
+        let mut moved = Vec::new();
+        let mut keys = Vec::new();
+        for (index, (input, _)) in self.hardware.iter().enumerate() {
+            for packet in input.take_held() {
+                if let Some((channel, kind)) = decode(packet.words()[0]) {
+                    let list = match kind {
+                        MidiEventKind::NoteOn { .. } => &mut keys,
+                        _ => &mut moved,
+                    };
+                    list.push((packet.host_time, index, channel, kind));
+                }
+            }
+        }
+        moved.sort_by_key(|&(host_time, ..)| host_time);
+        let mut held = HeldControllers::default();
+        for (_, index, channel, kind) in moved {
+            if let Some(physical) = &mut self.hardware[index].1.physical {
+                held.observe(physical, channel, kind, false);
+            }
+        }
+        // A slot's take has not begun yet, and Nota seeds only its keys.
+        if self
+            .hardware
+            .iter()
+            .all(|(_, routes)| routes.gate.is_none())
+        {
+            self.held = Some(held);
+        }
+        for (host_time, index, channel, kind) in keys {
+            let routes = &mut self.hardware[index].1;
+            let before = if pickups && self.rolling_since.is_some_and(|since| host_time >= since) {
+                ndms_io::midi_host_delta_frames(host_time, capture.clock.host_time, capture.rate)
+                    .map_err(|error| error.to_string())?
+            } else {
+                0
+            };
+            if before > 0 {
+                route_midi(
+                    &mut self.sink,
+                    &routes.tracks,
+                    capture.generation,
+                    capture.clock.frame,
+                    Some(before as u64),
+                    (channel, kind),
+                    routes.physical.as_mut(),
+                );
+            } else {
+                capture.event(
+                    &mut self.sink,
+                    routes,
+                    capture.clock.host_time,
+                    channel,
+                    kind,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_held_controllers(&mut self, generation: u64, frame: u64) {
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        let tracks: BTreeSet<_> = self
+            .hardware
+            .iter()
+            .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track))
+            .collect();
+        for track in tracks {
+            let accepts = |port, channel: u8| {
+                self.hardware.iter().any(|(_, routes)| {
+                    routes.physical.as_ref().is_some_and(|p| p.note_id == port)
+                        && routes
+                            .tracks
+                            .iter()
+                            .any(|&(id, channels)| id == track && channels & (1 << channel) != 0)
+                })
+            };
+            for controller in held.at_start(accepts) {
+                if !self.automated.contains(&(track, controller.number)) {
+                    let event = MidiEvent {
+                        track,
+                        frame_offset: 0,
+                        role: 0,
+                        channel: controller.channel,
+                        kind: controller.kind,
+                    };
+                    self.sink.push(generation, frame, &[event]);
+                }
+            }
+        }
     }
 
     pub(super) fn tracks(&self) -> impl Iterator<Item = usize> + '_ {
@@ -598,12 +790,19 @@ impl Source {
         {
             capture.forward(&mut self.sink, routes, now, None);
         }
+        let start = punch_in.unwrap_or(clock.frame).max(clock.frame);
+        if !std::mem::replace(&mut self.hardware_seeded, true) {
+            self.seed_hardware(&capture, rolling && start == clock.frame)?;
+        }
         let per_port_limit = 4096 / self.hardware.len().max(1);
         for (input, routes) in &mut self.hardware {
             for _ in 0..per_port_limit {
                 let packet = match input.poll_musical() {
                     Delivery::Midi(MidiInputPoll::Event(packet)) => packet,
                     Delivery::SurfaceClaimed(host_time) => {
+                        if let (Some(held), Some(port)) = (&mut self.held, &routes.physical) {
+                            held.0.retain(|held| held.port != port.note_id);
+                        }
                         for channel in 0..16 {
                             capture.event(
                                 &mut self.sink,
@@ -628,10 +827,26 @@ impl Source {
                     }
                 };
                 if let Some((channel, kind)) = decode(packet.words()[0]) {
+                    if let (Some(held), Some(port)) = (&mut self.held, &mut routes.physical) {
+                        let after = capture.frames_after(start, packet.host_time)?;
+                        if after <= 0 {
+                            let counted_in =
+                                self.arrangement_lead_in.is_some() && start == clock.frame;
+                            held.observe(port, channel, kind, after == 0 || counted_in);
+                        }
+                    }
                     capture.event(&mut self.sink, routes, packet.host_time, channel, kind)?;
                 }
             }
             capture.forward(&mut self.sink, routes, now, None);
+        }
+        if self.held.is_some()
+            && now >= start
+            && capture.stop.is_none_or(|end| end > start)
+            && (self.arrangement_lead_in.is_none()
+                || capture.frames_after(start, ndms_io::midi_host_time())? >= 0)
+        {
+            self.record_held_controllers(generation, start);
         }
         Ok(())
     }
@@ -648,6 +863,16 @@ struct CaptureTime {
 }
 
 impl CaptureTime {
+    /// Frames from `start` on the capture clock to an input event; negative before it.
+    fn frames_after(&self, start: u64, host_time: u64) -> Result<i64, String> {
+        let offset = ndms_io::midi_host_delta_frames(self.clock.host_time, host_time, self.rate)
+            .map_err(|error| error.to_string())?;
+        let lead_in = self.arrangement_lead_in.unwrap_or(0);
+        Ok(offset
+            .saturating_sub(lead_in)
+            .saturating_sub_unsigned(start - self.clock.frame))
+    }
+
     fn event(
         &self,
         sink: &mut RecordingMidiInput,
@@ -878,6 +1103,20 @@ mod tests {
         Source,
         ndms_recording::Recorder,
     ) {
+        shared_midi_take_at(directory, companion, keyboard, None, None)
+    }
+
+    fn shared_midi_take_at(
+        directory: &std::path::Path,
+        companion: &Subscription,
+        keyboard: &Subscription,
+        quantized_start: Option<u64>,
+        arrangement_lead_in: Option<i64>,
+    ) -> (
+        ndms_session::ProjectSession,
+        Source,
+        ndms_recording::Recorder,
+    ) {
         use ndms_project::ProjectDocument;
         use ndms_recording::{MidiMode, MidiRoute, RecordingConfig};
         use ndms_session::ProjectSession;
@@ -918,16 +1157,169 @@ mod tests {
                 ports: vec![(-35, vec![(0, u16::MAX)]), (71, vec![(0, u16::MAX)])],
                 gamepad_tracks: vec![],
                 virtual_tracks: vec![],
+                automated: BTreeSet::new(),
             },
             stream.midi,
             0,
+            quantized_start,
             None,
-            None,
-            None,
-            |id| Ok([companion, keyboard][usize::from(id == 71)].musical_peer_for_test()),
+            arrangement_lead_in,
+            |id| Ok([companion, keyboard][usize::from(id == 71)].late_musical_peer_for_test()),
         )
         .unwrap();
         (session, capture, recorder)
+    }
+
+    /// The first clip of a take that ends at `end`.
+    fn saved_clip(
+        session: &ndms_session::ProjectSession,
+        recorder: ndms_recording::Recorder,
+        end: u64,
+    ) -> serde_json::Value {
+        let take = recorder.finish(end).unwrap();
+        let (saved, _) = take.prepare_for_adoption(session, session.stamp()).unwrap();
+        saved.manifest()["tracks"][0]["midiClips"][0].clone()
+    }
+
+    fn controller_points(clip: &serde_json::Value, controller: u8) -> Vec<(f64, f64)> {
+        let numbers = |list: &serde_json::Value| -> Vec<f64> {
+            let list = list.as_array().unwrap().iter();
+            list.map(|number| number.as_f64().unwrap()).collect()
+        };
+        let curves = clip["controllers"].as_array().into_iter().flatten();
+        curves
+            .filter(|curve| curve["ctl"] == controller)
+            .flat_map(|curve| {
+                numbers(&curve["beats"])
+                    .into_iter()
+                    .zip(numbers(&curve["values"]))
+            })
+            .collect()
+    }
+
+    fn send_now(port: &Subscription, word: u32) {
+        let now = ndms_io::midi_host_time();
+        port.queue_packet_for_test(ndms_io::MidiEvent::new(now, &[word]).unwrap());
+    }
+
+    /// Nota: EngineRuntime::liveCtlFor (RenderLiveMidi.cpp:727-760).
+    #[test]
+    fn f0694_a_take_starts_with_the_latest_controller_and_any_pedal_still_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let companion = Subscription::synthetic_for_test();
+        let keyboard = Subscription::synthetic_for_test();
+        send_now(&companion, 0x20b0_407f);
+        send_now(&companion, 0x20b0_0164);
+        send_now(&keyboard, 0x20b0_407f);
+        send_now(&keyboard, 0x20b0_4000);
+        send_now(&keyboard, 0x20b0_0128);
+        // An RPN number is no curve.
+        send_now(&keyboard, 0x20b0_0605);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (session, mut capture, recorder) = shared_midi_take(dir.path(), &companion, &keyboard);
+        let generation = session.stamp().generation;
+        for _ in 0..2 {
+            capture
+                .poll(None, 48_000, generation, None, None, None)
+                .unwrap();
+        }
+        drop(capture);
+        let clip = saved_clip(&session, recorder, 24_000);
+        // The pedal comes up where the take ends.
+        assert_eq!(
+            controller_points(&clip, 64),
+            [(0.0, 1.0), (1.0, 0.0)],
+            "{clip}"
+        );
+        let modulation = f64::from(40.0_f32 / 127.0);
+        let points = controller_points(&clip, 1);
+        assert_eq!(points.len(), 1, "{clip}");
+        assert!((points[0].1 - modulation).abs() < 1e-6 && points[0].0 == 0.0);
+        assert!(controller_points(&clip, 6).is_empty(), "{clip}");
+    }
+
+    /// Nota: a slot that waits for its launch joins with its keys only (RenderLiveMidi.cpp:645-702).
+    #[test]
+    fn f0694_a_slot_take_picks_up_held_keys_when_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let companion = Subscription::synthetic_for_test();
+        let keyboard = Subscription::synthetic_for_test();
+        send_now(&keyboard, 0x2090_3c64);
+        send_now(&keyboard, 0x2090_4064);
+        send_now(&keyboard, 0x20b0_407f);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (session, mut capture, recorder) =
+            shared_midi_take_at(dir.path(), &companion, &keyboard, Some(24_000), None);
+        let generation = session.stamp().generation;
+        let released = capture.started.host_time + 100_000_000;
+        let mut poll = |frame| {
+            set_input_frame(Some(frame));
+            capture
+                .poll(None, 48_000, generation, None, None, None)
+                .unwrap();
+        };
+        poll(0);
+        // One key is up again before the slot launches.
+        keyboard.queue_packet_for_test(ndms_io::MidiEvent::new(released, &[0x2080_4000]).unwrap());
+        poll(12_000);
+        poll(24_000);
+        set_input_frame(None);
+        drop(capture);
+        let clip = saved_clip(&session, recorder, 48_000);
+        let notes = clip["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "{clip}");
+        assert_eq!(notes[0]["pitch"], 60);
+        let start = clip["startBeat"].as_f64().unwrap() + notes[0]["start"].as_f64().unwrap();
+        assert!((start - 1.0).abs() < 1e-9, "{clip}");
+        assert!(controller_points(&clip, 64).is_empty(), "{clip}");
+    }
+
+    #[test]
+    fn f0694_a_counted_in_take_starts_with_what_the_count_in_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let companion = Subscription::synthetic_for_test();
+        let keyboard = Subscription::synthetic_for_test();
+        send_now(&keyboard, 0x2090_3c64);
+        send_now(&keyboard, 0x20b0_407f);
+        send_now(&keyboard, 0x20b0_0164);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (session, mut capture, recorder) =
+            shared_midi_take_at(dir.path(), &companion, &keyboard, None, Some(4_800));
+        let generation = session.stamp().generation;
+        let moved = capture.started.host_time + 20_000_000;
+        let mut poll = || {
+            capture
+                .poll(None, 48_000, generation, None, None, None)
+                .unwrap();
+        };
+        keyboard.queue_packet_for_test(ndms_io::MidiEvent::new(moved, &[0x20b0_0128]).unwrap());
+        poll();
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        poll();
+        drop(capture);
+        let clip = saved_clip(&session, recorder, 24_000);
+        let at = clip["startBeat"].as_f64().unwrap();
+        let notes = clip["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "{clip}");
+        // The key starts with the count-in, a fifth of a beat before the take.
+        assert!(
+            (at + notes[0]["start"].as_f64().unwrap() + 0.2).abs() < 1e-9,
+            "{clip}"
+        );
+        assert_eq!(at, 0.0);
+        assert_eq!(
+            controller_points(&clip, 64),
+            [(0.0, 1.0), (1.0, 0.0)],
+            "{clip}"
+        );
+        let moved = controller_points(&clip, 1);
+        assert!(
+            moved
+                .iter()
+                .all(|point| (point.1 - 40.0 / 127.0).abs() < 1e-6)
+                && !moved.is_empty(),
+            "{clip}"
+        );
     }
 
     #[test]

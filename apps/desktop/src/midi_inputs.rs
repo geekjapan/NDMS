@@ -4,9 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::{Rc, Weak};
 
-#[cfg(test)]
-use ndms_io::MidiEvent;
-use ndms_io::{IoError, MidiInput, MidiInputPoll};
+use ndms_io::{IoError, MidiEvent, MidiInput, MidiInputPoll};
 
 const CAPACITY: usize = 4096;
 
@@ -15,12 +13,50 @@ thread_local! {
     static SOURCES: RefCell<BTreeMap<i32, Weak<RefCell<Source>>>> = RefCell::default();
 }
 
+/// What a take that opens now would miss: the keys still down and the last position of every
+/// controller, wheel and channel pressure, oldest first.
+#[derive(Clone, Default)]
+struct Held(Vec<MidiEvent>);
+
+impl Held {
+    fn observe(&mut self, packet: MidiEvent) {
+        let [header, command, number, value] = packet.words()[0].to_be_bytes();
+        if header >> 4 != 2 {
+            return;
+        }
+        let key = |event: &MidiEvent| {
+            let [_, command, number, _] = event.words()[0].to_be_bytes();
+            (command, if command < 0xd0 { number } else { 0 })
+        };
+        let channel = command & 15;
+        match command & 0xf0 {
+            0x80 | 0x90 => {
+                self.0
+                    .retain(|event| key(event) != (0x90 | channel, number));
+                if command & 0xf0 == 0x90 && value != 0 {
+                    self.0.push(packet);
+                }
+            }
+            0xb0 if matches!(number, 120 | 123) => {
+                self.0.retain(|event| key(event).0 != 0x90 | channel);
+            }
+            0xb0 if number > 120 => {}
+            0xb0 | 0xd0 | 0xe0 => {
+                self.0.retain(|event| key(event) != key(&packet));
+                self.0.push(packet);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct Source {
     native: Option<MidiInput>,
     #[cfg(test)]
     synthetic: Option<VecDeque<MidiInputPoll>>,
     readers: Vec<Weak<RefCell<Reader>>>,
+    held: Held,
     surface_claims: usize,
     released_at: Option<u64>,
     disconnected_while_claimed: Option<bool>,
@@ -52,15 +88,18 @@ impl Source {
         event
     }
 
-    fn drain_before_claim_change(&mut self) {
-        let connected = self.native.is_some();
+    fn connected(&self) -> bool {
         #[cfg(test)]
-        let connected = connected || self.synthetic.is_some();
-        if !connected {
+        if self.synthetic.is_some() {
+            return true;
+        }
+        self.native.is_some()
+    }
+
+    fn drain(&mut self) {
+        if !self.connected() {
             return;
         }
-        // The backend reports queue loss without a timestamp, so resolve pending input
-        // under the current claim before its owner changes.
         for _ in 0..CAPACITY {
             if matches!(
                 self.poll_and_dispatch(),
@@ -88,6 +127,11 @@ impl Source {
             }
             _ => false,
         };
+        match event {
+            Delivery::Midi(MidiInputPoll::Event(packet)) if !claimed => self.held.observe(packet),
+            Delivery::Midi(MidiInputPoll::Event(_)) => {}
+            _ => self.held.0.clear(),
+        }
         self.readers.retain(|reader| {
             let Some(reader) = reader.upgrade() else {
                 return false;
@@ -113,6 +157,7 @@ pub(crate) enum Delivery {
 #[derive(Default)]
 struct Reader {
     since: u64,
+    held: Held,
     events: VecDeque<Delivery>,
     musical: bool,
     loss: Option<MidiInputPoll>,
@@ -124,6 +169,7 @@ impl Reader {
             MidiInputPoll::Event(packet) if packet.host_time >= self.since => {
                 self.push(Delivery::Midi(event));
             }
+            MidiInputPoll::Event(packet) => self.held.observe(packet),
             MidiInputPoll::Overrun | MidiInputPoll::Disconnected => {
                 self.events.clear();
                 self.loss = Some(event);
@@ -176,7 +222,7 @@ impl Subscription {
             let source = sources
                 .get(&id)
                 .and_then(Weak::upgrade)
-                .filter(|source| source.borrow().native.is_some());
+                .filter(|source| source.borrow().connected());
             let source = match source {
                 Some(source) => source,
                 None => {
@@ -195,6 +241,7 @@ impl Subscription {
     fn subscribe(source: Rc<RefCell<Source>>, since: u64, musical: bool) -> Self {
         let reader = Rc::new(RefCell::new(Reader {
             since,
+            held: source.borrow().held.clone(),
             musical,
             ..Reader::default()
         }));
@@ -207,6 +254,18 @@ impl Subscription {
             reader,
             claims_surface: Cell::new(false),
         }
+    }
+
+    /// Keep track of what is held without reading any input.
+    pub(crate) fn follow_held(&self) {
+        self.source.borrow_mut().drain();
+    }
+
+    /// The keys and controllers that were already down when this reader opened.
+    pub(crate) fn take_held(&self) -> Vec<MidiEvent> {
+        // Input older than the reader can still be queued in the backend.
+        self.follow_held();
+        std::mem::take(&mut self.reader.borrow_mut().held.0)
     }
 
     pub(crate) fn surface_claimed(&self) -> bool {
@@ -222,8 +281,10 @@ impl Subscription {
             return;
         }
         let mut source = self.source.borrow_mut();
+        // The backend reports queue loss without a timestamp, so resolve pending input
+        // under the current claim before its owner changes.
         if matches!((active, source.surface_claims), (true, 0) | (false, 1)) {
-            source.drain_before_claim_change();
+            source.drain();
         }
         if active {
             source.surface_claims += 1;
@@ -251,9 +312,23 @@ impl Subscription {
         )
     }
 
+    /// A port that `open` finds under this id.
+    #[cfg(test)]
+    pub(crate) fn synthetic_port_for_test(id: i32) -> Self {
+        let port = Self::synthetic_for_test();
+        SOURCES.with(|sources| sources.borrow_mut().insert(id, Rc::downgrade(&port.source)));
+        port
+    }
+
     #[cfg(test)]
     pub(crate) fn musical_peer_for_test(&self) -> Self {
         Self::subscribe(Rc::clone(&self.source), 0, true)
+    }
+
+    /// A reader opened now, as `open_musical` does for a port that is already in use.
+    #[cfg(test)]
+    pub(crate) fn late_musical_peer_for_test(&self) -> Self {
+        Self::subscribe(Rc::clone(&self.source), ndms_io::midi_host_time(), true)
     }
 
     #[cfg(test)]
@@ -394,6 +469,48 @@ mod tests {
         assert_eq!(performance.poll_musical(), midi(reopened));
         assert_eq!(capture.poll_musical(), Delivery::SurfaceClaimed(40));
         assert_eq!(capture.poll_musical(), midi(reopened));
+    }
+
+    #[test]
+    fn f0694_a_new_reader_learns_what_is_held_and_then_reads_only_new_input() {
+        let port = Subscription::synthetic_for_test();
+        let packet = |time, word| MidiEvent::new(time, &[word]).unwrap();
+        let send = |events: &[MidiEvent]| {
+            for &event in events {
+                port.queue_packet_for_test(event);
+            }
+        };
+        let held = [
+            packet(3, 0x2091_3e64),
+            packet(5, 0x2090_4050),
+            packet(6, 0x20b0_407f),
+            packet(7, 0x20e0_0060),
+        ];
+        send(&[
+            packet(1, 0x2090_3c64),
+            packet(2, 0x20b0_4000),
+            held[0],
+            packet(4, 0x2080_3c00),
+            packet(5, 0x2090_4040),
+            held[1],
+            held[2],
+            held[3],
+            packet(8, 0x20b1_7900),
+        ]);
+        let mut take = Subscription::subscribe(Rc::clone(&port.source), 10, true);
+        // A release that is still queued when the reader opens ends its key.
+        send(&[packet(9, 0x2081_3e00), packet(10, 0x2090_4000)]);
+        assert_eq!(take.take_held(), held[1..]);
+        assert_eq!(
+            take.poll_musical(),
+            Delivery::Midi(MidiInputPoll::Event(packet(10, 0x2090_4000)))
+        );
+        assert_eq!(take.poll_musical(), Delivery::Midi(MidiInputPoll::Empty));
+
+        port.set_surface_claim_at(true, || 20);
+        send(&[packet(21, 0x2090_5e7f)]);
+        let claimed = Subscription::subscribe(Rc::clone(&port.source), 30, true);
+        assert!(claimed.take_held().is_empty());
     }
 
     #[test]

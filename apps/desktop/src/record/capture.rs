@@ -27,6 +27,22 @@ fn physical_midi_routes(
         .collect()
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn automated_controllers(tracks: &[Value]) -> std::collections::BTreeSet<(usize, u8)> {
+    let lanes = |track: &Value| -> Vec<u8> {
+        let lanes = track["automation"].as_array().into_iter().flatten();
+        lanes
+            .filter(|lane| lane["target"].as_u64() == Some(7))
+            .filter_map(|lane| lane["paramIndex"].as_u64()?.try_into().ok())
+            .collect()
+    };
+    tracks
+        .iter()
+        .enumerate()
+        .flat_map(|(index, track)| lanes(track).into_iter().map(move |lane| (index, lane)))
+        .collect()
+}
+
 fn capture_midi_channels(
     route: &ndms_session::MidiInputRouting,
     uid: Option<&str>,
@@ -452,6 +468,16 @@ impl CaptureReport {
                 .iter()
                 .flat_map(|pass| &pass.audio)
                 .all(|audio| audio.missing_frames == 0)
+    }
+}
+
+impl Capture {
+    /// Let hardware keys pressed while the transport was rolling start at their press.
+    pub(super) fn follow_rolling_since(&mut self, _host_time: Option<u64>) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi {
+            midi.follow_rolling_since(_host_time);
+        }
     }
 }
 
@@ -932,6 +958,7 @@ impl Capture {
                 mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
                 virtual_tracks: virtual_masks,
+                automated: automated_controllers(tracks),
             })
         };
         let config = RecordingConfig {
@@ -5943,3 +5970,9 @@ mod gamepad_tests;
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod keyboard_tests;
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod held_tests;

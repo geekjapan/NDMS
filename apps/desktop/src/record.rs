@@ -928,6 +928,9 @@ impl Desktop {
                 self.playback.record_monitor_rate(),
                 target,
             )?;
+            if !rolling_retake {
+                capture.follow_rolling_since(self.playback.rolling_since());
+            }
             self.start_monitored_arrangement(
                 &mut capture,
                 monitor,

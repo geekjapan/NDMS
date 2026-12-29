@@ -23,7 +23,11 @@ const PEDALS: [u8; 3] = [64, 66, 67];
 #[derive(Default)]
 pub(super) struct Inputs {
     ports: BTreeMap<i32, (Subscription, Port)>,
+    /// Ports a take is about to read. Each keeps track of the keys held on it.
+    kept: BTreeMap<i32, Subscription>,
     retry_at: BTreeMap<i32, Instant>,
+    /// When the transport began to roll.
+    pub(super) rolling_since: Option<u64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -55,10 +59,12 @@ impl Inputs {
         control: Option<&mut Control>,
         ready: Option<&ProjectSession>,
         settings: &Preferences,
+        recording: bool,
         mut open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
     ) -> Option<String> {
         let Some(control) = control else {
             self.ports.clear();
+            self.kept.clear();
             self.retry_at.clear();
             return None;
         };
@@ -66,17 +72,17 @@ impl Inputs {
             bindings(session, settings.approved_midi_ports(), settings.midi_mpe)
         });
         let mut error = None;
-        self.ports.retain(|id, (_, port)| {
-            if desired.get(id) == Some(&port.binding) {
-                desired.remove(id);
-                true
-            } else {
-                if let Err(cause) = port.release(control) {
-                    error = Some(cause.to_string());
-                }
-                false
+        for (id, (source, mut port)) in std::mem::take(&mut self.ports) {
+            if desired.get(&id) == Some(&port.binding) {
+                desired.remove(&id);
+                self.ports.insert(id, (source, port));
+                continue;
             }
-        });
+            if let Err(cause) = port.release(control) {
+                error = Some(cause.to_string());
+            }
+            self.kept.insert(id, source);
+        }
 
         self.retry_at.retain(|id, _| desired.contains_key(id));
         let now = Instant::now();
@@ -94,6 +100,11 @@ impl Inputs {
                     self.retry_at.insert(id, now + Duration::from_secs(1));
                 }
             }
+        }
+        self.kept
+            .retain(|&id, _| recording && settings.approved_midi_ports().any(|port| port == id));
+        for source in self.kept.values() {
+            source.follow_held();
         }
         if let Some(next) = self.retry_at.values().min() {
             ctx.request_repaint_after(next.saturating_duration_since(now));
@@ -383,10 +394,23 @@ fn performance_kind(
     })
 }
 
+impl super::Playback {
+    /// Host time at which the transport began to roll, while it still does.
+    pub(crate) fn rolling_since(&self) -> Option<u64> {
+        self.midi_input.rolling_since
+    }
+}
+
 impl Desktop {
     pub(crate) fn performance_midi_input(&mut self, ctx: &Context) {
         self.settings
             .poll_midi_inventory(ctx, self.mcp.host.needs_midi_inventory());
+        self.poll_performance_midi(ctx, Subscription::open_musical);
+    }
+
+    /// Poll without asking the host which ports exist.
+    #[cfg(test)]
+    pub(crate) fn test_performance_midi_input(&mut self, ctx: &Context) {
         self.poll_performance_midi(ctx, Subscription::open_musical);
     }
 
@@ -395,6 +419,11 @@ impl Desktop {
         ctx: &Context,
         open: impl FnMut(i32) -> Result<Subscription, ndms_io::IoError>,
     ) {
+        let since = &mut self.playback.midi_input.rolling_since;
+        *since = self
+            .playback
+            .playing
+            .then(|| since.unwrap_or_else(ndms_io::midi_host_time));
         let settings = &self.settings.current;
         let ready = self
             .workspace
@@ -413,11 +442,14 @@ impl Desktop {
                         .is_some_and(|output| output.is_available())
             });
         let control = self.playback.output.as_mut().map(|output| output.control());
-        if let Some(error) = self
-            .playback
-            .midi_input
-            .poll(ctx, control, ready, settings, open)
-        {
+        if let Some(error) = self.playback.midi_input.poll(
+            ctx,
+            control,
+            ready,
+            settings,
+            self.recording.capturing(),
+            open,
+        ) {
             self.playback.error = Some(error);
         }
         self.settings
@@ -683,6 +715,7 @@ mod tests {
                 Some(&mut control),
                 Some(&reopened),
                 &settings,
+                false,
                 |id| {
                     assert_eq!(id, -35);
                     Ok(keyboard.musical_peer_for_test())
@@ -814,9 +847,14 @@ mod tests {
         let poll = |input: &mut Inputs, control: &mut Control, audio: &mut AudioEndpoint| {
             assert!(
                 input
-                    .poll(&ctx, Some(control), Some(&session), &settings, |_| {
-                        panic!("test should not open MIDI input")
-                    })
+                    .poll(
+                        &ctx,
+                        Some(control),
+                        Some(&session),
+                        &settings,
+                        false,
+                        |_| { panic!("test should not open MIDI input") }
+                    )
                     .is_none()
             );
             audio.process(&mut [[0.; 2]; 128]);
@@ -845,13 +883,20 @@ mod tests {
         let mut settings = Preferences::default();
         settings.set_performance_midi_input(-35, true);
         let mut poll = |settings: &Preferences, keyboard: &Subscription| {
-            let result = input.poll(&ctx, Some(&mut control), Some(&session), settings, |id| {
-                if id == 71 {
-                    Ok(keyboard.musical_peer_for_test())
-                } else {
-                    Err(ndms_io::IoError::MidiPortUnavailable(id))
-                }
-            });
+            let result = input.poll(
+                &ctx,
+                Some(&mut control),
+                Some(&session),
+                settings,
+                false,
+                |id| {
+                    if id == 71 {
+                        Ok(keyboard.musical_peer_for_test())
+                    } else {
+                        Err(ndms_io::IoError::MidiPortUnavailable(id))
+                    }
+                },
+            );
             audio.process(&mut [[0.; 2]; 128]);
             (control.pressed_pitches(graph, 0), result.is_some())
         };
@@ -900,9 +945,14 @@ mod tests {
                 settings.set_performance_midi_input(id, true);
             }
             settings.midi_mpe = preferences;
-            let error = input.poll(&ctx, Some(&mut control), Some(&session), &settings, |_| {
-                panic!("test should not open MIDI input")
-            });
+            let error = input.poll(
+                &ctx,
+                Some(&mut control),
+                Some(&session),
+                &settings,
+                false,
+                |_| panic!("test should not open MIDI input"),
+            );
             assert_eq!(error.is_some(), disconnected);
             audio.process(&mut [[0.; 2]; 128]);
             assert_eq!(control.pressed_pitches(graph, 1), 0);
