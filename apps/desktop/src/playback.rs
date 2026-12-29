@@ -21,7 +21,7 @@ pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
-pub(crate) use output_routing::{ClickOutput, OutputPairs};
+pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
@@ -4131,11 +4131,10 @@ impl Playback {
                     return "Audio needs reconnect".to_owned();
                 }
                 let summary = format!(
-                    "{}  ·  {}  ·  {}/{}",
+                    "{}  ·  {}  ·  {}",
                     cfg.device_name,
                     sample_rate(cfg.sample_rate),
-                    cfg.pair.left + 1,
-                    cfg.pair.right + 1
+                    channel_label(cfg.pair)
                 );
                 #[cfg(all(windows, target_pointer_width = "64"))]
                 if output.asio().is_none() {
@@ -4146,10 +4145,16 @@ impl Playback {
         )
     }
 
-    pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
+    fn output_device_id(&self) -> Option<&str> {
         self.output
             .as_ref()
-            .and_then(|output| self.output_pairs.get(&output.config().device_id))
+            .map(|output| output.config().device_id.as_str())
+            .or(self.route.settings.device_id.as_deref())
+    }
+
+    pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
+        self.output_device_id()
+            .and_then(|id| self.output_pairs.get(id))
             .map_or(self.route.settings.cue_pair, |pairs| pairs.cue)
     }
 
@@ -4157,14 +4162,8 @@ impl Playback {
         let output = self.output.as_ref()?;
         let config = output.config();
         let pair = config.cue_pair?;
-        (!output.status().needs_reconnect).then(|| {
-            format!(
-                "{} · {}/{}",
-                config.device_name,
-                pair.left + 1,
-                pair.right + 1
-            )
-        })
+        (!output.status().needs_reconnect)
+            .then(|| format!("{} · {}", channel_label(pair), config.device_name))
     }
 
     pub fn device_details(&self, ui: &mut Ui) {
@@ -4246,12 +4245,7 @@ impl Playback {
                     ("Cue", self.cue_output().unwrap_or_else(|| "Off".to_owned())),
                     (
                         "Output layout",
-                        format!(
-                            "{} channels  ·  L {} / R {}",
-                            cfg.channels,
-                            cfg.pair.left + 1,
-                            cfg.pair.right + 1
-                        ),
+                        format!("{} channels  ·  {}", cfg.channels, channel_label(cfg.pair)),
                     ),
                     ("Buffer", frame_duration(buffer, cfg.sample_rate)),
                     ("Reported latency", frame_duration(latency, cfg.sample_rate)),
@@ -4790,26 +4784,29 @@ fn select_device<'a>(
 }
 
 fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16, names: &[String]) {
-    let mut free = (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
-    let available = free.next().map(|left| (left, free.next().unwrap_or(left)));
+    let available = output_routing::choices(channels)
+        .find(|pair| !pair.overlaps(draft.pair))
+        .or_else(|| {
+            let mut free =
+                (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
+            let left = free.next()?;
+            Some(ChannelPair {
+                left,
+                right: free.next().unwrap_or(left),
+            })
+        });
     let mut enabled = draft.cue_pair.is_some();
     if ui
         .add_enabled(
-            available.is_some() || enabled,
+            (channels > 2 && available.is_some()) || enabled,
             egui::Checkbox::new(&mut enabled, "Separate Cue output"),
         )
         .changed()
     {
-        draft.cue_pair = available
-            .filter(|_| enabled)
-            .map(|(left, right)| ChannelPair { left, right });
+        draft.cue_pair = available.filter(|_| enabled);
     }
     if let Some(cue) = &mut draft.cue_pair {
-        ui.horizontal_wrapped(|ui| {
-            output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
-            channel(ui, "Cue left", &mut cue.left, channels);
-            channel(ui, "Cue right", &mut cue.right, channels);
-        });
+        output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
     }
 }
 

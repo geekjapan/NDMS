@@ -2250,6 +2250,7 @@ impl Desktop {
                             folded_groups: &workspace.arrangement.folded_groups,
                             beat: self.playback.beat,
                             master: self.playback.mixer_master_controls(&workspace.session),
+                            cue: self.playback.cue_monitor(&workspace.session),
                         }),
                         mixer::CueOutput::read(&self.playback),
                     );
@@ -2356,6 +2357,7 @@ impl Desktop {
                                 folded_groups: &workspace.arrangement.folded_groups,
                                 beat: self.playback.beat,
                                 master: self.playback.mixer_master_controls(&workspace.session),
+                                cue: self.playback.cue_monitor(&workspace.session),
                             }),
                             mixer::CueOutput::read(&self.playback),
                         ),
