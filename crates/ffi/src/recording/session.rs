@@ -3,7 +3,7 @@
 // Slot capture follows the lane and launch timing rules in Nota ea4778c2.
 
 use ndms_media::Audio;
-use ndms_transport::MeterMap;
+use ndms_session::session_scenes::fixed_take_beats;
 use serde_json::{Value, json};
 
 use super::{MAX_LANES, MidiLane, NotaResult, Take, drain_queued, lane, record_bus, setup_take};
@@ -365,9 +365,6 @@ fn slot_plan(engine: &Engine, track: i32, scene: i32, audio: bool) -> Result<Slo
     let fresh = slot.is_none_or(|slot| slot["audio"].is_null() && slot["notes"].is_null());
     let configured = project["session"]["recordLength"].as_f64().unwrap_or(0.0);
     let global_quant = project["session"]["launchQuant"].as_f64().unwrap_or(4.0);
-    let tempo_meter = MeterMap::from_manifest(project).map_err(|_| NotaResult::InvalidArg)?;
-    let geometry = tempo_meter.at_beat(engine.position()).marker;
-    let bar = f64::from(geometry.numerator);
     let index = session::locate(engine, track, scene)?;
     let settings = project["tracks"][index]["sessionTakeLengths"]
         .as_array()
@@ -387,8 +384,11 @@ fn slot_plan(engine: &Engine, track: i32, scene: i32, audio: bool) -> Result<Slo
         1 => 0.0,
         2 => {
             let settings = settings.expect("explicit take mode");
-            settings["bars"].as_f64().unwrap_or(0.0) * bar
-                + settings["beats"].as_f64().unwrap_or(0.0)
+            fixed_take_beats(
+                project,
+                settings["bars"].as_f64().unwrap_or(0.0),
+                settings["beats"].as_f64().unwrap_or(0.0),
+            )
         }
         _ => configured,
     };
@@ -398,7 +398,7 @@ fn slot_plan(engine: &Engine, track: i32, scene: i32, audio: bool) -> Result<Slo
     let quantum = if global_quant >= 1.0 {
         global_quant
     } else {
-        bar
+        4.0 // EngineSessionSlots.cpp roundedTakeBeats
     };
     let (start_frame, start_beat) = (engine.frame(), engine.position());
     Ok(SlotTake {
@@ -892,6 +892,38 @@ mod tests {
         assert_eq!(clip["notes"], json!([]));
         engine.undo().unwrap();
         assert!(session::slot(&engine, track, 0).is_none());
+    }
+
+    // EngineSessionSlots.cpp 537-542 counts bars with the base numerator, and 144-148
+    // rounds an unquantized take to 4 beats.
+    #[test]
+    fn a_fixed_take_length_ignores_the_meter_marker_at_the_playhead() {
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
+        let track = instrument(&mut engine);
+        engine
+            .edit_manifest(|project| {
+                project["transport"]["timeSigNumerator"] = json!(5);
+                project["transport"]["meterMarkers"] = json!([
+                    {"bar":0,"numerator":3,"denominator":4},
+                    {"bar":2,"numerator":7,"denominator":8}
+                ]);
+                project["session"]["launchQuant"] = json!(0.0);
+                project["tracks"][0]["sessionTakeLengths"] =
+                    json!([{"scene":0,"mode":2,"bars":2,"beats":1}]);
+                Ok(())
+            })
+            .unwrap();
+        for beat in [0.0, 8.0] {
+            engine.seek(beat).unwrap();
+            let plan = slot_plan(&engine, track, 0, false).unwrap();
+            assert_eq!((plan.limit, plan.quantum), (11.0, 4.0), "at beat {beat}");
+            assert_eq!(
+                session::take_beats(&engine, track, 0),
+                11.0,
+                "at beat {beat}"
+            );
+        }
     }
 
     #[test]

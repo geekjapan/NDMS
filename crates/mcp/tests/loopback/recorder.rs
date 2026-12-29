@@ -513,3 +513,29 @@ fn session_audio_import_uses_one_granted_sample_and_edits_the_audio_slot() {
     assert_eq!(rejected["result"]["isError"], true, "{rejected}");
     assert_eq!(session.document().manifest(), &before);
 }
+
+/// EngineSessionSlots.cpp 537-542: the base numerator, not the marker at the playhead.
+#[test]
+fn prepared_length_ignores_the_meter_marker_at_the_playhead() {
+    let mut manifest = project().document().manifest().clone();
+    manifest["transport"] = json!({"bpm":120,"timeSigNumerator":5,"timeSigDenominator":4,
+        "meterMarkers":[{"bar":0,"numerator":3,"denominator":4},{"bar":2,"numerator":7,"denominator":8}]});
+    manifest["tracks"][1]["sessionTakeLengths"] = json!([{"scene":0,"mode":2,"bars":2,"beats":1}]);
+    let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(document);
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("session").unwrap()).unwrap();
+    for position_beats in [0.0, 8.0] {
+        server
+            .set_session_runtime(Some(SessionRuntimeView {
+                stamp: session.stamp(),
+                position_beats,
+                active_slots: Vec::new(),
+            }))
+            .unwrap();
+        owner(&mut server, &mut session, |client| {
+            let snapshot = result(&client.tool("get_session", json!({}), None));
+            assert_eq!(snapshot["preparedSlots"][0]["resolvedBeats"], 11.0);
+        });
+    }
+}

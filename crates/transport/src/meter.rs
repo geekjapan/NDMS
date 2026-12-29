@@ -33,6 +33,24 @@ impl MeterMarker {
         }
     }
 
+    /// The project's base signature. Nota applies it only when both numbers are
+    /// positive and otherwise keeps 4/4 (ProjectService.cs 855-856).
+    pub fn base(manifest: &Value) -> Self {
+        let transport = &manifest["transport"];
+        let read = |key: &str| match &transport[key] {
+            Value::Null => Some(4),
+            value => value
+                .as_u64()
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .map(|value| value as u32),
+        };
+        let (numerator, denominator) = read("timeSigNumerator")
+            .zip(read("timeSigDenominator"))
+            .unwrap_or((4, 4));
+        Self::new(0, numerator, denominator)
+    }
+
     pub fn beats_per_bar(self) -> f64 {
         4.0 * f64::from(self.numerator) / f64::from(self.denominator)
     }

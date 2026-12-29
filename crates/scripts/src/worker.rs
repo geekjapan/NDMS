@@ -2293,7 +2293,7 @@ fn install_bridge<'js>(
             let state = state.borrow();
             let view = state
                 .arrangement
-                .session_snapshot(state.project.transport.position_beats)
+                .session_snapshot()
                 .map_err(|reason| Exception::throw_range(&ctx, reason))?;
             ctx.json_parse(serialize(&view)?)
         }
