@@ -66,21 +66,9 @@ impl PortablePlugin {
             DeviceKind::Instrument => Family::Instrument,
             DeviceKind::Midi => return None,
         };
-        Some(Preset {
-            file_id: Default::default(),
-            identity: Arc::new(()),
-            trash_position: None,
-            name,
-            family,
-            kind: -1,
-            params: vec![],
-            aurora: None,
-            twin: None,
-            grain: None,
-            sampler: None,
-            rack: None,
-            plugin: Some(self),
-        })
+        let mut preset = Preset::new(name, family, -1);
+        preset.plugin = Some(self);
+        Some(preset)
     }
 }
 

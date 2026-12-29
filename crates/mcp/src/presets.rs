@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use ndms_session::preset::{
-    self, PresetPatch, PresetTarget, RackPreset, factory_catalog, read_address,
+    self, CustomPreset, PresetPatch, PresetTarget, RackPreset, factory_catalog, read_address,
     valid_preset_name as valid_name,
 };
 use ndms_session::{Command, DeviceKind, PluginId, ProjectSession, Stamp, TrackId, TrackKind};
@@ -114,8 +114,11 @@ pub struct UserPreset {
 #[derive(Clone, Debug, PartialEq)]
 enum Sound {
     Controls(PresetPatch),
-    Instrument(PresetPatch),
+    /// Controls with samples, tables, patterns, a program or band text.
+    Data(PresetPatch),
     Rack(Rack),
+    /// Applying one never approves its script.
+    Custom(DeviceKind, Arc<CustomPreset>),
     Plugin(Plugin),
 }
 
@@ -155,10 +158,21 @@ impl UserPreset {
         })
     }
 
-    pub fn instrument(display_name: String, patch: PresetPatch) -> Option<Self> {
-        (valid_name(&display_name) && patch.kind == DeviceKind::Instrument).then_some(Self {
+    pub fn with_data(display_name: String, patch: PresetPatch) -> Option<Self> {
+        valid_name(&display_name).then_some(Self {
             display_name,
-            sound: Sound::Instrument(patch),
+            sound: Sound::Data(patch),
+        })
+    }
+
+    pub fn custom(
+        display_name: String,
+        kind: DeviceKind,
+        preset: Arc<CustomPreset>,
+    ) -> Option<Self> {
+        valid_name(&display_name).then_some(Self {
+            display_name,
+            sound: Sound::Custom(kind, preset),
         })
     }
 
@@ -203,7 +217,8 @@ impl UserPreset {
 
     fn kind(&self) -> DeviceKind {
         match &self.sound {
-            Sound::Controls(patch) | Sound::Instrument(patch) => patch.kind,
+            Sound::Controls(patch) | Sound::Data(patch) => patch.kind,
+            Sound::Custom(kind, _) => *kind,
             Sound::Rack(rack) => rack.kind,
             Sound::Plugin(plugin) => plugin.kind,
         }
@@ -299,7 +314,7 @@ impl UserPresets {
             return json!("Select a track first.");
         };
         let command = match &preset.sound {
-            Sound::Controls(patch) | Sound::Instrument(patch) => Command::ApplyDevicePreset {
+            Sound::Controls(patch) | Sound::Data(patch) => Command::ApplyDevicePreset {
                 target,
                 patch: patch.clone(),
                 tag: None,
@@ -309,6 +324,11 @@ impl UserPresets {
                 kind: rack.kind,
                 builtin_kind: rack.builtin_kind,
                 preset: rack.preset.clone(),
+            },
+            Sound::Custom(kind, preset) => Command::ApplyCustomPreset {
+                target,
+                kind: *kind,
+                preset: preset.clone(),
             },
             Sound::Plugin(plugin) => {
                 let instrument = plugin.kind == DeviceKind::Instrument;

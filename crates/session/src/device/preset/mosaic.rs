@@ -19,7 +19,7 @@ const EXTERNAL: SessionError =
 const LIMIT: SessionError = SessionError::InvalidEdit("Mosaic preset exceeds its size limit");
 
 /// A program whose `file` records name `bundleSample:N`, where N indexes the WAV files.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MosaicPreset {
     pub program: String,
     pub samples: Vec<Vec<u8>>,

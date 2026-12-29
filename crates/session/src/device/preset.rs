@@ -292,6 +292,19 @@ impl PresetPatch {
             .map(|entry| entry.slug)
     }
 
+    /// Stored values by the names in Nota preset files. View settings are not part of a sound.
+    pub fn named_values(&self) -> Option<BTreeMap<String, f32>> {
+        let controls = controls(self.kind, self.builtin_kind)?;
+        (controls.len() == self.values.len()).then(|| {
+            controls
+                .into_iter()
+                .zip(&self.values)
+                .filter(|(control, _)| control.editable)
+                .filter_map(|(control, value)| Some((control.name.into_owned(), (*value)?)))
+                .collect()
+        })
+    }
+
     pub fn with_twin_patterns(mut self, patterns: PresetPatterns) -> Option<Self> {
         if self.kind != DeviceKind::Instrument || self.builtin_kind != 18 {
             return None;

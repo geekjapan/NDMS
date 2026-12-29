@@ -266,3 +266,24 @@ fn f2254_plugin_presets_share_the_save_limit_and_names_and_stay_out_of_the_contr
         assert_eq!(browser.mcp_complete_presets(), [], "{case}");
     }
 }
+
+#[test]
+fn contradictory_state_presets_stay_local() {
+    let session = session();
+    let controls = serde_json::to_value(preset(&session, 0, "Controls".into())).unwrap();
+    let mosaic = json!({"program": "mosaic 1\n", "samples": []});
+    let custom = json!({"state": "", "scripts": {}});
+    for (field, value) in [
+        ("effect_state", json!("TkVRMQ==")),
+        ("mosaic", mosaic),
+        ("custom", custom),
+    ] {
+        let mut case = controls.clone();
+        case[field] = value;
+        let mut browser = BrowserState::default();
+        let preset = serde_json::from_value(case.clone()).unwrap();
+        browser.preferences.presets.push(preset);
+        assert_eq!(browser.mcp_complete_presets(), [], "{case}");
+        assert_eq!(browser.mcp_user_presets(), [], "{case}");
+    }
+}

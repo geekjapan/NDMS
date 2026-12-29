@@ -245,6 +245,7 @@ enum Request {
     StopAudition,
     DeviceAudition(u64, audition::Plan, f64),
     SavedDevice(devices::SavedAction),
+    ImportPreset,
     Folder(folders::Action),
     RevealFile(PathBuf),
     DropFiles(Vec<PathBuf>, Destination),
@@ -564,6 +565,10 @@ impl BrowserState {
     pub(crate) fn request_device_import(&mut self) {
         self.requests
             .push(Request::SavedDevice(devices::SavedAction::Import));
+    }
+
+    pub(crate) fn request_preset_import(&mut self) {
+        self.requests.push(Request::ImportPreset);
     }
 
     pub(crate) fn request_import(&mut self) {
@@ -985,6 +990,7 @@ impl BrowserState {
                     | Request::ChooseProjectsFolder
                     | Request::UseDefaultProjectsFolder
                     | Request::SavedDevice(_)
+                    | Request::ImportPreset
                     | Request::Prepare { .. }
                     | Request::DropFiles(..)
             )
@@ -2955,6 +2961,23 @@ impl BrowserState {
         Ok(changed)
     }
 
+    fn import_preset(&mut self, file: &Path) -> Result<(), String> {
+        let settings = self
+            .settings_path()
+            .filter(|_| self.mcp_preset_store_available())
+            .ok_or("Saved preset storage is unavailable.")?;
+        let preset = presets::Preset::import(file)?;
+        let notice = format!("Imported preset “{}”.", preset.name());
+        self.preferences.presets.push(preset);
+        if let Err(error) = self.preferences.save(&settings) {
+            self.preferences.presets.pop();
+            return Err(error);
+        }
+        self.dirty = false;
+        self.notice = Some(Ok(notice));
+        Ok(())
+    }
+
     fn pump_preset_storage(&mut self, action: presets::StorageAction) -> Result<(), String> {
         let path = self
             .settings_path()
@@ -3139,6 +3162,11 @@ impl BrowserState {
                         })
                 }
                 Request::DeviceAudition(..) => Ok(()),
+                Request::ImportPreset => crate::chooser::FileDialog::new()
+                    .set_title("Import preset")
+                    .add_filter("Preset", &["notapreset"])
+                    .pick_file()
+                    .map_or(Ok(()), |file| self.import_preset(&file)),
                 Request::SavedDevice(action) => {
                     let message = match action {
                         devices::SavedAction::Import => crate::chooser::FileDialog::new()

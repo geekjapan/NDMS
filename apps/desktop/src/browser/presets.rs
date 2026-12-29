@@ -15,7 +15,10 @@ use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
 use ndms_instruments::twin_authoring::{PresetPatterns, TwinProgram};
 
 use eframe::egui::{self, Ui};
-use ndms_session::preset::{self, GrainSample, GrainSource, PresetPatch, PresetTarget, RackPreset};
+use ndms_session::preset::{
+    self, CustomPreset, GrainSample, GrainSource, MosaicPreset, PresetPatch, PresetTarget,
+    RackPreset,
+};
 use ndms_session::{Command, DeviceId, DeviceKind, EditPreview, ProjectSession, Stamp, TrackId};
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -29,8 +32,11 @@ use crate::custom_devices::SOURCE_LIMIT;
 use crate::theme;
 use crate::workspace_ui::project_focus;
 
+mod document;
 mod plugin;
 use plugin::PortablePlugin;
+mod state;
+use state::{PortableCustom, PortableMosaic, PortableState};
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 enum Family {
@@ -83,6 +89,12 @@ pub(super) struct Preset {
     rack: Option<PortableRack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plugin: Option<PortablePlugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_state: Option<PortableState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mosaic: Option<PortableMosaic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom: Option<PortableCustom>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -389,7 +401,26 @@ impl super::BrowserState {
                 "The preset includes the rack's samples, Custom source and plug-in state.",
             );
         }
+        if device.is_custom() {
+            return Some("The preset includes the Custom script and samples.");
+        }
+        let has_state = |track| {
+            preset::capture_effect_state(session, track, device.index)
+                .is_ok_and(|state| !state.is_empty())
+        };
         match (device.family, device.kind) {
+            (Family::Audio, 0 | 13) if has_state(device.track) => {
+                Some("The preset includes the band names and notes.")
+            }
+            (Family::Audio, 29) if has_state(device.track) => {
+                Some("The preset includes the Fusion state.")
+            }
+            (Family::Instrument, 17) => {
+                let track = session.track_index(device.track)?;
+                let instrument = &session.document().manifest()["tracks"][track]["instrument"];
+                (!instrument["state"].is_null())
+                    .then_some("The preset includes the Mosaic program and samples.")
+            }
             (Family::Sampler, _) => Some("The preset includes the Sampler's sample and slices."),
             (Family::Instrument, 10) => Some("The preset includes the Grain sample."),
             (Family::Instrument, 18) => Some("The preset includes the Twin patterns."),
@@ -413,6 +444,27 @@ fn unnumbered(id: &std::cell::Cell<u64>) -> bool {
 }
 
 impl Preset {
+    fn new(name: String, family: Family, kind: i32) -> Self {
+        Self {
+            identity: Arc::new(()),
+            file_id: Default::default(),
+            trash_position: None,
+            name,
+            family,
+            kind: i64::from(kind),
+            params: Vec::new(),
+            aurora: None,
+            twin: None,
+            grain: None,
+            sampler: None,
+            rack: None,
+            plugin: None,
+            effect_state: None,
+            mosaic: None,
+            custom: None,
+        }
+    }
+
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.plugin.is_some()
             || self.rack.is_some()
@@ -420,6 +472,9 @@ impl Preset {
             || self.twin.is_some()
             || self.grain.is_some()
             || self.sampler.is_some()
+            || self.effect_state.is_some()
+            || self.mosaic.is_some()
+            || self.custom.is_some()
             || (self.family == Family::Instrument
                 && (self.kind == i64::from(AURORA) || matches!(self.kind, 10 | 18)))
         {
@@ -433,7 +488,7 @@ impl Preset {
         )
     }
 
-    /// Presets that carry samples, tables, patterns, source or plug-in state. The owner shares
+    /// Presets that carry samples, tables, patterns, source, text or device state. The owner shares
     /// these separately.
     fn mcp_data(&self) -> Option<ndms_mcp::UserPreset> {
         let name = self.name.clone();
@@ -441,7 +496,21 @@ impl Preset {
             || self.aurora.is_some()
             || self.twin.is_some()
             || self.grain.is_some()
-            || self.sampler.is_some();
+            || self.sampler.is_some()
+            || self.effect_state.is_some()
+            || self.mosaic.is_some();
+        if let Some(PortableCustom(custom)) = &self.custom {
+            let builtin = i32::try_from(self.kind).ok()?;
+            let kind = self.family.kind();
+            if extra
+                || self.rack.is_some()
+                || self.plugin.is_some()
+                || !preset::is_custom(kind, builtin)
+            {
+                return None;
+            }
+            return ndms_mcp::UserPreset::custom(name, kind, custom.clone());
+        }
         if let Some(plugin) = &self.plugin {
             let id = self.plugin_state().filter(|_| !extra)?.plugin_id();
             return ndms_mcp::UserPreset::plugin(
@@ -459,12 +528,13 @@ impl Preset {
             return ndms_mcp::UserPreset::rack(name, self.family.kind(), builtin, rack.0.clone());
         }
         let data = match self.family {
-            Family::Instrument => matches!(self.kind, 5 | 10 | 18),
+            Family::Instrument => matches!(self.kind, 5 | 10 | 18) || self.mosaic.is_some(),
             Family::Sampler => self.mcp_publication().is_none(),
-            Family::Audio | Family::Midi => false,
+            Family::Audio => self.effect_state.is_some(),
+            Family::Midi => false,
         };
         data.then_some(())?;
-        ndms_mcp::UserPreset::instrument(name, self.load_patch()?)
+        ndms_mcp::UserPreset::with_data(name, self.load_patch()?)
     }
 
     pub(super) fn mcp_complete(&self) -> Option<ndms_mcp::UserPreset> {
@@ -515,6 +585,9 @@ impl Preset {
         if self.family == Family::Sampler {
             return self.family.label().into();
         }
+        if self.custom.is_some() {
+            return "Custom".into();
+        }
         i32::try_from(self.kind)
             .ok()
             .and_then(|kind| crate::devices_editor::registered_slug(self.family.kind(), kind))
@@ -523,6 +596,18 @@ impl Preset {
 
     fn rack_kind(&self) -> Option<&'static str> {
         preset::rack_preset_label(self.family.kind(), i32::try_from(self.kind).ok()?)
+    }
+
+    /// Rack and Custom presets replace the whole device, not only its controls.
+    fn device_command(&self, target: PresetTarget) -> Option<Command> {
+        if let Some(PortableCustom(preset)) = &self.custom {
+            return Some(Command::ApplyCustomPreset {
+                target,
+                kind: self.family.kind(),
+                preset: preset.clone(),
+            });
+        }
+        self.rack_command(target)
     }
 
     fn rack_command(&self, target: PresetTarget) -> Option<Command> {
@@ -537,7 +622,7 @@ impl Preset {
     }
 
     pub(super) fn palette_patch(&self) -> Option<PresetPatch> {
-        if self.plugin.is_some() || self.rack.is_some() {
+        if self.plugin.is_some() || self.rack.is_some() || self.custom.is_some() {
             return None;
         }
         preset::valid_preset_name(&self.name).then_some(())?;
@@ -591,6 +676,12 @@ impl Preset {
             }
             patch = patch.with_twin_patterns(patterns.0.clone())?;
         }
+        if let Some(PortableState(state)) = &self.effect_state {
+            patch = patch.with_effect_state(state.clone())?;
+        }
+        if let Some(PortableMosaic(mosaic)) = &self.mosaic {
+            patch = patch.with_mosaic(mosaic.clone())?;
+        }
         Some(patch)
     }
 
@@ -640,6 +731,10 @@ impl Device<'_> {
         preset::rack_preset_label(self.family.kind(), self.kind)
     }
 
+    fn is_custom(&self) -> bool {
+        preset::is_custom(self.family.kind(), self.kind)
+    }
+
     fn capture(&self, session: &ProjectSession, name: String) -> Result<Preset, String> {
         if self.rack_label().is_some() {
             if !preset::valid_preset_name(&name) {
@@ -647,21 +742,19 @@ impl Device<'_> {
             }
             let rack = preset::capture_rack(session, self.track, self.family.kind(), self.index)
                 .map_err(|error| format!("Could not save rack preset: {error}"))?;
-            return Ok(Preset {
-                identity: Arc::new(()),
-                file_id: Default::default(),
-                trash_position: None,
-                name,
-                family: self.family,
-                kind: i64::from(self.kind),
-                params: Vec::new(),
-                aurora: None,
-                twin: None,
-                grain: None,
-                sampler: None,
-                rack: Some(PortableRack(Arc::new(rack))),
-                plugin: None,
-            });
+            let mut preset = Preset::new(name, self.family, self.kind);
+            preset.rack = Some(PortableRack(Arc::new(rack)));
+            return Ok(preset);
+        }
+        if self.is_custom() {
+            if !preset::valid_preset_name(&name) {
+                return Err("Invalid preset name.".into());
+            }
+            let custom = CustomPreset::capture(session, self.track, self.family.kind(), self.index)
+                .map_err(|error| format!("Could not save Custom preset: {error}"))?;
+            let mut preset = Preset::new(name, self.family, self.kind);
+            preset.custom = Some(PortableCustom(Arc::new(custom)));
+            return Ok(preset);
         }
         let sampler = if self.family == Family::Sampler {
             let captured = preset::SamplerPreset::capture(session, self.track)
@@ -726,20 +819,29 @@ impl Device<'_> {
         } else {
             None
         };
+        let effect_state = if self.family == Family::Audio {
+            let state = preset::capture_effect_state(session, self.track, self.index)
+                .map_err(|error| format!("Could not save the effect state: {error}"))?;
+            PortableState::new(state)
+        } else {
+            None
+        };
+        let mosaic = if self.family == Family::Instrument && self.kind == 17 {
+            MosaicPreset::capture(session, self.track)
+                .map_err(|error| format!("Could not save Mosaic preset: {error}"))?
+                .map(|mosaic| PortableMosaic(Arc::new(mosaic)))
+        } else {
+            None
+        };
         Ok(Preset {
-            identity: Arc::new(()),
-            file_id: Default::default(),
-            trash_position: None,
-            name,
-            family: self.family,
-            kind: i64::from(self.kind),
             params,
             aurora,
             twin,
             grain,
             sampler,
-            rack: None,
-            plugin: None,
+            effect_state,
+            mosaic,
+            ..Preset::new(name, self.family, self.kind)
         })
     }
 
@@ -750,8 +852,8 @@ impl Device<'_> {
         {
             return None;
         }
-        if preset.rack.is_some() {
-            return Some(vec![preset.rack_command(PresetTarget::InPlace {
+        if preset.rack.is_some() || preset.custom.is_some() {
+            return Some(vec![preset.device_command(PresetTarget::InPlace {
                 track: self.track,
                 index: self.index,
             })?]);
@@ -779,6 +881,7 @@ fn mcp_device<'a>(session: &'a ProjectSession, save: &ndms_mcp::PresetSave) -> O
             && device.index == save.index
             && (device.shared_count.is_some()
                 || device.rack_label().is_some()
+                || device.is_custom()
                 || device.family == Family::Sampler
                 // Like Nota, a Strata preset holds the knobs and leaves its recorded layers.
                 || (device.family == Family::Audio && device.kind == 15))
@@ -1109,6 +1212,7 @@ impl PresetState {
                         && let (Some(commands), Some(device)) = (commands, target)
                     {
                         let usage = (preset.rack.is_none()
+                            && preset.custom.is_none()
                             && preset::valid_preset_name(&preset.name))
                         .then(|| {
                             i32::try_from(preset.kind).ok().map(|kind| {
@@ -1151,25 +1255,27 @@ impl PresetState {
                             });
                         }
                     }
-                    if preset.rack.is_some() {
+                    if preset.rack.is_some() || preset.custom.is_some() {
+                        let (create, add) = if preset.rack.is_some() {
+                            ("Create rack track", "Add rack to track")
+                        } else {
+                            ("Create track", "Add to track")
+                        };
                         let placement = match preset.family {
-                            Family::Instrument => {
-                                Some(("Create rack track", PresetTarget::NewTrack))
-                            }
-                            Family::Audio => track
-                                .map(|track| ("Add rack to track", PresetTarget::Append(track))),
+                            Family::Instrument => Some((create, PresetTarget::NewTrack)),
+                            Family::Audio => track.map(|track| (add, PresetTarget::Append(track))),
                             Family::Midi => track
                                 .filter(|track| {
                                     session.track_index(*track).is_some_and(|index| {
                                         session.document().manifest()["tracks"][index]["type"] == 1
                                     })
                                 })
-                                .map(|track| ("Add rack to track", PresetTarget::Append(track))),
+                                .map(|track| (add, PresetTarget::Append(track))),
                             Family::Sampler => None,
                         };
                         if let Some((label, placement)) = placement
                             && ui.add(theme::quiet_button(label)).clicked()
-                            && let Some(command) = preset.rack_command(placement)
+                            && let Some(command) = preset.device_command(placement)
                         {
                             self.apply = Some(PendingApply {
                                 stamp: session.stamp(),
@@ -1680,8 +1786,9 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
                         .map(|kind| kind.slug()),
                     _ => None,
                 };
-                let registered_name =
-                    preset::rack_preset_label(family.kind(), kind).or(registered_name);
+                let registered_name = preset::rack_preset_label(family.kind(), kind)
+                    .or(registered_name)
+                    .or(preset::is_custom(family.kind(), kind).then_some("Custom"));
                 let Some(registered_name) = registered_name else {
                     continue;
                 };
@@ -1726,6 +1833,17 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
         ) {
             devices.push(device);
         }
+    } else if kind == Some(20) && instrument["pluginId"].is_null() {
+        let name = instrument["name"].as_str().unwrap_or("Custom");
+        devices.extend(device(
+            session,
+            track,
+            0,
+            Family::Instrument,
+            20,
+            name,
+            &Value::Null,
+        ));
     } else if let Ok((kind, count)) =
         preset::capture_target(session, track, DeviceKind::Instrument, 0)
         && let Some(registration) = ndms_instruments::REGISTRATIONS
@@ -1766,6 +1884,7 @@ fn device<'a>(
         .map(|(_, count)| count);
     if family != Family::Sampler
         && preset::rack_preset_label(family.kind(), kind).is_none()
+        && !preset::is_custom(family.kind(), kind)
         && inline.is_none()
         && shared_count.is_none()
     {
@@ -2194,3 +2313,6 @@ mod sampler_tests;
 
 #[cfg(test)]
 mod twin_tests;
+
+#[cfg(test)]
+mod state_tests;

@@ -65,6 +65,7 @@ pub(crate) const CATALOG: &[Item] = &[
     (EditSelected, "Edit selected clips together", "Piano roll", "roll.editSelected", "multi clip several open piano roll 選択したクリップをまとめて編集"),
     (FadeSplits, "Fade at splits", "Arrangement", "edit.fadeSplits", "crossfade declick 分割点をフェード"),
     (ImportCustom, "Import custom device…", "Devices", "device.importSaved", "custom device patch import share file カスタムデバイスを読み込み"),
+    (ImportPreset, "Import preset…", "Devices", "device.importPreset", "notapreset patch sound load file プリセットを読み込み"),
     (ShowScripts, "Show scripts", "View", "view.scripts", "code javascript tools user tool automate スクリプトを表示"),
     (FocusNext, "Focus next device", "Devices", "device.focusNext", " 次のデバイスを選択"),
     (FocusPrevious, "Focus previous device", "Devices", "device.focusPrevious", " 前のデバイスを選択"),
@@ -338,6 +339,8 @@ impl Desktop {
                 Action::ImportCustomDevice
             }
             ImportCustom => return Err("The custom device library is unavailable."),
+            ImportPreset if self.browser.mcp_preset_store_available() => Action::ImportPreset,
+            ImportPreset => return Err("Saved preset storage is unavailable."),
             ShowScripts if !self.scripts_visible => Action::OpenScripts,
             ShowScripts => Action::WindowCommand(id),
             FocusNext | FocusPrevious if workspace.selected_track().is_some() => {

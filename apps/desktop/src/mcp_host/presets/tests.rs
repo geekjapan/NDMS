@@ -738,3 +738,182 @@ fn f2254_sampler_and_twin_presets_restore_the_source_and_patterns() {
         ));
     }
 }
+
+/// The band names of an EQ, a Fusion state, a Mosaic program or a Custom device on track `at`.
+fn device_data(session: &ProjectSession, kind: DeviceKind, builtin: i32, at: usize) -> Value {
+    use ndms_session::preset::{CustomPreset, MosaicPreset, capture_effect_state};
+    let track = session.track_id(0).unwrap();
+    let (track, index) = if kind == DeviceKind::Instrument {
+        (session.track_id(at).unwrap(), 0)
+    } else {
+        (track, at)
+    };
+    if matches!((kind, builtin), (_, 28 | 7 | 20)) {
+        let custom = CustomPreset::capture(session, track, kind, index).unwrap();
+        json!([custom.state, custom.scripts, custom.samples])
+    } else if builtin == 17 {
+        let mosaic = MosaicPreset::capture(session, track).unwrap().unwrap();
+        json!([mosaic.program, mosaic.samples])
+    } else {
+        let state = capture_effect_state(session, track, index).unwrap();
+        assert!(!state.is_empty());
+        json!(state.to_vec())
+    }
+}
+
+#[test]
+fn state_presets_need_data_consent_and_restore_in_one_edit() {
+    use ndms_project::PreparedAudio;
+
+    let mut labels = b"NEQ1".to_vec();
+    labels.extend([3, 0, b'M', b'u', b'd', 0, 0]);
+    labels.resize(4 + 7 + 7 * 4, 0);
+    let audio = "export default device({params:{g:percent(25)},process(l,r){return [l*g,r*g];}});";
+    let midi = "export default device({kind:'midi',onNote(n){send(n);}});";
+    let synth = "export default device({kind:'instrument',params:{g:percent(25)},voice:{process(){return [g,g];}}});";
+    let bands = "The preset includes the band names and notes.";
+    let script = "The preset includes the Custom script and samples.";
+    for (kind, builtin, wire, review, source) in [
+        (DeviceKind::Audio, 0, "builtin-effect", bands, ""),
+        (DeviceKind::Audio, 13, "builtin-effect", bands, ""),
+        (
+            DeviceKind::Audio,
+            29,
+            "builtin-effect",
+            "The preset includes the Fusion state.",
+            "",
+        ),
+        (
+            DeviceKind::Instrument,
+            17,
+            "builtin-instrument",
+            "The preset includes the Mosaic program and samples.",
+            "",
+        ),
+        (DeviceKind::Audio, 28, "builtin-effect", script, audio),
+        (DeviceKind::Midi, 7, "builtin-midi-effect", script, midi),
+        (
+            DeviceKind::Instrument,
+            20,
+            "builtin-instrument",
+            script,
+            synth,
+        ),
+    ] {
+        let label = format!("{kind:?} {builtin}");
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut document = ProjectDocument::new();
+        if matches!(builtin, 0 | 13 | 29) {
+            let state = if builtin == 29 {
+                b"fusion"
+            } else {
+                &labels[..]
+            };
+            let (next, reference) = document.with_plugin_state(state).unwrap();
+            document = next
+                .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,
+                    "devices":[{"builtinKind":builtin,"state":reference}]}]}))
+                .unwrap();
+        }
+        let mut app = start(&ctx, root.path(), "library", document);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        if session.track_id(0).is_none() {
+            let create = Command::CreateInstrumentTrack {
+                kind: if builtin == 17 { 17 } else { 0 },
+            };
+            session.apply(session.stamp(), &[create]).unwrap();
+        }
+        let track = session.track_id(0).unwrap();
+        if builtin == 17 {
+            let tone = ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: (0..480).map(|i| [(i % 96) as f32 / 200.; 2]).collect(),
+            };
+            let sample = PreparedAudio::stage(Arc::new(tone), 1).unwrap();
+            let program =
+                "mosaic 1\nname Synthetic\nfile bundleSample:0\ngroup\nzone f=0 root=60\n";
+            let preset = ndms_session::PreparedFactoryMosaicPreset::from_import(
+                program.into(),
+                vec![sample],
+                vec![],
+            )
+            .unwrap();
+            let load = Command::LoadFactoryMosaicPreset {
+                track,
+                chain: None,
+                preset,
+            };
+            session.apply(session.stamp(), &[load]).unwrap();
+        } else if !source.is_empty() {
+            let remove = Command::RemoveDevice {
+                device: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+            };
+            let insert = Command::InsertCustomDevice {
+                track: Some(track),
+                kind,
+                index: 0,
+                source: source.into(),
+                samples: vec![],
+            };
+            let edits = [remove, insert];
+            let edits = &edits[usize::from(kind != DeviceKind::Instrument)..];
+            session.apply(session.stamp(), edits).unwrap();
+        }
+        let original = session.document().manifest().clone();
+        let index = match kind {
+            DeviceKind::Audio => 0,
+            DeviceKind::Midi => -1000,
+            DeviceKind::Instrument => -1,
+        };
+        let request = ndms_mcp::PresetSave {
+            track,
+            kind,
+            index: 0,
+            display_name: "Own state".into(),
+        };
+        assert_eq!(
+            BrowserState::mcp_preset_data(session, &request),
+            Some(review),
+            "{label}"
+        );
+        app.mcp.host.presets.review = true;
+        assert_declined(&save(&mut app, &ctx, index, "Own state", "Deny"));
+        let saved = save(&mut app, &ctx, index, "Own state", "Save preset");
+        assert_eq!(result(&saved), true, "{label}");
+        reopen(&mut app, root.path());
+        app.mcp.host.presets.share = true;
+        assert_eq!(list(&mut app, &ctx), json!([]), "{label}");
+        app.mcp.host.presets.include_data = true;
+        let listed = list(&mut app, &ctx);
+        assert_eq!(listed[0]["type"], wire, "{label}");
+        let target = if kind == DeviceKind::Instrument {
+            json!(0)
+        } else {
+            json!(track)
+        };
+        assert_eq!(
+            apply(&mut app, &ctx, &listed[0]["path"], target),
+            "",
+            "{label}"
+        );
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let expected = device_data(session, kind, builtin, 0);
+        assert_eq!(device_data(session, kind, builtin, 1), expected, "{label}");
+        let after = session.document().manifest().clone();
+        // A Custom script from a preset stays off until the owner approves it.
+        assert!(!after.to_string().contains("ndmsCustomProgram"), "{label}");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original, "{label}");
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after, "{label}");
+        let bundle = root.path().join("reloaded.nota");
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        assert_eq!(
+            device_data(&reopened, kind, builtin, 1),
+            expected,
+            "{label}"
+        );
+    }
+}

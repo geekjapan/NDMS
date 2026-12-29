@@ -27,7 +27,7 @@ const UNREADABLE: SessionError =
 
 /// Native state, the script it names and its samples. Both maps use content fingerprints.
 /// Applying one never approves its script.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CustomPreset {
     pub state: Vec<u8>,
     pub scripts: BTreeMap<String, String>,
