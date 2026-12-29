@@ -4,8 +4,9 @@ use crate::*;
 use std::{fs, sync::mpsc};
 
 fn log(root: &Path) -> String {
-    fs::read_dir(root)
-        .unwrap()
+    fs::read_dir(root.join("logs"))
+        .into_iter()
+        .flatten()
         .filter_map(|entry| {
             let path = entry.unwrap().path();
             path.file_name()?

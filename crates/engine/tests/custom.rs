@@ -114,7 +114,6 @@ fn custom_midi_and_instrument_render_in_normal_arrangement() {
     with_midi.process(&mut shifted);
     assert_eq!(midi.fault().0, 0);
     assert_eq!(voice.active_voices(), 1);
-    assert!(!with_midi.can_transfer_voices());
     with_midi.seek(0);
     assert_eq!(voice.active_voices(), 0);
 

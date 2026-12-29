@@ -51,7 +51,7 @@ pub(super) fn menu(
         None,
         Some(can_duplicate),
     );
-    if has_child && menu::delete(ui, "Delete", true) {
+    if has_child && menu::delete(ui, menu::Object::Device, "Delete", true) {
         return Some(Action::Delete);
     }
     action.map(|action| match action {

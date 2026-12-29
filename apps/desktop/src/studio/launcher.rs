@@ -10,8 +10,9 @@ use crate::arrangement::add_track::TrackMenu;
 use crate::browser::device_drop;
 use crate::mixer::cue_key;
 use crate::mixer::group_link::{self, GroupLinks};
-use crate::settings::{Language, SessionGridOrientation};
+use crate::settings::{Language, SessionGridOrientation, Shortcut, shown_key};
 use crate::song::{array, track_palette_index};
+use crate::theme::menu::{self, Glyph};
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
 use crate::workspace_ui::dock::TrackHeadersSide;
 
@@ -1093,6 +1094,10 @@ impl SessionGrid {
         response
     }
 
+    fn can_launch_scene(&self, launch: &StudioLaunch, scene: usize) -> bool {
+        launch.scene_error.is_none() && (launch.audio_slots || !self.audio_scenes.contains(&scene))
+    }
+
     fn show_scene(
         &self,
         ui: &mut Ui,
@@ -1114,7 +1119,7 @@ impl SessionGrid {
         let has_unsupported_audio =
             self.audio_scenes.contains(&scene) && launch.is_some_and(|launch| !launch.audio_slots);
         let scene_error = launch.and_then(|launch| launch.scene_error.as_deref());
-        let can_launch = launch.is_some() && !has_unsupported_audio && scene_error.is_none();
+        let can_launch = launch.is_some_and(|launch| self.can_launch_scene(launch, scene));
         let timing = detail
             .and_then(|scene| scene.tempo)
             .map(|tempo| format!(" · {tempo:.1} BPM"))
@@ -1226,58 +1231,7 @@ impl GridControls<'_> {
             if edit.clicked() {
                 *self.edit = Some(target);
             }
-            let mut menu = |ui: &mut Ui| {
-                ui.add_enabled_ui(!self.runtime.session_recording, |ui| {
-                    let active = self
-                        .launch
-                        .and_then(|launch| launch.slots.as_ref())
-                        .map(|slots| slots.active.as_slice())
-                        .unwrap_or_default();
-                    let room = grid.scene_count < MAX_SCENES;
-                    let action = if ui
-                        .add_enabled(room, Button::new("Insert scene below"))
-                        .clicked()
-                    {
-                        Command::InsertSessionScene { scene: scene + 1 }
-                    } else if ui
-                        .add_enabled(
-                            room && !active.is_empty(),
-                            Button::new("Capture playing clips below"),
-                        )
-                        .clicked()
-                    {
-                        self.input.commands.push(Command::CaptureSessionScene {
-                            at: scene + 1,
-                            active: active.to_vec(),
-                        });
-                        let name = match self.track_menu.language {
-                            Language::English => "Captured",
-                            Language::Japanese => "キャプチャ",
-                        };
-                        Command::SetSessionScene {
-                            scene: scene + 1,
-                            settings: SessionScenePatch {
-                                name: Some(name.into()),
-                                ..Default::default()
-                            },
-                        }
-                    } else if ui
-                        .add_enabled(room, Button::new("Duplicate scene"))
-                        .clicked()
-                    {
-                        Command::DuplicateSessionScene { scene }
-                    } else if ui
-                        .add_enabled(grid.scene_count > 1, Button::new("Delete scene"))
-                        .clicked()
-                    {
-                        Command::DeleteSessionScene { scene }
-                    } else {
-                        return;
-                    };
-                    self.input.commands.push(action);
-                    ui.close();
-                });
-            };
+            let mut menu = |ui: &mut Ui| self.scene_menu(ui, grid, scene);
             edit.context_menu(&mut menu);
             if launch.enabled() {
                 launch.context_menu(menu);
@@ -1444,14 +1398,190 @@ impl GridControls<'_> {
         });
     }
 
-    fn slot_menu(&mut self, ui: &mut Ui, grid: &SessionGrid, column: &TrackColumn, scene: usize) {
-        let track = column.id;
-        let cell = SlotAddress { track, scene };
-        let slot = column.slots.get(&scene);
-        let select = |input: &mut StudioInput| {
-            input.selection = Some(Target::Slot { track, scene });
-            input.select_track = Some(track);
+    /// Leaves `id` to the same path as its key, which acts on the selected cell.
+    fn cell_item(
+        &mut self,
+        ui: &mut Ui,
+        target: Target,
+        (icon, label, id): (Glyph, &'static str, Shortcut),
+    ) {
+        let able =
+            super::cell_edit::commands(self.session, *self.clipboard, target, id, 0.).is_ok();
+        let label = self.track_menu.language.text(label);
+        let clicked = if id == Shortcut::EditDelete {
+            menu::delete(ui, menu::Object::Clip, label, able)
+        } else {
+            menu::item(ui, icon, label, able, &shown_key(ui.ctx(), id))
         };
+        if clicked {
+            self.pick(target);
+            self.input
+                .window_actions
+                .push(crate::Action::SessionEdit(self.stamp, id));
+        }
+    }
+
+    fn pick(&mut self, target: Target) {
+        self.input.selection = Some(target);
+        if let Target::Slot { track, .. } = target {
+            self.input.select_track = Some(track);
+        }
+    }
+
+    fn scene_menu(&mut self, ui: &mut Ui, grid: &SessionGrid, scene: usize) {
+        use Shortcut::{
+            EditCopyAcross, EditDelete, EditDuplicate, InsertScene, LaunchScene, Rename,
+        };
+        let target = Target::Scene(scene);
+        let language = self.track_menu.language;
+        let tr = |label: &'static str| language.text(label);
+        let place = format!("{} {}", tr("Scene"), scene + 1);
+        let name = grid
+            .scenes
+            .get(&scene)
+            .map_or(place.as_str(), |scene| scene.name.as_str());
+        menu::header(ui, name, None, &place);
+
+        let launch = self.launch;
+        let slots = launch.and_then(|launch| launch.slots.as_ref());
+        let active = slots.map_or(&[][..], |slots| slots.active.as_slice());
+        let key = shown_key(ui.ctx(), LaunchScene);
+        let can_launch = launch.is_some_and(|launch| grid.can_launch_scene(launch, scene));
+        if menu::item(ui, Glyph::Play, tr("Launch scene"), can_launch, &key) {
+            self.pick(target);
+            self.input.playback = Some(StudioPlayback::LaunchScene(scene));
+        }
+        if launch.is_some_and(|launch| launch.pending_scene == Some(scene))
+            && menu::item(ui, Glyph::Close, tr("Cancel launch"), true, "")
+        {
+            self.input.playback = Some(StudioPlayback::CancelScene(scene));
+        }
+        let playing: Vec<_> = active
+            .iter()
+            .filter(|&&(_, row)| row == scene)
+            .map(|&(track, _)| track)
+            .collect();
+        if menu::item(ui, Glyph::Stop, tr("Stop scene"), !playing.is_empty(), "") {
+            self.input.window_actions.extend(
+                playing
+                    .into_iter()
+                    .map(|track| crate::Action::Studio(StudioPlayback::StopSlot(track))),
+            );
+        }
+
+        ui.add_enabled_ui(!self.runtime.session_recording, |ui| {
+            self.cell_item(ui, target, (Glyph::Edit, "Rename", Rename));
+            ui.separator();
+            let room = grid.scene_count < MAX_SCENES;
+            let key = shown_key(ui.ctx(), InsertScene);
+            if menu::item(ui, Glyph::Plus, tr("Insert scene below"), room, &key) {
+                self.input
+                    .commands
+                    .push(Command::InsertSessionScene { scene: scene + 1 });
+            }
+            let capture = tr("Capture playing clips below");
+            if menu::item(ui, Glyph::Copy, capture, room && !active.is_empty(), "") {
+                let name = match language {
+                    Language::English => "Captured",
+                    Language::Japanese => "キャプチャ",
+                };
+                self.input.commands.extend([
+                    Command::CaptureSessionScene {
+                        at: scene + 1,
+                        active: active.to_vec(),
+                    },
+                    Command::SetSessionScene {
+                        scene: scene + 1,
+                        settings: SessionScenePatch {
+                            name: Some(name.into()),
+                            ..Default::default()
+                        },
+                    },
+                ]);
+            }
+            let across = (Glyph::Arrow, "Copy scene to Arrangement", EditCopyAcross);
+            self.cell_item(ui, target, across);
+            ui.separator();
+            let duplicate = (Glyph::Duplicate, "Duplicate scene", EditDuplicate);
+            self.cell_item(ui, target, duplicate);
+            self.cell_item(ui, target, (Glyph::Trash, "Delete scene", EditDelete));
+        });
+    }
+
+    fn slot_menu(&mut self, ui: &mut Ui, grid: &SessionGrid, column: &TrackColumn, scene: usize) {
+        use Shortcut::{EditCopy, EditCopyAcross, EditCut, EditDelete, EditDuplicate, EditPaste};
+        let track = column.id;
+        let target = Target::Slot { track, scene };
+        let language = self.track_menu.language;
+        let tr = |label: &'static str| language.text(label);
+        let live = self.launch.and_then(|launch| launch.slots.as_ref());
+        let Some(slot) = column.slots.get(&scene) else {
+            self.empty_slot_menu(ui, column, scene);
+            return;
+        };
+        let place = format!("{} · {} {}", column.name, tr("Scene"), scene + 1);
+        let chip = theme::track_color(column.effective_color);
+        menu::header(ui, &slot.title, Some(chip), &place);
+
+        let can_launch = live.is_some()
+            && self
+                .launch
+                .is_some_and(|launch| column.kind.playable(launch));
+        if menu::item(ui, Glyph::Play, tr("Launch"), can_launch, "") {
+            self.pick(target);
+            self.input.playback = Some(StudioPlayback::LaunchSlot { track, scene });
+        }
+        if live.is_some_and(|slots| slots.pending.contains(&(track, scene)))
+            && menu::item(ui, Glyph::Close, tr("Cancel launch"), true, "")
+        {
+            self.input.playback = Some(StudioPlayback::CancelSlot { track, scene });
+        }
+        if menu::item(ui, Glyph::Edit, tr("Edit"), true, "") {
+            self.pick(target);
+            self.input.clip_detail = Some(SessionClipDetail::Open);
+        }
+        let editable = !self.runtime.session_recording;
+        ui.add_enabled_ui(editable, |ui| {
+            self.cell_item(ui, target, (Glyph::Edit, "Rename", Shortcut::Rename));
+            ui.separator();
+            if !slot.audio && column.kind == TrackKind::Midi {
+                let meter = grid.slot_meter(self.launch);
+                for (icon, name, length_beats) in [
+                    (Glyph::Plus, "Double length", slot.length * 2.),
+                    (Glyph::Minus, "Halve length", slot.length / 2.),
+                ] {
+                    let able = meter.valid(slot.length) && meter.valid(length_beats);
+                    if menu::item(ui, icon, tr(name), able, "") {
+                        self.pick(target);
+                        self.input.commands.push(Command::SetSessionSlotLength {
+                            track,
+                            scene,
+                            length_beats,
+                        });
+                    }
+                }
+                ui.separator();
+            }
+            let bypassed = super::filled_slot(self.session, track, scene)
+                .is_some_and(|row| row["followBypass"] == true);
+            let follow = if bypassed {
+                "Restore follow actions"
+            } else {
+                "Bypass follow actions"
+            };
+            if menu::item(ui, Glyph::Follow, tr(follow), true, "") {
+                self.pick(target);
+                self.input.commands.push(Command::SetSessionSlot {
+                    track,
+                    scene,
+                    settings: SessionSlotPatch {
+                        follow_bypass: Some(!bypassed),
+                        ..Default::default()
+                    },
+                });
+            }
+        });
+        ui.separator();
         if let Some(audio) = super::slot_audio(self.session, track, scene) {
             crate::file_reveal::clip_menu(
                 ui,
@@ -1460,129 +1590,89 @@ impl GridControls<'_> {
                 &mut self.input.clip_location,
             );
             if self.input.clip_location.is_some() {
-                select(self.input);
+                self.pick(target);
             }
+            ui.separator();
         }
-        ui.add_enabled_ui(!self.runtime.session_recording, |ui| {
-            let label = |s| self.track_menu.language.text(s);
-            if let Some(slot) = slot {
-                if !slot.audio && column.kind == TrackKind::Midi {
-                    let meter = grid.slot_meter(self.launch);
-                    for (name, length_beats) in [
-                        ("Double length", slot.length * 2.),
-                        ("Halve length", slot.length / 2.),
-                    ] {
-                        if ui
-                            .add_enabled(
-                                meter.valid(slot.length) && meter.valid(length_beats),
-                                Button::new(label(name)),
-                            )
-                            .clicked()
-                        {
-                            select(self.input);
-                            self.input.commands.push(Command::SetSessionSlotLength {
-                                track,
-                                scene,
-                                length_beats,
-                            });
-                            ui.close();
-                        }
-                    }
-                }
-                let mut bypass = super::filled_slot(self.session, track, scene)
-                    .and_then(|row| row["followBypass"].as_bool())
-                    .unwrap_or(false);
-                if ui.checkbox(&mut bypass, "Bypass follow actions").changed() {
-                    select(self.input);
-                    self.input.commands.push(Command::SetSessionSlot {
-                        track,
-                        scene,
-                        settings: SessionSlotPatch {
-                            follow_bypass: Some(bypass),
-                            ..Default::default()
-                        },
-                    });
-                    ui.close();
-                }
-                ui.separator();
-                if let Some(clip) = self.session.session_clip_id(track, scene) {
-                    for (name, cut) in [("Copy", false), ("Cut", true)] {
-                        if ui.button(label(name)).clicked() {
-                            select(self.input);
-                            *self.clipboard = Some(SlotClipboard {
-                                source: cell,
-                                clip,
-                                cut,
-                            });
-                            ui.close();
-                        }
-                    }
-                }
-            } else {
-                if column.kind == TrackKind::Midi && ui.button("New MIDI clip").clicked() {
-                    self.input.commands.push(Command::CreateSessionMidiClip {
-                        track,
-                        scene,
-                        length_beats: 4.,
-                    });
-                    ui.close();
-                }
-                let enabled = column.no_stop.contains(&scene);
-                let name = if enabled {
-                    "Add stop button"
-                } else {
-                    "Remove stop button"
-                };
-                if ui.button(name).clicked() {
-                    self.input.commands.push(Command::SetSessionSlotStopButton {
-                        track,
-                        scene,
-                        enabled,
-                    });
-                    ui.close();
-                }
+        ui.add_enabled_ui(editable, |ui| {
+            let across = (Glyph::Arrow, "Copy to Arrangement", EditCopyAcross);
+            self.cell_item(ui, target, across);
+            ui.separator();
+            self.add_track_menu(ui, track);
+            ui.separator();
+            for item in [
+                (Glyph::Copy, "Copy", EditCopy),
+                (Glyph::Cut, "Cut", EditCut),
+                (Glyph::Paste, "Paste and replace", EditPaste),
+                (Glyph::Duplicate, "Duplicate below", EditDuplicate),
+                (Glyph::Trash, "Delete clip", EditDelete),
+            ] {
+                self.cell_item(ui, target, item);
             }
-            let paste = self.clipboard.filter(|clip| {
-                let source = clip.source;
-                source != cell
-                    && super::slot_audio(self.session, source.track, source.scene).is_some()
-                        == (column.kind == TrackKind::Audio)
+        });
+    }
+
+    fn empty_slot_menu(&mut self, ui: &mut Ui, column: &TrackColumn, scene: usize) {
+        let track = column.id;
+        let target = Target::Slot { track, scene };
+        let language = self.track_menu.language;
+        let can_record = self.launch.is_some_and(|launch| {
+            launch.slots.is_some()
+                && (!self.runtime.session_recording || launch.joinable_tracks.contains(&track))
+        });
+        let editable = !self.runtime.session_recording;
+        menu::dense(ui);
+        if column.kind == TrackKind::Midi
+            && menu::item(
+                ui,
+                Glyph::Plus,
+                language.text("New MIDI clip"),
+                editable,
+                "",
+            )
+        {
+            self.input.commands.push(Command::CreateSessionMidiClip {
+                track,
+                scene,
+                length_beats: 4.,
             });
-            let name = if slot.is_some() {
-                "Paste and replace"
-            } else {
-                "Paste"
-            };
-            if ui
-                .add_enabled(paste.is_some(), Button::new(label(name)))
-                .clicked()
-                && let Some(clip) = paste
-            {
-                self.input.commands = clip.source.transfer(self.session, cell, clip.cut);
-                ui.close();
-            }
-            if slot.is_some() {
-                let below = SlotAddress {
-                    track,
-                    scene: scene + 1,
-                };
-                if ui
-                    .add_enabled(
-                        below.scene < grid.scene_count && !column.slots.contains_key(&below.scene),
-                        Button::new("Duplicate below"),
-                    )
-                    .clicked()
-                {
-                    self.input.commands = cell.transfer(self.session, below, false);
-                    ui.close();
-                }
-                if ui.button("Delete clip").clicked() {
-                    self.input
-                        .commands
-                        .push(Command::ClearSessionSlot { track, scene });
-                    ui.close();
-                }
-            }
+        }
+        if menu::item(
+            ui,
+            Glyph::Record,
+            language.text("Record here"),
+            can_record,
+            "",
+        ) {
+            self.pick(target);
+            self.input.record_slot = Some((track, scene));
+        }
+        let enabled = column.no_stop.contains(&scene);
+        let label = if enabled {
+            "Add stop button"
+        } else {
+            "Remove stop button"
+        };
+        if menu::item(ui, Glyph::Stop, language.text(label), editable, "") {
+            self.input.commands.push(Command::SetSessionSlotStopButton {
+                track,
+                scene,
+                enabled,
+            });
+        }
+        ui.separator();
+        ui.add_enabled_ui(editable, |ui| {
+            self.cell_item(ui, target, (Glyph::Paste, "Paste", Shortcut::EditPaste));
+            ui.separator();
+            self.add_track_menu(ui, track);
+        });
+    }
+
+    fn add_track_menu(&mut self, ui: &mut Ui, after: TrackId) {
+        let track_menu = self.track_menu;
+        let label = track_menu.language.text("Add track");
+        menu::submenu(ui, Glyph::Plus, label, |ui| {
+            track_menu.items(ui, Some(after), &mut self.input.add_track);
         });
     }
 
@@ -1716,6 +1806,7 @@ impl GridControls<'_> {
                 .into_iter()
                 .chain(edit)
                 .any(|button| button.id == focus.id);
+            super::cell_edit::note_focus(ui, focus.id);
             ui.data_mut(|data| {
                 data.insert_temp(self.navigation.id, (focus.id, target, editor_focused))
             });

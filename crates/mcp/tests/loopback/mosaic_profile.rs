@@ -478,19 +478,22 @@ fn mosaic_live_voices_and_pedal_reach_the_reader_without_clearing_the_screen_pea
     }]);
 
     let mut server = McpServer::start(0).unwrap();
-    server
-        .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
-            stamp,
-            sample_rate: 48_000,
-            xruns: 0,
-            cpu_load: None,
-        }))
-        .unwrap();
-    let shared = std::sync::Arc::clone(&running);
-    server.set_instrument_reader(stamp, true, move |_, id| {
-        assert_eq!(id, track);
-        shared.instrument_scope(0).cloned()
-    });
+    let publish = |server: &mut McpServer, stamp| {
+        server
+            .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
+                stamp,
+                sample_rate: 48_000,
+                xruns: 0,
+                cpu_load: None,
+            }))
+            .unwrap();
+        let shared = std::sync::Arc::clone(&running);
+        server.set_instrument_reader(stamp, true, move |_, id| {
+            assert_eq!(id, track);
+            shared.instrument_scope(0).cloned()
+        });
+    };
+    publish(&mut server, stamp);
     owner(&mut server, &mut session, |client| {
         let device = json!({"track":track,"chain":"instrument"});
         for _ in 0..2 {
@@ -503,11 +506,16 @@ fn mosaic_live_voices_and_pedal_reach_the_reader_without_clearing_the_screen_pea
         // (MosaicTools.cs:77-91).
         let args = json!({"device":device,"values":{"volumeDb":-6}});
         let edited = result(&client.tool("set_device_params", args, None));
+        assert_eq!(edited["readouts"]["activeVoices"], 2);
+        assert_eq!(edited["readouts"]["pedalDown"], true);
+    });
+    // The host publishes the instrument that plays on under the new revision.
+    publish(&mut server, session.stamp());
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"instrument"});
         let state = result(&client.tool("get_device_state", json!({"device":device}), None));
-        for state in [edited, state] {
-            assert_eq!(state["readouts"]["activeVoices"], 2);
-            assert_eq!(state["readouts"]["pedalDown"], true);
-        }
+        assert_eq!(state["readouts"]["activeVoices"], 2);
+        assert_eq!(state["readouts"]["pedalDown"], true);
     });
     let mut screen = [0.; 138];
     assert_eq!(running.scope(0, &mut screen), 138);

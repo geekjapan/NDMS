@@ -746,35 +746,11 @@ impl Renderer {
         true
     }
 
-    /// Whether an edit that keeps the tracks, clips and devices can move every sounding voice
-    /// into its next graph.
-    pub fn can_transfer_voices(&self) -> bool {
-        use crate::rack::TrackInstrument;
-
-        self.tracks.iter().all(|track| match track {
-            TrackSource::Instrument(source) => {
-                source.chain.is_native()
-                    && match &source.instrument {
-                        TrackInstrument::Leaf(leaf) => leaf.can_continue_midi_routing(),
-                        TrackInstrument::ExternalMidi(_) => true,
-                        instrument => instrument.is_native(),
-                    }
-            }
-            _ => true,
-        })
-    }
-
     /// A routing edit leaves the schedule intact. Arrangement playback from zero uses
     /// indexed events, so there is no Session player to rebind or chase in that case.
     pub fn continue_routing_from(&mut self, previous: &mut Self) -> bool {
-        // An indexed schedule has no note chase. Non-transferable voices need a seek.
-        let indexed = previous
-            .midi
-            .as_ref()
-            .is_some_and(|midi| !midi.uses_player());
-        if indexed && !(self.can_transfer_voices() && previous.can_transfer_voices()) {
-            return false;
-        }
+        use crate::rack::TrackInstrument;
+
         if self.sample_rate != previous.sample_rate || self.tracks.len() != previous.tracks.len() {
             return false;
         }
@@ -786,6 +762,17 @@ impl Renderer {
                 return false;
             }
         } else {
+            // An indexed schedule has no note chase. Non-transferable voices need a seek.
+            if self.tracks.iter().chain(&previous.tracks).any(|track| {
+                matches!(track,TrackSource::Instrument(source)
+                if !source.chain.is_native() || match &source.instrument {
+                    TrackInstrument::Leaf(leaf) => !leaf.can_continue_midi_routing(),
+                    TrackInstrument::ExternalMidi(_) => false,
+                    instrument => !instrument.is_native(),
+                })
+            }) {
+                return false;
+            }
             midi.continue_unchanged_schedule(old);
             self.continue_playhead_from(previous);
         }

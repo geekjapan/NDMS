@@ -80,13 +80,12 @@ fn capture(
 }
 
 fn control(events: &[MidiEvent], sample: u32, cc: u8, value: f32) -> bool {
-    let expected = MidiEventKind::ControlChange {
-        controller: cc,
-        value: (value * 127.0).round() as u8,
-    };
-    events
-        .iter()
-        .any(|event| event.frame_offset == sample && event.kind == expected)
+    events.iter().any(|event| {
+        event.frame_offset == sample
+            && matches!(event.kind.with_normalized_controller(),
+                MidiEventKind::Controller { controller, value: actual, .. }
+                    if controller == cc && actual == value)
+    })
 }
 
 fn controller_playback() -> Result<(), i32> {

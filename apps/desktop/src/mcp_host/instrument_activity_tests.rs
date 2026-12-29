@@ -146,11 +146,13 @@ fn keys_activity_comes_from_its_own_running_track_while_diagnostics_are_shared()
 }
 
 #[test]
-fn keys_activity_continues_through_edits_and_is_withheld_across_stop_and_project_changes() {
+fn keys_activity_is_withheld_across_edits_stop_and_project_changes() {
     let temp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    let held = json!([{"pitch":61,"start":0,"length":64,"velocity":0.8}]);
-    let document = project(json!([track(16, held)]));
+    let repeated = (0..128)
+        .map(|i| json!({"pitch":61,"start":f64::from(i) * 0.5,"length":0.5,"velocity":0.8}))
+        .collect();
+    let document = project(json!([track(16, repeated)]));
     let mut app = start(&ctx, temp.path(), "instruments,settings", document);
     let session = &app.workspace.as_ref().unwrap().session;
     let keys = session.track_id(0).unwrap();
@@ -166,8 +168,8 @@ fn keys_activity_continues_through_edits_and_is_withheld_across_stop_and_project
         "set_device_params",
         json!({"device":device,"values":{"hardnessPercent":77}}),
     );
-    // Nota edits the running instrument in place, then answers with GetDeviceState
-    // (DeviceInterfaceTools.cs:153). The voice moves into the graph prepared for the edit.
+    // The key plays on through an edit, and Nota reads the running device both in the reply
+    // and in the next call (DeviceInterfaceTools.cs:92-108, 153).
     assert_eq!(activity(&edited), playing);
     let pending = state(&mut app, &ctx, keys);
     assert_eq!(activity(&pending), playing);
@@ -285,50 +287,6 @@ fn an_edit_answers_with_the_notes_still_sounding_on_every_live_instrument() {
             after += usize::from(app.playback.studio_ready(session));
         }
     }
-    app.stop_mcp();
-}
-
-#[test]
-fn a_pendulum_restart_reaches_the_balls_while_an_earlier_edit_is_prepared() {
-    let temp = tempfile::tempdir().unwrap();
-    let ctx = Context::default();
-    let held = json!([{"pitch":61,"start":0,"length":64,"velocity":0.8}]);
-    let document = project(json!([track(8, held)]));
-    let mut app = start(&ctx, temp.path(), "instruments,settings", document);
-    let session = &app.workspace.as_ref().unwrap().session;
-    let track = session.track_id(0).unwrap();
-    let edit = |app: &mut Desktop, values: Value| {
-        let device = json!({"track":track,"chain":"instrument"});
-        let args = json!({"device":device,"values":values});
-        tool(app, &ctx, "set_device_params", args)
-    };
-    edit(&mut app, json!({"balls":2,"freeSeconds":8}));
-    app.mcp.host.diagnostics = true;
-    play(&mut app, &ctx);
-    let phase = |state: &Value| state["readouts"]["balls"][0]["phase"].as_f64().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut swung = 0.;
-    while swung < 0.2 {
-        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
-        tick(&mut app, &ctx);
-        swung = phase(&state(&mut app, &ctx, track));
-    }
-
-    let edited = edit(&mut app, json!({"spreadPercent":20}));
-    assert!(phase(&edited) >= swung);
-    let session = &app.workspace.as_ref().unwrap().session;
-    assert!(!app.playback.studio_ready(session));
-    edit(&mut app, json!({"restart":true}));
-    loop {
-        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
-        tick(&mut app, &ctx);
-        let session = &app.workspace.as_ref().unwrap().session;
-        if app.playback.studio_ready(session) {
-            break;
-        }
-    }
-    let restarted = phase(&state(&mut app, &ctx, track));
-    assert!(restarted < swung, "{restarted} after {swung}");
     app.stop_mcp();
 }
 

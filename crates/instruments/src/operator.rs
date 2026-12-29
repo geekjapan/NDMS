@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, Key, Stage, Sustain, exp_map, expression_coeff, note_frequency,
-    phase_wrap, rate, steps, velocity, wheel,
+    phase_wrap, rate, steps, velocity,
 };
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
@@ -448,7 +448,7 @@ impl VoiceEngine for Operator {
             pitch,
             channel: event.channel,
         };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -464,24 +464,27 @@ impl VoiceEngine for Operator {
             } => {
                 self.note_on(key(note_id, pitch), velocity);
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
-            } => self.mod_wheel = velocity(value),
-            MidiEventKind::ControlChange {
+                ..
+            } => self.mod_wheel = value,
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.pedal.pedal(event.channel, value);
                 while let Some(key) = self.pedal.release_next() {
                     self.release_pitch(key.pitch);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.global[2] = velocity(value) - 0.5,
-            MidiEventKind::ControlChange {
+                ..
+            } => self.global[2] = value - 0.5,
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }
@@ -492,8 +495,16 @@ impl VoiceEngine for Operator {
                 self.global = [0.0; 3];
                 self.pedal = Sustain::default();
             }
-            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value),
-            MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.global[0] = value,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.global[1] = value,
             MidiEventKind::PolyPressure { pitch, value } => {
                 self.expression(pitch, ExpressionDimension::Pressure, velocity(value));
             }

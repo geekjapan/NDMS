@@ -369,7 +369,7 @@ fn f2204_invalid_pendulum_batches_and_stale_restarts_do_not_change_history() {
 }
 
 #[test]
-fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_and_an_edit() {
+fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_but_not_an_edit() {
     let chord = json!([{"startBeat":0,"lengthBeats":4,"active":true,"notes":[
         {"pitch":61,"start":0,"length":4,"velocity":0.8},
         {"pitch":65,"start":0,"length":4,"velocity":0.8}]}]);
@@ -387,18 +387,22 @@ fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_and_an_edit() {
     renderer.process(&mut [[0.; 2]; 24_000]);
 
     let mut server = McpServer::start(0).unwrap();
-    server
-        .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
-            stamp,
-            sample_rate: 48_000,
-            xruns: 0,
-            cpu_load: None,
-        }))
-        .unwrap();
-    server.set_instrument_reader(stamp, true, move |_, id| {
-        let graph_track = tracks.iter().position(|track| *track == id)?;
-        running.instrument_scope(graph_track).cloned()
-    });
+    let publish = |server: &mut McpServer, stamp| {
+        server
+            .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
+                stamp,
+                sample_rate: 48_000,
+                xruns: 0,
+                cpu_load: None,
+            }))
+            .unwrap();
+        let running = running.clone();
+        server.set_instrument_reader(stamp, true, move |_, id| {
+            let graph_track = tracks.iter().position(|track| *track == id)?;
+            running.instrument_scope(graph_track).cloned()
+        });
+    };
+    publish(&mut server, stamp);
     owner(&mut server, &mut session, |client| {
         let call = |tool: &str, track: usize, mut args: Value| {
             args["device"] = json!({"track":tracks[track],"chain":"instrument"});
@@ -415,22 +419,96 @@ fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_and_an_edit() {
             assert_eq!(twin["activeVoices"], 2, "{part}");
         }
 
-        // Nota edits the running instrument in place, then answers with GetDeviceState
-        // (DeviceInterfaceTools.cs:153), whose readings come from its live scope
-        // (InstrumentTools.cs:159-190, TwinTools.cs:64-80).
+        // Nota answers an edit with a normal read of the running device
+        // (DeviceInterfaceTools.cs:127-155), so the values below stay the ones just read.
         let edited = call("set_device_params", 0, json!({"values":{"hold":true}}));
-        for state in [edited, call("get_device_state", 0, json!({}))] {
-            assert_eq!(state["live"], true);
-            for id in ["activeVoices", "heldChord", "lastNote", "balls"] {
-                assert_eq!(state[id], pendulum[id], "{id}");
-            }
-        }
-        let edited = call(
-            "set_device_params",
-            1,
-            json!({"raw":[{"index":0,"value":0.5}]}),
-        );
-        assert_eq!(edited["activeVoices"], 2);
-        assert_eq!(call("get_device_state", 1, json!({}))["activeVoices"], 2);
+        assert_eq!(edited["live"], true);
+        assert_eq!(edited["activeVoices"], pendulum["activeVoices"]);
+        assert_eq!(edited["heldChord"], pendulum["heldChord"]);
+        assert_eq!(edited["balls"], pendulum["balls"]);
+        assert_ne!(edited["summary"], pendulum["summary"]);
+        assert_eq!(call("get_device_state", 0, json!({}))["live"], false);
     });
+
+    publish(&mut server, session.stamp());
+    owner(&mut server, &mut session, |client| {
+        let edited = result(&client.tool(
+            "set_device_params",
+            json!({"device":{"track":tracks[1],"chain":"instrument"},
+                "raw":[{"id":"voices","value":0.5}]}),
+            None,
+        ));
+        assert_eq!(edited["readouts"]["voices"], 8);
+        assert_eq!(edited["readouts"]["activeVoices"], 2);
+    });
+}
+
+#[test]
+fn f2204_physical_live_values_come_from_the_struck_bodies_at_the_output_rate() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":2},"midiClips":[
+                {"startBeat":0,"lengthBeats":4,"active":true,"notes":[
+                    {"pitch":61,"start":0,"length":4,"velocity":0.75},
+                    {"pitch":65,"start":0,"length":4,"velocity":0.75}]}]}]}))
+        .unwrap();
+    // The partials are Nota's own, read through its PhysicalSynth and ReadPhysical.
+    for (rate, audible) in [(48_000, [7, 11]), (24_000, [5, 8])] {
+        let mut session = ProjectSession::new(document.clone());
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), rate).unwrap();
+        let running = renderer.observe_instruments().unwrap().unwrap();
+        renderer.process(&mut vec![[0.; 2]; rate as usize / 2]);
+        let mut server = McpServer::start(0).unwrap();
+        server
+            .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
+                stamp,
+                sample_rate: rate,
+                xruns: 0,
+                cpu_load: None,
+            }))
+            .unwrap();
+        server.set_instrument_reader(stamp, true, move |_, _| {
+            running.instrument_scope(0).cloned()
+        });
+        owner(&mut server, &mut session, |client| {
+            let device = json!({"track":track,"chain":"instrument"});
+            let call = |tool: &str, mut args: Value| {
+                args["device"] = device.clone();
+                result(&client.tool(tool, args, None))["readouts"].clone()
+            };
+            let live = call("get_device_state", json!({}));
+            assert_eq!(live["activeVoices"], 2);
+            assert_eq!(live["lastNoteHz"], 349.23);
+            let peak = live["outputPeakDb"].as_f64().unwrap();
+            assert!((-30. ..0.).contains(&peak), "{peak}");
+            assert_eq!([&live["res1Audible"], &live["res2Audible"]], audible);
+            for (bank, first, second) in [
+                (
+                    "res1",
+                    json!({"index":0,"ratio":1.,"hz":349.2,"amp":0.81,"ringSeconds":0.849,"audible":true}),
+                    json!({"index":1,"ratio":3.984,"hz":1391.3,"amp":0.786,"ringSeconds":0.569,"audible":true}),
+                ),
+                (
+                    "res2",
+                    json!({"index":0,"ratio":1.,"hz":349.2,"amp":0.876,"ringSeconds":0.849,"audible":true}),
+                    json!({"index":1,"ratio":2.7565,"hz":962.6,"amp":0.708,"ringSeconds":0.569,"audible":true}),
+                ),
+            ] {
+                assert_eq!(live[bank].as_array().unwrap().len(), 16);
+                assert_eq!(live[bank][0], first);
+                assert_eq!(live[bank][1], second);
+            }
+            // An edit's reply pairs the new patch with the bodies still ringing, as in Nota
+            // (DeviceInterfaceTools.cs:127-155).
+            let edited = call(
+                "set_device_params",
+                json!({"raw":[{"id":"r1type","value":1}]}),
+            );
+            assert_eq!(edited["res1Type"], "Pipe");
+            assert_eq!(edited["activeVoices"], 2);
+            assert_eq!(edited["res1"], live["res1"]);
+        });
+    }
 }

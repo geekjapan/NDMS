@@ -2,7 +2,6 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use eframe::egui::{self, Context};
 use ndms_export::{ExportError, ExportFormat, ExportOptions, ExportReport};
@@ -10,13 +9,9 @@ use ndms_mcp::{
     ExportDepth, ExportFormat as RequestedFormat, ExportKind, ExportRequest, HostAction,
     HostOutcome, HostRequest, HostRequestError, McpServer, SessionActionKind,
 };
-use ndms_session::{ProjectSession, Stamp};
+use ndms_session::ProjectSession;
 
-use crate::{
-    Desktop, ExportDraft,
-    files::ExportMode,
-    playback::{Playback, RoutingEdit},
-};
+use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
 pub(crate) mod appearance;
 #[cfg(test)]
@@ -59,7 +54,6 @@ mod plugins;
 mod presets;
 mod preview;
 mod recorder;
-pub(crate) use recorder::recording_stop;
 mod samples;
 mod scene_capture;
 mod script_tools;
@@ -84,8 +78,6 @@ pub(super) struct Grants {
     session: bool,
     launch: bool,
     diagnostics: bool,
-    /// The project as last published, to classify the edits a client makes to it.
-    edit_base: Option<(Stamp, Arc<RoutingEdit>)>,
     mixer: mixer::Grants,
     allow_export: bool,
     device_actions: bool,
@@ -122,14 +114,6 @@ pub(super) struct Grants {
 }
 
 impl Grants {
-    /// The published project when a client's edit started from it.
-    pub(super) fn edit_base(&self, before: Stamp) -> Option<Arc<RoutingEdit>> {
-        self.edit_base
-            .as_ref()
-            .filter(|(base, _)| *base == before)
-            .map(|(_, edit)| Arc::clone(edit))
-    }
-
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_export_for_test(&mut self) {
         self.allow_export = true;
@@ -322,44 +306,25 @@ impl Grants {
         } else {
             None
         })?;
-        let diagnostics = self
-            .diagnostics
-            .then(|| playback.diagnostics(session))
-            .flatten();
-        server.set_engine_diagnostics(diagnostics)?;
+        server.set_engine_diagnostics(if self.diagnostics {
+            playback.diagnostics(session)
+        } else {
+            None
+        })?;
         let stamp = session.stamp();
-        if !playback.has_graph() {
-            self.edit_base = None;
-        } else if self
-            .edit_base
-            .as_ref()
-            .is_none_or(|(base, _)| *base != stamp)
-        {
-            self.edit_base = Some((stamp, Arc::new(RoutingEdit::before(session))));
-        }
-        // The callback may install a graph at any point here, so both publications share one stamp.
-        if let Some(measured) = diagnostics
-            && playback.transport_applied()
-            && let Some((_, meters)) = playback.sounding_meters(session)
-            && let Some((_, base)) = &self.edit_base
-        {
-            let base = Arc::clone(base);
-            server.set_instrument_reader(
-                measured.stamp,
-                playback.playing,
-                move |session, track| {
-                    // A control edit since then moves these voices into the next graph. Any other
-                    // edit rebuilds the instrument, so its old reading would be stale.
-                    (session.stamp() == stamp
-                        || meters.transfers_voices() && base.instrument_controls(session))
-                    .then(|| {
-                        meters
-                            .sounding_instrument(session.track_index(track)?)
-                            .cloned()
-                    })
-                    .flatten()
-                },
-            );
+        if self.diagnostics {
+            if playback.transport_applied()
+                && let Some(meters) = playback.sounding_meters(session)
+            {
+                server.set_instrument_reader(stamp, playback.playing, move |session, track| {
+                    meters.instrument_scope(session, track).cloned()
+                });
+            }
+            if let Some(meters) = playback.device_meters(session) {
+                server.set_midi_effect_reader(stamp, move |session, track, slot| {
+                    meters.midi_effect(session, track, slot).cloned()
+                });
+            }
         }
         let loading = playback
             .mosaic_progress(session)
@@ -372,13 +337,6 @@ impl Grants {
                 Some((stamp, session.track_id(index)?, files))
             });
         server.set_mosaic_loading(loading);
-        if self.diagnostics
-            && let Some(meters) = playback.device_meters(session)
-        {
-            server.set_midi_effect_reader(stamp, move |session, track, slot| {
-                meters.midi_effect(session, track, slot).cloned()
-            });
-        }
         server
             .set_consolidation_sample_rate(stamp.generation, playback.active_render_sample_rate());
         if self.controls_project.replace(stamp.generation) != Some(stamp.generation) {

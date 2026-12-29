@@ -164,17 +164,9 @@ impl Playback {
     }
 
     pub(crate) fn diagnostics(&self, session: &ProjectSession) -> Option<EngineDiagnosticsView> {
-        let session_stamp = session.stamp();
-        let measured = if self.studio_ready(session) {
-            session_stamp
-        } else {
-            // The running graph describes only its own revision while an edit is prepared.
-            let (running, _) = self.sounding_meters(session)?;
-            ndms_session::Stamp {
-                revision: running.revision,
-                ..session_stamp
-            }
-        };
+        if !self.studio_ready(session) && self.continuing_meters(session).is_none() {
+            return None;
+        }
         let output = self.output.as_ref()?;
         let cpu_load = std::thread::available_parallelism()
             .ok()
@@ -184,7 +176,7 @@ impl Playback {
                 logical_cpus: cpus.get() as u32,
             });
         Some(EngineDiagnosticsView {
-            stamp: measured,
+            stamp: session.stamp(),
             sample_rate: output.sample_rate(),
             xruns: output.xrun_count(),
             cpu_load,
@@ -260,14 +252,11 @@ impl Playback {
         Ok(reply)
     }
 
-    pub(crate) fn pending_mcp_slot_stop(&self) -> bool {
+    /// True until the audio callback acknowledges a Session request from an MCP client.
+    pub(crate) fn pending_mcp_session_request(&self) -> bool {
         self.studio_requests.values().flatten().any(|origin| {
-            let super::StudioRequest::Mcp(request) = origin else {
-                return false;
-            };
-            matches!(request.action(), HostAction::Session(action)
-                if crate::mcp_host::recording_stop(*action).is_some())
-                && !request.is_cancelled()
+            matches!(origin, super::StudioRequest::Mcp(request)
+                if matches!(request.action(), HostAction::Session(_)) && !request.is_cancelled())
         })
     }
 

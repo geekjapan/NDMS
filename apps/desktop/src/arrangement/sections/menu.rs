@@ -25,7 +25,7 @@ impl Arrangement {
         {
             let target = match hit(sections, scale, pos.x) {
                 Some((index, _)) => Target::Marker(index),
-                None => Target::Empty(song.meter.snap_beat_to_bar(scale.beat(pos.x))),
+                None => Target::Empty(song.bars.snap_beat_to_bar(scale.beat(pos.x))),
             };
             self.sections.menu = Some((stamp, target));
             self.sections.rename = None;
@@ -43,7 +43,7 @@ impl Arrangement {
                         let mut sections = sections.to_vec();
                         sections.push(Section {
                             start_beat: start,
-                            length_beats: 8. * song.meter.at_beat(start).marker.beats_per_bar(),
+                            length_beats: 8. * song.bars.at_beat(start).marker.beats_per_bar(),
                             name: String::new(),
                             automatic: true,
                         });
@@ -63,11 +63,7 @@ impl Arrangement {
             };
             let section = &sections[index];
             let free = !overlaps(sections, index);
-            let bar = song
-                .meter
-                .at_beat(section.start_beat)
-                .marker
-                .beats_per_bar();
+            let bar = song.bars.at_beat(section.start_beat).marker.beats_per_bar();
             let bars = (section.length_beats / bar).round() as usize;
             ui.strong(format!(
                 "{} · {} {}",

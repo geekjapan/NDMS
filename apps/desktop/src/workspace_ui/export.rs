@@ -57,7 +57,7 @@ impl ExportForm {
 
     pub(crate) fn new(workspace: &Workspace) -> Self {
         let transport = &workspace.session.document().manifest()["transport"];
-        let meter = workspace.song.meter.clone();
+        let meter = workspace.song.bars.clone();
         let loop_beats = transport["loopStart"]
             .as_f64()
             .zip(transport["loopEnd"].as_f64())

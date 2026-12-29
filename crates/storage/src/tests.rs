@@ -561,6 +561,32 @@ fn edits_that_lose_or_swap_nested_opaque_metadata_are_rejected() {
 }
 
 #[test]
+fn a_meter_marker_that_loses_its_unknown_fields_is_rejected() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("source.nota"),
+        json!({"transport": {"meterMarkers": [
+            {"bar":0, "numerator":4, "denominator":4},
+            {"bar":2, "numerator":3, "denominator":4, "future":{"tag":7}},
+            {"bar":5, "numerator":3, "denominator":4, "future":{"tag":8}}
+        ]}}),
+    );
+    let destination = root.path().join("copy.nota");
+    for (row, future) in [(1, json!(null)), (2, json!({"tag":7}))] {
+        let mut manifest = source.manifest().clone();
+        let marker = &mut manifest["transport"]["meterMarkers"][row];
+        marker["numerator"] = json!(5);
+        marker["future"] = future;
+        let edited = source.with_manifest(manifest).unwrap();
+        assert!(matches!(
+            save_as(&edited, &destination),
+            Err(SaveError::Metadata(path)) if path == format!("/transport/meterMarkers/{row}")
+        ));
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
 fn ambiguous_edited_device_reorder_with_opaque_metadata_is_rejected() {
     let root = tempdir().unwrap();
     let source = project(
