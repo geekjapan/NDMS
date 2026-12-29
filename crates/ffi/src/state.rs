@@ -297,6 +297,8 @@ pub(crate) struct Engine {
     insert_continuation: Option<(Renderer, EffectId, ndms_engine::InsertContinuation)>,
     rate: f64,
     position: ClockPosition,
+    /// The clock of a landed scene that the managed transport has not read yet.
+    scene_clock: Option<ndms_engine::SceneClockChange>,
     stop_anchor: ClockPosition,
     pending_seek: bool,
     rewind_at_render: bool,
@@ -368,6 +370,7 @@ impl Engine {
             insert_continuation: None,
             rate: DEFAULT_RATE,
             position: ClockPosition::default(),
+            scene_clock: None,
             stop_anchor: ClockPosition::default(),
             pending_seek: false,
             rewind_at_render: false,
@@ -2872,6 +2875,39 @@ impl Engine {
             self.automation_write.set_held_tempo(held);
         }
         result
+    }
+
+    /// Make the clock of a landed scene the project's own, without an undo step. The running
+    /// renderer already counts by the scene, so it stays (EngineSessionScenes.cpp 371-380).
+    pub(crate) fn keep_scene_clock(&mut self) -> Result<(), NotaResult> {
+        let Some(change) = self
+            .renderer
+            .as_mut()
+            .and_then(Renderer::take_scene_clock_change)
+        else {
+            return Ok(());
+        };
+        self.scene_clock = Some(change);
+        let running = self.renderer.take();
+        // A Tempo lane leads the scene's tempo.
+        let tempo = match change.bpm.filter(|_| !self.tempo_automated()) {
+            Some(bpm) => self.set_bpm(bpm),
+            None => Ok(()),
+        };
+        let meter = match change.meter {
+            Some(meter) => self.edit_live_manifest(|manifest| {
+                manifest["transport"]["timeSigNumerator"] = json!(meter.numerator);
+                manifest["transport"]["timeSigDenominator"] = json!(meter.denominator);
+                Ok(())
+            }),
+            None => Ok(()),
+        };
+        self.renderer = running;
+        tempo.and(meter)
+    }
+
+    pub(crate) fn take_scene_clock(&mut self) -> Option<ndms_engine::SceneClockChange> {
+        self.scene_clock.take()
     }
 
     // The C getters expose the last callback. The render graph and recording

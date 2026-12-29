@@ -143,7 +143,9 @@ fn ask_renders_reply_tables_and_copies_the_original_markdown_after_reopening() {
     );
     assert_eq!(
         view.output.unwrap().platform_output.commands,
-        vec![egui::OutputCommand::CopyText(reply.into())]
+        vec![egui::OutputCommand::CopyText(
+            reply.replace("https://example.org", "`https://example.org`")
+        )]
     );
 }
 

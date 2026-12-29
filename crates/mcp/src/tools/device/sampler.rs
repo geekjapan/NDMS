@@ -900,6 +900,7 @@ mod tests {
             version: 0,
             publications: Arc::clone(&catalogs),
             owner_stamp: Arc::new(Mutex::new(Some(stamp))),
+            progress: Default::default(),
             reply,
         }
         .commit_sample_load(session, asset, Some(63))

@@ -35,6 +35,7 @@ mod routing_edit;
 #[cfg(all(test, target_os = "linux"))]
 mod sample_rate_tests;
 mod scene_capture;
+mod scene_clock;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
 mod typing;
@@ -405,6 +406,8 @@ pub(crate) struct DeviceMeters {
     graph: GraphStamp,
     rate: f64,
     reader: Option<Arc<ndms_engine::InstrumentReadback>>,
+    /// The running graph whose voices this one takes over when the callback installs it.
+    outgoing: Option<Arc<ndms_engine::InstrumentReadback>>,
     effects: Arc<HashMap<ndms_engine::EffectId, ndms_engine::EffectObserver>>,
     racks: Arc<Vec<ndms_engine::RackObserver>>,
     midi_effects: Arc<HashMap<(usize, usize), ndms_engine::MidiEffectObserver>>,
@@ -439,6 +442,7 @@ impl DeviceMeters {
             graph,
             rate: renderer.sample_rate(),
             reader,
+            outgoing: None,
             effects: Arc::new(effects),
             racks: Arc::new(racks),
             midi_effects: Arc::new(midi_effects),
@@ -483,7 +487,13 @@ impl DeviceMeters {
         track: TrackId,
     ) -> Option<&ndms_instruments::InstrumentScope> {
         let (index, reader) = self.instrument_reader(session, track)?;
-        reader.instrument_scope(index)
+        let next = reader.instrument_scope(index)?;
+        // A published graph holds no voices until the callback has rendered it.
+        self.outgoing
+            .as_ref()
+            .filter(|_| !next.has_rendered())
+            .and_then(|graph| graph.instrument_scope(index))
+            .or(Some(next))
     }
 
     pub(crate) fn grain<'a>(
@@ -940,6 +950,8 @@ pub struct Playback {
     studio_requests: HashMap<SessionRequestId, Option<StudioRequest>>,
     pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
+    scene_clock: Option<scene_clock::Pending>,
+    count_in: Option<recording::SlotCountIn>,
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
@@ -3022,6 +3034,18 @@ impl Playback {
         {
             *stamp = target;
         }
+        if bindings.change == GraphChange::Routing
+            && let (Some(next), Some(old)) =
+                (&mut bindings.device_meters, self.device_meters.take())
+            && let Some(output) = &self.output
+        {
+            // The callback may never render a graph that a later edit supersedes.
+            next.outgoing = if output.snapshot().stamp == old.graph {
+                old.reader
+            } else {
+                old.outgoing
+            };
+        }
         self.hybrid_observer = bindings.hybrid_observer;
         self.track_peaks = bindings.track_peaks;
         self.mixer_reader = bindings.mixer_reader;
@@ -3509,6 +3533,9 @@ impl Playback {
         if update_transport_snapshot(&mut self.snapshot, snapshot) {
             self.transport_epoch = self.transport_epoch.wrapping_add(1);
         }
+        if let Some(clock) = output.control().take_scene_clock() {
+            scene_clock::Pending::add(&mut self.scene_clock, clock, session);
+        }
         if self
             .routing_release
             .as_ref()
@@ -3870,7 +3897,9 @@ impl Playback {
 
     pub(crate) fn device_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
         if self.studio_ready(session) && !self.output.as_ref()?.status().needs_reconnect {
-            self.device_meters.clone()
+            let mut meters = self.device_meters.clone()?;
+            meters.outgoing = None;
+            Some(meters)
         } else {
             None
         }
@@ -3888,14 +3917,18 @@ impl Playback {
     /// over at the swap. A replaced graph starts its instruments afresh, so it has none.
     pub(crate) fn continuing_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
         let target = stamp(session);
+        let output = self.output.as_ref()?;
         let mut meters = self.device_meters.clone()?;
+        if output.snapshot().stamp == meters.graph {
+            meters.outgoing = None;
+        }
         (self.graph_target == Some(target)
             && meters.graph.generation == target.generation
             && !matches!(
                 self.unpublished_non_routing_edit,
                 Some(GraphChange::Replace | GraphChange::Tempo)
             )
-            && !self.output.as_ref()?.status().needs_reconnect)
+            && !output.status().needs_reconnect)
             .then(|| {
                 meters.graph = target;
                 meters

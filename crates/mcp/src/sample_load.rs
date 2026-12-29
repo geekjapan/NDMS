@@ -744,6 +744,7 @@ fn master_chamber_host_request_requires_current_approval_and_backing() {
                 version,
                 publications: catalogs.clone(),
                 owner_stamp: Arc::new(Mutex::new(Some(stamp))),
+                progress: Default::default(),
                 reply,
             },
             result,

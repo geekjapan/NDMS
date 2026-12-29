@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import tomllib
 from urllib.parse import urlsplit
 
@@ -14,6 +15,16 @@ from native import text
 PACKAGES = ("ndms-cli", "ndms-desktop", "ndms-plugin-host", "ndms-script-host")
 DESKTOP_FONTS = ("Geist-Regular.ttf", "Geist-Medium.ttf", "GeistMono-Regular.ttf", "GeistMono-SemiBold.ttf")
 SIGNALSMITH_NOTICES = ("README.md", "signalsmith-linear/LICENSE.txt", "signalsmith-stretch/LICENSE.txt")
+RUST_LIBRARY = "packaging/rust-library"
+# The desktop embeds this file, so Help and the packaged notices come from one collection.
+REGISTER = "packaging/third-party-notices.json"
+BUNDLED = (
+    ("Geist and Geist Mono", "OFL-1.1", ("notices/geist/OFL.txt",)),
+    ("Production skills", "CC-BY-4.0", ("notices/skills/NOTICE.md", "notices/skills/CC-BY-4.0.txt")),
+    ("Rust standard library", "MIT OR Apache-2.0", ("notices/rust-library/NOTICE.txt",)),
+    ("Signalsmith Linear", "MIT", ("notices/signalsmith/signalsmith-linear/LICENSE.txt",)),
+    ("Signalsmith Stretch", "MIT", ("notices/signalsmith/signalsmith-stretch/LICENSE.txt",)),
+)
 NOTICE_NAME = re.compile(
     r"(?:^|[-_.])(?:licen[cs]es?|copying|notices?|authors|copyright|ofl|ufl|unlicense)(?:$|[-_.])", re.I
 )
@@ -59,7 +70,7 @@ def source(repo):
     }
 
 
-def collect_notices(repo, resources, *, include_desktop_fonts=True):
+def collect_notices(repo, resources, *, include_desktop_fonts=True, include_rust_library=True):
     def stage(source, directory, names):
         target = resources / "notices" / directory
         target.mkdir(parents=True, exist_ok=True)
@@ -80,7 +91,67 @@ def collect_notices(repo, resources, *, include_desktop_fonts=True):
             f"apps/desktop/fonts/{name}": sha256(repo / "apps/desktop/fonts" / name)
             for name in DESKTOP_FONTS
         }
+    if include_rust_library:
+        notices["rust_library_notices"] = stage(RUST_LIBRARY, "rust-library", ("NOTICE.txt",))
     return notices
+
+
+def register_rows(resources, dependencies, bundled, texts):
+    """Rows shown in Help for one target. Notice texts are stored once, by checksum."""
+    def notice(name):
+        text = "\n".join((resources / name).read_text(encoding="utf-8", errors="replace").splitlines()).strip()
+        key = hashlib.sha256(text.encode()).hexdigest()[:16]
+        if texts.setdefault(key, text) != text:
+            raise ValueError(f"Notice checksum prefix collision: {name}")
+        return [Path(name).name, key]
+
+    listed = {name for _, _, names in BUNDLED for name in names} | {"notices/signalsmith/README.md"}
+    staged = {name for key, names in bundled.items() if key.endswith("_notices") for name in names}
+    if staged - listed:
+        raise ValueError(f"Bundled notices missing from the register: {sorted(staged - listed)}")
+    rows = [{"name": name, "license": license, "notices": [notice(n) for n in names]}
+            for name, license, names in BUNDLED if set(names) <= staged]
+    for package in dependencies:
+        rows.append({
+            "name": package["name"], "version": package["version"], "license": package["license"],
+            "url": package["repository"], "notices": [notice(n) for n in package["notices"]],
+        })
+    return rows
+
+
+def build_register(repo, targets):
+    texts, rows = {}, {}
+    for target in targets:
+        with tempfile.TemporaryDirectory(prefix="ndms-register-") as scratch:
+            resources = Path(scratch)
+            found = register_rows(resources, collect(repo, target, resources), collect_notices(repo, resources), texts)
+        for row in found:
+            key = json.dumps(row, sort_keys=True)
+            rows.setdefault(key, {**row, "targets": []})["targets"].append(target)
+    components = sorted(rows.values(), key=lambda row: ("version" in row, row["name"].lower(), row.get("version", "")))
+    used = {(row["name"], row.get("version")) for row in components}
+    lock = tomllib.loads((repo / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+    return {
+        "generated_by": "python3 tools/package/inventory.py --register",
+        "components": components,
+        # Locked crates that no release target links or builds with, such as test tools.
+        "not_distributed": sorted(f"{p['name']} {p['version']}" for p in lock
+                                  if p.get("source") and (p["name"], p["version"]) not in used),
+        "texts": dict(sorted(texts.items())),
+    }
+
+
+def check_register(repo, target, resources, dependencies, bundled):
+    """Refuse a package whose Help window would list other notices than its notices.json."""
+    register = json.loads((repo / REGISTER).read_bytes())
+    texts = {}
+    expected = register_rows(resources, dependencies, bundled, texts)
+    shown = [row for row in register["components"] if target in row["targets"]]
+    plain = [{key: value for key, value in row.items() if key != "targets"} for row in shown]
+    order = lambda row: json.dumps(row, sort_keys=True)
+    if sorted(plain, key=order) != sorted(expected, key=order) or any(
+            register["texts"].get(key) != text for key, text in texts.items()):
+        raise ValueError(f"{REGISTER} is out of date. Run {register['generated_by']}")
 
 
 def collect(repo, triple, resources, *, font_sources=None, inferred_rust_sources=None, cargo_config=None):
@@ -292,11 +363,20 @@ def dependency_files(package, resources, *, inferred_rust_sources=None):
 if __name__ == "__main__":
     import argparse
 
+    from package import TARGETS
+
     parser = argparse.ArgumentParser(description="Collect notices for a local package build")
-    parser.add_argument("target")
-    parser.add_argument("resources", type=Path)
+    parser.add_argument("--register", action="store_true", help=f"rewrite {REGISTER} for every release target")
+    parser.add_argument("target", nargs="?", choices=TARGETS)
+    parser.add_argument("resources", nargs="?", type=Path)
     args = parser.parse_args()
+    if args.register == bool(args.target) or bool(args.target) != bool(args.resources):
+        parser.error("give a target and a resources folder, or --register alone")
     repo = Path(__file__).resolve().parents[2]
+    if args.register:
+        document = json.dumps(build_register(repo, TARGETS), ensure_ascii=False, indent=1) + "\n"
+        (repo / REGISTER).write_text(document, encoding="utf-8")
+        raise SystemExit
     manifest = {
         "target": args.target,
         "cargo_lock_sha256": sha256(repo / "Cargo.lock"),
