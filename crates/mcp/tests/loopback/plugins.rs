@@ -927,6 +927,53 @@ fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins()
     });
 }
 
+/// Nota's `DeviceTools` edits every Master insert by index, hosted ones included.
+#[test]
+fn f1659_master_plugins_can_be_moved_bypassed_and_removed_by_index() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[],
+            "master":{"devices":[
+                {"builtinKind":0},
+                {"builtinKind":-1,"pluginId":EFFECT,"name":"Fixture FX","bypassed":true},
+            ]},
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let before = session.document().manifest().clone();
+    let hosted = session.master_audio_device_id(1).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        for (tool, args) in [
+            (
+                "move_device",
+                json!({"trackId":0,"fromIndex":1,"toIndex":0}),
+            ),
+            (
+                "set_device_bypass",
+                json!({"trackId":0,"deviceIndex":0,"bypassed":false}),
+            ),
+        ] {
+            assert!(result(&client.tool(tool, args, None)).is_null());
+        }
+    });
+    assert_eq!(session.master_audio_device_id(0), Some(hosted));
+    let row = &session.document().manifest()["master"]["devices"][0];
+    assert_eq!(
+        (&row["pluginId"], &row["bypassed"]),
+        (&json!(EFFECT), &json!(false))
+    );
+    owner(&mut server, &mut session, |client| {
+        let args = json!({"trackId":0,"deviceIndex":0});
+        assert!(result(&client.tool("remove_device", args, None)).is_null());
+    });
+    assert_eq!(session.master_audio_device_id(1), None);
+    for _ in 0..3 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest(), &before);
+}
+
 #[test]
 fn f2252_imported_effect_name_requires_a_matching_shared_catalog() {
     let mut server =
