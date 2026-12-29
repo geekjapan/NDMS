@@ -437,7 +437,7 @@ impl Macros {
                         position = level.values[0];
                         self.curve(ui, index, position, edit);
                     }
-                    if let Some(name) = edit_name(ui, "Macro name", name, edit.stamp) {
+                    if let Some(name) = edit_name(ui, "Macro name", name, edit.stamp, false) {
                         edit.apply(RackEdit::SetMacro {
                             index,
                             value: None,
