@@ -165,10 +165,10 @@ impl Desktop {
                         .select_placed(std::iter::once((track, 0, id)), true);
                 }
                 self.status(match kind {
-                    ClipAnalysis::DrumMidi(DrumMidiMode::Drums) => {
+                    ClipAnalysis::DrumMidi(DrumMidiMode::Drums | DrumMidiMode::PlaybackDrums) => {
                         format!("Converted {notes} hits to a new Drum Rack track.")
                     }
-                    ClipAnalysis::DrumMidi(DrumMidiMode::Slice) => {
+                    ClipAnalysis::DrumMidi(DrumMidiMode::Slice | DrumMidiMode::PlaybackSlice) => {
                         format!("Created a Drum Rack track with {notes} slices.")
                     }
                     _ => format!("Converted {notes} notes to a new MIDI track."),

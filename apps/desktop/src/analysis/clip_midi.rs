@@ -160,13 +160,34 @@ impl MidiInput {
         })
     }
 
-    pub(super) fn audio(&mut self, job: &mut Job<'_>) -> Result<Audio, AnalysisError> {
+    fn audio(&mut self, job: &mut Job<'_>) -> Result<Audio, AnalysisError> {
         let mut audio = read_clip_frames(&mut self.reader, self.frames.clone(), job)
             .map_err(ClipError::analysis)?;
         if self.reverse {
             audio.frames.reverse();
         }
         Ok(audio)
+    }
+
+    pub(super) fn mono(&mut self, job: &mut Job<'_>) -> Result<(Vec<f32>, usize), AnalysisError> {
+        let mut mono = Vec::new();
+        mono.try_reserve_exact(self.frames.len())
+            .map_err(|_| AnalysisError::TooLarge)?;
+        for start in self.frames.clone().step_by(32_768) {
+            let end = (start + 32_768).min(self.frames.end);
+            let audio =
+                read_clip_frames(&mut self.reader, start..end, job).map_err(ClipError::analysis)?;
+            mono.extend(
+                audio
+                    .frames
+                    .into_iter()
+                    .map(|[left, right]| left * 0.5 + right * 0.5),
+            );
+        }
+        if self.reverse {
+            mono.reverse();
+        }
+        Ok((mono, self.reader.sample_rate() as usize))
     }
 
     pub(super) fn beat_at(&self, seconds: f64) -> f64 {

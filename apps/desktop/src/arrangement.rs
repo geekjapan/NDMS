@@ -3125,6 +3125,7 @@ impl Arrangement {
                     }
                 });
                 ui.menu_button("Estimate MIDI (local DSP)", |ui| {
+                    ui.label("Playback timing · Up to 30 seconds");
                     ui.label("Lower accuracy · No model required");
                     action(
                         ui,
@@ -3135,6 +3136,17 @@ impl Arrangement {
                         ui,
                         "Estimate harmony (spectral)",
                         ClipAnalysis::LocalMidi(MidiMode::Harmony),
+                    );
+                    ui.separator();
+                    action(
+                        ui,
+                        "Drums at playback timing",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::PlaybackDrums),
+                    );
+                    action(
+                        ui,
+                        "Slice at playback timing",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::PlaybackSlice),
                     );
                 });
             }

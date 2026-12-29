@@ -130,7 +130,12 @@ fn f0840_drum_conversion_classifies_and_reopens_a_playable_strongest_hit_kit() {
     let original = session.document().manifest().clone();
     let source_path = scratch.path().join("input.wav");
     let original_audio = fs::read(&source_path).unwrap();
-    let edit = convert(&session, DrumMidiMode::Drums, &Cancellation::default()).unwrap();
+    let edit = convert(
+        &session,
+        DrumMidiMode::PlaybackDrums,
+        &Cancellation::default(),
+    )
+    .unwrap();
     let AudioAnalysisReceipt::Midi { track, notes } = edit.receipt() else {
         panic!("expected a MIDI clip");
     };
@@ -203,7 +208,12 @@ fn f0840_drum_conversion_classifies_and_reopens_a_playable_strongest_hit_kit() {
 #[test]
 fn f0840_slice_grid_uses_the_trimmed_range_and_live_tempo() {
     let (scratch, mut session) = fixture(|frame| 0.20 + frame as f32 / 80_000.0);
-    let edit = convert(&session, DrumMidiMode::Slice, &Cancellation::default()).unwrap();
+    let edit = convert(
+        &session,
+        DrumMidiMode::PlaybackSlice,
+        &Cancellation::default(),
+    )
+    .unwrap();
     edit.commit(&mut session).unwrap();
     let output = &session.document().manifest()["tracks"][1]["midiClips"][0];
     assert_eq!(output["startBeat"], 2.0);
@@ -260,10 +270,14 @@ fn f0840_slice_grid_follows_the_reversed_warp_play_window() {
         {"src": 12000, "beat": 2},
     ]);
     let mut session = ProjectSession::new(original.document().with_manifest(manifest).unwrap());
-    convert(&session, DrumMidiMode::Slice, &Cancellation::default())
-        .unwrap()
-        .commit(&mut session)
-        .unwrap();
+    convert(
+        &session,
+        DrumMidiMode::PlaybackSlice,
+        &Cancellation::default(),
+    )
+    .unwrap()
+    .commit(&mut session)
+    .unwrap();
     let document = session.document();
     let output = &document.manifest()["tracks"][1]["midiClips"][0];
     assert_eq!(output["startBeat"], 2.0);
@@ -669,5 +683,76 @@ fn f0840_pinned_pitch_menu_converts_a_long_trimmed_chord_and_reopens_the_volt_tr
         let reopened = ProjectDocument::open(&destination).unwrap();
         assert_eq!(reopened.manifest()["tracks"][1], after["tracks"][1]);
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn f0840_convert_uses_the_forward_source_span_and_linear_display_beats_for_long_drums() {
+    let (_scratch, seed) = clip_fixture(32 * RATE as usize, |frame| {
+        if frame >= 31 * RATE as usize {
+            percussion(frame - 31 * RATE as usize)
+        } else {
+            0.
+        }
+    });
+    let mut manifest = seed.document().manifest().clone();
+    let clip = &mut manifest["tracks"][0]["audioClips"][0];
+    clip["reversed"] = json!(true);
+    clip["warpEnabled"] = json!(1);
+    clip["warpBeats"] = json!(16.);
+    let seed = ProjectSession::new(seed.document().with_manifest(manifest).unwrap());
+    for (label, count) in [("Convert Drums", 4), ("Slice to New MIDI Track", 5)] {
+        let workspace = from_menu(&seed, None, "Convert ⏵", label);
+        let document = workspace.session.document();
+        let clip = &document.manifest()["tracks"][1]["midiClips"][0];
+        assert_eq!(clip["lengthBeats"], 16.);
+        let notes = clip["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), count);
+        for (n, at) in notes[count - 4..]
+            .iter()
+            .zip([31.185, 31.385, 31.585, 31.785])
+        {
+            assert!((n["start"].as_f64().unwrap() - at / 2.).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn f0840_convert_grid_spans_the_displayed_length_and_local_drums_follow_tempo() {
+    let (_scratch, seed) = fixture(|frame| 0.2 + frame as f32 / 80_000.);
+    for (menu, action, second) in [
+        ("Convert ⏵", "Slice to New MIDI Track", 1.5 / 16.),
+        (
+            "Estimate MIDI (local DSP) ⏵",
+            "Slice at playback timing",
+            1. / 16.,
+        ),
+    ] {
+        let workspace = from_menu(&seed, None, menu, action);
+        let doc = workspace.session.document();
+        let notes = doc.manifest()["tracks"][1]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(notes.len(), 16);
+        assert_eq!(notes[1]["start"], second);
+        assert_eq!(notes[15]["pitch"], 51);
+        assert_eq!(rack(doc).chains.len(), 16);
+    }
+    let (_scratch, seed) = fixture(percussion);
+    for (menu, action, first) in [
+        ("Convert ⏵", "Convert Drums", 0.185 * 1.5),
+        (
+            "Estimate MIDI (local DSP) ⏵",
+            "Drums at playback timing",
+            0.185,
+        ),
+    ] {
+        let workspace = from_menu(&seed, None, menu, action);
+        let doc = workspace.session.document();
+        let notes = doc.manifest()["tracks"][1]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert!((notes[0]["start"].as_f64().unwrap() - first).abs() < 1e-9);
+        assert_eq!(rack(doc).chains.len(), 3);
     }
 }
