@@ -83,13 +83,9 @@ impl PressedKeys {
         }
     }
 
-    pub(super) fn release_revision(&self, event: MidiEvent) -> Option<u64> {
+    pub(super) fn owner_revision(&self, event: MidiEvent) -> Option<u64> {
         let (MidiEventKind::NoteOff { note_id, pitch, .. }
-        | MidiEventKind::NoteOn {
-            note_id,
-            pitch,
-            velocity: 0.0,
-        }) = event.kind
+        | MidiEventKind::NoteOn { note_id, pitch, .. }) = event.kind
         else {
             return None;
         };

@@ -24,6 +24,7 @@ pub struct LiveMidiEvent {
     addressed_controller: bool,
     replayed: bool,
     carried_release: bool,
+    retrigger: bool,
     excluded_rack_chains: u128,
 }
 
@@ -35,6 +36,7 @@ impl LiveMidiEvent {
             addressed_controller: false,
             replayed: false,
             carried_release: false,
+            retrigger: false,
             excluded_rack_chains: 0,
         }
     }
@@ -135,6 +137,7 @@ impl LiveMidiEvent {
             addressed_controller: true,
             replayed: false,
             carried_release: false,
+            retrigger: false,
             excluded_rack_chains: 0,
         }
     }
@@ -582,10 +585,22 @@ impl LiveMidi {
             .iter()
             .filter(|batch_item| batch_item.event.track == track)
         {
-            if input.len() == input.capacity() {
+            if input.capacity() - input.len() < 1 + usize::from(event.retrigger) {
                 return false;
             }
             let mut delivered = event.event;
+            if event.retrigger
+                && let MidiEventKind::NoteOn { note_id, pitch, .. } = delivered.kind
+            {
+                input.push(MidiEvent {
+                    kind: MidiEventKind::NoteOff {
+                        note_id,
+                        pitch,
+                        velocity: 0,
+                    },
+                    ..delivered
+                });
+            }
             if event.addressed_controller
                 && let MidiEventKind::ControlChange {
                     controller: controller @ (64 | 66),
@@ -693,11 +708,11 @@ impl crate::instrument::MidiRender {
         self.live.preview = preview;
         // A tap at offset zero needs one whole callback of attack. Keep everything
         // after its release in FIFO order, even if modulation splits the callback.
-        let pending = &self.live.pending;
-        self.live.block_len = pending.len();
+        self.live.block_len = self.live.pending.len();
         let mut presses = 0_u128;
         let mut releases = 0_u128;
-        for (index, item) in pending.iter().enumerate() {
+        for index in 0..self.live.pending.len() {
+            let item = self.live.pending[index];
             let (MidiEventKind::NoteOn { pitch, .. } | MidiEventKind::NoteOff { pitch, .. }) =
                 item.event.kind
             else {
@@ -707,7 +722,7 @@ impl crate::instrument::MidiRender {
                 continue;
             }
             let bit = 1u128 << pitch;
-            let earlier = &pending[..index];
+            let earlier = &self.live.pending[..index];
             // Both an immediate release and another attack would obscure
             // this press. Replays are graph state, not new performances.
             let pressed = presses & bit != 0 && earlier.iter().any(|press| {
@@ -729,17 +744,35 @@ impl crate::instrument::MidiRender {
                             | MidiEventKind::NoteOn { pitch: held, .. } if held == pitch)
                 })
             };
-            if !collision {
+            // Close an earlier owner before reusing its ID, including on routed
+            // tracks. A fresh off/on pair already contains this release.
+            let track = item.event.track;
+            let retrigger = !collision
+                && !item.is_key_release()
+                && self.live.pressed[track]
+                    .owner_revision(item.event)
+                    .is_some()
+                && !earlier.iter().any(|e| {
+                    e.event.track == track
+                        && (e.event.kind == MidiEventKind::AllNotesOff
+                            || (e.is_key_release()
+                                && item.same_note(e.event)
+                                && matches!(e.event.kind, MidiEventKind::NoteOff { pitch: held, .. }
+                                    | MidiEventKind::NoteOn { pitch: held, .. } if held == pitch)))
+                });
+            if !collision && !retrigger {
                 continue;
             }
             let preserves_edges = |track| {
                 matches!(tracks.get(track), Some(TrackSource::Instrument(source))
                     if source.instrument.preserve_live_midi_edges())
             };
-            if !preserves_edges(item.event.track) && !self.feeds(item.event.track, preserves_edges)
-            {
-                self.live.block_len = index;
-                break;
+            if !preserves_edges(track) && !self.feeds(track, preserves_edges) {
+                if collision {
+                    self.live.block_len = index;
+                    break;
+                }
+                self.live.pending[index].retrigger = true;
             }
         }
     }
@@ -859,7 +892,7 @@ impl Renderer {
             matches!(press.event.kind, MidiEventKind::NoteOn { pitch: held, velocity, .. } if velocity > 0.0 && held == pitch)
                 && press.same_note(item.event)
         }).map(|press| press.revision).or_else(|| {
-            live.pressed.get(item.event.track)?.release_revision(item.event)
+            live.pressed.get(item.event.track)?.owner_revision(item.event)
         })?;
         Some(origin <= revision)
     }

@@ -2498,7 +2498,7 @@ impl AudioEndpoint {
             self.midi_preview.sync(
                 render_stamp,
                 &mut graph.renderer,
-                live_count == 0 && !self.count_in.is_active(),
+                !self.count_in.is_active(),
             );
         }
 

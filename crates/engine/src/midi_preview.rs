@@ -261,12 +261,11 @@ impl Renderer {
                     return false;
                 };
                 if !midi.can_swap_preview(prepared)
-                    || prepared.preview && midi.live.has_pressed_keys()
+                    || !midi.swap_preview(prepared, self.position, self.tempo.sample_phase())
                 {
                     return false;
                 }
 
-                midi.swap_preview(prepared, self.position, self.tempo.sample_phase());
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
             }

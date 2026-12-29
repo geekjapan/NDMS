@@ -446,7 +446,8 @@ pub(crate) fn input_capacity(
         .max(PLAYER_EVENTS)
         // The first block after attaching can also carry the loading MIDI snapshot.
         .checked_add(
-            LIVE_MIDI_CAPACITY
+            // A live retrigger can also close its previous voice.
+            2 * LIVE_MIDI_CAPACITY
                 + MAX_LOADING_REPLAY_EVENTS
                 + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK),
         )
@@ -565,10 +566,13 @@ impl MidiRender {
         prepared: &mut crate::midi_preview::MidiSchedule,
         frame: u64,
         phase: f64,
-    ) {
+    ) -> bool {
         use std::mem::swap;
         let keep_voices =
             self.reconcile_arrangement(&mut prepared.timeline, &mut prepared.player, frame, phase);
+        if !keep_voices && prepared.preview && self.live.has_pressed_keys() {
+            return false;
+        }
         if !keep_voices && self.preview_releases.is_empty() {
             self.timeline.release_events(|event| {
                 self.preview_releases.push(event);
@@ -585,7 +589,7 @@ impl MidiRender {
                     self.player.wrap_session_with_phase(frame, phase);
                 }
             }
-            return;
+            return true;
         }
         self.live.reset(false);
         if let Some(routes) = &mut self.routes {
@@ -596,6 +600,7 @@ impl MidiRender {
         self.mode = Schedule::Chase;
         self.dispatched_stops = false;
         self.seam = Seam::None;
+        true
     }
 
     pub(crate) fn start_session_only(&mut self, frame: u64) {
