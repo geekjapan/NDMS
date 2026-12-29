@@ -828,6 +828,58 @@ fn operator_curves_reach_held_notes_in_song_and_rack_exports() {
 }
 
 #[test]
+fn rack_exports_include_the_full_pitch_shifted_mosaic_release_sample() {
+    let folder = tempfile::tempdir().unwrap();
+    ndms_media::Audio {
+        sample_rate: RATE,
+        frames: (0..16384)
+            .map(|i| [(i % 63 - 31) as f32 / 128.; 2])
+            .collect(),
+    }
+    .write_pcm16(&folder.path().join("tone.wav"))
+    .unwrap();
+    let state = ndms_instruments::with_mosaic_program(
+        None,
+        "mosaic 1\nfile tone.wav\nzone f=0 root=60 klo=60 khi=60 lm=1\nzone f=0 root=60 klo=60 khi=60 trig=1\n",
+    )
+    .unwrap();
+    for (rack_kind, kind) in [(RackKind::Instrument, 3), (RackKind::Drum, 4)] {
+        let mut rack = RackState::empty(rack_kind);
+        rack.chains.push(Chain {
+            trigger: 60,
+            instrument: Child {
+                kind: 17,
+                payload: Payload::Bytes(state.clone()),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let bytes = rack.encode().unwrap();
+        let make = |track: &Value| {
+            let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+            Renderer::prepare(&doc, RATE).unwrap()
+        };
+        let mut track = instrument(kind, "rack.bin", json!([note(60, 127, 0, 5700)]));
+        let plain_end = make(&track).duration_frames();
+        track["automation"] = json!([{
+            "target":3, "chain":0, "slot":-1, "deviceIndex":-1, "pluginParamId":"transpose",
+            "points":[{"beat":0, "value":0.5}, {"beat":0.125, "value":0.0}]
+        }]);
+        let mut renderer = make(&track);
+        let end = renderer.duration_frames() as usize;
+        let audio = renderer.render(end, 97).unwrap();
+        assert!(
+            audio.frames[plain_end as usize..]
+                .iter()
+                .any(|x| x[0].abs() > 0.001)
+        );
+        assert_eq!(audio.frames.last(), Some(&[0.0; 2]));
+        track["automation"][0]["suppressRead"] = json!(true);
+        assert_eq!(make(&track).duration_frames(), plain_end);
+    }
+}
+
+#[test]
 fn automated_operator_release_is_audible_past_the_preset_tail() {
     let folder = tempfile::tempdir().unwrap();
     let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
