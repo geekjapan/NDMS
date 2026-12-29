@@ -85,6 +85,11 @@ pub(super) struct Grants {
 }
 
 impl Grants {
+    #[cfg(test)]
+    pub(crate) fn allow_script_export_for_test(&mut self) {
+        self.allow_export = true;
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,

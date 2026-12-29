@@ -2014,6 +2014,18 @@ impl Desktop {
         {
             return Ok(false);
         }
+        if request.is_some() && self.scripts.exporting() {
+            self.scripts.poll_host(&workspace.session, ctx);
+            if !self.scripts.exporting()
+                || self.parameter_recording_pending()
+                || self.tempo_recording.write_armed()
+            {
+                return Ok(false);
+            }
+            if self.playback.playing {
+                self.playback.stop();
+            }
+        }
         let document = workspace
             .session
             .playback_document()
@@ -2108,6 +2120,9 @@ impl Desktop {
     fn tick_mcp(&mut self, ctx: &Context) {
         if self.pending_project_save.is_some() {
             return;
+        }
+        if let Some(workspace) = &self.workspace {
+            self.scripts.poll_host(&workspace.session, ctx);
         }
         if let Err(error) = self.sync_mcp_grants() {
             self.stop_mcp();

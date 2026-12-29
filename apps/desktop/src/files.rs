@@ -166,6 +166,10 @@ pub fn choose_stems_destination(
     if !valid_folder_name(name) {
         return None;
     }
+    #[cfg(test)]
+    if let Some(path) = TEST_DESTINATION.with_borrow_mut(Option::take) {
+        return Some(path);
+    }
     let mut dialog = crate::chooser::FileDialog::new()
         .set_title(language.text("Choose a parent folder for the stems"));
     if let Some(parent) = parent {

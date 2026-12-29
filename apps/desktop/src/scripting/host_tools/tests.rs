@@ -142,3 +142,188 @@ fn f2315_virtual_ports_require_permission_review_and_drain_only_on_confirmation(
     dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
     assert_eq!(result(&app), "");
 }
+
+fn audio_project(source: &[u8]) -> (tempfile::TempDir, Context, Desktop) {
+    let (root, _, project) = super::super::tests::fixture(source);
+    let bundle = project.document().root();
+    let mut frames = vec![[0.0; 2]; 12_000];
+    frames[257] = [0.25, -0.5];
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav(&bundle.join("pulse.wav"))
+    .unwrap();
+    let mut manifest = project.document().manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":0,"name":"Pulse","volume":1.0,"audioClips":[{"sample":"pulse.wav","startBeat":0.25,"active":true}]},
+        {"type":0,"name":"Silent","volume":1.0}
+    ]);
+    manifest["transport"] = json!({"bpm":120});
+    std::fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let app = setup(&ctx, ProjectDocument::open(bundle).unwrap());
+    (root, ctx, app)
+}
+
+fn host_button(app: &mut Desktop, ctx: &Context, label: &str) {
+    use egui::accesskit::{ActionRequest, NodeId, Role};
+    let mut frame = |click: Option<NodeId>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                events: click
+                    .map(|target| {
+                        egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: egui::accesskit::Action::Click,
+                            target,
+                            data: None,
+                        })
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            |ctx| app.mcp_reviews(ctx),
+        )
+    };
+    frame(None);
+    let nodes = frame(None).platform_output.accesskit_update.unwrap().nodes;
+    let target = nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+        .unwrap_or_else(|| panic!("Missing host button {label}"))
+        .0;
+    frame(Some(target));
+}
+
+fn submit(app: &mut Desktop, ctx: &Context, args: Value) {
+    let id = run(app, ctx, args).unwrap_or_else(|| {
+        panic!(
+            "Missing confirmation: {:?}",
+            app.scripts.feedback.as_ref().and_then(|r| r.as_ref().err())
+        )
+    });
+    dispatch(app, ctx, Intent::ResolveEdits { id, confirm: true });
+    assert!(
+        app.scripts.host_job.is_some(),
+        "{:?}",
+        app.scripts.feedback.as_ref().and_then(|r| r.as_ref().err())
+    );
+    assert!(app.scripts.feedback.is_none());
+}
+
+fn finish_export(app: &mut Desktop, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.export.is_some() {
+        assert!(Instant::now() < deadline);
+        app.tick_export(ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.scripts
+        .poll_host(&app.workspace.as_ref().unwrap().session, ctx);
+    assert!(app.scripts.host_job.is_none());
+}
+
+const EXPORT: &[u8] =
+    br#"tool({can:'destroy',params:{stems:yesNo(false),long:yesNo(false)},run({stems,long}){
+    const totalBeats=long ? 2048 : 0.25;
+    if(stems) return nota.export_stems({folder:'Hint',totalBeats,startBeat:0.25});
+    return nota.export_master({path:'Hint.wav',totalBeats,startBeat:0.25});
+}});"#;
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_export_uses_owner_destinations_and_only_reports_written_audio() {
+    let (root, ctx, mut app) = audio_project(EXPORT);
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.mcp.host.allow_script_export_for_test();
+    app.tick_mcp(&ctx);
+    grant(&mut app, "export_master");
+    grant(&mut app, "export_stems");
+    let mix = root.path().join("chosen.wav");
+    let stems = root.path().join("chosen-folder");
+    for (is_stems, destination) in [(false, &mix), (true, &stems)] {
+        let args = json!({"stems":is_stems});
+        submit(&mut app, &ctx, args.clone());
+        assert!(!destination.exists());
+        host_button(&mut app, &ctx, "Decline");
+        finish_export(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert!(!destination.exists());
+        submit(&mut app, &ctx, args);
+        app.playback.playing = true;
+        crate::files::TEST_DESTINATION.set(Some(destination.clone()));
+        host_button(&mut app, &ctx, "Choose destination…");
+        assert!(app.export.is_some());
+        assert!(!app.playback.playing);
+        assert!(app.scripts.feedback.is_none());
+        finish_export(&mut app, &ctx);
+        if is_stems {
+            assert_eq!(result(&app), 2);
+        } else {
+            assert_eq!(result(&app), "export-1");
+        }
+    }
+    let audio = ndms_media::Audio::read(&mix).unwrap();
+    assert_eq!(audio.frames.len(), 6000);
+    assert!(audio.frames[257][0] > 0.0 && audio.frames[257][1] < 0.0);
+    let files = std::fs::read_dir(&stems)
+        .unwrap()
+        .map(|e| ndms_media::Audio::read(&e.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|file| file.frames == audio.frames));
+    assert!(files.iter().any(|file| file.frames == vec![[0.0; 2]; 6000]));
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!(!root.path().join("Hint.wav").exists());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_export_protects_existing_data_and_cancels_active_writes() {
+    for stems in [false, true] {
+        let (root, ctx, mut app) = audio_project(EXPORT);
+        app.mcp.host.allow_script_export_for_test();
+        app.tick_mcp(&ctx);
+        grant(
+            &mut app,
+            if stems {
+                "export_stems"
+            } else {
+                "export_master"
+            },
+        );
+        let path = root.path().join("cancelled.wav");
+        submit(&mut app, &ctx, json!({"stems":stems,"long":true}));
+        crate::files::TEST_DESTINATION.set(Some(path.clone()));
+        host_button(&mut app, &ctx, "Choose destination…");
+        assert!(app.export.is_some());
+        dispatch(&mut app, &ctx, Intent::Cancel);
+        app.sync_mcp_grants().unwrap();
+        finish_export(&mut app, &ctx);
+        assert!(!path.exists());
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        let target = root.path().join("existing.wav");
+        let sentinel = if stems {
+            std::fs::create_dir(&target).unwrap();
+            target.join("keep")
+        } else {
+            target.clone()
+        };
+        std::fs::write(&sentinel, b"owner data").unwrap();
+        submit(&mut app, &ctx, json!({"stems":stems}));
+        crate::files::TEST_DESTINATION.set(Some(target));
+        host_button(&mut app, &ctx, "Choose destination…");
+        finish_export(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"owner data");
+    }
+}

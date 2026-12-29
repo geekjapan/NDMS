@@ -40,6 +40,8 @@ impl Access {
                     let label = match name {
                         "controller_inject" => "Send MIDI to a virtual test port",
                         "controller_sent" => "Read and clear virtual test port feedback",
+                        "export_master" => "Request a master export to a new file",
+                        "export_stems" => "Request a stem export to a new folder",
                         _ => continue,
                     };
                     let mut enabled = self.names.contains(&name);
@@ -60,6 +62,16 @@ impl Access {
 }
 
 pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2] {
+    if matches!(name, "export_master" | "export_stems") {
+        ui.strong(if name == "export_master" {
+            "Review a master export?"
+        } else {
+            "Review a stem export?"
+        });
+        ui.label("Choose a new destination in the next dialog. Export stops playback. The script console receives only a receipt or file count.");
+        ui.monospace(args.to_string());
+        return ["Review export", "Cancel"];
+    }
     ui.strong(format!(
         "Virtual test port · {}",
         args["portName"].as_str().unwrap_or_default()
@@ -79,10 +91,15 @@ type Reply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
 pub(super) struct Running {
     outcome: RunResult,
     reply: Reply,
+    export: bool,
     lease: Weak<()>,
 }
 
 impl ScriptPanel {
+    pub(crate) fn exporting(&self) -> bool {
+        self.host_job.as_ref().is_some_and(|job| job.export)
+    }
+
     pub(crate) fn clear_host_tools(&mut self) {
         if let Some(review) = self.review.as_mut() {
             review.host_tools = Access::default();
@@ -92,7 +109,7 @@ impl ScriptPanel {
         }
     }
 
-    pub(super) fn poll_host(&mut self, session: &ProjectSession, ctx: &Context) {
+    pub(crate) fn poll_host(&mut self, session: &ProjectSession, ctx: &Context) {
         let Some(mut job) = self.host_job.take() else {
             return;
         };
@@ -175,6 +192,7 @@ impl Desktop {
             let lease = Arc::downgrade(&review.host_tools.lease);
             self.scripts.host_job = Some(Running {
                 outcome,
+                export: matches!(request.action(), ndms_mcp::HostAction::Export(_)),
                 reply,
                 lease,
             });
