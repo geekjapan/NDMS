@@ -11,6 +11,7 @@ use ndms_session::{
 
 use super::{ChainDetails, ChildAddress, ChildDetails, RackEditor, authoring::CHILD_LIMIT};
 use crate::devices_editor::clipboard::{self, Action};
+use crate::devices_editor::transfer::HeaderDrag;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Location {
@@ -22,6 +23,7 @@ struct Location {
 
 #[derive(Clone, Copy)]
 struct Drag {
+    header: HeaderDrag,
     location: Location,
     chain: usize,
     kind: DeviceKind,
@@ -40,12 +42,7 @@ fn location(ui: &Ui, edit: &mut RackEditor<'_>) -> Location {
 }
 
 fn drag_valid(ui: &Ui) -> bool {
-    ui.input(|input| {
-        input.focused
-            && !input.key_pressed(egui::Key::Escape)
-            && !input.events.contains(&egui::Event::PointerGone)
-            && !input.events.contains(&egui::Event::WindowFocused(false))
-    })
+    ui.input(|input| !input.key_pressed(egui::Key::Escape) && !HeaderDrag::input_interrupted(input))
 }
 
 pub(super) fn dragging_here(ui: &Ui, edit: &mut RackEditor<'_>) -> bool {
@@ -53,9 +50,13 @@ pub(super) fn dragging_here(ui: &Ui, edit: &mut RackEditor<'_>) -> bool {
     egui::DragAndDrop::payload::<Drag>(ui.ctx()).is_some_and(|drag| drag.location == location)
 }
 
-fn accept(ui: &Ui, title: &Response, location: Location) -> Option<Drag> {
-    let drag = title.dnd_hover_payload::<Drag>()?;
-    (title.enabled() && drag_valid(ui) && drag.location == location).then_some(*drag)
+fn accept(ui: &Ui, title: &Response, location: Location) -> Option<(Drag, egui::Pos2, bool)> {
+    let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx())?;
+    if !title.enabled() || !drag_valid(ui) || drag.location != location {
+        return None;
+    }
+    let (pointer, release) = drag.header.pointer_in(ui, title.interact_rect)?;
+    (release.is_some() || title.contains_pointer()).then_some((*drag, pointer, release.is_some()))
 }
 
 fn count(chain: &ChainDetails, kind: DeviceKind) -> usize {
@@ -107,8 +108,12 @@ pub(super) fn header(
             if clicked || title.secondary_clicked() || title.drag_started() {
                 title.request_focus();
             }
-            if title.enabled() && drag_valid(ui) {
+            if title.drag_started_by(egui::PointerButton::Primary)
+                && title.enabled()
+                && drag_valid(ui)
+            {
                 title.dnd_set_drag_payload(Drag {
+                    header: HeaderDrag(title.id),
                     location,
                     chain: index,
                     kind: address.kind,
@@ -116,10 +121,9 @@ pub(super) fn header(
                 });
             }
 
-            if let Some(drag) = accept(ui, &title, location)
+            if let Some((drag, pointer, released)) = accept(ui, &title, location)
                 && drag.chain == index
                 && drag.kind == address.kind
-                && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
             {
                 let after = pointer.y > title.rect.center().y;
                 let gap = address.slot + usize::from(after);
@@ -134,7 +138,8 @@ pub(super) fn header(
                         },
                         egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
                     );
-                    if title.dnd_release_payload::<Drag>().is_some() {
+                    if released {
+                        egui::DragAndDrop::clear_payload(ui.ctx());
                         edit.apply_checked(
                             ui,
                             RackEdit::MoveChild {
@@ -211,7 +216,7 @@ pub(super) fn drop_on_chain(
 ) -> bool {
     let location = location(ui, edit);
     let mut moved = false;
-    if let Some(drag) = accept(ui, title, location)
+    if let Some((drag, _, released)) = accept(ui, title, location)
         && drag.chain != index
         && takes(rack_kind, index, drag.kind)
         && count(chain, drag.kind) < CHILD_LIMIT
@@ -222,7 +227,8 @@ pub(super) fn drop_on_chain(
             ui.visuals().selection.stroke,
             egui::StrokeKind::Inside,
         );
-        if title.dnd_release_payload::<Drag>().is_some() {
+        if released {
+            egui::DragAndDrop::clear_payload(ui.ctx());
             moved = edit.apply_checked(
                 ui,
                 RackEdit::MoveChildToChain {

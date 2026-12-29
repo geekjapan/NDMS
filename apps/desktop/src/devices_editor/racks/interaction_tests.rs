@@ -1828,6 +1828,25 @@ fn f0463_rack_headers_move_arp_and_audio_with_their_control_lanes() {
             .find_map(|shape| find_text_position(std::slice::from_ref(shape), from))
             .unwrap();
         let end = text_position(&frame.shapes, to) + egui::vec2(0., 4.);
+        let secondary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(start), secondary(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![secondary(end, false)],
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button(start, true),
+            ],
+            vec![egui::Event::PointerMoved(end)],
+            vec![egui::Event::PointerGone, pointer_button(end, false)],
+        ] {
+            assert!(paint(events).1.is_empty());
+        }
         for events in [
             vec![
                 egui::Event::PointerMoved(start),
@@ -1838,7 +1857,16 @@ fn f0463_rack_headers_move_arp_and_audio_with_their_control_lanes() {
         ] {
             assert!(paint(events).1.is_empty());
         }
-        let commands = paint(vec![pointer_button(end, false)]).1;
+        let mut release = vec![pointer_button(end, false)];
+        if midi {
+            // Touch-up, or another mouse move batched into the release frame.
+            release.push(if across {
+                egui::Event::PointerGone
+            } else {
+                egui::Event::PointerMoved(start)
+            });
+        }
+        let commands = paint(release).1;
         assert_eq!(commands.len(), 1, "{from} to {to}");
         session.apply(session.stamp(), &commands).unwrap();
         let after = session.document().manifest().clone();

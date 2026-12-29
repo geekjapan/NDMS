@@ -17,7 +17,7 @@ use super::{
     Card, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
     is_plugin, kind, rack_kind, stage_values, track_name,
-    transfer::{DeviceDrag, effect_transfer_commands},
+    transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
 };
 
 #[derive(Default)]
@@ -299,7 +299,7 @@ impl DeviceEditor {
         if !title.enabled()
             || self.racks.has_confirmation()
             || self.instrument_transfer.is_some()
-            || ui.input(DeviceDrag::input_interrupted)
+            || ui.input(HeaderDrag::input_interrupted)
         {
             return;
         }
@@ -330,7 +330,7 @@ impl DeviceEditor {
         if drag.stamp != stamp || drag.track != chain.track || drag.stage != card.stage {
             return;
         }
-        let Some((pointer, release)) = drag.pointer_in(ui, title.interact_rect) else {
+        let Some((pointer, release)) = drag.header.pointer_in(ui, title.interact_rect) else {
             return;
         };
         if release.is_none() && !title.contains_pointer() {
