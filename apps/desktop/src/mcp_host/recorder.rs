@@ -3,8 +3,43 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Context};
-use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction};
+use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction, SessionAction};
 use ndms_session::{ProjectSession, Stamp};
+
+pub(super) fn allows_playback(
+    recording: &crate::record::RecordingState,
+    session: &ProjectSession,
+    action: SessionAction,
+) -> bool {
+    if !recording.busy() || recording.session_capture() {
+        return true;
+    }
+    // Keep authorization, count-in, take finalization and non-Session recordings isolated.
+    let mut takes = recording.slot_indicators().peekable();
+    if takes.peek().is_none() || takes.any(|(_, _, pending)| pending) {
+        return false;
+    }
+    match action {
+        // Changing the beat-to-frame mapping would invalidate a running take.
+        SessionAction::LaunchScene { scene } => !session.document().manifest()["session"]["scenes"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["index"].as_u64().unwrap_or(0) == scene as u64
+                        && row["tempo"].as_f64().is_some_and(|bpm| bpm > 0.)
+                })
+            }),
+        SessionAction::StopSlot { track }
+        | SessionAction::LaunchSlot { track, .. }
+        | SessionAction::ReleaseSlot { track, .. }
+        | SessionAction::CancelSlot { track, .. }
+        | SessionAction::BackToArrangement { track: Some(track) } => !recording
+            .slot_indicators()
+            .any(|(armed, _, _)| armed == track),
+        SessionAction::StopAll | SessionAction::BackToArrangement { track: None } => false,
+        SessionAction::StopScene { .. } | SessionAction::CancelScene { .. } => true,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Review(Option<Pending>);
@@ -221,3 +256,12 @@ mod tests {
         assert_eq!(session.document().manifest(), &manifest);
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    )
+))]
+mod session;

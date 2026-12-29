@@ -564,7 +564,13 @@ impl Desktop {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
             }
             HostAction::Downloads(_) => self.downloads.submit_mcp(request, stamp, ctx),
-            HostAction::Session(_) => self.playback.submit_session(&workspace.session, request),
+            HostAction::Session(action) => {
+                if recorder::allows_playback(&self.recording, &workspace.session, *action) {
+                    self.playback.submit_session(&workspace.session, request);
+                } else {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                }
+            }
             HostAction::DeviceAction(_) if self.mcp.host.device_actions => self
                 .playback
                 .submit_device_action(&workspace.session, request),
