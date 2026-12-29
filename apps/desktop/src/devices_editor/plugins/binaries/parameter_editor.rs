@@ -31,6 +31,8 @@ struct Screen {
     app: Desktop,
     ctx: Context,
     plugin: PluginId,
+    stage: DeviceKind,
+    small: bool,
 }
 
 impl Screen {
@@ -53,11 +55,11 @@ impl Screen {
                     app.tick_project_save(ctx);
                     let session = &app.workspace.as_ref().unwrap().session;
                     let track = session.track_id(1).unwrap();
-                    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+                    let id = session.device_id(track, self.stage, 0).unwrap();
                     let (_, value) = session.hosted_device(track, id, self.plugin).unwrap();
                     let card = Card {
                         id,
-                        stage: DeviceKind::Audio,
+                        stage: self.stage,
                         slot: 0,
                         value,
                     };
@@ -66,7 +68,7 @@ impl Screen {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         app.device_editor
                             .plugins
-                            .show(ui, session, track, card, Some(true));
+                            .show(ui, session, track, card, Some(self.small));
                     });
                 },
             )
@@ -161,7 +163,13 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
         )
         .unwrap();
     let before = session.stamp();
-    let mut screen = Screen { app, ctx, plugin };
+    let mut screen = Screen {
+        app,
+        ctx,
+        plugin,
+        stage: DeviceKind::Audio,
+        small: true,
+    };
     screen.wait("Plug-in unavailable. Saved state is retained.");
     let binaries = &mut screen.app.device_editor.plugins.binaries;
     binaries.generation = Some(before.generation);
@@ -302,4 +310,223 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     screen.wait("Plug-in unavailable. Saved state is retained.");
     assert!(!screen.app.device_editor.has_plugin_editor());
     assert_eq!(state(&screen).as_deref(), Some(preset.as_bytes()));
+}
+
+#[test]
+fn f1706_full_card_saves_stored_bytes_only_while_the_same_binary_is_approved() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(crate::project_template::new(), &ctx);
+    let library = tempfile::tempdir().unwrap();
+    app.browser.configure(Some(library.path().into()));
+    let plugin = PluginId::Vst2(0x4e444732);
+    let stage = DeviceKind::Audio;
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(1).unwrap();
+    let bytes = vec![0, 7, 255];
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ApplyHostedPreset {
+                track,
+                index: Some(0),
+                existing: None,
+                plugin_id: plugin,
+                plugin_name: "Gain".into(),
+                preset_name: "Stored".into(),
+                bytes: bytes.clone(),
+            }],
+        )
+        .unwrap();
+    let before = session.stamp();
+    let path = library.path().join("Gain.so");
+    std::fs::write(&path, b"synthetic binary identity, never executed").unwrap();
+    let approved = (
+        PluginDescriptor {
+            id: plugin,
+            name: "Gain".into(),
+            vendor: Some("Synthetic".into()),
+            category: None,
+            version: 1,
+            instrument: false,
+        },
+        StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve(),
+    );
+    let binaries = &mut app.device_editor.plugins.binaries;
+    binaries.generation = Some(before.generation);
+    binaries.approved.insert(plugin, approved.clone());
+    let mut screen = Screen {
+        app,
+        ctx,
+        plugin,
+        stage,
+        small: false,
+    };
+    screen.wait("Preset · Stored");
+    screen.input("Save preset", None);
+    screen.wait("Save to Presets");
+    screen.app.device_editor.plugins.binaries.approved.clear();
+    screen.wait("Plug-in unavailable. Saved state is retained.");
+    assert!(screen.app.device_editor.plugins.preset.is_none());
+    assert_eq!(screen.app.browser.plugin_presets(plugin, stage).count(), 0);
+    screen
+        .app
+        .device_editor
+        .plugins
+        .binaries
+        .approved
+        .insert(plugin, approved);
+    screen.input("Save preset", None);
+    screen.input("Save to Presets", None);
+    screen.wait("Preset saved.");
+    let (name, saved) = screen
+        .app
+        .browser
+        .plugin_presets(plugin, stage)
+        .next()
+        .unwrap();
+    assert_eq!(name, "Stored");
+    assert_eq!(saved.as_bytes(), bytes);
+    screen.input("Load preset", None);
+    screen.wait("Load Stored");
+    let session = &mut screen.app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), before);
+    let device = session.device_id(track, stage, 0).unwrap();
+    let (_, value) = session.hosted_device(track, device, plugin).unwrap();
+    session
+        .apply(
+            before,
+            &[Command::SetHostedPluginState {
+                device,
+                expected_state: value["state"].as_str().map(str::to_owned),
+                bytes: vec![7, 8],
+            }],
+        )
+        .unwrap();
+    let changed = session.stamp();
+    screen.draw(vec![]);
+    assert!(screen.app.device_editor.plugins.preset.is_none());
+    assert!(!screen.app.device_editor.has_plugin_editor());
+    assert_eq!(
+        screen.app.workspace.as_ref().unwrap().session.stamp(),
+        changed
+    );
+}
+
+#[test]
+#[ignore = "requires the self-built VST3 note fixture and installed scan/host workers"]
+fn f1706_full_instrument_card_saves_and_recalls_without_enabling_processing() {
+    let path =
+        PathBuf::from(std::env::var_os("NDMS_TEST_VST3_INSTRUMENT").expect("self-built VST3"));
+    let binary = StagedBinary::stage(BinaryFormat::Vst3, &path)
+        .unwrap()
+        .approve();
+    let descriptor = ndms_plugins::scan_binary(
+        &worker("ndms-plugin-scan").unwrap(),
+        &binary,
+        WORKER_TIMEOUT,
+    )
+    .unwrap()
+    .remove(0);
+    assert!(descriptor.instrument);
+    let plugin = descriptor.id;
+    let name = descriptor.name.clone();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    let project = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39, "tracks":[{"type":0},{"type":1, "instrument":{"kind":-2}}]
+        }))
+        .unwrap();
+    app.replace(project, &ctx);
+    let library = tempfile::tempdir().unwrap();
+    app.browser.configure(Some(library.path().into()));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertHostedInstrument {
+                track,
+                plugin_id: plugin,
+            }],
+        )
+        .unwrap();
+    let before = session.stamp();
+    let binaries = &mut app.device_editor.plugins.binaries;
+    binaries.generation = Some(before.generation);
+    binaries
+        .approved
+        .insert(plugin, (descriptor, binary.clone()));
+    let mut screen = Screen {
+        app,
+        ctx,
+        plugin,
+        stage: DeviceKind::Instrument,
+        small: false,
+    };
+    screen.input("Load plug-in parameters", None);
+    screen.wait("1 parameter · 0.0 ms latency");
+    screen.wait("50 %");
+    screen.input("Linear gain", Some(0.25));
+    screen.wait("25 %");
+    screen.input("Save preset", None);
+    screen.input("Save to Presets", None);
+    screen.wait("Preset saved.");
+    screen.input("Close without saving", None);
+    screen.wait("Open editor");
+    screen.app.browser.configure(Some(library.path().into()));
+    screen.input("Load preset", None);
+    screen.input(&format!("Load {name}"), None);
+    screen.wait("Preset loaded.");
+    let session = &screen.app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp().revision, before.revision + 1);
+    let node = &session.document().manifest()["tracks"][1]["instrument"];
+    assert_eq!(node["bypassed"], true);
+    assert_eq!(node["preset"]["name"], name);
+    let state =
+        read_hosted_state(session.document(), plugin, node["state"].as_str().unwrap()).unwrap();
+    let mut host = PluginHost::open_binary(
+        &super::super::editor_worker().unwrap(),
+        plugin,
+        &binary,
+        48_000,
+        WORKER_TIMEOUT,
+    )
+    .unwrap();
+    host.restore_state(&state).unwrap();
+    let note = ndms_plugins::MidiEvent {
+        frame_offset: 7,
+        data: [0x90, 60, 127],
+        note_id: Some(42),
+    };
+    let output = host
+        .process_with_midi(&[[0.; 2]; BLOCK_FRAMES], &[], &[note])
+        .unwrap();
+    assert_eq!(output[..7], [[0.; 2]; 7]);
+    assert_eq!(output[7..], [[0.25; 2]; BLOCK_FRAMES - 7]);
+    host.close().unwrap();
+    screen.app.dispatch(Action::Undo, &screen.ctx);
+    assert!(
+        screen
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][1]["instrument"]["state"]
+            .is_null()
+    );
+    screen.app.dispatch(Action::Redo, &screen.ctx);
+    screen.input("Load plug-in parameters", None);
+    screen.wait("25 %");
+    screen.input("Close without saving", None);
+    screen.wait("Open editor");
 }
