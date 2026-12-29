@@ -57,7 +57,8 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
 
 fn evaluate(mut request: Request) -> Outcome<Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
-    if !request.arguments.is_object()
+    if request.project.host_replies.len() > crate::host_tools::MAX_REQUESTS
+        || !request.arguments.is_object()
         || request
             .project
             .shared_versions
@@ -202,9 +203,13 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     {
         return Err("a MIDI controller operation must be the only action in a run".into());
     }
-    if (state.theme_action.is_some() || state.host_request.is_some())
+    if state.answered.len() != state.project.host_replies.len() {
+        return Err("script skipped an approved host call".into());
+    }
+    let uses_host = state.host_request.is_some() || !state.answered.is_empty();
+    if (state.theme_action.is_some() || uses_host)
         && (!state.edits.is_empty()
-            || (state.theme_action.is_some() && state.host_request.is_some())
+            || (state.theme_action.is_some() && uses_host)
             || state.history.is_some()
             || state.transport_action.is_some()
             || state.midi_controller.is_some()
@@ -228,9 +233,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         return Err("a version request must be the only edit in a run".into());
     }
     let result = result?;
-    let result = if state.theme_action.is_some()
-        || (state.host_request.is_some() && state.project.host_reply.is_none())
-    {
+    let result = if state.theme_action.is_some() || state.host_request.is_some() {
         serde_json::Value::Null
     } else {
         result
@@ -244,6 +247,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         midi_controller: state.midi_controller.take(),
         theme_action: state.theme_action.take(),
         host_request: state.host_request.take(),
+        answered: std::mem::take(&mut state.answered),
         granted_edits: std::mem::take(&mut state.granted_edits),
         used_user_tools: state
             .user_tools
@@ -297,6 +301,7 @@ struct Staging {
     midi_controller: Option<crate::MidiControllerAction>,
     theme_action: Option<crate::theme::Action>,
     host_request: Option<crate::host_tools::Request>,
+    answered: Vec<crate::host_tools::Request>,
     draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
@@ -1395,14 +1400,23 @@ fn install_bridge<'js>(
                 ) {
                     return Err(state.reject(&ctx, "unapproved script host operation"));
                 }
-                let result = if let Some(receipt) = &state.project.host_reply {
+                if let Some(receipt) = state.project.host_replies.get(state.answered.len()) {
                     if receipt.request != request || !request.needs_result() {
                         return Err(
                             state.reject(&ctx, "host request differs from the approved call")
                         );
                     }
-                    ctx.json_parse(serialize(&receipt.value)?)
-                } else if request.needs_result() {
+                    let value = ctx.json_parse(serialize(&receipt.value)?)?;
+                    state.answered.push(request);
+                    return Ok(value);
+                }
+                if state.answered.len() >= crate::host_tools::MAX_REQUESTS {
+                    return Err(state.reject(&ctx, "host request limit reached"));
+                }
+                if !state.answered.is_empty() && !request.needs_result() {
+                    return Err(state.reject(&ctx, "plug-in requests must run separately"));
+                }
+                let result = if request.needs_result() {
                     let marker = pending
                         .0
                         .ok_or_else(|| state.reject(&ctx, "missing host review"))?;

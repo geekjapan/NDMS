@@ -126,6 +126,8 @@ pub(crate) struct Output {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_request: Option<crate::host_tools::Request>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<crate::host_tools::Request>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.
     #[serde(default, skip_serializing_if = "Option::is_none")]

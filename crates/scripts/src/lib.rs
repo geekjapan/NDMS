@@ -902,7 +902,7 @@ impl ScriptHost {
                     midi_controller: None,
                     theme_actions: None,
                     host_tools: Vec::new(),
-                    host_reply: None,
+                    host_replies: Vec::new(),
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -1036,6 +1036,9 @@ impl ScriptHost {
         let output = outcome.map_err(|failure| {
             failure.into_error(javascript_line_breaks(&run.request.source).count() + 1)
         })?;
+        if !output.answered.is_empty() {
+            return Err(ScriptError::Input("unexpected host replies"));
+        }
         if output.edits.len() > MAX_EDITS {
             return Err(ScriptError::Input("too many staged edits"));
         }

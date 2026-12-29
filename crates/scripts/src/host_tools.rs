@@ -7,6 +7,8 @@ use serde_json::Value;
 
 use crate::{ScriptError, ScriptRun, ToolAccess, wire::RunMode};
 
+pub(crate) const MAX_REQUESTS: usize = 16;
+
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[("controller_sent", &["portName"])];
 pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("controller_inject", &["portName", "bytes"]),
@@ -184,7 +186,7 @@ impl HostContinuation {
         };
         check()?;
         let mut input: crate::wire::Request = serde_json::from_slice(&self.input)?;
-        input.project.host_reply = Some(Receipt {
+        input.project.host_replies.push(Receipt {
             request: self.request.clone(),
             value,
         });
@@ -192,7 +194,8 @@ impl HostContinuation {
             crate::process::evaluate(&self.host.executable, &input, check)?.map_err(|failure| {
                 failure.into_error(crate::javascript_line_breaks(&input.source).count() + 1)
             })?;
-        if output.host_request.as_ref() != Some(&self.request)
+        if output.answered != [self.request.clone()]
+            || output.host_request.is_some()
             || !output.standalone()
             || output.theme_action.is_some()
             || !self.request.permitted(
@@ -233,14 +236,14 @@ mod tests {
     use serde_json::json;
 
     fn run(names: &[&str], can: &str, body: &str) -> Outcome<crate::wire::Failure> {
-        evaluate(names, can, body, None)
+        evaluate(names, can, body, Vec::new())
     }
 
     fn evaluate(
         names: &[&str],
         can: &str,
         body: &str,
-        host_reply: Option<Receipt>,
+        host_replies: Vec<Receipt>,
     ) -> Outcome<crate::wire::Failure> {
         let request = Request {
             mode: RunMode::Run,
@@ -248,7 +251,7 @@ mod tests {
             arguments: json!({}),
             project: ProjectView {
                 host_tools: names.iter().map(|name| (*name).into()).collect(),
-                host_reply,
+                host_replies,
                 ..Default::default()
             },
             new_track_ids: None,
@@ -327,17 +330,17 @@ mod tests {
                 &names,
                 "destroy",
                 code,
-                Some(Receipt {
+                vec![Receipt {
                     request: request.clone(),
                     value: json!([{"id":"alpha","outcome":"installed"}]),
-                }),
+                }],
             )
         };
         assert_eq!(finish(&call).unwrap().result, "installed");
         for invalid in [
             call.replace("alpha", "bravo"),
             call.replace("install_downloads", "remove_downloads"),
-            format!("{body}{call}"),
+            "return 42;".to_owned(),
             format!("{body}nota.set_tempo({{bpm:90}});"),
         ] {
             assert!(finish(&invalid).is_err(), "{invalid}");
@@ -351,6 +354,66 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_receipt_can_supply_arguments_to_a_second_review_but_cannot_approve_it() {
+        let names = ["controller_inject", "controller_sent"];
+        let body = "const uid=nota.controller_inject({portName:'Local',bytes:'B0 07 7F'});
+            return nota.controller_sent({portName:uid.slice(5)}).split(' ').length;";
+        let first = run(&names, "change", body).unwrap().host_request.unwrap();
+        let answers = || {
+            vec![Receipt {
+                request: first.clone(),
+                value: json!("test:Local"),
+            }]
+        };
+        let second = evaluate(&names, "change", body, answers()).unwrap();
+        assert!(second.result.is_null());
+        let pending = second.host_request.unwrap();
+        assert_eq!(pending.name, "controller_sent");
+        assert_eq!(pending.arguments, json!({"portName":"Local"}));
+        let both = || {
+            let mut receipts = answers();
+            receipts.push(Receipt {
+                request: pending.clone(),
+                value: json!("B0 07 7F"),
+            });
+            receipts
+        };
+        assert_eq!(evaluate(&names, "change", body, both()).unwrap().result, 3);
+        for changed in [
+            body.replace("uid.slice(5)", "'Other'"),
+            body.replace("const uid=", "return "),
+            body.replace("controller_inject", "controller_sent"),
+            "try { nota.controller_sent({portName:'Local'}); } catch (_) {}".into(),
+        ] {
+            assert!(
+                evaluate(&names, "change", &changed, both()).is_err(),
+                "{changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_identical_reads_consume_one_receipt_each_and_stop_at_the_limit() {
+        let names = ["controller_sent"];
+        let read = "nota.controller_sent({portName:'Local'})";
+        let body = format!("return [{read},{read}];");
+        let request = run(&names, "read", &body).unwrap().host_request.unwrap();
+        let answer = |value| Receipt {
+            request: request.clone(),
+            value,
+        };
+        let both = vec![answer(json!("01")), answer(json!(""))];
+        assert_eq!(
+            evaluate(&names, "read", &body, both).unwrap().result,
+            json!(["01", ""])
+        );
+        let all = (0..MAX_REQUESTS).map(|_| answer(json!(""))).collect();
+        let forever = format!("while(true) {{ {read}; }}");
+        assert!(matches!(evaluate(&names,"read",&forever,all),
+            Err(crate::wire::Failure::Rejected(reason)) if reason.contains("host request limit")));
     }
 
     #[test]
