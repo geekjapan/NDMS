@@ -158,12 +158,11 @@ pub(super) fn dispatch(
             {
                 continue;
             }
-            captures.push((info.id, source, channel, kind));
-            let (channel, kind) = match kind {
+            let (source, channel, kind) = match kind {
                 MidiEventKind::NoteOn { pitch, .. }
                 | MidiEventKind::NoteOff { pitch, .. }
                 | MidiEventKind::Expression { pitch, .. } => {
-                    let Some(wire) = crate::live_midi::route_input_note(
+                    let Some((voice, kind)) = crate::live_midi::route_input_note(
                         &mut keys,
                         (info.id, channel, pitch, source),
                         port,
@@ -172,10 +171,11 @@ pub(super) fn dispatch(
                     ) else {
                         continue;
                     };
-                    wire
+                    (voice.3, voice.1, kind)
                 }
-                _ => (channel, kind),
+                _ => (source, channel, kind),
             };
+            captures.push((info.id, source, channel, kind));
             events.push(LiveMidiEvent::new(MidiEvent {
                 frame_offset: 0,
                 track,

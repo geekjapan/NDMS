@@ -1112,8 +1112,8 @@ fn record_midi_lane(
         .position(|held| held.on.pitch == note.pitch && held.on.source == note.source)
     {
         let held = lane.held.remove(index);
-        let tap =
-            !writing_note && beat >= 0.0 && beat == held.on.start_beat && take.slots.is_empty();
+        // A second press by the same owner also closes the previous attack.
+        let tap = beat >= 0.0 && beat == held.on.start_beat && take.slots.is_empty();
         if tap || (beat > held.on.start_beat && beat > 0.0) {
             let recorded = TimedNote {
                 on: held.on,

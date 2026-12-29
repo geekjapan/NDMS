@@ -708,19 +708,21 @@ impl crate::instrument::MidiRender {
             }
             let bit = 1u128 << pitch;
             let earlier = &pending[..index];
+            // Both an immediate release and another attack would obscure
+            // this press. Replays are graph state, not new performances.
+            let pressed = presses & bit != 0 && earlier.iter().any(|press| {
+                !press.replayed && press.same_note(item.event)
+                    && matches!(press.event.kind, MidiEventKind::NoteOn { pitch: held, velocity, .. } if held == pitch && velocity > 0.0)
+            });
             let collision = if item.is_key_release() {
                 if item.carried_release {
                     releases |= bit;
                 }
-                presses & bit != 0 && earlier.iter().any(|press| {
-                    !press.replayed && press.same_note(item.event)
-                        && matches!(press.event.kind, MidiEventKind::NoteOn { pitch: held, velocity, .. } if held == pitch && velocity > 0.0)
-                })
+                pressed
             } else {
                 presses |= bit;
-                // A deferred release needs its own block before a second tap.
-                // Fresh release/press pairs can still retarget a held voice.
-                releases & bit != 0 && earlier.iter().any(|release| {
+                // A carried release gets its own block before the next tap.
+                pressed || releases & bit != 0 && earlier.iter().any(|release| {
                     release.carried_release
                         && item.same_note(release.event)
                         && matches!(release.event.kind, MidiEventKind::NoteOff { pitch: held, .. }
