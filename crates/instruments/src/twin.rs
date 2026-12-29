@@ -62,7 +62,7 @@ struct Route {
 }
 
 impl Route {
-    fn to_morph(&self) -> bool {
+    fn reaches_morph(&self) -> bool {
         self.destination == 1
     }
 
@@ -362,13 +362,13 @@ impl Patch {
     /// Those to Morph go first, at the knob's position. The rest are weighed where that leads.
     fn part_shift(&self, morph: f32, shared: impl Fn(usize) -> Option<f32>) -> Shift {
         let mut shift = Shift::default();
-        for route in self.routes.iter().filter(|route| route.to_morph()) {
+        for route in self.routes.iter().filter(|route| route.reaches_morph()) {
             if let Some(value) = shared(route.source) {
                 shift.add(route.destination, route.amount(morph, value));
             }
         }
         let morph = (morph + shift.morph).clamp(0.0, 1.0);
-        for route in self.routes.iter().filter(|route| !route.to_morph()) {
+        for route in self.routes.iter().filter(|route| !route.reaches_morph()) {
             if let Some(value) = shared(route.source) {
                 shift.add(route.destination, route.amount(morph, value));
             }
@@ -386,7 +386,7 @@ impl Patch {
         own: impl Fn(usize) -> f32,
     ) -> Shift {
         let mut moved = 0.0;
-        for route in self.routes.iter().filter(|route| route.to_morph()) {
+        for route in self.routes.iter().filter(|route| route.reaches_morph()) {
             if shared(route.source).is_none() {
                 moved += route.amount(morph, own(route.source));
             }
@@ -397,7 +397,7 @@ impl Patch {
         let mut shift = if apart { Shift::default() } else { *part };
         shift.morph = moved;
         shift.any = moved != 0.0;
-        for route in self.routes.iter().filter(|route| !route.to_morph()) {
+        for route in self.routes.iter().filter(|route| !route.reaches_morph()) {
             let value = match shared(route.source) {
                 Some(value) if apart => value,
                 Some(_) => continue,

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Short performances captured from Nota's Twin (`twin/plays.cpp`). Their blocks end between
-//! its 32-frame control intervals, so they also show when a change takes effect.
+//! Short performances captured from Nota's instruments (`plays/capture.cpp`). Their blocks end
+//! between Twin's control intervals and Consort's spans, so they also show when a change takes
+//! effect.
 
 use ndms_instruments::Instrument;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::{collections::BTreeSet, str::FromStr};
 
-const PLAYS: &str = include_str!("twin/plays.txt");
-const CAPTURE: &[u8] = include_bytes!("twin/plays.bin");
-const SCOPE: usize = 38;
+/// Only the values after a longer block are captured, not its sound.
+const RECORDED: usize = 4096;
 
 fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> T {
     words.next().unwrap().parse().ok().unwrap()
@@ -24,10 +24,15 @@ fn floats(bytes: &mut &[u8], count: usize) -> Vec<f32> {
         .collect()
 }
 
-#[test]
-fn performances_sound_and_read_as_in_nota() {
-    let mut words = PLAYS.split_whitespace();
-    let mut capture = CAPTURE;
+/// Plays every performance. `allowed` is how far each value for the card may be off, or None
+/// where it cannot be compared.
+fn perform<const SCOPE: usize>(
+    kind: i32,
+    plays: &str,
+    mut capture: &[u8],
+    allowed: impl Fn(usize) -> Option<f32>,
+) -> usize {
+    let mut words = plays.split_whitespace();
     let mut wrong = BTreeSet::new();
     let mut played = 0;
     while let Some(name) = words.next() {
@@ -40,14 +45,14 @@ fn performances_sound_and_read_as_in_nota() {
         let (size, rest) = capture.split_first_chunk().unwrap();
         let (state, rest) = rest.split_at(u32::from_le_bytes(*size) as usize);
         capture = rest;
-        let mut twin = Instrument::prepare_with_state(
+        let mut device = Instrument::prepare_with_state(
             &ndms_project::ProjectDocument::new(),
-            &serde_json::json!({"kind": 18}),
+            &serde_json::json!({"kind": kind}),
             Some(state),
             rate,
         )
         .unwrap();
-        let telemetry = twin.observe_synth_scope().unwrap();
+        let telemetry = device.observe_synth_scope().unwrap();
         for block in 0..next::<usize>(&mut words) {
             let (beat, tempo): (f64, f64) = (next(&mut words), next(&mut words));
             let playing: u8 = next(&mut words);
@@ -85,7 +90,7 @@ fn performances_sound_and_read_as_in_nota() {
                         value,
                     },
                     _ => {
-                        twin.set_automated_parameter(index, value);
+                        device.set_automated_parameter(index, value);
                         continue;
                     }
                 };
@@ -98,20 +103,23 @@ fn performances_sound_and_read_as_in_nota() {
                 });
             }
             let mut sound = vec![[0.0; 2]; frames];
-            twin.set_transport(beat, tempo, playing != 0);
-            twin.process(&mut sound, &events);
-            let reference = floats(&mut capture, frames * 2);
-            let error = sound.as_flattened().iter().zip(&reference);
-            if error.clone().any(|(got, want)| (got - want).abs() > 2e-5) {
-                wrong.insert(format!("{name}: sound of block {block}"));
+            // In a block marked 2 the clock runs on from the block before.
+            if playing != 2 {
+                device.set_transport(beat, tempo, playing != 0);
+            }
+            device.process(&mut sound, &events);
+            if frames <= RECORDED {
+                let reference = floats(&mut capture, frames * 2);
+                let mut error = sound.as_flattened().iter().zip(&reference);
+                if error.any(|(got, want)| (got - want).abs() > 2e-5) {
+                    wrong.insert(format!("{name}: sound of block {block}"));
+                }
             }
             let mut scope = [0.0; SCOPE];
             telemetry.read(&mut scope);
             let reference = floats(&mut capture, SCOPE);
             for (slot, (got, want)) in scope.iter().zip(&reference).enumerate() {
-                // The level is in dB, and near silence a rounding error moves it further.
-                let allowed = if slot == 23 { 0.01 } else { 1e-4 };
-                if (got - want).abs() > allowed {
+                if allowed(slot).is_some_and(|allowed| (got - want).abs() > allowed) {
                     wrong.insert(format!(
                         "{name}: slot {slot} {got} for {want}, block {block}"
                     ));
@@ -121,6 +129,36 @@ fn performances_sound_and_read_as_in_nota() {
         played += 1;
     }
     assert!(capture.is_empty());
-    assert_eq!(played, 10);
     assert!(wrong.is_empty(), "{wrong:#?}");
+    played
+}
+
+#[test]
+fn twin_performances_sound_and_read_as_in_nota() {
+    let played = perform::<38>(
+        18,
+        include_str!("plays/twin.txt"),
+        include_bytes!("plays/twin.bin"),
+        // The level is in dB, and near silence a rounding error moves it further.
+        |slot| Some(if slot == 23 { 0.01 } else { 1e-4 }),
+    );
+    assert_eq!(played, 10);
+}
+
+#[test]
+fn consort_performances_sound_and_read_as_in_nota() {
+    let played = perform::<29>(
+        15,
+        include_str!("plays/consort.txt"),
+        include_bytes!("plays/consort.bin"),
+        |slot| match slot {
+            // The load of the machine, and how far the dots are along their envelopes: Nota
+            // counts from the end of the block a stage began in, NDMS from its beginning.
+            4 | 26 | 28 => None,
+            // Hz, ms and samples per second.
+            6 | 8 | 20..24 => Some(0.01),
+            _ => Some(1e-4),
+        },
+    );
+    assert_eq!(played, 7);
 }

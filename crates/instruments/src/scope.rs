@@ -75,7 +75,7 @@ impl SynthScope {
             }
             Self::Consort { values, .. } => {
                 consort = *values;
-                consort[1..4].copy_from_slice(&[active, left, right]);
+                consort[1] = active;
                 &consort
             }
             Self::Pentad { values, .. } => {
@@ -317,10 +317,7 @@ impl ScopeTiming {
             } else {
                 0.0
             };
-            let peaks = if matches!(
-                scope,
-                SynthScope::Consort { .. } | SynthScope::Mosaic | SynthScope::Sampler(_)
-            ) {
+            let peaks = if matches!(scope, SynthScope::Mosaic | SynthScope::Sampler(_)) {
                 output.iter().fold([0.0_f32; 2], |[left, right], frame| {
                     [left.max(frame[0].abs()), right.max(frame[1].abs())]
                 })
