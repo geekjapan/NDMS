@@ -531,7 +531,12 @@ impl Startup {
 
     fn save(&self, options: Options) -> io::Result<()> {
         let file = self.file.as_deref().ok_or(io::ErrorKind::NotFound)?;
-        write_json(file, options)?;
+        let previous = match fs::read(file) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        write_preferences(file, options, previous.as_deref())?;
         let root = file.parent().ok_or(io::ErrorKind::NotFound)?;
         let records = [
             root.join(Pending::FILE_NAME),
@@ -595,16 +600,7 @@ impl Pending {
                     "Graphics preferences changed during recovery",
                 ));
             }
-            let mut json = serde_json::from_slice::<serde_json::Value>(&bytes)?;
-            let defaults = serde_json::to_value(Options::default())?;
-            match (&mut json, defaults) {
-                (serde_json::Value::Object(map), serde_json::Value::Object(fields)) => {
-                    map.extend(fields);
-                    write_json(&config, json)?;
-                }
-                // The legacy format only stored the presentation string.
-                _ => write_json(&config, Options::default())?,
-            }
+            write_preferences(&config, Options::default(), Some(&bytes))?;
             fs::remove_file(&path)?;
             return Ok(None);
         }
@@ -638,6 +634,21 @@ impl Pending {
             lock.take();
         }
     }
+}
+
+// An explicit Apply can also repair a corrupt file or migrate the old
+// presentation string. A valid object may carry keys from a newer version.
+fn write_preferences(file: &Path, options: Options, previous: Option<&[u8]>) -> io::Result<()> {
+    use serde_json::Value;
+    let Some(Value::Object(mut fields)) =
+        previous.and_then(|bytes| serde_json::from_slice(bytes).ok())
+    else {
+        return write_json(file, options);
+    };
+    if let Value::Object(changes) = serde_json::to_value(options)? {
+        fields.extend(changes);
+    }
+    write_json(file, fields)
 }
 
 fn write_json(file: &Path, options: impl Serialize) -> io::Result<()> {
@@ -1740,6 +1751,8 @@ mod tests {
     #[test]
     fn f2119_safe_graphics_can_apply_and_request_a_normal_restart() {
         let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("graphics.json");
+        fs::write(&config, br#"{"extra":[41,42]}"#).unwrap();
         let ctx = Context::default();
         ctx.enable_accesskit();
         crate::theme::install_offscreen(&ctx, false);
@@ -1758,6 +1771,8 @@ mod tests {
         let saved = Startup::load(Some(root.path()), false);
         assert!(!native(&saved).vsync);
         assert!(saved.uses_cpu());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        assert_eq!(saved["extra"], serde_json::json!([41, 42]));
     }
 
     #[test]
