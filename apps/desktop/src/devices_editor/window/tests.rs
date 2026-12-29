@@ -18,6 +18,7 @@ mod held;
 mod keys;
 mod live;
 mod sampler;
+mod space;
 mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";
@@ -753,6 +754,30 @@ fn aurora_drum_pad_edit_imports_into_the_selected_pad_and_rejects_a_stale_target
         test.dispatch(vec![late]);
         assert!(test.app.notice.take().unwrap().error);
         assert_eq!(test.session().rack_state(rack).unwrap(), remaining);
+    }
+}
+
+/// Nota's large cards are 700 wide (AutoFilterDeviceBody.cs:54, ForgeDeviceBody.cs:49 and
+/// PrismDeviceBody.cs:60), so their own window opens wide enough for the columns.
+#[test]
+fn filter_forge_and_prism_windows_open_with_the_right_panel_beside_the_graph() {
+    for (kind, name, centre, right) in [
+        (7, "Auto Filter", "Morph", "Drive"),
+        (17, "Forge", "Dry/wet %", "Shape · Stage 1"),
+        (21, "Prism", "Low/Mid Hz", "3 bands"),
+    ] {
+        let mut manifest = project().manifest().clone();
+        manifest["tracks"][0]["devices"][0]["builtinKind"] = json!(kind);
+        let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let mut test = DesktopTest::with_project(doc);
+        test.open_control(&format!("{name}: このデバイスを別ウィンドウで開く"));
+        test.until_visible(DOCK);
+        for _ in 0..3 {
+            test.frame(vec![]);
+        }
+        let at = |label| crate::devices_editor::tests::text_position(&test.shapes, label);
+        assert!(at(right).x > at(centre).x + 40., "{name}");
+        assert!(at(right).y < at(centre).y + 260., "{name}");
     }
 }
 

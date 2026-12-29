@@ -16,6 +16,30 @@ use std::sync::{
 };
 use stft::{Algorithm, Controls};
 
+/// `self * factor + addend`, rounded like Nota's builds for the same target.
+///
+/// Clang contracts these expressions to one rounding on AArch64. The x86-64
+/// builds have no FMA instructions and round the product first.
+trait ContractAdd {
+    fn contract_add(self, factor: Self, addend: Self) -> Self;
+}
+
+macro_rules! contract_add {
+    ($($float:ty),*) => {$(
+        impl ContractAdd for $float {
+            #[inline(always)]
+            fn contract_add(self, factor: Self, addend: Self) -> Self {
+                if cfg!(target_arch = "aarch64") {
+                    self.mul_add(factor, addend)
+                } else {
+                    self * factor + addend
+                }
+            }
+        }
+    )*};
+}
+contract_add!(f32, f64);
+
 const ALGORITHM: usize = 4;
 const RESOLUTION: usize = 5;
 const MAX_WINDOW: usize = 16_384;
@@ -165,11 +189,11 @@ fn finite(sample: f32) -> f32 {
     }
 }
 
-// Preserve the reference detector's contracted operations before the FFT so
-// an almost antipodal bin does not enter the other phase branch.
+// Round the detector like the reference before the FFT so an almost antipodal
+// bin does not enter the other phase branch.
 fn envelope(value: f32, old: f32, attack: f32, release: f32) -> f32 {
     let pole = if value > old { attack } else { release };
-    pole.mul_add(old - value, value)
+    pole.contract_add(old - value, value)
 }
 
 #[derive(Default)]
@@ -184,9 +208,9 @@ impl Filter {
         let frequency = frequency.clamp(1.0, (rate * 0.5 * 0.999) as f32);
         let x = (PI * frequency / rate as f32).clamp(0.0, 1.45);
         let x2 = x * x;
-        let g = f64::from(x * (15.0 - x2) / (-6.0_f32).mul_add(x2, 15.0));
+        let g = f64::from(x * (15.0 - x2) / (-6.0_f32).contract_add(x2, 15.0));
         self.damping = f64::from(q).recip();
-        let a1 = g.mul_add(g + self.damping, 1.0).recip();
+        let a1 = g.contract_add(g + self.damping, 1.0).recip();
         let a2 = g * a1;
         self.c = [a1, a2, g * a2];
     }
@@ -195,13 +219,16 @@ impl Filter {
         let [a1, a2, a3] = self.c;
         let [s1, s2] = self.ic;
         let v3 = f64::from(input) - s2;
-        let band = a1.mul_add(s1, a2 * v3);
-        let low = a3.mul_add(v3, a2.mul_add(s1, s2));
-        self.ic = [2.0_f64.mul_add(band, -s1), 2.0_f64.mul_add(low, -s2)];
+        let band = a1.contract_add(s1, a2 * v3);
+        let low = a3.contract_add(v3, a2.contract_add(s1, s2));
+        self.ic = [
+            2.0_f64.contract_add(band, -s1),
+            2.0_f64.contract_add(low, -s2),
+        ];
         [
             low as f32,
             band as f32,
-            ((-self.damping).mul_add(band, f64::from(input)) - low) as f32,
+            ((-self.damping).contract_add(band, f64::from(input)) - low) as f32,
         ]
     }
 }
@@ -228,15 +255,15 @@ impl Onset {
     fn gain(&mut self, input: Frame, transient: &Transient) -> f32 {
         let mono = 0.5 * (input[0] + input[1]);
         let high = self.filter.run(mono)[2];
-        let side = 0.22_f32.mul_add((mono - high).abs(), high.abs());
+        let side = 0.22_f32.contract_add((mono - high).abs(), high.abs());
         self.fast = envelope(
             side,
             self.fast,
             transient.fast_attack,
             transient.fast_release,
         );
-        self.slow = transient.slow.mul_add(self.slow - side, side);
-        let diff = (-self.slow).mul_add(transient.threshold, self.fast);
+        self.slow = transient.slow.contract_add(self.slow - side, side);
+        let diff = (-self.slow).contract_add(transient.threshold, self.fast);
         let target = if diff > 1e-5 {
             (diff / self.fast.max(1e-4) * transient.response).clamp(0.0, 1.0)
         } else {
@@ -271,7 +298,7 @@ impl Transient {
             fast_attack: pole(if fine { 0.00025 } else { 0.0005 }, rate),
             fast_release: pole(if fine { 0.0035 } else { 0.009 }, rate),
             slow: pole(if fine { 0.009 } else { 0.028 }, rate),
-            threshold: 1.4_f32.mul_add(1.0 - p[15], if fine { 1.12 } else { 1.35 }),
+            threshold: 1.4_f32.contract_add(1.0 - p[15], if fine { 1.12 } else { 1.35 }),
             response: if fine { 2.8 } else { 2.2 },
             gate_attack: pole(0.0003, rate),
             gate_release: pole(
@@ -605,7 +632,7 @@ impl Processor for Fusion {
             }
 
             for (value, target) in values.iter_mut().zip(target) {
-                *value = param_pole.mul_add(*value - target, target);
+                *value = param_pole.contract_add(*value - target, target);
             }
             let [m, direction, gain_a, gain_b, out_gain, dry_wet] = values;
             let a = raw.map(|s| s * gain_a);

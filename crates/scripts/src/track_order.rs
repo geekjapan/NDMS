@@ -170,6 +170,7 @@ impl TrackOrder {
         if let Some(id) = removed {
             project.mosaics.remove(&id);
             project.sidechains.remove_track(id, return_slot);
+            project.links.remove_track(id);
             for track in &mut project.tracks {
                 track.inputs.remove_source(id);
             }

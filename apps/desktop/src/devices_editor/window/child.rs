@@ -414,14 +414,23 @@ impl Page {
                         })
                     }
                     Some(effect_panel::Request::DeviceAction(action)) => {
-                        let sent = live.and_then(|live| live.actions).is_some_and(|actions| {
-                            actions.enqueue(action.id as i32, action.index, action.value)
-                        });
-                        if !sent {
-                            ui.label(
-                                egui::RichText::new("The device did not take the command")
-                                    .color(theme::color(theme::WARNING)),
-                            );
+                        let refusal = match live.and_then(|live| live.actions) {
+                            None => Some("The device did not take the command"),
+                            Some(actions)
+                                if actions.enqueue(
+                                    action.id as i32,
+                                    action.index,
+                                    action.value,
+                                ) =>
+                            {
+                                None
+                            }
+                            Some(_) if self.builtin == 4 => Some("Meter reset queue full"),
+                            Some(_) => Some("Device action queue full"),
+                        };
+                        if let Some(reason) = refusal {
+                            let color = theme::color(theme::WARNING);
+                            ui.label(egui::RichText::new(reason).color(color));
                         } else if (self.builtin, action.id) == (4, 1)
                             && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
                         {
@@ -633,7 +642,10 @@ impl Page {
                                 },
                                 params,
                                 commands,
-                                scope,
+                                mosaic::Live {
+                                    scope,
+                                    loaded: rack.and_then(|(rack, i)| rack.mosaic(i)),
+                                },
                             );
                         }
                     }
