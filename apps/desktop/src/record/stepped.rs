@@ -24,13 +24,32 @@ pub(crate) struct SteppedClock {
 impl SteppedClock {
     pub(crate) fn connect(app: &mut Desktop) -> Self {
         let session = &app.workspace.as_ref().expect("open project").session;
+        let output = app.playback.connect_stepped_test_clock(session);
+        Self::start(app, output)
+    }
+
+    /// Play into a synthetic device with this many outputs.
+    pub(crate) fn connect_device(app: &mut Desktop, id: &str, channels: u16) -> Self {
+        let session = &app.workspace.as_ref().expect("open project").session;
+        let output = app
+            .playback
+            .connect_stepped_test_device(session, id, channels);
+        Self::start(app, output)
+    }
+
+    fn start(app: &mut Desktop, output: ndms_io::StepClock) -> Self {
         let mut clock = Self {
-            output: app.playback.connect_stepped_test_clock(session),
+            output,
             position: 0,
             input: 0,
         };
         clock.step(app);
         clock
+    }
+
+    /// The interleaved samples that the last step sent to the device.
+    pub(crate) fn heard(&self) -> &[f32] {
+        self.output.block()
     }
 
     /// Render blocks while the UI thread is busy, before it can look at the transport again.

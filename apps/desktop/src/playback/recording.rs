@@ -385,6 +385,22 @@ impl Playback {
         clock
     }
 
+    /// The same clock as a connected device whose outputs Main and Cue can use.
+    #[cfg(test)]
+    pub(crate) fn connect_stepped_test_device(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        id: &str,
+        channels: u16,
+    ) -> ndms_io::StepClock {
+        let stamp = super::stamp(session);
+        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let (output, clock) = ndms_io::Output::open_stepped_device(id, channels, renderer, stamp);
+        self.output = Some(output);
+        self.graph_target = Some(stamp);
+        clock
+    }
+
     #[cfg(test)]
     pub(crate) fn test_clock_position(&mut self) -> u64 {
         self.output.as_mut().unwrap().control().snapshot().position
