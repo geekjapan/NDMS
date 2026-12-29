@@ -127,54 +127,6 @@ impl Port {
     }
 }
 
-fn check_output_cycles(ports: &[Port], links: &[Link]) -> Result<(), RenderError> {
-    let outputs: HashMap<_, _> = ports
-        .iter()
-        .enumerate()
-        .filter_map(|(index, port)| {
-            let Feed::Output(output) = port.feed else {
-                return None;
-            };
-            Some((port.address.endpoint, (index, output)))
-        })
-        .collect();
-    if outputs.is_empty() {
-        return Ok(());
-    }
-    let mut edges = vec![Vec::new(); ports.len()];
-    for link in links {
-        if let Source::Parameter(index) = link.source {
-            edges[index].push(link.target);
-        }
-    }
-    for (index, port) in ports.iter().enumerate() {
-        for address in
-            std::iter::once(port.address).chain(port.mapped.iter().map(|&(addr, _)| addr))
-        {
-            if let Some(&(out, output)) = outputs.get(&address.endpoint)
-                && output.depends_on(address.parameter as usize)
-            {
-                edges[index].push(out);
-            }
-        }
-    }
-    let mut visited = vec![None; ports.len()];
-    let mut pending = Vec::new();
-    for &(start, _) in outputs.values() {
-        pending.extend_from_slice(&edges[start]);
-        while let Some(index) = pending.pop() {
-            if index == start {
-                return Err(invalid("CV feedback into a device output"));
-            }
-            if visited[index] != Some(start) {
-                visited[index] = Some(start);
-                pending.extend_from_slice(&edges[index]);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Last rendered value of a top-level CV target. A missing slot denotes the instrument.
 #[derive(Clone)]
 pub struct CvParameterObserver {
@@ -276,7 +228,12 @@ impl Modulation {
                 {
                     *state = Some(MidiSignals::default());
                 }
-                let input = |id| indices.get(&(strip, id)).copied();
+                // setRoutingModInput refuses a modulator as its own input.
+                let input = |id| {
+                    (id != row.id)
+                        .then(|| indices.get(&(strip, id)).copied())
+                        .flatten()
+                };
                 Ok(Modulator {
                     kind,
                     strip,
@@ -321,74 +278,68 @@ impl Modulation {
                 let from = node_id(strip, tracks.len());
                 let to = match row.target_track {
                     -2 => NodeId::Master,
-                    -1 => from,
                     index if index >= 0 => NodeId::Track(index as usize),
-                    _ => return Err(invalid("invalid CV target track")),
+                    _ => from,
                 };
-                let mode = match row.mode {
-                    0 => Mode::Add,
-                    1 => Mode::Multiply,
-                    2 => Mode::Override,
-                    _ => return Err(invalid("invalid CV link mode")),
-                };
-                if !(0..=1).contains(&row.source_kind) {
-                    return Err(invalid("invalid CV source kind"));
-                }
-                let target = address(
+                // RenderRoutingPlan.cpp 112-207 leaves an unresolved end inert, so the
+                // other links and the song keep playing. The saved row is not touched.
+                let Ok(target) = address(
                     to,
                     row.target_kind,
                     row.device,
                     row.target_chain,
                     row.target_slot,
                     row.param,
-                )?;
-                let input = (row.source_kind == 1)
-                    .then(|| {
-                        address(
-                            from,
-                            0,
-                            row.source_device,
-                            row.source_chain,
-                            row.source_slot,
-                            row.source_param,
-                        )
-                    })
-                    .transpose()?;
-                if input == Some(target) {
-                    return Err(invalid("CV source and target use the same parameter"));
-                }
+                ) else {
+                    continue;
+                };
+                let input = if row.source_kind == 1 {
+                    let Ok(input) = address(
+                        from,
+                        0,
+                        row.source_device,
+                        row.source_chain,
+                        row.source_slot,
+                        row.source_param,
+                    ) else {
+                        continue;
+                    };
+                    Some(input)
+                } else {
+                    None
+                };
                 // Revocation and bypass leave the cable saved but remove the processor.
-                if inactive_custom(root, target)
+                if !row.base.is_finite()
+                    || !row.depth.is_finite()
+                    || inactive_custom(root, target)
                     || input.is_some_and(|address| inactive_custom(root, address))
                 {
                     continue;
                 }
                 let source = match input {
-                    None => Source::Modulator(
-                        *indices
-                            .get(&(strip, row.source))
-                            .ok_or_else(|| invalid("missing CV source modulator"))?,
-                    ),
-                    Some(address) => Source::Parameter(port(address)?),
+                    None => indices
+                        .get(&(strip, row.source))
+                        .copied()
+                        .map(Source::Modulator),
+                    Some(address) => port(address).ok().map(Source::Parameter),
                 };
-                let target = port(target)?;
+                let (Some(source), Ok(target)) = (source, port(target)) else {
+                    continue;
+                };
                 links.push(Link {
                     source,
                     target,
                     base: row.base,
-                    depth: row.depth,
-                    mode,
+                    depth: row.depth.clamp(-1.0, 1.0),
+                    mode: match row.mode {
+                        1 => Mode::Multiply,
+                        2 => Mode::Override,
+                        _ => Mode::Add,
+                    },
                 });
             }
         }
 
-        if links
-            .iter()
-            .any(|link| !matches!(ports[link.target].feed, Feed::Parameter(_)))
-        {
-            return Err(invalid("read-only CV output cannot be a target"));
-        }
-        check_output_cycles(&ports, &links)?;
         links.retain(|link| match link.source {
             Source::Parameter(index) if matches!(ports[index].feed, Feed::Output(_)) => {
                 ports[index].address.output(effects, prepared).is_some()
