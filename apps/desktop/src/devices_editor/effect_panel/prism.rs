@@ -4,15 +4,21 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, epaint::Mesh};
 
-use super::{Panel, fraction, frequency, tabs};
+use super::compact::{Controls, PERCENT, Scale, number_row};
+use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
-use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE};
+use crate::devices_editor::parameters::units::Quantity;
+use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE, color as themed};
 
 const NAMES: [&str; 3] = ["Low", "Mid", "High"];
 const COLORS: [Color32; 3] = [MUTED, SOLO, SUBTLE];
 const GAP: f64 = 0.0335;
 const VIEW_DB: f64 = 72.0;
 const SPECTRUM_FLOOR: f32 = -120.0;
+const CROSSOVER: Scale = Scale::Log(20., 20_000.);
+const MODES: [&str; 3] = ["3 bands", "2 bands", "1 band"];
+
+mod meters;
 
 #[derive(Clone, Default)]
 struct SpectrumHistory {
@@ -20,43 +26,257 @@ struct SpectrumHistory {
     layers: [Option<[f32; 128]>; 2],
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let band_id = ui.id().with("prism-band");
-    let mut band = ui.data(|d| d.get_temp::<usize>(band_id)).unwrap_or(1);
-    let count = 3 - (panel.value(2) as f32 * 2.0).round() as usize;
-    let active = if count == 1 { 1..2 } else { 0..count };
-    if !active.contains(&band) {
-        band = 1;
-    }
-    match tabs(ui, &["Bands", "Band detail", "Time"]) {
-        1 => {
-            select_band(ui, &mut band, active);
-            transfer(ui, panel, band);
-        }
-        2 => {
-            select_band(ui, &mut band, active);
-            time(ui, panel, band);
-        }
-        _ => {
-            spectrum(ui, panel, count, &mut band);
-            select_band(ui, &mut band, active);
-        }
-    }
-    ui.data_mut(|d| d.insert_temp(band_id, band));
-    if let Some((&reduction, &boost)) = panel.scope.get(band).zip(panel.scope.get(3 + band)) {
-        ui.label(format!(
-            "{} · −{reduction:.1} / +{boost:.1} dB",
-            NAMES[band]
-        ));
+fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    number_row(ui, |ui| {
+        controls.number(ui, panel, 0, ("Amount %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+        controls.number(
+            ui,
+            panel,
+            1,
+            ("Output dB", "db"),
+            Scale::Linear(48., -24.),
+            1,
+        );
+    });
+}
+
+struct Bands {
+    count: usize,
+    selected: usize,
+}
+
+impl Bands {
+    fn active(&self) -> std::ops::Range<usize> {
+        if self.count == 1 { 1..2 } else { 0..self.count }
     }
 }
 
-fn select_band(ui: &mut Ui, band: &mut usize, active: std::ops::Range<usize>) {
+fn base(band: usize) -> usize {
+    13 + band * 13
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    card(ui, panel, controls, true);
+}
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    card(ui, panel, &Controls::new(panel), false);
+}
+
+fn card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bool) {
+    let band_id = ui.id().with("prism-band");
+    let mut bands = Bands {
+        count: 3 - (panel.value(2) as f32 * 2.0).round() as usize,
+        selected: ui.data(|d| d.get_temp::<usize>(band_id)).unwrap_or(1),
+    };
+    if !bands.active().contains(&bands.selected) {
+        bands.selected = 1;
+    }
+    if small {
+        spectrum(ui, panel, bands.count, &mut bands.selected);
+        controls.segments(ui, panel, 2, "Bands", &MODES);
+        output(ui, panel, controls);
+    } else {
+        let tab = tabs(ui, &["Bands", "Band detail", "Time"]);
+        if ui.available_width() >= 600. {
+            ui.columns(2, |columns| {
+                center(&mut columns[0], panel, controls, &mut bands, tab);
+                settings(&mut columns[1], panel, controls, &mut bands, tab);
+            });
+        } else {
+            center(ui, panel, controls, &mut bands, tab);
+            settings(ui, panel, controls, &mut bands, tab);
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(band_id, bands.selected));
+}
+
+fn center(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, bands: &mut Bands, tab: usize) {
+    if tab == 0 {
+        spectrum(ui, panel, bands.count, &mut bands.selected);
+    }
     ui.horizontal_wrapped(|ui| {
-        for i in active {
-            ui.selectable_value(band, i, NAMES[i]);
+        for i in bands.active() {
+            ui.selectable_value(&mut bands.selected, i, NAMES[i]);
         }
     });
+    match tab {
+        1 => {
+            transfer(ui, panel, bands.selected);
+            detail(ui, panel, controls, bands.selected);
+        }
+        2 => {
+            time(ui, panel, bands.selected);
+            for band in bands.active() {
+                let name = NAMES[band];
+                let base = base(band);
+                ui.separator();
+                controls.toggle(ui, panel, base + 12, &format!("{name} auto release"));
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(base + 2, "Attack"),
+                        Dial::new(base + 3, "Release"),
+                    ],
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn detail(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band: usize) {
+    let base = base(band);
+    ui.label(format!("{} · Above", NAMES[band]));
+    panel.dials(
+        ui,
+        &[
+            Dial::new(base, "Threshold"),
+            Dial::new(base + 1, "Ratio"),
+            Dial::new(base + 2, "Attack"),
+            Dial::new(base + 3, "Release"),
+            Dial::new(base + 4, "Gain"),
+            Dial::new(base + 11, "Knee"),
+        ],
+    );
+    ui.separator();
+    controls.toggle(ui, panel, base + 5, "Below");
+    let up = panel.value(base + 7) < 0.5;
+    panel.dials(
+        ui,
+        &[
+            Dial::new(base + 6, "Threshold"),
+            Dial::new(base + 7, "Ratio"),
+            Dial::new(base + 8, "Attack"),
+            Dial::new(base + 9, "Release"),
+            Dial::new(base + 10, if up { "Floor (+dB)" } else { "Floor (−dB)" }),
+        ],
+    );
+}
+
+fn settings(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    controls: &Controls,
+    bands: &mut Bands,
+    tab: usize,
+) {
+    if tab == 0 {
+        controls.segments(ui, panel, 2, "Bands", &MODES);
+        meters::show(ui, panel, controls, bands);
+        number_row(ui, |ui| {
+            for (index, label) in [(3, "Low/Mid Hz"), (4, "Mid/High Hz")]
+                .into_iter()
+                .take(bands.count - 1)
+            {
+                controls.number(ui, panel, index, (label, "hz"), CROSSOVER, 0);
+            }
+        });
+        for band in bands.active() {
+            let name = NAMES[band];
+            let base = base(band);
+            ui.separator();
+            let above = Quantity::AboveRatio.format(panel.value(base + 1));
+            let below = if panel.value(base + 5) >= 0.5 {
+                Quantity::BelowRatio.format(panel.value(base + 7))
+            } else {
+                "off".to_owned()
+            };
+            let row = ui.scope(|ui| {
+                if ui
+                    .selectable_label(
+                        band == bands.selected,
+                        format!("{name} · {above} / {below}"),
+                    )
+                    .on_hover_text("Above / below threshold ratios")
+                    .clicked()
+                {
+                    bands.selected = band;
+                }
+                number_row(ui, |ui| {
+                    controls.number(
+                        ui,
+                        panel,
+                        base,
+                        (&format!("{name} above dB"), "db"),
+                        Scale::Linear(60., -60.),
+                        1,
+                    );
+                    controls.number(
+                        ui,
+                        panel,
+                        base + 6,
+                        (&format!("{name} below dB"), "db"),
+                        Scale::Linear(80., -80.),
+                        1,
+                    );
+                    controls.number(
+                        ui,
+                        panel,
+                        base + 4,
+                        (&format!("{name} gain dB"), "db"),
+                        Scale::Linear(48., -24.),
+                        1,
+                    );
+                    controls.toggle(ui, panel, base + 5, &format!("{name} below"));
+                });
+            });
+            if row.response.contains_pointer() && ui.input(|input| input.pointer.primary_pressed())
+            {
+                bands.selected = band;
+            }
+        }
+    } else if tab == 1 {
+        let band = bands.selected;
+        controls.toggle(ui, panel, 7, "Auto makeup");
+        if let Some((&reduction, &boost)) = panel.scope.get(band).zip(panel.scope.get(3 + band)) {
+            ui.label(format!(
+                "{} · −{reduction:.1} / +{boost:.1} dB",
+                NAMES[band]
+            ));
+        }
+        if let Some(&level) = panel.scope.get(6 + band) {
+            if level <= -119. {
+                ui.label("Level −∞ dB");
+            } else {
+                ui.label(format!("Level {level:.1} dB"));
+            }
+        }
+        controls.toggle(ui, panel, 8, "Soft clip");
+        if let Some(&clip) = panel
+            .scope
+            .get(16)
+            .filter(|&&v| v > 0.05 && panel.value(8) >= 0.5)
+        {
+            ui.colored_label(themed(AMBER), format!("−0.3 dBFS · {clip:.1} dB"));
+        } else {
+            ui.label("−0.3 dBFS");
+        }
+    } else {
+        controls.segments(ui, panel, 5, "Detector", &["Peak", "RMS"]);
+        number_row(ui, |ui| {
+            controls.number(
+                ui,
+                panel,
+                6,
+                ("Lookahead ms", "ms"),
+                Scale::Linear(10., 0.),
+                1,
+            );
+            controls.toggle(ui, panel, 9, "Listen");
+        });
+        if let Some(scope) = panel.scope.get(..16) {
+            let source = if scope[15] >= 0.5 {
+                "External key"
+            } else {
+                "Input"
+            };
+            ui.label(format!("{source} · {:.0} samples", scope[14]));
+        }
+    }
+    ui.separator();
+    output(ui, panel, controls);
 }
 
 fn plot_line(rect: Rect, samples: &[f32], y: impl Fn(f32) -> f32, stroke: Stroke) -> Shape {
@@ -301,7 +521,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
         return;
     };
     let rect = plot.rect.shrink(4.0);
-    let base = 13 + band * 13;
+    let base = base(band);
     let mut curve = Curve::read(panel, base);
     let hit = |pos, curve: &Curve| {
         let distances = [0, 1].map(|i| curve.handle(rect, i).distance(pos));
@@ -407,7 +627,7 @@ fn time(ui: &mut Ui, panel: &Panel<'_>, band: usize) {
     for db in [-12.0, -24.0, -36.0, -48.0] {
         p.hline(rect.x_range(), y(db), Stroke::new(1.0, GRID));
     }
-    let curve = Curve::read(panel, 13 + band * 13);
+    let curve = Curve::read(panel, base(band));
     p.hline(
         rect.x_range(),
         y(curve.threshold[0] as f32),

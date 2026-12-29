@@ -745,6 +745,7 @@ pub(super) fn valid_capture(id: Shortcut, slot: Slot, binding: KeyboardShortcut)
     let key = binding.logical_key;
     let modifiers = binding.modifiers;
     if (id.is_envelope()
+        || crate::edit_grid::GRID_KEYS.contains(&id)
         || crate::palette::SessionStep::ALL
             .iter()
             .any(|(_, shortcut, ..)| id == *shortcut))

@@ -1509,7 +1509,7 @@ mod tests {
             vec![[1. / 32768.; 2]; 48]
         );
         app.downloads_visible = false;
-        wait(&mut app, "0 files");
+        wait(&mut app, "2 items");
         assert!(app.browser.in_approved_folder(&samples));
         assert!(app.browser.locate_clip_file(audio).is_err());
     }

@@ -123,6 +123,7 @@ impl Owner<'_> {
                                     slot,
                                     param,
                                 },
+                                device_lane: None,
                                 range,
                                 current: current.clamp(range[0], range[1]),
                                 levels,

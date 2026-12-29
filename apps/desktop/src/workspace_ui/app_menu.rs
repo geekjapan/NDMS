@@ -270,8 +270,8 @@ impl Desktop {
     ) {
         let ctx = &ui.ctx().clone();
         let mut grid = self
-            .grid_target(ctx)
-            .map(|target| (target, *self.settings.current.grid_mut(target)));
+            .grid_target(ctx, ctx.viewport_id())
+            .map(|(target, _)| (target, *self.settings.current.grid_mut(target)));
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let before = actions.len();

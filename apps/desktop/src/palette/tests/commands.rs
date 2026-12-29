@@ -146,9 +146,15 @@ fn f1880_grid_keys_and_palette_use_the_same_setting_and_remapped_keys_replace_de
     assert!(snap(&app));
     run(&mut app, &ctx, "grid.snap");
     assert!(!snap(&app));
-    frame(&mut app, &ctx, vec![key(Key::Num4, Modifiers::COMMAND)]);
+    let press = |app: &mut Desktop, event| {
+        let (_, actions) = frame(app, &ctx, vec![event]);
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+    };
+    press(&mut app, key(Key::Num4, Modifiers::COMMAND));
     assert!(!snap(&app));
-    frame(&mut app, &ctx, vec![key(Key::K, modifiers)]);
+    press(&mut app, key(Key::K, modifiers));
     assert!(snap(&app));
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
 }

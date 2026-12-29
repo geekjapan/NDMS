@@ -1075,6 +1075,8 @@ fn activate_device(ctx: &Context, app: &mut Desktop, tab: Tab, label: &str) {
         "Fixture" => "Fixt",
         _ => unreachable!(),
     };
+    // The box keeps its text between device tabs.
+    app.browser.devices.query.clear();
     search_devices(ctx, app, query);
     let frame = desktop_draw(ctx, app, vec![]);
     let pos = text_position(&frame, label).unwrap_or_else(|| panic!("missing {label}"));

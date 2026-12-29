@@ -163,6 +163,45 @@ fn accesskit(tree: &TreeUpdate, label: &str, action: egui::accesskit::Action) ->
 }
 
 #[test]
+fn f0268_edit_grid_lists_the_five_commands_and_runs_the_current_binding() {
+    let mut ui = Harness::new();
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)}
+    }))
+    .unwrap();
+    let bar = ui.idle();
+    ui.click_pointer(&bar, "Menu");
+    let popup = ui.idle();
+    ui.click(&popup, "Edit");
+    let edit = ui.idle();
+    ui.click(&edit, "Grid");
+    let grid = ui.idle();
+    // The toggles show a check mark and join the shortcut with two spaces.
+    for (label, key) in [
+        ("Narrow grid", Key::Num1),
+        ("Widen grid", Key::Num2),
+        ("Triplets ", Key::Num3),
+        ("Adaptive grid ", Key::Num5),
+    ] {
+        let binding = ui
+            .ctx
+            .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, key));
+        assert!(
+            labeled(&grid, &format!("{label} {binding}")).is_some(),
+            "{label}"
+        );
+    }
+    ui.click(&grid, "Snap to grid  F6");
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    assert!(ui.app.settings.current.clip_grid.snap);
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+    ui.ctx.memory_mut(|m| m.request_focus(Id::new(ENTRY)));
+    ui.idle();
+    ui.press(Key::F6);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+}
+
+#[test]
 fn f1946_hamburger_at_transport_start_runs_action_and_view_toggle_roundtrips() {
     let mut ui = Harness::new();
     let bar = ui.idle();

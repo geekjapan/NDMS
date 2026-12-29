@@ -558,3 +558,62 @@ fn map_and_compact_mode_follow_the_actual_mixer_between_dock_and_window() {
         Some(accesskit::Toggled::True)
     );
 }
+
+#[test]
+fn f1028_returning_a_dot_takes_over_both_automated_lanes_and_no_others() {
+    let lane = |target, value| json!({"target":target,"points":[{"beat":0,"value":value}]});
+    for automation in [
+        json!([lane(0, 0.8), lane(1, 0.2)]),
+        json!([lane(1, 0.2)]),
+        json!([]),
+    ] {
+        let doc = project();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["automation"] = automation;
+        let count = manifest["tracks"][0]["automation"]
+            .as_array()
+            .unwrap()
+            .len();
+        let mut session = ProjectSession::new(doc.with_manifest(manifest.clone()).unwrap());
+        let track = session.track_id(0).unwrap();
+        for (cancel, held) in [(true, count), (false, count), (false, 0)] {
+            let ctx = context();
+            let frame = |events| {
+                let time = ctx.input(|input| input.time) + 0.1;
+                plot_frame(&ctx, &session, None, input(events, time, Modifiers::NONE)).1
+            };
+            let (output, _) = plot_frame(&ctx, &session, None, input(vec![], 0.1, Modifiers::NONE));
+            let p = node_center(&output, "Stereo Map · Lead");
+            frame(vec![
+                Event::PointerMoved(p),
+                primary(p, true, Modifiers::NONE),
+            ]);
+            let previews = || mix_previews(&ctx, session.stamp()).count();
+            frame(vec![Event::PointerMoved(p + vec2(60., -20.))]);
+            assert_eq!(previews(), 2);
+            frame(vec![Event::PointerMoved(p)]);
+            // A held dot keeps its value while the lane moves on underneath.
+            assert_eq!(previews(), held);
+            if cancel {
+                frame(vec![key(egui::Key::Escape, Modifiers::NONE)]);
+                assert_eq!(previews(), 0);
+            }
+            let released = frame(vec![primary(p, false, Modifiers::NONE)]);
+            assert_eq!(previews(), 0);
+            assert_eq!(released.commands.len(), if cancel { 0 } else { held });
+            session
+                .apply_manual(session.stamp(), &released.commands)
+                .unwrap();
+            assert_eq!(
+                session
+                    .track_mix_overrides(track)
+                    .iter()
+                    .filter(|held| **held)
+                    .count(),
+                if cancel { 0 } else { count }
+            );
+        }
+        assert_eq!(session.document().manifest(), &manifest);
+        assert!(!session.can_undo());
+    }
+}
