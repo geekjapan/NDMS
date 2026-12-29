@@ -1891,7 +1891,7 @@ impl DeviceEditor {
                         card,
                         chain,
                         &params,
-                        self.device_meters.as_ref(),
+                        grain::Source::Track(self.device_meters.as_ref()),
                         commands,
                     ) {
                         self.effect_request = Some(EffectTarget {
@@ -2024,6 +2024,7 @@ impl DeviceEditor {
                             &params,
                             commands,
                             live.map(|(values, _, _)| values),
+                            true,
                         ),
                         Some(keys::KIND) => {
                             keys::show(ui, card, chain, &params, commands, observed)
@@ -2039,20 +2040,26 @@ impl DeviceEditor {
                             commands,
                             live.map_or(&[][..], |(scope, _, _)| scope),
                         ),
-                        Some(18) => twin::show(
-                            ui,
-                            card,
-                            chain,
-                            &params,
-                            commands,
-                            twin::Live {
-                                scope: observed,
-                                reader: self
-                                    .device_meters
-                                    .as_ref()
-                                    .and_then(|m| m.instrument_reader(chain.session, chain.track)),
-                            },
-                        ),
+                        Some(18) => {
+                            let reader = self
+                                .device_meters
+                                .as_ref()
+                                .and_then(|m| m.instrument_reader(chain.session, chain.track));
+                            twin::show(
+                                ui,
+                                card,
+                                chain,
+                                &params,
+                                commands,
+                                chain.track.into(),
+                                twin::Live {
+                                    scope: observed,
+                                    input: reader.and_then(|(track, r)| r.twin_input(track)),
+                                    actions: reader
+                                        .and_then(|(track, r)| r.instrument_actions(track)),
+                                },
+                            )
+                        }
                         _ => {}
                     }
                     if !matches!(

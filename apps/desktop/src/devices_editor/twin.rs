@@ -5,7 +5,10 @@
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
 use ndms_session::{
     Command, Stamp,
-    twin::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide},
+    twin::{
+        TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide,
+        TwinSource,
+    },
 };
 
 use super::{Card, Chain, parameters::Parameter};
@@ -20,7 +23,9 @@ mod sound;
 #[derive(Default, Clone, Copy)]
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
-    pub reader: Option<(usize, &'a ndms_engine::InstrumentReadback)>,
+    /// Live keys for step recording. A rack chain has none.
+    pub input: Option<&'a std::sync::Arc<ndms_engine::TwinInput>>,
+    pub actions: Option<&'a ndms_effects::ActionSender>,
 }
 #[cfg(test)]
 mod tests;
@@ -44,6 +49,7 @@ struct Controls<'a> {
     chain: Chain<'a>,
     params: &'a [Parameter],
     commands: &'a mut Vec<Command>,
+    source: TwinSource<'a>,
 }
 
 impl Controls<'_> {
@@ -121,7 +127,7 @@ impl Controls<'_> {
     }
 }
 
-const KIND: i32 = 18;
+pub(super) const KIND: i32 = 18;
 const EDIT_BEAT: &str = "twin-edit-beat";
 
 impl super::DeviceEditor {
@@ -147,6 +153,7 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
+    source: TwinSource<'_>,
     live: Live<'_>,
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
@@ -246,6 +253,7 @@ pub(super) fn show(
             chain,
             params,
             commands,
+            source,
         };
         ui.horizontal_wrapped(|ui| {
             controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
@@ -278,7 +286,7 @@ pub(super) fn show(
                 sequencer::show(ui, &mut controls, live, &format!("{prefix}.{bank}."))
             });
         } else if tab == Tab::Matrix && !compact {
-            match chain.session.twin_routes(chain.track, part) {
+            match chain.session.twin_routes(source, part) {
                 Ok(routes) => {
                     show_matrix(ui, stamp, side, part, &routes, |edit| controls.edit(edit));
                     sound::macros(ui, &mut controls, prefix);

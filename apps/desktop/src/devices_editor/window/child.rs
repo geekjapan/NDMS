@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
-        aurora, device_name, mosaic,
+        aurora, device_name, grain, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
-        registered_slug, sampler,
+        registered_slug, sampler, twin,
     },
     settings::Language,
     theme,
@@ -72,7 +72,7 @@ pub(in crate::devices_editor) struct ChildWindow {
     states: VecDeque<(Weak<ProjectDocument>, PresetId)>,
     page: Option<(Weak<ProjectDocument>, Page)>,
     pending: Option<(Stamp, Vec<Command>, PresetId)>,
-    aurora: aurora::Editor,
+    own: OwnEditors,
 }
 
 impl ChildWindow {
@@ -84,7 +84,7 @@ impl ChildWindow {
             states: VecDeque::from([(session.document_identity(), None)]),
             page: None,
             pending: None,
-            aurora: aurora::Editor::default(),
+            own: OwnEditors::default(),
         }
     }
 
@@ -92,7 +92,7 @@ impl ChildWindow {
         &mut self,
         parent: Card<'_>,
         chain: Chain<'_>,
-    ) -> Option<(&Page, PresetId, &mut aurora::Editor)> {
+    ) -> Option<(&Page, PresetId, &mut OwnEditors)> {
         let (current, preset) = self
             .states
             .iter()
@@ -104,7 +104,7 @@ impl ChildWindow {
         {
             self.page = Some((current.clone(), self.target.child?.resolve(parent, chain)?));
         }
-        Some((&self.page.as_ref()?.1, *preset, &mut self.aurora))
+        Some((&self.page.as_ref()?.1, *preset, &mut self.own))
     }
 
     pub(super) fn expect_edit(&mut self, stamp: Stamp, commands: &[Command], preset: PresetId) {
@@ -208,6 +208,7 @@ enum NativePanel {
     Chamber(Box<ndms_effects::ChamberIrPreview>),
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
+    Twin(Vec<u8>),
     Sampler(sampler::RackSample),
 }
 
@@ -219,8 +220,15 @@ pub(super) struct Context<'a> {
     pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
 }
 
+/// Editors that hold the open child's own sample or table.
+#[derive(Default)]
+pub(super) struct OwnEditors {
+    aurora: aurora::Editor,
+    grain: grain::Editor,
+}
+
 pub(super) struct Editors<'a> {
-    pub(super) aurora: &'a mut aurora::Editor,
+    pub(super) own: &'a mut OwnEditors,
     pub(super) sampler: &'a mut sampler::Editor,
     pub(super) mosaic: &'a mut mosaic::Editor,
 }
@@ -304,8 +312,8 @@ impl Page {
         editors: Editors<'_>,
     ) {
         use crate::devices_editor::{
-            bass, consort, effect_panel, envelope, filter_graph, keys, midi_kind, midi_panel,
-            operator, pendulum, pentad, physical, synth, volt,
+            bass, consort, effect_panel, envelope, filter_graph, flux, keys, midi_kind, midi_panel,
+            operator, pendulum, pentad, physical, synth, twin, volt,
         };
 
         // Rack slots have no track device ID. Session identities start at one.
@@ -417,8 +425,12 @@ impl Page {
                 let mut values = [0.; ndms_instruments::GRAIN_SCOPE_VALUES];
                 let count = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut values));
                 let scope = &values[..count];
+                let actions = rack.and_then(|(rack, i)| rack.instrument_actions(i));
+                let rate = rack.and(meters).map(crate::playback::DeviceMeters::rate);
+                // A rack instrument has no output tap, so its spectra stay empty.
+                let live = rate.map(|rate| (scope, rate, &[][..]));
                 match self.builtin {
-                    0 => synth::show(ui, card, chain, params, &mut edits, None, false),
+                    0 => synth::show(ui, card, chain, params, &mut edits, live, false),
                     sampler::KIND => {
                         if let (
                             Some(NativePanel::Sampler(sample)),
@@ -445,6 +457,7 @@ impl Page {
                                     sample,
                                     scope,
                                     lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
+                                    actions,
                                     position: rack
                                         .and_then(|(rack, chain)| rack.sampler_position(chain)),
                                     destination: &destination,
@@ -452,10 +465,10 @@ impl Page {
                             );
                         }
                     }
-                    2 => physical::show(ui, card, chain, params, &mut edits, None),
+                    2 => physical::show(ui, card, chain, params, &mut edits, live),
                     aurora::KIND => {
                         if let Some(NativePanel::Aurora(bytes)) = &self.panel {
-                            editors.aurora.show(
+                            editors.own.aurora.show(
                                 ui,
                                 card,
                                 chain,
@@ -483,7 +496,38 @@ impl Page {
                         envelope::show(ui, card, chain, params, &mut edits, scope);
                         filter_graph::show(ui, card, chain, params, &mut edits, None);
                     }
-                    8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
+                    pendulum::KIND => {
+                        let live = ndms_instruments::PendulumSnapshot::read(scope);
+                        pendulum::show(ui, card, chain, params, &mut edits, live, actions);
+                    }
+                    grain::KIND => {
+                        let source = grain::Source::Rack(scope, rate);
+                        editors
+                            .own
+                            .grain
+                            .show(ui, card, chain, params, source, &mut edits);
+                    }
+                    flux::KIND => flux::show(
+                        ui,
+                        card,
+                        chain,
+                        params,
+                        &mut edits,
+                        rack.map(|_| scope),
+                        false,
+                    ),
+                    twin::KIND => {
+                        envelope::show(ui, card, chain, params, &mut edits, scope);
+                        if let Some(NativePanel::Twin(state)) = &self.panel {
+                            let live = twin::Live {
+                                scope,
+                                input: None,
+                                actions,
+                            };
+                            let source = ndms_session::twin::TwinSource::Chain(state);
+                            twin::show(ui, card, chain, params, &mut edits, source, live);
+                        }
+                    }
                     operator::KIND => {
                         let wheel = rack
                             .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -497,7 +541,7 @@ impl Page {
                             operator::Live {
                                 voices: rack
                                     .and_then(|(rack, i)| u32::try_from(rack.voice_count(i)?).ok()),
-                                actions: rack.and_then(|(rack, i)| rack.instrument_actions(i)),
+                                actions,
                                 scope,
                                 spectrum: None,
                                 pitch_wheel: wheel,
@@ -544,12 +588,23 @@ impl Page {
                     }
                     _ => {}
                 }
-                if matches!(self.builtin, 2 | 13 | mosaic::KIND | 18) {
+                if matches!(self.builtin, 2 | 13 | mosaic::KIND) {
                     envelope::show(ui, card, chain, params, &mut edits, scope);
+                    filter_graph::show(ui, card, chain, params, &mut edits, None);
                 }
             }
         });
         let mut values: Vec<(usize, f32)> = Vec::new();
+        let mut set = |index, value| {
+            if !address.supports_parameter(self.builtin, index) {
+                return;
+            }
+            if let Some(existing) = values.iter_mut().find(|entry| entry.0 == index) {
+                existing.1 = value;
+            } else {
+                values.push((index, value));
+            }
+        };
         let mut root = None;
         let mut program = None;
         for edit in edits {
@@ -558,11 +613,27 @@ impl Page {
                     device,
                     index,
                     value,
-                } if device == id && address.supports_parameter(self.builtin, index) => {
-                    if let Some(existing) = values.iter_mut().find(|entry| entry.0 == index) {
-                        existing.1 = value as f32;
-                    } else {
-                        values.push((index, value as f32));
+                } if device == id => set(index, value as f32),
+                Command::SetBuiltinDeviceParameters { values, .. } => {
+                    for (index, value) in values {
+                        set(index, value as f32);
+                    }
+                }
+                // A Twin part takes its sound from a preset, without a tag for the device.
+                Command::ApplyDevicePreset { patch, .. } if self.builtin == twin::KIND => {
+                    for (index, value) in patch.values.into_iter().enumerate() {
+                        if let Some(value) = value {
+                            set(index, value);
+                        }
+                    }
+                }
+                Command::EditTwin { edit, .. } => {
+                    if let ChildAddress::Rack {
+                        outer_chain, chain, ..
+                    } = address
+                    {
+                        let edit = RackEdit::EditTwin { chain, edit };
+                        commands.push(rack_command(parent.id, outer_chain, edit));
                     }
                 }
                 Command::EditAuroraWavetable { device, osc, edit }
@@ -621,8 +692,10 @@ impl ChildAddress {
         if stage == DeviceKind::Instrument && builtin == 4 {
             &[PageMode::Gui]
         } else if has_dedicated_panel(stage, builtin)
-            || matches!(builtin, mosaic::KIND | aurora::KIND | sampler::KIND)
-                && self.instrument_chain(parent).is_some()
+            || matches!(
+                builtin,
+                mosaic::KIND | aurora::KIND | sampler::KIND | twin::KIND
+            ) && self.instrument_chain(parent).is_some()
         {
             &[PageMode::Gui, PageMode::Params]
         } else {
@@ -686,6 +759,17 @@ impl ChildAddress {
                 let (params, view) =
                     if stage == DeviceKind::Instrument && child.payload.rack().is_none() {
                         let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+                        if child.kind == grain::KIND {
+                            let address = ndms_project::RackGrainAddress {
+                                track: context.session.track_index(context.track)?,
+                                drum: outer_chain,
+                                chain,
+                            };
+                            let row = ndms_racks::grain_row(context.session.document(), address);
+                            if let Ok(Some(row)) = row {
+                                value["sampler"] = row.clone();
+                            }
+                        }
                         let native = if child.kind == sampler::KIND {
                             if let Some(sample) = &part.sampler {
                                 value["sampler"] = sample.editor_settings();
@@ -736,6 +820,9 @@ impl ChildAddress {
                             aurora::KIND => {
                                 Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
                             }
+                            twin::KIND => Some(NativePanel::Twin(
+                                child.payload.bytes().unwrap_or_default().to_vec(),
+                            )),
                             sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
                                 part.sampler.clone(),
                                 &value["sampler"],
@@ -1013,7 +1100,7 @@ fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {
     match stage {
         DeviceKind::Audio => crate::devices_editor::effect_panel::has_panel(builtin),
         DeviceKind::Midi => crate::devices_editor::midi_kind(builtin).is_some(),
-        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 18),
+        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6..=11 | 13..=16),
     }
 }
 

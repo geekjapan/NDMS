@@ -115,6 +115,7 @@ pub(super) enum Target<'a> {
         sample: &'a RackSample,
         scope: &'a [f32],
         lfo: Option<ndms_instruments::LfoPlayback>,
+        actions: Option<&'a ndms_effects::ActionSender>,
         position: Option<f32>,
         destination: &'a ndms_session::PreparedSampleTarget,
     },
@@ -697,6 +698,10 @@ fn sample_page(
             Change::RemoveWarp(index) => remove_warp(program, index),
             Change::Audition(frame) => {
                 if let Target::Track {
+                    actions: Some(actions),
+                    ..
+                }
+                | Target::Rack {
                     actions: Some(actions),
                     ..
                 } = target

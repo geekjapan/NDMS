@@ -207,6 +207,11 @@ pub enum RackEdit {
         edit: ndms_instruments::aurora_authoring::TableEdit,
     },
     #[serde(skip)]
+    EditTwin {
+        chain: usize,
+        edit: crate::twin::TwinEdit,
+    },
+    #[serde(skip)]
     EditSampler {
         chain: usize,
         root: Option<u8>,
@@ -646,6 +651,7 @@ pub(crate) fn apply(
                 false
             }
         }
+        RackEdit::EditTwin { chain, edit } => crate::twin::apply_rack(rack, *chain, edit)?,
         RackEdit::EditSampler {
             chain,
             root,

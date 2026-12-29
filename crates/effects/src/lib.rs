@@ -782,7 +782,7 @@ impl Effect {
 
     fn queue_actions(
         &mut self,
-        filter: fn(&str) -> Option<fn(u32, i32) -> bool>,
+        filter: fn(&str) -> Option<action::ActionFilter>,
     ) -> Option<ActionSender> {
         self.processor.as_ref()?;
         let filter = filter(self.id?)?;

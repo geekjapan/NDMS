@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{self, Event, Modifiers, RawInput, Rect, epaint::ClippedShape};
+use eframe::egui::{self, Event, Modifiers, RawInput, Rect, Shape, epaint::ClippedShape};
 use ndms_engine::Renderer;
 use ndms_project::{PreparedAudio, ProjectDocument};
-use ndms_racks::{Chain, Child, RackKind, RackState};
-use ndms_session::{Command, DeviceKind, ProjectSession, RhythmEdit};
+use ndms_racks::{Chain, Child, EmbeddedSample, Payload, RackKind, RackState};
+use ndms_session::{Command, DeviceKind, ProjectSession, RackEdit, RhythmEdit};
 use serde_json::json;
 
 use super::super::{self as window, ChildAddress, ChildOpen, PageMode};
@@ -92,7 +92,16 @@ impl Bench {
         for _ in 0..3 {
             self.draw(vec![]);
         }
-        self.draw(vec![]).0
+        loop {
+            let shapes = self.draw(vec![]).0;
+            // Grain reads its waveform on a thread.
+            if !shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Loading waveform…")
+            }) {
+                return shapes;
+            }
+            std::thread::yield_now();
+        }
     }
 
     fn picture(&mut self) -> String {
@@ -308,4 +317,167 @@ fn rhythm_voice_windows_show_and_reset_their_own_insert() {
     assert!(bench.click("Reset peaks").is_empty());
     bench.play(8);
     assert!(held(&bench) < before - 3.0, "{before} {}", held(&bench));
+}
+
+fn sounding_chain(kind: i32, trigger: i32, key: [i32; 2]) -> Chain {
+    Chain {
+        trigger,
+        key,
+        instrument: Child {
+            kind,
+            ..Default::default()
+        },
+        sampler: (kind == 1).then(|| EmbeddedSample {
+            root: 60,
+            loop_enabled: false,
+            channels: 1,
+            frames: 48_000,
+            sample_rate: 48_000.0,
+            samples: (0..48_000).map(|at| (at as f32 * 0.05).sin()).collect(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Two chains with the same instrument. Pitch 48 plays the first, 72 the second.
+fn instrument_rack(kind: i32, nested: bool, pitch: Option<i32>) -> ProjectSession {
+    let mut rack = RackState::empty(if nested {
+        RackKind::Drum
+    } else {
+        RackKind::Instrument
+    });
+    rack.chains = if nested {
+        vec![
+            sounding_chain(kind, 48, [0, 127]),
+            sounding_chain(kind, 72, [0, 127]),
+        ]
+    } else {
+        vec![
+            sounding_chain(kind, -1, [0, 59]),
+            sounding_chain(kind, -1, [60, 127]),
+        ]
+    };
+    if nested {
+        let mut root = RackState::empty(RackKind::Instrument);
+        root.chains = vec![Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(rack)),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        rack = root;
+    }
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let notes: Vec<_> = pitch
+        .iter()
+        .map(|pitch| json!({"pitch":pitch,"start":0,"length":4,"velocity":0.9}))
+        .collect();
+    ProjectSession::new(
+        doc.with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,
+            "instrument":{"kind":3,"state":state},
+            "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,"notes":notes}]}]}))
+            .unwrap(),
+    )
+}
+
+fn instrument_window(kind: i32, nested: bool, pitch: Option<i32>) -> Bench {
+    let address = ChildAddress::Rack {
+        outer_chain: nested.then_some(0),
+        chain: 0,
+        stage: DeviceKind::Instrument,
+        slot: 0,
+    };
+    let song = instrument_rack(kind, nested, pitch);
+    let mut bench = Bench::open(song, DeviceKind::Instrument, address);
+    if kind == 18 {
+        bench.click("Env");
+    }
+    bench.play(9_600);
+    bench
+}
+
+#[test]
+fn every_rack_instrument_window_shows_its_own_notes_and_not_its_sibling() {
+    // The chain menu of the pinned RackCard.Chains.cs:547-560 and the Sampler. The Mosaic needs
+    // a sample, and the Synth card reads nothing from its instrument.
+    const KINDS: [i32; 13] = [1, 2, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 18];
+    let mut wrong = Vec::new();
+    for (kind, nested) in KINDS
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+    {
+        let mut idle = instrument_window(kind, nested, None);
+        let silent = idle.picture();
+        idle.editor.device_meters = None;
+        // Flux reports where its vector stands, which a note does not move.
+        let live = if kind == 11 {
+            idle.picture()
+        } else {
+            instrument_window(kind, nested, Some(48)).picture()
+        };
+        if live == silent {
+            wrong.push((kind, nested, "stays empty"));
+        }
+        if instrument_window(kind, nested, Some(72)).picture() != silent {
+            wrong.push((kind, nested, "follows the other chain"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn twin_and_grain_windows_edit_and_name_only_their_own_chain() {
+    let mut bench = instrument_window(18, true, None);
+    let edits = bench.click("A → B");
+    let track = bench.session.track_id(0).unwrap();
+    let rack = bench.session.device_id(track, DeviceKind::Instrument, 0);
+    let [
+        Command::EditNestedDrumRack {
+            rack: target,
+            outer_chain: 0,
+            edit: RackEdit::EditTwin { chain: 0, .. },
+        },
+    ] = &edits[..]
+    else {
+        panic!("{edits:?}");
+    };
+    assert_eq!(Some(*target), rack);
+    bench.session.apply(bench.session.stamp(), &edits).unwrap();
+
+    let mut song = instrument_rack(10, true, None);
+    // Several factory presets share a sample.
+    let mut sources: Vec<_> = ndms_session::preset::factory_catalog()
+        .iter()
+        .filter(|preset| preset.kind == DeviceKind::Instrument && preset.builtin_kind == 10)
+        .filter_map(|preset| preset.patch(true)?.grain_source)
+        .collect();
+    sources.dedup_by_key(|source| source.name());
+    sources.truncate(2);
+    let track = song.track_id(0).unwrap();
+    let rack = song.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    for (chain, &source) in sources.iter().enumerate() {
+        let edit = Command::EditNestedDrumRack {
+            rack,
+            outer_chain: 0,
+            edit: RackEdit::LoadGrainSource { chain, source },
+        };
+        song.apply(song.stamp(), &[edit]).unwrap();
+    }
+    for chain in 0..2 {
+        let address = ChildAddress::Rack {
+            outer_chain: Some(0),
+            chain,
+            stage: DeviceKind::Instrument,
+            slot: 0,
+        };
+        let copy = ProjectSession::new(song.document().clone());
+        let mut bench = Bench::open(copy, DeviceKind::Instrument, address);
+        text_position(&bench.shapes(), sources[chain].name());
+        let sibling = sources[1 - chain].name();
+        assert!(!bench.picture().contains(sibling), "{sibling}");
+    }
 }

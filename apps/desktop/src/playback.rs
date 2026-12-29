@@ -517,6 +517,11 @@ impl DeviceMeters {
         reader.lfo_playback(index, 0, 0)
     }
 
+    /// The sample rate of the observed graph.
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
+
     pub(crate) fn instrument_actions(
         &self,
         session: &ProjectSession,
