@@ -108,6 +108,165 @@ fn finish(app: &mut Desktop, ctx: &Context, error: bool) {
     assert_eq!(notice.error, error, "{}", notice.message);
 }
 
+fn pick(panel: &Panel, app: &mut Desktop, expected: &str, file: Option<PathBuf>) {
+    let mut opened = false;
+    let cancel = file.is_none();
+    let before = session(app).stamp();
+    app.begin_rhythm_sample(&panel.ctx, |name| {
+        assert_eq!(name, expected);
+        opened = true;
+        file
+    })
+    .unwrap();
+    assert!(opened, "no picker for {expected}");
+    if cancel {
+        assert!(app.card_job.is_none());
+        assert_eq!(session(app).stamp(), before);
+    } else {
+        finish(app, &panel.ctx, false);
+        assert_eq!(session(app).stamp().revision, before.revision + 1);
+    }
+}
+
+fn apply_click(panel: &Panel, app: &mut Desktop, label: &str) {
+    let commands = click(panel, app, label);
+    assert_eq!(commands.len(), 1);
+    let project = &mut app.workspace.as_mut().unwrap().session;
+    project.apply_manual(project.stamp(), &commands).unwrap();
+}
+
+#[test]
+fn sound_tab_offers_a_file_picker_before_the_first_sample() {
+    let panel = Panel::new(245.);
+    let mut app = desktop(&panel);
+    let shapes = panel.frame_for(session(&app), vec![]).0;
+    assert!(tests::find_text_position(&shapes, "Reverse").is_none());
+    assert!(click(&panel, &app, "Load file…").is_empty());
+    pick(&panel, &mut app, "Kick", None);
+    assert!(!session(&app).can_undo());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.wav");
+    signal(&path, 0.25);
+    assert!(click(&panel, &app, "Sample").is_empty());
+    pick(&panel, &mut app, "Kick", Some(path));
+    let before = hit(session(&app), 0);
+    assert!(click(&panel, &app, "Voice controls").is_empty());
+    let shapes = panel.frame_for(session(&app), vec![]).0;
+    for label in [
+        "Start", "Length", "Tune", "Decay", "Drive", "Level", "Reverse",
+    ] {
+        tests::text_position(&shapes, label);
+    }
+    for label in ["Tone", "Punch"] {
+        assert!(tests::find_text_position(&shapes, label).is_none());
+    }
+    apply_click(&panel, &mut app, "Reverse");
+    let reverse = hit(session(&app), 0);
+    assert!(reverse != before);
+    apply_click(&panel, &mut app, "Synth");
+    assert!(hit(session(&app), 0) != reverse);
+    apply_click(&panel, &mut app, "Sample");
+    assert!(hit(session(&app), 0) == reverse);
+}
+
+#[test]
+fn pad_menu_opens_the_picker_for_the_clicked_voice_and_preserves_the_playing_kit() {
+    let mut panel = Panel::new(248.);
+    panel.edit(RhythmEdit::AddVoiceFx { voice: 3, kind: 4 });
+    let mut app = desktop(&panel);
+    let track = session(&app).track_id(0).unwrap();
+    let before = session(&app).rhythm_state(track).unwrap();
+    let effects = session(&app).rhythm_voice_fx(track, 3).unwrap();
+    let pos = tests::text_position(&panel.frame_for(session(&app), vec![]).0, "Rim");
+    let menu = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let (_, edits) = panel.frame_for(
+        session(&app),
+        vec![Event::PointerMoved(pos), menu(true), menu(false)],
+    );
+    assert!(edits.is_empty());
+    assert!(click(&panel, &app, "Load sample…").is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rim.wav");
+    signal(&path, 0.5);
+    pick(&panel, &mut app, "Rim", Some(path));
+    let project = &mut app.workspace.as_mut().unwrap().session;
+    let loaded = project.rhythm_state(track).unwrap();
+    assert_eq!(loaded.selected_voice, 3);
+    assert!(loaded.sample_sources[3]);
+    assert_eq!(loaded.banks, before.banks);
+    assert_eq!(project.rhythm_voice_fx(track, 3).unwrap(), effects);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(project.rhythm_state(track).unwrap(), before);
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(project.rhythm_state(track).unwrap(), loaded);
+}
+
+#[test]
+fn missing_waveform_can_be_repaired_and_double_click_does_not_edit_the_region() {
+    let mut panel = Panel::new(325.);
+    let synth = hit(&panel.session, 0);
+    let document = panel.session.document();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][0]["instrument"]["voiceSamples"] = json!([
+        {"voice":0,"sample":"samples/gone.wav","source":"kit/03 Thump.wav"}
+    ]);
+    panel.session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let mut app = desktop(&panel);
+    assert!(hit(session(&app), 0) == synth);
+    tests::text_position(&panel.frame_for(session(&app), vec![]).0, "Thump");
+    assert!(click(&panel, &app, "Sample").is_empty());
+    pick(&panel, &mut app, "Kick", None);
+    assert!(click(&panel, &app, "Sample region").is_empty());
+    let wait = |app: &Desktop, label: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while tests::find_text_position(&panel.frame_for(session(app), vec![]).0, label).is_none() {
+            assert!(Instant::now() < until, "{label}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let graph_click = |app: &Desktop, time| {
+        let at = graph(&panel, app);
+        let (_, commands) = panel.input(
+            session(app),
+            RawInput {
+                time: Some(time),
+                events: vec![
+                    Event::PointerMoved(at),
+                    pointer(at, true, Modifiers::NONE),
+                    pointer(at, false, Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(commands.is_empty(), "{commands:?}");
+    };
+    wait(&app, "Waveform unavailable");
+    graph_click(&app, 1.);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restored.wav");
+    signal(&path, 0.5);
+    pick(&panel, &mut app, "Kick", Some(path));
+    wait(&app, "0.000 – 0.100 s");
+    let loaded = hit(session(&app), 0);
+    assert!(loaded != synth);
+    graph_click(&app, 2.);
+    app.begin_rhythm_sample(&panel.ctx, |_| panic!("single click opened the picker"))
+        .unwrap();
+    graph_click(&app, 2.1);
+    pick(&panel, &mut app, "Kick", None);
+    let project = &mut app.workspace.as_mut().unwrap().session;
+    project.undo(project.stamp()).unwrap();
+    assert!(hit(project, 0) == synth);
+    assert!(!project.document().warnings().is_empty());
+    project.redo(project.stamp()).unwrap();
+    assert!(hit(project, 0) == loaded);
+}
+
 #[test]
 fn native_drop_uses_first_decodable_audio_and_selects_the_pad_in_one_undo() {
     let mut panel = Panel::new(245.);
@@ -302,7 +461,8 @@ fn stale_queued_or_decoding_files_do_not_overwrite_a_new_edit() {
         let mut app = desktop(&panel);
         drop_files(&panel, &app, "Tom", std::slice::from_ref(&path));
         if started {
-            app.tick_card_job(&panel.ctx);
+            app.begin_rhythm_sample(&panel.ctx, |_| unreachable!())
+                .unwrap();
             assert!(app.card_job.is_some());
         }
         let project = &mut app.workspace.as_mut().unwrap().session;

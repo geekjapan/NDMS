@@ -446,9 +446,7 @@ impl Desktop {
     }
 
     pub(super) fn tick_card_job(&mut self, ctx: &Context) {
-        if let Some(request) = rhythm::Request::take(ctx)
-            && let Err(error) = self.begin_rhythm_sample(ctx, request)
-        {
+        if let Err(error) = self.begin_rhythm_sample(ctx, rhythm::choose) {
             self.error("Could not load the Rhythm sample", error);
         }
         if let Some(drop) = crate::browser::ClipSampleDrop::take(ctx)

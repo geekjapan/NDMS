@@ -9,12 +9,13 @@ use super::{Completed, Desktop, decode_sample};
 
 #[derive(Clone)]
 pub(crate) enum Source {
+    Choose(&'static str),
     Browser(PathBuf),
     Files(Vec<PathBuf>),
 }
 
 #[derive(Clone)]
-pub(super) struct Request {
+struct Request {
     stamp: Stamp,
     track: TrackId,
     voice: u8,
@@ -26,7 +27,7 @@ impl Request {
         Id::new("rhythm-voice-sample")
     }
 
-    pub(super) fn take(ctx: &Context) -> Option<Self> {
+    fn take(ctx: &Context) -> Option<Self> {
         ctx.data_mut(|data| data.remove_temp::<Option<Self>>(Self::key()).flatten())
     }
 }
@@ -44,12 +45,28 @@ impl Source {
     }
 }
 
+pub(super) fn choose(voice: &str) -> Option<PathBuf> {
+    crate::chooser::FileDialog::new()
+        .set_title(format!("Load a sample into {voice}"))
+        .add_filter("Audio", crate::browser::AUDIO_EXTENSIONS)
+        .pick_file()
+}
+
 impl Desktop {
-    pub(super) fn begin_rhythm_sample(
+    pub(crate) fn begin_rhythm_sample(
         &mut self,
         ctx: &Context,
-        request: Request,
+        pick: impl FnOnce(&str) -> Option<PathBuf>,
     ) -> Result<(), String> {
+        let Some(Request {
+            stamp,
+            track,
+            voice,
+            source,
+        }) = Request::take(ctx)
+        else {
+            return Ok(());
+        };
         self.check_card_file_edit()?;
         if self.card_job.is_some()
             || self.strata_capture.is_some()
@@ -62,12 +79,6 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
-        let Request {
-            stamp,
-            track,
-            voice,
-            source,
-        } = request;
         let assignment = session
             .prepare_sample_assignment(
                 stamp,
@@ -76,33 +87,35 @@ impl Desktop {
                 &format!("Sample {}", usize::from(voice) + 1),
             )
             .map_err(|error| error.to_string())?;
-        if let Source::Browser(path) = &source
-            && !self.browser.in_approved_folder(path)
-        {
-            return Err("The sample is outside its approved folder.".into());
-        }
+        let from_browser = matches!(source, Source::Browser(_));
+        let paths = match source {
+            Source::Choose(name) => {
+                let Some(path) = pick(name) else {
+                    return Ok(());
+                };
+                vec![path]
+            }
+            Source::Browser(path) => {
+                if !self.browser.in_approved_folder(&path) {
+                    return Err("The sample is outside its approved folder.".into());
+                }
+                vec![path]
+            }
+            Source::Files(paths) => paths,
+        };
         self.start_card_job(ctx, false, move || {
-            let asset = match source {
-                Source::Browser(path) => {
-                    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
-                    if canonical != path {
-                        return Err("The sample is outside its approved folder.".into());
-                    }
-                    decode_sample(&path)?
+            let mut result = Err("Choose a WAV, AIFF, FLAC or MP3 file.".to_owned());
+            for path in paths {
+                if from_browser && path.canonicalize().map_err(|error| error.to_string())? != path {
+                    return Err("The sample is outside its approved folder.".into());
                 }
-                Source::Files(paths) => {
-                    let mut result = Err("Choose a WAV, AIFF, FLAC or MP3 file.".to_owned());
-                    for path in paths {
-                        result = decode_sample(&path);
-                        if result.is_ok() {
-                            break;
-                        }
-                    }
-                    result?
+                result = decode_sample(&path);
+                if result.is_ok() {
+                    break;
                 }
-            };
+            }
             let (edit, _) = assignment
-                .prepare(asset)
+                .prepare(result?)
                 .map_err(|error| error.to_string())?;
             Ok(Completed::Edit {
                 expected: stamp,
