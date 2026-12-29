@@ -282,3 +282,118 @@ fn f2337_starting_a_take_restores_the_saved_clock_before_capture() {
     assert!(!session.can_undo());
     app.recording_action(RecordingAction::Stop, &ctx);
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_manual_unmute_releases_only_the_gate_even_when_already_unmuted_on_disk() {
+    let (root, mut app, ctx) = setup(
+        br#"
+        on("midiCc", () => {
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.set_track_mute({trackId, mute:true});
+            nota.set_tempo({bpm:150});
+        });
+        "#,
+        1.,
+    );
+    let workspace = app.workspace.as_ref().unwrap();
+    let track = workspace.session.track_id(0).unwrap();
+    let original = workspace.session.document().manifest().clone();
+    app.playback.play_recording_test_clock();
+    wait_for(&mut app, &ctx, "before manual", audible);
+    app.scripts.midi_event(&ctx, None, false, 0, 1, 1);
+    wait_for(&mut app, &ctx, "temporary mute", |s| {
+        silent(s) && s.session_bpm == 150.
+    });
+    app.dispatch(
+        crate::Action::Commands(vec![Command::SetMute {
+            track,
+            value: false,
+        }]),
+        &ctx,
+    );
+    wait_for(&mut app, &ctx, "manual unmute", |s| {
+        audible(s) && s.session_bpm == 150.
+    });
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(!session.can_undo() && !session.is_dirty());
+    let saved = root.path().join("Manual.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    assert_eq!(ProjectDocument::open(&saved).unwrap().manifest(), &original);
+    app.scripts.revoke_approval();
+    wait_for(&mut app, &ctx, "revoked", |s| {
+        audible(s) && s.session_bpm == 120.
+    });
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_track_header_shows_temporary_controls_and_restores_when_hidden() {
+    let (_root, mut app, ctx) = setup(
+        br#"
+        on("midiCc", () => {
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.rename_track({trackId,name:"Watching"});
+            nota.set_track_color({trackId,colorIndex:4});
+            nota.set_track_mute({trackId,mute:true});
+            nota.set_tempo({bpm:150});
+        });
+        "#,
+        1.,
+    );
+    app.scripts.midi_event(&ctx, None, false, 0, 1, 1);
+    wait_for(&mut app, &ctx, "stopped preview", |s| {
+        !s.playing && s.session_bpm == 150.
+    });
+    let workspace = app.workspace.as_ref().unwrap();
+    let track = &workspace.song.tracks[0];
+    assert_eq!(track.title, "Watching");
+    assert!(track.mute);
+    assert_eq!(track.color, 4);
+    assert_eq!(
+        workspace.session.document().manifest()["tracks"][0]["name"],
+        "Signal"
+    );
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 720.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::mixer::show(
+                    ui,
+                    &workspace.song,
+                    &workspace.session,
+                    None,
+                    (&[], None),
+                    false,
+                );
+            });
+        },
+    );
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Mixer · Watching"))
+    );
+    app.scripts_visible = false;
+    wait_for(&mut app, &ctx, "hidden", |s| {
+        !s.playing && s.session_bpm == 120.
+    });
+    let workspace = app.workspace.as_ref().unwrap();
+    let track = &workspace.song.tracks[0];
+    assert_eq!(track.title, "Signal");
+    assert!(!track.mute);
+    assert_eq!(track.color, 0);
+    assert!(!workspace.session.can_undo() && !workspace.session.is_dirty());
+}
