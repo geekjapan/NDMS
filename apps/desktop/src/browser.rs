@@ -515,6 +515,7 @@ impl BrowserState {
         self.preferences
             .presets
             .iter()
+            .filter(|preset| ndms_session::preset::valid_preset_name(preset.name()))
             .filter_map(|preset| Some((preset.name(), preset.palette_patch()?)))
     }
 
@@ -3123,21 +3124,32 @@ impl BrowserState {
         Ok(changed)
     }
 
-    /// Returns the name of the new preset.
-    fn import_preset(&mut self, file: &Path) -> Result<String, String> {
+    /// Returns the name of the new preset and the sentence about parts that were left out.
+    fn import_preset(&mut self, file: &Path) -> Result<(String, String), String> {
         let settings = self
             .settings_path()
             .filter(|_| self.mcp_preset_store_available())
             .ok_or("Saved preset storage is unavailable.")?;
-        let preset = presets::Preset::import(file)?;
-        let name = preset.name().to_owned();
-        self.preferences.presets.push(preset);
+        let mut folders: Vec<_> = self
+            .samples_location()
+            .map(Into::into)
+            .into_iter()
+            .collect();
+        folders.extend(self.preferences.roots.iter().cloned());
+        let imported = presets::Preset::import(file, &folders)?;
+        let name = imported.preset.name().to_owned();
+        let notice = imported.notice();
+        self.preferences.presets.push(imported.preset);
         if let Err(error) = self.preferences.save(&settings) {
             self.preferences.presets.pop();
             return Err(error);
         }
         self.dirty = false;
-        Ok(name)
+        let left_out = notice
+            .strip_prefix(&format!("Imported preset “{name}”."))
+            .unwrap_or_default()
+            .to_owned();
+        Ok((name, left_out))
     }
 
     fn pump_preset_storage(&mut self, action: presets::StorageAction) -> Result<(), String> {
@@ -3315,8 +3327,9 @@ impl BrowserState {
                     .add_filter(tr.text("Preset"), &["notapreset"])
                     .pick_file()
                     .map_or(Ok(()), |file| {
-                        let name = self.import_preset(&file)?;
-                        self.notice = Some(Ok(tr.format("Imported preset “{0}”.", &[&name])));
+                        let (name, left_out) = self.import_preset(&file)?;
+                        self.notice =
+                            Some(Ok(tr.format("Imported preset “{0}”.", &[&name]) + &left_out));
                         Ok(())
                     }),
                 Request::SavedDevice(action) => {

@@ -1059,7 +1059,7 @@ pub(crate) fn query(
     let bpm = || {
         session
             .playback_tempo()
-            .map(|tempo| tempo.bpm_at(state.position_beats))
+            .map(|tempo| tempo.clock_bpm(state.position_beats))
             .map_err(|_| "Project tempo map is invalid".to_string())
     };
     match name {
@@ -1194,6 +1194,7 @@ pub(crate) fn edit(
     expected: Stamp,
     toolsets: Toolsets,
     sample_rate: u32,
+    playhead: f64,
 ) -> Result<Value, String> {
     let apply = |session: &mut ProjectSession, commands: &[Command]| {
         session.apply(expected, commands).map_err(session_error)
@@ -1403,7 +1404,7 @@ pub(crate) fn edit(
         | "delete_scene"
         | "set_scene"
         | "set_session_clip"
-        | "set_session_slot_stop_button" => launcher::edit(name, args, session, expected),
+        | "set_session_slot_stop_button" => launcher::edit(name, args, session, expected, playhead),
         "set_clip_controller"
         | "set_record_input"
         | "set_input_channels"

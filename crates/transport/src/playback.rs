@@ -194,7 +194,7 @@ impl Transport {
         }
         let marker = self.meter.at_beat(self.anchor_beat).marker;
         let pulses = u64::from(bars) * u64::from(marker.pulses_per_bar());
-        let frames_per_beat = self.sample_rate * 60.0 / self.tempo.bpm_at(self.anchor_beat);
+        let frames_per_beat = self.sample_rate * 60.0 / self.tempo.clock_bpm(self.anchor_beat);
         let frames_per_pulse =
             marker.beats_per_bar() * frames_per_beat / f64::from(marker.pulses_per_bar());
         let frames = (pulses as f64 * frames_per_pulse).round() as u64;
@@ -368,7 +368,7 @@ impl RenderSegment<'_> {
     }
 
     pub fn bpm(&self) -> f64 {
-        self.transport.tempo.bpm_at(self.beat)
+        self.transport.tempo.clock_bpm(self.beat)
     }
 
     /// Scheduled events in stable order, with their nearest-frame offsets in the

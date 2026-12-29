@@ -25,7 +25,7 @@ mod effect_panel;
 use effect_panel::preview::Audition;
 pub(crate) use effect_panel::{
     Request as EffectRequest,
-    preview::{insert_id, node_id},
+    preview::{insert_id, node_id, rack_macros},
     take_effect_previews,
 };
 mod envelope;
@@ -2035,7 +2035,7 @@ impl DeviceEditor {
                         card,
                         chain,
                         &params,
-                        self.device_meters.as_ref(),
+                        grain::Source::Track(self.device_meters.as_ref()),
                         commands,
                     ) {
                         self.effect_request = Some(EffectTarget {
@@ -2175,6 +2175,7 @@ impl DeviceEditor {
                             &params,
                             commands,
                             live.map(|(values, _, _)| values),
+                            true,
                         ),
                         Some(keys::KIND) => {
                             keys::show(ui, card, chain, &params, commands, observed)
@@ -2197,20 +2198,32 @@ impl DeviceEditor {
                                     .and_then(|(index, reader)| reader.mosaic(index)),
                             },
                         ),
-                        Some(18) => twin::show(
-                            ui,
-                            card,
-                            chain,
-                            &params,
-                            commands,
-                            twin::Live {
-                                scope: observed,
-                                reader: self
-                                    .device_meters
-                                    .as_ref()
-                                    .and_then(|m| m.instrument_reader(chain.session, chain.track)),
-                            },
-                        ),
+                        Some(18) => {
+                            let reader = self
+                                .device_meters
+                                .as_ref()
+                                .and_then(|m| m.instrument_reader(chain.session, chain.track));
+                            twin::show(
+                                ui,
+                                card,
+                                chain,
+                                &params,
+                                commands,
+                                chain.track.into(),
+                                twin::Live {
+                                    scope: observed,
+                                    keys: reader.and_then(|(track, r)| {
+                                        let input = r.twin_input(track)?;
+                                        Some(twin::Keys { input, gates: &[] })
+                                    }),
+                                    actions: reader
+                                        .and_then(|(track, r)| r.instrument_actions(track)),
+                                    lfos: twin::lfos(|part, lfo| {
+                                        reader?.1.lfo_playback(reader?.0, part, lfo)
+                                    }),
+                                },
+                            )
+                        }
                         _ => {}
                     }
                     if !matches!(
@@ -2235,14 +2248,11 @@ impl DeviceEditor {
                             commands,
                             live.map_or(&[][..], |(values, _, _)| values),
                         );
-                        filter_graph::show(
-                            ui,
-                            card,
-                            chain,
-                            &params,
-                            commands,
-                            live.map(|(_, rate, audio)| (rate, audio)),
-                        );
+                        let live = filter_graph::Live {
+                            spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                            scope: observed,
+                        };
+                        filter_graph::show(ui, card, chain, &params, commands, live);
                     }
                 }
                 if let Some(midi) = (card.stage == DeviceKind::Midi)

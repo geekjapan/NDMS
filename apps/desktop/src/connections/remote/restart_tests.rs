@@ -45,20 +45,32 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("Synthetic.nota");
         std::fs::create_dir(&project).unwrap();
-        std::fs::write(
-            project.join("project.json"),
-            json!({
-                "formatVersion":39,"transport":{"bpm":120},
-                "tracks":[{"type":0,"name":"Synthetic","volume":0.5}]
-            })
-            .to_string(),
-        )
-        .unwrap();
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
         ctx.style_mut(|style| style.animation_time = 0.0);
         ctx.enable_accesskit();
-        Self { root, project, ctx }
+        let fixture = Self { root, project, ctx };
+        fixture.write_project(&json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":0,"name":"Synthetic","volume":0.5}]
+        }));
+        fixture
+    }
+
+    /// The project the next launch opens.
+    pub(super) fn write_project(&self, manifest: &Value) {
+        std::fs::write(self.project.join("project.json"), manifest.to_string()).unwrap();
+    }
+
+    /// Store a device state beside the project and return its reference for the manifest.
+    pub(super) fn write_state(&self, bytes: &[u8]) -> String {
+        let (_, reference) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(bytes)
+            .unwrap();
+        let path = self.project.join(&reference);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        reference
     }
 
     /// Launch from the saved settings and draw the first frames.
@@ -114,7 +126,7 @@ impl Fixture {
         }
     }
 
-    fn press(&self, app: &mut Desktop, label: &str) {
+    pub(super) fn press(&self, app: &mut Desktop, label: &str) {
         self.frame(app, None);
         let nodes = self.nodes(app);
         let (target, _) = nodes
@@ -137,7 +149,14 @@ impl Fixture {
         );
     }
 
-    fn nodes(&self, app: &mut Desktop) -> Vec<(accesskit::NodeId, accesskit::Node)> {
+    fn shows(&self, app: &mut Desktop, label: &str) -> bool {
+        self.frame(app, None);
+        self.nodes(app)
+            .iter()
+            .any(|(_, node)| node.label() == Some(label))
+    }
+
+    pub(super) fn nodes(&self, app: &mut Desktop) -> Vec<(accesskit::NodeId, accesskit::Node)> {
         let output = self.frame(app, None);
         output.platform_output.accesskit_update.unwrap().nodes
     }
@@ -316,6 +335,8 @@ fn f2135_listeners_left_on_return_with_the_next_launch_and_stay_off_after_a_stop
 fn f2135_automatic_ports_keep_their_number_so_saved_clients_still_connect() {
     let fixture = Fixture::new();
     let mut app = fixture.launch();
+    app.mcp.port = 0;
+    app.remote.listen.port.clear();
     fixture.click(&mut app, MCP, "Start local server");
     fixture.click(&mut app, REMOTE, "Start on this computer");
     let before = (mcp_address(&app), app.remote.hub.address());
@@ -344,7 +365,7 @@ fn f2135_private_network_access_is_never_kept() {
 fn f2135_settings_without_the_new_switch_never_open_a_listener() {
     let port = free_port();
     for (saved, prefilled) in [
-        ("(classic:true)".to_owned(), 0),
+        ("(classic:true)".to_owned(), 3900),
         (
             format!("(classic:true,mcp_listener:Some((port:{port},toolsets:\"mixer\")))"),
             port,
@@ -497,4 +518,126 @@ fn f2135_a_busy_port_is_named_retried_and_can_be_turned_off() {
     fixture.until(&mut app, "MCP", |app| app.mcp.server.is_some());
     assert!(!app.remote.running() && refused(remote));
     fixture.quit(app);
+}
+
+/// Nota Settings.cs 192-208: MCP on 3900 and Remote on 7788, both off.
+#[test]
+fn f2135_the_first_ports_are_notas_and_nothing_listens_yet() {
+    let fixture = Fixture::new();
+    let app = fixture.launch();
+    assert_eq!(
+        (app.mcp.port, app.remote.listen.port.as_str()),
+        (3900, "7788")
+    );
+    assert!(app.mcp.server.is_none() && !app.remote.running());
+    fixture.quit(app);
+
+    // A port left automatic stays automatic.
+    let fixture = Fixture::new();
+    fixture.write_preferences(
+        "(mcp_listener:Some((port:0,toolsets:\"core\")),remote_listener:(port:0))",
+    );
+    let app = fixture.launch();
+    assert_eq!((app.mcp.port, app.remote.listen.port.as_str()), (0, ""));
+}
+
+impl Fixture {
+    /// Change the port on a Settings page while its listener runs.
+    fn change_port(&self, app: &mut Desktop, page: &str) {
+        app.settings.open();
+        self.press(app, page);
+        if page == REMOTE && !self.shows(app, "Change port") {
+            self.press(app, "Change address or port");
+        }
+        self.press(app, "Change port");
+        self.press(app, "Cancel");
+    }
+
+    /// An MCP client's edit reaches the project and one undo takes it back.
+    fn edit_and_undo(&self, app: &mut Desktop) {
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        let edit = self.call(
+            app,
+            "set_track_volume",
+            json!({"trackId":track,"volume":0.25}),
+        );
+        assert_eq!(edit["result"]["isError"], false, "{edit}");
+        assert_eq!(volume(app), Some(0.25));
+        app.dispatch(Action::Undo, &self.ctx);
+        assert_eq!(volume(app), Some(0.5));
+    }
+}
+
+#[test]
+fn f2135_a_running_listener_moves_to_another_port_without_a_stop() {
+    let fixture = Fixture::new();
+    let mut app = fixture.launch();
+    let (mcp, remote) = (loopback(free_port()), loopback(free_port()));
+    app.mcp.port = mcp.port();
+    app.mcp.toolsets = "mixer".into();
+    app.mcp.allow_transport = true;
+    app.remote.listen.port = remote.port().to_string();
+    fixture.click(&mut app, MCP, "Start local server");
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    fixture.click(&mut app, REMOTE, "New pairing code");
+
+    // A port that another program holds changes nothing.
+    let held = TcpListener::bind(loopback(0)).unwrap();
+    let busy = held.local_addr().unwrap().port();
+    app.mcp.port = busy;
+    app.remote.listen.port = busy.to_string();
+    for page in [MCP, REMOTE] {
+        fixture.change_port(&mut app, page);
+        let text = fixture.page(&mut app, page);
+        assert!(
+            text.contains(&format!("Port {busy} is already in use")),
+            "{page}: {text}"
+        );
+    }
+    // The reason stands with the port, above a client list that may need scrolling.
+    app.settings.open();
+    fixture.press(&mut app, REMOTE);
+    let nodes = fixture.nodes(&mut app);
+    let top = |text: &str| {
+        let (_, node) = nodes
+            .iter()
+            .find(|(_, node)| {
+                let label = node.label().or(node.value());
+                label.is_some_and(|label| label.starts_with(text))
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        node.bounds().unwrap().y0
+    };
+    assert!(top(&format!("Port {busy}")) < top("Paired clients"));
+    fixture.press(&mut app, "Cancel");
+    assert_eq!(mcp_address(&app), Some(mcp));
+    assert_eq!(app.remote.hub.address(), Some(remote));
+    assert!(app.mcp.allow_transport);
+    assert!(app.remote.hub.active_pairing_code().is_some());
+    assert!(remote_page_loads(remote));
+    fixture.edit_and_undo(&mut app);
+
+    let moved = (loopback(free_port()), loopback(free_port()));
+    app.mcp.port = moved.0.port();
+    app.remote.listen.port = moved.1.port().to_string();
+    fixture.change_port(&mut app, MCP);
+    fixture.change_port(&mut app, REMOTE);
+    assert_eq!(mcp_address(&app), Some(moved.0));
+    assert_eq!(app.remote.hub.address(), Some(moved.1));
+    assert!(remote_page_loads(moved.1));
+    assert!(refused(mcp) && refused(remote));
+    for page in [MCP, REMOTE] {
+        let text = fixture.page(&mut app, page);
+        assert!(!text.contains("already in use"), "{page}: {text}");
+    }
+    // Permission given for the old address ends with it.
+    assert!(!app.mcp.allow_transport);
+    assert!(app.remote.hub.active_pairing_code().is_none());
+    fixture.edit_and_undo(&mut app);
+    fixture.quit(app);
+
+    let mut app = fixture.launch();
+    fixture.until(&mut app, "both listeners", both_running);
+    assert_eq!(mcp_address(&app), Some(moved.0));
+    assert_eq!(app.remote.hub.address(), Some(moved.1));
 }

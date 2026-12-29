@@ -327,7 +327,6 @@ fn named_original_preset_and_unsupported_state_are_distinct() {
     for device in [
         json!({"kind":6}),
         json!({"kind":4,"slug":"random"}),
-        json!({"kind":4,"state":"some/opaque/blob"}),
         json!({"kind":0,"ccDestDevice":"-1","ccDestChain":0,"ccDestParam":3}),
     ] {
         assert!(
@@ -339,6 +338,10 @@ fn named_original_preset_and_unsupported_state_are_distinct() {
             .is_err()
         );
     }
+    // Velocity reads no state. Nota drops it without a check (MidiDevice.h:72-73).
+    let stated = json!({"kind":4,"state":"some/opaque/blob"});
+    let chain = prepare(json!([stated]));
+    assert_eq!(chain.device_state(0).unwrap()["state"], "some/opaque/blob");
 }
 
 #[test]

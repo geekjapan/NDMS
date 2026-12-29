@@ -933,3 +933,83 @@ fn motion_edit_preserves_unassigned_lanes_and_bakes_only_real_targets() {
         lanes
     );
 }
+
+#[test]
+fn rack_twin_edits_change_one_chain_and_refuse_a_clip() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{DeviceKind, RackEdit, twin::TwinSource};
+
+    let twin = || Chain {
+        instrument: Child {
+            kind: 18,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut nested = RackState::empty(RackKind::Drum);
+    nested.chains = vec![twin(), twin()];
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains = vec![twin(), Chain::default()];
+    root.chains[1].instrument = Child {
+        kind: 4,
+        payload: ndms_racks::Payload::Rack(Box::new(nested)),
+        ..Default::default()
+    };
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":3,"state":state}}]}))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let add = |pitch| TwinEdit::Sequence {
+        pattern: 0,
+        change: TwinSequenceEdit::AddNote { step: 2, pitch },
+    };
+    let commands = [
+        Command::EditRack {
+            rack,
+            edit: RackEdit::EditTwin {
+                chain: 0,
+                edit: add(61),
+            },
+        },
+        Command::EditNestedDrumRack {
+            rack,
+            outer_chain: 1,
+            edit: RackEdit::EditTwin {
+                chain: 1,
+                edit: add(72),
+            },
+        },
+    ];
+    session.apply(session.stamp(), &commands).unwrap();
+    let root = session.rack_state(rack).unwrap();
+    let nested = root.chains[1].instrument.payload.rack().unwrap();
+    let notes = |child: &Child| {
+        let state = TwinSource::Chain(child.payload.bytes().unwrap_or_default());
+        session.twin_pattern(state, 0).unwrap().steps[2]
+            .notes
+            .clone()
+    };
+    assert_eq!(notes(&root.chains[0].instrument), [61]);
+    assert!(notes(&nested.chains[0].instrument).is_empty());
+    assert_eq!(notes(&nested.chains[1].instrument), [72]);
+
+    let before = session.document().manifest().clone();
+    let clip = TwinEdit::PatternToClip {
+        pattern: 0,
+        start_beat: 0.0,
+    };
+    for (chain, edit) in [(0, clip), (1, add(60))] {
+        let edit = Command::EditRack {
+            rack,
+            edit: RackEdit::EditTwin { chain, edit },
+        };
+        assert!(session.apply(session.stamp(), &[edit]).is_err());
+    }
+    assert_eq!(*session.document().manifest(), before);
+}

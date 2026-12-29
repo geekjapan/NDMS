@@ -41,7 +41,6 @@ struct ControllerLane {
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
-    bpm: Option<f64>,
     launcher: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_slots: Option<BTreeMap<u32, usize>>,
@@ -200,11 +199,6 @@ impl Arrangement {
         Self {
             tracks,
             scene_count,
-            bpm: if manifest["transport"]["bpm"].is_null() {
-                Some(120.)
-            } else {
-                manifest["transport"]["bpm"].as_f64()
-            },
             launcher,
             active_slots: None,
             sections: Sections::capture(&manifest["sections"]),
@@ -380,7 +374,7 @@ impl Arrangement {
         }
     }
 
-    pub(crate) fn stage(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
+    pub(crate) fn stage(&mut self, edit: &Edit, bpm: f64) -> Result<EditResult, &'static str> {
         if let Some((reply, remaps_content)) = self.sections.stage(edit)? {
             self.clips_need_refresh |= remaps_content;
             return Ok(reply);
@@ -417,15 +411,12 @@ impl Arrangement {
         self.stage_launcher_settings(edit)?;
         match edit {
             Edit::SetScene(_) => Ok(EditResult::Value(Value::Null)),
-            Edit::SetTempo { bpm } => {
-                self.bpm = Some(*bpm);
-                Ok(EditResult::Void)
-            }
+            Edit::SetTempo { .. } => Ok(EditResult::Void),
             Edit::ArrangementClipToSession {
                 track_id,
                 clip_index,
                 scene,
-            } => self.stage_arrangement_copy(*track_id, *clip_index, *scene),
+            } => self.stage_arrangement_copy(*track_id, *clip_index, *scene, bpm),
             Edit::ClearSessionSlot { track_id, scene } => self.clear_slot(*track_id, *scene),
             Edit::CopySessionSlot {
                 src_track_id,
@@ -729,6 +720,7 @@ impl Arrangement {
         track_id: u32,
         clip_index: usize,
         scene: usize,
+        bpm: f64,
     ) -> Result<EditResult, &'static str> {
         self.validate_scene(scene)?;
         let Some(track) = self.tracks.get_mut(&track_id) else {
@@ -748,15 +740,9 @@ impl Arrangement {
         let length = if clip.is_midi {
             clip.length_beats.ok_or("missing MIDI clip length")?
         } else {
-            let duration = clip
-                .audio_duration
-                .ok_or("arrangement audio geometry is unavailable in the script snapshot")?;
-            match duration {
-                SessionAudioDuration::Beats(beats) => beats,
-                SessionAudioDuration::Seconds(_) => {
-                    duration.beats(self.bpm.ok_or("invalid project tempo")?)
-                }
-            }
+            clip.audio_duration
+                .ok_or("arrangement audio geometry is unavailable in the script snapshot")?
+                .beats(bpm)
         };
         if !(f64::MIN_POSITIVE..=MAX_BEAT).contains(&length) {
             return Err("arrangement clip length is outside the session beat range");
@@ -776,7 +762,7 @@ impl Arrangement {
         clip.source = None;
         track.insert_launcher_slot(scene, metadata)?;
         track.slots_mut()?.insert(scene, clip);
-        Ok(EditResult::ArrangementClipCopy(length))
+        Ok(EditResult::ArrangementClipCopy { length, bpm })
     }
 
     fn stage_scene_layout(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
@@ -1001,7 +987,10 @@ pub(crate) enum EditResult {
     Void,
     Value(Value),
     Unchanged(Value),
-    ArrangementClipCopy(f64),
+    ArrangementClipCopy {
+        length: f64,
+        bpm: f64,
+    },
     CaptureScene {
         at: usize,
         active: BTreeMap<u32, usize>,
@@ -1014,7 +1003,7 @@ impl EditResult {
             Self::Void => (true, None),
             Self::Value(value) => (true, Some(value)),
             Self::Unchanged(value) => (false, Some(value)),
-            Self::ArrangementClipCopy(_) => (true, Some(json!(true))),
+            Self::ArrangementClipCopy { .. } => (true, Some(json!(true))),
             Self::CaptureScene { at, .. } => (true, Some(json!(at))),
         }
     }

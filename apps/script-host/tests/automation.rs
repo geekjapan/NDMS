@@ -483,10 +483,12 @@ fn script_reenables_only_selected_builtin_automation_at_commit() {
             .unwrap();
         let staged = host.execute(run, &cancel).unwrap();
         let committed = host.commit(&mut session, staged, &cancel).unwrap();
+        // Scripts read the tempo that plays: the table interval at the playhead (TempoMap.h:195,
+        // Transport.cpp:17), 122.02 where the curve itself passes 122.
         assert_eq!(
             committed.result,
             json!({
-                "before":151,"count":1,"resumed":122,"overridden":last_tempo
+                "before":151,"count":1,"resumed":122.02148311407994,"overridden":last_tempo
             })
         );
         assert_eq!(session.tempo_overridden(), last_tempo);
