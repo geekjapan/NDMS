@@ -208,3 +208,20 @@ fn f2043_escape_runs_its_command_once_cancel_has_another_key() {
     assert!(actions.is_empty());
     assert_eq!(escapes(&left), 1, "the views cancel on Escape");
 }
+
+/// CommandCatalog.cs:37 and :44. The two shared one key, and the selection chose between them.
+#[test]
+fn f2043_export_and_split_have_a_key_each() {
+    let mut window = Window::new(&[]);
+    let (actions, _) = window.press(Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
+    assert!(matches!(actions.as_slice(), [Action::Export]));
+    let (actions, _) = window.press(Modifiers::COMMAND, Key::E);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Export))
+    );
+    let prefs = &window.app.settings.current;
+    let split = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
+    assert!(prefs.bindings(EditSplit).contains(&Some(split)));
+}

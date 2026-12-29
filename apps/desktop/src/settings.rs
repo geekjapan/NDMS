@@ -558,7 +558,7 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
     (
         Export,
         "Export audio…",
-        KeyboardShortcut::new(Modifiers::COMMAND, Key::E),
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::E),
     ),
     (
         Quit,
@@ -2891,6 +2891,7 @@ impl Preferences {
             Save,
             SaveAs,
             SaveVersionWithNote,
+            Export,
             PasteBounced,
             Consolidate,
             Record,
@@ -3201,10 +3202,8 @@ fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> b
             | (RenameSession, Rename)
             | (ClipToolHoldSecondary, CycleDetailTab)
             | (CycleDetailTab, ClipToolHoldSecondary)
-    ) || matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
-        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
-        || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
-            && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
+    ) || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
