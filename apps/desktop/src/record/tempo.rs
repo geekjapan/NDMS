@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::automation_loop::LoopWrites;
 use crate::{
-    Desktop,
+    Action, Desktop,
     playback::{GraphChange, GraphReadiness},
     song::array,
 };
@@ -399,6 +399,29 @@ impl Desktop {
         if self.tempo_gesture(stamp, Some(Gesture::Set(bpm)), ctx) {
             self.status(format!("{label} · {bpm:.0} BPM"));
         }
+    }
+
+    /// A tempo step from a controller changes a running take at once, as in the reference:
+    /// MainWindow.Commands.cs 137-138.
+    pub(crate) fn step_take_tempo(&mut self, action: &Action, ctx: &Context) -> bool {
+        let Action::ControllerCommands(commands) = action else {
+            return false;
+        };
+        let [Command::SetTempo { bpm }] = commands[..] else {
+            return false;
+        };
+        if self.take_follows_tempo() {
+            if let Some(stamp) = self.workspace.as_ref().map(|w| w.session.stamp()) {
+                self.apply_manual_tempo(stamp, bpm, ctx);
+            }
+            return true;
+        }
+        let refused = self.recording.holds_tempo();
+        if refused {
+            let language = self.settings.current.ui_language();
+            self.status(language.text(crate::FINISH_RECORDING));
+        }
+        refused
     }
 
     pub(super) fn commit_tapped_tempo(&mut self, ctx: &Context) {

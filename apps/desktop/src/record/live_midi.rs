@@ -215,7 +215,8 @@ impl MidiTake {
     pub(super) fn arrangement(
         session: &ProjectSession,
         preview: &TakePreview,
-        (begin, take_frame): (u64, impl Fn(u64) -> Option<TakeFrame>),
+        // The take's first frame, and the beat that it had when recording was requested.
+        (begin, cue, take_frame): (u64, f64, impl Fn(u64) -> Option<TakeFrame>),
         now: i128,
         rate: u32,
         beat: impl Fn(i128) -> f64,
@@ -223,16 +224,17 @@ impl MidiTake {
     ) -> Option<Self> {
         let track = session.track_id(preview.track())?;
         let row = &session.document().manifest()["tracks"][preview.track()];
-        let target_clip = ndms_recording::midi_recording_target(
-            crate::song::array(&row["midiClips"]),
-            beat(begin.into()),
-        )
-        .map(|i| i + crate::song::array(&row["audioClips"]).len());
+        let target_clip =
+            ndms_recording::midi_recording_target(crate::song::array(&row["midiClips"]), cue)
+                .map(|i| i + crate::song::array(&row["audioClips"]).len());
         let position = take_frame(now.max(0) as u64);
         let cursor = position
             .as_ref()
             .map_or_else(|| beat(now), |p| beat(p.frame.into()));
-        let mut start = beat(position.as_ref().map_or(begin, |p| p.start).into());
+        let mut start = match position.as_ref().map_or(begin, |p| p.start) {
+            first if first == begin => cue,
+            lap => beat(lap.into()),
+        };
         let mut end = cursor;
         let mut notes = Vec::new();
         for note in preview.notes() {

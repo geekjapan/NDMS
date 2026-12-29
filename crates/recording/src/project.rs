@@ -1068,6 +1068,11 @@ impl LeadIn {
         }
     }
 
+    /// The beat of the take's first sample when recording was requested.
+    pub fn cue(&self) -> f64 {
+        self.beat
+    }
+
     /// The beat of a key played `left` frames before the take, at the count-in's first tempo.
     pub fn beat_at(&self, left: f64) -> f64 {
         let passed = self
@@ -1288,6 +1293,10 @@ impl Timeline {
             clock: LoopClock::from_journal(config, changes())?,
             audio_start: region.start_frame,
         });
+        self.lead_in = self
+            .laps
+            .as_ref()
+            .and_then(|laps| laps.clock.lead_in(&self.map));
         Ok(())
     }
 
@@ -1556,6 +1565,7 @@ impl MidiReplay {
                 clock: self.laps.clone(),
                 audio_start: 0,
             });
+            timeline.lead_in = self.laps.lead_in(tempo);
         }
         let mut manifest = document.manifest().clone();
         let tracks = array(&mut manifest["tracks"])?;
@@ -1575,7 +1585,7 @@ impl MidiReplay {
                 audio: Vec::new(),
             });
         }
-        let cue = timeline.beat(takes[0].start_frame);
+        let cue = timeline.cue(takes[0].start_frame);
         let first = self
             .replace
             .map_or(0, |frame| self.laps.lap_at(frame) as usize);

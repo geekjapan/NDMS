@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A project tempo changed under a running take, after Nota ea4778c2's EngineTransport::setBpm.
 
-use ndms_recording::{LoopClock, LoopRegion, ProjectTempo, SessionTempoAnchor};
+use ndms_realtime::CountInClock;
+use ndms_recording::{LeadIn, LoopClock, LoopRegion, ProjectTempo, SessionTempoAnchor};
 use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 
@@ -30,6 +31,19 @@ pub(super) struct LiveTempo {
     pub(super) slot: Option<SlotClock>,
     /// The song loop of an edited take that records over it.
     laps: Option<Laps>,
+    punch: Option<PunchOut>,
+    /// The beats of a count-in that changed tempo.
+    lead_in: Option<LeadIn>,
+    /// The edits made during the count-in, and those of them that the callback reported.
+    count_in_edits: usize,
+    count_in_changes: usize,
+}
+
+/// The punch-out of an edited take. It stays on its beat.
+struct PunchOut {
+    beat: f64,
+    /// Its frame while the callback has yet to reach an edit.
+    end: Option<u64>,
 }
 
 struct Laps {
@@ -46,8 +60,8 @@ fn stamp(session: &ProjectSession) -> GraphStamp {
 }
 
 impl Capture {
-    /// Whether the take can continue through a project tempo edit. Punch points and the lengths
-    /// of loop takes are fixed in samples when a take starts.
+    /// Whether the take can continue through a project tempo edit. The lengths of loop takes are
+    /// fixed in samples when a take starts.
     pub(in crate::record) fn takes_tempo(&self, project: &ProjectSession) -> bool {
         let Some(session) = &self.session else {
             return false;
@@ -56,6 +70,8 @@ impl Capture {
             && self.report.problem.is_none()
             && !self.starting()
             && !session.incomplete
+            && (!self.rolling() || self.recorder.rolling_ready())
+            && self.can_move_end()
             && self.follows_laps(project)
     }
 
@@ -71,29 +87,46 @@ impl Capture {
                     && self.span.punch_out.is_none()
                     && (self.is_session() || !self.follows_graph())
             }
-            None => self.linear() && !looped,
+            None => self.span.loop_frames.is_none() && !looped,
         }
     }
 
     fn starting(&self) -> bool {
-        self.count_in_waiting
+        (self.count_in_waiting
             || self.rolling_waiting()
             || self
                 .session
                 .as_ref()
-                .is_some_and(|session| session.waiting_for_snapshot)
+                .is_some_and(|session| session.waiting_for_snapshot))
+            && !self.counts_in()
+            || self.awaits_punch_in()
     }
 
-    fn linear(&self) -> bool {
+    /// Whether the take has yet to reach its punch-in. Input before it is not kept, so a tempo
+    /// that moved the point back would lose frames.
+    fn awaits_punch_in(&self) -> bool {
+        self.span.loop_frames.is_none() && self.span.project_loop.is_none() && self.awaiting_punch()
+    }
+
+    /// Whether a fixed end is far enough away to move. The inputs drop what follows it.
+    pub(super) fn can_move_end(&self) -> bool {
+        let margin = u64::from(self.rate) / 10;
+        (self.span.punch_out).is_none_or(|end| self.now.saturating_add(margin) < end)
+    }
+
+    /// Whether the callback counts this take in and can change the speed of the clicks.
+    fn counts_in(&self) -> bool {
         self.span.punch_in.is_none()
             && self.span.punch_out.is_none()
-            && self.span.loop_frames.is_none()
-            && self.span.project_loop.is_none()
+            && self.tempo.count_in_edits < CountInClock::CHANGES
+            && (self.count_in.as_ref()).is_some_and(|plan| plan.count_in().started())
     }
 
     /// Whether a tempo set now starts with the take instead of after it.
     pub(in crate::record) fn tempo_waits_for_start(&self) -> bool {
-        self.starting() && (self.linear() || self.span.project_loop.is_some()) && !self.stopping()
+        self.starting()
+            && (self.span.loop_frames.is_none() || self.span.project_loop.is_some())
+            && !self.stopping()
     }
 
     /// Whether the output plays this take, so that a tempo starts with its graph.
@@ -120,6 +153,7 @@ impl Capture {
             .as_f64()
             .unwrap_or(120.0);
         self.tempo.followed = true;
+        self.tempo.count_in_edits += usize::from(self.count_in_waiting);
         self.tempo.edits.push(Edit {
             stamp,
             previous: (!before.has_tempo_lane()).then(|| before.bpm_at(0.0)),
@@ -134,6 +168,15 @@ impl Capture {
             let beat = |key: &str, missing| transport[key].as_f64().unwrap_or(missing);
             let beats = [beat("loopStart", 0.0), beat("loopEnd", 4.0)];
             self.tempo.laps = Some(Laps { clock, beats });
+        }
+        if self.tempo.slot.is_none()
+            && let Some(end) = self.span.punch_out.take()
+        {
+            // `move_punch_out` ends the take on the same beat of the new tempo.
+            self.recorder.open_end();
+            let beat = self.beat_at(end);
+            let punch = (self.tempo.punch).get_or_insert(PunchOut { beat, end: None });
+            punch.end = Some(end);
         }
         if self.follows_graph() {
             if !self.is_session()
@@ -156,7 +199,7 @@ impl Capture {
                     _ => beat * bpm / self.bpm_at(frame),
                 };
             }
-            self.reach_tempo(stamp, frame, beat, bpm);
+            self.reach_tempo(stamp, frame, beat, bpm, None);
         }
     }
 
@@ -202,10 +245,31 @@ impl Capture {
         (tempo, anchors)
     }
 
+    /// The frames that were left of the count-in, at its first tempo, when the graph that the
+    /// callback reports next changed its speed. A take that runs has none.
+    pub(super) fn count_in_change(&mut self) -> Option<u64> {
+        let clock = self.count_in.as_ref()?.count_in();
+        let change = clock.change(self.tempo.count_in_changes)?;
+        self.tempo.count_in_changes += 1;
+        Some(change.left.round() as u64)
+    }
+
+    /// The beat of the take's first frame when recording was requested.
+    pub(super) fn cue(&self, begin: u64, project: &TempoMap) -> f64 {
+        match &self.tempo.lead_in {
+            Some(lead_in) => lead_in.cue(),
+            None => self.beat_at_sample(begin.into(), project),
+        }
+    }
+
     /// The beat of a take sample, which precedes the take during its count-in.
     pub(super) fn beat_at_sample(&self, sample: i128, project: &TempoMap) -> f64 {
         if self.tempo.opening.is_none() {
             return project.beat_at_sample(sample as f64, self.rate);
+        }
+        let left = i128::from(self.span.start) - sample;
+        if let Some(lead_in) = self.tempo.lead_in.as_ref().filter(|_| left > 0) {
+            return lead_in.beat_at(left as f64);
         }
         if let (Some((clock, opening)), Ok(frame)) = (self.laps(), u64::try_from(sample)) {
             return clock.unrolled_beat(opening, frame);
@@ -264,8 +328,20 @@ impl Capture {
     }
 
     /// The callback changed graphs at `frame` of the take. Unplayed older edits fold into `next`.
-    pub(super) fn reach_tempo(&mut self, next: GraphStamp, frame: u64, beat: f64, bpm: f64) {
+    /// `count_in` is what was left of the count-in, if it was running.
+    pub(super) fn reach_tempo(
+        &mut self,
+        next: GraphStamp,
+        frame: u64,
+        beat: f64,
+        bpm: f64,
+        count_in: Option<u64>,
+    ) {
         self.tempo.played = Some(bpm);
+        if let Some(end) = self.punch_out().filter(|&end| end <= frame) {
+            // The take was over before the new tempo played.
+            self.stop_at(end);
+        }
         if self.stop.is_some_and(|(stop, _)| frame >= stop) {
             return;
         }
@@ -274,7 +350,25 @@ impl Capture {
             .edits
             .partition_point(|edit| edit.stamp.revision <= next.revision);
         let edits = self.tempo.edits.drain(..count).collect::<Vec<_>>();
-        self.write_tempo(&edits, frame, beat, bpm, true);
+        self.write_tempo(&edits, (frame, count_in), beat, bpm, true);
+        self.move_punch_out(frame, beat, bpm);
+    }
+
+    /// The punch-out frame while the callback has yet to reach an edit.
+    pub(super) fn punch_out(&self) -> Option<u64> {
+        self.tempo.punch.as_ref()?.end
+    }
+
+    /// Keep the punch-out on its beat, `beat` being the one that plays at `frame` of the take.
+    fn move_punch_out(&mut self, frame: u64, beat: f64, bpm: f64) {
+        let awaits = self.awaits_tempo();
+        let Some(punch) = &mut self.tempo.punch else {
+            return;
+        };
+        let left = (punch.beat - beat).max(0.0) * 60.0 * f64::from(self.rate) / bpm;
+        let end = Some(frame.saturating_add(left.round() as u64));
+        // A later edit that has not played yet still moves the end.
+        (punch.end, self.span.punch_out) = if awaits { (end, None) } else { (None, end) };
     }
 
     /// The project already carries tempos that the take ended before playing.
@@ -285,15 +379,25 @@ impl Capture {
                 Some(slot) => slot.beat(end),
                 None => self.beat_at(end),
             };
-            self.write_tempo(&edits, end, beat, last.bpm, false);
+            self.write_tempo(&edits, (end, None), beat, last.bpm, false);
         }
     }
 
-    fn write_tempo(&mut self, edits: &[Edit], frame: u64, beat: f64, bpm: f64, played: bool) {
+    fn write_tempo(
+        &mut self,
+        edits: &[Edit],
+        (frame, count_in): (u64, Option<u64>),
+        beat: f64,
+        bpm: f64,
+        played: bool,
+    ) {
         let (Some(first), Some(last)) = (edits.first(), edits.last()) else {
             return;
         };
         let region = match (&self.tempo.laps, TempoMap::constant(bpm)) {
+            (Some(laps), Ok(tempo)) if count_in.is_some() => {
+                Some(LoopRegion::waiting(&tempo, laps.beats, self.rate, beat))
+            }
             (Some(laps), Ok(tempo)) => {
                 // Where the playhead would be without a wrap at the loop end of the new tempo.
                 let kept = if played && !last.held {
@@ -314,7 +418,7 @@ impl Capture {
             previous: first.previous,
             held: last.held,
             region,
-            count_in: None,
+            count_in,
         };
         if self.tempo.slot.is_some() {
             self.write_slot_tempo(change);
@@ -331,6 +435,12 @@ impl Capture {
             }
             return;
         }
+        if count_in.is_some() {
+            let opening = self.tempo.opening.as_ref().expect("an edited take tempo");
+            (self.tempo.lead_in)
+                .get_or_insert_with(|| LeadIn::new(opening, frame, self.rate))
+                .edit(&change);
+        }
         if let Some(laps) = &mut self.tempo.laps {
             if laps.clock.edit(&change).is_err() || self.recorder.follow_loop(&change).is_err() {
                 self.report
@@ -339,8 +449,9 @@ impl Capture {
             }
             return;
         }
-        if first.previous.is_none() {
-            // The lane still maps every frame before its first override.
+        if first.previous.is_none() || count_in.is_some() {
+            // The lane still maps every frame before its first override. The take has no frame
+            // before the end of its count-in.
             session.clock.clear();
         }
         session.clock.push(SessionTempoAnchor { frame, beat, bpm });

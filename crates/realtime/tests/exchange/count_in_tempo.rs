@@ -50,8 +50,8 @@ fn clicked(block: &[[f32; 2]]) -> usize {
 fn a_tempo_change_in_a_count_in_keeps_the_beats_that_are_left() {
     // The count-in at 120 BPM, the tempos that arrive after so many frames, and the frame where
     // the take then starts.
-    let cases: [(u64, &[(usize, u32)], u64); 6] = [
-        (1_000, &[(200, 150)], 200 + 640),
+    for (frames, changes, expected) in [
+        (1_000, &[(200, 150)][..], 200 + 640),
         (1_000, &[(200, 60)], 200 + 1_600),
         (1_000, &[(200, 150), (400, 90)], 400 + 733),
         (1_000, &[(900, 121), (900, 120), (900, 300)], 900 + 40),
@@ -59,8 +59,7 @@ fn a_tempo_change_in_a_count_in_keeps_the_beats_that_are_left() {
         (201, &[(200, 480)], 200),
         // The count-in ran out on a block boundary, before the pass could open.
         (1_000, &[(1_000, 60)], 1_000),
-    ];
-    for (frames, changes, expected) in cases {
+    ] {
         let clock = CountInClock::new(frames);
         let (mut control, mut audio) = connect(song(120), FIRST);
         let mut bus = control
@@ -102,15 +101,15 @@ fn a_tempo_change_in_a_count_in_keeps_the_beats_that_are_left() {
         assert_eq!(clock.frames(), expected, "{changes:?}");
         assert_eq!(clicked(&played) as u64, expected, "{changes:?}");
         // Every edit reports the stopped playhead, then the pass opens on the same frame.
-        for index in 0..changes.len() {
+        for (index, &(_, bpm)) in changes.iter().enumerate() {
             let event = control.poll_session_event().unwrap();
             let SessionEventKind::TakeTempo { next, frame, clock } = event.kind else {
                 panic!("{event:?}");
             };
             assert_eq!((next, frame), (revision(1 + index as u64), START));
             assert_eq!(clock.frame, START);
-            assert_eq!(clock.bpm(), f64::from(changes[index].1));
-            assert!((clock.beat() - beats(START, changes[index].1)).abs() < 1e-9);
+            assert_eq!(clock.bpm(), f64::from(bpm));
+            assert!((clock.beat() - beats(START, bpm)).abs() < 1e-9);
         }
         let event = control.poll_session_event().unwrap();
         let SessionEventKind::PassStarted { request, clock } = event.kind else {
@@ -205,7 +204,12 @@ fn a_held_tempo_moves_the_count_in_start_with_its_beat() {
     assert!(matches!(control.poll_session_event().unwrap().kind,
         SessionEventKind::PassStarted { request, clock }
             if request == pass.id() && clock.frame == landed && clock.bpm() == 150.));
+    // The take counts on from the frame that it was armed on.
     assert_eq!(control.snapshot().position, landed + 467);
+    assert_eq!(
+        control.snapshot().session_recording_position,
+        Some((pass.id(), start + 467))
+    );
 }
 
 #[test]
@@ -238,7 +242,7 @@ fn a_count_in_refuses_every_other_graph_and_a_tempo_past_its_log() {
             .is_err()
     );
     let mut next = 1;
-    while !clock.is_full() {
+    while clock.changes() < CountInClock::CHANGES {
         let bpm = if next % 2 == 0 { 120 } else { 150 };
         control
             .publish_take_tempo(revision(next), song(bpm))
@@ -259,4 +263,64 @@ fn a_count_in_refuses_every_other_graph_and_a_tempo_past_its_log() {
     );
     audio.process(&mut [[0.; 2]; 16]);
     assert!(control.count_in_pending() && !control.snapshot().faulted);
+}
+
+#[test]
+fn a_take_counted_in_past_the_loop_end_starts_from_the_loop_start() {
+    let song = |bpm: u32, on: bool| {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "sceneCount": 1,
+                "transport": {"bpm": bpm, "loopOn": on, "loopStart": 2, "loopEnd": 6},
+                "tracks": [{"type": 1, "instrument": {"kind": 0}, "midiClips": [
+                    {"startBeat": 0, "lengthBeats": 64, "notes": [
+                        {"pitch": 48, "start": 0, "length": 64}
+                    ]}
+                ]}]
+            }))
+            .unwrap();
+        Renderer::prepare(&document, RATE).unwrap()
+    };
+    // Beat 4 at 120 BPM waits on beat 8 at 240 BPM and on beat 2 at 60 BPM. The loop takes it back
+    // only when the take starts: RenderBlockLoop.cpp 536-555, Transport.h 131-139.
+    for (tempos, on, landing) in [
+        (&[240][..], true, 24_000),
+        (&[240, 60], true, START),
+        (&[60, 240], true, 24_000),
+        (&[240], false, START),
+    ] {
+        let clock = CountInClock::new(4_000);
+        let (mut control, mut audio) = connect(song(120, on), FIRST);
+        let pass = control
+            .arm_arrangement_take(FIRST, START, clock.clone(), click(), true)
+            .unwrap()
+            .unwrap();
+        audio.process(&mut [[0.; 2]; BLOCK]);
+        for (index, &bpm) in tempos.iter().enumerate() {
+            control
+                .publish_take_tempo(revision(1 + index as u64), song(bpm, on))
+                .unwrap();
+            let mut block = [[0.; 2]; BLOCK];
+            assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+            // The playhead waits on its sample, past the loop end or not.
+            assert_eq!(control.snapshot().position, START);
+        }
+        let done = BLOCK * (1 + tempos.len());
+        let mut rest = vec![[0.; 2]; clock.frames() as usize + 1_000 - done];
+        assert_eq!(memory_operations(|| audio.process(&mut rest)), (0, 0));
+        let snapshot = control.snapshot();
+        assert_eq!(snapshot.position, landing + 1_000, "{tempos:?}");
+        assert_eq!(
+            snapshot.session_recording_position,
+            Some((pass.id(), START + 1_000))
+        );
+        let started = std::iter::from_fn(|| control.poll_session_event()).find_map(|event| {
+            match event.kind {
+                SessionEventKind::PassStarted { clock, .. } => Some(clock.frame),
+                SessionEventKind::Wrapped { .. } => panic!("{event:?}"),
+                _ => None,
+            }
+        });
+        assert_eq!(started, Some(landing));
+    }
 }

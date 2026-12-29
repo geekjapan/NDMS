@@ -2318,6 +2318,18 @@ impl Renderer {
         self.seek_for_graph_install_with_phase(self.tempo_position(previous));
     }
 
+    /// Whether the playhead wraps at the loop end.
+    pub fn loop_armed(&self) -> bool {
+        self.loop_armed
+    }
+
+    /// Start from the loop start if a tempo change left the waiting playhead past the loop end.
+    pub fn enter_loop(&mut self) {
+        if !self.loop_armed {
+            self.wrap_to_loop_start();
+        }
+    }
+
     /// A tempo change can put a rolling playhead past the loop end it was heading for. It wraps
     /// there, while one that already played on past the loop stays outside. A fade from the last
     /// seam goes on.
