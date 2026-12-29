@@ -329,7 +329,7 @@ fn outline_with(painter: &egui::Painter, rect: egui::Rect, anchor: &str) {
         painter.rect_stroke(
             rect,
             3.0,
-            egui::Stroke::new(2.0, theme::AMBER),
+            egui::Stroke::new(2.0, theme::color(theme::AMBER)),
             egui::StrokeKind::Inside,
         );
     }
@@ -341,7 +341,7 @@ pub(crate) fn outlines(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect>
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
-                if rect.stroke.color == theme::AMBER && rect.stroke.width == 2.0 =>
+                if rect.stroke.color == theme::color(theme::AMBER) && rect.stroke.width == 2.0 =>
             {
                 Some(rect.rect)
             }
