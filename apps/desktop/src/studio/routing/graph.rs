@@ -345,11 +345,15 @@ impl Editor {
                 .nodes
                 .iter()
                 .map(|node| {
-                    let placement = layout
+                    let mut placement = layout
                         .positions
                         .get(&node.id)
                         .copied()
                         .unwrap_or_else(|| Placement::default_for(node, node.row));
+                    if graph.rack_details.contains_key(&node.id) {
+                        let ports = node.inputs.len().max(node.outputs.len());
+                        placement.size.y = placement.size.y.max(HEADER + 21. * ports as f32 + 32.);
+                    }
                     (node, placement)
                 })
                 .collect()
@@ -432,7 +436,8 @@ impl Editor {
                     {
                         let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
                             theme::DANGER
-                        } else if wire.editable || wire.from.1 == Jack::Cv {
+                        } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain)
+                        {
                             wire.from.1.color()
                         } else {
                             theme::LINE

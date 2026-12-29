@@ -12,7 +12,7 @@ use ndms_session::{DeviceKind, ProjectSession, TrackId};
 
 use super::{
     Graph, Jack, NodeId,
-    model::{RackPart, Wire},
+    model::{RackHost, RackPart, Wire},
 };
 use crate::song::array;
 
@@ -48,7 +48,7 @@ pub(crate) struct RoutingMeters {
     request: Arc<RoutingActivityRequest>,
     levels: Arc<RoutingActivityReadback>,
     endpoints: BTreeMap<NodeId, Endpoint>,
-    racks: BTreeMap<(ndms_session::DeviceId, Option<usize>), ndms_racks::RackReadback>,
+    racks: BTreeMap<(RackHost, Option<usize>), ndms_racks::RackReadback>,
 }
 
 #[derive(Clone, Copy)]
@@ -117,19 +117,19 @@ impl RoutingMeters {
             .observe_racks()
             .into_iter()
             .filter_map(|rack| {
-                let ndms_engine::NodeId::Track(index) = rack.node else {
-                    return None;
-                };
                 let (kind, slot, drum) = match rack.address {
                     RackAddress::Instrument => (DeviceKind::Instrument, 0, None),
                     RackAddress::Drum(c) => (DeviceKind::Instrument, 0, Some(c)),
                     RackAddress::Audio(slot) => (DeviceKind::Audio, slot, None),
                     RackAddress::Midi(slot) => (DeviceKind::Midi, slot, None),
                 };
-                Some((
-                    (session.device_id_at_track_index(index, kind, slot)?, drum),
-                    rack.readback,
-                ))
+                let host = match rack.node {
+                    ndms_engine::NodeId::Track(index) => {
+                        RackHost::Device(session.device_id_at_track_index(index, kind, slot)?)
+                    }
+                    ndms_engine::NodeId::Master => RackHost::Master(slot),
+                };
+                Some(((host, drum), rack.readback))
             })
             .collect();
         Self {
@@ -183,7 +183,7 @@ impl Activity<'_> {
             NodeId::Rack(id, drum, RackPart::End(chain)) => {
                 return meters.racks.get(&(id, drum))?.chain_level(chain);
             }
-            NodeId::Rack(id, None, RackPart::Output) => NodeId::Device(id),
+            NodeId::Rack(host, None, RackPart::Output) => host.node(),
             _ => from,
         };
         let endpoint = meters.endpoints.get(&node)?;
@@ -209,7 +209,7 @@ pub(super) fn opacity(
 ) -> f32 {
     if !wire.editable
         && !matches!(wire.from.1, Jack::BypassMidi | Jack::BypassAudio)
-        && (matches!(wire.from.0, NodeId::Device(_))
+        && (matches!(wire.from.0, NodeId::Device(_) | NodeId::MasterDevice(_))
             && graph.rack_details.contains_key(&wire.from.0)
             || matches!(wire.from.0, NodeId::Rack(_, _, RackPart::Input(_))))
     {

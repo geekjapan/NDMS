@@ -14,6 +14,21 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(in crate::studio::routing::graph) enum RackHost {
+    Device(DeviceId),
+    Master(usize),
+}
+
+impl RackHost {
+    pub(in crate::studio::routing::graph) fn node(self) -> NodeId {
+        match self {
+            Self::Device(id) => NodeId::Device(id),
+            Self::Master(slot) => NodeId::MasterDevice(slot),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(in crate::studio::routing::graph) enum RackPart {
     Input(usize),
     Midi(usize, usize),
@@ -46,39 +61,47 @@ impl<'a> Reader<'a> {
     ) -> NodeId {
         *column += 1;
         let input = graph.nodes.last().unwrap();
-        let NodeId::Device(root) = input.id else {
-            return input.id;
-        };
         let Some(budget) = &mut self.budget else {
             return input.id;
         };
         if !device["pluginId"].is_null() && device["pluginId"] != "" {
             return input.id;
         }
-        let controls = &graph.devices[&root];
-        let (kind, host) = match controls.stage {
+        let (root, stage, slot) = match input.id {
+            NodeId::Device(id) => {
+                let controls = &graph.devices[&id];
+                (RackHost::Device(id), controls.stage, controls.slot)
+            }
+            NodeId::MasterDevice(slot) => (RackHost::Master(slot), DeviceKind::Audio, slot),
+            _ => return input.id,
+        };
+        let (kind, host) = match stage {
             DeviceKind::Instrument if device["kind"] == 3 => (RackKind::Instrument, -1),
             DeviceKind::Instrument if device["kind"] == 4 => (RackKind::Drum, -1),
-            DeviceKind::Audio if device["builtinKind"] == 5 => {
-                (RackKind::Audio, controls.slot as i32)
-            }
-            DeviceKind::Midi if device["kind"] == 6 => {
-                (RackKind::Midi, MIDI_BASE - controls.slot as i32)
-            }
+            DeviceKind::Audio if device["builtinKind"] == 5 => (RackKind::Audio, slot as i32),
+            DeviceKind::Midi if device["kind"] == 6 => (RackKind::Midi, MIDI_BASE - slot as i32),
             _ => return input.id,
         };
         let reference = &device["state"];
-        let Ok(rack) = budget.read(self.session.document(), kind, reference.as_str()) else {
+        let Some(rack) = (reference.is_null() || reference.is_string())
+            .then(|| {
+                budget
+                    .read(self.session.document(), kind, reference.as_str())
+                    .ok()
+            })
+            .flatten()
+        else {
             graph
                 .rack_details
                 .insert(input.id, "Rack unavailable".into());
             return input.id;
         };
-        let owner = input.owner.unwrap();
         let path = Path {
             root,
-            owner,
-            index: self.session.track_index(owner).unwrap(),
+            owner: input.owner,
+            index: input
+                .owner
+                .and_then(|track| self.session.track_index(track)),
             drum: None,
             host,
         };
@@ -113,16 +136,20 @@ impl<'a> Reader<'a> {
         } else {
             "AudioEffect"
         };
-        let mut key = input.key.rsplitn(3, '/');
-        let slot = key.next().unwrap();
-        let prefix = key.nth(1).unwrap();
+        let slot = match rack.kind {
+            RackKind::Audio => path.host,
+            RackKind::Midi => MIDI_BASE - path.host,
+            _ => -1,
+        };
+        let chain = path.drum.map_or(-1, |c| c as i32);
+        let bus = path.bus();
         let mut output = Node {
             id: path.id(RackPart::Output),
-            key: format!("{prefix}/6/{slot}:rack-output:{kind}"),
+            key: format!("{bus}/-1/{chain}/6/{slot}:rack-output:{kind}"),
             title: format!("{} · Out", input.title),
             row: input.row,
             column: first,
-            owner: Some(path.owner),
+            owner: path.owner,
             scope: None,
             inputs: vec![outgoing],
             outputs: vec![outgoing],
@@ -266,14 +293,19 @@ impl<'a> Reader<'a> {
 
 #[derive(Clone, Copy)]
 struct Path {
-    root: DeviceId,
-    owner: TrackId,
-    index: usize,
+    root: RackHost,
+    owner: Option<TrackId>,
+    index: Option<usize>,
     drum: Option<usize>,
     host: i32,
 }
 
 impl Path {
+    fn bus(self) -> String {
+        self.index
+            .map_or_else(|| "master".into(), |index| index.to_string())
+    }
+
     fn id(self, part: RackPart) -> NodeId {
         NodeId::Rack(self.root, self.drum, part)
     }
@@ -329,12 +361,14 @@ impl Row {
             id,
             key: format!(
                 "{}/{}/{}/{address}",
-                self.path.index, self.path.host, self.index
+                self.path.bus(),
+                self.path.host,
+                self.index
             ),
             title,
             row: self.row,
             column: self.column,
-            owner: Some(self.path.owner),
+            owner: self.path.owner,
             scope: None,
             inputs: vec![input],
             outputs: vec![output],
@@ -342,5 +376,91 @@ impl Row {
         graph.link((from, input), (id, input), false);
         self.column += 1;
         id
+    }
+}
+
+pub(super) fn detectors(
+    graph: &mut Graph,
+    session: &ProjectSession,
+    strips: &[super::Strip<'_>],
+    master: &Value,
+) {
+    let buses = strips
+        .iter()
+        .enumerate()
+        .map(|(index, s)| (Some(index), s.data))
+        .chain([(None, master)]);
+    let mut indices = None;
+    for (index, bus) in buses {
+        let Ok(routes) = ndms_racks::links::nested_sidechains(bus) else {
+            continue;
+        };
+        for route in routes {
+            let Some(source) = route.source.and_then(|i| session.track_id(i)) else {
+                continue;
+            };
+            let (stage, slot, drum) = match route.host {
+                -1 => (DeviceKind::Instrument, 0, None),
+                host if host <= DRUM_BASE => {
+                    (DeviceKind::Instrument, 0, Some((DRUM_BASE - host) as usize))
+                }
+                host if host >= 0 => (DeviceKind::Audio, host as usize, None),
+                _ => continue,
+            };
+            let host = match index {
+                Some(index) => {
+                    let Some(id) = session.device_id_at_track_index(index, stage, slot) else {
+                        continue;
+                    };
+                    RackHost::Device(id)
+                }
+                None if stage == DeviceKind::Audio => RackHost::Master(slot),
+                None => continue,
+            };
+            let child = if route.slot == -1 {
+                RackPart::Instrument(route.chain)
+            } else {
+                RackPart::Audio(route.chain, route.slot as usize)
+            };
+            let to = NodeId::Rack(host, drum, child);
+            let nodes = indices.get_or_insert_with(|| {
+                graph
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, node)| (node.id, i))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            });
+            let Some(&target) = nodes.get(&to) else {
+                continue;
+            };
+            let mut from = NodeId::Output(source);
+            if let Some(part) = route.part {
+                let Some(id) = session.device_id(source, DeviceKind::Instrument, 0) else {
+                    continue;
+                };
+                let host = RackHost::Device(id);
+                let nested = NodeId::Rack(host, Some(part), RackPart::Output);
+                from = if !route.tap_pre {
+                    NodeId::Rack(host, None, RackPart::End(part))
+                } else if nodes.contains_key(&nested) {
+                    nested
+                } else {
+                    NodeId::Rack(host, None, RackPart::Instrument(part))
+                };
+                let Some(&position) = nodes.get(&from) else {
+                    continue;
+                };
+                let outputs = &mut graph.nodes[position].outputs;
+                if !outputs.contains(&Jack::Sidechain) {
+                    outputs.push(Jack::Sidechain);
+                }
+            }
+            let inputs = &mut graph.nodes[target].inputs;
+            if !inputs.contains(&Jack::Sidechain) {
+                inputs.push(Jack::Sidechain);
+            }
+            graph.link((from, Jack::Sidechain), (to, Jack::Sidechain), false);
+        }
     }
 }

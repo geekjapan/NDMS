@@ -16,7 +16,7 @@ mod cv;
 mod device;
 mod racks;
 pub(super) use cv::CvLink;
-pub(super) use racks::RackPart;
+pub(super) use racks::{RackHost, RackPart};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum NodeId {
@@ -24,7 +24,7 @@ pub(super) enum NodeId {
     MissingMidi(TrackId, usize),
     Output(TrackId),
     Device(DeviceId),
-    Rack(DeviceId, Option<usize>, RackPart),
+    Rack(RackHost, Option<usize>, RackPart),
     MasterDevice(usize),
     Modulator(Option<TrackId>, i32),
     Master,
@@ -325,21 +325,23 @@ impl Graph {
 
         let master = &session.document().manifest()["master"];
         let mut previous = NodeId::Master;
+        let master_row = racks.row;
+        let mut column = 1;
         for (slot, device) in array(&master["devices"]).iter().enumerate() {
             let id = NodeId::MasterDevice(slot);
             graph.nodes.push(Node {
                 id,
                 key: format!("master/-1/-1/1/{slot}"),
                 title: effect_title(device),
-                row: racks.row,
-                column: slot + 1,
+                row: master_row,
+                column,
                 owner: None,
                 scope: None,
                 inputs: vec![Audio],
                 outputs: vec![Audio],
             });
             graph.link((previous, Audio), (id, Audio), false);
-            previous = id;
+            previous = racks.insert(&mut graph, device, &mut column);
         }
         if !array(&master["devices"]).is_empty() {
             graph
@@ -413,6 +415,9 @@ impl Graph {
             if let Some(source) = source {
                 graph.link((NodeId::Output(source), Sidechain), (to, Sidechain), true);
             }
+        }
+        if global {
+            racks::detectors(&mut graph, session, strips, master);
         }
         graph.read_cv(session, strips, master);
         graph
@@ -488,7 +493,7 @@ impl Graph {
             | Jack::BypassAudio
             | Jack::BypassMidi => false,
             Jack::Cv => matches!(node.id, NodeId::Modulator(..)),
-            Jack::Main | Jack::Send | Jack::Sidechain => true,
+            Jack::Main | Jack::Send | Jack::Sidechain => matches!(node.id, NodeId::Output(_)),
             Jack::Midi => {
                 node.owner
                     .and_then(|track| self.midi_outputs.get(&track))
