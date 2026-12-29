@@ -955,8 +955,8 @@ impl Renderer {
             if let Some(modulation) = &mut self.modulation {
                 frames = modulation.begin(
                     self.position,
-                    frames,
-                    &self.tempo,
+                    (segment, frames),
+                    (&self.tempo, !preview),
                     self.sample_rate,
                     &mut self.effects,
                     &mut self.tracks,
@@ -1022,6 +1022,9 @@ impl Renderer {
         self.callback_left = frames;
         if let Some(midi) = &mut self.midi {
             midi.restart_segments();
+        }
+        if let Some(modulation) = &mut self.modulation {
+            modulation.restart_segments();
         }
     }
 

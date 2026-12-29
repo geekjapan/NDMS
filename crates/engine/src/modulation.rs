@@ -9,7 +9,7 @@ use std::sync::{
 };
 
 use ndms_effects::{CvOutput, ParameterInfo, builtin_parameters};
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi::{MAX_SEGMENT_FRAMES, MidiEvent, MidiEventKind};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_mixer::{
     Automation, EffectId, NodeId,
@@ -24,7 +24,11 @@ use ndms_transport::TempoMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{Frame, ModulatorObservers, RenderError, TrackSource, effects::Effects, rack};
+use crate::{
+    Frame, ModulatorObservers, RenderError, TrackSource,
+    effects::{Effects, segment_span},
+    rack,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Endpoint {
@@ -219,6 +223,14 @@ impl MidiSignals {
     }
 }
 
+/// A stretch Nota renders with one set of applied CV values.
+#[derive(Clone, Copy)]
+struct CvSegment {
+    end: u64,
+    beat: f64,
+    seconds: f64,
+}
+
 pub(crate) struct Modulation {
     program: Program,
     indices: HashMap<(usize, i32), usize>,
@@ -228,6 +240,7 @@ pub(crate) struct Modulation {
     timing: Timing,
     /// Frames left in the control interval, before and after the current span.
     interval: Option<(usize, usize)>,
+    segment: Option<CvSegment>,
     beat: f64,
     seconds: f64,
     pub(crate) level: Vec<Option<f32>>,
@@ -502,6 +515,7 @@ impl Modulation {
             targets,
             timing: Timing::default(),
             interval: None,
+            segment: None,
             level,
             midi,
             beat: 0.0,
@@ -514,8 +528,14 @@ impl Modulation {
         self.interval.map(|(left, _)| left)
     }
 
+    /// The host calls again: the next frame begins a render segment. Control intervals carry over.
+    pub(crate) fn restart_segments(&mut self) {
+        self.segment = None;
+    }
+
     pub(crate) fn chase(&mut self) {
         self.timing = Timing::default();
+        self.restart_segments();
         for (_, target) in &self.targets {
             target.value.store(f32::NAN.to_bits(), Ordering::Relaxed);
         }
@@ -536,23 +556,44 @@ impl Modulation {
         }
     }
 
+    /// Update and apply the modulators for up to `limit` frames, of the `left` frames before the
+    /// host call or loop pass ends. Returns how many frames these values hold for.
     pub(crate) fn begin(
         &mut self,
         frame: u64,
-        limit: usize,
-        tempo: &TempoMap,
+        (left, limit): (usize, usize),
+        (tempo, rolling): (&TempoMap, bool),
         rate: f64,
         effects: &mut Effects,
         tracks: &mut [TrackSource],
     ) -> usize {
-        let beat = tempo.frame_to_beat(frame, rate);
-        let seconds = frame as f64 / rate;
+        // Nota applies CV once per render segment, which a tempo change ends as well.
+        let held = self.segment.filter(|segment| frame < segment.end);
+        let segment = held.unwrap_or_else(|| {
+            let end = frame.saturating_add(left as u64);
+            let tempo_clock = rolling.then_some((tempo, rate));
+            let frames = segment_span(end, tempo_clock, frame, 1) as u64;
+            CvSegment {
+                end: frame.saturating_add(frames.min(MAX_SEGMENT_FRAMES)),
+                beat: tempo.frame_to_beat(frame, rate),
+                seconds: frame as f64 / rate,
+            }
+        });
+        let begins = held.is_none();
+        let CvSegment { end, beat, seconds } = segment;
+        self.segment = Some(segment);
+        let span = (end - frame) as usize;
+        let limit = limit.min(span);
         let (frames, tick, control_beat, control_sec, update_frames) = if self.program.has_links() {
             let span = self.timing.segment(limit, false, beat, seconds);
             let left = match self.interval {
                 Some((_, left)) if !span.tick => left,
                 _ => CONTROL_FRAMES,
             };
+            self.segment = Some(CvSegment {
+                end: end.min(frame.saturating_add(left as u64)),
+                ..segment
+            });
             self.interval = Some((left, left - span.frames));
             (
                 span.frames,
@@ -562,7 +603,7 @@ impl Modulation {
                 CONTROL_FRAMES,
             )
         } else {
-            (limit, true, beat, seconds, limit)
+            (limit, begins, beat, seconds, span)
         };
         if tick {
             let (level, midi) = (&self.level, &self.midi);
@@ -588,7 +629,7 @@ impl Modulation {
                 Feed::Parameter(Some(lane)) => {
                     *value = lane.value_at(beat).clamp(port.range.min, port.range.max);
                 }
-                Feed::Output(_) if tick => {
+                Feed::Output(_) if begins => {
                     *value = port.address.output(effects, tracks).unwrap_or(port.initial);
                 }
                 _ => {}

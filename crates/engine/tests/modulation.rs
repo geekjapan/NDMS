@@ -126,6 +126,57 @@ fn audio_parameter_routes_chain_into_master_at_each_segment() {
     ));
 }
 
+// Nota applies CV where it begins a render segment, with the automation of that beat
+// (EngineModulationApply.cpp:75-88). RenderBlockLoop.cpp:535-590 begins one at a host call, at a
+// 64-frame interval that carries over calls, and at a tempo change.
+#[test]
+fn a_parameter_source_is_read_where_a_render_segment_begins() {
+    let points =
+        |first: f32, last: f32| json!([{"beat":0,"value":first},{"beat":0.02,"value":last}]);
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"type":0,"devices":[{"builtinKind":4}],
+                 "automation":[{"target":2,"deviceIndex":0,"paramIndex":0,"points":points(-24.0, 24.0)}],
+                 "cvLinks":[{"sourceKind":1,"sourceDevice":0,"sourceParam":0,
+                             "targetTrack":1,"device":0,"param":0,"base":-24.0,"depth":1.0}]},
+                {"type":0,"devices":[{"builtinKind":4}]}
+            ],
+            "master":{"automation":[{"target":6,"points":[
+                {"beat":0,"value":120},{"beat":229.5 / 24_000.0,"value":120},
+                {"beat":229.5 / 24_000.0,"value":60}
+            ]}]}
+        }))
+        .unwrap();
+    // A beat has 48000 frames after the change.
+    let beat = |frame: f64| (frame.min(229.5) + (frame - 229.5).max(0.0) / 2.0) / 24_000.0;
+    let starts = [0, 64, 100, 128, 192, 200, 230, 256, 320, 350];
+    for span in [10, 50, 256] {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut frame = 0;
+        for call in [100, 100, 150, 30] {
+            renderer.begin_device_output_callback(call);
+            for output in vec![[0.0; 2]; call].chunks_mut(span) {
+                renderer.process(output);
+                frame += output.len();
+                let start = starts.iter().rfind(|&&start| start < frame).unwrap();
+                let expected = -24.0 + 48.0 * beat(f64::from(*start as u32)) / 0.02;
+                let value = renderer
+                    .cv_parameter_observers()
+                    .next()
+                    .unwrap()
+                    .get()
+                    .unwrap();
+                assert!(
+                    (f64::from(value) - expected).abs() < 1e-5,
+                    "span {span}, frame {frame}: {value}, not {expected}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn midi_gate_updates_the_next_control_interval_from_delivered_notes() {
     let temp = tempfile::tempdir().unwrap();
