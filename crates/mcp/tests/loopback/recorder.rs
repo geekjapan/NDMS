@@ -539,3 +539,25 @@ fn prepared_length_ignores_the_meter_marker_at_the_playhead() {
         });
     }
 }
+
+/// TransportTools.cs 54-55 and EngineTransport.cpp 184-190.
+#[test]
+fn set_time_signature_changes_the_base_and_leaves_meter_markers_alone() {
+    let mut manifest = project().document().manifest().clone();
+    let markers = json!([{"bar":0,"numerator":3,"denominator":4,"extra":"keep"},
+        {"bar":2,"numerator":5,"denominator":8}]);
+    manifest["transport"]["meterMarkers"] = markers.clone();
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        result(&client.tool(
+            "set_time_signature",
+            json!({"numerator":6,"denominator":4}),
+            None,
+        ));
+    });
+    let transport = &session.document().manifest()["transport"];
+    assert_eq!(transport["timeSigNumerator"], 6);
+    assert_eq!(transport["timeSigDenominator"], 4);
+    assert_eq!(transport["meterMarkers"], markers);
+}

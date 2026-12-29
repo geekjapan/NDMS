@@ -132,6 +132,7 @@ pub(crate) fn set_piano_fold(track: &mut Value, enabled: bool) -> Result<(), Ses
     optional_flag(track, "pianoFold", enabled)
 }
 
+/// Meter markers keep their own signatures (EngineTransport.cpp setTimeSignature).
 fn set_meter(manifest: &mut Value, numerator: u8, denominator: u8) -> Result<(), SessionError> {
     if !(1..=32).contains(&numerator) || !(1..=32).contains(&denominator) {
         return Err(SessionError::InvalidEdit(
@@ -140,18 +141,7 @@ fn set_meter(manifest: &mut Value, numerator: u8, denominator: u8) -> Result<(),
     }
     let transport = &mut manifest["transport"];
     set_integer(transport, "timeSigNumerator", i64::from(numerator), 4)?;
-    set_integer(transport, "timeSigDenominator", i64::from(denominator), 4)?;
-    if let Some(base) = transport["meterMarkers"].get_mut(0) {
-        if base["bar"].as_u64().unwrap_or(0) != 0 {
-            return Err(SessionError::InvalidEdit(
-                "the first meter marker must be at bar zero",
-            ));
-        }
-        set_integer(base, "numerator", i64::from(numerator), 0)?;
-        set_integer(base, "denominator", i64::from(denominator), 0)?;
-    }
-    MeterMap::from_manifest(manifest)?;
-    Ok(())
+    set_integer(transport, "timeSigDenominator", i64::from(denominator), 4)
 }
 
 fn set_click_pattern(

@@ -350,6 +350,45 @@ fn prepared_length_ignores_meter_markers() {
     );
 }
 
+/// TransportTools.cs 54-55 and EngineTransport.cpp 184-190.
+#[test]
+fn set_time_signature_changes_the_base_and_leaves_meter_markers_alone() {
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    let markers = json!([
+        {"bar":0,"numerator":3,"denominator":4,"extra":"keep"},
+        {"bar":2,"numerator":5,"denominator":8}
+    ]);
+    manifest["transport"] = json!({"bpm":120,"timeSigNumerator":4,"timeSigDenominator":4,
+        "meterMarkers":markers});
+    manifest["tracks"] =
+        json!([{"type":1,"sessionTakeLengths":[{"scene":0,"mode":2,"bars":2,"beats":0}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:'change',run() {
+            const length = () => nota.get_session().preparedSlots[0].resolvedBeats;
+            const before = length();
+            nota.set_time_signature({numerator:7,denominator:8});
+            return [before, length()];
+        }})
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let outcome = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(outcome.result, json!([8, 14]));
+    let transport = &session.document().manifest()["transport"];
+    assert_eq!(transport["timeSigNumerator"], 7);
+    assert_eq!(transport["timeSigDenominator"], 8);
+    assert_eq!(transport["meterMarkers"], markers);
+    session.undo(session.stamp()).unwrap();
+    let transport = &session.document().manifest()["transport"];
+    assert_eq!(
+        (&transport["timeSigNumerator"], &transport["meterMarkers"]),
+        (&json!(4), &markers)
+    );
+}
+
 #[test]
 fn session_snapshot_counts_staged_rows_against_the_same_budget_as_a_fresh_run() {
     let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();

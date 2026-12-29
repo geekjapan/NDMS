@@ -241,10 +241,6 @@ impl Arrangement {
                     let meter = &mut project["transport"];
                     meter["timeSigNumerator"] = json!(numerator);
                     meter["timeSigDenominator"] = json!(denominator);
-                    if let Some(first) = meter["meterMarkers"].get_mut(0) {
-                        first["numerator"] = json!(numerator);
-                        first["denominator"] = json!(denominator);
-                    }
                 }
             }
             Edit::SetSessionSlotStopButton {
