@@ -295,6 +295,30 @@ fn f2204_pendulum_clock_precedence_clamping_and_scale_off_preserve_other_control
     });
 }
 
+/// Plan checks the raw edits and stops before a unit setter sees its values
+/// (DeviceInterfaceTools.cs:126,226-288 at ea4778c2).
+#[test]
+fn f2204_a_bad_raw_edit_is_named_before_the_unit_values_are_read() {
+    for (kind, values) in [(8, json!({"balls": 2.5})), (16, json!({"model": "Harp"}))] {
+        with_instrument(kind, |client, device| {
+            let arguments = json!({"device":device,"raw":true});
+            let before = client.tool("get_device_state", arguments, None);
+            let set = |raw: Value| {
+                let arguments = json!({"device":device,"values":values,"raw":raw});
+                let answer = client.tool("set_device_params", arguments, Some(recent(&before)));
+                assert_eq!(answer["result"]["isError"], true);
+                let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+                text.to_owned()
+            };
+            let both = set(json!([{"index":0,"value":7}, {"id":"nothing","value":0}]));
+            assert!(both.contains("raw[0].value") && both.contains("raw[1].id"));
+            assert!(!both.contains("values."), "{both}");
+            let units = set(json!([{"index":0,"value":0.5}]));
+            assert!(units.contains("values."), "{units}");
+        });
+    }
+}
+
 #[test]
 fn f2204_invalid_pendulum_batches_and_stale_restarts_do_not_change_history() {
     with_instrument(8, |client, device| {
