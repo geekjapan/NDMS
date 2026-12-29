@@ -5,7 +5,7 @@
 use eframe::egui::{
     self, Button, PointerButton, Pos2, Rect, Sense, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
-use ndms_session::{Command, ProjectSession, Stamp};
+use ndms_session::{Command, ProjectSession, SessionError, Stamp};
 use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
 
 use super::{Arrangement, Columns, Grid, Scale};
@@ -146,7 +146,10 @@ impl Draft {
         match session.preview(session.stamp(), std::slice::from_ref(&command)) {
             Ok(_) => Some(command),
             Err(error) => {
-                self.error = Some(error.to_string());
+                self.error = Some(match &error {
+                    SessionError::InvalidEdit(reason) => tr(reason).to_owned(),
+                    _ => error.to_string(),
+                });
                 None
             }
         }

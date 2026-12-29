@@ -170,7 +170,10 @@ impl mapping::Proposal<'_> {
     }
 }
 
+/// Samples a script may map from one reviewed collection.
 pub const MAX_SCRIPT_MULTISAMPLE_SOURCES: usize = 32;
+/// Files one Mosaic program can hold.
+pub const MAX_MULTISAMPLE_SOURCES: usize = 4096;
 
 /// Names and pitch estimates are sufficient to stage the same mapping in the sandbox.
 #[derive(Deserialize, Serialize)]
@@ -186,7 +189,7 @@ impl ScriptMultisampleCatalog {
         preset_collection: Option<String>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, &'static str> {
-        if sources.is_empty() || sources.len() > MAX_SCRIPT_MULTISAMPLE_SOURCES {
+        if sources.is_empty() || sources.len() > MAX_MULTISAMPLE_SOURCES {
             return Err("Select a bounded collection of published samples");
         }
         if sources
@@ -214,7 +217,7 @@ impl ScriptMultisampleCatalog {
 
     fn options(&self, mut args: Value) -> Result<MultisampleRequest, String> {
         if self.entries.is_empty()
-            || self.entries.len() > MAX_SCRIPT_MULTISAMPLE_SOURCES
+            || self.entries.len() > MAX_MULTISAMPLE_SOURCES
             || self
                 .entries
                 .iter()

@@ -89,6 +89,98 @@ fn mosaic_shared_units_match_nota_and_commit_as_one_edit() {
 }
 
 #[test]
+fn mosaic_reads_numbers_sent_as_text_like_nota() {
+    // Nota binds these arguments with JsonSerializerDefaults.Web, which accepts quoted numbers.
+    let mut session = mosaic();
+    let device = json!({"track":session.track_id(0).unwrap(),"chain":"instrument"});
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let edit = |values: Value| {
+            let args = json!({"device":device,"values":values,"raw":[]});
+            client.tool("set_device_params", args, None)
+        };
+        let read = || {
+            let args = json!({"device":device,"raw":true});
+            result(&client.tool("get_device_state", args, None))
+        };
+        result(&edit(
+            json!({"polyphony":128,"perKey":3,"releaseMs":325,"volumeDb":-6.5}),
+        ));
+        let numbers = read();
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        result(&edit(
+            json!({"polyphony":"128","perKey":"3","releaseMs":"325","volumeDb":"-6.5"}),
+        ));
+        assert_eq!(read(), numbers);
+        for values in [
+            json!({"polyphony":"63"}),
+            json!({"perKey":"1.5"}),
+            json!({"releaseMs":"fast"}),
+            json!({"volumeDb":"NaN"}),
+            json!({"pedal":"true"}),
+        ] {
+            let denied = edit(values);
+            assert_eq!(denied["result"]["isError"], true, "{denied}");
+            assert_eq!(read(), numbers);
+        }
+    });
+}
+
+#[test]
+fn mosaic_loading_counts_files_only_for_the_current_project_and_track() {
+    let mut session = mosaic();
+    let track = session.track_id(0).unwrap();
+    let samples: Vec<_> = (0..3)
+        .map(|_| {
+            let audio = ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25; 2]; 480],
+            };
+            ndms_project::PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap()
+        })
+        .collect();
+    let program = "mosaic 1\nfile bundleSample:0\nfile bundleSample:1\nfile bundleSample:2\n\
+        group name=Map\nzone f=0 g=0\nzone f=1 g=0\nzone f=2 g=0\n";
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(track),
+            "Mosaic",
+            program,
+            samples,
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let stamp = session.stamp();
+    let old = ndms_session::Stamp {
+        revision: stamp.revision - 1,
+        ..stamp
+    };
+    let mut server = McpServer::start(0).unwrap();
+    let mut read = |loading| {
+        server.set_mosaic_loading(loading);
+        let mut reading = String::new();
+        owner(&mut server, &mut session, |client| {
+            let args = json!({"device":{"track":track,"chain":"instrument"}});
+            let state = result(&client.tool("get_device_state", args, None));
+            assert_eq!(state["readouts"]["files"], 3);
+            reading = state["readouts"]["loading"].as_str().unwrap().into();
+        });
+        reading
+    };
+    assert_eq!(read(None), "ready");
+    // MosaicTools.cs:81
+    assert_eq!(read(Some((stamp, track, [1, 3]))), "loading 1/3");
+    assert_eq!(read(Some((old, track, [1, 3]))), "ready");
+    assert_eq!(
+        read(Some((stamp, ndms_session::TrackId::MASTER, [1, 3]))),
+        "ready"
+    );
+    assert_eq!(read(None), "ready");
+}
+
+#[test]
 fn mosaic_validates_named_and_raw_fields_before_changing_the_session() {
     let mut session = mosaic();
     let device = json!({"track":session.track_id(0).unwrap(),"chain":"instrument"});
@@ -323,4 +415,109 @@ fn mosaic_program_reads_only_display_metadata_and_indexes_every_layer() {
             assert_eq!(read(), expected);
         }
     });
+}
+
+#[test]
+fn mosaic_live_voices_and_pedal_reach_the_reader_without_clearing_the_screen_peak() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let mut session = mosaic();
+    let track = session.track_id(0).unwrap();
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 48_000],
+    };
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(track),
+            "Mosaic",
+            "mosaic 1\nfile bundleSample:0\ngroup name=Held\nzone f=0 g=0\n",
+            vec![ndms_project::PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap()],
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let stamp = session.stamp();
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let running = renderer.observe_instruments().unwrap().unwrap();
+    let mut play = |kinds: &[LiveMidiKind]| {
+        let events: Vec<_> = kinds
+            .iter()
+            .map(|&kind| {
+                LiveMidiEvent::new(MidiWireEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind,
+                })
+            })
+            .collect();
+        renderer.queue_live_midi(&events).unwrap();
+        renderer.process(&mut [[0.; 2]; 512]);
+    };
+    let note = |pitch| LiveMidiKind::NoteOn {
+        note_id: u64::from(pitch),
+        pitch,
+        velocity: 0.75,
+    };
+    // As in Nota, a pedal change takes effect when its block renders.
+    play(&[
+        LiveMidiKind::ControlChange {
+            controller: 64,
+            value: 127,
+        },
+        note(60),
+        note(64),
+    ]);
+    play(&[LiveMidiKind::NoteOff {
+        note_id: 60,
+        pitch: 60,
+        velocity: 0,
+    }]);
+
+    let mut server = McpServer::start(0).unwrap();
+    let publish = |server: &mut McpServer, stamp| {
+        server
+            .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
+                stamp,
+                sample_rate: 48_000,
+                xruns: 0,
+                cpu_load: None,
+            }))
+            .unwrap();
+        let shared = std::sync::Arc::clone(&running);
+        server.set_instrument_reader(stamp, true, move |_, id| {
+            assert_eq!(id, track);
+            shared.instrument_scope(0).cloned()
+        });
+    };
+    publish(&mut server, stamp);
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"instrument"});
+        for _ in 0..2 {
+            let state = result(&client.tool("get_device_state", json!({"device":device}), None));
+            assert_eq!(state["readouts"]["activeVoices"], 2);
+            assert_eq!(state["readouts"]["pedalDown"], true);
+        }
+        // Nota edits the running instrument in place, then answers with GetDeviceState
+        // (DeviceInterfaceTools.cs:153), whose readings come from its live scope
+        // (MosaicTools.cs:77-91).
+        let args = json!({"device":device,"values":{"volumeDb":-6}});
+        let edited = result(&client.tool("set_device_params", args, None));
+        assert_eq!(edited["readouts"]["activeVoices"], 2);
+        assert_eq!(edited["readouts"]["pedalDown"], true);
+    });
+    // The host publishes the instrument that plays on under the new revision.
+    publish(&mut server, session.stamp());
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"instrument"});
+        let state = result(&client.tool("get_device_state", json!({"device":device}), None));
+        assert_eq!(state["readouts"]["activeVoices"], 2);
+        assert_eq!(state["readouts"]["pedalDown"], true);
+    });
+    let mut screen = [0.; 138];
+    assert_eq!(running.scope(0, &mut screen), 138);
+    assert!(screen[6] > 0., "the screen's held peak");
 }

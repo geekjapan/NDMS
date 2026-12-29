@@ -15,6 +15,8 @@ pub(crate) mod hosted;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mapping;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) mod marks;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod session_launch;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use controller::*;
@@ -43,6 +45,8 @@ pub(crate) mod rack_learn;
 mod remote_focus;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod surface;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) use controller::page_menu;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use surface::DeviceKnob;
 
@@ -562,6 +566,10 @@ impl Monitor {
         self.controller.profile_actions_enabled = profile_actions_enabled;
         self.companion.profile_actions_enabled = profile_actions_enabled;
         self.companion.companion_input = true;
+        self.companion.share_pages(&self.controller);
+        for controller in self.simulated.values_mut() {
+            controller.share_pages(&self.controller);
+        }
         self.update_minilab_pair();
         use ndms_io::MidiInputPoll::{Empty, Event};
 
@@ -652,6 +660,9 @@ impl Monitor {
                 },
                 Some((recording, budget, peer.filter(|_| selected_port))),
             );
+            if owner.take_identity_change() {
+                owner.rematch_profile(&self.profiles);
+            }
             commands.extend(next_commands);
             edits.extend(next_edits);
             launches.extend(next_launches);
@@ -673,6 +684,13 @@ impl Monitor {
                 && self.companion.profile_action.is_none()
             {
                 for controller in self.simulated.values_mut() {
+                    let knobs = session
+                        .zip(selected)
+                        .filter(|_| controller.needs_device_knobs())
+                        .map_or_else(Vec::new, |(session, track)| {
+                            _editor.hardware_knobs(session, track, None)
+                        });
+                    controller.set_device_knobs(knobs);
                     commands.extend(
                         controller
                             .poll_edits(
@@ -694,6 +712,16 @@ impl Monitor {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn finish_profile_ui(&mut self, ctx: &Context) {
         self.controller.finish_profile_ui(ctx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn show_page_editor(
+        &mut self,
+        ctx: &Context,
+        session: Option<&ProjectSession>,
+        language: &crate::settings::Translation,
+    ) {
+        self.controller.show_page_editor(ctx, session, language);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -739,6 +767,33 @@ impl Monitor {
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         Vec::new()
     }
+}
+
+/// Every control that the knobs could reach on the selected track's focused device.
+pub(crate) fn focused_knobs(
+    editor: &crate::devices_editor::DeviceEditor,
+    workspace: &crate::Workspace,
+) -> Vec<DeviceKnob> {
+    let Some(track) = workspace.selected_track() else {
+        return Vec::new();
+    };
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    let hosted = editor.hosted_midi_surface(&workspace.session);
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    let hosted = None;
+    editor.hardware_knobs(&workspace.session, track, hosted.as_ref())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -869,26 +924,8 @@ impl crate::Desktop {
                 .workspace
                 .as_ref()
                 .filter(|_| controller.surface_device_mode())
-                .and_then(|workspace| Some((workspace, workspace.selected_track()?)))
-                .map_or_else(Vec::new, |(workspace, track)| {
-                    #[cfg(any(
-                        target_os = "macos",
-                        all(
-                            any(windows, target_os = "linux"),
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        )
-                    ))]
-                    let hosted = self.device_editor.hosted_midi_surface(&workspace.session);
-                    #[cfg(not(any(
-                        target_os = "macos",
-                        all(
-                            any(windows, target_os = "linux"),
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        )
-                    )))]
-                    let hosted = None;
-                    self.device_editor
-                        .hardware_knobs(&workspace.session, track, hosted.as_ref())
+                .map_or_else(Vec::new, |workspace| {
+                    focused_knobs(&self.device_editor, workspace)
                 });
             let page = controller.device_knob_page(&knobs);
             let readback = self
@@ -917,6 +954,7 @@ impl crate::Desktop {
                 });
             controller.surface_feedback(readback);
         }
+        self.midi_monitor.publish_marks(ctx, self);
     }
 
     fn update_minilab_output(&mut self, ctx: &Context, recording: bool) {
@@ -990,7 +1028,7 @@ impl crate::Desktop {
         }
         self.midi_monitor.controller.applying_profile_at = Some(timestamp);
         self.midi_monitor.companion.applying_profile_at = Some(timestamp);
-        self.dispatch_profile_action(ctx, action);
+        self.dispatch_profile_action(ctx, action, companion);
         self.midi_monitor.controller.applying_profile_at = None;
         self.midi_monitor.companion.applying_profile_at = None;
     }
@@ -1008,7 +1046,12 @@ impl crate::Desktop {
         }
     }
 
-    fn dispatch_profile_action(&mut self, ctx: &Context, action: profiles::ProfileAction) {
+    fn dispatch_profile_action(
+        &mut self,
+        ctx: &Context,
+        action: profiles::ProfileAction,
+        companion: bool,
+    ) {
         use crate::{
             Action, View,
             record::RecordingAction,
@@ -1019,7 +1062,7 @@ impl crate::Desktop {
         if let Steps(pair, steps) = action {
             if let Some(action) = pair.action(steps) {
                 for _ in 0..steps.unsigned_abs() {
-                    self.dispatch_profile_action(ctx, action);
+                    self.dispatch_profile_action(ctx, action, companion);
                 }
             }
             return;
@@ -1060,14 +1103,14 @@ impl crate::Desktop {
         }
 
         if !self.controller_launch_available()
-            || self.recording.busy() && !matches!(action, Stop | Record | ToggleSlot)
+            || self.recording.busy() && !action.available_while_recording()
         {
             return;
         }
         let Some(workspace) = &self.workspace else {
             return;
         };
-        if let Some(command) = action.palette_command() {
+        if let Palette(command) = action {
             self.run_palette_command(command, workspace.session.stamp(), self.palette_host, ctx);
             return;
         }
@@ -1131,7 +1174,13 @@ impl crate::Desktop {
                 return;
             }
             Page(direction) => {
-                self.midi_monitor.controller.step_knob_page(direction);
+                let monitor = &mut self.midi_monitor;
+                let sender = if companion {
+                    &mut monitor.companion
+                } else {
+                    &mut monitor.controller
+                };
+                sender.step_knob_page(direction);
                 ctx.request_repaint();
                 return;
             }
@@ -1513,14 +1562,14 @@ fn f1055_bundled_transport_and_jog_respect_edges_and_simulator_scope() {
         let bar = f64::from(numerator);
         app.dispatch(crate::Action::Seek(bar + 1.0), &ctx);
         for (direction, expected) in [(1, 2.0 * bar), (-1, bar), (-1, 0.0)] {
-            app.dispatch_profile_action(&ctx, ProfileAction::Bar(direction));
+            app.dispatch_profile_action(&ctx, ProfileAction::Bar(direction), false);
             assert_eq!(app.playback.beat, expected, "{numerator}/{denominator}");
         }
     }
-    app.dispatch_profile_action(&ctx, ProfileAction::Track(1));
+    app.dispatch_profile_action(&ctx, ProfileAction::Track(1), false);
     let workspace = app.workspace.as_ref().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(1));
-    app.dispatch_profile_action(&ctx, ProfileAction::Track(-1));
+    app.dispatch_profile_action(&ctx, ProfileAction::Track(-1), false);
     let workspace = app.workspace.as_ref().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(0));
 
@@ -1569,6 +1618,29 @@ fn keylab_for_test(manifest: serde_json::Value) -> (crate::Desktop, Context) {
     monitor.controller.rematch_profile(&monitor.profiles);
     monitor.controller.profile.pickup_choice = Some(false);
     (app, ctx)
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+impl Monitor {
+    /// Connect a synthetic port by its name. It stays connected after its packets.
+    pub(crate) fn plug_for_test(
+        &mut self,
+        session: &ProjectSession,
+        name: &str,
+        packets: &[[u8; 3]],
+    ) {
+        self.controller.preferences.source = Some(mapping::Port {
+            id: 10,
+            name: name.into(),
+        });
+        self.controller.rematch_profile(&self.profiles);
+        let now = ndms_io::midi_host_time();
+        let packets = packets.iter().map(|&packet| (now, packet));
+        self.controller.queue_timed_for_test(session, packets, true);
+    }
 }
 
 #[cfg(all(
@@ -1740,6 +1812,43 @@ fn f1055_ordered_keylab_record_blocks_the_following_fader_during_session_capture
     );
     app.recording_tick(&ctx);
     assert!(!app.recording.session_capture());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f0140_controller_taps_follow_the_windows_own_tap_rule_until_a_take_lands() {
+    use crate::record::{RecordingAction, RecordingState};
+
+    let (mut app, ctx) = keylab_for_test(serde_json::json!({
+        "formatVersion": 39, "transport": {"bpm": 120}, "sceneCount": 2,
+        "tracks": [{"type": 0, "volume": 0.0}]
+    }));
+    let recovery = tempfile::tempdir().unwrap();
+    app.recording = RecordingState::with_recovery_root(Some(recovery.path()));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.stamp();
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    app.recording_action(RecordingAction::ShowSession, &ctx);
+    poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 127]]);
+    assert!(app.recording.capturing());
+    let tap = |app: &mut crate::Desktop| {
+        app.tap_tempo_until = 0.0;
+        poll_keylab_for_test(app, &ctx, &[[0xb0, 23, 127], [0xb0, 23, 0]]);
+        app.tap_tempo_until > 0.0
+    };
+    assert_eq!(tap(&mut app), app.can_tap_tempo());
+    assert!(app.recording.capturing());
+
+    app.recording.test_take_awaiting_review();
+    assert!(app.recording.busy() && !app.recording.capturing());
+    assert!(app.can_tap_tempo());
+    assert!(tap(&mut app));
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), before);
 }
 
 #[cfg(all(
@@ -3065,6 +3174,37 @@ fn f1055_touch_overrides_only_a_nonempty_volume_lane_without_project_edits() {
     assert_eq!(session.automation_override_count(), 1);
     assert_eq!(session.document().manifest(), &original);
     assert!(app.hardware_fader_targets().is_empty());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_a_page_button_turns_the_page_of_its_own_controller() {
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion": 39,
+        "tracks": [{"type": 1, "instrument": {"kind": 0}}],
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let knobs = |editor: &mut crate::devices_editor::DeviceEditor| {
+        editor.hardware_knobs(session, track, None)
+    };
+    let monitor = &mut app.midi_monitor;
+    let main = knobs(&mut app.device_editor);
+    monitor.controller.set_device_knobs(main);
+    let companion = knobs(&mut app.device_editor);
+    monitor.companion.set_device_knobs(companion);
+    let mut turn = |direction, companion| {
+        let action = profiles::ProfileAction::Page(direction);
+        app.dispatch_ordered_profile_action(&ctx, action, 1, companion);
+        [&app.midi_monitor.controller, &app.midi_monitor.companion]
+            .map(|controller| controller.profile.surface_page)
+    };
+    assert_eq!(turn(1, true), [0, 1]);
+    assert_eq!(turn(1, false), [1, 1]);
+    assert_eq!(turn(-1, true), [1, 0]);
 }
 
 #[cfg(all(

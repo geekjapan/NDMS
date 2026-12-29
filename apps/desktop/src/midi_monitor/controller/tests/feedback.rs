@@ -25,6 +25,7 @@ fn controller(input_name: &str, output_name: &str, fail_at: Option<usize>) -> Co
             present: true,
             fail_at,
             packets: Vec::new(),
+            copy: None,
         }))),
         ..Controller::default()
     };
@@ -458,7 +459,7 @@ fn f1055_ring_uses_the_page_and_mode_shown_by_remote_and_the_controller_list() {
     let project = ProjectSession::new(
         ndms_project::ProjectDocument::new()
             .with_manifest(json!({
-                "formatVersion":39, "tracks":[{"type":0, "devices":[{"builtinKind":4}]}]
+                "formatVersion":39, "tracks":[{"type":0, "devices":[{"builtinKind":28}]}]
             }))
             .unwrap(),
     );
@@ -886,11 +887,7 @@ fn song_motor_and_ring_use_decoded_pin_values_and_yield_to_learned_components() 
     let bind = |number| {
         super::super::song::bind(
             &project,
-            Control {
-                kind: Kind::Cc,
-                channel: 0,
-                number,
-            },
+            ndms_session::LaunchSource::Cc { channel: 0, number },
             LearnTarget::Fixed(
                 track,
                 if number == 39 {

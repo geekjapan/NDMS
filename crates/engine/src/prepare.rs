@@ -433,7 +433,14 @@ pub(super) fn renderer(
             enable_part(setting(route, "source", -1)?, setting(route, "part", -1)?)?;
         }
     }
-    let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
+    let mut effects = Effects::prepare(
+        processing_doc,
+        &tempo,
+        sample_rate,
+        hosted,
+        custom,
+        &prepared,
+    )?;
     effects.midi_keys.prepare_scales(&mut prepared);
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
     let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared, sample_rate)?;
@@ -456,7 +463,7 @@ pub(super) fn renderer(
             && track["type"].as_u64().unwrap_or(0) == 0
             && track["recordInput"].as_i64().unwrap_or(0) == 0
     });
-    let allow_audio_session = (has_audio_slots || armed_input) && loop_window.is_none();
+    let allow_audio_session = has_audio_slots || armed_input;
     let scene_tempo = !tempo.has_tempo_lane()
         && list(&manifest["session"], "scenes")?
             .iter()
@@ -490,7 +497,9 @@ pub(super) fn renderer(
             || has_midi_effects
             || has_audio_slots
             || modulation.is_some()
-            || !effects.is_empty());
+            || !effects.is_empty()
+            // The loop's frames follow the song tempo.
+            || loop_window.is_some());
     let midi_sources = midi_sources(tracks, &prepared)?;
     let tempo = crate::instrument_automation::prepare_tempo(tempo, &prepared);
     let mut session_audio = None;
@@ -703,7 +712,6 @@ pub(super) fn renderer(
         arrangement_running: true,
         offline_pool: None,
         session_audio,
-        blocked_audio_session: has_audio_slots && !allow_audio_session,
         session_clock_conflict,
         streams,
         streaming_observer,

@@ -82,6 +82,18 @@ impl Playback {
         self.output.is_some()
     }
 
+    /// The current graph prepared no Session clock, so no clip can be playing or queued.
+    pub(crate) fn has_nothing_to_launch(&mut self, session: &ProjectSession) -> bool {
+        self.output.as_mut().is_some_and(|output| {
+            let snapshot = output.control().snapshot();
+            snapshot.stamp == super::stamp(session)
+                && !snapshot.closed
+                && !snapshot.faulted
+                && !snapshot.render_faulted
+                && !snapshot.session_available
+        })
+    }
+
     fn scene_snapshot_stamp(
         &mut self,
         session: &ProjectSession,

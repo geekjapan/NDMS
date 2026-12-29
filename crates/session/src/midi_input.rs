@@ -22,6 +22,14 @@ pub enum MidiInputRouting {
 }
 
 impl MidiInputRouting {
+    /// The track fields that hold a route.
+    pub const FIELDS: [&'static str; 4] = [
+        "midiInputs",
+        "midiInputUid",
+        "midiInputChannel",
+        "midiInputAllChannels",
+    ];
+
     pub fn from_track(track: &Value) -> Self {
         if !track["midiInputs"].is_null() {
             return Self::Ports(
@@ -82,12 +90,7 @@ impl MidiInputRouting {
 
     /// Use the original project channel field whenever one channel is selected.
     pub fn write_all_channels(row: &mut serde_json::Map<String, Value>, channels: u16) {
-        for key in [
-            "midiInputs",
-            "midiInputUid",
-            "midiInputChannel",
-            "midiInputAllChannels",
-        ] {
+        for key in Self::FIELDS {
             row.remove(key);
         }
         if channels.is_power_of_two() {

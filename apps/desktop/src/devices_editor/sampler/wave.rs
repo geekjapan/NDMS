@@ -125,11 +125,19 @@ pub(super) struct Wave<'a> {
 }
 
 pub(super) enum Change {
+    /// The pointer still holds these points.
+    Held(Bounds),
     Bounds(Bounds),
-    Cut { index: usize, frame: Option<usize> },
+    Cut {
+        index: usize,
+        frame: Option<usize>,
+    },
     InsertCut(usize),
     Audition(usize),
-    Warp { index: usize, frame: usize },
+    Warp {
+        index: usize,
+        frame: usize,
+    },
     InsertWarp(usize),
     RemoveWarp(usize),
 }
@@ -347,6 +355,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             };
             drag = None;
         } else {
+            edit = (display != wave.bounds).then_some(Change::Held(display));
             drag = Some(gesture);
         }
     } else {

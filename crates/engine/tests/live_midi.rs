@@ -190,6 +190,23 @@ fn stopped_rim_keeps_advancing_shared_noise_after_the_hit_decays() {
 }
 
 #[test]
+fn a_physical_wheel_is_heard_at_both_ends_of_its_range() {
+    let mut renderer = renderer();
+    let receipts = renderer.controller_receipts().unwrap();
+    for (raw, value) in [
+        (16_383, 1.0),
+        (4096, -4096.0 / 8191.0),
+        (8192, 0.0),
+        (0, -1.0),
+    ] {
+        let wheel = event(0, MidiEventKind::PitchBend { value: raw });
+        renderer.queue_live_midi(&[wheel]).unwrap();
+        renderer.process_live_preview(&mut [[0.0; 2]; 64], None);
+        assert_eq!(receipts.get(0, 128), Some(value), "raw {raw}");
+    }
+}
+
+#[test]
 fn preview_uses_real_voices_and_reports_only_processed_controllers() {
     let mut renderer = renderer();
     renderer.seek(16);

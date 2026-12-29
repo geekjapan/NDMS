@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{MidiEvent, MidiInputPoll, MidiInventory, MidiPortInfo};
+use super::{MidiEvent, MidiInputPoll, MidiInventory, MidiPortInfo, sysex};
 use crate::IoError;
 use midir::{
     MidiInput as NativeInput, MidiInputConnection, MidiInputPort, MidiOutput as NativeOutput,
@@ -177,6 +177,14 @@ fn enqueue(sender: &mut Producer<MidiEvent>, stamp: u64, message: &[u8]) -> bool
     if let [0xf0, payload @ .., 0xf7] = message
         && payload.iter().all(|&byte| byte < 0x80)
     {
+        if super::MidiIdentity::parse(message).is_some()
+            && let Ok((words, count)) = sysex::packets(message)
+        {
+            for packet in words[..count].chunks_exact(2) {
+                let event = MidiEvent::new(stamp, packet).expect("two-word SysEx packet");
+                let _ = sender.push(event);
+            }
+        }
         return true;
     }
     encode(stamp, message).is_some_and(|event| sender.push(event).is_ok())
@@ -332,7 +340,7 @@ impl MidiOutput {
 
     /// Immediately send one short, complete MIDI 1.0 SysEx message.
     pub fn send_sysex(&mut self, message: &[u8]) -> Result<(), IoError> {
-        super::sysex_payload(message)?;
+        sysex::payload(message)?;
         self.send_bytes(message)
     }
 
@@ -383,6 +391,31 @@ mod tests {
         assert!(!enqueue(&mut sender, 5, &[0xf0, 0, 1]));
         assert!(!enqueue(&mut sender, 6, &[0xf0, 0x90, 0xf7]));
         assert!(!enqueue(&mut sender, 7, &[0x90, 0x80, 0]));
+    }
+
+    #[test]
+    fn f1055_identity_reply_reaches_the_reader_between_the_notes() {
+        let (mut sender, mut receiver) = RingBuffer::new(8);
+        let reply = [
+            0xf0, 0x7e, 0x7f, 6, 2, 0, 0x20, 0x6b, 2, 0, 4, 0, 1, 2, 3, 4, 0xf7,
+        ];
+        let play = [0x90, 0x5e, 0x7f];
+        assert!(enqueue(&mut sender, 1, &play));
+        assert!(enqueue(&mut sender, 2, &reply));
+        assert!(enqueue(&mut sender, 3, &play));
+        let mut reader = crate::MidiIdentityReader::default();
+        let mut replies = Vec::new();
+        let mut notes = Vec::new();
+        while let Ok(event) = receiver.pop() {
+            replies.extend(reader.read(&event).map(|reply| (event.host_time, reply)));
+            notes.extend(decode(event).ok().map(|_| event.host_time));
+        }
+        assert_eq!(notes, [1, 3]);
+        let [(2, identity)] = replies.as_slice() else {
+            panic!("one reply expected: {replies:?}");
+        };
+        assert_eq!(identity.manufacturer(), [0, 0x20, 0x6b]);
+        assert_eq!((identity.family, identity.model), ([2, 0], [4, 0]));
     }
 
     #[test]
