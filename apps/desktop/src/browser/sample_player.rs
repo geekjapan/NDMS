@@ -20,7 +20,7 @@ use super::sample_index::{Signature, signature};
 use super::{audition, is_midi, kit_samples};
 use crate::{playback::Playback, theme};
 
-const MAX_PREVIEW_FRAMES: usize = 16 * 1024 * 1024;
+const PREVIEW_HEAD_FRAMES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default)]
@@ -220,7 +220,7 @@ impl Drop for Load {
 }
 
 pub(super) struct Sample {
-    signature: Option<Signature>,
+    file: Option<(PathBuf, Signature)>,
     pub(super) samples: Arc<Vec<[f32; 2]>>,
     pub(super) rate: u32,
     channels: u16,
@@ -238,20 +238,27 @@ impl Sample {
             return Self::from_audio(audio, channels, encoding, None);
         }
         let before = signature(&source).ok_or("The selected sample's location changed.")?;
-        let (audio, channels, encoding) = if is_midi(&source) {
-            (audition::render_midi(&source, cancelled)?, 2, None)
+        let sample = if is_midi(&source) {
+            Self::from_audio(
+                audition::render_midi(&source, cancelled)?,
+                2,
+                None,
+                Some((source.clone(), before)),
+            )?
         } else {
-            let decoded = ndms_import::decode_preview(&source, MAX_PREVIEW_FRAMES, || {
-                cancelled.load(Ordering::Relaxed)
-            })
-            .map_err(|error| error.to_string())?;
-            (
-                decoded.audio,
-                decoded.metadata.channels,
-                decoded.wav_encoding,
+            let preview = ndms_import::Preview::open(&source).map_err(|err| err.to_string())?;
+            let channels = preview.metadata().channels;
+            let (head, waveform, encoding) = preview
+                .overview(PREVIEW_HEAD_FRAMES, || cancelled.load(Ordering::Relaxed))
+                .map_err(|err| err.to_string())?;
+            Self::with_waveform(
+                head,
+                waveform,
+                channels,
+                encoding,
+                Some((source.clone(), before)),
             )
         };
-        let sample = Self::from_audio(audio, channels, encoding, Some(before))?;
         if signature(&source) != Some(before) {
             return Err("The selected sample changed while loading.".into());
         }
@@ -262,9 +269,21 @@ impl Sample {
         audio: ndms_media::Audio,
         channels: u16,
         encoding: Option<WavEncoding>,
-        signature: Option<Signature>,
+        file: Option<(PathBuf, Signature)>,
     ) -> Result<Self, String> {
         let waveform = Waveform::analyze(&audio).map_err(|error| error.to_string())?;
+        Ok(Self::with_waveform(
+            audio, waveform, channels, encoding, file,
+        ))
+    }
+
+    fn with_waveform(
+        audio: ndms_media::Audio,
+        waveform: Waveform,
+        channels: u16,
+        encoding: Option<WavEncoding>,
+        file: Option<(PathBuf, Signature)>,
+    ) -> Self {
         let length = waveform.frame_count * 100 / u64::from(audio.sample_rate);
         let duration = if length < 6000 {
             format!("{}.{:02} s", length / 100, length % 100)
@@ -283,14 +302,31 @@ impl Sample {
             Some(WavEncoding::Float64) => "64-bit float · ",
         };
         let layout = if channels == 1 { "M" } else { "S" };
-        Ok(Self {
+        Self {
             metadata: format!("{duration} · {rate}k · {depth}{layout}"),
-            signature,
+            file,
             samples: Arc::new(audio.frames),
             rate: audio.sample_rate,
             channels,
             waveform,
-        })
+        }
+    }
+
+    fn window_reader(
+        path: PathBuf,
+        expected: Signature,
+    ) -> impl FnMut(u64, usize) -> Option<Vec<[f32; 2]>> {
+        let mut preview = None;
+        move |at, count| {
+            if signature(&path) != Some(expected) {
+                return None;
+            }
+            if preview.is_none() {
+                preview = Some(ndms_import::Preview::open(&path).ok()?);
+            }
+            let frames = preview.as_mut()?.read_frames(at, count).ok()?;
+            (signature(&path) == Some(expected)).then_some(frames)
+        }
     }
 
     pub(super) fn start(
@@ -299,10 +335,29 @@ impl Sample {
         fraction: f64,
         preferences: &Preferences,
     ) -> Result<SamplePreview, String> {
+        let frames = self.waveform.frame_count;
+        let start = (frames as f64 * fraction) as u64;
+        if let Some((path, signature)) = &self.file
+            && frames > self.samples.len() as u64
+        {
+            let stream = ndms_io::PreviewStream::new(
+                self.samples.clone(),
+                frames,
+                Self::window_reader(path.clone(), *signature),
+            )
+            .map_err(|err| err.to_string())?;
+            return playback.start_stream_preview(
+                stream,
+                self.rate,
+                start,
+                preferences.repeat,
+                preferences.gain(),
+            );
+        }
         playback.start_sample_preview(
             self.samples.clone(),
             self.rate,
-            (self.waveform.frame_count as f64 * fraction) as u64,
+            start,
             preferences.repeat,
             preferences.gain(),
         )
@@ -367,8 +422,8 @@ impl Player {
     fn play_at(&mut self, fraction: f64) {
         self.error = None;
         if let (Some(sample), Some(source)) = (&self.sample, &self.source)
-            && let Some(before) = sample.signature
-            && signature(source) != Some(before)
+            && let Some((_, before)) = &sample.file
+            && signature(source) != Some(*before)
         {
             self.sample = None;
             self.voice = None;
@@ -440,6 +495,10 @@ impl Player {
             && let Some(fraction) = self.play_from.take()
         {
             self.voice = Some(sample.start(playback, fraction, preferences)?);
+        }
+        if self.voice.as_ref().is_some_and(SamplePreview::read_failed) {
+            self.sample = None;
+            return Err("The selected sample changed or could not be read.".into());
         }
         if self.position().is_some() {
             if !playback.browser_preview_output_available() {
@@ -803,7 +862,22 @@ mod tests {
         let peaks = &sample.waveform.levels[0].peaks;
         assert_eq!(peaks.first().unwrap().max[0], 0.25);
         assert_eq!(peaks.last().unwrap().min[0], -0.5);
-        assert_eq!(&std::fs::read(source).unwrap()[44..], pcm);
+        assert!(sample.samples.len() <= 256 * 1024);
+        let mut read = Sample::window_reader(source.clone(), signature(&source).unwrap());
+        assert_eq!(read(frames as u64 - 2, 2).unwrap(), [[0.; 2], [-0.5; 2]]);
+        assert_eq!(read(0, 1).unwrap(), [[0.25; 2]]);
+        assert_eq!(&std::fs::read(&source).unwrap()[44..], pcm);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                player.show(ui, &mut Preferences::default(), Some(&mut false));
+            });
+        });
+        player.play_at(0.99);
+        assert!(player.playing());
+        player.stop();
+        assert!(!player.playing());
+        std::fs::write(&source, b"replaced").unwrap();
+        assert!(read(0, 1).is_none());
     }
 
     #[test]
