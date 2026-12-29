@@ -337,3 +337,35 @@ fn missing_nota_sources_leave_other_zones_playable_and_waveforms_available() {
         );
     }
 }
+
+#[test]
+fn relinked_soundfont_plays_the_saved_copy_even_with_an_approved_original() {
+    use ndms_instruments::{MosaicWaveformSource, read_mosaic_zone_sample};
+
+    let bundle = tempfile::tempdir().unwrap();
+    sample(&bundle.path().join("copy.wav"));
+    fs::write(bundle.path().join("tone.sf2"), SOUNDFONT).unwrap();
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin",
+        "mosaicSamples":[{"sample":"copy.wav"}]});
+    let text = "mosaic 1\nsource sf2 tone.sf2 0:5\npidx 0\n\
+                file tone.sf2 sf2=0 pre=2 post=3 copy=bundleSample:0\nzone f=0 s=2\n";
+    let doc = open(bundle.path(), &instrument, &state(&[], text));
+    for _ in 0..2 {
+        let device = Instrument::prepare(&doc, &track(instrument.clone()), RATE).unwrap();
+        let asset = device.mosaic_readback().unwrap().zone(0).unwrap();
+        assert_eq!(asset.audio.frames.len(), 2048);
+        let wave = read_mosaic_zone_sample(&doc, text, &instrument["mosaicSamples"], 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wave.markers[0], 2.);
+        assert!(
+            matches!(wave.source, MosaicWaveformSource::Audio(a) if Arc::ptr_eq(&a, &asset.audio))
+        );
+        fs::write(bundle.path().join("tone.sf2"), b"changed").unwrap();
+    }
+    for invalid in ["tone.sf2", "bundleSample:1", "bundleSample:xyz"] {
+        let invalid = text.replace("bundleSample:0", invalid);
+        let state = state(&[], &invalid);
+        assert!(Instrument::prepare_with_state(&doc, &instrument, Some(&state), RATE).is_err());
+    }
+}
