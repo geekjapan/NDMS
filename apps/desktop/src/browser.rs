@@ -196,7 +196,7 @@ enum Request {
     UseDefaultProjectsFolder,
     Refresh,
     StopAudition,
-    DeviceAudition(u64, audition::Plan),
+    DeviceAudition(u64, audition::Plan, f64),
     SavedDevice(devices::SavedAction),
     Folder(folders::Action),
     RevealFile(PathBuf),
@@ -2154,7 +2154,8 @@ impl BrowserState {
         self.dirty |= self.sample_player.show(
             ui,
             &mut self.preferences.sample_player,
-            self.preferences.show_waveform != Some(false),
+            (self.preferences.show_waveform != Some(false))
+                .then_some(&mut self.preferences.preset_preview.spectrum),
         );
         ui.horizontal_wrapped(|ui| {
             if is_midi(&path) {
@@ -2360,10 +2361,12 @@ impl BrowserState {
                     self.requests.push(Request::StopAudition);
                 } else if let Some(plan) = current {
                     self.requests
-                        .push(Request::DeviceAudition(generation, plan.clone()));
+                        .push(Request::DeviceAudition(generation, plan.clone(), 0.0));
                 }
             }
-            let auto = ui.checkbox(&mut preferences.auto, "Auto");
+            let auto = ui
+                .checkbox(&mut preferences.auto, "Auto")
+                .on_hover_text("Play when selecting a preset");
             auto.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::Checkbox,
@@ -2373,17 +2376,11 @@ impl BrowserState {
                 )
             });
             self.dirty |= crate::workspace_ui::project_focus(ui, auto).changed();
-            let view = ui
-                .add(theme::quiet_button(if preferences.spectrum {
-                    "SPEC"
-                } else {
-                    "WAVE"
-                }))
-                .on_hover_text("Switch preview waveform and spectrum");
-            if crate::workspace_ui::project_focus(ui, view).clicked() {
-                preferences.spectrum = !preferences.spectrum;
-                self.dirty = true;
-            }
+            self.dirty |= self.preferences.sample_player.controls(
+                ui,
+                self.audition.as_ref().and_then(Audition::voice),
+                Some(&mut preferences.spectrum),
+            );
             if let Some(plan) = current.filter(|plan| plan.preview.effect_kind().is_some()) {
                 let demo = preferences.demo;
                 let choices = audition::Demo::CHOICES
@@ -2427,7 +2424,12 @@ impl BrowserState {
                 .as_ref()
                 .or_else(|| self.preset_preview.cached(plan, generation))
         {
-            audition.graph(ui, preferences.spectrum);
+            ui.add_enabled_ui(!blocked, |ui| {
+                if let Some(fraction) = audition.graph(ui, preferences.spectrum) {
+                    self.requests
+                        .push(Request::DeviceAudition(generation, plan.clone(), fraction));
+                }
+            });
         }
         (source_changed, playing)
     }
@@ -2493,7 +2495,7 @@ impl BrowserState {
             && let Some(Ok(plan)) = &self.preset_preview.current
         {
             self.requests
-                .push(Request::DeviceAudition(generation, plan.clone()));
+                .push(Request::DeviceAudition(generation, plan.clone(), 0.0));
         }
     }
 
@@ -2506,7 +2508,10 @@ impl BrowserState {
             self.sample_player
                 .pump(ctx, &self.preferences.sample_player, playback);
         }
-        let _ = self.pump_audition(ctx, |audition, ctx| audition.pump(ctx, playback));
+        let preferences = self.preferences.sample_player;
+        let _ = self.pump_audition(ctx, |audition, ctx| {
+            audition.pump(ctx, playback, &preferences)
+        });
         if let Some(generation) = self.preset_preview.generation {
             self.preset_preview
                 .warm(ctx, self.audition.as_ref(), generation);
@@ -2698,13 +2703,14 @@ impl BrowserState {
                     self.notice = None;
                     Ok(())
                 }
-                Request::DeviceAudition(requested, plan) if requested == generation => {
+                Request::DeviceAudition(requested, plan, fraction) if requested == generation => {
                     self.stop_sample_player();
                     self.audition = None;
                     let message = format!("Previewing {}", plan.preview.name);
                     self.preset_preview
                         .play(ctx, plan, generation)
-                        .map(|audition| {
+                        .map(|mut audition| {
+                            audition.start_fraction = fraction;
                             self.audition = Some(audition);
                             self.notice = Some(Ok(message));
                         })
