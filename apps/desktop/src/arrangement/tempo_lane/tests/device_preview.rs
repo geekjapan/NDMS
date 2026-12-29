@@ -413,6 +413,55 @@ fn f1014_stop_keeps_and_project_replacement_discards_device_edits_in_flight() {
     assert!(!ui.session().can_undo());
 }
 
+/// A control that took over stops the lane from being read, edited or not, until it is resumed
+/// (EngineAutomationWrite.cpp:174-200).
+#[test]
+fn f1028_a_control_moved_during_a_lane_drag_wins_until_the_lane_is_resumed() {
+    let (_dir, mut ui, canvas) = panel(0.);
+    let track = ui.session().track_id(0).unwrap();
+    let kind = ndms_session::DeviceKind::Audio;
+    let device = ui.session().device_id(track, kind, 0).unwrap();
+    let (start, end) = (at(canvas, 4., 0.), at(canvas, 4., 1.));
+    press(&mut ui, start, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    let mut player = Player::new(ui.session(), 5.);
+    player.hear(&ui, true);
+    // A MIDI controller sets the parameter while the pointer still holds the point.
+    let controller = Action::ControllerCommands(vec![ndms_session::Command::SetDeviceParameter {
+        device,
+        index: 7,
+        value: 0.,
+    }]);
+    ui.app.dispatch(controller, &ui.ctx);
+    let mut player = Player::new(ui.session(), 5.);
+    let mut stays_manual = |ui: &Harness| {
+        for _ in 0..20 {
+            assert!(!player.update(ui));
+            assert!(player.sample() > 0.1);
+        }
+    };
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    stays_manual(&ui);
+    release(&mut ui, end, Modifiers::NONE);
+    // The overridden lane can still be drawn, silently.
+    press(&mut ui, start, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    stays_manual(&ui);
+    release(&mut ui, end, Modifiers::NONE);
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["automation"][0]["points"][0]["value"],
+        1.
+    );
+    assert!(Player::new(ui.session(), 5.).sample() > 0.1);
+    let stamp = ui.session().stamp();
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    workspace
+        .session
+        .reenable_automation(stamp, Some(track), Some(0))
+        .unwrap();
+    assert!(Player::new(ui.session(), 5.).sample() < -0.1);
+}
+
 #[test]
 fn f0993_master_and_second_track_devices_reach_their_own_node() {
     for master in [true, false] {
