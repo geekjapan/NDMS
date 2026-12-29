@@ -94,7 +94,7 @@ fn edits_use_staged_ordinals_and_keep_native_state_and_samples_together() {
             const fromNewOrdinal = nota.set_mosaic_zone({
                 trackId, zone: 0, root: 'D♭4', keyLo: 'B5', keyHi: '48',
                 velLo: 200, velHi: -4, group: 1, step: -2, loop: ' pInG ',
-                release: true, tuneCents: -3000, gainDb: 50, pan: 3,
+                release: true, tuneCents: -3000, gainDb: 50, pan: 3, crossfadeMs: 150,
                 sampleFile: null, remove: null
             });
             const nulls = nota.set_mosaic_group({
@@ -166,6 +166,7 @@ fn edits_use_staged_ordinals_and_keep_native_state_and_samples_together() {
         "g=1",
         "seq=1",
         "lm=2",
+        "xf=0.15",
         "trig=1",
         "tune=-1200",
         "gain=24",

@@ -2,7 +2,6 @@
 // Profile adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_media::Audio;
 use ndms_project::PreparedAudio;
 use ndms_session::{ProjectSession, SampleInstrumentKind};
 
@@ -236,53 +235,6 @@ fn choice(value: &str, names: &[&str]) -> Option<usize> {
         .position(|name| name.to_ascii_lowercase().starts_with(value))
 }
 
-fn mono(frame: [f32; 2]) -> f32 {
-    0.5 * frame[0] + 0.5 * frame[1]
-}
-
-fn trim(audio: &Audio) -> Option<(f64, f64)> {
-    let frames = &audio.frames;
-    let peak = frames
-        .iter()
-        .map(|frame| mono(*frame).abs())
-        .fold(0., f32::max);
-    if peak <= 1e-6 {
-        return None;
-    }
-    let threshold = peak * 10_f32.powf(-48. / 20.);
-    let audible = |frame: &[f32; 2]| mono(*frame).abs() >= threshold;
-    let first = frames.iter().position(audible)?;
-    let last = frames.iter().rposition(audible)?;
-    (first < last).then(|| {
-        let span = (frames.len() - 1) as f64;
-        (first as f64 / span, ((last + 1) as f64 / span).min(1.))
-    })
-}
-
-fn snap(audio: &Audio, position: f64) -> f64 {
-    let frames = &audio.frames;
-    let target = (position * (frames.len() - 1) as f64).round_ties_even() as usize;
-    let crossing = |index: usize| {
-        if index == 0 || index >= frames.len() {
-            return false;
-        }
-        let (previous, next) = (mono(frames[index - 1]), mono(frames[index]));
-        (previous <= 0. && next >= 0.) || (previous >= 0. && next <= 0.)
-    };
-    for distance in 0..frames.len() {
-        if let Some(index) = target
-            .checked_sub(distance)
-            .filter(|&index| crossing(index))
-        {
-            return index as f64 / (frames.len() - 1) as f64;
-        }
-        if distance != 0 && crossing(target + distance) {
-            return (target + distance) as f64 / (frames.len() - 1) as f64;
-        }
-    }
-    position
-}
-
 pub(super) fn changes(
     target: &Resolved<'_>,
     parameters: &[Value],
@@ -421,14 +373,14 @@ pub(super) fn changes(
             return Err(unusable.join("; "));
         }
         if let Some(audio) = audio.filter(|_| trim_silence || snap_to_zero) {
-            if trim_silence && let Some((start, end)) = trim(audio) {
+            if trim_silence && let Some((start, end)) = ndms_instruments::trim_silence(audio) {
                 changes.insert("start", start);
                 changes.insert("end", end);
             }
             if snap_to_zero {
                 for id in ["start", "end", "loopstart", "loopend"] {
                     let position = changes.get(id).copied().unwrap_or_else(|| current(id));
-                    changes.insert(id, snap(audio, position));
+                    changes.insert(id, ndms_instruments::snap_to_zero(audio, [position])[0]);
                 }
             }
         }
@@ -559,7 +511,7 @@ pub(super) fn state(
         values["gainDb"].as_f64().unwrap_or_default()
     );
     let (sound_start, sound_end) = asset
-        .and_then(|asset| trim(asset.audio()))
+        .and_then(|asset| ndms_instruments::trim_silence(asset.audio()))
         .unwrap_or((0., 1.));
     view["summary"] = json!(summary);
     view["readouts"] = json!({
@@ -578,6 +530,7 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    use ndms_media::Audio;
     use ndms_project::ProjectDocument;
     use ndms_session::{PreparedSampleTarget, TrackId};
 

@@ -278,6 +278,8 @@ impl MosaicLayout {
 pub struct MosaicZoneLayout {
     pub file: usize,
     pub loop_mode: u8,
+    /// Loop crossfade in seconds.
+    pub crossfade: f32,
     pub keys: [u8; 2],
     pub velocities: [u8; 2],
     pub velocity_fade_in: u32,
@@ -332,6 +334,8 @@ pub struct MosaicZoneSample {
     pub source: MosaicWaveformSource,
     pub markers: [f64; 4],
     pub loop_mode: u8,
+    /// Loop crossfade in seconds.
+    pub crossfade: f32,
 }
 
 /// Waveform input with WAV files left on disk for streaming analysis.
@@ -751,6 +755,7 @@ impl Program {
             .map(|zone| MosaicZoneLayout {
                 file: zone.file,
                 loop_mode: zone.loop_mode as u8,
+                crossfade: zone.crossfade,
                 keys: zone.keys,
                 velocities: zone.velocities,
                 velocity_fade_in: zone.velocity_fade[1]
@@ -846,6 +851,7 @@ impl Program {
             source,
             markers: [zone.start, zone.end, zone.loop_start, zone.loop_end],
             loop_mode: zone.loop_mode as u8,
+            crossfade: zone.crossfade,
         }))
     }
 

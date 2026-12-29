@@ -400,9 +400,14 @@ impl Editor {
                             }
                         });
                     });
+                    self.waveform.playhead = activity.and_then(|now| now.position(selected));
                     let wave = ui.push_id(selected, |ui| {
                         self.waveform
                             .show(ui, session, (stamp, target, selected), commands);
+                    });
+                    ui.push_id(("sample-tools", selected, stamp.revision), |ui| {
+                        let key = (stamp, target, selected);
+                        self.waveform.tools(ui, key, zone.crossfade, commands);
                     });
                     if open_sample {
                         wave.response.scroll_to_me(Some(egui::Align::Min));

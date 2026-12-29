@@ -395,6 +395,73 @@ fn edits_and_scripts_number_only_the_zones_that_are_loaded() {
     assert!(text.contains("sparkle x=1"), "{text}");
 }
 
+// Nota's card keeps a loop crossfade in seconds and its program reader stops at two
+// (MosaicInstrumentCard.cs:499, MosaicProgram.cs:280).
+#[test]
+fn f1273_a_zone_edit_sets_the_loop_crossfade() {
+    use ndms_instruments::with_mosaic_program;
+    use ndms_session::{MosaicEdit, MosaicZoneEdit};
+
+    let program = "mosaic 1\nfile samples:a.wav\ngroup name=Main\n\
+                   zone f=0 g=0 root=60 lm=1 ls=100 le=900 xf=0.1\nzone f=0 g=0 root=62\n";
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&with_mosaic_program(None, program).unwrap())
+        .unwrap();
+    let document = document
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":17,"state":state}}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let fades = |session: &ProjectSession| {
+        session
+            .mosaic_zone_layout(track)
+            .unwrap()
+            .iter()
+            .map(|zone| zone.crossfade)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fades(&session), [0.1, 0.0]);
+
+    let change = |crossfade| MosaicZoneEdit {
+        crossfade: Some(crossfade),
+        ..Default::default()
+    };
+    let mut script = session.script_mosaic_snapshot(track, 128 * 1024).unwrap();
+    for (index, seconds, expected) in [(0, 0.25, [0.25, 0.0]), (1, 9.0, [0.25, 2.0])] {
+        MosaicEdit::Zone {
+            index,
+            changes: Some(change(seconds)),
+        }
+        .stage_script(&mut script)
+        .unwrap();
+        session
+            .edit_mosaic_zone(session.stamp(), track, index, Some(&change(seconds)))
+            .unwrap();
+        assert_eq!(fades(&session), expected);
+        assert_eq!(
+            ndms_instruments::mosaic_zone_layout(&script)
+                .unwrap()
+                .iter()
+                .map(|zone| zone.crossfade)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    session
+        .edit_mosaic_zone(session.stamp(), track, 0, Some(&change(-1.0)))
+        .unwrap();
+    assert_eq!(fades(&session), [0.0, 2.0]);
+    let stamp = session.stamp();
+    assert!(
+        session
+            .edit_mosaic_zone(stamp, track, 0, Some(&change(f64::NAN)))
+            .is_err()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(fades(&session), [0.25, 2.0]);
+}
+
 // An SFZ can bring thousands of samples, so its files stay closed and undecoded until playback.
 #[test]
 fn file_backed_samples_play_save_and_leave_with_the_edit() {

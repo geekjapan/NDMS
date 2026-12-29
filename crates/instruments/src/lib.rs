@@ -25,6 +25,8 @@ pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
 pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
+mod sample_edges;
+pub use sample_edges::{snap_to_zero, snap_to_zero_with, trim_silence, trim_silence_with};
 mod sampler;
 mod sampler_program;
 mod synth;

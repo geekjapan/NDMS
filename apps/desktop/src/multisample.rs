@@ -659,6 +659,7 @@ fn zone(file: &SheetFile) -> MosaicZoneLayout {
     MosaicZoneLayout {
         file: file.source,
         loop_mode: 0,
+        crossfade: 0.0,
         keys: file.keys,
         velocities: file.velocities,
         velocity_fade_in: 0,

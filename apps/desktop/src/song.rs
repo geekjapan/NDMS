@@ -420,6 +420,34 @@ impl Waveform {
         Ok(wave)
     }
 
+    /// Passes every frame of a WAV file, in blocks, to `feed`.
+    pub(super) fn read_wav(
+        path: &Path,
+        cancelled: &AtomicBool,
+        feed: &mut dyn FnMut(&[[f32; 2]]),
+    ) -> Result<(), String> {
+        let mut reader = File::open(path)
+            .map_err(ndms_media::MediaError::from)
+            .and_then(WavReader::open)
+            .map_err(|error| error.to_string())?;
+        let mut block = [[0.0; 2]; 8192];
+        let mut start = 0;
+        while start < reader.len() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Waveform load cancelled".into());
+            }
+            let count = reader
+                .read_frames(start, &mut block)
+                .map_err(|error| error.to_string())?;
+            if count == 0 {
+                return Err("Incomplete waveform range".into());
+            }
+            feed(&block[..count]);
+            start += count;
+        }
+        Ok(())
+    }
+
     fn add_frames(&mut self, mut start: usize, mut frames: &[[f32; 2]]) {
         while !frames.is_empty() {
             let bin = start / self.bin_frames;

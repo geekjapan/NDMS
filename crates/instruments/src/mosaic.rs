@@ -100,6 +100,13 @@ impl<'a> MosaicActivity<'a> {
             .map(|&code| (code as usize / 4, (code as usize % 4) as u8))
     }
 
+    /// How far the loudest voice has come in its sample, from 0 to 1, if it plays this zone.
+    pub fn position(self, zone: usize) -> Option<f32> {
+        (self.voices() > 0 && self.scope[12] == zone as f32)
+            .then_some(self.scope[7])
+            .filter(|at| (0.0..=1.0).contains(at))
+    }
+
     pub fn key(self, key: u8) -> bool {
         key < 128 && self.scope[SCOPE_KEYS + usize::from(key / 16)] as u16 & (1 << (key % 16)) != 0
     }
