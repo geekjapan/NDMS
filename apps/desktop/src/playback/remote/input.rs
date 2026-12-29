@@ -2,30 +2,44 @@
 
 use std::collections::BTreeMap;
 
-use ndms_engine::{LIVE_MIDI_CAPACITY, LiveMidiEvent};
+use ndms_engine::LIVE_MIDI_CAPACITY;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
-use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
+use ndms_realtime::{GraphStamp, LiveMidiSubmitError};
 use ndms_remote::{HostAction, RemoteEvent};
 use ndms_session::{ProjectSession, TrackId};
 
+use super::super::held_keys::Live;
 use super::stamp;
-
-/// The IDs of phone notes start with 101, apart from live controllers and scheduled keyswitches.
-pub(crate) const PHONE_NOTES: u64 = 0xa000_0000_0000_0000;
+use crate::held_input::{self, Press};
 
 #[derive(Default)]
 pub(crate) struct Input {
     generation: u64,
-    held: BTreeMap<(u64, TrackId, u8), (GraphStamp, usize)>,
+    held: BTreeMap<(u64, TrackId, u8), Press>,
+}
+
+impl Input {
+    /// The last press of each key, however many phones hold it.
+    pub(in crate::playback) fn presses(&self) -> impl Iterator<Item = Press> + use<> {
+        let mut keys = BTreeMap::new();
+        for (&(_, track, pitch), &press) in &self.held {
+            let last = keys.entry((track, pitch)).or_insert(press);
+            if press.at > last.at {
+                *last = press;
+            }
+        }
+        keys.into_values()
+    }
 }
 
 /// Release against the accepted press address even while an edit is preparing.
 pub(super) fn route(
     input: &mut Input,
-    control: Option<&mut Control>,
-    record: impl FnOnce(MidiEvent),
+    live: Option<Live<'_>>,
+    record: impl FnOnce(held_input::Input, MidiEvent),
     session: &ProjectSession,
     event: &RemoteEvent,
+    host_time: u64,
 ) -> Result<(), LiveMidiSubmitError> {
     let graph = stamp(session);
     if event.generation != graph.generation || event.connection >= (1 << 54) {
@@ -35,7 +49,8 @@ pub(super) fn route(
         input.held.clear();
         input.generation = graph.generation;
     }
-    let note_id = |pitch: u8| PHONE_NOTES | (event.connection << 7) | u64::from(pitch);
+    let player = |channel| held_input::Input::remote(event.connection, channel);
+    let note_id = |pitch| player(0).note_id(pitch);
     let (track, channel, kind) = match event.action {
         HostAction::NoteOn {
             track,
@@ -97,72 +112,66 @@ pub(super) fn route(
         ),
         _ => return Err(LiveMidiSubmitError::Stale),
     };
-    let (graph, track, binding) = if let MidiEventKind::NoteOff { pitch, .. } = kind
-        && let Some((press_graph, press_track)) =
-            input.held.remove(&(event.connection, track, pitch))
+    let input_id = player(channel);
+    if let MidiEventKind::NoteOff { pitch, .. } = kind
+        && let Some(press) = input.held.remove(&(event.connection, track, pitch))
+        && let Some(track) = press.track
     {
-        (press_graph, press_track, None)
-    } else {
-        let index = session
-            .track_index(track)
-            .ok_or(LiveMidiSubmitError::Stale)?;
-        let target = &session.document().manifest()["tracks"][index];
-        if target["type"] != 1 {
-            return Err(LiveMidiSubmitError::Stale);
-        }
-        if !matches!(kind, MidiEventKind::NoteOff { .. })
-            && ndms_session::MidiInputRouting::from_track(target).channels_for(None)
-                & (1 << channel)
-                == 0
-        {
-            return Ok(());
-        }
-        let binding = match kind {
-            MidiEventKind::NoteOn { pitch, .. } => Some((event.connection, track, pitch)),
-            _ => None,
-        };
-        if let Some(key) = binding
-            && input.held.len() >= LIVE_MIDI_CAPACITY
-            && !input.held.contains_key(&key)
-        {
-            return Err(LiveMidiSubmitError::Full);
-        }
-        (graph, index, binding)
+        return play(live, record, graph, track, input_id, kind);
+    }
+    let index = session
+        .track_index(track)
+        .ok_or(LiveMidiSubmitError::Stale)?;
+    let target = &session.document().manifest()["tracks"][index];
+    if target["type"] != 1 {
+        return Err(LiveMidiSubmitError::Stale);
+    }
+    if !matches!(kind, MidiEventKind::NoteOff { .. })
+        && ndms_session::MidiInputRouting::from_track(target).channels_for(None) & (1 << channel)
+            == 0
+    {
+        return Ok(());
+    }
+    let key = match kind {
+        MidiEventKind::NoteOn { pitch, .. } => Some((event.connection, track, pitch)),
+        _ => None,
     };
-    let wire = MidiEvent {
+    if let Some(key) = key
+        && input.held.len() >= LIVE_MIDI_CAPACITY
+        && !input.held.contains_key(&key)
+    {
+        return Err(LiveMidiSubmitError::Full);
+    }
+    play(live, record, graph, index, input_id, kind)?;
+    if let Some(key) = key {
+        let press = Press {
+            at: host_time,
+            track: Some(index),
+            input: input_id.player(),
+            kind,
+        };
+        input.held.insert(key, press);
+    }
+    Ok(())
+}
+
+fn play(
+    live: Option<Live<'_>>,
+    record: impl FnOnce(held_input::Input, MidiEvent),
+    graph: GraphStamp,
+    track: usize,
+    input: held_input::Input,
+    kind: MidiEventKind,
+) -> Result<(), LiveMidiSubmitError> {
+    let event = MidiEvent {
         frame_offset: 0,
         track,
         role: 0,
-        channel,
+        channel: input.channel,
         kind,
     };
-    record(wire);
-    let Some(control) = control else {
-        return Ok(());
-    };
-    let message = if matches!(kind, MidiEventKind::ControlChange { .. }) {
-        LiveMidiEvent::addressed_controller(wire)
-    } else {
-        LiveMidiEvent::new(wire)
-    };
-    let result = control.enqueue_live_midi(graph, &[message]);
-    if result == Err(LiveMidiSubmitError::Full)
-        && matches!(
-            kind,
-            MidiEventKind::NoteOff { .. }
-                | MidiEventKind::ControlChange {
-                    controller: 64 | 66 | 69,
-                    value: 0..=63
-                }
-        )
-    {
-        // A dropped release must not leave an instrument sounding.
-        control.seek(control.snapshot().position);
-    }
-    if result.is_ok()
-        && let Some(key) = binding
-    {
-        input.held.insert(key, (graph, track));
-    }
-    result
+    record(input.player(), event);
+    live.map_or(Ok(()), |mut live| {
+        live.play(graph, std::iter::once(track), input, &[kind])
+    })
 }

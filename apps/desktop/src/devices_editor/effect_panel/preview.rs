@@ -6,6 +6,7 @@ use ndms_racks::HostedEffectAddress;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::Panel;
+use crate::devices_editor::RackChild;
 
 type Pending = Option<(Stamp, Vec<EffectTouch>)>;
 const KEY: &str = "effect-card-previews";
@@ -55,6 +56,8 @@ pub(in crate::devices_editor) struct Audition {
     /// The track device whose automation lane a held control may record.
     device: Option<DeviceId>,
     target: Option<EffectTarget>,
+    /// The device in a chain that a controller's knobs can be on.
+    child: Option<RackChild>,
 }
 
 impl Audition {
@@ -63,7 +66,19 @@ impl Audition {
             stamp: session.stamp(),
             device: Some(device),
             target: insert_id(session, device).map(EffectTarget::Insert),
+            child: None,
         }
+    }
+
+    pub(in crate::devices_editor) fn on_child(self, child: RackChild) -> Self {
+        Self {
+            child: Some(child),
+            ..self
+        }
+    }
+
+    pub(in crate::devices_editor) fn child(self) -> Option<RackChild> {
+        self.child
     }
 
     pub(in crate::devices_editor) fn rack_child(
@@ -128,6 +143,7 @@ impl Audition {
             stamp: session.stamp(),
             device: None,
             target: None,
+            child: None,
         }
     }
 

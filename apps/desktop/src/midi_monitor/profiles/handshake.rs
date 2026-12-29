@@ -8,10 +8,6 @@
 use ndms_io::MidiIdentity;
 use serde_json::Value;
 
-const MAX_MESSAGES: usize = 64;
-/// The longest SysEx message that an output accepts, with its two framing bytes.
-const MAX_BYTES: usize = 64;
-
 /// The fields of an Identity Reply that a profile names.
 #[derive(Clone)]
 pub(super) struct IdentityMatch {
@@ -56,6 +52,8 @@ impl IdentityMatch {
 }
 
 /// Messages that put a controller in the mode its profile describes, and take it out again.
+/// Their number and length have no limit of their own (ControllerProfile.cs:313-326). The size of
+/// a profile file bounds both.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(in crate::midi_monitor) struct Setup {
     pub init: Vec<Vec<u8>>,
@@ -66,22 +64,15 @@ impl Setup {
     pub fn read(root: &Value, warn: &mut impl FnMut(&str)) -> Self {
         let mut messages = |name: &str| {
             let entries = crate::song::array(&root[name]);
-            if entries.len() > MAX_MESSAGES {
-                warn(&format!(
-                    "Only the first {MAX_MESSAGES} {name} messages are used."
-                ));
+            let mut found = Vec::new();
+            for entry in entries {
+                let bytes = entry.as_str().and_then(hex);
+                match bytes.and_then(|bytes| split(&bytes)) {
+                    Some(messages) => found.extend(messages),
+                    None => warn(&format!("Skipped {name} message {entry}.")),
+                }
             }
-            entries
-                .iter()
-                .take(MAX_MESSAGES)
-                .filter_map(|entry| {
-                    let message = entry.as_str().and_then(hex).filter(|bytes| sendable(bytes));
-                    if message.is_none() {
-                        warn(&format!("Skipped {name} message {entry}."));
-                    }
-                    message
-                })
-                .collect()
+            found
         };
         Self {
             init: messages("init"),
@@ -100,7 +91,7 @@ fn hex(text: &str) -> Option<Vec<u8>> {
         .bytes()
         .filter(|byte| !matches!(byte, b' ' | b','))
         .collect();
-    if digits.is_empty() || !digits.len().is_multiple_of(2) || digits.len() > 2 * MAX_BYTES {
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
         return None;
     }
     digits
@@ -112,12 +103,28 @@ fn hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn sendable(message: &[u8]) -> bool {
-    let (count, data) = match message {
-        [0xf0, payload @ .., 0xf7] => (payload.len(), payload),
-        [0xc0..=0xdf, data @ ..] => (1, data),
-        [0x80..=0xef, data @ ..] => (2, data),
-        _ => return false,
-    };
-    data.len() == count && data.iter().all(|&byte| byte < 0x80)
+/// The complete messages in the bytes. One entry can hold several, as MidiOutput::send in Nota's
+/// drivers takes them apart.
+fn split(mut bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut messages = Vec::new();
+    while let Some((status, rest)) = bytes.split_first() {
+        let data = match status {
+            0xf0 => {
+                let end = rest.iter().position(|&byte| byte >= 0x80)?;
+                (rest[end] == 0xf7).then_some(end)?
+            }
+            0x80..=0xbf | 0xe0..=0xef | 0xf2 => 2,
+            0xc0..=0xdf | 0xf1 | 0xf3 => 1,
+            0xf6 | 0xf8 | 0xfa..=0xfc | 0xfe | 0xff => 0,
+            _ => return None,
+        };
+        if rest.get(..data)?.iter().any(|&byte| byte >= 0x80) {
+            return None;
+        }
+        let len = 1 + data + usize::from(*status == 0xf0);
+        let (message, next) = bytes.split_at(len);
+        messages.push(message.to_vec());
+        bytes = next;
+    }
+    Some(messages)
 }

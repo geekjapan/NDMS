@@ -19,6 +19,7 @@ use super::{
     surface::{master, send_level},
 };
 use crate::{
+    devices_editor::RackChild,
     settings::Translation,
     theme::{AMBER, INK, MUTED, PANEL, RadiusStep, color, numeric, radius, role_color},
 };
@@ -319,6 +320,12 @@ pub(crate) fn control(ui: &Ui, response: &Response, target: AutomationTarget) {
 
 pub(crate) fn rack_macro(ui: &Ui, response: &Response, rack: DeviceId, index: usize) {
     mark(ui, response, |known| known == Target::Macro { rack, index });
+}
+
+pub(crate) fn rack_child(ui: &Ui, response: &Response, child: RackChild, index: usize) {
+    mark(ui, response, |known| {
+        known == Target::Child { child, index }
+    });
 }
 
 pub(crate) fn hosted(ui: &Ui, response: &Response, address: hosted::Address) {

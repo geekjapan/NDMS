@@ -7,6 +7,7 @@ use std::sync::Arc;
 use ndms_io::MidiIdentity;
 use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 
+use crate::devices_editor::RackChild;
 use crate::midi_monitor::hosted;
 
 use super::high_resolution::{Address, Decoder, Value};
@@ -23,6 +24,7 @@ pub(in crate::midi_monitor) enum Target {
     Master,
     Device { id: DeviceId, index: usize },
     Macro { rack: DeviceId, index: usize },
+    Child { child: RackChild, index: usize },
     Hosted(hosted::Address),
 }
 
@@ -584,7 +586,10 @@ impl Runtime {
                 position.1 = self.knob_position(input, target, position.1 / 2.0)? * 2.0;
                 return Some(target);
             }
-            Target::Device { .. } | Target::Macro { .. } | Target::Hosted(_) => return None,
+            Target::Device { .. }
+            | Target::Macro { .. }
+            | Target::Child { .. }
+            | Target::Hosted(_) => return None,
             Target::Master => {
                 let held = edits
                     .latched_value(AutomationTarget::MasterVolume)

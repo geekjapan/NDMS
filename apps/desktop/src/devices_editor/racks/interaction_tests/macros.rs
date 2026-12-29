@@ -785,3 +785,47 @@ fn f1659_loaded_plugins_offer_their_parameters_to_the_macros_of_every_rack() {
         assert_eq!(reopened.rack_state(rack).unwrap(), after);
     }
 }
+
+/// RackCard.Macros.cs:95 binds MIDI Learn to the macro knob on the card itself.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[test]
+fn f1037_a_macro_is_learned_from_the_rack_card() {
+    for (stage, code) in [
+        (DeviceKind::Audio, 5),
+        (DeviceKind::Midi, 6),
+        (DeviceKind::Instrument, 3),
+    ] {
+        let ctx = test_context();
+        let (mut session, track, rack) = graph_rack(stage, code);
+        let mut editor = DeviceEditor {
+            selected: Some(rack),
+            ..DeviceEditor::default()
+        };
+        load(&mut editor, &session, track);
+        assert!(click(&ctx, &mut editor, &session, track, "Macros").is_empty());
+        let mut monitor = crate::midi_monitor::Monitor::default();
+        monitor.queue_controller_for_test(&session, &[]);
+        let poll = |monitor: &mut crate::midi_monitor::Monitor, session: &ProjectSession| {
+            let edits = monitor.poll(&ctx, Some(session), Some(track), true, |_, _, _, _| {});
+            monitor.prepare_hosted_card(&ctx, Some(session));
+            edits
+        };
+        poll(&mut monitor, &session);
+        crate::midi_monitor::card_learn::toggle(&ctx);
+        poll(&mut monitor, &session);
+        assert!(click(&ctx, &mut editor, &session, track, "Learn Macro 2").is_empty());
+        poll(&mut monitor, &session);
+        monitor.queue_controller_for_test(&session, &[[0xb0, 21, 0]]);
+        assert!(poll(&mut monitor, &session).is_empty());
+        crate::midi_monitor::card_learn::toggle(&ctx);
+        poll(&mut monitor, &session);
+        monitor.queue_controller_for_test(&session, &[[0xb0, 21, 0], [0xb0, 21, 127]]);
+        let edits = poll(&mut monitor, &session);
+        apply(&mut session, &edits);
+        assert_eq!(
+            session.rack_state(rack).unwrap().macro_values[1],
+            1.0,
+            "{stage:?} {code}"
+        );
+    }
+}

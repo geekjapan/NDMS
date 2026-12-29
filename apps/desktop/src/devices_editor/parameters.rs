@@ -126,6 +126,34 @@ impl Parameter {
         }
     }
 
+    /// The knob for the same control on a device inside a rack.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn child_knob(
+        self,
+        child: super::RackChild,
+        code: i32,
+    ) -> crate::midi_monitor::DeviceKnob {
+        crate::midi_monitor::DeviceKnob::Child {
+            child,
+            code,
+            index: self.index,
+            levels: self.levels(),
+            name: self.name.into_owned(),
+            value: self.value,
+            low: self.low,
+            high: self.high,
+        }
+    }
+
+    /// Whether an instrument's control moves by itself, as its automation lanes require.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn automatable(&self, instrument: i32) -> bool {
+        ndms_instruments::named_automation_parameter(instrument, self.index).is_some()
+            && self.snapshot
+            && self.high > self.low
+            && self.value.is_finite()
+    }
+
     fn levels(&self) -> u16 {
         match self.control {
             Control::Pentad(format, _) => format.levels(),
@@ -235,6 +263,10 @@ impl Parameter {
                 }
                 if audition.is_some_and(|held| !held.follow(&response, self.index, touch)) {
                     return;
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if let Some(child) = audition.and_then(Audition::child) {
+                    crate::midi_monitor::marks::rack_child(ui, &response, child, self.index);
                 }
                 if let Some((card, chain, eligible)) = automation
                     && self.snapshot

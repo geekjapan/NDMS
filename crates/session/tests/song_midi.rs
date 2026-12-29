@@ -445,3 +445,65 @@ fn f1037_gamepad_controls_and_transport_buttons_travel_with_the_song() {
         bad = song.stamp();
     }
 }
+
+/// IRackAccess.cs:143,392 name a macro by the rack's own index: PluginParam with the macro's ID for
+/// an instrument (-1) or an audio rack, and MidiDeviceParam without one for a MIDI rack.
+#[test]
+fn f1037_rack_macros_keep_the_pinned_rows_through_moves_reopening_and_removal() {
+    for (stage, code, kind, slot, id) in [
+        (DeviceKind::Instrument, 3, 1, -1, json!("macro3")),
+        (DeviceKind::Instrument, 4, 1, -1, json!("macro3")),
+        (DeviceKind::Audio, 5, 1, 0, json!("macro3")),
+        (DeviceKind::Midi, 6, 2, 0, json!(null)),
+    ] {
+        let mut song = project();
+        let track = song.track_id(0).unwrap();
+        song.apply_manual(
+            song.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: stage,
+                builtin_kind: code,
+                index: 0,
+            }],
+        )
+        .unwrap();
+        let device = song.device_id(track, stage, 0).unwrap();
+        let target = |parameter| SongMidiTarget::Device {
+            device,
+            parameter,
+            custom: None,
+        };
+        let stamp = song.stamp();
+        assert!(song.apply(stamp, &[mapping(target(8), 18)]).is_err());
+        song.apply_manual(stamp, &[mapping(target(2), 18)]).unwrap();
+        let row = |song: &ProjectSession| song.document().midi_map_rows()[4].clone();
+        let saved = row(&song);
+        assert_eq!(saved["Kind"], kind, "{stage:?} {code}");
+        assert_eq!(saved["DeviceIndex"], slot);
+        assert_eq!(saved["ParamIndex"], 2);
+        assert_eq!(saved["ParamId"], id);
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target(2));
+
+        if stage != DeviceKind::Instrument {
+            song.apply_manual(song.stamp(), &[Command::MoveDevice { device, index: 1 }])
+                .unwrap();
+            assert_eq!(row(&song)["DeviceIndex"], 1);
+            assert_eq!(song.song_midi_mappings().last().unwrap().target, target(2));
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let reopened = save_as(song.document(), &temp.path().join("rack.nota")).unwrap();
+        let reopened = ProjectSession::new(reopened);
+        let read = reopened.song_midi_mappings().last().unwrap();
+        assert!(matches!(
+            read.target,
+            SongMidiTarget::Device { parameter: 2, .. }
+        ));
+
+        song.apply_manual(song.stamp(), &[Command::RemoveDevice { device }])
+            .unwrap();
+        assert_eq!(song.song_midi_mappings().count(), 1);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target(2));
+    }
+}

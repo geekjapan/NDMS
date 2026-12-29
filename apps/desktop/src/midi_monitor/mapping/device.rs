@@ -142,7 +142,8 @@ impl Target {
     }
 
     fn on_card(self) -> bool {
-        matches!(self.stage, DeviceKind::Midi | DeviceKind::Instrument)
+        (matches!(self.stage, DeviceKind::Midi | DeviceKind::Instrument)
+            || is_rack(self.stage, self.kind))
             && self.child.is_none()
             && !self.is_hosted()
     }
@@ -209,8 +210,19 @@ impl Target {
             .filter(|(_, node)| kind(self.stage, node) == Some(self.kind))
     }
 
-    pub(super) fn child_edit(self, value: f64) -> Option<ndms_session::Command> {
-        Some(match self.child? {
+    /// The edit of a control that is not a parameter of the device's own row.
+    pub(super) fn state_edit(self, value: f64) -> Option<ndms_session::Command> {
+        let Some(child) = self.child else {
+            return is_rack(self.stage, self.kind).then(|| ndms_session::Command::EditRack {
+                rack: self.id,
+                edit: ndms_session::RackEdit::SetMacro {
+                    index: self.index,
+                    value: Some(value),
+                    name: None,
+                },
+            });
+        };
+        Some(match child {
             ChildPath::Custom(path) => path.command(self.id, value),
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
@@ -267,7 +279,23 @@ fn track_parameters(
     stage: DeviceKind,
     node: &Value,
 ) -> impl Iterator<Item = Parameter> {
-    learnable_parameters(session.document(), stage, node).map(Parameter::from_card(id))
+    let macros = kind(stage, node)
+        .filter(|kind| is_rack(stage, *kind))
+        .and_then(|_| session.rack_state(id).ok())
+        .map(|state| rack::macros(id, &state));
+    learnable_parameters(session.document(), stage, node)
+        .map(Parameter::from_card(id))
+        .chain(macros.into_iter().flatten())
+}
+
+/// A rack's own controls are its macros.
+fn is_rack(stage: DeviceKind, kind: Kind) -> bool {
+    matches!(
+        (stage, kind),
+        (DeviceKind::Audio, Kind::Builtin(5))
+            | (DeviceKind::Midi, Kind::Builtin(6))
+            | (DeviceKind::Instrument, Kind::Builtin(3 | 4))
+    )
 }
 
 /// The parameters of an effect inside a rack or a Rhythm voice.
@@ -332,10 +360,7 @@ pub(in crate::midi_monitor) fn choices(
                 rhythm::choices(session, host, &mut choices);
                 continue;
             }
-            if matches!(
-                (stage, kind),
-                (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6) | (DeviceKind::Instrument, 3 | 4)
-            ) {
+            if is_rack(stage, host.kind) {
                 if let Ok(state) = session.rack_state_with_budget(id, &mut budget) {
                     rack::choices(&state, host, slot, &mut choices);
                 }
@@ -424,7 +449,7 @@ impl Location {
             },
             parameter,
             values: snapshot(
-                target.kind,
+                (target.stage, target.kind),
                 node,
                 target.child,
                 session,
@@ -470,7 +495,14 @@ impl Location {
                         && session
                             .device_id(track, self.stage, *slot)
                             .and_then(|id| {
-                                snapshot(self.kind, node, self.child_path(), session, track, id)
+                                snapshot(
+                                    (self.stage, self.kind),
+                                    node,
+                                    self.child_path(),
+                                    session,
+                                    track,
+                                    id,
+                                )
                             })
                             .as_ref()
                             == Some(params)
@@ -530,7 +562,7 @@ enum Snapshot {
 }
 
 fn snapshot(
-    kind: Kind,
+    (stage, kind): (DeviceKind, Kind),
     node: &Value,
     child: Option<ChildPath>,
     session: &ProjectSession,
@@ -556,6 +588,10 @@ fn snapshot(
                 _ => return None,
             };
             Some(Snapshot::Hosted { state })
+        }
+        Kind::Builtin(_) if is_rack(stage, kind) => {
+            let state = session.rack_state(id).ok()?;
+            Some(Snapshot::Builtin(state.macro_values.map(f64::from).into()))
         }
         Kind::Builtin(_) => {
             let values = if node["params"].is_null() {

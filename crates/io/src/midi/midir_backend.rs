@@ -178,10 +178,10 @@ fn enqueue(sender: &mut Producer<MidiEvent>, stamp: u64, message: &[u8]) -> bool
         && payload.iter().all(|&byte| byte < 0x80)
     {
         if super::MidiIdentity::parse(message).is_some()
-            && let Ok((words, count)) = sysex::packets(message)
+            && let Ok(packets) = sysex::packets(message)
         {
-            for packet in words[..count].chunks_exact(2) {
-                let event = MidiEvent::new(stamp, packet).expect("two-word SysEx packet");
+            for packet in packets {
+                let event = MidiEvent::new(stamp, &packet).expect("two-word SysEx packet");
                 let _ = sender.push(event);
             }
         }
@@ -338,7 +338,7 @@ impl MidiOutput {
         self.send_bytes(&bytes[..count])
     }
 
-    /// Immediately send one short, complete MIDI 1.0 SysEx message.
+    /// Immediately send one complete MIDI 1.0 SysEx message.
     pub fn send_sysex(&mut self, message: &[u8]) -> Result<(), IoError> {
         sysex::payload(message)?;
         self.send_bytes(message)

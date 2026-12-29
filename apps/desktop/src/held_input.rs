@@ -5,13 +5,198 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ndms_midi::MidiEventKind;
 
-const PEDALS: [u8; 3] = [64, 66, 67];
+pub(crate) const PEDALS: [u8; 3] = [64, 66, 67];
 const OWNERS: usize = 4;
+const PHONES: u64 = 0xa000_0000_0000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Input {
     pub device: u64,
     pub channel: u8,
+}
+
+/// The device of an input is the ID of its note 0, so its notes keep their own IDs.
+impl Input {
+    pub(crate) const KEYBOARD: Self = Self {
+        device: 0xc000_0000_0000_0000,
+        channel: 0,
+    };
+    pub(crate) const GAMEPAD: Self = Self {
+        device: 0xc000_0000_0000_0100,
+        channel: 0,
+    };
+
+    pub(crate) fn port(id: i32, channel: u8) -> Self {
+        Self {
+            device: 0x8000_0000_0000_0000
+                | (u64::from(id as u32) << 11)
+                | (u64::from(channel) << 7),
+            channel,
+        }
+    }
+
+    /// The IDs of phone notes start with 101, apart from live controllers and scheduled
+    /// keyswitches. Remote connections are numbered below 2^54.
+    pub(crate) fn remote(connection: u64, channel: u8) -> Self {
+        Self {
+            device: PHONES | (connection << 7),
+            channel,
+        }
+    }
+
+    /// Who plays this input. Phones address a track, so all of them are one player
+    /// (render/RenderLiveMidi.cpp:610).
+    pub(crate) fn player(self) -> Self {
+        let phone = self.device >> 61 == PHONES >> 61;
+        Self {
+            device: if phone { PHONES } else { self.device },
+            ..self
+        }
+    }
+
+    pub(crate) fn note_id(self, pitch: u8) -> u64 {
+        self.device | u64::from(pitch)
+    }
+
+    pub(crate) fn press(self, pitch: u8, velocity: f32) -> MidiEventKind {
+        MidiEventKind::NoteOn {
+            note_id: self.note_id(pitch),
+            pitch,
+            velocity,
+        }
+    }
+
+    pub(crate) fn lift(self, pitch: u8, velocity: u8) -> MidiEventKind {
+        note_off(self.note_id(pitch), pitch, velocity)
+    }
+}
+
+/// A key that is down on the computer keyboard, a gamepad or Remote.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Press {
+    pub at: u64,
+    /// The track Remote plays. The other inputs play every armed track.
+    pub track: Option<usize>,
+    pub input: Input,
+    pub kind: MidiEventKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dial {
+    Controller(u8),
+    Registered(u8, u8),
+    Bend,
+    Pressure,
+}
+
+/// The keys that inputs hold down and where they left each controller.
+/// A take that starts now begins with them (render/RenderLiveMidi.cpp:645-705).
+#[derive(Clone, Default)]
+pub(crate) struct Down {
+    keys: Vec<(Option<u64>, Input, MidiEventKind)>,
+    dials: Vec<(u64, Input, Dial, MidiEventKind)>,
+}
+
+impl Down {
+    /// Follow one message. A key keeps when it went down if the transport is `rolling`.
+    pub(crate) fn fold(&mut self, at: u64, rolling: bool, input: Input, kind: MidiEventKind) {
+        let dial = match kind {
+            MidiEventKind::NoteOn {
+                pitch, velocity, ..
+            } => {
+                self.lift(input, pitch);
+                if velocity > 0.0 {
+                    self.keys.push((rolling.then_some(at), input, kind));
+                }
+                return;
+            }
+            MidiEventKind::NoteOff { pitch, .. } => return self.lift(input, pitch),
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => return self.keys.retain(|&(_, owner, _)| owner != input),
+            // Data entry sets the parameter that 101 and 100 selected.
+            MidiEventKind::ControlChange { controller: 6, .. } => {
+                let (Some(high), Some(low)) = (self.dial(input, 101), self.dial(input, 100)) else {
+                    return;
+                };
+                Dial::Registered(high, low)
+            }
+            MidiEventKind::ControlChange {
+                controller: 38 | 96..=99 | 121..,
+                ..
+            } => return,
+            MidiEventKind::ControlChange { controller, .. } => Dial::Controller(controller),
+            MidiEventKind::PitchBend { .. } => Dial::Bend,
+            MidiEventKind::ChannelPressure { .. } => Dial::Pressure,
+            _ => return,
+        };
+        self.dials
+            .retain(|&(_, owner, moved, _)| (owner, moved) != (input, dial));
+        self.dials.push((at, input, dial, kind));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The same keys and controllers on `device`. A key keeps when it went down only if the
+    /// transport has been running since.
+    pub(crate) fn played_by(mut self, device: u64, rolling_since: Option<u64>) -> Self {
+        for (at, input, _) in &mut self.keys {
+            *at = at.filter(|&at| rolling_since.is_some_and(|start| at >= start));
+            input.device = device;
+        }
+        for (_, input, ..) in &mut self.dials {
+            input.device = device;
+        }
+        self
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = (Option<u64>, Input, MidiEventKind)> + '_ {
+        self.keys.iter().copied()
+    }
+
+    /// The messages that set the controllers again, each with when it was moved.
+    pub(crate) fn controllers(&self) -> Vec<(u64, (Input, MidiEventKind))> {
+        let mut messages = Vec::new();
+        for &(at, input, dial, kind) in &self.dials {
+            if let Dial::Registered(high, low) = dial {
+                for (controller, value) in [(101, high), (100, low)] {
+                    let select = MidiEventKind::ControlChange { controller, value };
+                    messages.push((at, (input, select)));
+                }
+                messages.push((at, (input, kind)));
+            }
+        }
+        messages.extend(
+            self.dials
+                .iter()
+                .filter(|(_, _, dial, _)| !matches!(dial, Dial::Registered(..)))
+                .map(|&(at, input, _, kind)| (at, (input, kind))),
+        );
+        messages
+    }
+
+    fn lift(&mut self, input: Input, pitch: u8) {
+        self.keys.retain(|&(_, owner, kind)| {
+            owner != input
+                || !matches!(kind, MidiEventKind::NoteOn { pitch: held, .. } if held == pitch)
+        });
+    }
+
+    fn dial(&self, input: Input, controller: u8) -> Option<u8> {
+        self.dials.iter().find_map(|&(_, owner, dial, kind)| {
+            if (owner, dial) != (input, Dial::Controller(controller)) {
+                return None;
+            }
+            match kind {
+                MidiEventKind::ControlChange { value, .. } => Some(value),
+                _ => None,
+            }
+        })
+    }
 }
 
 struct Key {
@@ -81,8 +266,9 @@ impl Held {
                     }
                     key.owners.push(input);
                 }
-                // The only input that holds a key strikes it again.
-                if !sounding || key.owners.len() == 1 {
+                // The only player that holds a key strikes it again.
+                let player = input.player();
+                if !sounding || key.owners.iter().all(|owner| owner.player() == player) {
                     emit(
                         key.channel,
                         MidiEventKind::NoteOn {
@@ -133,6 +319,39 @@ impl Held {
             } => self.release_keys(|owner| owner.channel == input.channel, emit),
             _ => emit(input.channel, kind),
         }
+    }
+
+    /// Strike a key that `input` still holds after its voice was lost.
+    pub(crate) fn restore(
+        &mut self,
+        input: Input,
+        press: MidiEventKind,
+        mut emit: impl FnMut(u8, MidiEventKind),
+    ) {
+        let MidiEventKind::NoteOn {
+            note_id,
+            pitch,
+            velocity,
+        } = press
+        else {
+            return;
+        };
+        let key = self.keys.entry(pitch).or_insert_with(|| Key {
+            note_id,
+            channel: input.channel,
+            owners: Vec::new(),
+        });
+        if !key.owners.contains(&input) && key.owners.len() < OWNERS {
+            key.owners.push(input);
+        }
+        emit(
+            key.channel,
+            MidiEventKind::NoteOn {
+                note_id: key.note_id,
+                pitch,
+                velocity,
+            },
+        );
     }
 
     /// Drop a key whose note never started.

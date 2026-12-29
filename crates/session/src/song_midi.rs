@@ -38,19 +38,29 @@ pub struct SongMidiMapping {
 
 // InstrumentCardEditing.LearnTarget uses PluginParam (-1) for the instrument.
 // The two effect chains use their own indices and distinct kinds.
-fn device_fields(kind: DeviceKind, slot: usize) -> (i64, i64) {
+// An audio rack's macros are PluginParam at its own index (IRackAccess.cs:143).
+fn device_fields(kind: DeviceKind, slot: usize, rack: bool) -> (i64, i64) {
     match kind {
+        DeviceKind::Audio if rack => (1, slot as i64),
         DeviceKind::Audio => (0, slot as i64),
         DeviceKind::Midi => (2, slot as i64),
         DeviceKind::Instrument => (1, -1),
     }
 }
 
+fn device_index(kind: DeviceKind, slot: usize) -> i64 {
+    device_fields(kind, slot, false).1
+}
+
+fn is_rack(kind: DeviceKind, code: i64) -> bool {
+    i32::try_from(code).is_ok_and(|code| device::is_rack(kind, code))
+}
+
 pub(crate) fn device_position(row: &Value) -> Option<DevicePosition> {
     let track = row_index(row, "TrackIndex")?;
     let (kind, index) = match (row["Kind"].as_i64()?, row["DeviceIndex"].as_i64()?) {
         (1, -1) => (DeviceKind::Instrument, 0),
-        (0, index) if index >= 0 => (DeviceKind::Audio, index as usize),
+        (0 | 1, index) if index >= 0 => (DeviceKind::Audio, index as usize),
         (2, index) if index >= 0 => (DeviceKind::Midi, index as usize),
         _ => return None,
     };
@@ -126,6 +136,10 @@ impl ProjectSession {
                 let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
                 let node = device::node(self.document().manifest(), pos);
                 let code = builtin(node, pos.kind)?;
+                let rack = is_rack(pos.kind, code);
+                if kind != device_fields(pos.kind, pos.index, rack).0 {
+                    return None;
+                }
                 if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
                     return None;
                 }
@@ -134,7 +148,14 @@ impl ProjectSession {
                     None => None,
                 };
                 let mut parameter = row_index(row, "ParamIndex")?;
-                if pos.kind == DeviceKind::Instrument && code != 20 {
+                if rack {
+                    if let Some(id) = row["ParamId"].as_str().filter(|id| !id.is_empty()) {
+                        parameter = ndms_racks::MACRO_IDS
+                            .iter()
+                            .position(|known| *known == id)?;
+                    }
+                    ndms_racks::MACRO_IDS.get(parameter)?;
+                } else if pos.kind == DeviceKind::Instrument && code != 20 {
                     let known = instrument_parameters(code)?;
                     if let Some(id) = row["ParamId"].as_str().filter(|id| !id.is_empty()) {
                         parameter = known.iter().position(|p| p.id == id)?;
@@ -200,11 +221,16 @@ pub(crate) fn edit(
             let pos = device::position(candidate, device)?;
             let code = builtin(device::get(candidate, pos), pos.kind)
                 .ok_or(SessionError::InvalidEdit("missing built-in device"))?;
-            let (kind, slot) = device_fields(pos.kind, pos.index);
+            let rack = is_rack(pos.kind, code);
+            let (kind, slot) = device_fields(pos.kind, pos.index, rack);
             if parameter > i32::MAX as usize {
                 return Err(SessionError::InvalidEdit("invalid device mapping"));
             }
-            if pos.kind == DeviceKind::Instrument && code != 20 {
+            if rack {
+                let id = ndms_racks::MACRO_IDS.get(parameter);
+                let id = id.ok_or(SessionError::InvalidEdit("invalid rack macro mapping"))?;
+                parameter_id = (kind == 1).then_some(*id);
+            } else if pos.kind == DeviceKind::Instrument && code != 20 {
                 let known = instrument_parameters(code).and_then(|known| known.get(parameter));
                 parameter_id = Some(
                     known
@@ -299,7 +325,7 @@ pub(crate) fn remap_devices(
             let Some(Some(new)) = positions.get(old) else {
                 return false;
             };
-            r["DeviceIndex"] = json!(device_fields(kind, *new).1);
+            r["DeviceIndex"] = json!(device_index(kind, *new));
             true
         });
     }
@@ -310,6 +336,6 @@ pub(crate) fn move_slot(row: &mut Value, dest: DevicePosition) -> bool {
     if device_position(row).is_none() {
         return false;
     }
-    row["DeviceIndex"] = json!(device_fields(dest.kind, dest.index).1);
+    row["DeviceIndex"] = json!(device_index(dest.kind, dest.index));
     true
 }

@@ -2483,8 +2483,9 @@ pub(super) struct TestPort {
     handshake: handshake::Handshake,
 }
 
+/// ControllerTools.cs:80-88 reads up to 64 KiB that a test port was sent.
 fn append_reply(reply: &mut Vec<u8>, bytes: &[u8]) {
-    if reply.len() + bytes.len() <= 3 * 256 {
+    if reply.len() + bytes.len() <= 64 * 1024 {
         reply.extend_from_slice(bytes);
     }
 }

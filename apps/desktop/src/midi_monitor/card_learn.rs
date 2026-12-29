@@ -138,3 +138,34 @@ pub(crate) fn header(
     }
     true
 }
+
+/// The pick for one control of a card that has no parameter list, while MIDI Learn is armed.
+pub(crate) fn control(
+    ui: &mut Ui,
+    label: &str,
+    (track, device, index): (TrackId, DeviceId, usize),
+) {
+    let Some(state) = state(ui).filter(|state| state.armed) else {
+        return;
+    };
+    let pending = state.pending == Some((device, index));
+    ui.horizontal_wrapped(|ui| {
+        let intent = if pending {
+            ui.small("Move a control or press a button.");
+            ui.small_button("Cancel")
+                .clicked()
+                .then_some(Intent::Cancel)
+        } else {
+            ui.add(egui::Button::new(format!("Learn {label}")).fill(crate::theme::AMBER_WELL))
+                .clicked()
+                .then_some(Intent::Pick(track, device, index))
+        };
+        if let Some(source) = state.mapped.get(&(device, index)) {
+            ui.small(source);
+        }
+        if let Some(intent) = intent {
+            ui.data_mut(|data| data.insert_temp(Id::new(LEARN), (Arc::clone(&state), intent)));
+            ui.ctx().request_repaint();
+        }
+    });
+}

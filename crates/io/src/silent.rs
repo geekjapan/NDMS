@@ -51,6 +51,11 @@ impl StepClock {
             std::convert::identity,
         );
     }
+
+    /// The interleaved samples that the last step rendered.
+    pub fn output(&self) -> &[f32] {
+        &self.buffer
+    }
 }
 
 impl Output {

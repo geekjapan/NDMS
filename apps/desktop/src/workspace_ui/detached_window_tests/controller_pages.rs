@@ -91,6 +91,11 @@ fn finish(ui: &mut DesktopWindows, name: &str) {
 
 /// Open the menu on a device card and choose the entry for controller pages.
 fn edit_pages(ui: &mut DesktopWindows, card: &str) {
+    open_menu(ui, card);
+    press(ui, "Edit controller pages…");
+}
+
+fn open_menu(ui: &mut DesktopWindows, card: &str) {
     let (_, rect) = find(ui, Role::Button, card).unwrap_or_else(|| panic!("no card {card}"));
     let pos = rect.center();
     let button = |pressed| Event::PointerButton {
@@ -102,7 +107,6 @@ fn edit_pages(ui: &mut DesktopWindows, card: &str) {
     draw(ui, vec![Event::PointerMoved(pos), button(true)]);
     draw(ui, vec![button(false)]);
     draw(ui, vec![]);
-    press(ui, "Edit controller pages…");
 }
 
 fn pick(ui: &mut DesktopWindows, knob: usize, parameter: &str) {
@@ -167,4 +171,34 @@ fn f1055_a_device_card_edits_the_pages_of_its_type() {
     edit_pages(&mut ui, "Compressor");
     finish(&mut ui, "Reset pages");
     assert_eq!(focus(&mut ui), before);
+}
+
+/// DeviceChainView.Fold.cs:108 opens the same menu on a folded card.
+#[test]
+fn f1055_a_folded_card_also_offers_its_controller_pages() {
+    let mut ui = open(json!({
+        "formatVersion": 39,
+        "tracks": [{"type": 1, "name": "One", "devices": [{"builtinKind": 1, "folded": true}]}],
+    }));
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    edit_pages(&mut ui, "Compressor");
+    finish(&mut ui, "Cancel");
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+}
+
+/// MainWindow.Controllers.cs:80 shows it as a dialog of the main window.
+#[test]
+fn f1055_the_page_editor_keeps_the_song_as_it_is_until_it_closes() {
+    let mut ui = open(json!({
+        "formatVersion": 39,
+        "tracks": [{"type": 1, "name": "One", "devices": [{"builtinKind": 1}]}],
+    }));
+    let menu = "Edit controller pages…";
+    edit_pages(&mut ui, "Compressor");
+    assert!(find(&ui, Role::Button, menu).is_none());
+    open_menu(&mut ui, "Compressor");
+    assert!(find(&ui, Role::Button, menu).is_none(), "a card answered");
+    finish(&mut ui, "Cancel");
+    open_menu(&mut ui, "Compressor");
+    assert!(find(&ui, Role::Button, menu).is_some());
 }

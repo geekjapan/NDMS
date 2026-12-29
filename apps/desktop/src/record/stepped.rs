@@ -12,13 +12,15 @@ use crate::Desktop;
 
 /// More transport than any of these tests needs. Reaching it means that the state never came.
 const MAX_BLOCKS: usize = 1_000;
-const BLOCK: u64 = 512;
+pub(crate) const BLOCK: u64 = 512;
+const CHANNELS: usize = 2;
 
 pub(crate) struct SteppedClock {
     output: ndms_io::StepClock,
     position: u64,
     // Frames of input. Unlike the transport, live input doesn't go back when a loop wraps.
     input: u64,
+    heard: Vec<f32>,
 }
 
 impl SteppedClock {
@@ -28,6 +30,7 @@ impl SteppedClock {
             output: app.playback.connect_stepped_test_clock(session),
             position: 0,
             input: 0,
+            heard: Vec::new(),
         };
         clock.step(app);
         clock
@@ -36,13 +39,24 @@ impl SteppedClock {
     /// Render blocks while the UI thread is busy, before it can look at the transport again.
     pub(crate) fn render(&mut self, blocks: usize) {
         for _ in 0..blocks {
-            self.output.step();
+            self.block();
         }
+    }
+
+    fn block(&mut self) {
+        self.output.step();
+        self.heard
+            .extend(self.output.output().iter().step_by(CHANNELS));
+    }
+
+    /// The left channel of every block since the clock was connected.
+    pub(crate) fn heard(&self) -> &[f32] {
+        &self.heard
     }
 
     /// Render one block. Keyboard and gamepad input reaches the same frame.
     pub(crate) fn step(&mut self, app: &mut Desktop) {
-        self.output.step();
+        self.block();
         let position = app.playback.test_clock_position();
         self.input += position.checked_sub(self.position).unwrap_or(BLOCK);
         self.position = position;

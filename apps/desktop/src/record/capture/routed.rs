@@ -20,8 +20,8 @@ const DIMENSIONS: [ExpressionDimension; 3] = [
     ExpressionDimension::Pressure,
     ExpressionDimension::Timbre,
 ];
-/// Live inputs use 0x8…, and typing and gamepad notes 0xc….
-const NOTE_IDS: u64 = 0xa000_0000_0000_0000;
+/// Apart from the notes of `held_input::Input`.
+const NOTE_IDS: u64 = 0xe000_0000_0000_0000;
 const SUSTAIN: u8 = 64;
 
 /// How the frames that the output renders become frames of the take.
@@ -85,15 +85,6 @@ impl Sink {
         }
     }
 
-    /// A controller left away from rest before the take. It gets a place among the moves of
-    /// the sources.
-    pub(super) fn seed(&mut self, track: usize, kind: MidiEventKind) {
-        if let Some(take) = &mut self.take {
-            let moved = controller(kind).map(|(number, value)| (track, number, value));
-            take.seeds.extend(moved);
-        }
-    }
-
     pub(super) fn listens(&self, track: usize) -> bool {
         let lanes = self.take.iter().flat_map(|take| &take.lanes);
         lanes.into_iter().any(|lane| lane.track == track)
@@ -138,7 +129,14 @@ impl Sink {
         let Some(take) = self.take.as_mut().filter(|_| listens) else {
             return record(&mut self.recorder);
         };
-        if take.window.is_some_and(|window| !window.contains(time)) {
+        if let Some(window) = take.window.filter(|window| !window.contains(time)) {
+            // A controller moved before the take gets a place among the moves of the sources.
+            if time < window.first.cast_signed() {
+                take.seeds.extend(events.iter().filter_map(|event| {
+                    let (number, value) = controller(event.kind)?;
+                    (!reserved(number)).then_some((event.track, number, value))
+                }));
+            }
             return 0;
         }
         take.played
@@ -493,6 +491,10 @@ impl Take {
             lane.key(time, event.channel, event.kind, recorder);
         }
     }
+}
+
+pub(super) fn is_controller(kind: MidiEventKind) -> bool {
+    controller(kind).is_some()
 }
 
 fn controller(kind: MidiEventKind) -> Option<(u8, f32)> {

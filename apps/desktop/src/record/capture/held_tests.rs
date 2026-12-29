@@ -15,7 +15,7 @@ const PORT: i32 = -35;
 /// The app with one hardware port that its armed tracks listen to.
 fn connected(tracks: Value) -> (Context, Desktop, Subscription, tempfile::TempDir) {
     let (ctx, mut app, root) = fixture(tracks);
-    let port = Subscription::synthetic_port_for_test(PORT);
+    let port = Subscription::port_for_test(PORT);
     app.settings.current.set_performance_midi_input(PORT, true);
     app.settings.current.midi_mpe.enabled = false;
     app.show_welcome = false;
@@ -27,7 +27,7 @@ fn connected(tracks: Value) -> (Context, Desktop, Subscription, tempfile::TempDi
 fn frame(app: &mut Desktop, ctx: &Context) {
     app.recording_tick(ctx);
     let _ = ctx.run(Default::default(), |ctx| app.typing_input(ctx));
-    app.test_performance_midi_input(ctx);
+    app.play_selected_ports(ctx);
 }
 
 fn send(port: &Subscription, words: &[u32]) {

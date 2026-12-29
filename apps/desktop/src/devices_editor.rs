@@ -80,6 +80,7 @@ mod xl;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
 use parameters::{AutomationEditor, parameter_groups, parameters};
+pub(crate) use racks::RackChild;
 use racks::{RackInspector, rack_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1532,10 +1533,17 @@ impl DeviceEditor {
                     self.header_keys(ui, &title, chain, commands);
                     title.context_menu(|ui| {
                         self.selection_menu(ui, card, chain, commands, |editor, ui| {
-                            if !folded {
+                            if folded {
+                                editor.controller_pages_item(
+                                    ui,
+                                    chain.session,
+                                    card,
+                                    chain.language,
+                                );
+                            } else {
                                 details(editor, ui);
-                                ui.separator();
                             }
+                            ui.separator();
                         });
                     });
                 }
@@ -1846,7 +1854,8 @@ impl DeviceEditor {
             } else {
                 Vec::new()
             };
-            if let Some(open) = self.racks.show(
+            let place = self.racks.place;
+            let open = self.racks.show(
                 ui,
                 chain,
                 card,
@@ -1866,7 +1875,13 @@ impl DeviceEditor {
                     ))]
                     hosted: Some(&mut self.plugins),
                 },
-            ) {
+            );
+            if in_window {
+                self.racks.place = place;
+            } else if self.racks.place != place {
+                self.select_in_rack(card.id, self.racks.place);
+            }
+            if let Some(open) = open {
                 self.open_child(ui.ctx(), card, chain, open);
             }
             return;
