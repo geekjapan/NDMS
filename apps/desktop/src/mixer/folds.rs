@@ -182,9 +182,9 @@ impl Group {
         let mut occupied = 19.;
         if self.folded {
             for (active, caption, tone, reset) in [
-                (self.solo, "Hidden solo in", SOLO, false),
-                (self.armed, "Hidden arm in", WARNING, false),
-                (self.clipped, "Reset hidden clipping in", DANGER, true),
+                (self.solo, "Hidden solo in", "Solo", false),
+                (self.armed, "Hidden arm in", "Record", false),
+                (self.clipped, "Reset hidden clipping in", "Danger", true),
             ] {
                 if !active {
                     continue;
@@ -196,7 +196,8 @@ impl Group {
                     Sense::hover()
                 };
                 let (rect, response) = ui.allocate_exact_size(vec2(6., 16.), sense);
-                ui.painter().circle_filled(rect.center(), 3., color(tone));
+                ui.painter()
+                    .circle_filled(rect.center(), 3., crate::theme::role(tone));
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         if reset {

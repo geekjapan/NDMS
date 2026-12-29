@@ -13,7 +13,7 @@ use ndms_engine::MixerLevel;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
-use crate::arrangement::state_button;
+use crate::arrangement::{accent_key, state_button};
 use crate::browser::device_drop;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
@@ -793,7 +793,10 @@ fn strip(
                 ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { 5.0 };
                 let size = if compact { [19.0, 18.0] } else { [25.0, 21.0] };
                 let mute = ui
-                    .add_sized(size, state_button("M", track.mute, WARNING))
+                    .add_sized(
+                        size,
+                        state_button("M", track.mute, crate::theme::role("Mute")),
+                    )
                     .on_hover_text("Mute");
                 mute.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -810,7 +813,10 @@ fn strip(
                     });
                 }
                 let solo = ui
-                    .add_sized(size, state_button("S", track.solo, SOLO))
+                    .add_sized(
+                        size,
+                        state_button("S", track.solo, crate::theme::role("Solo")),
+                    )
                     .on_hover_text("Solo");
                 solo.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -1557,6 +1563,7 @@ mod tests {
     mod numeric_tests;
     mod parity_tests;
     mod routing_tests;
+    mod state_colour_tests;
     mod takeover_tests;
 
     #[test]

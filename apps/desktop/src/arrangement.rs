@@ -2883,7 +2883,7 @@ impl Arrangement {
         if ui
             .place(
                 mute,
-                state_button("M", track.mute, WARNING).corner_radius(cell),
+                state_button("M", track.mute, role("Mute")).corner_radius(cell),
             )
             .on_hover_text("Mute")
             .clicked()
@@ -2896,7 +2896,7 @@ impl Arrangement {
         if ui
             .place(
                 solo,
-                state_button("S", track.solo, SOLO).corner_radius(cell),
+                state_button("S", track.solo, role("Solo")).corner_radius(cell),
             )
             .on_hover_text("Solo")
             .clicked()
@@ -2942,7 +2942,7 @@ impl Arrangement {
             let response = ui
                 .push_id(
                     ("group-link", track.id, stamp.generation, stamp.revision),
-                    |ui| ui.place(last, state_button("🔗", linked, SOLO).corner_radius(cell)),
+                    |ui| ui.place(last, accent_key("🔗", linked).corner_radius(cell)),
                 )
                 .inner
                 .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
@@ -4608,23 +4608,40 @@ pub fn title(painter: Painter, position: Pos2, label: &str, width: f32, size: f3
 }
 
 pub fn state_button(label: &'static str, active: bool, tone: Color32) -> Button<'static> {
-    let tone = themed(tone);
-    let color = if active { tone } else { themed(MUTED) };
-    Button::new(digits(label, 11.0).color(color))
+    let ink = if active {
+        ink_on(tone)
+    } else {
+        role("TextSecondary")
+    };
+    state_key(label, active, tone, ink)
+}
+
+/// A key for a setting that is no track state (ArrangementView.Link.cs:173-178).
+pub(crate) fn accent_key(label: &'static str, active: bool) -> Button<'static> {
+    let ink = role(if active {
+        "TextOnAccent"
+    } else {
+        "TextSecondary"
+    });
+    state_key(label, active, role("Accent"), ink)
+}
+
+/// On, the state colour fills the key (MixerView.cs:1224-1232).
+pub(crate) fn state_key(
+    label: &'static str,
+    active: bool,
+    tone: Color32,
+    ink: Color32,
+) -> Button<'static> {
+    let (fill, edge) = if active {
+        (tone, tone)
+    } else {
+        (themed(CONTROL), role("Seam"))
+    };
+    Button::new(digits(label, 11.0).color(ink))
         .selected(active)
-        .fill(if active {
-            mix(themed(WELL), tone, 0.22)
-        } else {
-            themed(CONTROL)
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if active {
-                tone.gamma_multiply(0.65)
-            } else {
-                themed(LINE)
-            },
-        ))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, edge))
 }
 
 #[derive(Clone, Copy)]
