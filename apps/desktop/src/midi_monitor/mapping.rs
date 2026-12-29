@@ -490,12 +490,12 @@ impl MappingRange {
 }
 
 impl Binding {
-    pub(super) fn midi_parameter(&self) -> Option<(DeviceId, usize)> {
+    pub(super) fn card_parameter(&self) -> Option<(DeviceId, usize)> {
         match &self.scope {
             Scope::Device {
                 target: Some(target),
                 ..
-            } => target.midi_parameter(),
+            } => target.card_parameter(),
             _ => None,
         }
     }

@@ -357,6 +357,7 @@ struct HostedWorker {
     automation: Option<HostedAutomation>,
     info: Arc<PluginInfo>,
     touches: ndms_plugins::ParameterTouches,
+    cv_ports: Arc<[crate::studio::CvPort]>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }
@@ -1211,6 +1212,7 @@ impl HostedPlan {
             };
             let automation = automation::approved_parameters(&binding, &info);
             let touches = control.touches().clone();
+            let cv_ports = hosted_loading::cv_ports(&info.parameters, control.starting_values());
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
             let insert = match (binding.rack_address(), binding.slot) {
@@ -1253,6 +1255,7 @@ impl HostedPlan {
                 automation,
                 info: Arc::new(info),
                 touches,
+                cv_ports,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
             });
