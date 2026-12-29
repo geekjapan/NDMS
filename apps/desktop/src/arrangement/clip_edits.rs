@@ -9,6 +9,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClipEdit {
     SelectAll,
+    Delete,
+    ToggleActive,
     Duplicate,
     Split,
     DuplicateTime,
@@ -19,6 +21,10 @@ pub(crate) enum ClipEdit {
 }
 
 impl Arrangement {
+    pub(crate) fn has_time_selection(&self) -> bool {
+        self.time_range.is_some()
+    }
+
     pub(crate) fn edit_selection(
         &mut self,
         session: &ProjectSession,
@@ -43,6 +49,12 @@ impl Arrangement {
             let [from, to] = range.beats;
             let length = to - from;
             let commands = match edit {
+                Delete => vec![Command::CarveClipRange {
+                    tracks: clip_tracks(&tracks),
+                    bounds: range.beats,
+                    cut: false,
+                    manual_tempo: session.manual_tempo_bpm(),
+                }],
                 Duplicate => session
                     .duplicate_arrangement_range(&clip_tracks(&tracks), range.beats)
                     .map_err(
@@ -78,7 +90,9 @@ impl Arrangement {
             if matches!(edit, Duplicate | DuplicateTime) {
                 range.beats = [to, to + length];
             }
-            self.pending_range_copy = Some(range);
+            if edit != Delete {
+                self.pending_range_copy = Some(range);
+            }
             return Ok(commands);
         }
         let scope = self.selected_scope(session, song);
@@ -86,6 +100,21 @@ impl Arrangement {
             return Err("Select arrangement clips first.");
         };
         match edit {
+            Delete => Ok(scope
+                .into_iter()
+                .map(|target| Command::DeleteClip { clip: target.id })
+                .collect()),
+            ToggleActive => {
+                let active = !scope.iter().any(|item| item.clip.active);
+                Ok(scope
+                    .into_iter()
+                    .filter(|item| item.clip.active != active)
+                    .map(|item| Command::SetClipActive {
+                        clip: item.id,
+                        active,
+                    })
+                    .collect())
+            }
             Duplicate => {
                 let start = scope
                     .iter()
@@ -326,17 +355,8 @@ impl Arrangement {
             {
                 ui.memory_mut(|memory| memory.request_focus(ui.id().with(("lane", track))));
             }
-        } else if delete_pressed(ui) {
-            if let Some(range) = self.time_range.clone() {
-                self.delete_range(session, song, range, commands);
-            } else if let Some(selection) = self.selection {
-                commands.extend(
-                    self.selected_scope(session, song)
-                        .into_iter()
-                        .map(|target| Command::DeleteClip { clip: target.id }),
-                );
-                self.select(selection.track);
-            }
+        } else if delete_pressed(ui) && self.has_clip_or_range_selection() {
+            self.apply_clip_edit(session, song, ClipEdit::Delete, commands);
         }
     }
 }
@@ -372,6 +392,7 @@ fn clip_shortcut(input: &mut egui::InputState) -> Option<ClipEdit> {
             || modifiers.matches_exact(Modifiers::ALT)
         {
             match key {
+                Key::Num0 if !modifiers.alt => ClipEdit::ToggleActive,
                 Key::ArrowLeft | Key::ArrowRight => ClipEdit::Nudge {
                     right: *key == Key::ArrowRight,
                     fine: modifiers.alt,

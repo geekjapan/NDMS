@@ -332,3 +332,42 @@ fn f0283_copy_to_session_finds_common_free_run_sorts_each_track_and_appends_scen
     assert_eq!(tracks[0]["sessionSlots"][2]["scene"], 4);
     ui.history_and_save(&before);
 }
+
+#[test]
+fn f0357_linked_toggle_and_delete_share_one_history_step_each() {
+    let mut ui = linked();
+    let initial = ui.frame(vec![]);
+    click_control(&mut ui, &initial, "Source");
+    let before = ui.manifest().clone();
+    ui.chord(Modifiers::NONE, Key::Num0);
+    for row in [2, 3] {
+        assert_eq!(
+            ui.manifest()["tracks"][row]["midiClips"][0]["active"],
+            false
+        );
+    }
+    assert_eq!(ui.manifest()["tracks"][4], before["tracks"][4]);
+    ui.history_and_save(&before);
+    let disabled = ui.manifest().clone();
+    ui.chord(Modifiers::NONE, Key::Delete);
+    for row in [2, 3] {
+        assert!(spans(&ui, row).is_empty());
+    }
+    assert_eq!(ui.manifest()["tracks"][4], before["tracks"][4]);
+    ui.history_and_save(&disabled);
+}
+
+#[test]
+fn f0170_delete_a_time_range_through_two_clips_preserves_their_outside_material() {
+    let mut ui = Harness::new(48.);
+    ui.screen.max.y = 1180.;
+    let initial = ui.frame(vec![]);
+    let a = bounds(control(&initial, "Phrase").1).center();
+    let b = bounds(control(&initial, "Alternate").1).center();
+    let before = ui.manifest().clone();
+    ui.drag_selection(b + vec2(48., ROW), a - vec2(48., 0.), Modifiers::SHIFT);
+    ui.chord(Modifiers::NONE, Key::Backspace);
+    assert_eq!(spans(&ui, 0), [(1., 2.), (4., 5.)]);
+    assert_eq!(spans(&ui, 2), [(1., 2.), (4., 5.)]);
+    ui.history_and_save(&before);
+}

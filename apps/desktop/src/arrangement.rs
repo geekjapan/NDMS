@@ -624,16 +624,7 @@ impl Arrangement {
             range.is_some() && menu::delete(ui, "Delete selection", true)
         };
         if delete {
-            if let Some(range) = range {
-                self.delete_range(session, song, range, commands);
-            } else {
-                commands.extend(
-                    self.selected_scope(session, song)
-                        .into_iter()
-                        .map(|target| Command::DeleteClip { clip: target.id }),
-                );
-                self.select(track);
-            }
+            self.apply_clip_edit(session, song, ClipEdit::Delete, commands);
             return;
         }
         let Some(choice) = choice else { return };
@@ -656,27 +647,6 @@ impl Arrangement {
             self.select(track);
         }
         self.apply_clipboard(session, song, self.paste_cursor, action, commands);
-    }
-
-    fn delete_range(
-        &mut self,
-        session: &ProjectSession,
-        song: &Song,
-        range: TimeRange,
-        commands: &mut Vec<Command>,
-    ) {
-        match self.range_tracks(session, song, &range) {
-            Ok(tracks) => {
-                commands.push(Command::CarveClipRange {
-                    tracks: clip_tracks(&tracks),
-                    bounds: range.beats,
-                    cut: false,
-                    manual_tempo: session.manual_tempo_bpm(),
-                });
-                self.clipboard_error = None;
-            }
-            Err(error) => self.clipboard_error = Some(error),
-        }
     }
 
     pub(crate) fn has_clip_or_range_selection(&self) -> bool {
