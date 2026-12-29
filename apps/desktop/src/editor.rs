@@ -2883,6 +2883,9 @@ impl Editor {
                         .selected_text(label)
                         .show_ui(ui, |ui| self.articulation_choices(ui, clips, target, out));
                 }
+                if ui.available_size_before_wrap().x < ui.spacing().combo_width {
+                    ui.end_row();
+                }
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
                     self.pitch_expression
                         .show(ui, clips, &self.selected_notes, out);

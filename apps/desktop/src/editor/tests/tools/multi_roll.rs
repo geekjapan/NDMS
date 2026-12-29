@@ -2906,3 +2906,25 @@ fn f0495_arrows_preserve_an_off_grid_offset_and_resize_by_the_roll_minimum() {
         assert_eq!(roll.session.document().manifest(), &after);
     }
 }
+
+#[test]
+fn f0495_pitch_expression_label_stays_readable_beside_the_quantize_selection() {
+    let mut roll = Roll::new();
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    for multi in [false, true] {
+        if multi {
+            roll.click(roll.at(3., 62), Modifiers::SHIFT);
+        }
+        let output = roll.frame(Vec::new()).0;
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Pitch expression" => Some(&t.galley),
+                _ => None,
+            })
+            .expect("expression menu for the selected notes");
+        assert_eq!(label.rows.len(), 1, "multi={multi}");
+    }
+    assert!(!roll.session.can_undo());
+}
