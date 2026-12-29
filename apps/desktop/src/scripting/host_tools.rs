@@ -42,6 +42,8 @@ impl Access {
                         "controller_sent" => "Read and clear virtual test port feedback",
                         "export_master" => "Request a master export to a new file",
                         "export_stems" => "Request a stem export to a new folder",
+                        "convert_audio_to_midi" => "Request local audio to MIDI conversion",
+                        "separate_stems" => "Request local stem separation",
                         _ => continue,
                     };
                     let mut enabled = self.names.contains(&name);
@@ -71,6 +73,16 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         ui.label("Choose a new destination in the next dialog. Export stops playback. The script console receives only a receipt or file count.");
         ui.monospace(args.to_string());
         return ["Review export", "Cancel"];
+    }
+    if matches!(name, "convert_audio_to_midi" | "separate_stems") {
+        ui.strong(if name == "separate_stems" {
+            "Review stem separation?"
+        } else {
+            "Review audio to MIDI conversion?"
+        });
+        ui.label("Confirm the source clip in the next dialog. Only track IDs, clip index or note count appear in the console.");
+        ui.monospace(args.to_string());
+        return ["Review analysis", "Cancel"];
     }
     ui.strong(format!(
         "Virtual test port · {}",

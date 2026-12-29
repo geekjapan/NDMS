@@ -144,10 +144,17 @@ fn f2315_virtual_ports_require_permission_review_and_drain_only_on_confirmation(
 }
 
 fn audio_project(source: &[u8]) -> (tempfile::TempDir, Context, Desktop) {
-    let (root, _, project) = super::super::tests::fixture(source);
-    let bundle = project.document().root();
     let mut frames = vec![[0.0; 2]; 12_000];
     frames[257] = [0.25, -0.5];
+    project_with_frames(source, frames)
+}
+
+fn project_with_frames(
+    source: &[u8],
+    frames: Vec<[f32; 2]>,
+) -> (tempfile::TempDir, Context, Desktop) {
+    let (root, _, project) = super::super::tests::fixture(source);
+    let bundle = project.document().root();
     ndms_media::Audio {
         sample_rate: 48_000,
         frames,
@@ -325,5 +332,197 @@ fn f2315_export_protects_existing_data_and_cancels_active_writes() {
         finish_export(&mut app, &ctx);
         assert!(app.scripts.feedback.as_ref().unwrap().is_err());
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"owner data");
+    }
+}
+
+const ANALYZE: &[u8] = br#"tool({can:'change',params:{operation:{type:'text'}},run({operation}){
+    const trackId=nota.get_overview().tracks[0].id, clipIndex=0;
+    if(operation==='stems') return nota.separate_stems({trackId,clipIndex});
+    return nota.convert_audio_to_midi({trackId,clipIndex,mode:operation});
+}});"#;
+
+fn share_models(app: &mut Desktop, ctx: &Context) {
+    app.analysis
+        .share_script_fixture_models(app.mcp.server.as_mut().unwrap());
+    app.tick_mcp(ctx);
+    grant(app, "separate_stems");
+    grant(app, "convert_audio_to_midi");
+}
+
+fn finish_analysis(app: &mut Desktop, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.scripts.host_job.is_some() || app.analysis.converting() {
+        assert!(Instant::now() < deadline);
+        app.tick_mcp(ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.tick_mcp(ctx);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_analyze_local_clip_reviews_receipts_undo_redo_and_reopen() {
+    for (operation, button) in [
+        ("melody", "Transcribe melody"),
+        ("harmony", "Transcribe harmony"),
+        ("stems", "Separate stems"),
+    ] {
+        let (root, ctx, mut app) = audio_project(ANALYZE);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let original = session.document().manifest().clone();
+        let input = session.document().resolve_sample("pulse.wav").unwrap();
+        let before = std::fs::read(&input).unwrap();
+        let args = json!({"operation":operation});
+        assert!(run(&mut app, &ctx, args.clone()).is_none());
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        share_models(&mut app, &ctx);
+        submit(&mut app, &ctx, args.clone());
+        host_button(&mut app, &ctx, "Decline");
+        finish_analysis(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &original
+        );
+        submit(&mut app, &ctx, args);
+        host_button(&mut app, &ctx, button);
+        assert!(app.analysis.converting());
+        assert!(app.scripts.feedback.is_none());
+        finish_analysis(&mut app, &ctx);
+        let receipt = result(&app).clone();
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let changed = session.document().manifest().clone();
+        let tracks = &changed["tracks"];
+        if operation == "stems" {
+            assert_eq!(tracks[0]["audioClips"][0]["active"], false);
+            assert_eq!(receipt["groupTrackId"], json!(session.track_id(1).unwrap()));
+            for (n, name) in ["Drums", "Bass", "Other", "Vocals"].iter().enumerate() {
+                assert_eq!(
+                    receipt["stemTrackIds"][n],
+                    json!(session.track_id(n + 2).unwrap())
+                );
+                assert_eq!(tracks[n + 2]["name"], *name);
+                assert_eq!(tracks[n + 2]["audioClips"][0]["startBeat"], 0.25);
+            }
+        } else {
+            let clip = &tracks[2]["midiClips"][0];
+            let expected = if operation == "melody" { 1 } else { 2 };
+            assert_eq!(
+                receipt,
+                json!({"trackId":session.track_id(2).unwrap(),"clipIndex":0,"notes":expected})
+            );
+            assert_eq!(tracks[2]["instrument"]["kind"], 6);
+            assert_eq!(clip["startBeat"], 0.25);
+            assert_eq!(clip["notes"].as_array().unwrap().len(), expected);
+            assert_eq!(clip["notes"][0]["pitch"], 69);
+            assert_eq!(tracks[0]["audioClips"][0]["active"], true);
+        }
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+        assert_eq!(session.document().manifest(), &original);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &changed);
+        let path = root.path().join("saved.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        if operation == "stems" {
+            for n in 2..6 {
+                let sample = reopened.manifest()["tracks"][n]["audioClips"][0]["sample"]
+                    .as_str()
+                    .unwrap();
+                let file = reopened.resolve_sample(sample).unwrap();
+                assert!(file.starts_with(path.canonicalize().unwrap()));
+                let stem = ndms_media::Audio::read(&file).unwrap();
+                assert_eq!(stem.frames.len(), 12000);
+                assert!(stem.frames.iter().any(|frame| frame[0] != 0.0));
+            }
+        } else {
+            assert_eq!(
+                reopened.manifest()["tracks"][2]["midiClips"],
+                tracks[2]["midiClips"]
+            );
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), before);
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_analyze_cancel_and_revoke_cannot_commit_late_results() {
+    for (operation, button) in [
+        ("harmony", "Transcribe harmony"),
+        ("stems", "Separate stems"),
+    ] {
+        for cancel in [Some(Intent::Cancel), Some(Intent::Revoke), None] {
+            let (root, ctx, mut app) = audio_project(ANALYZE);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let original = session.document().manifest().clone();
+            share_models(&mut app, &ctx);
+            submit(&mut app, &ctx, json!({"operation":operation}));
+            host_button(&mut app, &ctx, button);
+            assert!(app.analysis.converting());
+            if let Some(cancel) = cancel {
+                dispatch(&mut app, &ctx, cancel);
+            } else {
+                let access = &mut app.scripts.review.as_mut().unwrap().host_tools;
+                let name = if operation == "stems" {
+                    "separate_stems"
+                } else {
+                    "convert_audio_to_midi"
+                };
+                access.set(access.version, name, false);
+            }
+            finish_analysis(&mut app, &ctx);
+            assert!(!matches!(app.scripts.feedback, Some(Ok(_))));
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(session.stamp(), stamp);
+            assert!(!session.can_undo());
+            assert_eq!(session.document().manifest(), &original);
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            assert_eq!(
+                std::fs::read_dir(session.document().root())
+                    .unwrap()
+                    .count(),
+                3
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_analyze_silence_and_overlong_input_cannot_report_success() {
+    for (frames, button, operation) in [
+        (12_000, "Transcribe melody", "melody"),
+        (30 * 48_000 + 1, "Transcribe harmony", "harmony"),
+        (30 * 48_000 + 1, "Separate stems", "stems"),
+    ] {
+        let mut data = vec![[0.0; 2]; frames];
+        if frames > 12_000 {
+            data[257] = [0.25, -0.5];
+        }
+        let (_root, ctx, mut app) = project_with_frames(ANALYZE, data);
+        let original = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone();
+        share_models(&mut app, &ctx);
+        submit(&mut app, &ctx, json!({"operation":operation}));
+        host_button(&mut app, &ctx, button);
+        finish_analysis(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!session.can_undo());
+        assert_eq!(session.document().manifest(), &original);
     }
 }

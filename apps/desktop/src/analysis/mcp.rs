@@ -444,4 +444,4 @@ pub(super) fn midi_notes(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
