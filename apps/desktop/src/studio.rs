@@ -660,7 +660,11 @@ impl StudioState {
                     scene,
                     settings,
                 },
-            ] if settings.color.is_some() || settings.follow_bypass.is_some() => {
+            ] if settings.color.is_some()
+                || settings.follow_bypass.is_some()
+                || settings.legato.is_some()
+                || settings.velocity_amount.is_some() =>
+            {
                 authoring::Target::Slot {
                     track: *track,
                     scene: *scene,

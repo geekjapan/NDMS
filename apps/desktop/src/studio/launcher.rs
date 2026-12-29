@@ -114,6 +114,53 @@ struct ClipSlot {
     audio: bool,
     held: bool,
     length: f64,
+    legato: bool,
+    velocity_amount: f64,
+}
+
+impl ClipSlot {
+    /// Legato and velocity amount, one edit per click or drag (SessionView.Inspector.cs:255-262).
+    fn launch_options(&self, ui: &mut Ui, language: Language) -> Option<SessionSlotPatch> {
+        let mut settings = None;
+        let name = language.text("Legato");
+        let legato = ui.selectable_label(self.legato, name).on_hover_text(
+            language.text("Start at the position of the clip that was playing on this track."),
+        );
+        legato.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                legato.enabled(),
+                self.legato,
+                name,
+            )
+        });
+        if legato.clicked() {
+            settings = Some(SessionSlotPatch {
+                legato: Some(!self.legato),
+                ..Default::default()
+            });
+        }
+        let name = language.text("Velocity");
+        ui.label(theme::secondary(name));
+        let (percent, response) = crate::mixer::number_response(
+            ui,
+            self.velocity_amount * 100.,
+            0.0..=100.0,
+            0.5,
+            0,
+            name,
+        );
+        response.on_hover_text(
+            language.text("How far the launch velocity sets the clip's level, in percent."),
+        );
+        if let Some(percent) = percent {
+            settings = Some(SessionSlotPatch {
+                velocity_amount: Some(percent / 100.),
+                ..Default::default()
+            });
+        }
+        settings
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +275,8 @@ impl SessionGrid {
                                 audio,
                                 held,
                                 length,
+                                legato: slot["legato"] == true,
+                                velocity_amount: slot["velocityAmount"].as_f64().unwrap_or(0.),
                             },
                         ))
                     })
@@ -604,6 +653,17 @@ impl SessionGrid {
                                 length_beats,
                             });
                         }
+                        ui.push_id((stamp.revision, track, scene, "launch"), |ui| {
+                            ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                                if let Some(settings) = slot.launch_options(ui, language) {
+                                    input.commands.push(Command::SetSessionSlot {
+                                        track,
+                                        scene,
+                                        settings,
+                                    });
+                                }
+                            });
+                        });
                     }
                     if ui
                         .add_enabled(

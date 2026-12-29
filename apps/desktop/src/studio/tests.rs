@@ -951,6 +951,34 @@ fn session_slot_length_and_loop_are_saved_in_one_undo_step() {
 }
 
 #[test]
+fn slot_editor_saves_legato_and_velocity_and_keeps_an_untouched_amount() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let amount = |value| Command::SetSessionSlot {
+        track,
+        scene: 0,
+        settings: ndms_session::SessionSlotPatch {
+            velocity_amount: Some(value),
+            ..Default::default()
+        },
+    };
+    session
+        .apply(session.stamp(), &[amount(0.123_456)])
+        .unwrap();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    let open = "Edit slot on Bass in scene 1";
+    click_session(&ctx, &mut panel, &session, &runtime, open);
+    click_session(&ctx, &mut panel, &session, &runtime, "Legato");
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Save slot");
+    session.apply(session.stamp(), &result.commands).unwrap();
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["legato"], true);
+    assert_eq!(slot["velocityAmount"], 0.123_456);
+}
+
+#[test]
 fn armed_empty_slot_exposes_record_and_cancel_actions() {
     let document = ProjectDocument::new()
         .with_manifest(json!({
