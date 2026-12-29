@@ -5,7 +5,10 @@
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
 use ndms_session::{
     Command, Stamp,
-    twin::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide},
+    twin::{
+        TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide,
+        TwinView,
+    },
 };
 
 use super::{Card, Chain, parameters::Parameter};
@@ -22,6 +25,28 @@ mod views;
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
     pub reader: Option<(usize, &'a ndms_engine::InstrumentReadback)>,
+}
+
+/// A Twin on a rack chain, with its own program and readback.
+#[derive(Clone, Copy)]
+pub(super) struct Rack<'a> {
+    pub program: &'a Program,
+    pub live: Option<(&'a ndms_racks::RackReadback, usize)>,
+}
+
+pub(super) struct Program {
+    view: TwinView,
+    zone: record::Zone,
+}
+
+impl Program {
+    pub(super) fn read(rack: ndms_racks::RackKind, chain: &ndms_racks::Chain) -> Option<Self> {
+        let state = chain.instrument.payload.bytes();
+        Some(Self {
+            view: TwinView::read(state.filter(|bytes| !bytes.is_empty())).ok()?,
+            zone: record::Zone::new(rack, chain),
+        })
+    }
 }
 #[cfg(test)]
 mod tests;
@@ -45,9 +70,30 @@ struct Controls<'a> {
     chain: Chain<'a>,
     params: &'a [Parameter],
     commands: &'a mut Vec<Command>,
+    program: &'a TwinView,
+    rack: Option<Rack<'a>>,
 }
 
-impl Controls<'_> {
+impl<'a> Controls<'a> {
+    fn actions(&self, live: Live<'a>) -> Option<&'a ndms_effects::ActionSender> {
+        match self.rack {
+            Some(rack) => rack.live.and_then(|(rack, i)| rack.instrument_actions(i)),
+            None => live.reader.and_then(|(i, r)| r.instrument_actions(i)),
+        }
+    }
+
+    fn lfo_playback(
+        &self,
+        live: Live<'_>,
+        [part, lfo]: [usize; 2],
+    ) -> Option<ndms_instruments::LfoPlayback> {
+        match self.rack {
+            Some(rack) => rack
+                .live
+                .and_then(|(rack, i)| rack.lfo_playback(i, part, lfo)),
+            None => live.reader.and_then(|(i, r)| r.lfo_playback(i, part, lfo)),
+        }
+    }
     fn parameter(&self, id: &str) -> (usize, f64) {
         let index =
             ndms_instruments::twin_authoring::twin_parameter_index(id).expect("Twin control");
@@ -168,7 +214,7 @@ impl Controls<'_> {
     }
 }
 
-const KIND: i32 = 18;
+pub(super) const KIND: i32 = 18;
 
 /// The side the card has just turned to, for the graphs under it.
 pub(super) fn turned_to(ui: &Ui, card: Card<'_>) -> Option<usize> {
@@ -203,6 +249,45 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Live<'_>,
+) {
+    match chain.session.twin_view(chain.track) {
+        Ok(program) => draw(ui, card, chain, params, commands, live, (&program, None)),
+        Err(error) => {
+            ui.colored_label(theme::color(theme::WARNING), error.to_string());
+        }
+    }
+}
+
+/// The same card on a rack chain (InstrumentEdit.cs:25-83 at ea4778c2).
+pub(super) fn show_in_rack(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    params: &[Parameter],
+    commands: &mut Vec<Command>,
+    live: Live<'_>,
+    rack: Rack<'_>,
+) {
+    let program = &rack.program.view;
+    draw(
+        ui,
+        card,
+        chain,
+        params,
+        commands,
+        live,
+        (program, Some(rack)),
+    );
+}
+
+fn draw(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    params: &[Parameter],
+    commands: &mut Vec<Command>,
+    live: Live<'_>,
+    (program, rack): (&TwinView, Option<Rack<'_>>),
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -307,6 +392,8 @@ pub(super) fn show(
             chain,
             params,
             commands,
+            program,
+            rack,
         };
         ui.horizontal_wrapped(|ui| {
             controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
@@ -341,7 +428,7 @@ pub(super) fn show(
                 sequencer::show(ui, &mut controls, live, &format!("{prefix}.{bank}."))
             });
         } else if tab == Tab::Matrix && !compact {
-            match chain.session.twin_routes(chain.track, part) {
+            match program.routes(part) {
                 Ok(routes) => {
                     show_matrix(ui, stamp, side, part, &routes, |edit| controls.edit(edit));
                     sound::macros(ui, &mut controls, prefix);
@@ -353,10 +440,17 @@ pub(super) fn show(
                     );
                 }
             }
-        } else if let Some(values) = pad(ui, stamp, [x.1, y.1, z.1]) {
-            let values: Vec<_> = [x, y, z]
+        } else {
+            let axes = [x, y, z];
+            let (held, commit) = pad(ui, stamp, axes.map(|(_, value)| value));
+            // The pad plays while it moves and while Z falls (TwinInstrumentCard.cs:429-432).
+            for ((index, _), value) in axes.into_iter().zip(held.into_iter().flatten()) {
+                let touch = Some((value, commit.is_some()));
+                super::parameters::record_touch(ui, card, chain, index, touch);
+            }
+            let values: Vec<_> = axes
                 .into_iter()
-                .zip(values)
+                .zip(commit.into_iter().flatten())
                 .filter_map(|((index, before), after)| (before != after).then_some((index, after)))
                 .collect();
             if !values.is_empty() {
@@ -414,7 +508,10 @@ struct PadDrag {
     held: bool,
 }
 
-fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
+type Axes = [f64; 3];
+
+/// Where a drag holds the pad, and what it leaves when Z has settled.
+fn pad(ui: &mut Ui, stamp: Stamp, original: Axes) -> (Option<Axes>, Option<Axes>) {
     let width = ui.available_width().clamp(1.0, 260.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 124.0), Sense::click_and_drag());
@@ -450,7 +547,7 @@ fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
         ]
     };
     let click = response.clicked_by(PointerButton::Primary);
-    let mut displayed = original;
+    let mut dragged = None;
     let mut commit = None;
     if response.double_clicked_by(PointerButton::Primary) && (drag.is_some() || pressed) {
         commit = Some([0.5, 0.5, original[2]]);
@@ -475,7 +572,7 @@ fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
             (drag.axes[2] + if drag.held { dt / 0.5 } else { -dt / 0.25 }).clamp(0.0, 1.0);
         drag.held = down;
         drag.time = now;
-        displayed = drag.axes;
+        dragged = Some(drag.axes);
         if !down && drag.axes[2] == 0.0 {
             commit = Some(drag.axes);
         } else {
@@ -504,7 +601,7 @@ fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
             commit = Some(next);
         }
     }
-    let [x, y, z] = commit.unwrap_or(displayed);
+    let [x, y, z] = commit.or(dragged).unwrap_or(original);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Other,
@@ -545,7 +642,7 @@ fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
             ui.label(theme::secondary(format!("{name} {:+.0}%", value * 100.0)));
         }
     });
-    commit
+    (dragged, commit)
 }
 
 fn show_matrix(

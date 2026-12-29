@@ -8,7 +8,8 @@ use std::sync::atomic::{
 
 use ndms_effects::{ActionSender, DeviceTelemetryPolicy};
 use ndms_instruments::{
-    GRAIN_SCOPE_VALUES, Instrument, InstrumentScope, MosaicReadback, PitchWheel,
+    GRAIN_SCOPE_VALUES, Instrument, InstrumentScope, LfoPlayback, LfoReadback, MosaicReadback,
+    PitchWheel,
 };
 
 const MIDI_PITCHES: usize = 128;
@@ -24,6 +25,7 @@ pub(super) struct VoiceReadback {
     mosaic: Option<MosaicReadback>,
     pitch_wheel: Option<PitchWheel>,
     actions: Option<ActionSender>,
+    lfo: Option<LfoReadback>,
 }
 
 impl VoiceReadback {
@@ -38,6 +40,9 @@ impl VoiceReadback {
             .as_deref_mut()
             .and_then(Instrument::enable_pitch_wheel);
         let instrument = instrument.as_deref();
+        let lfo = instrument
+            .filter(|_| synth_scope.as_ref().and_then(|s| s.sampler_lfo()).is_none())
+            .and_then(LfoReadback::observe);
         Self {
             synth_scope,
             pitch_wheel,
@@ -55,6 +60,7 @@ impl VoiceReadback {
                 .map(|_| GrainScope::new()),
             mosaic: instrument.and_then(Instrument::mosaic_readback).cloned(),
             actions,
+            lfo,
         }
     }
 
@@ -68,6 +74,10 @@ impl VoiceReadback {
 
     pub(super) fn sampler_lfo(&self) -> Option<ndms_instruments::LfoPlayback> {
         self.synth_scope.as_ref()?.sampler_lfo()
+    }
+
+    pub(super) fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {
+        self.lfo.as_ref()?.read(part, lfo)
     }
 
     pub(super) fn mosaic(&self) -> Option<&MosaicReadback> {
@@ -133,6 +143,9 @@ impl VoiceReadback {
             let count = instrument.grain_scope(&mut output);
             grain.publish(&output[..count]);
         }
+        if let Some(lfo) = &self.lfo {
+            lfo.publish(|part, lfo| instrument.lfo_playback(part, lfo));
+        }
     }
 
     pub(super) fn clear(&self) {
@@ -145,6 +158,9 @@ impl VoiceReadback {
         }
         if let Some(grain) = &self.grain {
             grain.publish(&[0.0; 2]);
+        }
+        if let Some(lfo) = &self.lfo {
+            lfo.publish(|_, _| None);
         }
     }
 

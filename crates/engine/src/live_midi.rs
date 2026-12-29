@@ -13,7 +13,7 @@ mod pressed;
 mod scopes;
 mod twin_input;
 use pressed::{PitchMask, PressedKeys};
-use scopes::{GrainScope, LfoTap, OutputTap};
+use scopes::{GrainScope, OutputTap};
 pub use twin_input::TwinInput;
 
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
@@ -192,7 +192,7 @@ struct TrackReadback {
     actions: Option<ndms_effects::ActionSender>,
     output: Option<OutputTap>,
     mosaic: Option<MosaicReadback>,
-    lfo: Option<Box<[[LfoTap; 3]; 2]>>,
+    lfo: Option<ndms_instruments::LfoReadback>,
 }
 
 impl TrackReadback {
@@ -227,7 +227,7 @@ impl TrackReadback {
                 .cloned(),
             lfo: instrument
                 .filter(|instrument| sampler_lfo.is_none() && instrument.supports_lfo_preview())
-                .map(|_| Box::default()),
+                .map(|_| Default::default()),
         }
     }
 }
@@ -248,8 +248,7 @@ impl InstrumentReadback {
         if part == 0 && lfo == 0 && track.lfo.is_none() {
             return track.synth_scope.as_ref()?.sampler_lfo();
         }
-        let tap = track.lfo.as_ref()?.get(part)?.get(lfo)?;
-        Some(tap.read())
+        track.lfo.as_ref()?.read(part, lfo)
     }
 
     pub fn mosaic(&self, track: usize) -> Option<&MosaicReadback> {
@@ -571,10 +570,8 @@ impl LiveMidi {
                 if let Some(scope) = &readback.grain_scope {
                     scope.reset();
                 }
-                if let Some(parts) = &readback.lfo {
-                    for tap in parts.iter().flatten() {
-                        tap.publish(ndms_instruments::LfoPlayback::default());
-                    }
+                if let Some(lfo) = &readback.lfo {
+                    lfo.publish(|_, _| None);
                 }
                 if let Some(output) = &readback.output {
                     output.reset();
@@ -680,12 +677,8 @@ impl LiveMidi {
             if let Some(output) = &readback.output {
                 output.publish(frames);
             }
-            if let Some(parts) = &readback.lfo {
-                for (part, taps) in parts.iter().enumerate() {
-                    for (lfo, tap) in taps.iter().enumerate() {
-                        tap.publish(instrument.lfo_playback(part, lfo).unwrap_or_default());
-                    }
-                }
+            if let Some(lfo) = &readback.lfo {
+                lfo.publish(|part, lfo| instrument.lfo_playback(part, lfo));
             }
             if !events.is_empty() {
                 let mut pitches = [0; MIDI_PITCHES];

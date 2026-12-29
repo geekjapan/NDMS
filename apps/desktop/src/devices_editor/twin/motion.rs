@@ -49,15 +49,14 @@ pub(super) fn show(
     playing: Option<u8>,
     side: &str,
 ) -> Option<MotionLane> {
-    let chain = controls.chain;
-    let lanes = chain.session.twin_motion_lanes(chain.track, pattern).ok()?;
+    let lanes = controls.program.motion_lanes(pattern).ok()?;
     let owner = ui.id().with(("motion", pattern));
     let mut lane = ui.data(|d| d.get_temp::<u8>(owner)).unwrap_or_default();
     let mut recording = ui.data_mut(|d| d.remove_temp::<Option<Recording>>(record_id()).flatten());
     let mut armed = recording.as_ref().is_some_and(|r| r.owner == owner);
     let source = live
         .reader
-        .and_then(|(track, r)| Some((r.twin_input(track)?, r.instrument_actions(track)?)));
+        .and_then(|(track, r)| Some((r.twin_input(track)?, controls.actions(live)?)));
     let params = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|p| p.kind == super::KIND)?

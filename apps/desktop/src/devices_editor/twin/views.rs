@@ -203,13 +203,11 @@ pub(super) fn lfo(
     (part, side, lfo): (usize, usize, usize),
 ) {
     let mut cycle = [0.; 240];
-    let playing = live
-        .reader
-        .and_then(|(track, reader)| reader.lfo_playback(track, part, lfo));
+    let playing = controls.lfo_playback(live, [part, lfo]);
     let preview = ndms_instruments::instrument_lfo_preview(
         controls.chain.session.document(),
         controls.card.value,
-        None,
+        Some(controls.program.state()),
         [part, side, lfo],
         playing,
         &mut cycle,
@@ -261,7 +259,7 @@ pub(super) fn sweep(ui: &mut Ui, controls: &Controls<'_>, side: &str, address: [
     let voices = ndms_instruments::instrument_mod_fx_preview(
         controls.chain.session.document(),
         controls.card.value,
-        None,
+        Some(controls.program.state()),
         address[0],
         address[1],
         &mut frames,

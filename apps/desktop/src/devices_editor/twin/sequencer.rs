@@ -78,7 +78,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
         })
         .inner;
     let chain = controls.chain;
-    let data = match chain.session.twin_pattern(chain.track, pattern) {
+    let data = match controls.program.pattern(pattern) {
         Ok(data) => data,
         Err(error) => {
             ui.colored_label(theme::color(theme::WARNING), error.to_string());

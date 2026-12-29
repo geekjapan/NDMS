@@ -22,7 +22,7 @@ use crate::{
         effect_panel::preview::Audition,
         mosaic,
         parameters::{Parameter, parameter_groups, parameters, patch},
-        registered_slug, sampler,
+        registered_slug, sampler, twin,
     },
     settings::Language,
     theme,
@@ -212,6 +212,7 @@ enum NativePanel {
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
     Sampler(sampler::RackSample),
+    Twin(Box<twin::Program>),
 }
 
 pub(super) struct Context<'a> {
@@ -536,6 +537,24 @@ impl Page {
                     keys::KIND => {
                         keys::show(ui, card, chain, params, &mut edits, scope);
                     }
+                    twin::KIND => {
+                        if let Some(NativePanel::Twin(program)) = &self.panel {
+                            let reader = meters
+                                .and_then(|m| m.instrument_reader(chain.session, chain.track));
+                            twin::show_in_rack(
+                                ui,
+                                card,
+                                chain,
+                                params,
+                                &mut edits,
+                                twin::Live { scope, reader },
+                                twin::Rack {
+                                    program: program.as_ref(),
+                                    live: rack,
+                                },
+                            );
+                        }
+                    }
                     mosaic::KIND => {
                         if let Some(NativePanel::Mosaic(outer_chain, index)) = self.panel {
                             editors.mosaic.show(
@@ -554,7 +573,7 @@ impl Page {
                     }
                     _ => {}
                 }
-                if matches!(self.builtin, 13 | mosaic::KIND | 18) {
+                if matches!(self.builtin, 13 | mosaic::KIND | twin::KIND) {
                     envelope::show(ui, card, chain, params, &mut edits, scope);
                 }
             }
@@ -593,6 +612,29 @@ impl Page {
                         outer_chain,
                         RackEdit::EditAuroraWavetable { chain, osc, edit },
                     ));
+                }
+                Command::EditTwin { edit, .. } if self.builtin == twin::KIND => {
+                    let ChildAddress::Rack {
+                        outer_chain, chain, ..
+                    } = address
+                    else {
+                        continue;
+                    };
+                    commands.push(rack_command(
+                        parent.id,
+                        outer_chain,
+                        RackEdit::EditTwin { chain, edit },
+                    ));
+                }
+                Command::SetBuiltinDeviceParameters { values: pad, .. }
+                    if self.builtin == twin::KIND =>
+                {
+                    values.extend(pad.into_iter().map(|(index, value)| (index, value as f32)));
+                }
+                // A part of a saved sound has no pattern, so it is a batch of values.
+                Command::ApplyDevicePreset { patch, .. } if self.builtin == twin::KIND => {
+                    let part = patch.values.into_iter().enumerate();
+                    values.extend(part.filter_map(|(index, value)| Some((index, value?))));
                 }
                 Command::SetSampleRoot { root: note, .. } => root = Some(note),
                 Command::SetSamplerProgram { program: edit, .. } => program = Some(edit),
@@ -780,6 +822,9 @@ impl ChildAddress {
                             aurora::KIND => {
                                 Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
                             }
+                            twin::KIND => Some(NativePanel::Twin(Box::new(twin::Program::read(
+                                rack.kind, part,
+                            )?))),
                             sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
                                 part.sampler.clone(),
                                 &value["sampler"],

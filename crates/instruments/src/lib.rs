@@ -32,10 +32,12 @@ mod twin;
 pub mod units;
 pub use twin::authoring as twin_authoring;
 
+mod lfo_readback;
 mod scope;
 pub mod soundfont;
 mod volt;
 
+pub use lfo_readback::LfoReadback;
 pub use scope::{InstrumentScope, MOSAIC_SCOPE_VALUES, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
 

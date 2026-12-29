@@ -238,6 +238,11 @@ pub enum RackEdit {
         chain: usize,
         edit: crate::MosaicEdit,
     },
+    #[serde(skip)]
+    EditTwin {
+        chain: usize,
+        edit: crate::twin::TwinEdit,
+    },
     SetMacroCurve {
         index: usize,
         curve: RackMappingCurve,
@@ -640,6 +645,31 @@ pub(crate) fn apply(
             let state = edit_embedded_wavetable(original, *osc, edit)?;
             if state != original {
                 ndms_instruments::parameter_values(KIND, Some(&state))?;
+                child.payload = Payload::Bytes(state);
+                true
+            } else {
+                false
+            }
+        }
+        RackEdit::EditTwin { chain, edit } => {
+            let node = position.node(&batch.manifest);
+            let child = rack
+                .chains
+                .get_mut(*chain)
+                .map(|chain| &mut chain.instrument)
+                .filter(|child| {
+                    matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                        && (node["pluginId"].is_null() || node["pluginId"] == "")
+                        && child.kind == ndms_instruments::twin_authoring::KIND
+                        && child.plugin_id.is_empty()
+                })
+                .ok_or(SessionError::InvalidEdit(
+                    "chain needs a native Twin instrument",
+                ))?;
+            let original = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+            if let Some(state) = crate::twin::edit_chain(original, edit)?
+                && Some(state.as_slice()) != original
+            {
                 child.payload = Payload::Bytes(state);
                 true
             } else {

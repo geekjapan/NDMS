@@ -16,6 +16,8 @@ use super::sequence::{
 use crate::InstrumentError;
 use crate::dsp::steps;
 
+pub const KIND: i32 = REGISTRATION.kind;
+
 pub use super::automation::{twin_automation_parameter_supported, twin_parameter_steps};
 
 pub use super::route_names::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES};
@@ -205,6 +207,11 @@ impl TwinProgram {
             bytes: state.unwrap_or(b"TWN1\0\0\0\0").to_vec(),
             edited: false,
         })
+    }
+
+    /// The state as it stands, for the previews that decode it themselves.
+    pub fn state(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub fn edited_state(&self) -> Option<&[u8]> {

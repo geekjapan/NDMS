@@ -65,6 +65,16 @@ impl RackReadback {
         self.0.voices.get(chain)?.sampler_lfo()
     }
 
+    /// Where an LFO of the chain's instrument is, with a negative phase while it rests.
+    pub fn lfo_playback(
+        &self,
+        chain: usize,
+        part: usize,
+        lfo: usize,
+    ) -> Option<ndms_instruments::LfoPlayback> {
+        self.0.voices.get(chain)?.lfo_playback(part, lfo)
+    }
+
     /// Readback from the addressed MIDI effect instance.
     pub fn midi(&self, chain: usize, index: usize) -> Option<&MidiEffectObserver> {
         self.0.midi.get(chain)?.get(index)?.as_ref()

@@ -594,7 +594,12 @@ fn panels_send_the_values_they_save(stage: DeviceKind, kinds: &[i32]) {
                 for from in handle.points {
                     for by in [egui::vec2(18., -14.), egui::vec2(-18., 14.)] {
                         let label = &handle.label;
-                        let (early, held, saved) = panel.drag(from, from + by);
+                        let (early, held, mut saved) = panel.drag(from, from + by);
+                        // Let go, the Twin's pad drops Z for a quarter of a second and then
+                        // saves (TwinViews.cs:28,91-103 at ea4778c2).
+                        if label.starts_with("Expression pad") {
+                            saved.extend((0..3).flat_map(|_| panel.commands(vec![])));
+                        }
                         if !saved_values(&early).is_empty() {
                             missing.push(format!("{name} {label:?} saved while held"));
                         }

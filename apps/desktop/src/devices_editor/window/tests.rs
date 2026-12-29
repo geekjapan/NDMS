@@ -17,6 +17,7 @@ mod grain;
 mod held;
 mod keys;
 mod sampler;
+mod twin_chain;
 mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";
@@ -3023,12 +3024,14 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
         draw(vec![]);
         draw(vec![]);
         let mut out = draw(vec![]);
-        if kind == 17 {
+        if kind == 17 || kind == 18 {
             let mut scope = [0.; 138];
-            assert_eq!(meters.instrument_scope(chain, &mut scope), 138);
-            assert_ne!(scope[136], 4., "Mosaic idle {scope:?}");
-            // The map and zone tools fill the initial viewport.
-            let zones = text_position(&out.shapes, "Zones");
+            if kind == 17 {
+                assert_eq!(meters.instrument_scope(chain, &mut scope), 138);
+                assert_ne!(scope[136], 4., "Mosaic idle {scope:?}");
+            }
+            // The map and zone tools, or the Twin's own card, fill the initial viewport.
+            let zones = text_position(&out.shapes, if kind == 17 { "Zones" } else { "Pad" });
             draw(vec![
                 Event::PointerMoved(zones),
                 Event::MouseWheel {

@@ -206,6 +206,47 @@ fn pad_drag_waits_for_pressure_to_settle_and_undoes_both_axes_together() {
     assert_eq!(values(&session), [0.5, 0.5, 0.0]);
 }
 
+/// The pinned pad sets its values on every move and tick (TwinInstrumentCard.cs:429-432).
+#[test]
+fn the_pad_is_heard_while_it_moves_and_while_pressure_falls() {
+    let session = project();
+    let ctx = editor_tests::test_context();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let axes = AXES.map(|id| ndms_instruments::twin_authoring::twin_parameter_index(id).unwrap());
+    let rect = pad_rect(&frame(&ctx, &session, 230., 0., vec![]).0);
+    let at = rect.left_top() + rect.size() * egui::vec2(0.25, 0.2);
+    let touch = |time, events| {
+        let commands = frame(&ctx, &session, 230., time, events).1;
+        let touches = crate::record::parameters::take_touches_of(&ctx, device);
+        assert_eq!(touches.iter().map(|t| t.0).collect::<Vec<_>>(), axes);
+        let ended = touches[0].2;
+        assert!(touches.iter().all(|t| t.2 == ended));
+        assert_eq!(commands.is_empty(), !ended);
+        ([touches[0].1, touches[1].1, touches[2].1], ended)
+    };
+    let near = |[x, y, z]: [f64; 3], pressure: f64| {
+        assert!((x - 0.25).abs() < 1e-3 && (y - 0.8).abs() < 1e-3, "{x} {y}");
+        assert!((z - pressure).abs() < 1e-6, "{z} {pressure}");
+    };
+    let press = vec![
+        Event::PointerMoved(rect.center()),
+        pointer(rect.center(), true),
+    ];
+    assert_eq!(touch(0.1, press), ([0.5, 0.5, 0.], false));
+    let (held, _) = touch(0.35, vec![Event::PointerMoved(at)]);
+    near(held, 0.5);
+    let (released, ended) = touch(0.35, vec![pointer(at, false)]);
+    near(released, 0.5);
+    assert!(!ended);
+    let (falling, ended) = touch(0.45, vec![]);
+    near(falling, 0.1);
+    assert!(!ended);
+    let (settled, ended) = touch(0.6, vec![]);
+    near(settled, 0.);
+    assert!(ended);
+}
+
 #[test]
 fn pad_drag_does_not_write_after_revision_or_project_change() {
     let mut session = project();

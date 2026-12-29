@@ -3,10 +3,51 @@
 
 use eframe::egui::{self, Ui};
 use ndms_engine::TwinInput;
+use ndms_racks::{Chain, RackKind};
 use ndms_session::twin::{TwinEdit, TwinSequenceEdit};
 use std::sync::Arc;
 
 use super::Controls;
+
+/// The keys of the track that a rack chain passes on, and how a pad tunes them
+/// (crates/racks/src/instrument.rs).
+#[derive(Clone, Copy)]
+pub(super) struct Zone {
+    key: [i32; 2],
+    velocity: [i32; 2],
+    tune: i32,
+}
+
+impl Zone {
+    pub(super) const TRACK: Self = Self {
+        key: [0, 127],
+        velocity: [1, 127],
+        tune: 0,
+    };
+
+    pub(super) fn new(rack: RackKind, chain: &Chain) -> Self {
+        if rack == RackKind::Drum && chain.trigger >= 0 {
+            Self {
+                key: [chain.trigger; 2],
+                tune: chain.tune.clamp(-48, 48),
+                ..Self::TRACK
+            }
+        } else {
+            Self {
+                key: chain.key,
+                velocity: chain.velocity,
+                tune: 0,
+            }
+        }
+    }
+
+    /// The pitch the instrument gets. A release always passes, whatever its velocity was.
+    fn admit(self, pitch: u8, velocity: u8) -> Option<u8> {
+        let inside = |[low, high]: [i32; 2], value| (low..=high).contains(&i32::from(value));
+        (inside(self.key, pitch) && (velocity == 0 || inside(self.velocity, velocity)))
+            .then(|| (i32::from(pitch) + self.tune).clamp(0, 127) as u8)
+    }
+}
 
 #[derive(Clone, Default)]
 struct Recorder {
@@ -18,7 +59,12 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn poll(&mut self, input: &Arc<TwinInput>, length: u8) -> Option<Vec<(u8, Vec<u8>, u8)>> {
+    fn poll(
+        &mut self,
+        input: &Arc<TwinInput>,
+        length: u8,
+        zone: Zone,
+    ) -> Option<Vec<(u8, Vec<u8>, u8)>> {
         let Some((previous, cursor)) = &mut self.reader else {
             self.reader = Some((input.clone(), input.cursor()));
             return Some(Vec::new());
@@ -28,7 +74,10 @@ impl Recorder {
             *cursor = 0;
         }
         let mut rows = Vec::new();
-        for (pitch, velocity) in input.read(cursor)? {
+        for (key, velocity) in input.read(cursor)? {
+            let Some(pitch) = zone.admit(key, velocity) else {
+                continue;
+            };
             let bit = 1u128 << pitch;
             if velocity > 0 {
                 self.down |= bit;
@@ -89,7 +138,8 @@ pub(super) fn show(
         rec.cursor = 0;
     }
     if let Some(input) = input {
-        match rec.poll(input, length) {
+        let zone = controls.rack.map_or(Zone::TRACK, |rack| rack.program.zone);
+        match rec.poll(input, length, zone) {
             Some(rows) if !rows.is_empty() => controls.edit(TwinEdit::Sequence {
                 pattern,
                 change: TwinSequenceEdit::Record(rows),

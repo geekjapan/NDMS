@@ -975,3 +975,112 @@ fn motion_edit_preserves_unassigned_lanes_and_bakes_only_real_targets() {
         lanes
     );
 }
+
+/// Nota opens the same card on a rack chain, where only To clip is refused
+/// (TwinPatterns.cs:241,248 at ea4778c2).
+#[test]
+fn a_twin_on_a_rack_chain_takes_the_edits_of_a_track_except_to_clip() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::RackEdit;
+
+    let twin = || Chain {
+        instrument: Child {
+            kind: 18,
+            payload: Payload::Bytes(FACTORY.to_vec()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains = vec![Chain::default(), twin()];
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let document = document
+        .with_manifest(json!({"formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":3,"state":reference},"midiClips":[]}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let rack = session
+        .device_id(track, ndms_session::DeviceKind::Instrument, 0)
+        .unwrap();
+    let chain = |edit| Command::EditRack {
+        rack,
+        edit: RackEdit::EditTwin { chain: 1, edit },
+    };
+    let bytes = |session: &ProjectSession| {
+        let state = session.rack_state(rack).unwrap();
+        state.chains[1].instrument.payload.bytes().unwrap().to_vec()
+    };
+    let (mut alone, single) = new(FACTORY);
+    let edits = [
+        TwinEdit::ReplacePattern {
+            pattern: 2,
+            steps: vec![note(&[60, 64], 90, 80), note(&[67], 100, 50)],
+            play: true,
+        },
+        TwinEdit::Sequence {
+            pattern: 2,
+            change: TwinSequenceEdit::Length(8),
+        },
+        TwinEdit::CopySide {
+            part: TwinPart::Lower,
+            operation: TwinCopy::Swap,
+        },
+        TwinEdit::SetRoute {
+            part: TwinPart::Lower,
+            slot: None,
+            source: 1,
+            destination: 1,
+            depth_a: 0.75,
+            depth_b: 0.25,
+        },
+    ];
+    for edit in edits {
+        apply(&mut alone, single, edit.clone());
+        session.apply(session.stamp(), &[chain(edit)]).unwrap();
+        assert_eq!(bytes(&session), state(&alone));
+    }
+    let view = TwinView::read(Some(&bytes(&session))).unwrap();
+    let on_track = alone.twin_view(single).unwrap();
+    assert_eq!(view.pattern(2).unwrap(), on_track.pattern(2).unwrap());
+    assert_eq!(view.pattern(2).unwrap().steps.len(), 8);
+    assert_eq!(
+        view.routes(TwinPart::Lower).unwrap(),
+        on_track.routes(TwinPart::Lower).unwrap()
+    );
+
+    let (stamp, before) = (session.stamp(), bytes(&session));
+    for (command, reason) in [
+        (
+            chain(TwinEdit::PatternToClip {
+                pattern: 2,
+                start_beat: 0.0,
+            }),
+            "every chain",
+        ),
+        (
+            Command::EditRack {
+                rack,
+                edit: RackEdit::EditTwin {
+                    chain: 0,
+                    edit: TwinEdit::CopyPart {
+                        operation: TwinCopy::Swap,
+                    },
+                },
+            },
+            "native Twin",
+        ),
+    ] {
+        let error = session.apply(stamp, &[command]).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!((session.stamp(), bytes(&session)), (stamp, before.clone()));
+    }
+    session.undo(session.stamp()).unwrap();
+    let undone = TwinView::read(Some(&bytes(&session))).unwrap();
+    assert_eq!(
+        undone.routes(TwinPart::Lower).unwrap().len() + 1,
+        view.routes(TwinPart::Lower).unwrap().len()
+    );
+}
