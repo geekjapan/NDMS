@@ -132,12 +132,16 @@ def linux_toolchain(target, root, work):
     if not libraries or not (root / "usr/include").is_dir() or not (root / "usr/include").resolve().is_relative_to(root):
         raise ValueError("Linux sysroot needs target libraries and usr/include")
     tools = {}
+    suffix = target.replace("-", "_")
     flags = [f"--sysroot={root}", *(f"-B{path}/" for path in libraries)]
     for tool in ("gcc", "g++", "ar"):
         name = f"{gnu}-{tool}"
-        compiler = shutil.which(name)
+        requested = name
+        if tool == "g++":
+            requested = os.environ.get(f"CXX_{target}") or os.environ.get(f"CXX_{suffix}") or name
+        compiler = shutil.which(requested)
         if not compiler:
-            raise ValueError(f"Missing GNU tool for the Linux sysroot: {name}")
+            raise ValueError(f"Missing tool for the Linux sysroot: {requested}")
         if tool == "ar":
             tools[tool] = compiler
             continue
@@ -159,10 +163,10 @@ def linux_toolchain(target, root, work):
         "PKG_CONFIG_SYSROOT_DIR": str(root), "PKG_CONFIG_PATH": "",
         "PKG_CONFIG_LIBDIR": os.pathsep.join(str(path) for path in pkg_dirs),
     }
-    suffix = target.replace("-", "_")
     env = {f"{key}_{form}": value for key, value in settings.items() for form in (target, suffix)}
     env[f"CARGO_TARGET_{suffix.upper()}_LINKER"] = tools["gcc"]
     return env, {"gnu_target": gnu, "gcc": text(tools["gcc"], "-dumpfullversion").strip(),
+                 "cxx": text(tools["g++"], "--version").splitlines()[0],
                  "libc_sha256": sha256(libc.pop())}
 
 

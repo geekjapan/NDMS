@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from inventory import sha256, source
-from source_build import ARCHIVE, compile_source, verify_build
+from source_build import ARCHIVE, compile_source, linux_toolchain, verify_build
 from source_crates import CRATES, CRATES_IO, prepare_offline
 
 
@@ -132,6 +132,20 @@ class SourceBuildTest(unittest.TestCase):
         build = self.verify(binaries, archive, record)
         self.assertEqual(build["linux_sysroot"]["libc_sha256"], sha256(lib / "libc.so.6"))
         self.assertEqual(subprocess.check_output([binaries / self.names[0]]).strip(), b"42")
+
+    def test_linux_sysroot_uses_the_requested_target_cxx_compiler(self):
+        if self.target != "x86_64-unknown-linux-gnu" or not shutil.which("clang++"):
+            self.skipTest("requires Linux x86_64 and Clang")
+        if not shutil.which("x86_64-linux-gnu-gcc") or not shutil.which("x86_64-linux-gnu-ar"):
+            self.skipTest("requires the GNU toolchain")
+        key = "CXX_x86_64_unknown_linux_gnu"
+        with patch.dict(os.environ, {key: "clang++"}):
+            env, record = linux_toolchain(self.target, Path("/"), self.root)
+        output = subprocess.check_output([env[key], "-P", "-E", "-x", "c++", "-"], input=b"__clang__\n")
+        self.assertEqual(output.strip(), b"1")
+        self.assertIn("clang", record["cxx"].lower())
+        with patch.dict(os.environ, {key: "missing-cxx"}), self.assertRaisesRegex(ValueError, "missing-cxx"):
+            linux_toolchain(self.target, Path("/"), self.root)
 
     def test_source_build_does_not_inherit_ancestor_cargo_overrides(self):
         config = self.root / ".cargo"
