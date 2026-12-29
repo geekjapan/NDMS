@@ -509,7 +509,9 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
         let (ctx, mut app, _root) = fixture(json!([{"type":1,"instrument":{"kind":0}}]));
         let session = &app.workspace.as_ref().unwrap().session;
         let track = session.track_id(0).unwrap();
-        let before = session.document().manifest().clone();
+        // The arm outlives the cancelled take and is no step (EngineRecordingInputs.cpp:36-45).
+        let mut armed = session.document().manifest().clone();
+        armed["tracks"][0]["armed"] = json!(true);
         app.playback.connect_recording_test_clock(session);
         until_audio(&mut app, &ctx, |app| {
             app.playback
@@ -526,15 +528,9 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
             });
             assert!(!app.recording.busy());
             app.dispatch(Action::Undo, &ctx);
-            assert_eq!(
-                app.workspace
-                    .as_ref()
-                    .unwrap()
-                    .session
-                    .document()
-                    .manifest(),
-                &before
-            );
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert!(!session.can_undo());
+            assert_eq!(session.document().manifest(), &armed);
             continue;
         }
         frame(&mut app, &ctx, vec![]);
@@ -546,7 +542,7 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
                 .pressed_pitches(&app.workspace.as_ref().unwrap().session, track)
                 == Some(1 << 60)
         });
-        // The graph is ready at once, so the first block of the take can still be ahead.
+        // A stop cancels the take until the transport is seen playing.
         until_audio(
             &mut app,
             &ctx,

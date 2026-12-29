@@ -14,7 +14,7 @@ use std::path::Path;
 
 use ndms_project::ProjectDocument;
 use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost};
-use ndms_session::{DeviceKind, ProjectSession, SessionError};
+use ndms_session::{DeviceKind, ProjectSession};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -252,14 +252,13 @@ fn change_tools_can_edit_tracks_added_in_their_run() {
 }
 
 #[test]
-fn session_route_validation_rolls_back_a_staged_device_batch() {
+fn a_staged_device_batch_bypasses_an_instrument_whose_part_is_a_key() {
     let host = host();
     let mut session = session(json!([
         {"type": 1, "instrument": {"kind": 11, "sidechainSource": 1, "sidechainPart": 0}},
         {"type": 1, "instrument": {"kind": 12}}
     ]));
     let original = session.document().manifest().clone();
-    let stamp = session.stamp();
     let code = r#"
         tool({can: 'change', run() {
             const [, source] = nota.get_overview().tracks;
@@ -271,13 +270,12 @@ fn session_route_validation_rolls_back_a_staged_device_batch() {
     let cancel = Cancellation::default();
     let run = host.prepare(&session, code, json!({})).unwrap();
     let staged = host.execute(run, &cancel).unwrap();
-    assert!(matches!(
-        host.commit(&mut session, staged, &cancel),
-        Err(ScriptError::Session(SessionError::InvalidEdit(
-            "instrument is a Flux sidechain part source"
-        )))
-    ));
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["instrument"]["bypassed"], true);
+    assert_eq!(tracks[1]["devices"][0]["builtinKind"], 4);
+    assert_eq!(tracks[0]["instrument"]["sidechainPart"], 0);
+    session.undo(result.stamp).unwrap();
     assert_eq!(session.document().manifest(), &original);
-    assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
 }

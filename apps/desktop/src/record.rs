@@ -829,7 +829,7 @@ impl Desktop {
             };
             let before = crate::playback::RoutingEdit::before(session);
             let stamp = session
-                .apply(session.stamp(), &[Command::SetArmed { track, value: true }])
+                .apply_manual(session.stamp(), &[Command::SetArmed { track, value: true }])
                 .map_err(|error| error.to_string())?;
             let change = Self::classify_edit(Some(before), session, self.playback.playing, false);
             self.revision_changed_for_graph(ctx, change);

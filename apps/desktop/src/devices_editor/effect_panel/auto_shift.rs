@@ -232,19 +232,13 @@ fn controls(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView, tab: usize) {
                     Dial::new(SENSITIVITY, "Sensitivity"),
                 ],
             );
-            let mut skip = panel.value(SKIP) >= 0.5;
-            if ui.checkbox(&mut skip, "Skip sibilants").changed() {
-                panel.set(SKIP, f64::from(skip));
-            }
+            switch(ui, panel, SKIP, "Skip sibilants");
         }
     }
 }
 
 fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let mut preserve = panel.value(PRESERVE) >= 0.5;
-    if ui.checkbox(&mut preserve, "Preserve formants").changed() {
-        panel.set(PRESERVE, f64::from(preserve));
-    }
+    switch(ui, panel, PRESERVE, "Preserve formants");
     panel.dials(
         ui,
         &[
@@ -255,15 +249,26 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
     );
 }
 
+fn switch(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) -> egui::Response {
+    let mut on = panel.value(index) >= 0.5;
+    let response = ui.checkbox(&mut on, label);
+    panel.automation(ui, index, &response);
+    if response.changed() {
+        panel.set(index, f64::from(on));
+    }
+    response
+}
+
 fn choose(
     ui: &mut Ui,
-    id: &'static str,
+    panel: &Panel<'_>,
+    (id, index): (&'static str, Option<usize>),
     title: &str,
     labels: impl IntoIterator<Item = &'static str>,
     current: Option<usize>,
 ) -> Option<usize> {
     let mut picked = None;
-    ComboBox::from_id_salt(id)
+    let list = ComboBox::from_id_salt(id)
         .height(350.)
         .truncate()
         .selected_text(title)
@@ -275,6 +280,9 @@ fn choose(
                 }
             }
         });
+    if let Some(index) = index {
+        panel.automation(ui, index, &list.response);
+    }
     picked
 }
 
@@ -285,7 +293,8 @@ fn voice_presets(ui: &mut Ui, panel: &mut Panel<'_>) {
     ui.horizontal_wrapped(|ui| {
         if let Some(i) = choose(
             ui,
-            "auto-shift-voice",
+            panel,
+            ("auto-shift-voice", None),
             active.map_or("Custom detection", |i| VOICES[i].0),
             VOICES.map(|(name, _, _)| name),
             active,
@@ -370,12 +379,9 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
 
 fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView) {
     ui.horizontal_wrapped(|ui| {
-        let mut follow = panel.value(FOLLOW) >= 0.5;
         let tip = "Use the first Scale on this track, the MIDI source, or another track. Turn off to edit the key and notes.";
-        if ui.checkbox(&mut follow, "Follow Scale").on_hover_text(tip).changed() {
-            panel.set(FOLLOW, f64::from(follow));
-        }
-        if follow {
+        switch(ui, panel, FOLLOW, "Follow Scale").on_hover_text(tip);
+        if panel.value(FOLLOW) >= 0.5 {
             let title = match view.source {
                 None => "No Scale device".to_owned(),
                 Some(s) if s.scale.is_none() => "Empty Scale".to_owned(),
@@ -388,7 +394,9 @@ fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView) {
     let source = selected(panel, SOURCE, 2);
     ui.horizontal_wrapped(|ui| {
         for (i, title) in ["Auto", "Manual", "MIDI"].into_iter().enumerate() {
-            if ui.selectable_label(i == source, title).clicked() {
+            let button = ui.selectable_label(i == source, title);
+            panel.automation(ui, SOURCE, &button);
+            if button.clicked() {
                 if source == 0 && i != 0 {
                     keep_found_key(panel, view);
                 }
@@ -423,7 +431,8 @@ fn pitch_choices(ui: &mut Ui, panel: &mut Panel<'_>, PitchView { key, mask, sour
         ui.columns(2, |columns| {
             if let Some(next) = choose(
                 &mut columns[0],
-                "auto-shift-key",
+                panel,
+                ("auto-shift-key", Some(KEY)),
                 NOTES[key],
                 NOTES,
                 Some(key),
@@ -444,7 +453,8 @@ fn pitch_choices(ui: &mut Ui, panel: &mut Panel<'_>, PitchView { key, mask, sour
                 .chain(["Custom"]);
             if let Some(i) = choose(
                 &mut columns[1],
-                "auto-shift-scale",
+                panel,
+                ("auto-shift-scale", Some(SCALE)),
                 active
                     .and_then(|i| scales.clone().nth(i))
                     .unwrap_or("Custom"),
@@ -504,26 +514,25 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
     }
     ui.horizontal_wrapped(|ui| {
         let enabled = selected(panel, SOURCE, 2) == 2;
-        if ui
+        let button = ui
             .selectable_label(enabled, "MIDI source")
-            .on_hover_text("Use notes from the selected sidechain track")
-            .clicked()
-        {
+            .on_hover_text("Use notes from the selected sidechain track");
+        panel.automation(ui, SOURCE, &button);
+        if button.clicked() {
             panel.set(SOURCE, if enabled { 0.5 } else { 1.0 });
         }
         let scale = panel.value(MIDI_MODE) >= 0.5;
         for (active, value, title) in [(!scale, 0.0, "Note target"), (scale, 1.0, "Scale target")] {
-            if ui.selectable_label(active, title).clicked() {
+            let button = ui.selectable_label(active, title);
+            panel.automation(ui, MIDI_MODE, &button);
+            if button.clicked() {
                 panel.set(MIDI_MODE, value);
             }
         }
     });
     ui.horizontal_wrapped(|ui| {
         for (index, label) in [(LATCH, "Latch"), (OCTAVE, "Oct lock"), (BEND, "Pitch bend")] {
-            let mut on = panel.value(index) >= 0.5;
-            if ui.checkbox(&mut on, label).changed() {
-                panel.set(index, f64::from(u8::from(on)));
-            }
+            switch(ui, panel, index, label);
         }
     });
 }
@@ -534,6 +543,7 @@ fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
     };
     let rect = plot.rect.shrink(3.0);
     let w = rect.width() / 12.0;
+    panel.automation(ui, CUSTOM, &plot.response);
     if let Some(g) = plot.gesture
         && g.commit
         && rect.contains(g.start)
@@ -583,7 +593,9 @@ fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
     }
     ui.horizontal_wrapped(|ui| {
         for (i, name) in NOTES.into_iter().enumerate() {
-            if ui.selectable_label(mask & (1 << i) != 0, name).clicked() {
+            let button = ui.selectable_label(mask & (1 << i) != 0, name);
+            panel.automation(ui, NOTE_C + i, &button);
+            if button.clicked() {
                 toggle_note(panel, mask, i);
             }
         }

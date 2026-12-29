@@ -474,6 +474,9 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         cancel: &'a AtomicBool,
         prepare: &mut impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
     ) -> Result<Self, ExportError> {
+        let mut prepare = |doc: &ProjectDocument, rate| {
+            prepare(doc, rate).map_err(|error| interrupted(cancel, error))
+        };
         check_cancel(cancel)?;
         if options.sample_rate == 0 {
             return Err(RenderError::InvalidSampleRate.into());
@@ -572,7 +575,8 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         check_cancel(self.cancel)?;
         let start = self.renderer.position();
         let count = (limit - start).min(self.block.len() as u64);
-        process(&mut self.renderer, &mut self.block[..count as usize])?;
+        process(&mut self.renderer, &mut self.block[..count as usize])
+            .map_err(|error| interrupted(self.cancel, error))?;
         if self.renderer.position() != start + count {
             return Err(ExportError::Invalid(
                 "offline renderer advanced by a different frame count",
@@ -655,6 +659,11 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
 
 fn prepare_renderer(doc: &ProjectDocument, rate: u32) -> Result<Renderer, ExportError> {
     Ok(Renderer::prepare(doc, rate)?)
+}
+
+/// Cancelling a render also ends its plug-in workers, which then fail in their own ways.
+fn interrupted(cancel: &AtomicBool, error: ExportError) -> ExportError {
+    check_cancel(cancel).err().unwrap_or(error)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), ExportError> {

@@ -332,6 +332,17 @@ impl Panel<'_> {
         self.audition.rack_track().or_else(|| self.owner())
     }
 
+    /// The automation menu and marker of a control that is not one of the shared ones. A setting
+    /// that only changes the view has none.
+    fn automation(&self, ui: &Ui, index: usize, response: &egui::Response) {
+        let view = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE;
+        if self.info[index].flags & view == 0 {
+            compact::Controls::new(self).automation(ui, self, index, response, None);
+        } else {
+            super::parameters::cv_control(ui, response, index);
+        }
+    }
+
     fn export_wave(&mut self, name: &'static str, audio: ndms_media::Audio) {
         self.request = Some(Request::ExportWave(name, audio));
     }
