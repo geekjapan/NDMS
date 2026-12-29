@@ -406,3 +406,34 @@ fn arp_lanes_use_display_units_and_step_edits_preserve_other_steps() {
         }
     });
 }
+
+#[test]
+fn scale_observer_distinguishes_input_and_folded_pitch_classes() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,0]}],
+                "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,"notes":[
+                    {"pitch":61,"start":0,"length":0.5,"velocity":0.5},
+                    {"pitch":64,"start":0,"length":1,"velocity":0.5},
+                    {"pitch":76,"start":0,"length":0.5,"velocity":0.5}]}]}]
+        }))
+        .unwrap();
+    let mut renderer = ndms_engine::Renderer::prepare(&document, 48_000).unwrap();
+    let observer = renderer.observe_midi_effects().pop().unwrap().observer;
+    let held = || {
+        let mut values = [0.; 32];
+        assert_eq!(observer.scope(&mut values), 32);
+        (values[4] as u16, values[5] as u16)
+    };
+    renderer.process(&mut [[0.; 2]; 256]);
+    assert_eq!(held(), (0b10010, 0b10100));
+    for _ in 0..50 {
+        renderer.process(&mut [[0.; 2]; 256]);
+    }
+    assert_eq!(held(), (0b10000, 0b10000));
+    for _ in 0..50 {
+        renderer.process(&mut [[0.; 2]; 256]);
+    }
+    assert_eq!(held(), (0, 0));
+}

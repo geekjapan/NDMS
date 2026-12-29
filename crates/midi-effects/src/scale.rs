@@ -36,17 +36,19 @@ impl Scale {
     pub(crate) fn observe(&self, settings: &Settings, observer: &crate::MidiEffectObserver) {
         let p = &settings.params;
         let mut values = [0.0; 32];
-        let distinct = self
-            .down
-            .iter()
-            .fold(0_u128, |bits, (_, pitch)| bits | (1 << pitch));
+        let mut held_in = 0_u16;
+        let mut held_out = 0_u16;
+        for (note, pitch) in &self.down {
+            held_in |= 1 << (note.pitch % 12);
+            held_out |= 1 << (pitch % 12);
+        }
         values[..8].copy_from_slice(&[
             self.last_in as f32,
             self.last_out as f32,
             root(p) as f32,
             f32::from(mask(p)),
-            self.down.len() as f32,
-            distinct.count_ones() as f32,
+            f32::from(held_in),
+            f32::from(held_out),
             f32::from(p[19] >= 0.5),
             (self.count & 0xff_ffff) as f32,
         ]);
