@@ -689,3 +689,66 @@ fn rhythm_pad_menu_targets_the_clicked_voice_without_selecting_it() {
     panel.session.undo(panel.session.stamp()).unwrap();
     assert_eq!(panel.session.rhythm_state(track).unwrap(), before);
 }
+
+#[test]
+fn rhythm_region_shows_pcm_and_discards_it_when_the_next_sample_is_missing() {
+    let mut panel = Panel::new(248.);
+    let doc = panel.session.document();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["voiceSamples"] = json!([
+        {"voice":0,"sample":""},
+        {"voice":1,"sample":"samples/missing.wav"}
+    ]);
+    panel.session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    let track = panel.session.track_id(0).unwrap();
+    let signal = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: (0..12_000)
+            .map(|i| if i % 2 == 0 { [0.5; 2] } else { [-0.5; 2] })
+            .collect(),
+    };
+    panel
+        .session
+        .assign_prepared_sample(
+            panel.session.stamp(),
+            ndms_session::PreparedSampleTarget::RhythmVoice { track, voice: 0 },
+            ndms_project::PreparedAudio::stage(std::sync::Arc::new(signal), 1).unwrap(),
+            60,
+            "Sample 1",
+        )
+        .unwrap();
+    let wait_for = |panel: &Panel, label| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let shapes = panel.frame(vec![]).0;
+            if tests::find_text_position(&shapes, label).is_some() {
+                break shapes;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "missing region display {label}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert!(panel.click("Sample region", Modifiers::NONE).is_empty());
+    let pcm = wait_for(&panel, "0.000 – 0.250 s");
+    let peaks = pcm
+        .iter()
+        .filter(|s| {
+            matches!(s.shape, egui::Shape::LineSegment { points: [a,b], .. }
+        if a.x == b.x && (a.y - b.y).abs() > 20.)
+        })
+        .count();
+    assert!(peaks > 100, "expected visible signal peaks, got {peaks}");
+    panel.edit(RhythmEdit::SetParameters {
+        values: vec![(60, 0.5)],
+    });
+    wait_for(&panel, "0.125 – 0.250 s");
+    panel.session.undo(panel.session.stamp()).unwrap();
+    wait_for(&panel, "0.000 – 0.250 s");
+    panel.apply(panel.click("Snare", Modifiers::NONE));
+    assert!(panel.click("Sample region", Modifiers::NONE).is_empty());
+    let missing = wait_for(&panel, "Waveform unavailable");
+    assert!(tests::find_text_position(&missing, "0.000 – 0.250 s").is_none());
+}
