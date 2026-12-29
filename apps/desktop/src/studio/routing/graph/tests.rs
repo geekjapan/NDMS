@@ -555,3 +555,28 @@ fn midi_patch_repairs_a_missing_source_without_losing_the_other_cables() {
         assert_eq!(routes(&session), expected);
     }
 }
+
+#[test]
+fn global_track_summaries_count_the_chain_and_open_the_selected_track_without_edits() {
+    let session = ProjectSession::new(project(json!([
+        {"type":0,"name":"Mic"},
+        {"type":1,"name":"Keys","midiEffects":[{"kind":0},{"kind":1}],
+        "instrument":{"kind":0,"name":"Lead"},"devices":[{"builtinKind":4,"name":"Gain"}],
+        "modulators":[{"id":1,"kind":0}]}
+    ])));
+    let mut graph = Surface::new(&session);
+    graph.click(&session, "Track summaries");
+    graph.frame(&session, vec![]);
+    graph.node("Mic · 2 nodes · 0 MIDI FX · Audio in → 0 devices → Out · 0 modulators · 0 CV");
+    let response = graph.click(
+        &session,
+        "Keys · 6 nodes · 2 MIDI FX · Lead → 1 device → Out · 1 modulator · 0 CV",
+    );
+    assert_eq!(response.select_track, session.track_id(1));
+    assert!(response.commands.is_empty());
+    graph.selected = response.select_track;
+    graph.frame(&session, vec![]);
+    graph.node("Bypass Lead");
+    graph.node("Bypass Gain");
+    assert!(!session.can_undo());
+}
