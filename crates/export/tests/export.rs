@@ -1731,6 +1731,12 @@ fn a_legacy_print_uses_its_retained_insert_latency_without_processing_the_print(
     let mut manifest = doc.manifest().clone();
     manifest["tracks"][0]["devices"] = manifest["tracks"][1]["devices"].take();
     manifest["tracks"][1]["devices"] = json!([]);
+    // The printed samples must still work with a missing plug-in and a bypassed insert.
+    let devices = manifest["tracks"][0]["devices"].as_array_mut().unwrap();
+    let mut bypassed = devices[0].clone();
+    bypassed["bypassed"] = json!(true);
+    devices.push(bypassed);
+    devices.push(json!({"builtinKind":-1, "pluginId":"unavailable"}));
     for explicit in [false, true] {
         if explicit {
             manifest["tracks"][1]["mainOutput"] = json!(-2);
@@ -1744,6 +1750,22 @@ fn a_legacy_print_uses_its_retained_insert_latency_without_processing_the_print(
             assert_print_output(&print, RATE, latency, &expected);
         }
     }
+
+    // A shorter legacy delay alone cannot move the graph into Main mode.
+    manifest["tracks"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("mainOutput");
+    let insert = &manifest["tracks"][0]["devices"][0];
+    manifest["tracks"][1]["devices"] = json!([insert, insert]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut expected = [[0.0; 2]; 512];
+    expected[257] = [0.125, 0.0];
+    expected[289] = [0.0625, 0.0];
+    assert_print_output(&with_print(&doc, 0, 257, None), RATE, 32, &expected);
+    let mut aligned = [[0.0; 2]; 512];
+    aligned[273] = [0.1875, 0.0];
+    assert_print_output(&with_print(&doc, 0, 257, Some(16)), RATE, 32, &aligned);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    EffectId, MixTarget, MixerError, NodeId, SourceLatency,
+    EffectId, MixTarget, MixerError, NodeId, SourceLatency, SourceTiming,
     automation::{Automation, Control, ParameterLane, ParameterTarget},
     pan::PanLaw,
 };
@@ -28,7 +28,7 @@ pub(crate) struct Strip {
     pub kind: Kind,
     pub parent: Option<usize>,
     pub main: Option<usize>,
-    pub source_latency: SourceLatency,
+    pub source_latency: SourceTiming,
     pub latency: usize,
     pub return_bus: Option<usize>,
     pub mute: bool,
@@ -74,7 +74,7 @@ impl Manifest {
     pub fn read(
         doc: &Value,
         inserts: bool,
-        mut source_latency: impl FnMut(usize) -> SourceLatency,
+        mut source_latency: impl FnMut(usize) -> SourceTiming,
         mut effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let tracks = list(doc, "tracks")?;
@@ -93,7 +93,7 @@ impl Manifest {
             }
             strip.prepare_latency(&mut effect_latency)?;
             max_latency = max_latency.max(strip.latency);
-            if let SourceLatency::Frozen(Some(frames)) = strip.source_latency {
+            if let SourceLatency::Frozen(Some(frames)) = strip.source_latency.source {
                 min_print = min_print.min(frames);
                 main_routing |= frames > u16::MAX as usize;
             }
@@ -188,7 +188,7 @@ impl Strip {
             kind,
             parent,
             main,
-            source_latency: SourceLatency::Live(0),
+            source_latency: SourceLatency::Live(0).into(),
             latency: 0,
             return_bus,
             mute: setting(node, "mute", false)?,

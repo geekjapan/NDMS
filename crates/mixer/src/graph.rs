@@ -9,7 +9,7 @@ use serde_json::Value;
 mod monitor;
 
 use crate::{
-    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain, SourceLatency,
+    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain, SourceTiming,
     automation::{Control, ParameterLane},
     manifest::{KeySpec, Kind, Manifest, SENDS, Strip},
     pan::{Pan, PanFade, PanLaw},
@@ -517,7 +517,7 @@ impl Connections {
                 let destination = &strips[target];
                 if destination.kind != Kind::Instrument {
                     targets[index].push(target);
-                } else if !matches!(destination.source_latency, SourceLatency::Frozen(_)) {
+                } else if !destination.source_latency.frozen() {
                     return Err(MixerError::InvalidSetting(format!(
                         "instrument track {target} cannot receive Main audio"
                     )));
@@ -611,7 +611,7 @@ impl Graph {
         doc: &Value,
         block: usize,
         per_insert: bool,
-        source_latency: impl FnMut(usize) -> SourceLatency,
+        source_latency: impl FnMut(usize) -> SourceTiming,
         latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let Manifest {
@@ -694,7 +694,7 @@ impl Graph {
             // capture tap, Cue, pre-fader sends and the fader. Prints already contain it.
             if let Some(max_latency) = flat_latency
                 && strip.kind != Kind::Master
-                && matches!(strip.source_latency, SourceLatency::Live(_))
+                && !strip.source_latency.frozen()
                 && strip.latency < max_latency
             {
                 let frames = (max_latency - strip.latency).min(u16::MAX as usize);
@@ -740,7 +740,7 @@ impl Graph {
             let strip = &strips[source];
             let tap = taps[source];
             if let Some(target) = strip.main
-                && !matches!(strips[target].source_latency, SourceLatency::Frozen(_))
+                && !strips[target].source_latency.frozen()
             {
                 let mut input = Input::new(tap.post);
                 input.capture_allowed = connections.routes_without_solo(&strips, source, target);

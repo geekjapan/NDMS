@@ -12,7 +12,7 @@ use crate::effects::Effects;
 use ndms_clip::{Clip, ClipError, ClipTempo};
 use ndms_media::Audio;
 use ndms_midi::MidiTimeline;
-use ndms_mixer::{Automation, Mixer, Point, SourceLatency};
+use ndms_mixer::{Automation, Mixer, Point, SourceLatency, SourceTiming};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap};
 use serde::de::DeserializeOwned;
@@ -217,8 +217,11 @@ pub(super) fn renderer(
         let track_type = setting::<i32>(track, "type", 0)?;
         if let Some((audio, latency)) = frozen.remove(&index) {
             let audio = frozen_audio(audio, sample_rate)?;
-            duration =
-                duration.max(audio.frames().len().saturating_sub(latency.unwrap_or(0)) as u64);
+            let latency = match latency {
+                Some(_) => SourceLatency::Frozen(latency).into(),
+                None => legacy_print_timing(track, sample_rate),
+            };
+            duration = duration.max(audio.frames().len().saturating_sub(latency.frames()) as u64);
             prepared.push(TrackSource::Frozen { audio, latency });
             continue;
         }
@@ -589,10 +592,10 @@ pub(super) fn renderer(
         MIX_FRAMES,
         |index| match &prepared[index] {
             TrackSource::Instrument(source) => {
-                SourceLatency::Live(source.instrument.latency_frames())
+                SourceLatency::Live(source.instrument.latency_frames()).into()
             }
-            TrackSource::Frozen { latency, .. } => SourceLatency::Frozen(*latency),
-            _ => SourceLatency::Live(0),
+            TrackSource::Frozen { latency, .. } => *latency,
+            _ => SourceLatency::Live(0).into(),
         },
         |id| effects.latency(id),
     )?;
@@ -711,6 +714,21 @@ pub(super) fn loop_window(
         start_phase: start_sample - start as f64,
         end_sample,
     }))
+}
+
+// DeviceOps::trackLatency falls back to the retained chain for pre-FRT1 prints.
+// Consult only self-contained built-ins. A print must remain playable without
+// opening any of its old plug-ins, custom programs or external state files.
+fn legacy_print_timing(track: &Value, sample_rate: f64) -> SourceTiming {
+    let frames = track["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|device| device["state"].is_null())
+        .filter_map(|device| ndms_effects::Effect::prepare(device, sample_rate, MIX_FRAMES).ok())
+        .map(|effect| effect.latency_frames())
+        .fold(0, usize::saturating_add);
+    SourceTiming::legacy_print(frames)
 }
 
 fn without_frozen_inserts(
