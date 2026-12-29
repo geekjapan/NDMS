@@ -493,12 +493,27 @@ fn from_menu(
     let (mut app, ctx, menu) = open_menu(seed, models, menu_name);
     choose(&mut app, &ctx, &menu, label);
     finish(&mut app, &ctx);
-    if let Some(notice) = app.notice.filter(|notice| notice.error) {
+    if let Some(notice) = app.notice.as_ref().filter(|notice| notice.error) {
         panic!("{}", notice.message);
     }
     assert!(!app.analysis_visible);
+    let details = frame(&mut app, &ctx, vec![]);
+    assert!(
+        details
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| {
+                n.label() == Some("Devices") && n.toggled() == Some(accesskit::Toggled::True)
+            }),
+        "the new instrument should be visible after {label}"
+    );
     let workspace = app.workspace.take().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(1));
+    assert_eq!(workspace.arrangement.selection.unwrap().clip, Some(0));
     workspace
 }
 

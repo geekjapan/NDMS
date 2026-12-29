@@ -163,6 +163,7 @@ impl Desktop {
                     workspace
                         .arrangement
                         .select_placed(std::iter::once((track, 0, id)), true);
+                    self.show_devices_detail();
                 }
                 self.status(match kind {
                     ClipAnalysis::DrumMidi(DrumMidiMode::Drums | DrumMidiMode::PlaybackDrums) => {
