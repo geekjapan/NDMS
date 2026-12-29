@@ -423,6 +423,9 @@ fn stage_edit<'js>(
     {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
     }
+    if state.listener && !edit.listener_edit() {
+        return Err(state.reject(&ctx, "listeners can only change restorable values"));
+    }
     if let Some(output) = output {
         let serde_json::Value::String(output_uid) = output else {
             return Err(state.reject(&ctx, "expected an approved MIDI output handle"));
@@ -2511,7 +2514,7 @@ fn install_bridge<'js>(
         commands.set(
             "callUserTool",
             Function::new(ctx.clone(), move |ctx, name, value, check_number| {
-                user_tools::invoke(ctx, &state, name, value, check_number)
+                user_tools::invoke(ctx, &state, tool_id, name, value, check_number)
             })?,
         )?;
     }

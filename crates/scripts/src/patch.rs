@@ -653,9 +653,6 @@ impl<'a> Graph<'a> {
                     out.push_str("}\n");
                 }
                 kind if user_tool_block(kind) => {
-                    if self.block(scope.event)?.kind != "event.run" {
-                        return Err(invalid(id, "user tools require an On run block"));
-                    }
                     let tool = self
                         .user_tool(kind)
                         .ok_or_else(|| invalid(id, "user tool is unavailable"))?;
@@ -809,20 +806,9 @@ impl<'a> Graph<'a> {
                                 Some("session settings require an On run block")
                             }
                             // These edits can be staged by the worker in an event handler.
-                            "add_midi_clip"
-                            | "add_notes"
-                            | "set_clip_controller"
-                            | "move_clip"
-                            | "trim_clip"
-                            | "rename_track"
-                            | "set_track_color"
-                            | "set_track_volume"
-                            | "set_track_pan"
-                            | "set_track_mute"
-                            | "set_track_solo"
-                            | "set_send"
-                            | "set_tempo"
-                            | "set_loop" => None,
+                            "rename_track" | "set_track_color" | "set_track_volume"
+                            | "set_track_pan" | "set_track_mute" | "set_track_solo"
+                            | "set_send" | "set_tempo" | "set_loop" => None,
                             _ if READ_OPERATIONS.iter().any(|(name, _)| *name == operation) => None,
                             _ => Some("this edit requires an On run block"),
                         };

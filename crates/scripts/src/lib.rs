@@ -562,15 +562,11 @@ impl ScriptHost {
             review.fingerprint(),
             &inspection.approval,
         )?;
-        let tool_grants = if review.kind() == BundleScriptKind::ToolPatch {
-            inspection.tool_grants.check()?;
-            inspection.tool_grants.clone()
-        } else {
-            ToolGrants::default()
-        };
+        inspection.tool_grants.check()?;
         Ok(ListenerSession {
             review: review.clone(),
-            tool_grants,
+            tool_grants: inspection.tool_grants.clone(),
+            declaration: inspection.tool.clone(),
             generation: session.stamp().generation,
             cancel: Cancellation::default(),
             preview: None,
@@ -655,7 +651,6 @@ impl ScriptHost {
         }
         let grants = ToolGrants(tools.iter().map(Arc::downgrade).collect());
         grants.check()?;
-        let callable = matches!(mode, RunMode::Run | RunMode::Published { .. });
         let code = Self::lower(review, tools)?;
         let mut run = self.prepare_run(
             session,
@@ -668,7 +663,7 @@ impl ScriptHost {
             arguments,
             mode,
         )?;
-        if callable {
+        if run.request.mode.allows_user_tools() {
             run.request.user_tools = Self::lower_tools(Some(review), tools)?;
         }
         run.tool_grants = grants;
@@ -2366,6 +2361,15 @@ fn validate_edit_access(
     let mut destructive = Vec::new();
     let mut validate_clip_edits = false;
     for (index, edit) in output.edits.iter().enumerate() {
+        if matches!(request.mode, RunMode::Event { .. })
+            && (!edit.listener_edit()
+                || output
+                    .declaration
+                    .as_ref()
+                    .is_some_and(|tool| tool.can == ToolAccess::Read))
+        {
+            return Err(denied());
+        }
         let operation = edit.destructive_operation();
         let requires_change = edit.requires_change_tool();
         let grant = provenance.next_if(|grant| grant.index == index);
