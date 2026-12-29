@@ -623,6 +623,10 @@ impl Processor for AutoGain {
         }
     }
 
+    fn supports_parameter(&self, index: u32) -> bool {
+        index < self.parameter_count() && !matches!(index, 4 | 7)
+    }
+
     fn parameter_index(&self, key: &str) -> Option<u32> {
         parameter_index(&PARAMS, key)
     }

@@ -252,10 +252,6 @@ pub trait Processor: Send + std::any::Any {
     fn parameter_count(&self) -> u32;
     fn set_parameter(&mut self, index: u32, value: f32);
 
-    /// Start a call of the engine, once its lanes are set. Nota decides here whether the call
-    /// hands notes to a device.
-    fn begin_call(&mut self) {}
-
     /// Set the held pitch classes for the next processing span on the audio thread.
     /// None means no route; Some(0) means a routed but empty key.
     fn set_midi_key_mask(&mut self, _mask: Option<u16>) {}
@@ -462,10 +458,14 @@ fn reads_state(id: &str) -> bool {
 
 /// Whether a built-in insert accepts this raw control with its saved parameters.
 pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
-    authored_builtin_kind(device).is_some_and(|kind| builtin_kind_mappable(kind, parameter))
+    authored_builtin_parameters(device).is_some_and(|(kind, params)| {
+        builtin_parameter_mappable_with(kind, parameter, |index| {
+            params.get(index).and_then(finite_parameter)
+        })
+    })
 }
 
-fn authored_builtin_kind(device: &Value) -> Option<u32> {
+fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     if !device["pluginId"].is_null()
         || device
             .get("bypassed")
@@ -480,23 +480,39 @@ fn authored_builtin_kind(device: &Value) -> Option<u32> {
     };
     (params.len() <= builtin_parameters(kind)?.len()
         && params.iter().all(|value| finite_parameter(value).is_some()))
-    .then_some(kind)
+    .then_some((kind, params))
 }
 
-/// Whether a macro, cable or lane can move this raw control of a built-in kind. Nota refuses the
-/// settings that fix the latency of a device (Device.h 107-119). Color's retired Mode and
-/// Shutter's pattern output drive no DSP.
-pub fn builtin_kind_mappable(kind: u32, parameter: usize) -> bool {
-    const FIXED: [(&str, usize); 3] = [
-        ("utility", 15),
-        ("color", 24),
-        ("shutter", rhythmic::PATTERN_OUT),
-    ];
-    builtin_is_supported(kind)
-        && builtin_id(kind).is_some_and(|id| !FIXED.contains(&(id, parameter)))
-        && builtin_parameters(kind)
-            .and_then(|parameters| parameters.get(parameter))
-            .is_some_and(|info| info.flags & ParameterInfo::CONFIG == 0)
+/// Whether the raw parameter is mappable with the provided finite authored controls.
+pub fn builtin_parameter_mappable_with(
+    kind: u32,
+    parameter: usize,
+    authored: impl FnOnce(usize) -> Option<f32>,
+) -> bool {
+    if builtin_parameters(kind)
+        .and_then(|params| params.get(parameter))
+        .is_none_or(|info| info.flags & ParameterInfo::CONFIG != 0)
+    {
+        return false;
+    }
+    match builtin_id(kind) {
+        Some("eq") => eq::supports_authored_parameter(parameter, authored),
+        Some("compressor") => parameter != 7,
+        Some("utility") => parameter != 15,
+        Some("auto-shift") => true,
+        Some("dynamic-eq") => parameter != 135,
+        Some("ceiling") => !matches!(parameter, 5 | 7),
+        Some("auto-gain") => !matches!(parameter, 4 | 7),
+        Some("shutter") => rhythmic::shutter_supports_authored_parameter(parameter, authored),
+        Some("color") => !matches!(parameter, 22 | 24 | 28 | 31),
+        Some("fusion") => !matches!(parameter, 4 | 5),
+        Some(
+            "chamber" | "reverb" | "delay" | "amp" | "auto-filter" | "vintage" | "auto-pan"
+            | "beat-repeat" | "crush" | "strata" | "eq3" | "forge" | "prism" | "lens" | "flanger"
+            | "phaser" | "chorus" | "vocoder" | "shifter",
+        ) => true,
+        _ => false,
+    }
 }
 
 fn finite_parameter(value: &Value) -> Option<f32> {
@@ -531,26 +547,13 @@ struct ParameterState {
     touched: bool,
 }
 
-/// The longest look-ahead is the slow response of Level.
-const LOOKAHEAD_SECONDS: f64 = 0.020;
-
-/// Controls that move the look-ahead of a device while it plays.
-const LOOKAHEAD: [(&str, &[usize]); 3] = [
-    ("compressor", &[7]),
-    ("ceiling", &[5, 7]),
-    ("auto-gain", &[4, 7]),
-];
-
 pub struct Effect {
-    kind: u32,
     parameters: Box<[ParameterState]>,
     id: Option<&'static str>,
     processor: Option<Box<dyn Processor>>,
     sample_rate: f64,
     observation: Option<observation::Observation>,
     actions: Option<ActionQueue>,
-    /// Latency that the graph compensates while a control moves the look-ahead of the device.
-    lookahead: Option<usize>,
 }
 
 impl std::fmt::Debug for Effect {
@@ -600,14 +603,12 @@ impl Effect {
             .ok_or_else(|| EffectError::Invalid("bypassed must be a boolean".into()))?;
         if bypassed {
             return Ok(Self {
-                kind: kind as u32,
                 id,
                 processor: None,
                 parameters: Box::default(),
                 sample_rate,
                 observation: None,
                 actions: None,
-                lookahead: None,
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
@@ -646,19 +647,13 @@ impl Effect {
                 touched: false,
             })
             .collect();
-        let lookahead = LOOKAHEAD
-            .iter()
-            .any(|&(moving, _)| moving == id)
-            .then(|| processor.latency_frames());
         Ok(Self {
             parameters,
-            kind: kind as u32,
             id: Some(id),
             processor: Some(processor),
             sample_rate,
             observation: None,
             actions: None,
-            lookahead,
         })
     }
 
@@ -729,66 +724,10 @@ impl Effect {
         self.id
     }
 
-    /// Latency for the graph to compensate. A lane, macro or cable can move the look-ahead of a
-    /// device while it plays. The compensation stays, as Nota recomputes it only for an edit
-    /// (EngineDeviceParams.cpp 116-131).
     pub fn latency_frames(&self) -> usize {
-        self.lookahead.unwrap_or_else(|| {
-            self.processor
-                .as_deref()
-                .map_or(0, Processor::latency_frames)
-        })
-    }
-
-    /// Latency at the look-ahead that the device plays with now.
-    pub fn playing_latency_frames(&self) -> usize {
         self.processor
             .as_deref()
             .map_or(0, Processor::latency_frames)
-    }
-
-    /// Whether the control moves a look-ahead. The device follows it without a restart.
-    pub fn moves_look_ahead(&self, index: u32) -> bool {
-        LOOKAHEAD
-            .iter()
-            .any(|&(id, moving)| self.id == Some(id) && moving.contains(&(index as usize)))
-    }
-
-    /// Adopt the latency that the graph of `next` compensates after an edit of a look-ahead.
-    pub fn adopt_latency_of(&mut self, next: &Self) {
-        self.lookahead = next.lookahead;
-    }
-
-    /// What [`Self::playing_latency_frames`] reports once the control holds `value`.
-    pub fn latency_frames_with(&mut self, index: u32, value: f32) -> usize {
-        let moves = self.moves_look_ahead(index);
-        let held = self
-            .parameters
-            .get(index as usize)
-            .filter(|state| moves && !state.touched)
-            .map(|state| state.value);
-        let Some(held) = held else {
-            return self.playing_latency_frames();
-        };
-        self.set_parameter(index, value);
-        let latency = self.playing_latency_frames();
-        self.set_parameter(index, held);
-        latency
-    }
-
-    /// The most that [`Self::playing_latency_frames`] can report.
-    pub fn latency_limit(&self) -> usize {
-        self.lookahead.map_or_else(
-            || self.latency_frames(),
-            |prepared| prepared.max((LOOKAHEAD_SECONDS * self.sample_rate) as usize + 2),
-        )
-    }
-
-    /// Whether playback leaves out a lane on this control
-    /// (RenderParameterAutomation.cpp 104 and 131).
-    pub fn ignores_automation(&self, index: u32) -> bool {
-        (index as usize) < self.parameters.len()
-            && !builtin_kind_mappable(self.kind, index as usize)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -859,10 +798,6 @@ impl Effect {
                     == 0
                     && info.minimum < info.maximum
                     && self.supports_parameter(*i as u32)
-                    // The graph compensates the latency of a new look-ahead after the edit.
-                    && !LOOKAHEAD
-                        .iter()
-                        .any(|&(id, moving)| self.id == Some(id) && moving.contains(i))
             })
             .map(|(i, info)| (i as u32, info.minimum..=info.maximum))
             .chain(
@@ -887,13 +822,6 @@ impl Effect {
         {
             state.touched = value.is_some();
             processor.set_parameter(index, value.unwrap_or(state.value));
-        }
-    }
-
-    /// Start a call of the engine, once its lanes are set.
-    pub fn begin_call(&mut self) {
-        if let Some(processor) = self.processor.as_deref_mut() {
-            processor.begin_call();
         }
     }
 

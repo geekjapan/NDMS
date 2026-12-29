@@ -857,9 +857,7 @@ fn audio_automation_support(
         .iter()
         .enumerate()
         .filter(|(index, parameter)| {
-            parameter.flags & hidden == 0
-                && prepared.supports_parameter(*index as u32)
-                && !prepared.ignores_automation(*index as u32)
+            parameter.flags & hidden == 0 && prepared.supports_parameter(*index as u32)
         })
         .map(|(index, _)| index)
         .collect())

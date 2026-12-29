@@ -333,48 +333,26 @@ fn fixed_native_scenarios_preserve_latency_and_reset() {
     }
 }
 
-/// Nota refuses a lane only on the oversampling of the Dynamic EQ (Device.h 107-119). The other
-/// look-aheads follow theirs, and the reported latency waits for an edit (Compressor.cpp 76-78,
-/// Ceiling.cpp 88-92, AutoGain.cpp 199-201, EngineDeviceParams.cpp 126-138).
 #[test]
-fn delay_is_audible_and_look_ahead_moves_without_a_new_latency() {
-    for (device, latency_parameter, latency, played) in [
+fn delay_is_audible_and_sound_controls_reject_latency_modulation() {
+    for (device, latency_parameter, latency) in [
         (
             json!({"builtinKind":1,"params":[-18,1,10,120,0,6,100,4]}),
             7,
             192,
-            0,
         ),
-        (dyneq(&[(0, 0.0), (70, 0.0), (135, 1.0)]), 135, 144, 144),
-        (
-            json!({"builtinKind":14,"params":[0,0,120,0,0,4]}),
-            5,
-            192,
-            0,
-        ),
-        (json!({"builtinKind":18}), 7, 961, 0),
+        (dyneq(&[(0, 0.0), (70, 0.0), (135, 1.0)]), 135, 144),
+        (json!({"builtinKind":14,"params":[0,0,120,0,0,4]}), 5, 192),
+        (json!({"builtinKind":18}), 7, 961),
     ] {
-        for moved in [false, true] {
-            let mut effect = Effect::prepare(&device, 48_000, 127).unwrap();
-            assert_eq!(
-                effect.supports_parameter(latency_parameter),
-                played != latency
-            );
-            assert_eq!(
-                effect.ignores_automation(latency_parameter),
-                played == latency
-            );
-            if moved {
-                effect.set_parameter(latency_parameter, 0.0);
-            }
-            let expected = if moved { played } else { latency };
-            assert_eq!(effect.latency_frames(), latency);
-            assert_eq!(effect.playing_latency_frames(), expected);
-            let mut audio = vec![[0.0; 2]; 1300];
-            audio[0] = [0.025, -0.025];
-            render(&mut effect, &mut audio, None, 127);
-            assert_eq!(audio.iter().position(|x| x[0].abs() > 1e-6), Some(expected));
-        }
+        let mut effect = Effect::prepare(&device, 48_000, 127).unwrap();
+        assert!(!effect.supports_parameter(latency_parameter));
+        effect.set_parameter(latency_parameter, 0.0);
+        assert_eq!(effect.latency_frames(), latency);
+        let mut audio = vec![[0.0; 2]; 1300];
+        audio[0] = [0.025, -0.025];
+        render(&mut effect, &mut audio, None, 127);
+        assert_eq!(audio.iter().position(|x| x[0].abs() > 1e-6), Some(latency));
     }
 }
 

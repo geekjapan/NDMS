@@ -277,9 +277,9 @@ fn eq_phase_and_quality_match_pinned_impulses_across_partitions() {
         assert_eq!(effect.latency_frames(), latency);
         assert_close(baseline[verify_frame], expected, 3e-6);
         assert!(!effect.supports_parameter(64));
-        // The kernel follows its bands (EqDsp.cpp 254-307). Only 64 and 65 rebuild the device.
-        assert!(!effect.supports_parameter(65));
-        assert!(effect.supports_parameter(13));
+        if mode == 2.0 {
+            assert!(!effect.supports_parameter(13));
+        }
         for size in [17, 512] {
             effect.reset();
             let mut partitioned = input.clone();

@@ -39,7 +39,6 @@ pub struct AudioRack {
     buffers: [Vec<Frame>; 3],
     dry_delay: Compensation,
     latency: usize,
-    compensated: bool,
     tail: u64,
     sample_rate: f64,
     ramp_frames: usize,
@@ -78,8 +77,6 @@ struct PreparedChain {
     pan: Level,
     active: bool,
     zone: [f32; 2],
-    /// Latency at the start and at the end of the current call.
-    call_latency: [usize; 2],
     delay: Compensation,
 }
 
@@ -112,44 +109,35 @@ enum Target {
     },
 }
 
-/// Delays a path to align it with the longest one. A new delay starts from silence, like
-/// Nota's (RackDevice.cpp 25-53).
 #[derive(Default)]
 struct Compensation {
     ring: Vec<Frame>,
-    delay: usize,
     head: usize,
     filled: usize,
 }
 
 impl Compensation {
-    fn new(longest: usize) -> Self {
+    fn new(frames: usize) -> Self {
         Self {
-            ring: vec![[0.; 2]; longest.min(MAX_COMPENSATION)],
+            ring: vec![[0.; 2]; frames.min(MAX_COMPENSATION)],
             ..Self::default()
         }
     }
 
-    fn process(&mut self, frames: &mut [Frame], delay: usize) {
-        let delay = delay.min(self.ring.len());
-        if delay != self.delay {
-            self.delay = delay;
-            self.head = 0;
-            self.filled = 0;
-        }
-        if delay == 0 {
+    fn process(&mut self, frames: &mut [Frame]) {
+        if self.ring.is_empty() {
             return;
         }
         for frame in frames {
             let stored = std::mem::replace(&mut self.ring[self.head], *frame);
-            *frame = if self.filled == delay {
+            *frame = if self.filled == self.ring.len() {
                 stored
             } else {
                 self.filled += 1;
                 [0.; 2]
             };
             self.head += 1;
-            if self.head == delay {
+            if self.head == self.ring.len() {
                 self.head = 0;
             }
         }
@@ -395,10 +383,8 @@ impl AudioRack {
         }
         let any_solo = state.chains.iter().any(|chain| chain.solo);
         let mut latency = 0usize;
-        // A lane can lengthen the look-ahead of a child while the rack plays.
-        let mut longest = 0usize;
         let mut tail = 0u64;
-        let mut tails = Vec::with_capacity(state.chains.len());
+        let mut timings = Vec::with_capacity(state.chains.len());
         let mut chains = Vec::with_capacity(state.chains.len());
         for (index, chain) in state.chains.iter().enumerate() {
             if !chain.gain.is_finite() || !chain.pan.is_finite() {
@@ -431,20 +417,15 @@ impl AudioRack {
             let chain_tail = devices.iter().fold(chain_latency as u64, |sum, dev| {
                 sum.saturating_add(dev.tail())
             });
-            let chain_longest = devices
-                .iter()
-                .fold(0usize, |sum, dev| sum.saturating_add(dev.latency_limit()));
             if mode == Mode::Series {
                 if active {
                     latency = latency.saturating_add(chain_latency);
-                    longest = longest.saturating_add(chain_longest);
                     tail = tail.saturating_add(chain_tail);
                 }
             } else {
                 latency = latency.max(chain_latency);
-                longest = longest.max(chain_longest);
             }
-            tails.push(chain_tail);
+            timings.push((chain_latency, chain_tail));
             chains.push(PreparedChain {
                 calls: vec![ChildCall::WHOLE; devices.len()],
                 devices,
@@ -453,18 +434,16 @@ impl AudioRack {
                 active,
                 // Audio Select keeps the legacy velocity-zone slots in v9+ blobs.
                 zone: chain.velocity.map(|edge| edge as f32 / 127.),
-                call_latency: [chain_latency; 2],
                 delay: Compensation::default(),
             });
         }
         if !state.pdc {
             latency = 0;
-            longest = 0;
         }
         if mode != Mode::Series {
-            for (chain, chain_tail) in chains.iter_mut().zip(tails) {
-                let delay = latency.saturating_sub(chain.call_latency[0]);
-                chain.delay = Compensation::new(if longest > latency { longest } else { delay });
+            for (chain, (chain_latency, chain_tail)) in chains.iter_mut().zip(timings) {
+                let delay = latency.saturating_sub(chain_latency);
+                chain.delay = Compensation::new(delay);
                 if chain.active {
                     tail = tail.max(chain_tail.saturating_add(delay.min(MAX_COMPENSATION) as u64));
                 }
@@ -507,9 +486,8 @@ impl AudioRack {
             mappings: bindings,
             macros: std::array::from_fn(|index| Level::new(state.macro_values[index])),
             buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
-            dry_delay: Compensation::new(longest),
+            dry_delay: Compensation::new(latency),
             latency,
-            compensated: state.pdc,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
             readback: None,
             ramp_frames: 0,
@@ -614,17 +592,11 @@ impl AudioRack {
                     chain,
                     slot,
                     parameter,
-                } => {
-                    let chain = &mut self.chains[chain];
-                    let device = &mut chain.devices[slot];
-                    let previous = device.playing_latency();
-                    device.write_macro(parameter, write, mapping.value(heard));
-                    // The macro moves the control before the call.
-                    let latency = device.playing_latency();
-                    if latency != previous {
-                        chain.call_latency = chain.call_latency.map(|sum| sum - previous + latency);
-                    }
-                }
+                } => self.chains[chain].devices[slot].write_macro(
+                    parameter,
+                    write,
+                    mapping.value(heard),
+                ),
             }
         }
     }
@@ -641,15 +613,6 @@ impl AudioRack {
             .get(chain)
             .and_then(|chain| chain.devices.get(slot))
             .is_some_and(|device| device.supports_parameter(parameter))
-    }
-
-    pub fn ignores_chain_automation(&self, chain: usize, slot: usize, parameter: u32) -> bool {
-        matches!(
-            self.chains
-                .get(chain)
-                .and_then(|chain| chain.devices.get(slot)),
-            Some(AudioChild::Effect(effect)) if effect.ignores_automation(parameter)
-        )
     }
 
     pub fn set_chain_parameter(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
@@ -703,18 +666,6 @@ impl AudioRack {
         }
     }
 
-    /// Start a call of the engine, once its lanes are set.
-    pub fn begin_call(&mut self) {
-        for chain in &mut self.chains {
-            chain.call_latency = [chain.playing_latency(); 2];
-            for device in &mut chain.devices {
-                if let AudioChild::Effect(effect) = device {
-                    effect.begin_call();
-                }
-            }
-        }
-    }
-
     /// Set the signature's numerator for the next processing span.
     pub fn set_bar_numerator(&mut self, numerator: u32) {
         for device in self.chains.iter_mut().flat_map(|chain| &mut chain.devices) {
@@ -755,32 +706,6 @@ impl AudioRack {
         }
     }
 
-    /// Nota aligns the paths by the look-aheads at the start of a call, but takes the latency
-    /// of a chain after its devices have played the call (RackDevice.cpp 60-79, 221 and 266).
-    fn call_latency(&self) -> usize {
-        let latencies = self
-            .chains
-            .iter()
-            .filter(|chain| self.mode != Mode::Series || chain.active)
-            .map(|chain| chain.call_latency[0]);
-        match self.mode {
-            _ if !self.compensated => 0,
-            Mode::Series => latencies.fold(0, usize::saturating_add),
-            _ => latencies.max().unwrap_or(0),
-        }
-    }
-
-    /// Tell the rack the value that a lane leaves on a control at the end of this call.
-    pub fn end_call_with(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
-        if let Some(chain) = self.chains.get_mut(chain)
-            && let Some(AudioChild::Effect(effect)) = chain.devices.get_mut(slot)
-        {
-            let latency = effect.latency_frames_with(parameter, value);
-            chain.call_latency[1] =
-                chain.call_latency[1] - effect.playing_latency_frames() + latency;
-        }
-    }
-
     fn process_chunk<'a>(
         &mut self,
         frames: &mut [Frame],
@@ -789,7 +714,12 @@ impl AudioRack {
         sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
     ) {
         let count = frames.len();
-        let input = &mut self.buffers[0][..count];
+        let [input, sum, scratch] = &mut self.buffers;
+        let (input, sum, scratch) = (
+            &mut input[..count],
+            &mut sum[..count],
+            &mut scratch[..count],
+        );
         input.copy_from_slice(frames);
         let selector = if self.mode == Mode::Select && self.selector_follow {
             level_selector(input)
@@ -799,13 +729,6 @@ impl AudioRack {
         if let Some(readback) = &self.readback {
             readback.select(selector);
         }
-        let latency = self.call_latency();
-        let [input, sum, scratch] = &mut self.buffers;
-        let (input, sum, scratch) = (
-            &mut input[..count],
-            &mut sum[..count],
-            &mut scratch[..count],
-        );
         if self.mode == Mode::Series {
             sum.copy_from_slice(input);
             for (index, chain) in self.chains.iter_mut().enumerate() {
@@ -839,9 +762,7 @@ impl AudioRack {
                 }
                 scratch.copy_from_slice(input);
                 chain.render(index, scratch, (ctx, self.sample_rate), offset, sidechain);
-                chain
-                    .delay
-                    .process(scratch, latency.saturating_sub(chain.call_latency[1]));
+                chain.delay.process(scratch);
                 let (gain, pan) = (chain.gain.get(), chain.pan.get());
                 let left = gain * (1. - pan.max(0.));
                 let right = gain * (1. + pan.min(0.));
@@ -860,7 +781,7 @@ impl AudioRack {
                 }
             }
         }
-        self.dry_delay.process(input, latency);
+        self.dry_delay.process(input);
         let (wet, volume) = (self.wet.get(), self.volume.get());
         let dry = 1. - wet;
         for ((out, input), sum) in frames.iter_mut().zip(input).zip(sum) {
@@ -872,14 +793,6 @@ impl AudioRack {
 }
 
 impl PreparedChain {
-    /// The latency of the chain at the look-aheads that its devices play with now.
-    fn playing_latency(&self) -> usize {
-        self.devices
-            .iter()
-            .map(AudioChild::playing_latency)
-            .fold(0, usize::saturating_add)
-    }
-
     fn render<'a>(
         &mut self,
         chain: usize,
@@ -1036,20 +949,6 @@ impl AudioChild {
         match self {
             Self::Hosted(host) => host.telemetry(),
             _ => HostedTelemetry::default(),
-        }
-    }
-
-    fn playing_latency(&self) -> usize {
-        match self {
-            Self::Effect(effect) => effect.playing_latency_frames(),
-            _ => self.latency(),
-        }
-    }
-
-    fn latency_limit(&self) -> usize {
-        match self {
-            Self::Effect(effect) => effect.latency_limit(),
-            _ => self.latency(),
         }
     }
 

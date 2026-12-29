@@ -208,7 +208,9 @@ impl Address {
             0 => usize::try_from(self.slot)
                 .ok()
                 .and_then(|slot| chain.effects.get(slot))
-                .is_some_and(|child| audio_param(child.kind, param)),
+                .is_some_and(|child| {
+                    audio_param(child.kind, param, |i| child.params.get(i).copied())
+                }),
             1 => self.slot == -1 && child_instrument_param(&chain.instrument, param),
             2 => usize::try_from(i64::from(MIDI_SLOT_BASE) - i64::from(self.slot))
                 .ok()
@@ -241,7 +243,11 @@ impl Address {
         match self.kind {
             0 => row["devices"]
                 .get(self.device as usize)
-                .is_some_and(|device| audio_param(signed(&device["builtinKind"], 0), param)),
+                .is_some_and(|device| {
+                    audio_param(signed(&device["builtinKind"], 0), param, |i| {
+                        device["params"][i].as_f64().map(|v| v as f32)
+                    })
+                }),
             1 if matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4)) => {
                 self.device == -1
                     && crate::rack::read_rack(engine, self.track, -1)
@@ -267,7 +273,7 @@ impl Address {
     }
 }
 
-fn audio_param(kind: i32, param: usize) -> bool {
+fn audio_param(kind: i32, param: usize, authored: impl FnOnce(usize) -> Option<f32>) -> bool {
     let Ok(kind) = u32::try_from(kind) else {
         return false;
     };
@@ -277,7 +283,7 @@ fn audio_param(kind: i32, param: usize) -> bool {
     if ndms_effects::builtin_id(kind) == Some("shutter") {
         return CvOutput::from_parameter(kind, param).is_some()
             || (info.flags & ndms_effects::ParameterInfo::EDITOR_VIEW == 0
-                && ndms_effects::builtin_kind_mappable(kind, param));
+                && ndms_effects::builtin_parameter_mappable_with(kind, param, authored));
     }
     !builtin_param_is_configuration(kind, param, info)
 }
