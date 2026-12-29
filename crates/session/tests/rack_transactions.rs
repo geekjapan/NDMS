@@ -358,7 +358,10 @@ fn drum_mapping_inherits_the_previewed_curve_through_history_and_save() {
     );
     let preview = session.preview(session.stamp(), &edits).unwrap();
     let after = preview.rack_state(rack).unwrap();
-    assert_eq!(after.mappings[1].curve, RackMappingCurve::Logarithmic as i32);
+    assert_eq!(
+        after.mappings[1].curve,
+        RackMappingCurve::Logarithmic as i32
+    );
     assert_eq!(after.chains[0].pan, 0.25);
     assert_eq!(session.rack_state(rack).unwrap(), before);
     session.commit_preview(preview).unwrap();
