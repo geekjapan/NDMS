@@ -1860,7 +1860,20 @@ impl DeviceEditor {
                             commands,
                             live.map_or(&[][..], |(scope, _, _)| scope),
                         ),
-                        Some(18) => twin::show(ui, card, chain, &params, commands, live),
+                        Some(18) => twin::show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            twin::Live {
+                                scope: observed,
+                                reader: self
+                                    .device_meters
+                                    .as_ref()
+                                    .and_then(|m| m.instrument_reader(chain.session, chain.track)),
+                            },
+                        ),
                         _ => {}
                     }
                     if !matches!(

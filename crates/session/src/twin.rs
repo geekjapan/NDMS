@@ -142,6 +142,7 @@ impl From<native::TwinPattern> for TwinPattern {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TwinSequenceEdit {
+    Record(Vec<(u8, Vec<u8>, u8)>),
     Length(u8),
     Rest(u8),
     AddNote { step: u8, pitch: u8 },
@@ -152,6 +153,27 @@ pub enum TwinSequenceEdit {
 
 impl TwinSequenceEdit {
     fn apply(&self, program: &mut TwinProgram, pattern: u8) -> Result<(), SessionError> {
+        if let Self::Record(rows) = self {
+            if rows.is_empty()
+                || rows.len() > 128
+                || rows.iter().any(|(_, notes, _)| {
+                    notes.is_empty()
+                        || notes
+                            .iter()
+                            .enumerate()
+                            .any(|(i, n)| notes[..i].contains(n))
+                })
+            {
+                return Err(SessionError::InvalidEdit("invalid Twin chord"));
+            }
+            program.record_pattern_steps(
+                usize::from(pattern),
+                rows.iter()
+                    .map(|(step, notes, velocity)| (usize::from(*step), notes.clone(), *velocity))
+                    .collect(),
+            )?;
+            return Ok(());
+        }
         // TwinSeq actions encode note and step in the low and high bytes.
         let note = |step: u8, pitch: u8| i32::from(step) << 8 | i32::from(pitch);
         let (action, arg, value) = match *self {

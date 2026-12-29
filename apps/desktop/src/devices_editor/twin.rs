@@ -11,8 +11,106 @@ use ndms_session::{
 use super::{Card, Chain, parameters::Parameter};
 use crate::{mixer, theme};
 
+mod record;
+mod sequencer;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Live<'a> {
+    pub scope: &'a [f32],
+    pub reader: Option<(usize, &'a ndms_engine::InstrumentReadback)>,
+}
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tab {
+    #[default]
+    Pad,
+    Matrix,
+    Seq,
+}
+
+struct Controls<'a> {
+    card: Card<'a>,
+    chain: Chain<'a>,
+    params: &'a [Parameter],
+    commands: &'a mut Vec<Command>,
+}
+
+impl Controls<'_> {
+    fn parameter(&self, id: &str) -> (usize, f64) {
+        let index =
+            ndms_instruments::twin_authoring::twin_parameter_index(id).expect("Twin control");
+        (index, self.params[index].value())
+    }
+
+    fn set(&mut self, index: usize, value: f64) {
+        self.commands.push(Command::SetDeviceParameter {
+            device: self.card.id,
+            index,
+            value,
+        });
+    }
+
+    fn edit(&mut self, edit: TwinEdit) {
+        self.commands.push(Command::EditTwin {
+            track: self.chain.track,
+            edit,
+        });
+    }
+
+    fn number(&mut self, ui: &mut Ui, id: &str, label: &str) {
+        let (index, value) = self.parameter(id);
+        if ui.available_size_before_wrap().x < 144. {
+            ui.end_row();
+        }
+        ui.push_id(index, |ui| {
+            ui.label(label);
+            let (new, response, touch) =
+                mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label);
+            super::parameters::record_touch(ui, self.card, self.chain, index, touch);
+            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+            if let Some(new) = new {
+                self.set(index, new);
+            }
+        });
+    }
+
+    fn toggle(&mut self, ui: &mut Ui, id: &str, label: &str) {
+        let (index, value) = self.parameter(id);
+        let mut checked = value >= 0.5;
+        let response = ui.checkbox(&mut checked, label);
+        super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+        if response.changed() {
+            self.set(index, f64::from(checked));
+        }
+    }
+
+    fn choice(&mut self, ui: &mut Ui, id: &str, labels: &[&str]) -> usize {
+        let (index, value) = self.parameter(id);
+        let scale = (labels.len() - 1) as f64;
+        let selected = (value * scale).round() as usize;
+        let mut next = selected;
+        if ui.available_size_before_wrap().x < 96. {
+            ui.end_row();
+        }
+        let response = ComboBox::from_id_salt(id)
+            .width(88.)
+            .truncate()
+            .selected_text(labels[selected])
+            .show_ui(ui, |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    ui.selectable_value(&mut next, i, *label);
+                }
+            })
+            .response;
+        super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+        if next != selected {
+            self.set(index, next as f64 / scale);
+        }
+        selected
+    }
+}
 
 const KIND: i32 = 18;
 const SLOTS: usize = 64;
@@ -26,7 +124,7 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    _live: Option<(&[f32], f64, &[f32])>,
+    live: Live<'_>,
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -34,6 +132,9 @@ pub(super) fn show(
     else {
         return;
     };
+    if params.len() != registration.parameters.len() {
+        return;
+    }
     let parameter = |id: &str| {
         let index = registration.parameters.iter().position(|p| p.id == id)?;
         let value = params.get(index)?.value();
@@ -58,9 +159,9 @@ pub(super) fn show(
 
     ui.push_id(("twin", card.id, stamp.generation), |ui| {
         let key = ui.id();
-        let mut matrix = ui
-            .data(|data| data.get_temp(key.with("matrix")))
-            .unwrap_or(false);
+        let mut tab: Tab = ui
+            .data(|data| data.get_temp(key.with("tab")))
+            .unwrap_or_default();
         let mut side = ui
             .data(|data| data.get_temp(key.with("side")))
             .unwrap_or(TwinSide::A);
@@ -87,8 +188,9 @@ pub(super) fn show(
                 }
             }
             if !compact {
-                ui.selectable_value(&mut matrix, false, "Pad");
-                ui.selectable_value(&mut matrix, true, "Matrix");
+                ui.selectable_value(&mut tab, Tab::Pad, "Pad");
+                ui.selectable_value(&mut tab, Tab::Matrix, "Matrix");
+                ui.selectable_value(&mut tab, Tab::Seq, "Seq");
             }
             if mode >= 0.25 {
                 ui.selectable_value(&mut part, TwinPart::Lower, "Lower");
@@ -100,27 +202,19 @@ pub(super) fn show(
                 .on_hover_text("Edit side B");
         });
         ui.data_mut(|data| {
-            data.insert_temp(key.with("matrix"), matrix);
+            data.insert_temp(key.with("tab"), tab);
             data.insert_temp(key.with("side"), side);
             data.insert_temp(key.with("part"), part);
         });
 
         let prefix = if part == TwinPart::Lower { "lo" } else { "up" };
-        let mut number = |ui: &mut Ui, id: &str, label: &str| {
-            if let Some((index, original)) = parameter(id) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(label);
-                    let (changed, response, touch) =
-                        mixer::number_response_with_touch(ui, original, 0.0..=1.0, 0.004, 3, label);
-                    super::parameters::record_touch(ui, card, chain, index, touch);
-                    super::parameters::instrument_control(ui, &response, card, chain, index);
-                    if let Some(value) = changed {
-                        commands.push(edit_parameter(index, value));
-                    }
-                });
-            }
+        let mut controls = Controls {
+            card,
+            chain,
+            params,
+            commands,
         };
-        number(ui, &format!("{prefix}.morph"), "Morph");
+        ui.horizontal_wrapped(|ui| controls.number(ui, &format!("{prefix}.morph"), "Morph"));
         if compact {
             let bank = if side == TwinSide::A { "a" } else { "b" };
             ui.horizontal_wrapped(|ui| {
@@ -130,11 +224,15 @@ pub(super) fn show(
                     ("aenva", "Attack"),
                     ("aenvr", "Release"),
                 ] {
-                    number(ui, &format!("{prefix}.{bank}.{id}"), title);
+                    controls.number(ui, &format!("{prefix}.{bank}.{id}"), title);
                 }
             });
         }
-        if matrix && !compact {
+        if tab == Tab::Seq && !compact {
+            ui.push_id((side as u8, part as u8, (mode * 2.).round() as u8), |ui| {
+                sequencer::show(ui, &mut controls, live)
+            });
+        } else if tab == Tab::Matrix && !compact {
             match chain.session.twin_routes(chain.track, part) {
                 Ok(routes) => show_matrix(ui, stamp, side, part, &routes, |edit| {
                     commands.push(Command::EditTwin {

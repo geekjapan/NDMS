@@ -28,6 +28,17 @@ fn frame(
     time: f64,
     events: Vec<Event>,
 ) -> (Vec<ClippedShape>, Vec<Command>) {
+    live_frame(ctx, session, width, time, events, Live::default())
+}
+
+fn live_frame(
+    ctx: &Context,
+    session: &ProjectSession,
+    width: f32,
+    time: f64,
+    events: Vec<Event>,
+    live: Live<'_>,
+) -> (Vec<ClippedShape>, Vec<Command>) {
     let track = session.track_id(0).unwrap();
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     let node = &tracks[0];
@@ -78,10 +89,10 @@ fn frame(
             commands.clear();
             CentralPanel::default().show(ctx, |ui| {
                 let right = ui.max_rect().right();
-                show(ui, card, chain, &params, &mut commands, None);
+                show(ui, card, chain, &params, &mut commands, live);
                 assert!(
                     ui.min_rect().right() <= right + 1.0,
-                    "{} exceeds {right} at {width}",
+                    "{} exceeds {right} at {width} time={time}",
                     ui.min_rect().right()
                 );
             });
@@ -722,4 +733,192 @@ fn show_automation_on_compact_release_selects_the_displayed_side() {
     assert!(
         matches!(take(&ctx),Some((stamp,Request::Show(Some(t),ndms_session::AutomationTarget::Device{device:id,param}))) if stamp == s.stamp() && t == track && id == device && param == release)
     );
+}
+
+struct Panel {
+    session: ProjectSession,
+    ctx: Context,
+    width: f32,
+    time: f64,
+}
+
+impl Panel {
+    fn new(width: f32) -> Self {
+        Self {
+            session: project(),
+            ctx: editor_tests::test_context(),
+            width,
+            time: 0.,
+        }
+    }
+    fn draw(&mut self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
+        self.time += 0.3;
+        frame(&self.ctx, &self.session, self.width, self.time, events)
+    }
+    fn pos(&mut self, text: &str) -> Pos2 {
+        editor_tests::text_position(&self.draw(vec![]).0, text)
+    }
+    #[track_caller]
+    fn press(&mut self, text: &str) -> Vec<Command> {
+        let pos = self.pos(text);
+        self.draw(vec![Event::PointerMoved(pos)]);
+        let press = self.draw(vec![pointer(pos, true)]).1;
+        assert!(press.is_empty(), "{text}: {press:?}");
+        self.draw(vec![pointer(pos, false)]).1
+    }
+    #[track_caller]
+    fn edit(&mut self, text: &str) {
+        let commands = self.press(text);
+        assert_eq!(commands.len(), 1, "{text}: {commands:?}");
+        self.session.apply(self.session.stamp(), &commands).unwrap();
+    }
+    fn pattern(&self, pattern: u8) -> ndms_session::twin::TwinPattern {
+        self.session
+            .twin_pattern(self.session.track_id(0).unwrap(), pattern)
+            .unwrap()
+    }
+    fn undo(&mut self) {
+        self.session.undo(self.session.stamp()).unwrap();
+    }
+    fn redo(&mut self) {
+        self.session.redo(self.session.stamp()).unwrap();
+    }
+}
+
+#[test]
+fn seq_panel_pages_and_edits_the_last_step_with_one_undo_per_gesture() {
+    let mut panel = Panel::new(230.);
+    assert!(panel.press("Seq").is_empty());
+    panel.edit("On");
+    assert!(panel.pattern(0).sequencer_on);
+    panel.press("Pattern 1");
+    panel.edit("Pattern 8");
+    panel.press("16 steps");
+    panel.edit("64 steps");
+    panel.press("49–64");
+    panel.width = 680.;
+    let target = panel.pos("64");
+    assert!(panel.draw(click(target)).1.is_empty());
+    panel.edit("Add C4");
+    assert_eq!(panel.pattern(7).steps[63].notes, [60]);
+    assert!(panel.pattern(0).steps.iter().all(|s| s.notes.is_empty()));
+    let cell = panel.pos("C4");
+    let start = cell + egui::vec2(0., 10.);
+    let end = cell + egui::vec2(0., 45.);
+    assert!(
+        panel
+            .draw(vec![Event::PointerMoved(start), pointer(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(panel.draw(vec![Event::PointerMoved(end)]).1.is_empty());
+    let changes = panel.draw(vec![pointer(end, false)]).1;
+    assert_eq!(changes.len(), 1);
+    panel
+        .session
+        .apply(panel.session.stamp(), &changes)
+        .unwrap();
+    let edited = panel.pattern(7).steps[63].velocity;
+    assert!((38..=50).contains(&edited), "{edited}");
+    panel.undo();
+    assert_eq!(panel.pattern(7).steps[63].velocity, 100);
+    panel.redo();
+    assert_eq!(panel.pattern(7).steps[63].velocity, edited);
+    panel.edit("Tie");
+    assert_eq!(panel.pattern(7).steps[63].gate, 101);
+    panel.edit("Rest");
+    assert!(panel.pattern(7).steps[63].notes.is_empty());
+    panel.undo();
+    panel.edit("C4 ×");
+    assert!(panel.pattern(7).steps[63].notes.is_empty());
+    panel.press("Sequence");
+    panel.edit("Arp");
+    assert!(panel.pattern(7).arpeggiator);
+    panel.pos("Octaves");
+}
+
+#[test]
+fn step_record_uses_live_chords_until_last_release_and_disarms_off_tab() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent, Renderer};
+    let mut session = project();
+    let ctx = editor_tests::test_context();
+    let mut renderer = Renderer::prepare(session.document(), 48000).unwrap();
+    let observation = renderer.observe_instruments().unwrap().unwrap();
+    let mut time = 0.;
+    let mut draw = |session: &ProjectSession, events| {
+        time += 0.3;
+        live_frame(
+            &ctx,
+            session,
+            540.,
+            time,
+            events,
+            Live {
+                scope: &[],
+                reader: Some((0, &observation)),
+            },
+        )
+    };
+    let seq = editor_tests::text_position(&draw(&session, vec![]).0, "Seq");
+    draw(&session, click(seq));
+    let record = editor_tests::text_position(&draw(&session, vec![]).0, "Record");
+    draw(&session, click(record));
+    let mut send = |keys: &[(u8, u8)]| {
+        let events = keys
+            .iter()
+            .map(|&(pitch, v)| {
+                LiveMidiEvent::new(MidiWireEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind: if v > 0 {
+                        LiveMidiKind::NoteOn {
+                            pitch,
+                            velocity: f32::from(v) / 127.,
+                            note_id: u64::from(pitch),
+                        }
+                    } else {
+                        LiveMidiKind::NoteOff {
+                            pitch,
+                            velocity: 0,
+                            note_id: u64::from(pitch),
+                        }
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        renderer.queue_live_midi(&events).unwrap();
+        renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+        renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+    };
+    send(&[(22, 50), (23, 112), (22, 0)]);
+    assert!(draw(&session, vec![]).1.is_empty());
+    send(&[(23, 0), (0, 71), (0, 0)]);
+    let changes = draw(&session, vec![]).1;
+    assert_eq!(changes.len(), 1);
+    session.apply(session.stamp(), &changes).unwrap();
+    let track = session.track_id(0).unwrap();
+    let recorded = session.twin_pattern(track, 0).unwrap();
+    assert_eq!(recorded.steps[0].notes, [22, 23]);
+    assert_eq!(recorded.steps[0].velocity, 112);
+    assert_eq!(recorded.steps[1].notes, [0]);
+    assert_eq!(recorded.steps[1].velocity, 71);
+    let active = draw(&session, vec![]).0;
+    editor_tests::text_position(&active, "Rec 3");
+    draw(&session, click(editor_tests::text_position(&active, "Pad")));
+    send(&[(1, 43), (1, 0)]);
+    assert!(draw(&session, vec![]).1.is_empty());
+    assert!(draw(&session, click(seq)).1.is_empty());
+    let off = draw(&session, vec![]);
+    assert!(off.1.is_empty());
+    assert!(editor_tests::find_text_position(&off.0, "Rec 3").is_none());
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session.twin_pattern(track, 0).unwrap().steps[0]
+            .notes
+            .is_empty()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.twin_pattern(track, 0).unwrap(), recorded);
 }
