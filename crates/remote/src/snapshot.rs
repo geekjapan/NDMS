@@ -398,7 +398,7 @@ fn text(value: &Value, fallback: &str) -> String {
         .collect()
 }
 
-fn short_name(name: &str) -> &str {
+pub(crate) fn short_name(name: &str) -> &str {
     if let Some((owner, _)) = name.split_once(['\'', '’'])
         && !owner.is_empty()
     {
@@ -595,14 +595,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
     } else {
         extras.push(json!({"t":"ses","n":core.catalog.scenes,"tr":slots,"q":[],"sel":null}));
     }
-    let players = core
-        .connections
-        .iter()
-        .filter_map(|(&id, peer)| {
-            let device = core.pairing.device(peer.device.as_deref()?)?;
-            Some((id, peer.selection.track?, short_name(&device.name)))
-        })
-        .collect::<Vec<_>>();
+    let players = core.players();
     if core.connections.values().any(|peer| {
         peer.selection.screen == "CC"
             && peer
@@ -636,8 +629,8 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             "access":if device.access == Access::Control { "control" } else { "play" }});
         // Each phone sees the other players, including those on its own track.
         let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        for &(id, track, name) in &players {
-            if id != connection {
+        for (id, track, name) in &players {
+            if *id != connection {
                 who.entry(json!(track).to_string()).or_default().push(name);
             }
         }

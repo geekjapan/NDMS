@@ -29,7 +29,7 @@ use ndms_transport::{TempoMap, Transport};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-pub use articulations::ArticulationSelection;
+pub use articulations::{ArticulationPalette, ArticulationSelection};
 pub use controls::{
     ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
     DisplayReadback, PhoneControls, PhoneMove, TrackControls,
@@ -77,6 +77,8 @@ pub enum HostAction {
     },
     Play,
     Stop,
+    /// A phone took back the last edit. The session has already changed.
+    Undone,
     Seek {
         beat: f64,
     },
@@ -219,6 +221,7 @@ struct Core {
     input_clock: Option<fn() -> u64>,
     pairing: Pairing,
     connections: BTreeMap<u64, Peer>,
+    heard: Option<Instant>,
     next_connection: u64,
     queue: VecDeque<Queued>,
     suspended: bool,
@@ -337,6 +340,7 @@ impl RemoteHub {
                 input_clock: None,
                 pairing: Pairing::new(CODE_TTL),
                 connections: BTreeMap::new(),
+                heard: None,
                 next_connection: 1,
                 queue: VecDeque::new(),
                 suspended: false,
@@ -401,6 +405,15 @@ impl RemoteHub {
                 "Stop Remote before changing network access.",
             ));
         }
+        self.open_listener(policy, port, approved)
+    }
+
+    fn open_listener(
+        &mut self,
+        policy: ListenerPolicy,
+        port: u16,
+        approved: Option<ApprovedBinding>,
+    ) -> io::Result<SocketAddr> {
         if self.is_stopping() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -419,6 +432,10 @@ impl RemoteHub {
             self.name.clone(),
             approved,
         )?;
+        if let Some(old) = self.server.take() {
+            core.close_listener(old.private);
+            self.stopping = Some(old.request_stop());
+        }
         if private {
             core.pairing.clear_grants();
             core.queue.clear();
@@ -431,9 +448,54 @@ impl RemoteHub {
         Ok(addr)
     }
 
+    /// Move a running listener to `port` on loopback. The new port opens before the old one
+    /// closes, so a port that is taken changes nothing. Phones on the old address are
+    /// disconnected as `stop` does, and its pairing code ends.
+    pub fn move_to(&mut self, port: u16) -> io::Result<SocketAddr> {
+        self.move_listening(ListenerPolicy::Loopback, port, None)
+    }
+
+    /// As `move_to`, for a private address. The caller obtains the same approval as for
+    /// `start_private_with_binding`.
+    pub fn move_to_private_with_binding(
+        &mut self,
+        network: PrivateNetwork,
+        port: u16,
+        approved: ApprovedBinding,
+    ) -> io::Result<SocketAddr> {
+        self.move_listening(ListenerPolicy::Private(network), port, Some(approved))
+    }
+
+    fn move_listening(
+        &mut self,
+        policy: ListenerPolicy,
+        port: u16,
+        approved: Option<ApprovedBinding>,
+    ) -> io::Result<SocketAddr> {
+        let Some(old) = &self.server else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
+        let current = old.address;
+        if IpAddr::V4(policy.bind_address()?) == current.ip() && port == current.port() {
+            if !policy.is_private() {
+                return Ok(current);
+            }
+            // The approved clients may differ, and one address cannot be open twice.
+            self.stop();
+            return self.start_listening(policy, port, approved);
+        }
+        let address = self.open_listener(policy, port, approved)?;
+        self.join_stopped();
+        Ok(address)
+    }
+
     /// Mark every connected peer for release. Call `tick` to deliver note-offs to the host.
     pub fn stop(&mut self) {
         self.stop_in_background();
+        self.join_stopped();
+    }
+
+    fn join_stopped(&mut self) {
         if let Some(thread) = self.stopping.take() {
             let _ = thread.join();
         }
@@ -520,6 +582,22 @@ impl RemoteHub {
                 })
             })
             .collect()
+    }
+
+    /// Who plays each track from a phone, by the short names phones see, in connection order.
+    pub fn players(&self) -> BTreeMap<TrackId, Vec<String>> {
+        let mut players = BTreeMap::<_, Vec<_>>::new();
+        for (_, track, name) in lock(&self.core).players() {
+            players.entry(track).or_default().push(name);
+        }
+        players
+    }
+
+    /// Whether a paired phone sent a command in this last short while.
+    pub fn heard_within(&self, time: Duration) -> bool {
+        lock(&self.core)
+            .heard
+            .is_some_and(|heard| heard.elapsed() < time)
     }
 
     pub fn has_active_clients(&self) -> bool {
@@ -734,6 +812,11 @@ impl RemoteHub {
         if core.generation <= stamp.generation {
             core.track_colors = Some((stamp, colors));
         }
+    }
+
+    /// Colours for articulations that have none of their own, from the host's current theme.
+    pub fn set_articulation_palette(&self, palette: ArticulationPalette) {
+        lock(&self.core).articulations.set_palette(palette);
     }
 
     pub fn has_scenes_clients(&self) -> bool {
@@ -1018,6 +1101,19 @@ impl Peer {
 }
 
 impl Core {
+    /// Connection, track and short name of each paired phone that is still connected.
+    fn players(&self) -> Vec<(u64, TrackId, String)> {
+        self.connections
+            .iter()
+            .filter(|(_, peer)| !peer.is_closed())
+            .filter_map(|(&id, peer)| {
+                let device = self.pairing.device(peer.device.as_deref()?)?;
+                let name = snapshot::short_name(&device.name).to_owned();
+                Some((id, peer.selection.track?, name))
+            })
+            .collect()
+    }
+
     fn close_listener(&mut self, private: bool) {
         for peer in self.connections.values_mut() {
             peer.close("bye");
@@ -1082,6 +1178,7 @@ impl Core {
                 }
             }
             Packet::Command if peer.device.is_some() => {
+                self.heard = Some(now);
                 if let Ok(request) = serde_json::from_str::<Request>(input) {
                     if matches!(request.action, Action::Bye) {
                         return false;
@@ -1356,8 +1453,14 @@ impl Core {
                         if !self.capabilities.supports(&action) {
                             peer.send(json!({"t":"toast","msg":"The host does not support this operation."}));
                         } else if !action.needs_control() || device.access == Access::Control {
+                            let undo = matches!(action, Action::Undo);
+                            let before = session.stamp();
                             let action = self.apply(action, &device, &mut peer, session, transport);
-                            if let Some(action) = action {
+                            let undone = undo && session.stamp() != before;
+                            for action in action
+                                .into_iter()
+                                .chain(undone.then_some(HostAction::Undone))
+                            {
                                 events.push(RemoteEvent {
                                     host_time: queued.host_time,
                                     connection,

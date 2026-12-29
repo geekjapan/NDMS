@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -191,6 +192,46 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
     assert!(!session.can_undo());
     hub.stop();
     assert!(hub.address().is_none());
+}
+
+/// F0772, Nota RemoteHub.PlayersOf: the names a track header shows while phones play it.
+#[test]
+fn f0772_the_host_can_name_who_plays_each_track() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    assert!(hub.players().is_empty());
+
+    let mut waiting = Socket::open(addr);
+    waiting.send(json!({"t":"pair","v":1,"code":"0000","name":"Stranger"}));
+    waiting.until(|packet| packet["t"] == "denied");
+    assert!(hub.players().is_empty(), "an unpaired phone plays nothing");
+
+    let mut phones = Vec::new();
+    for name in ["Aki's iPhone", "Workshop tablet", "Sol"] {
+        let code = hub.pairing_code().unwrap();
+        let mut phone = Socket::open(addr);
+        phone.send(json!({"t":"pair","v":1,"code":code.as_str(),"name":name}));
+        phone.until(|packet| packet["t"] == "welcome");
+        phones.push(phone);
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    assert_eq!(
+        hub.players(),
+        BTreeMap::from([(
+            track,
+            ["Aki", "Workshop", "Sol"].map(str::to_owned).to_vec()
+        )])
+    );
+
+    phones[1].close();
+    await_client_count(&hub, 2);
+    assert_eq!(hub.players()[&track], ["Aki", "Sol"]);
+    hub.stop();
+    assert!(hub.players().is_empty());
 }
 
 #[test]
@@ -640,6 +681,75 @@ fn explicit_loopback_port_can_be_reused_and_private_cannot_replace_a_live_listen
     hub.stop();
     assert_eq!(hub.start(address.port()).unwrap(), address);
     assert!(http(address, "/").starts_with("HTTP/1.1 200"));
+}
+
+/// Nota RemoteService.ApplyAsync restarts a running listener on the new port. NDMS opens the new
+/// one first, so a port that is taken leaves the phones where they are.
+#[test]
+fn f2135_a_move_opens_the_new_port_before_it_closes_the_old_one() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let old = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(old);
+    let token = phone.pair(&hub)["token"].clone();
+    hub.tick(&mut session, &mut transport, |_| {});
+    phone.send(json!({"t":"on","p":60}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = hub.move_to(taken.local_addr().unwrap().port()).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse);
+    assert_eq!(hub.address(), Some(old));
+    assert_eq!(hub.move_to(old.port()).unwrap(), old);
+    phone.received();
+    let mut events = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| {
+        events.push(event.action)
+    });
+    assert!(events.is_empty(), "the note keeps sounding: {events:?}");
+
+    assert!(hub.pairing_code().is_ok());
+    let new = hub.move_to(0).unwrap();
+    assert_ne!(new, old);
+    assert!(new.ip().is_loopback());
+    assert_eq!(hub.address(), Some(new));
+    assert!(
+        hub.active_pairing_code().is_none(),
+        "a code is for one address"
+    );
+    let ended = loop {
+        if let Err(error) = phone.0.read() {
+            break error;
+        }
+    };
+    assert!(
+        !matches!(&ended, tungstenite::Error::Io(error) if matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )),
+        "the old connection is still open: {ended}"
+    );
+    hub.tick(&mut session, &mut transport, |event| {
+        events.push(event.action)
+    });
+    assert!(
+        matches!(events[..], [HostAction::NoteOff { pitch: 60, .. }]),
+        "{events:?}"
+    );
+    assert!(TcpStream::connect(old).is_err(), "the old port is closed");
+
+    let mut back = Socket::open(new);
+    back.send(json!({"t":"hello","v":1,"token":token}));
+    back.until(|packet| packet["t"] == "welcome");
+    hub.stop();
+    assert_eq!(
+        hub.move_to(0).unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected,
+        "a move never starts Remote"
+    );
 }
 
 fn http(addr: SocketAddr, path: &str) -> String {
