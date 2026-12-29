@@ -1281,7 +1281,7 @@ impl MidiPlacement {
 
 struct Held {
     start: i128,
-    velocity: u8,
+    velocity: f32,
     articulation: Option<u16>,
     expression: [Vec<f64>; 3],
 }
@@ -1316,6 +1316,16 @@ impl ControllerSweep {
         }
         self.moves
             .extend(moves.into_iter().map(|(frame, value)| (frame, Some(value))));
+    }
+}
+
+/// Saves the exact float. A 7-bit key keeps the `n / 127` number that earlier takes contain.
+fn saved_velocity(velocity: f32) -> f64 {
+    let step = f64::from(ndms_midi::velocity_byte(velocity)) / 127.0;
+    if step as f32 == velocity {
+        step
+    } else {
+        f64::from(velocity)
     }
 }
 
@@ -1365,7 +1375,7 @@ fn fold_midi(
             let note_start = beat(note.start);
             let mut value = json!({
                 "start": note_start - start_beat, "length": beat(end) - note_start, "pitch": pitch,
-                "channel": channel + 1, "velocity": f64::from(note.velocity) / 127.0,
+                "channel": channel + 1, "velocity": saved_velocity(note.velocity),
                 "releaseVelocity": f64::from(release) / 127.0
             });
             if let Some(index) = note.articulation {
@@ -1402,7 +1412,7 @@ fn fold_midi(
         match event {
             MidiEventKind::NoteOn { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
-                let note = Held { start: frame, velocity: ndms_midi::velocity_byte(velocity).max(1), articulation: articulation[usize::from(channel)], expression: Default::default() };
+                let note = Held { start: frame, velocity, articulation: articulation[usize::from(channel)], expression: Default::default() };
                 if let Some(previous) = held.insert(key, note) {
                     finish(&mut placement.notes, key, previous, frame, 0);
                 }

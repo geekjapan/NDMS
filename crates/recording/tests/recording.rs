@@ -2573,3 +2573,83 @@ fn continuous_and_wire_controllers_survive_recording_save_and_history() {
     source.redo(undone).unwrap();
     assert_eq!(source.document().manifest()["tracks"], tracks);
 }
+
+#[test]
+fn recorded_note_velocity_stays_unrounded_through_recovery_save_reload_and_playback() {
+    // Nota keeps RecordedNote::velocity as a float from the key to the saved note.
+    let struck = [
+        0.503_f32,
+        0.001,
+        ndms_midi::normalized_velocity(100),
+        0.999_999_94,
+    ];
+    let scratch = tempfile::tempdir().unwrap();
+    let mut source = session(&[TrackKind::Instrument]);
+    let original = source.document().manifest()["tracks"].clone();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let events: Vec<_> = struck
+        .iter()
+        .enumerate()
+        .flat_map(|(index, &velocity)| {
+            let (at, id, pitch) = (index as u32 * 100, index as u64 + 1, 60 + index as u8);
+            let on = MidiEventKind::NoteOn {
+                note_id: id,
+                pitch,
+                velocity,
+            };
+            [midi(at, 0, on), midi(at + 50, 0, off(id, pitch))]
+        })
+        .collect();
+    assert_eq!(
+        count_heap_operations(|| stream.midi.push(7, 0, &events)),
+        (events.len(), 0)
+    );
+    let finished = recorder.finish(512).unwrap();
+    let recovered = recover(finished.directory()).unwrap();
+    let mut saves = [(finished, "take.nota"), (recovered, "recovered.nota")]
+        .map(|(take, name)| {
+            let path = scratch.path().join(name);
+            take.commit(&source, source.stamp(), &path).unwrap();
+            ProjectDocument::open(&path).unwrap()
+        })
+        .into_iter();
+    let saved = saves.next().unwrap();
+    let tracks = saved.manifest()["tracks"].clone();
+    assert_eq!(saves.next().unwrap().manifest()["tracks"], tracks);
+    let notes = tracks[0]["midiClips"][0]["notes"].as_array().unwrap();
+    let written: Vec<_> = notes
+        .iter()
+        .map(|note| note["velocity"].as_f64().unwrap())
+        .collect();
+    assert_eq!(
+        written.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+        struck
+    );
+    // Takes from 7-bit keyboards are saved with the same number as before.
+    assert_eq!(written[2], 100.0 / 127.0);
+
+    let tempo = TempoMap::from_manifest(saved.manifest()).unwrap();
+    let mut played = Vec::new();
+    MidiTimeline::prepare(&saved, &tempo, 48_000)
+        .unwrap()
+        .arrangement_events(0, 512, |event| {
+            if let MidiEventKind::NoteOn { velocity, .. } = event.kind {
+                played.push(velocity);
+            }
+        });
+    assert_eq!(played, struck);
+
+    let applied = source
+        .commit_recorded_bundle(source.stamp(), saved)
+        .unwrap();
+    let undone = source.undo(applied).unwrap();
+    assert_eq!(source.document().manifest()["tracks"], original);
+    source.redo(undone).unwrap();
+    assert_eq!(source.document().manifest()["tracks"], tracks);
+}
