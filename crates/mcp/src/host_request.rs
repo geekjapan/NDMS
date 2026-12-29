@@ -410,6 +410,7 @@ pub enum HostRequestError {
     UnsavedChanges,
     StaleHistory,
     NoAnalysisNotes,
+    AnalysisSourceChanged,
     NoLevelMeasurement,
     PresetLibraryFull,
     TakeNotAdded,
@@ -428,6 +429,7 @@ impl HostRequestError {
                 "Project history changed after publication. Refresh history and retry."
             }
             Self::NoAnalysisNotes => "No notes were found in that audio clip",
+            Self::AnalysisSourceChanged => "The clip changed while separating its stems",
             Self::NoLevelMeasurement => "Nota Level has no measurement to match yet",
             Self::PresetLibraryFull => "The shared Browser preset library is full",
             Self::TakeNotAdded => {
@@ -746,7 +748,7 @@ impl HostRequest {
         !self.active(&published.host, owner_stamp)
     }
 
-    fn active(&self, published: &HostPublications, owner_stamp: Option<Stamp>) -> bool {
+    pub(crate) fn active(&self, published: &HostPublications, owner_stamp: Option<Stamp>) -> bool {
         !self.reply.is_closed()
             && published.version == self.version
             && published.enabled(self.tool)

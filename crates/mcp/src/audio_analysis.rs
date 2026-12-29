@@ -56,13 +56,19 @@ impl AnalysisAction {
 
 impl HostRequest {
     /// Call once when the owner has approved this analysis and its worker is ready to start.
+    /// Later edits of the same project no longer end the request.
     pub fn begin_audio_analysis(&self) -> bool {
-        matches!(self.action, HostAction::Analysis(_))
+        let started = matches!(self.action, HostAction::Analysis(_))
             && !self.is_cancelled()
-            && self.analysis.approve()
+            && self.analysis.approve();
+        if started {
+            self.begin_landing();
+        }
+        started
     }
 
-    /// Publish the reviewed analysis edit and its receipt against the same owner revision.
+    /// Publish the reviewed analysis edit and its receipt. The owner may have edited the project
+    /// while the model ran (ClipAi.cs:154-162, AiTools.cs:91-93).
     pub fn commit_audio_analysis(
         self,
         session: &mut ProjectSession,
@@ -70,30 +76,31 @@ impl HostRequest {
     ) -> Result<(), HostRequestError> {
         let published = self.publications.lock().expect("MCP catalog lock");
         let mut owner_stamp = self.owner_stamp.lock().expect("MCP stamp lock");
-        let result = match (&self.action, edit.receipt()) {
-            (HostAction::Analysis(action), receipt)
-                if session.stamp() == self.stamp
-                    && *owner_stamp == Some(self.stamp)
-                    && !self.reply.is_closed()
-                    && published.host.version == self.version
+        let result = match &self.action {
+            HostAction::Analysis(action)
+                if session.stamp().generation == self.stamp.generation
+                    && self.active(&published.host, *owner_stamp)
                     && published.host.analysis_generation == Some(self.stamp.generation)
-                    && published.host.enabled(self.tool)
                     && edit.source() == (action.track, action.clip_index) =>
             {
-                let value = match (action.kind, receipt) {
-                    (AnalysisKind::Stems, AudioAnalysisReceipt::Stems { group, tracks }) => {
-                        Ok(json!({"groupTrackId": group, "stemTrackIds": tracks}))
-                    }
-                    (
-                        AnalysisKind::Harmony | AnalysisKind::Melody,
-                        AudioAnalysisReceipt::Midi { track, notes },
-                    ) => Ok(json!({"trackId": track, "clipIndex": 0, "notes": notes})),
-                    _ => Err(HostRequestError::Failed),
-                };
-                value.and_then(|value| {
-                    edit.commit(session).map_err(|_| HostRequestError::Failed)?;
-                    Ok(value)
-                })
+                edit.rebase(session)
+                    .map_err(|_| HostRequestError::AnalysisSourceChanged)
+                    .and_then(|edit| {
+                        let value = match (action.kind, edit.receipt()) {
+                            (
+                                AnalysisKind::Stems,
+                                AudioAnalysisReceipt::Stems { group, tracks },
+                            ) => Ok(json!({"groupTrackId": group, "stemTrackIds": tracks})),
+                            (
+                                AnalysisKind::Harmony | AnalysisKind::Melody,
+                                AudioAnalysisReceipt::Midi { track, notes },
+                            ) => Ok(json!({"trackId": track, "clipIndex": 0, "notes": notes})),
+                            _ => Err(HostRequestError::Failed),
+                        };
+                        let value = value?;
+                        edit.commit(session).map_err(|_| HostRequestError::Failed)?;
+                        Ok(value)
+                    })
             }
             _ => Err(HostRequestError::Disconnected),
         };
