@@ -102,8 +102,8 @@ pub use device::rhythm::{
     ScriptRhythmPattern, can_audition_rhythm,
 };
 pub use device::{
-    automation_targets_instrument_slot, effect_uses_sidechain, preset, pristine_instrument,
-    replace_instrument_row,
+    DeviceTransferResult, automation_targets_instrument_slot, effect_uses_sidechain, preset,
+    pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
     read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,

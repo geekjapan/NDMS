@@ -1232,7 +1232,7 @@ fn transfer_device(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    let (source, old_track) = track_at(session, args)?;
+    let source = super::track_id(args)?;
     let kind = match args["chain"].as_str() {
         Some("audio") => DeviceKind::Audio,
         Some("midi") => DeviceKind::Midi,
@@ -1246,47 +1246,26 @@ fn transfer_device(
         .ok_or("Unknown source device")?;
     let target: TrackId = serde_json::from_value(args["targetTrackId"].clone())
         .map_err(|_| "Invalid target track id")?;
-    let track = session.track_index(target).ok_or("Unknown target track")?;
-    let chain = chain(kind);
-    let destination = &session.document().manifest()["tracks"][track];
+    let destination = device_owner(session, session.document(), target)?;
     let insert = if instrument {
         0
-    } else if args["atIndex"].is_null() || args["atIndex"] == -1 {
-        items(&destination[chain]).len()
     } else {
-        index(args, "atIndex")?
+        let end = items(&destination[chain(kind)]).len();
+        let requested = args.get("atIndex").map_or(Ok(-1), |value| {
+            value
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or("Invalid atIndex")
+        })?;
+        usize::try_from(requested).unwrap_or(end).min(end)
     };
-    let host = match kind {
-        DeviceKind::Audio => slot as i64,
-        DeviceKind::Midi => -1000 - slot as i64,
-        DeviceKind::Instrument => -1,
-    };
-    let selected = if instrument {
-        &old_track[chain]
-    } else {
-        &old_track[chain][slot]
-    };
-    let sidechain_cleared = selected["sidechainSource"].as_u64() == Some(track as u64)
-        || items(&old_track["nestedSidechains"]).iter().any(|row| {
-            (row["host"] == host
-                || instrument && row["host"].as_i64().is_some_and(|host| host <= -100_000))
-                && row["source"].as_u64() == Some(track as u64)
-        });
-    let links_dropped = session.arp_cc_transfer_target(device).is_some();
-    let copy = args["copy"] == true;
-    session
-        .apply(
-            stamp,
-            &[Command::MoveDeviceToTrack {
-                device,
-                track: target,
-                index: insert,
-                copy,
-            }],
-        )
+    let result = session
+        .transfer_device(stamp, device, target, insert, args["copy"] == true)
         .map_err(session_error)?;
-    Ok(json!({"index":insert,"sidechainCleared":sidechain_cleared,
-        "linksDropped":links_dropped,"sourceTrackRemoved":instrument && !copy}))
+    Ok(
+        json!({"index":insert,"sidechainCleared":result.sidechain_cleared,
+        "linksDropped":result.links_dropped,"sourceTrackRemoved":result.source_track_removed}),
+    )
 }
 
 fn instrument_sidechain_edit(

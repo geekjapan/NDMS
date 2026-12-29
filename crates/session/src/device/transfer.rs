@@ -12,8 +12,9 @@ use crate::rack_transactions::midi_learn;
 use crate::{Command, DeviceId, DeviceKind, ProjectSession, SessionError, TrackId};
 
 use super::{
-    Address, automation_address, bus_mut, clipboard::DeviceSnapshot, code, decode_index, defaults,
-    field, get, instrument::install_instrument, remap_bus, validate_builtin_instrument_replacement,
+    Address, Location, automation_address, bus_mut, clipboard::DeviceSnapshot, code, decode_index,
+    defaults, field, get, instrument::install_instrument, remap_bus,
+    validate_builtin_instrument_replacement,
 };
 
 /// Moving onto the key source would turn the sidechain into a self-connection.
@@ -45,27 +46,60 @@ pub(super) fn effect_ids<'a>(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceTransferResult {
+    pub sidechain_cleared: bool,
+    pub links_dropped: bool,
+    pub source_track_removed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Policy {
+    Strict,
+    Card,
+    Report,
+}
+
+impl ProjectSession {
+    /// Transfer in one history step and report detached routes to the caller.
+    pub fn transfer_device(
+        &mut self,
+        expected: crate::Stamp,
+        device: DeviceId,
+        track: TrackId,
+        index: usize,
+        copy: bool,
+    ) -> Result<DeviceTransferResult, SessionError> {
+        self.check_stamp(expected)?;
+        let mut result = DeviceTransferResult::default();
+        let preview = self.build_preview(
+            expected,
+            |edit| {
+                result = transfer(edit, device, track, index, copy, Policy::Report)?;
+                Ok(())
+            },
+            false,
+        )?;
+        self.commit_preview(preview)?;
+        Ok(result)
+    }
+}
+
 pub(super) fn transfer(
     edit: &mut Candidate<'_>,
     device: DeviceId,
     track: TrackId,
     index: usize,
     copy: bool,
-    desktop: bool,
-) -> Result<(), SessionError> {
-    let source = edit.ids.device_position(device);
-    let (owner, kind, slot) = match source {
-        Some(pos) => (LinkOwner::Track(pos.track), pos.kind, pos.index),
-        None if desktop => (
-            LinkOwner::Master,
-            DeviceKind::Audio,
-            edit.ids
-                .master_audio_device_index(device)
-                .ok_or(SessionError::UnknownDevice(device))?,
-        ),
-        None => return Err(SessionError::UnknownDevice(device)),
-    };
-    let destination = if desktop && track == TrackId::MASTER {
+    policy: Policy,
+) -> Result<DeviceTransferResult, SessionError> {
+    let location = Location::resolve(&edit.ids, device)?;
+    let source = location.track().ok();
+    if source.is_none() && policy == Policy::Strict {
+        return Err(SessionError::UnknownDevice(device));
+    }
+    let (owner, kind, slot) = (location.owner(), location.kind(), location.index());
+    let destination = if policy != Policy::Strict && track == TrackId::MASTER {
         if kind != DeviceKind::Audio {
             return Err(SessionError::InvalidEdit(
                 "Master only accepts audio effects",
@@ -84,30 +118,32 @@ pub(super) fn transfer(
         LinkOwner::Master => &edit.manifest["master"],
         LinkOwner::Track(index) => &edit.manifest["tracks"][index],
     };
-    if desktop {
-        if [owner, destination].iter().any(|&owner| {
-            let frozen = &bus(owner)["frozenState"];
-            !frozen.is_null() && frozen != ""
-        }) {
-            return Err(SessionError::InvalidEdit(
-                "cannot transfer devices on frozen tracks",
-            ));
-        }
-        let row = match source {
-            Some(pos) => get(edit, pos),
-            None => &edit.manifest["master"]["devices"][slot],
-        };
-        if !DeviceSnapshot::supports_track_device(kind, row) {
-            return Err(SessionError::InvalidEdit("unsupported device transfer"));
-        }
+    if [owner, destination].iter().any(|&owner| {
+        let frozen = &bus(owner)["frozenState"];
+        !frozen.is_null() && frozen != ""
+    }) {
+        return Err(SessionError::InvalidEdit(
+            "cannot transfer devices on frozen tracks",
+        ));
+    }
+    if policy == Policy::Card
+        && !DeviceSnapshot::supports_track_device(kind, location.node(&edit.manifest))
+    {
+        return Err(SessionError::InvalidEdit("unsupported device transfer"));
+    }
+    let mut result = DeviceTransferResult::default();
+    if let LinkOwner::Track(target) = destination {
+        result.sidechain_cleared = effect_uses_sidechain(bus(owner), kind, slot, target);
     }
     if let (Some(source), LinkOwner::Track(destination)) = (source, destination)
         && kind == DeviceKind::Instrument
     {
-        if !desktop {
+        if policy != Policy::Card {
             validate_builtin_instrument_replacement(edit, source.track)?;
         }
-        return transfer_instrument(edit, source, destination, copy);
+        transfer_instrument(edit, source, destination, copy)?;
+        result.source_track_removed = !copy;
+        return Ok(result);
     }
     let target = bus(destination);
     if kind == DeviceKind::Midi && target["type"].as_u64() != Some(1) {
@@ -123,7 +159,7 @@ pub(super) fn transfer(
     }
     let old_track = bus_mut(&mut edit.manifest, owner);
     let effect = &old_track[field(kind)][slot];
-    if !desktop && defaults(kind, code(effect, kind)?).is_none() {
+    if policy != Policy::Card && defaults(kind, code(effect, kind)?).is_none() {
         return Err(SessionError::InvalidEdit("effect kind is unavailable"));
     }
     let mut effect = transfer_row(effect);
@@ -134,6 +170,7 @@ pub(super) fn transfer(
         // The destination slot names an insert on the source track.
         effect["ccDestDevice"] = json!(-1);
         effect["ccDestParam"] = json!(-1);
+        result.links_dropped = true;
     }
     let linked = |raw: &Value, address: Address| {
         raw.as_i64().and_then(|value| decode_index(address, value)) == Some((kind, slot))
@@ -169,7 +206,10 @@ pub(super) fn transfer(
         let connections = modulation_count(&edit.manifest);
         remap_bus(edit, owner, kind, &mapping)?;
         if modulation_count(&edit.manifest) != connections {
-            return Err(would_disconnect());
+            if policy != Policy::Report {
+                return Err(would_disconnect());
+            }
+            result.links_dropped = true;
         }
         list(bus_mut(&mut edit.manifest, owner), field(kind))?.remove(slot);
         effect_ids(edit, owner, kind).remove(slot)
@@ -204,6 +244,7 @@ pub(super) fn transfer(
     }
     list(target, field(kind))?.insert(index, effect);
     for row in &mut automation {
+        resume_lane(row);
         let address = automation_address(row).expect("automation was collected by address");
         row["deviceIndex"] = json!(super::encode_index(address, kind, index));
     }
@@ -217,7 +258,13 @@ pub(super) fn transfer(
         list(target, "nestedSidechains")?.extend(nested);
     }
     edit.validate_audio_routes = true;
-    Ok(())
+    Ok(result)
+}
+
+fn resume_lane(lane: &mut Value) {
+    if lane["suppressRead"] == true {
+        lane["suppressRead"] = json!(false);
+    }
 }
 
 // Runtime handles belong to the old track and must never grant access on the new one.
@@ -302,7 +349,8 @@ fn transfer_instrument(
     let target = &mut edit.manifest["tracks"][destination];
     if !lanes.is_empty() {
         let target_lanes = list(target, "automation")?;
-        for lane in lanes {
+        for mut lane in lanes {
+            resume_lane(&mut lane);
             merge_instrument_lane(target_lanes, lane)?;
         }
     }
