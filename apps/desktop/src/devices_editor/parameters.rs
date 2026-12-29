@@ -85,6 +85,13 @@ impl Parameter {
         self.value
     }
 
+    pub(super) fn physical(&self) -> Option<(&str, Quantity, f64)> {
+        match self.control {
+            Control::Physical(quantity, default) => Some((&self.name, quantity, default)),
+            _ => None,
+        }
+    }
+
     pub(super) fn snapshot(&self) -> Option<(usize, f64)> {
         self.snapshot.then_some((self.index, self.value))
     }
@@ -515,15 +522,24 @@ pub(super) fn parameters(
                 .iter()
                 .zip(values.iter())
                 .enumerate()
-                .map(|(index, (p, value))| Parameter {
-                    index,
-                    name: p.id.into(),
-                    value: f64::from(*value),
-                    low: 0.0,
-                    high: 1.0,
-                    unit: "normalized",
-                    control: Control::Number { integral: false },
-                    snapshot: p.id != "view",
+                .map(|(index, (p, value))| {
+                    let (name, unit, control) = if kind == super::consort::KIND
+                        && let Some((name, scale)) = super::consort::units::display(p.id, &values)
+                    {
+                        (name, "", Control::Physical(scale, f64::from(p.default)))
+                    } else {
+                        (p.id, "normalized", Control::Number { integral: false })
+                    };
+                    Parameter {
+                        index,
+                        name: name.into(),
+                        value: f64::from(*value),
+                        low: 0.0,
+                        high: 1.0,
+                        unit,
+                        control,
+                        snapshot: p.id != "view",
+                    }
                 })
                 .collect()
         }

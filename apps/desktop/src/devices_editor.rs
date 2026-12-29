@@ -1889,9 +1889,15 @@ impl DeviceEditor {
                                 );
                             }
                         }
-                        Some(consort::KIND) => {
-                            consort::show(ui, card, chain, &params, commands, observed)
-                        }
+                        Some(consort::KIND) => consort::show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            observed,
+                            live.map(|(_, rate, audio)| (rate, audio)),
+                        ),
                         Some(flux::KIND) => flux::show(
                             ui,
                             card,
@@ -1930,7 +1936,7 @@ impl DeviceEditor {
                     }
                     if !matches!(
                         instrument_kind,
-                        Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND)
+                        Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND | consort::KIND)
                     ) {
                         let stamp = chain.session.stamp();
                         envelope::show(
@@ -2002,6 +2008,7 @@ impl DeviceEditor {
                                 | aurora::KIND
                                 | flux::KIND
                                 | volt::KIND
+                                | consort::KIND
                         )
                     );
                 if !has_parameter_controls {

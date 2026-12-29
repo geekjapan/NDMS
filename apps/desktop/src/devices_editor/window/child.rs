@@ -400,15 +400,7 @@ impl Page {
                 consort::KIND => {
                     let mut scope = [0.0; 29];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
-                    consort::show(ui, card, chain, params, &mut edits, &scope[..n]);
-                    envelope::show(
-                        ui,
-                        card,
-                        chain.session.stamp(),
-                        params,
-                        &mut edits,
-                        &scope[..n],
-                    );
+                    consort::show(ui, card, chain, params, &mut edits, &scope[..n], None);
                 }
                 16 => keys::show(ui, card, chain, params, &mut edits, None),
                 _ => {}
