@@ -425,3 +425,82 @@ fn factory_kits_discard_stale_queued_and_in_flight_requests() {
         assert_eq!(rhythm.sample_sources, [false; 8]);
     }
 }
+
+#[test]
+fn rhythm_sample_name_and_switch_skip_empty_rows_for_the_same_voice() {
+    let mut panel = Panel::new(340.);
+    let doc = panel.session.document();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["voiceSamples"] = json!([
+        {"voice":0,"sample":"","name":"Unused"},
+        {"voice":0,"sample":"samples/hit.wav","name":"Low hit","synth":true},
+        {"voice":1,"sample":""}
+    ]);
+    panel.session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    let shapes = panel.frame(vec![]).0;
+    tests::text_position(&shapes, "Low hit");
+    assert!(tests::find_text_position(&shapes, "Unused").is_none());
+    panel.apply(panel.click("Snare", Modifiers::NONE));
+    assert!(panel.click("Sample", Modifiers::NONE).is_empty());
+}
+
+#[test]
+fn rhythm_macros_show_and_edit_receivers_on_the_card() {
+    let mut panel = Panel::new(360.);
+    let track = panel.session.track_id(0).unwrap();
+    panel.edit(RhythmEdit::SetMacro {
+        index: 0,
+        name: None,
+        value: Some(0.75),
+    });
+    assert!(panel.click("Macros", Modifiers::NONE).is_empty());
+    assert!(panel.click("Add mapping", Modifiers::NONE).is_empty());
+    panel.apply(panel.click("Decay", Modifiers::NONE));
+    let shapes = panel.frame(vec![]).0;
+    tests::text_position(&shapes, "Kick · Decay");
+    assert_eq!(
+        panel.session.rhythm_state(track).unwrap().parameters[1],
+        0.75
+    );
+    let low = tests::text_position(&shapes, "0.000");
+    let moved = low + egui::vec2(48.0, 0.);
+    assert!(
+        panel
+            .frame(vec![
+                Event::PointerMoved(low),
+                pointer(low, true, Modifiers::NONE)
+            ])
+            .1
+            .is_empty()
+    );
+    assert!(panel.frame(vec![Event::PointerMoved(moved)]).1.is_empty());
+    panel.apply(panel.frame(vec![pointer(moved, false, Modifiers::NONE)]).1);
+    let macros = panel.session.rhythm_macros(track).unwrap();
+    assert!(macros[0].targets[0].minimum > 0.);
+    assert!(panel.session.rhythm_state(track).unwrap().parameters[1] > 0.75);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(
+        panel.session.rhythm_state(track).unwrap().parameters[1],
+        0.75
+    );
+    panel.session.redo(panel.session.stamp()).unwrap();
+    panel.apply(panel.click("Remove", Modifiers::NONE));
+    assert!(
+        panel.session.rhythm_macros(track).unwrap()[0]
+            .targets
+            .is_empty()
+    );
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), macros);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("macros.nota");
+    ndms_storage::save_as(panel.session.document(), &path).unwrap();
+    panel.session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        panel
+            .session
+            .rhythm_macros(panel.session.track_id(0).unwrap())
+            .unwrap(),
+        macros
+    );
+}
