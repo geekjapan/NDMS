@@ -223,6 +223,11 @@ pub trait Processor: Send + std::any::Any {
         }
     }
 
+    /// Read-only CV value from the last completed processing span.
+    fn cv_output(&self, _index: u32) -> Option<f32> {
+        None
+    }
+
     fn supports_parameter(&self, index: u32) -> bool {
         index < self.parameter_count()
     }
@@ -632,6 +637,10 @@ impl Effect {
         self.processor
             .as_deref()
             .is_some_and(Processor::has_pending_update)
+    }
+
+    pub fn cv_output(&self, index: u32) -> Option<f32> {
+        self.processor.as_deref()?.cv_output(index)
     }
 
     pub fn supports_parameter(&self, index: u32) -> bool {
