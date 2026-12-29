@@ -270,7 +270,7 @@ impl Panel<'_> {
                     egui::WidgetType::RadioButton,
                     ui.is_enabled(),
                     selected == i,
-                    *name,
+                    format!("{} {name}", NAMES[(index - 5) / 8]),
                 )
             });
             instrument_control(ui, &response, self.card, self.chain, index);
