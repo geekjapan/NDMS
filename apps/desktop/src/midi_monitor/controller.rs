@@ -1849,7 +1849,7 @@ impl Controller {
                     self.last = Some(packet);
                     self.received = self.received.saturating_add(1);
                     let raw = Signal::decode(packet);
-                    if capturing_profile && let Some(editor) = &mut self.profile_editor {
+                    if let Some(editor) = &mut self.profile_editor {
                         if let Some(signal) = raw
                             && !self.listening_paused
                             && !self.recent_feedback.is_echo(signal, packet.host_time)
@@ -1857,9 +1857,17 @@ impl Controller {
                                 feedback.sent.is_echo(signal, packet.host_time)
                             })
                         {
-                            editor.capture(signal, packet.host_time);
+                            match editor {
+                                _ if capturing_profile => editor.capture(signal, packet.host_time),
+                                ProfileEditor::Assignments(editor) if signal.learnable() => {
+                                    editor.touch(signal.control);
+                                }
+                                _ => {}
+                            }
                         }
-                        continue;
+                        if capturing_profile {
+                            continue;
+                        }
                     }
                     let script_rack = self.script_rack_pick(packet.host_time);
                     let signal = if let Some(protocol) = protocol {
