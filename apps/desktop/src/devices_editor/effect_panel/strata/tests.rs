@@ -8,7 +8,7 @@ use super::*;
 use crate::devices_editor::{
     effect_panel::{Card, Request, tests::session},
     parameters::{parameter_groups, parameters},
-    tests::{test_context, text_position},
+    tests::{find_text_position, test_context, text_position},
 };
 
 pub(super) fn state_bytes() -> Vec<u8> {
@@ -638,12 +638,13 @@ fn saved_layer_previews_and_queues_without_live_audio() {
 }
 
 #[test]
-fn rack_strata_points_to_the_track_for_loop_recording() {
+fn rack_strata_shows_its_own_stored_loop_and_a_rhythm_voice_offers_no_recording() {
     let ctx = test_context();
     let song = session(15);
-    for view in [0.0, 1.0] {
+    let stage = DeviceKind::Audio;
+    let saved: std::sync::Arc<[u8]> = state_bytes().into();
+    let draw = |view: f64, rack: Option<Option<&std::sync::Arc<[u8]>>>, events| {
         let value = serde_json::json!({"builtinKind": 15, "params": [100, 0, 1, 1, 0, 0, 0, view]});
-        let stage = DeviceKind::Audio;
         let params = parameters(stage, &value, None).unwrap();
         let card = Card {
             id: serde_json::from_value(serde_json::json!(0)).unwrap(),
@@ -651,16 +652,57 @@ fn rack_strata_points_to_the_track_for_loop_recording() {
             slot: 0,
             value: &value,
         };
-        let output = ctx.run(RawInput::default(), |ctx| {
+        let mut request = None;
+        let input = RawInput {
+            events,
+            ..RawInput::default()
+        };
+        let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                super::super::show(ui, card, &song, &params, &mut vec![], None, None);
+                let view = rack.map(super::super::View::RackStrata);
+                request = super::super::show(ui, card, &song, &params, &mut vec![], None, view);
             });
         });
+        (output, request)
+    };
+    for view in [0.0, 1.0] {
+        let voice = draw(view, None, vec![]).0;
         text_position(
-            &output.shapes,
-            "Loop recording needs Strata on the track, outside a rack",
+            &voice.shapes,
+            "Loop recording needs Strata on a track or in a rack",
         );
+        // StrataDeviceBody.cs reads and drives a chain effect like a track insert.
+        let empty = draw(view, Some(None), vec![]).0;
+        text_position(&empty.shapes, "Start playback with Strata enabled");
     }
+
+    let start = std::time::Instant::now();
+    let shapes = loop {
+        let shapes = draw(0.0, Some(Some(&saved)), vec![]).0.shapes;
+        if find_text_position(&shapes, "Layer 1").is_some() {
+            break shapes;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        std::thread::yield_now();
+    };
+    let clear = click(text_position(&shapes, "Clear"), PointerButton::Primary);
+    assert!(matches!(
+        draw(0.0, Some(Some(&saved)), clear).1,
+        Some(Request::DeviceAction(action)) if action.id == 5
+    ));
+    let export = click(
+        text_position(&shapes, "Export loop as WAV"),
+        PointerButton::Primary,
+    );
+    let Some(Request::ExportWavePrepared("Nota Strata loop.wav", prepare)) =
+        draw(0.0, Some(Some(&saved)), export).1
+    else {
+        panic!("a rack loop should queue a prepared WAV");
+    };
+    assert_eq!(prepare().unwrap().sample_rate, 32_000);
+    // The small view counts the bars of the stored loop.
+    let small = draw(1.0, Some(Some(&saved)), vec![]).0;
+    text_position(&small.shapes, "of 1 bar");
 }
 
 #[test]

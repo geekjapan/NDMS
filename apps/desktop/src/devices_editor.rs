@@ -2122,9 +2122,15 @@ impl DeviceEditor {
                                 chain.track.into(),
                                 twin::Live {
                                     scope: observed,
-                                    input: reader.and_then(|(track, r)| r.twin_input(track)),
+                                    keys: reader.and_then(|(track, r)| {
+                                        let input = r.twin_input(track)?;
+                                        Some(twin::Keys { input, gates: &[] })
+                                    }),
                                     actions: reader
                                         .and_then(|(track, r)| r.instrument_actions(track)),
+                                    lfos: twin::lfos(|part, lfo| {
+                                        reader?.1.lfo_playback(reader?.0, part, lfo)
+                                    }),
                                 },
                             )
                         }
@@ -2152,14 +2158,11 @@ impl DeviceEditor {
                             commands,
                             live.map_or(&[][..], |(values, _, _)| values),
                         );
-                        filter_graph::show(
-                            ui,
-                            card,
-                            chain,
-                            &params,
-                            commands,
-                            live.map(|(_, rate, audio)| (rate, audio)),
-                        );
+                        let live = filter_graph::Live {
+                            spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                            scope: observed,
+                        };
+                        filter_graph::show(ui, card, chain, &params, commands, live);
                     }
                 }
                 if let Some(midi) = (card.stage == DeviceKind::Midi)

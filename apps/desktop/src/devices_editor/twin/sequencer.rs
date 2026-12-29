@@ -99,7 +99,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                     start_beat,
                 });
             }
-            super::record::show(ui, controls, pattern, length, live.input)
+            super::record::show(ui, controls, pattern, length, live.keys)
         })
         .inner;
     let mut edit = |change| controls.edit(TwinEdit::Sequence { pattern, change });

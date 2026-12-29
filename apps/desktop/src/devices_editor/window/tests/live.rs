@@ -12,7 +12,7 @@ use crate::{
     devices_editor::{
         DeviceEditor, EffectRequest, EffectTarget,
         effect_panel::has_panel,
-        tests::{test_context, text_position},
+        tests::{find_text_position, test_context, text_position},
     },
     playback::DeviceMeters,
     settings::Language,
@@ -109,6 +109,22 @@ impl Bench {
             .iter()
             .map(|shape| format!("{:?}\n", shape.shape))
             .collect()
+    }
+
+    /// Turn the wheel over a label until the page around it stops.
+    fn scroll_to_end(&mut self, label: &str) {
+        let pos = text_position(&self.shapes(), label);
+        self.draw(vec![
+            Event::PointerMoved(pos),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Page,
+                delta: egui::vec2(0.0, -20.0),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..60 {
+            self.draw(vec![]);
+        }
     }
 
     fn click(&mut self, label: &str) -> Vec<Command> {
@@ -270,6 +286,54 @@ fn rack_effect_actions_and_exports_come_from_the_open_slot() {
 }
 
 #[test]
+fn strata_window_sends_loop_commands_for_its_own_slot() {
+    let mut bench = Bench::open(effect_rack(15, &[], [0.0, 0.0]), DeviceKind::Audio, FIRST);
+    bench.play(256);
+    let record = find_text_position(&bench.shapes(), "Record")
+        .or_else(|| find_text_position(&bench.shapes(), "Record\nstart the loop"));
+    assert!(record.is_some(), "{}", bench.picture());
+    let track = bench.session.track_id(0).unwrap();
+    let rack = bench
+        .session
+        .device_id(track, DeviceKind::Audio, 0)
+        .unwrap();
+    let pos = record.unwrap();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    bench.draw(vec![Event::PointerMoved(pos), button(true), button(false)]);
+    let Some(EffectTarget {
+        device,
+        request:
+            EffectRequest::RackStrata {
+                target,
+                rack: address,
+                bypassed: false,
+                action,
+            },
+        ..
+    }) = bench.editor.effect_request.take()
+    else {
+        panic!("the rack Strata sends nothing");
+    };
+    assert_eq!(device, rack);
+    assert_eq!(address, ndms_engine::RackAddress::Audio(0));
+    assert_eq!(action.id, 0);
+    assert_eq!(
+        target,
+        ndms_session::StrataTarget::Rack {
+            rack,
+            outer_chain: None,
+            chain: 0,
+            slot: 1,
+        }
+    );
+}
+
+#[test]
 fn rhythm_voice_windows_show_and_reset_their_own_insert() {
     // The default pattern opens with the kick. The snare follows after the last frame below.
     let open = |kick_level: f64, voice, index| {
@@ -319,12 +383,72 @@ fn rhythm_voice_windows_show_and_reset_their_own_insert() {
     assert!(held(&bench) < before - 3.0, "{before} {}", held(&bench));
 }
 
-fn sounding_chain(kind: i32, trigger: i32, key: [i32; 2]) -> Chain {
+/// A low-pass that the envelope opens, for the Sampler and the Mosaic.
+const SWEEP: [(&str, f32); 3] = [
+    ("filtertype", 1.0 / 3.0),
+    ("cutoff", 0.3),
+    ("envcutoff", 1.0),
+];
+
+/// The project files and saved state behind an instrument that needs more than its defaults.
+fn instrument_state(kind: i32) -> (ProjectDocument, Vec<u8>) {
+    if kind == 1 {
+        let controls = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|registration| registration.kind == kind)
+            .unwrap()
+            .parameters;
+        let state = SWEEP.into_iter().fold(Vec::new(), |state, (id, value)| {
+            let index = controls.iter().position(|control| control.id == id);
+            ndms_instruments::with_parameter_value(kind, Some(&state), index.unwrap(), value)
+                .unwrap()
+        });
+        return (ProjectDocument::new(), state);
+    }
+    if kind != 17 {
+        return (ProjectDocument::new(), vec![]);
+    }
+    let track = json!({"type":1,"instrument":{"kind":kind}});
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[track]}))
+            .unwrap(),
+    );
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: (0..48_000)
+            .map(|at| [(at as f32 * 0.05).sin(); 2])
+            .collect(),
+    };
+    let sample = PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap();
+    let program = "mosaic 1\nfile bundleSample:0\ngroup\nzone f=0 root=60\n";
+    let track = session.track_id(0);
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            track,
+            "Tone",
+            program,
+            vec![sample],
+            &[&SWEEP[..], &[("envamount", 1.0)]].concat(),
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let doc = session.document().clone();
+    let state = doc.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    let state = std::fs::read(doc.staged_plugin_state(state).unwrap().unwrap()).unwrap();
+    (doc, state)
+}
+
+fn sounding_chain(kind: i32, state: &[u8], trigger: i32, key: [i32; 2]) -> Chain {
     Chain {
         trigger,
         key,
         instrument: Child {
             kind,
+            payload: Payload::Bytes(state.to_vec()),
             ..Default::default()
         },
         sampler: (kind == 1).then(|| EmbeddedSample {
@@ -341,6 +465,7 @@ fn sounding_chain(kind: i32, trigger: i32, key: [i32; 2]) -> Chain {
 
 /// Two chains with the same instrument. Pitch 48 plays the first, 72 the second.
 fn instrument_rack(kind: i32, nested: bool, pitch: Option<i32>) -> ProjectSession {
+    let (doc, saved) = instrument_state(kind);
     let mut rack = RackState::empty(if nested {
         RackKind::Drum
     } else {
@@ -348,13 +473,13 @@ fn instrument_rack(kind: i32, nested: bool, pitch: Option<i32>) -> ProjectSessio
     });
     rack.chains = if nested {
         vec![
-            sounding_chain(kind, 48, [0, 127]),
-            sounding_chain(kind, 72, [0, 127]),
+            sounding_chain(kind, &saved, 48, [0, 127]),
+            sounding_chain(kind, &saved, 72, [0, 127]),
         ]
     } else {
         vec![
-            sounding_chain(kind, -1, [0, 59]),
-            sounding_chain(kind, -1, [60, 127]),
+            sounding_chain(kind, &saved, -1, [0, 59]),
+            sounding_chain(kind, &saved, -1, [60, 127]),
         ]
     };
     if nested {
@@ -369,16 +494,16 @@ fn instrument_rack(kind: i32, nested: bool, pitch: Option<i32>) -> ProjectSessio
         }];
         rack = root;
     }
-    let (doc, state) = ProjectDocument::new()
-        .with_plugin_state(&rack.encode().unwrap())
-        .unwrap();
+    let (doc, state) = doc.with_plugin_state(&rack.encode().unwrap()).unwrap();
     let notes: Vec<_> = pitch
         .iter()
         .map(|pitch| json!({"pitch":pitch,"start":0,"length":4,"velocity":0.9}))
         .collect();
+    // A Mosaic chain finds its samples beside the rack.
+    let samples = &doc.manifest()["tracks"][0]["instrument"]["mosaicSamples"];
     ProjectSession::new(
         doc.with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,
-            "instrument":{"kind":3,"state":state},
+            "instrument":{"kind":3,"state":state,"mosaicSamples":samples},
             "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,"notes":notes}]}]}))
             .unwrap(),
     )
@@ -401,10 +526,77 @@ fn instrument_window(kind: i32, nested: bool, pitch: Option<i32>) -> Bench {
 }
 
 #[test]
+fn a_rack_twin_records_the_steps_that_its_own_chain_hears() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+    use ndms_session::twin::TwinSource;
+
+    // Twin::noteOn records what reaches the instrument (TwinVoices.cpp:259). The first chain
+    // takes the keys up to 59, or the pad on 48.
+    for nested in [false, true] {
+        let mut bench = instrument_window(18, nested, None);
+        bench.click("Seq");
+        bench.scroll_to_end("Morph");
+        bench.click("Record");
+        let send = |bench: &mut Bench, keys: &[(u8, f32)]| {
+            let events: Vec<_> = keys
+                .iter()
+                .map(|&(pitch, velocity)| {
+                    let note_id = u64::from(pitch);
+                    LiveMidiEvent::new(MidiWireEvent {
+                        frame_offset: 0,
+                        track: 0,
+                        role: 0,
+                        channel: 0,
+                        kind: if velocity > 0.0 {
+                            LiveMidiKind::NoteOn {
+                                pitch,
+                                velocity,
+                                note_id,
+                            }
+                        } else {
+                            LiveMidiKind::NoteOff {
+                                pitch,
+                                velocity: 0,
+                                note_id,
+                            }
+                        },
+                    })
+                })
+                .collect();
+            bench.renderer.queue_live_midi(&events).unwrap();
+            bench.play(128);
+            bench.play(128);
+        };
+        send(&mut bench, &[(72, 1.0), (72, 0.0)]);
+        assert!(bench.draw(vec![]).1.is_empty(), "the other chain's key");
+        send(&mut bench, &[(72, 1.0), (48, 0.5), (48, 0.0), (72, 0.0)]);
+        let commands = bench.draw(vec![]).1;
+        let track = bench.session.track_id(0).unwrap();
+        let device = bench
+            .session
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        bench
+            .session
+            .apply(bench.session.stamp(), &commands)
+            .unwrap();
+        let root = bench.session.rack_state(device).unwrap();
+        let rack = root.chains[0].instrument.payload.rack().unwrap_or(&root);
+        let steps = [0, 1].map(|chain: usize| {
+            let state = rack.chains[chain].instrument.payload.bytes().unwrap();
+            let pattern = bench.session.twin_pattern(TwinSource::Chain(state), 0);
+            pattern.unwrap().steps[0].clone()
+        });
+        assert_eq!((&steps[0].notes[..], steps[0].velocity), (&[48][..], 64));
+        assert!(steps[1].notes.is_empty());
+    }
+}
+
+#[test]
 fn every_rack_instrument_window_shows_its_own_notes_and_not_its_sibling() {
-    // The chain menu of the pinned RackCard.Chains.cs:547-560 and the Sampler. The Mosaic needs
-    // a sample, and the Synth card reads nothing from its instrument.
-    const KINDS: [i32; 13] = [1, 2, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 18];
+    // The chain menu of the pinned RackCard.Chains.cs:547-560 and the Sampler. The Synth card
+    // reads nothing from its instrument.
+    const KINDS: [i32; 14] = [1, 2, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18];
     let mut wrong = Vec::new();
     for (kind, nested) in KINDS
         .into_iter()
@@ -480,4 +672,58 @@ fn twin_and_grain_windows_edit_and_name_only_their_own_chain() {
         let sibling = sources[1 - chain].name();
         assert!(!bench.picture().contains(sibling), "{sibling}");
     }
+}
+
+/// What a window paints on the row of a label and in the area below that row.
+fn around(bench: &mut Bench, label: &str) -> [String; 2] {
+    let shapes = bench.shapes();
+    let row = text_position(&shapes, label).y;
+    [row - 12.0..row + 12.0, row + 12.0..f32::INFINITY].map(|area| {
+        shapes
+            .iter()
+            .filter(|shape| area.contains(&shape.shape.visual_bounding_rect().center().y))
+            .map(|shape| format!("{:?}\n", shape.shape))
+            .collect()
+    })
+}
+
+#[test]
+fn twin_window_marks_the_morph_and_lfo_of_its_own_voices() {
+    // TwinInstrumentCard.cs:400, 1097-1105 and TwinViews.cs:322-376.
+    let page = |pitch| {
+        let mut bench = instrument_window(18, true, pitch);
+        bench.click("LFO");
+        around(&mut bench, "Morph")
+    };
+    let silent = page(None);
+    let live = page(Some(48));
+    assert_ne!(live[0], silent[0], "sounding voices sit on the morph strip");
+    assert_ne!(live[1], silent[1], "the LFO shows its phase");
+    assert_eq!(page(Some(72)), silent);
+}
+
+#[test]
+fn sampler_and_mosaic_windows_mark_the_note_and_cutoff_of_their_own_voice() {
+    // SamplerInstrumentCard.cs:319, 425, MosaicInstrumentCard.cs:686 and
+    // SamplerViews.cs:654, 776-785.
+    let filter = |bench: &mut Bench| find_text_position(&bench.shapes(), "live").is_some();
+    let page = |pitch| {
+        let mut bench = instrument_window(1, true, pitch);
+        bench.click("Pitch");
+        let [keys, _] = around(&mut bench, "C3");
+        bench.click("Filter");
+        (keys, filter(&mut bench))
+    };
+    let silent = page(None);
+    let live = page(Some(48));
+    assert_ne!(live.0, silent.0, "the sounding key is marked");
+    assert_eq!((silent.1, live.1), (false, true));
+    assert_eq!(page(Some(72)), silent);
+
+    let mosaic = [None, Some(48), Some(72)].map(|pitch| {
+        let mut bench = instrument_window(17, true, pitch);
+        bench.scroll_to_end("Zone");
+        filter(&mut bench)
+    });
+    assert_eq!(mosaic, [false, true, false]);
 }

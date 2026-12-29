@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
-    sync::Weak,
+    sync::{Arc, Weak},
 };
 
 use eframe::egui::{self, Ui};
@@ -206,9 +206,12 @@ impl PageMode {
 
 enum NativePanel {
     Chamber(Box<ndms_effects::ChamberIrPreview>),
+    /// The stored loop.
+    Strata(Arc<[u8]>),
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
-    Twin(Vec<u8>),
+    /// The program and the rack gates in front of it.
+    Twin(Vec<u8>, Vec<twin::Gate>),
     Sampler(sampler::RackSample),
 }
 
@@ -344,13 +347,19 @@ impl Page {
                     }
                     _ => None,
                 };
-                let view = destination.clone().map(|destination| {
+                let mut view = destination.clone().map(|destination| {
                     let ir = match &self.panel {
                         Some(NativePanel::Chamber(ir)) => Some(ir.as_ref()),
                         _ => None,
                     };
                     effect_panel::View::RackChamber(destination, ir)
                 });
+                if self.builtin == 15 && matches!(address, ChildAddress::Rack { .. }) {
+                    view = Some(effect_panel::View::RackStrata(match &self.panel {
+                        Some(NativePanel::Strata(saved)) => Some(saved),
+                        _ => None,
+                    }));
+                }
                 let live = meters
                     .filter(|_| parent.value["bypassed"] != true && self.value["bypassed"] != true)
                     .and_then(|m| address.effect_readback(parent, chain, m));
@@ -383,6 +392,19 @@ impl Page {
                         | effect_panel::Request::ExportWavePrepared(..)
                         | effect_panel::Request::ExportMono(..)),
                     ) => Some(effect_panel::Request::ExportChild(Box::new(request))),
+                    // The project stores the loop, so the application follows the command.
+                    Some(effect_panel::Request::DeviceAction(action)) if self.builtin == 15 => {
+                        let bypassed =
+                            parent.value["bypassed"] == true || self.value["bypassed"] == true;
+                        address.strata(parent).map(|(target, rack)| {
+                            effect_panel::Request::RackStrata {
+                                target,
+                                rack,
+                                bypassed,
+                                action,
+                            }
+                        })
+                    }
                     Some(effect_panel::Request::DeviceAction(action)) => {
                         let sent = live.and_then(|live| live.actions).is_some_and(|actions| {
                             actions.enqueue(action.id as i32, action.index, action.value)
@@ -529,11 +551,21 @@ impl Page {
                     ),
                     twin::KIND => {
                         envelope::show(ui, card, chain, params, &mut edits, scope);
-                        if let Some(NativePanel::Twin(state)) = &self.panel {
+                        if let Some(NativePanel::Twin(state, gates)) = &self.panel {
                             let live = twin::Live {
                                 scope,
-                                input: None,
+                                keys: rack.and(meters).and_then(|meters| {
+                                    let (track, reader) =
+                                        meters.instrument_reader(chain.session, chain.track)?;
+                                    let input = reader.twin_input(track)?;
+                                    Some(twin::Keys { input, gates })
+                                }),
                                 actions,
+                                lfos: twin::lfos(|part, lfo| {
+                                    rack.and_then(|(rack, chain)| {
+                                        rack.lfo_playback(chain, part, lfo)
+                                    })
+                                }),
                             };
                             let source = ndms_session::twin::TwinSource::Chain(state);
                             twin::show(ui, card, chain, params, &mut edits, source, live);
@@ -601,7 +633,11 @@ impl Page {
                 }
                 if matches!(self.builtin, 13 | mosaic::KIND) {
                     envelope::show(ui, card, chain, params, &mut edits, scope);
-                    filter_graph::show(ui, card, chain, params, &mut edits, None);
+                    let live = filter_graph::Live {
+                        spectrum: None,
+                        scope,
+                    };
+                    filter_graph::show(ui, card, chain, params, &mut edits, live);
                 }
             }
         });
@@ -824,6 +860,9 @@ impl ChildAddress {
                                 .flatten()
                         })
                         .map(|ir| NativePanel::Chamber(Box::new(ir)))
+                } else if stage == DeviceKind::Audio && child.kind == 15 {
+                    let saved = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+                    saved.map(|bytes| NativePanel::Strata(bytes.into()))
                 } else {
                     self.instrument_chain(rack.kind)
                         .and_then(|(outer_chain, chain)| match child.kind {
@@ -831,9 +870,16 @@ impl ChildAddress {
                             aurora::KIND => {
                                 Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
                             }
-                            twin::KIND => Some(NativePanel::Twin(
-                                child.payload.bytes().unwrap_or_default().to_vec(),
-                            )),
+                            twin::KIND => {
+                                let gates = outer_chain
+                                    .map(|outer| twin::Gate::new(root.kind, &root.chains[outer]))
+                                    .into_iter()
+                                    .chain([twin::Gate::new(rack.kind, part)]);
+                                Some(NativePanel::Twin(
+                                    child.payload.bytes().unwrap_or_default().to_vec(),
+                                    gates.collect(),
+                                ))
+                            }
                             sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
                                 part.sampler.clone(),
                                 &value["sampler"],
@@ -1040,6 +1086,23 @@ impl ChildAddress {
             DeviceKind::Midi => return None,
         };
         Some((rack, chain, slot))
+    }
+
+    fn strata(
+        self,
+        parent: Card<'_>,
+    ) -> Option<(ndms_session::StrataTarget, ndms_engine::RackAddress)> {
+        let Self::Rack { outer_chain, .. } = self else {
+            return None;
+        };
+        let (rack, chain, slot) = self.rack_audio(parent)?;
+        let target = ndms_session::StrataTarget::Rack {
+            rack: parent.id,
+            outer_chain,
+            chain,
+            slot,
+        };
+        Some((target, rack))
     }
 
     fn effect_readback<'a>(

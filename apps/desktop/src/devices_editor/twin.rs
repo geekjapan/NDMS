@@ -3,6 +3,7 @@
 // Expression pad and matrix interactions follow Nota at ea4778c2.
 
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
+use ndms_instruments::LfoPlayback;
 use ndms_session::{
     Command, Stamp,
     twin::{
@@ -20,13 +21,22 @@ mod record;
 mod sequencer;
 mod sound;
 
+pub(super) use record::{Gate, Keys};
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
-    /// Live keys for step recording. A rack chain has none.
-    pub input: Option<&'a std::sync::Arc<ndms_engine::TwinInput>>,
+    /// Live keys for step recording.
+    pub keys: Option<Keys<'a>>,
     pub actions: Option<&'a ndms_effects::ActionSender>,
+    pub lfos: [[LfoPlayback; 3]; 2],
 }
+
+/// The three LFOs of both parts. One that is not running has a negative phase.
+pub(super) fn lfos(read: impl Fn(usize, usize) -> Option<LfoPlayback>) -> [[LfoPlayback; 3]; 2] {
+    std::array::from_fn(|part| std::array::from_fn(|lfo| read(part, lfo).unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -258,6 +268,7 @@ pub(super) fn show(
         ui.horizontal_wrapped(|ui| {
             controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
             controls.number(ui, &format!("{prefix}.morph"), "Morph");
+            parts::morph_strip(ui, &controls, part, live.scope);
             if !compact {
                 parts::sides(ui, &mut controls, part);
             }
@@ -277,7 +288,7 @@ pub(super) fn show(
         }
         if matches!(tab, Tab::Osc | Tab::Filter | Tab::Env | Tab::Lfo | Tab::Fx) && !compact {
             ui.push_id((tab as u8, side as u8, part as u8), |ui| {
-                sound::show(ui, &mut controls, tab, prefix, bank)
+                sound::show(ui, &mut controls, tab, (part, side), &live.lfos)
             });
         } else if tab == Tab::Voice && !compact {
             parts::voice(ui, &mut controls, key, prefix, bank, live.scope);

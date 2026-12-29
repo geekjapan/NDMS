@@ -13,6 +13,7 @@ use ndms_racks::EmbeddedSample;
 use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
 
 use super::{Card, Chain, envelope, filter_graph, parameters::Parameter, sample_selector};
+use crate::theme;
 
 mod modulation;
 mod slicing;
@@ -126,6 +127,13 @@ impl<'a> Target<'a> {
         match self {
             Self::Track { live, .. } => live,
             Self::Rack { .. } => None,
+        }
+    }
+
+    fn scope(self) -> &'a [f32] {
+        match self {
+            Self::Track { live, .. } => live.map_or(&[], |(scope, ..)| scope),
+            Self::Rack { scope, .. } => scope,
         }
     }
 
@@ -285,7 +293,7 @@ impl Editor {
                     );
                 }
                 Tab::Pitch => {
-                    root_keyboard(ui, card, chain, commands);
+                    root_keyboard(ui, card, chain, commands, target.scope());
                     controls.sliders(
                         ui,
                         commands,
@@ -301,11 +309,7 @@ impl Editor {
                     );
                 }
                 Tab::Envelope => {
-                    let scope = match target {
-                        Target::Track { live, .. } => live.map_or(&[][..], |(scope, ..)| scope),
-                        Target::Rack { scope, .. } => scope,
-                    };
-                    envelope::show(ui, card, chain, params, commands, scope);
+                    envelope::show(ui, card, chain, params, commands, target.scope());
                     controls.sliders(
                         ui,
                         commands,
@@ -320,14 +324,11 @@ impl Editor {
                     );
                 }
                 Tab::Filter => {
-                    filter_graph::show(
-                        ui,
-                        card,
-                        chain,
-                        params,
-                        commands,
-                        target.live().map(|(_, rate, audio)| (rate, audio)),
-                    );
+                    let live = filter_graph::Live {
+                        spectrum: target.live().map(|(_, rate, audio)| (rate, audio)),
+                        scope: target.scope(),
+                    };
+                    filter_graph::show(ui, card, chain, params, commands, live);
                     controls.choice(ui, commands, "Filter type", 14, &["Off", "LP", "HP", "BP"]);
                     ui.horizontal_wrapped(|ui| {
                         controls.flag(ui, commands, "Notch", 58);
@@ -1110,15 +1111,27 @@ fn move_warp(program: &mut SamplerProgram, frames: usize, index: usize, frame: u
     }
 }
 
-fn root_keyboard(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
+fn root_keyboard(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    commands: &mut Vec<Command>,
+    scope: &[f32],
+) {
+    let sounding = scope.get(4).filter(|note| **note >= 0.0);
+    let sounding = sounding.map(|note| note.round() as usize);
     let sampler = &card.value["sampler"];
     let mut root = sampler["rootNote"].as_u64().unwrap_or(60).min(127) as usize;
     let committed = root;
     let keys = (root / 12).saturating_sub(1) * 12..=((root / 12 + 2) * 12 - 1).min(127);
     ui.horizontal_wrapped(|ui| {
         for note in keys {
+            let mut name = egui::RichText::new(note_name(note));
+            if sounding == Some(note) {
+                name = name.color(theme::color(theme::GREEN)).underline();
+            }
             if ui
-                .selectable_label(root == note, note_name(note))
+                .selectable_label(root == note, name)
                 .on_hover_text(format!("Set root to {}", note_name(note)))
                 .clicked()
             {

@@ -855,8 +855,11 @@ fn step_record_uses_live_chords_until_last_release_and_disarms_off_tab() {
             events,
             Live {
                 scope: &[],
-                input: observation.twin_input(0),
+                keys: observation
+                    .twin_input(0)
+                    .map(|input| Keys { input, gates: &[] }),
                 actions: observation.instrument_actions(0),
+                ..Live::default()
             },
         )
     };
@@ -1020,8 +1023,9 @@ fn motion_record_samples_playback_steps_once_and_moves_with_the_selected_lane() 
             events,
             Live {
                 scope: &values[..n],
-                input: reader.twin_input(0),
+                keys: reader.twin_input(0).map(|input| Keys { input, gates: &[] }),
                 actions: reader.instrument_actions(0),
+                ..Live::default()
             },
         )
     };

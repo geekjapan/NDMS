@@ -456,6 +456,33 @@ impl Desktop {
             self.check_card_job()?;
             return self.export_request(ctx, *export);
         }
+        if let EffectRequest::RackStrata {
+            target: strata,
+            rack,
+            bypassed,
+            action,
+        } = target.request
+        {
+            if target.stamp != session.stamp() || !is_parent {
+                return Err("The rack changed. Select it again.".into());
+            }
+            let node = match session.track_index(target.track) {
+                Some(index) => ndms_engine::NodeId::Track(index),
+                None => ndms_engine::NodeId::Master,
+            };
+            let slot = match rack {
+                ndms_engine::RackAddress::Audio(slot) => Some(slot),
+                _ => None,
+            };
+            let place = strata::Place {
+                track: target.track,
+                target: strata,
+                effect: ndms_engine::EffectId { node, slot },
+                rack: Some(rack),
+                bypassed,
+            };
+            return self.strata_action(ctx, target.stamp, place, action);
+        }
         if let EffectRequest::MasterUtilityGain(gain) = target.request {
             if target.track != ndms_session::TrackId::MASTER
                 || target.stamp != session.stamp()
@@ -473,7 +500,18 @@ impl Desktop {
             .ok_or("The device changed. Select it again.")?;
         if let EffectRequest::DeviceAction(action) = &target.request {
             if kind == 15 {
-                return self.strata_action(ctx, &target, track, *action);
+                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
+                let place = strata::Place {
+                    track: target.track,
+                    target: target.device.into(),
+                    effect: ndms_engine::EffectId {
+                        node: ndms_engine::NodeId::Track(track),
+                        slot: Some(target.slot),
+                    },
+                    rack: None,
+                    bypassed: row["bypassed"] == true,
+                };
+                return self.strata_action(ctx, target.stamp, place, *action);
             }
             self.playback
                 .submit_card_action(session, track, target.slot, kind, *action)
@@ -607,7 +645,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let rack_sample = self.card_job.take().and_then(|job| job.rack_sample);
+        let (storing_loop, rack_sample) = self
+            .card_job
+            .take()
+            .map_or((false, None), |job| (job.storing_loop, job.rack_sample));
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -654,7 +695,9 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Replace,
                 };
-                let previous = rack_sample.map(|_| workspace.session.document_identity());
+                // These edits leave the chain around an open rack device as it is.
+                let previous = (storing_loop || rack_sample.is_some())
+                    .then(|| workspace.session.document_identity());
                 let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
                     .then(|| crate::RoutingEdit::before(&workspace.session));
                 match workspace.session.commit_preview(*edit) {

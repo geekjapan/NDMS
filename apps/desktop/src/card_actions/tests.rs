@@ -372,6 +372,9 @@ fn local_strata_actions_validate_layers_and_do_not_expand_the_mcp_commands() {
 ))]
 mod capture {
     use super::*;
+    use ndms_engine::RackAddress;
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
     fn wait(app: &mut Desktop, ctx: &Context, condition: impl Fn(&Desktop) -> bool) {
         let start = Instant::now();
         loop {
@@ -841,6 +844,201 @@ mod capture {
         let session = &app.workspace.as_ref().unwrap().session;
         assert!(session.strata_state(device).unwrap().is_some());
         assert!(app.palette_available());
+    }
+
+    /// One playing note into a rack whose two chains hold a Strata each.
+    fn running_rack(address: RackAddress) -> (Desktop, Context) {
+        let ctx = Context::default();
+        let strata = |source| Chain {
+            trigger: 60,
+            instrument: source,
+            effects: vec![Child {
+                kind: 15,
+                params: vec![100.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                ..Child::default()
+            }],
+            ..Chain::default()
+        };
+        let synth = || Child {
+            kind: 0,
+            ..Child::default()
+        };
+        let rack = |kind| RackState {
+            chains: vec![strata(synth()), strata(synth())],
+            ..RackState::empty(kind)
+        };
+        let state = match address {
+            RackAddress::Audio(_) => rack(RackKind::Audio),
+            RackAddress::Instrument => rack(RackKind::Instrument),
+            _ => RackState {
+                chains: vec![
+                    strata(synth()),
+                    strata(Child {
+                        kind: 4,
+                        payload: Payload::Rack(Box::new(rack(RackKind::Drum))),
+                        ..Child::default()
+                    }),
+                ],
+                ..RackState::empty(RackKind::Instrument)
+            },
+        };
+        let (document, state) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&state.encode().unwrap())
+            .unwrap();
+        let (instrument, devices) = match address {
+            RackAddress::Audio(_) => (
+                serde_json::json!({"kind":0}),
+                serde_json::json!([{"builtinKind":5,"state":state}]),
+            ),
+            _ => (
+                serde_json::json!({"kind":3,"state":state}),
+                serde_json::json!([]),
+            ),
+        };
+        let document = document
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,
+                "transport":{"bpm":120,"timeSigNumerator":3,"timeSigDenominator":4},
+                "tracks":[{"type":1,"instrument":instrument,"devices":devices,
+                    "midiClips":[{"startBeat":0,"lengthBeats":64,"notes":[
+                        {"pitch":60,"start":0,"length":32,"velocity":0.8}
+                    ]}]}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        wait(&mut app, &ctx, |a| {
+            ready(a) && a.playback.playing && a.playback.beat > 0.0
+        });
+        (app, ctx)
+    }
+
+    #[test]
+    fn a_strata_in_a_rack_records_into_its_own_chain_and_sets_the_tempo() {
+        for address in [
+            RackAddress::Audio(0),
+            RackAddress::Instrument,
+            RackAddress::Drum(1),
+        ] {
+            let (mut app, ctx) = running_rack(address);
+            // Mute and note edits take the running audio rack over into a new graph.
+            publish_session_edit(&mut app, &ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let track = session.track_id(0).unwrap();
+            let (stage, outer_chain) = match address {
+                RackAddress::Audio(_) => (DeviceKind::Audio, None),
+                RackAddress::Drum(outer) => (DeviceKind::Instrument, Some(outer)),
+                _ => (DeviceKind::Instrument, None),
+            };
+            let rack = session.device_id(track, stage, 0).unwrap();
+            let send = |app: &mut Desktop, id, index, value| {
+                let request = EffectTarget {
+                    stamp: app.workspace.as_ref().unwrap().session.stamp(),
+                    track,
+                    device: rack,
+                    slot: 0,
+                    request: EffectRequest::RackStrata {
+                        target: ndms_session::StrataTarget::Rack {
+                            rack,
+                            outer_chain,
+                            chain: 1,
+                            slot: 0,
+                        },
+                        rack: address,
+                        bypassed: false,
+                        action: ndms_effects::DeviceAction { id, index, value },
+                    },
+                };
+                app.card_request(&ctx, request).unwrap();
+            };
+            let scopes = |app: &Desktop| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                let meters = app.playback.device_meters(session).unwrap();
+                [0, 1].map(|chain| {
+                    let effect = meters.rack_effect(session, track, address, chain, 0);
+                    let mut scope = [0.0; 35];
+                    assert_eq!(effect.unwrap().observer.read_scope(&mut scope), scope.len());
+                    scope
+                })
+            };
+            let level = |app: &Desktop| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                let meters = app.playback.device_meters(session).unwrap();
+                let rack = meters.rack(session, track, address).unwrap();
+                rack.chain_level(1).unwrap()
+            };
+            let loops = |app: &Desktop| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                let state = session.rack_state(rack).unwrap();
+                let state = match outer_chain.map(|outer| &state.chains[outer]) {
+                    Some(chain) => chain.instrument.payload.rack().unwrap().clone(),
+                    None => state,
+                };
+                [0, 1].map(|chain: usize| {
+                    let child = &state.chains[chain].effects[0];
+                    child.payload.bytes().unwrap().to_vec()
+                })
+            };
+            wait(&mut app, &ctx, |app| level(app) > 0.0);
+
+            let before = app.workspace.as_ref().unwrap().session.stamp();
+            let instance = scopes(&app)[1][34];
+            send(&mut app, 0, 0, 0.0);
+            wait(&mut app, &ctx, |app| scopes(app)[1][0] == 1.0);
+            let started = app.playback.beat;
+            wait(&mut app, &ctx, |app| app.playback.beat > started + 2.05);
+            assert!(loops(&app).iter().all(Vec::is_empty));
+            send(&mut app, 2, 0, 0.0);
+            wait(&mut app, &ctx, ready);
+            let [other, take] = loops(&app);
+            assert!(other.is_empty(), "{address:?} stored into the sibling");
+            let info = ndms_session::StrataStateInfo::read(&mut take.as_slice(), take.len() as u64)
+                .unwrap();
+            assert_eq!(info.layers.len(), 1);
+            // StrataDeviceBody.cs:483-485. The song takes the tempo of a closed first pass.
+            let session = &app.workspace.as_ref().unwrap().session;
+            let bpm = (18_000.0 * f64::from(info.sample_rate) / info.frames as f64).round() / 100.0;
+            assert_eq!(session.document().manifest()["transport"]["bpm"], bpm);
+            assert_eq!(session.stamp().revision, before.revision + 1);
+            let [idle, live] = scopes(&app);
+            assert_eq!((idle[0], idle[3]), (0.0, 0.0));
+            assert_eq!(live[0], 2.0, "{address:?} stopped the loop");
+            assert_eq!(live[34], instance, "{address:?} replaced the processor");
+            wait(&mut app, &ctx, |app| level(app) > 0.0);
+
+            send(&mut app, 6, 0, 1.0);
+            wait(&mut app, &ctx, ready);
+            assert_eq!(scopes(&app)[1][8], 1.0);
+            assert_eq!(loops(&app)[1][24..28], 1_i32.to_le_bytes());
+
+            // The pinned engine edits notes without touching the devices.
+            publish_session_edit(&mut app, &ctx);
+            wait(&mut app, &ctx, |app| scopes(app)[1][0] == 2.0);
+            assert_eq!(scopes(&app)[1][34], instance, "{address:?} lost the loop");
+            let position = scopes(&app)[1][2];
+            wait(&mut app, &ctx, |app| scopes(app)[1][2] != position);
+
+            // A take that is still open when the transport stops is stored too.
+            send(&mut app, 1, 0, 0.0);
+            wait(&mut app, &ctx, |app| scopes(app)[1][3] == 2.0);
+            app.playback.stop();
+            app.tick_strata(&ctx);
+            wait(&mut app, &ctx, ready);
+            let two = loops(&app)[1].clone();
+            let info =
+                ndms_session::StrataStateInfo::read(&mut two.as_slice(), two.len() as u64).unwrap();
+            assert_eq!(info.layers.len(), 2);
+            send(&mut app, 5, 0, 0.0);
+            finish(&mut app, &ctx, false);
+            assert!(loops(&app).iter().all(Vec::is_empty));
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(loops(&app)[1], two);
+        }
     }
 
     #[test]

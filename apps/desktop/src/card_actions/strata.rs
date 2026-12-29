@@ -4,20 +4,57 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 use ndms_effects::{DeviceAction, EffectObserver, StrataStatus};
-use ndms_session::{DeviceId, Stamp, StrataLayerEdit};
+use ndms_engine::{EffectId, RackAddress};
+use ndms_session::{ProjectSession, Stamp, StrataLayerEdit, StrataTarget, TrackId};
 
-use super::{Completed, EffectTarget};
-use crate::Desktop;
+use super::Completed;
+use crate::{
+    Desktop,
+    playback::{DeviceMeters, NestedEffect},
+};
+
+/// One Strata and the processor that runs it.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub(super) track: TrackId,
+    pub(super) target: StrataTarget,
+    /// The insert, or the rack around it.
+    pub(super) effect: EffectId,
+    pub(super) rack: Option<RackAddress>,
+    pub(super) bypassed: bool,
+}
+
+impl Place {
+    fn processor<'a>(
+        &self,
+        session: &ProjectSession,
+        meters: &'a DeviceMeters,
+    ) -> Option<NestedEffect<'a>> {
+        match (self.target, self.rack) {
+            (StrataTarget::Rack { chain, slot, .. }, Some(rack)) => {
+                meters.rack_effect(session, self.track, rack, chain, slot)
+            }
+            _ => {
+                let (rate, observer) = meters.effect(session, self.track, self.effect.slot?)?;
+                Some(NestedEffect {
+                    rate,
+                    observer,
+                    actions: None,
+                })
+            }
+        }
+    }
+}
 
 pub(crate) struct Capture {
     stamp: Stamp,
-    device: DeviceId,
-    effect: ndms_engine::EffectId,
-    request: ndms_realtime::SessionRequestId,
+    place: Place,
+    /// Commands to a rack leave no receipt.
+    request: Option<ndms_realtime::SessionRequestId>,
     observer: EffectObserver,
     before: StrataStatus,
     first_pass: bool,
-    meters: crate::playback::DeviceMeters,
+    meters: DeviceMeters,
     stalled_since: Option<Instant>,
 }
 
@@ -29,8 +66,8 @@ impl Desktop {
     pub(super) fn strata_action(
         &mut self,
         ctx: &Context,
-        target: &EffectTarget,
-        track: usize,
+        expected: Stamp,
+        place: Place,
         action: DeviceAction,
     ) -> Result<(), String> {
         if !ndms_effects::accepts_live_action(15, action) {
@@ -41,35 +78,34 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
-        let expected = target.stamp;
-        let device = target.device;
+        let target = place.target;
         if self.card_job.is_some()
             || self.strata_capture.as_ref().is_some_and(|old| {
                 old.stamp != expected
-                    || old.device != device
-                    || self.playback.card_action_pending(old.request)
+                    || old.place.target != target
+                    || old
+                        .request
+                        .is_some_and(|request| self.playback.card_action_pending(request))
             })
         {
             return Err("Finish the current device operation first.".into());
         }
         let layer = action.index as usize;
-        let bypassed = session.document().manifest()["tracks"][track]["devices"][target.slot]["bypassed"]
-            == true;
-        if !self.playback.playing || bypassed {
+        if !self.playback.playing || place.bypassed {
             if self.strata_capture.is_some() || action.id < 5 {
                 return Err("Start playback with Strata enabled to use the loop transport.".into());
             }
             let snapshot = session.command_snapshot();
             return self.start_card_job(ctx, true, move || {
                 let edit = match action.id {
-                    5 => snapshot.preview_strata_state(device, None),
+                    5 => snapshot.preview_strata_state(target, None),
                     6 => snapshot.preview_strata_layer(
-                        device,
+                        target,
                         layer,
                         StrataLayerEdit::Muted(action.value == 1.0),
                     ),
                     _ => snapshot.preview_strata_layer(
-                        device,
+                        target,
                         layer,
                         StrataLayerEdit::GainDb(action.value),
                     ),
@@ -88,10 +124,10 @@ impl Desktop {
             .playback
             .device_meters(session)
             .ok_or("Waiting for audio.")?;
-        let observer = meters
-            .effect(session, target.track, target.slot)
-            .map(|(_, o)| o.clone())
+        let processor = place
+            .processor(session, &meters)
             .ok_or("Waiting for the Strata processor.")?;
+        let observer = processor.observer.clone();
         let before = observer.strata_status().ok_or("Strata is updating.")?;
         if (action.id >= 6 && (before.recording || layer >= before.layers))
             || ((2..=5).contains(&action.id) && before.layers == 0 && self.strata_capture.is_none())
@@ -99,17 +135,31 @@ impl Desktop {
         {
             return Err("This action is unavailable for the current layers.".into());
         }
-        let request = self
-            .playback
-            .submit_card_action(session, track, target.slot, 15, action)?;
+        let request = match (place.effect, place.rack) {
+            (
+                EffectId {
+                    node: ndms_engine::NodeId::Track(track),
+                    slot: Some(slot),
+                },
+                None,
+            ) => Some(
+                self.playback
+                    .submit_card_action(session, track, slot, 15, action)?,
+            ),
+            _ => {
+                let sent = processor.actions.is_some_and(|actions| {
+                    actions.enqueue(action.id as i32, action.index, action.value)
+                });
+                if !sent {
+                    return Err("The device did not take the command.".into());
+                }
+                None
+            }
+        };
         if before.recording || self.strata_capture.is_some() || !matches!(action.id, 2 | 3) {
             self.strata_capture = Some(Capture {
                 stamp: expected,
-                device,
-                effect: ndms_engine::EffectId {
-                    node: ndms_engine::NodeId::Track(track),
-                    slot: Some(target.slot),
-                },
+                place,
                 request,
                 observer,
                 before,
@@ -146,14 +196,17 @@ impl Desktop {
             return;
         }
         // Stop can cancel a command before it reaches the processor. Keep any take already in progress.
-        if self.playback.superseded_strata == Some(capture.request)
+        if capture.request.is_some()
+            && self.playback.superseded_strata == capture.request
             && !capture.before.recording
             && !capture.before.queued
         {
             return;
         }
         let status = capture.observer.strata_status();
-        let pending = self.playback.card_action_pending(capture.request);
+        let pending = capture
+            .request
+            .is_some_and(|request| self.playback.card_action_pending(request));
         let Some(status) = status
             .filter(|s| !pending && !s.recording && !s.queued && s.take != capture.before.take)
         else {
@@ -198,11 +251,11 @@ impl Desktop {
                 return Err("The Strata loop changed while copying it.".into());
             }
             let edit = snapshot
-                .preview_strata_capture(capture.device, bytes.as_deref(), bpm)
+                .preview_strata_capture(capture.place.target, bytes.as_deref(), bpm)
                 .map_err(|error| error.to_string())?;
             Ok(Completed::Edit {
                 expected,
-                applied_to: Some((capture.meters, capture.effect)),
+                applied_to: Some((capture.meters, capture.place.effect)),
                 label: "Strata loop",
                 edit: Box::new(edit),
             })
