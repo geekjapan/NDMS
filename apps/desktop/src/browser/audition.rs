@@ -19,8 +19,9 @@ use ndms_session::{
 };
 use serde_json::json;
 
+use super::mosaic_packs::PackPreset;
 use super::sample_player::{self, Sample};
-use crate::{playback::Playback, theme, workspace_ui::project_focus};
+use crate::{playback::Playback, settings::Translation, theme, workspace_ui::project_focus};
 
 mod demo;
 mod input;
@@ -38,9 +39,26 @@ pub(super) struct DevicePreview {
     subject: Subject,
 }
 
+/// The sound that a Mosaic preview plays.
+#[derive(Clone)]
+enum Multisample {
+    Factory(&'static str),
+    Pack(Arc<PackPreset>),
+}
+
+impl PartialEq for Multisample {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Factory(a), Self::Factory(b)) => a == b,
+            (Self::Pack(a), Self::Pack(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum Subject {
-    Notes(PresetPatch, Input, Option<&'static str>),
+    Notes(PresetPatch, Input, Option<Multisample>),
     Effect(PresetPatch),
     Kit { id: String, rhythm: bool },
 }
@@ -70,13 +88,14 @@ impl Plan {
     }
 
     pub(super) fn show_info(&self, ui: &mut Ui, audition: Option<&Audition>) {
+        let tr = &Translation::shared(ui.ctx());
         let title = self.preview.title();
         ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
             .on_hover_text(title);
         let mut detail = match &self.preview.subject {
-            Subject::Notes(_, input, _) => input.label().to_owned(),
+            Subject::Notes(_, input, _) => tr.text(input.label()).to_owned(),
             Subject::Kit { id, .. } => {
-                let groove = Input::Groove.label();
+                let groove = tr.text(Input::Groove.label());
                 match kit_by_id(id) {
                     Some(kit) if kit.name != self.preview.name => {
                         format!("{groove} · {}", kit.name)
@@ -87,7 +106,7 @@ impl Plan {
             Subject::Effect(_) => self
                 .sample
                 .as_ref()
-                .map_or_else(|| self.demo.label().to_owned(), SampleInput::name),
+                .map_or_else(|| tr.text(self.demo.label()).to_owned(), SampleInput::name),
         };
         if let Some(State::Ready(pcm) | State::Playing(pcm, _)) = audition.map(|task| &task.state) {
             let hundredths = pcm.samples.len() as u64 * 100 / u64::from(pcm.rate);
@@ -101,7 +120,7 @@ impl Plan {
             .on_hover_text(detail);
     }
 
-    fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
+    pub(super) fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
         if cancelled.load(Relaxed) {
             return Err("Audition cancelled.".into());
         }
@@ -111,7 +130,7 @@ impl Plan {
                 render_audio_effect(patch, input, cancelled)
             }
             Subject::Notes(patch, input, mosaic) => {
-                render_phrase(patch, input.phrase(), mosaic, cancelled)
+                render_phrase(patch, input.phrase(), mosaic.as_ref(), cancelled)
             }
             Subject::Kit { id, rhythm } => render(kit_excerpt(&id, rhythm, cancelled)?, cancelled),
         }
@@ -156,7 +175,15 @@ impl DevicePreview {
             && preset.name() != "Init"
             && let Subject::Notes(_, _, source) = &mut preview.subject
         {
-            *source = Some(preset.name());
+            *source = Some(Multisample::Factory(preset.name()));
+        }
+        preview
+    }
+
+    fn pack(preset: &Arc<PackPreset>) -> Self {
+        let mut preview = Self::preset(&preset.name, preset.patch.clone());
+        if let Subject::Notes(_, _, source) = &mut preview.subject {
+            *source = Some(Multisample::Pack(preset.clone()));
         }
         preview
     }
@@ -224,15 +251,18 @@ impl DevicePreview {
     }
 
     pub(super) fn button(ui: &mut Ui, name: &str, enabled: bool) -> bool {
-        let label = format!("Preview {name}");
+        let tr = &Translation::shared(ui.ctx());
+        let label = tr.format("Preview {0}", &[name]);
         let response = ui
             .add_enabled(
                 enabled,
-                egui::Button::new(theme::secondary("Play"))
+                egui::Button::new(theme::secondary(tr.text("Play")))
                     .min_size(egui::vec2(Self::BUTTON_WIDTH, 20.0)),
             )
             .on_hover_text(&label)
-            .on_disabled_hover_text("Preview is unavailable during the current operation.");
+            .on_disabled_hover_text(
+                tr.text("Preview is unavailable during the current operation."),
+            );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.as_str())
         });
@@ -489,7 +519,7 @@ impl Audition {
 fn render_phrase(
     patch: PresetPatch,
     phrase: Phrase,
-    mosaic: Option<&str>,
+    mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
 ) -> Result<Audio, String> {
     render(
@@ -714,7 +744,7 @@ fn preset_notes(
     patch: PresetPatch,
     phrase: Phrase,
     bpm: f64,
-    mosaic: Option<&str>,
+    mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
 ) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
@@ -803,7 +833,7 @@ fn prepare_instrument_source(
     session: &mut ProjectSession,
     track: TrackId,
     builtin_kind: i32,
-    mosaic: Option<&str>,
+    mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cancelled.load(Relaxed) {
@@ -844,11 +874,19 @@ fn prepare_instrument_source(
             )?;
         }
         17 => {
-            let sound = factory_mosaic_presets()
-                .iter()
-                .find(|preset| preset.name == mosaic.unwrap_or("Felt Piano"))
-                .ok_or("The stock Mosaic preview source is unavailable.")?;
-            let preset = PreparedFactoryMosaicPreset::prepare(sound, || cancelled.load(Relaxed))?;
+            let cancelled = || cancelled.load(Relaxed);
+            let factory = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
+                let sound = factory_mosaic_presets()
+                    .iter()
+                    .find(|preset| preset.name == name)
+                    .ok_or("The stock Mosaic preview source is unavailable.")?;
+                Ok(PreparedFactoryMosaicPreset::prepare(sound, cancelled)?)
+            };
+            let preset = match mosaic {
+                Some(Multisample::Pack(preset)) => preset.prepare(&cancelled)?,
+                Some(Multisample::Factory(name)) => factory(name)?,
+                None => factory("Felt Piano")?,
+            };
             session.apply(
                 session.stamp(),
                 &[Command::LoadFactoryMosaicPreset {

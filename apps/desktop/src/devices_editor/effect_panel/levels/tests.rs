@@ -215,6 +215,20 @@ fn level_uses_the_routed_track_until_a_standard_replaces_it_and_manual_match_use
 }
 
 #[test]
+fn ceiling_level_names_the_peaks_of_its_four_second_window() {
+    // CeilingDeviceBody.cs:521
+    let ctx = editor::test_context();
+    let song = panel_tests::session(14);
+    let mut scope = render_observation(14);
+    (scope[23], scope[24]) = (-3.04, -6.5);
+    let frame = narrow_frame(&ctx, &song, &scope, 0.0, ceiling);
+    editor::text_position(&frame.shapes, "Window 4 s · in -3.0 dBFS → out -6.5 dBFS");
+    scope[23] = -120.0;
+    let frame = narrow_frame(&ctx, &song, &scope, 0.1, ceiling);
+    editor::text_position(&frame.shapes, "Window 4 s · no signal");
+}
+
+#[test]
 fn ceiling_tabs_show_peak_holds_and_dispatch_distinct_transient_resets() {
     let ctx = editor::test_context();
     let song = panel_tests::session(14);
