@@ -504,10 +504,9 @@ fn f2008_assistant_stays_beside_the_filled_editor_and_guides_restore_what_they_n
     let tree = h.frame(vec![]);
     let close = bounds(&tree, "Close Assistant");
     assert!(close.left() > bounds(&tree, "Open clips").right());
-    assert!(
-        node(&tree, "Close Scripts").is_none(),
-        "scripts stay suspended"
-    );
+    let scripts = bounds(&tree, "Close Scripts");
+    assert!(scripts.left() > bounds(&tree, "Open clips").right());
+    assert!(scripts.bottom() <= close.top());
     for label in SPLIT_CONTROLS {
         assert!(node(&tree, label).is_none(), "{label}");
     }

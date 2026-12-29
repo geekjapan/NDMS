@@ -414,8 +414,8 @@ impl Desktop {
     pub(super) fn right_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let recorder_allowed = self.script_recorder_interaction_available();
         let workspace = self.workspace.as_ref().filter(|_| !self.show_welcome);
-        // A filled editor folds the main view away. Scripts run only beside it.
-        let scripts = self.scripts_visible && workspace.is_some() && !self.clip_maximized;
+        // Nota keeps this column outside the body, so a filled editor leaves it in place.
+        let scripts = self.scripts_visible && workspace.is_some();
         let assistant = self.assistant_visible();
         let area = ctx.available_rect();
         if self.modal.is_some()

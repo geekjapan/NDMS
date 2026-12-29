@@ -4720,7 +4720,6 @@ impl Desktop {
     fn script_confirmation_available(&self) -> bool {
         self.scripts_visible
             && !self.show_welcome
-            && !self.clip_maximized
             && self.pending_project_save.is_none()
             && self.modal.is_none()
             && !self.operation_modal_active()
