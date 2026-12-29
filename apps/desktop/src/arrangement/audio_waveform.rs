@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Audio edge behavior follows Nota ClipArrangementOps.cpp at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use super::*;
+use crate::song::Waveform;
+use ndms_session::{ClipAdsr, ClipEnvelopeLane, ClipEnvelopePoint, ClipLoop, ClipWarp};
+
+pub(super) struct AudioWaveform<'a> {
+    wave: &'a Waveform,
+    start: f64,
+    length: f64,
+    reverse: bool,
+    gain: f32,
+    source: Source,
+    region: Option<ClipLoop>,
+    loop_timing: Option<(f64, f64)>,
+    pub(super) adsr: ClipAdsr,
+    volume: Vec<ClipEnvelopePoint>,
+}
+
+enum Source {
+    Linear { offset: f64, end: f64, rate: f64 },
+    Warped { mapping: ClipWarp, window: [f64; 2] },
+}
+
+impl<'a> AudioWaveform<'a> {
+    pub(super) fn read(
+        wave: &'a Waveform,
+        authored: &Value,
+        start: f64,
+        length: f64,
+        gain: f64,
+        reverse: bool,
+        source_start: usize,
+    ) -> Self {
+        let offset = authored["sourceOffsetFrames"]
+            .as_f64()
+            .unwrap_or(source_start as f64);
+        let end = authored["lengthFrames"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map_or(wave.frames as f64, |n| offset + n as f64)
+            .min(wave.frames as f64)
+            .max(offset);
+        let rate = f64::from(wave.sample_rate)
+            * (authored["pitchSemitones"].as_f64().unwrap_or(0.) / 12.).exp2();
+        let source = if authored["warpEnabled"].as_i64().unwrap_or(0) != 0
+            && let Some(mapping) = warp::read_mapping(authored, offset..end, length, true)
+        {
+            Source::Warped {
+                window: warp::play_window(authored, mapping.beats),
+                mapping,
+            }
+        } else {
+            Source::Linear { offset, end, rate }
+        };
+        let timing = &authored["loopTiming"];
+        Self {
+            wave,
+            start,
+            length,
+            reverse,
+            gain: gain as f32,
+            source,
+            region: midi_loop(authored),
+            loop_timing: timing["duration"]
+                .as_f64()
+                .map(|duration| (timing["offset"].as_f64().unwrap_or(0.), duration)),
+            adsr: audio_view::read_adsr(authored),
+            volume: audio_tools::read_points(authored, ClipEnvelopeLane::Volume),
+        }
+    }
+
+    pub(super) fn set_linear(&mut self, offset: f64, frames: f64, rate: f64) {
+        self.source = Source::Linear {
+            offset,
+            end: offset + frames,
+            rate,
+        };
+    }
+
+    pub(super) fn trim_playback(
+        mut self,
+        item: ClipTarget<'_>,
+        edge: TrimEdge,
+        target: f64,
+    ) -> Option<TrimEdit<'a>> {
+        let end = self.start + self.length;
+        let (first, last, minimum) = if self.region.is_some() {
+            (0., f64::INFINITY, 1e-4)
+        } else if let Source::Warped {
+            mapping,
+            window: [low, high],
+        } = &self.source
+        {
+            let before = if self.reverse {
+                mapping.beats - high
+            } else {
+                *low
+            };
+            let after = if self.reverse {
+                *low
+            } else {
+                mapping.beats - high
+            };
+            (
+                (self.start - before).max(0.),
+                end + after,
+                mapping.beats.min(1e-4),
+            )
+        } else {
+            return None;
+        };
+        let (start, end) = match edge {
+            TrimEdge::Start => (target.clamp(first, (end - minimum).max(first)), end),
+            TrimEdge::End => (
+                self.start,
+                target.clamp((self.start + minimum).min(last), last),
+            ),
+        };
+        let delta = start - self.start;
+        let length = end - start;
+        if delta.abs() < 1e-9 && (length - self.length).abs() < 1e-9 {
+            return None;
+        }
+        if let Some(region) = &mut self.region {
+            region.offset += delta;
+            if let Some((offset, _)) = &mut self.loop_timing {
+                *offset += delta;
+            }
+        } else if let Source::Warped { window, .. } = &mut self.source {
+            if self.reverse {
+                window[1] -= delta;
+                window[0] = window[1] - length;
+            } else {
+                window[0] += delta;
+                window[1] = window[0] + length;
+            }
+        }
+        self.start = start;
+        self.length = length;
+        let midi_count = item
+            .track
+            .clips
+            .iter()
+            .rev()
+            .take_while(|clip| matches!(clip.content, ClipContent::Midi(_)))
+            .count();
+        Some(TrimEdit {
+            start,
+            end,
+            commands: vec![Command::SetArrangementClipPlacement {
+                track: item.track.id,
+                index: midi_count + item.index,
+                start_beat: start,
+                length_beats: Some(length),
+            }],
+            audio: Some(self),
+        })
+    }
+
+    fn phase(&self, local: f64) -> f64 {
+        self.region.map_or(local, |region| {
+            region.begin + (region.offset + local).rem_euclid(region.end - region.begin)
+        })
+    }
+
+    pub(super) fn paint(
+        &self,
+        painter: &Painter,
+        area: Rect,
+        ink: Color32,
+        scale: Scale<'_>,
+        tempo: &TempoMap,
+    ) {
+        let (shape_offset, shape_length) = self.loop_timing.unwrap_or((0., self.length));
+        let anchor = self.start - shape_offset;
+        let begin = tempo.seconds_at(anchor);
+        let local = |x| (scale.beat(x) - self.start).clamp(0., self.length);
+        let position = |phase: f64| match &self.source {
+            Source::Warped {
+                window: [low, high],
+                ..
+            } => {
+                if self.reverse {
+                    high - phase
+                } else {
+                    low + phase
+                }
+            }
+            Source::Linear { offset, end, rate } => {
+                let frames = (tempo.seconds_at(anchor + phase) - begin) * rate;
+                if self.reverse {
+                    end - frames
+                } else {
+                    offset + frames
+                }
+            }
+        };
+        audio_view::waveform_with_envelope(
+            painter,
+            area,
+            self.wave,
+            (waveform_style(), ink),
+            self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
+            |x| {
+                let at = position(self.phase(local(x)));
+                match &self.source {
+                    Source::Warped {
+                        mapping,
+                        window: [low, high],
+                    } => warp::source_at(&mapping.markers, at.clamp(*low, *high)),
+                    Source::Linear { offset, end, .. } => at.clamp(*offset, *end),
+                }
+            },
+            |x| {
+                let beat = local(x);
+                let phase = self.phase(beat);
+                if self.region.is_some() {
+                    let at = position(phase);
+                    let audible = match &self.source {
+                        Source::Warped {
+                            window: [low, high],
+                            ..
+                        } => (*low..=*high).contains(&at),
+                        Source::Linear { offset, end, .. } => (*offset..=*end).contains(&at),
+                    };
+                    if !audible {
+                        return 0.;
+                    }
+                }
+                self.gain
+                    * audio_view::gain_at(self.adsr, beat + shape_offset, shape_length)
+                    * audio_tools::volume_at(&self.volume, phase)
+            },
+        );
+    }
+}

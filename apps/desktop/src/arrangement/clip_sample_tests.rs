@@ -385,6 +385,115 @@ fn load_trim_waveform(workspace: &mut Workspace) {
 }
 
 #[test]
+fn audio_edge_drag_trims_warp_and_loop_without_moving_the_source_or_its_markers() {
+    for (reversed, looped, left, delta) in [
+        (false, false, true, 0.25_f64),
+        (true, false, true, 0.25),
+        (false, false, false, -0.25),
+        (true, false, false, -0.25),
+        (false, false, false, 0.75),
+        (true, false, true, -0.75),
+        (true, true, true, 0.25),
+        (false, true, false, 0.75),
+    ] {
+        let ctx = Context::default();
+        let (temp, mut app) = project_with(&ctx, |manifest| {
+            warp_arrangement_clip(manifest);
+            let track = &mut manifest["tracks"][0];
+            track["midiClips"] = json!([{"startBeat":5., "lengthBeats":1.,"notes":[]}]);
+            let clips = track["audioClips"].as_array_mut().unwrap();
+            clips.truncate(1);
+            let clip = &mut clips[0];
+            clip["warpMode"] = json!(5);
+            clip["reversed"] = json!(reversed);
+            clip["warpMarkers"][2]["extra"] = json!(42);
+            clip["adsr"] = json!({"attack":0.01,"release":0.01});
+            clip["volumeEnvelope"] = json!([{"beat":0.0,"value":0.875},{"beat":0.75,"value":0.5}]);
+            clip["panEnvelope"] = json!([{"beat":0.0,"value":-0.25}]);
+            if looped {
+                clip["loop"] = json!({"begin":0.0,"end":0.5,"offset":0.125,"duration":1.0});
+                clip["loopTiming"] = json!({"offset":0.5,"duration":3.0});
+            }
+        });
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace.arrangement.pixels_per_beat = 128.;
+        workspace.arrangement.grid_settings.snap = false;
+        load_trim_waveform(workspace);
+        let before = session(&app).document().manifest().clone();
+        let start = pos2(
+            8. + HEADER + if left { 128. + 1. } else { 256. - 1. },
+            8. + OVERVIEW + sections::HEIGHT + RULER + ROW / 2.,
+        );
+        let end = start + vec2((delta * 128.) as f32, 0.);
+        for time in [0., 1.] {
+            press(&mut app, &ctx, time, start);
+            frame(&mut app, &ctx, time + 0.25, vec![Event::PointerMoved(end)]);
+            assert_eq!(session(&app).document().manifest(), &before);
+            if time == 0. {
+                frame(
+                    &mut app,
+                    &ctx,
+                    0.5,
+                    vec![Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            frame(&mut app, &ctx, time + 0.75, vec![pointer(end, false)]);
+            if time == 0. {
+                assert_eq!(session(&app).document().manifest(), &before);
+                assert!(!session(&app).can_undo());
+            }
+        }
+        let mut expected = before.clone();
+        let clip = &mut expected["tracks"][0]["audioClips"][0];
+        let actual_delta = if looped {
+            delta
+        } else {
+            delta.clamp(-0.5, 0.5)
+        };
+        if left {
+            clip["startBeat"] = json!(1.0 + actual_delta);
+        }
+        if looped {
+            if left {
+                clip["loop"]["offset"] = json!(0.125 + delta);
+                clip["loopTiming"]["offset"] = json!(0.5 + delta);
+            }
+            clip["loop"]["duration"] = json!(if left { 1.0 - delta } else { 1.0 + delta });
+        } else if left != reversed {
+            clip["warpPlayStart"] = json!(0.5 + if left { actual_delta } else { -actual_delta });
+        } else {
+            clip["warpPlayEnd"] = json!(1.5 + if left { -actual_delta } else { actual_delta });
+        }
+        assert_eq!(
+            session(&app).document().manifest(),
+            &expected,
+            "{reversed} {looped} {left} {delta}"
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(!session(&app).can_undo());
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &expected);
+        let saved = temp.path().join("edited.nota");
+        ndms_storage::save_as(session(&app).document(), &saved).unwrap();
+        let opened = ProjectDocument::open(&saved).unwrap();
+        let sample = &opened.manifest()["tracks"][0]["audioClips"][0]["sample"];
+        assert_eq!(
+            fs::read(opened.resolve_sample(sample.as_str().unwrap()).unwrap()).unwrap(),
+            fs::read(temp.path().join("Samples.nota/samples/input.wav")).unwrap()
+        );
+        expected["tracks"][0]["audioClips"][0]["sample"] = sample.clone();
+        assert_eq!(opened.manifest()["tracks"], expected["tracks"]);
+    }
+}
+
+#[test]
 fn f2129_narrow_unfaded_mid_edge_still_trims_instead_of_writing_a_release() {
     for height in [ROW, 49.0, 54.0, 30.0, 47.0, 128.0] {
         let ctx = Context::default();
