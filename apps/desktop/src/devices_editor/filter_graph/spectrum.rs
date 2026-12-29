@@ -4,13 +4,61 @@
 
 use std::f32::consts::TAU;
 
+use eframe::egui::{Id, Ui};
+
 use super::response::Filter;
 
 pub(crate) const SPECTRUM_SAMPLES: usize = 2048;
-const BANDS: usize = 128;
+pub(super) const BANDS: usize = 128;
+/// How long the pinned graph waits between two readings, in seconds.
+const READING: f64 = 0.033;
 
 pub(super) fn bands(rate: f64, samples: &[f32], filter: &Filter) -> Option<[f32; BANDS]> {
     spectrum_bands(rate, samples, |x| filter.axis_hz(x))
+}
+
+#[derive(Clone)]
+struct Heard {
+    bands: [f32; BANDS],
+    read: f64,
+}
+
+/// The bands a graph shows: quick to rise, slow to fall, and gone once all are near the floor
+/// (FilterGraphBase.cs:371-376). Without a signal to read they are hidden at once.
+pub(super) fn follow(
+    ui: &Ui,
+    graph: Id,
+    signal: Option<(f64, &[f32])>,
+    filter: &Filter,
+) -> Option<[f32; BANDS]> {
+    let (rate, samples) = signal.filter(|(_, samples)| samples.len() >= SPECTRUM_SAMPLES)?;
+    let key = graph.with("spectrum");
+    let now = ui.input(|input| input.time);
+    let mut heard = ui.data(|data| data.get_temp(key)).unwrap_or(Heard {
+        bands: [-120.0; BANDS],
+        read: f64::NEG_INFINITY,
+    });
+    // Two frames at 60 Hz are a little longer than one reading.
+    if now - heard.read >= READING - 0.001 {
+        heard.settle(bands(rate, samples, filter));
+        heard.read = now;
+        ui.data_mut(|data| data.insert_temp(key, heard.clone()));
+    }
+    let shown = heard.bands.iter().any(|&db| db > -88.0);
+    if shown {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(READING));
+    }
+    shown.then_some(heard.bands)
+}
+
+impl Heard {
+    fn settle(&mut self, signal: Option<[f32; BANDS]>) {
+        let signal = signal.unwrap_or([-120.0; BANDS]);
+        for (shown, db) in self.bands.iter_mut().zip(signal) {
+            *shown += (db - *shown) * if db > *shown { 0.6 } else { 0.15 };
+        }
+    }
 }
 
 pub(crate) fn spectrum_bands<const N: usize>(
