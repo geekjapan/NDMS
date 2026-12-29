@@ -667,7 +667,14 @@ fn preset_notes(
                 index: 0,
             }],
         )?;
-        prepare_instrument_source(&mut session, track, builtin_kind, cancelled)?;
+        if patch
+            .sampler()
+            .is_none_or(|sampler| sampler.source.is_none())
+        {
+            prepare_instrument_source(&mut session, track, builtin_kind, cancelled)?;
+        } else if cancelled.load(Relaxed) {
+            return Err("Audition cancelled.".into());
+        }
         session.apply(
             session.stamp(),
             &[
