@@ -357,7 +357,7 @@ fn node(output: &FullOutput, label: &str) -> (accesskit::NodeId, accesskit::Rect
 
 fn click_at(app: &mut Desktop, ctx: &Context, bounds: accesskit::Rect, button: PointerButton) {
     let position = egui::pos2(
-        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.x0 + bounds.x1) / 2.0).min(bounds.x0 + 40.) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
     );
     let event = |pressed| Event::PointerButton {
@@ -446,6 +446,9 @@ fn from_menu(
     let (mut app, ctx, menu) = open_menu(seed, models, menu_name);
     choose(&mut app, &ctx, &menu, label);
     finish(&mut app, &ctx);
+    if let Some(notice) = app.notice.filter(|notice| notice.error) {
+        panic!("{}", notice.message);
+    }
     assert!(!app.analysis_visible);
     let workspace = app.workspace.take().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(1));
@@ -589,5 +592,82 @@ fn f0840_local_estimates_are_explicit_and_independent_of_model_availability() {
                 converted
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "requires the approved local Basic Pitch model and runtime"]
+fn f0840_pinned_pitch_menu_converts_a_long_trimmed_chord_and_reopens_the_volt_track() {
+    let approved = std::env::var_os("NDMS_TEST_ANALYSIS_ASSETS").unwrap();
+    let (scratch, seed) = clip_fixture(32 * RATE as usize, |frame| {
+        let t = frame as f64 / f64::from(RATE);
+        let tone = |hz: f64| (t * std::f64::consts::TAU * hz).sin() as f32;
+        if (0.4..1.6).contains(&t) {
+            0.16 * tone(440.)
+        } else if (30.3..31.7).contains(&t) {
+            0.55 * tone(440.) + 0.24 * tone(659.25)
+        } else {
+            0.
+        }
+    });
+    let mut manifest = seed.document().manifest().clone();
+    let source = &mut manifest["tracks"][0]["audioClips"][0];
+    source["reversed"] = json!(true);
+    source["warpEnabled"] = json!(1);
+    source["warpBeats"] = json!(16.);
+    let seed = ProjectSession::new(seed.document().with_manifest(manifest).unwrap());
+    let path = scratch.path().join("input.wav");
+    let original = fs::read(&path).unwrap();
+    for (mode, label) in [
+        ("harmony", "Harmony to new MIDI track"),
+        ("melody", "Melody to new MIDI track"),
+    ] {
+        let models = crate::analysis::jobs::checked_assets(
+            approved.clone().into(),
+            &mut Job {
+                cancellation: &Cancellation::default(),
+                progress: &mut |_| {},
+            },
+        )
+        .unwrap();
+        let mut workspace = from_menu(&seed, Some(models), "Convert ⏵", label);
+        let session = &mut workspace.session;
+        let tracks = &session.document().manifest()["tracks"];
+        assert_eq!(tracks[0], seed.document().manifest()["tracks"][0]);
+        assert_eq!(tracks[1]["instrument"]["kind"], 6);
+        let clip = &tracks[1]["midiClips"][0];
+        assert_eq!(clip["startBeat"], 2.);
+        assert_eq!(clip["lengthBeats"], 16.);
+        let notes = clip["notes"].as_array().unwrap();
+        let expected: &[(u8, f64, f64, i64)] = if mode == "harmony" {
+            &[
+                (69, 0.2, 0.60, 79),
+                (69, 15.15, 0.70, 61),
+                (76, 15.15, 0.70, 78),
+            ]
+        } else {
+            &[(69, 0.2, 0.60, 79), (76, 15.15, 0.70, 78)]
+        };
+        assert_eq!(notes.len(), expected.len(), "{mode} {notes:?}");
+        for (n, &(pitch, start, length, velocity)) in notes.iter().zip(expected) {
+            let beat = n["start"].as_f64().unwrap();
+            let gate = n["length"].as_f64().unwrap();
+            let level = (127. * n["velocity"].as_f64().unwrap()).round() as i64;
+            eprintln!("{mode} key {pitch} beat {beat:.5} length {gate:.5} velocity {level}");
+            assert_eq!(n["pitch"], pitch);
+            assert!((beat - start).abs() < 0.025 && (gate - length).abs() < 0.04);
+            assert!((level - velocity).abs() <= 1);
+        }
+        let after = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), seed.document().manifest());
+        assert!(!session.can_undo());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let destination = scratch.path().join(format!("{mode}.nota"));
+        ndms_storage::save_as(session.document(), &destination).unwrap();
+        let reopened = ProjectDocument::open(&destination).unwrap();
+        assert_eq!(reopened.manifest()["tracks"][1], after["tracks"][1]);
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 }

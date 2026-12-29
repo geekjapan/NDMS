@@ -9,7 +9,7 @@ use ndms_racks::{Chain, Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{AudioAnalysisEdit, AudioClipAnalysis, SessionNote};
 use ndms_transport::TempoMap;
 
-use super::clip_midi::MidiInput;
+use super::clip_midi::{MidiInput, Timing};
 
 const DRUM_PADS: [(u8, &str); 3] = [(36, "Kick"), (38, "Snare"), (42, "Hat")];
 
@@ -30,12 +30,13 @@ pub(super) fn convert_drums_or_slices(
         completed: 0,
         total: 0,
     });
-    let input = MidiInput::read(&source, tempo, job)?;
-    let rate = input.audio.sample_rate as usize;
+    let mut input = MidiInput::open(&source, tempo, Timing::Playback, job)?;
+    let audio = input.audio(job)?;
+    let rate = audio.sample_rate as usize;
     let mut mono = Vec::new();
-    mono.try_reserve_exact(input.audio.frames.len())
+    mono.try_reserve_exact(audio.frames.len())
         .map_err(|_| AnalysisError::TooLarge)?;
-    for block in input.audio.frames.chunks(8192) {
+    for block in audio.frames.chunks(8192) {
         job.cancellation.check()?;
         mono.extend(block.iter().map(|[left, right]| left * 0.5 + right * 0.5));
     }

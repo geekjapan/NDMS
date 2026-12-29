@@ -29,10 +29,11 @@ fn synthetic_transcription_commits_the_trimmed_clip_at_its_tempo_in_one_undo_ste
         progress: &mut |_| {},
     };
     let source = source(&session);
-    let input = MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job).unwrap();
-    assert_eq!(input.audio.frames.len(), 16_000);
-    assert!(input.audio.frames[0][0] > 0.49);
-    assert!(input.audio.frames[8000][0] < -0.49);
+    let mut input = playback_input(&source, &session, &mut job);
+    let audio = input.audio(&mut job).unwrap();
+    assert_eq!(audio.frames.len(), 16_000);
+    assert!(audio.frames[0][0] > 0.49);
+    assert!(audio.frames[8000][0] < -0.49);
     let edit = input
         .prepare_edit(
             source,
@@ -96,9 +97,10 @@ fn synthetic_melody_follows_the_reversed_warp_trim_and_excludes_overlapping_note
         cancellation: &cancel,
         progress: &mut |_| {},
     };
-    let input = MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job).unwrap();
-    assert_eq!(input.audio.frames.len(), 12_000);
-    assert!(input.audio.frames[0][0] < -0.49);
+    let mut input = playback_input(&source, &session, &mut job);
+    let audio = input.audio(&mut job).unwrap();
+    assert_eq!(audio.frames.len(), 12_000);
+    assert!(audio.frames[0][0] < -0.49);
     let edit = input
         .prepare_edit(
             source,
@@ -138,8 +140,7 @@ fn synthetic_notes_use_the_authored_warp_window_even_before_the_first_marker() {
             cancellation: &Cancellation::default(),
             progress: &mut |_| {},
         };
-        MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job)
-            .unwrap()
+        playback_input(&source, &session, &mut job)
             .prepare_edit(
                 source,
                 MidiMode::Harmony,
@@ -168,8 +169,7 @@ fn synthetic_melody_stays_monophonic_when_warp_compresses_notes() {
         cancellation: &Cancellation::default(),
         progress: &mut |_| {},
     };
-    MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job)
-        .unwrap()
+    playback_input(&source, &session, &mut job)
         .prepare_edit(
             source,
             MidiMode::Melody,
@@ -210,8 +210,7 @@ fn synthetic_transcription_uses_live_tempo_and_rejects_a_resumed_tempo_lane() {
     };
     let mut convert = |session: &ProjectSession| {
         let source = source(session);
-        MidiInput::read(&source, session.playback_tempo().unwrap(), &mut job)
-            .unwrap()
+        playback_input(&source, session, &mut job)
             .prepare_edit(
                 source,
                 MidiMode::Harmony,
@@ -246,8 +245,7 @@ fn cancelled_and_stale_synthetic_completions_leave_the_project_unchanged() {
     let mut panel = AnalysisPanel::default();
     let make_edit = |session: &ProjectSession, job: &mut Job<'_>| {
         let source = source(session);
-        MidiInput::read(&source, session.playback_tempo().unwrap(), job)
-            .unwrap()
+        playback_input(&source, session, job)
             .prepare_edit(source, MidiMode::Harmony, vec![note(60, 0.5, 0.75)], job)
             .unwrap()
     };
@@ -352,6 +350,20 @@ fn project(customize: impl FnOnce(&mut Value)) -> (tempfile::TempDir, ProjectSes
     (scratch, session)
 }
 
+fn playback_input(
+    source: &AudioClipAnalysis,
+    session: &ProjectSession,
+    job: &mut Job<'_>,
+) -> MidiInput {
+    MidiInput::open(
+        source,
+        session.playback_tempo().unwrap(),
+        Timing::Playback,
+        job,
+    )
+    .unwrap()
+}
+
 fn source(session: &ProjectSession) -> AudioClipAnalysis {
     session
         .prepare_audio_clip_analysis(session.stamp(), session.track_id(0).unwrap(), 0)
@@ -378,4 +390,89 @@ fn post_synthetic_result(panel: &mut AnalysisPanel, edit: AudioAnalysisEdit) -> 
     });
     assert!(send.send(Ok(Completed::Clip(Box::new(edit)))).is_ok());
     cancellation
+}
+
+#[test]
+fn f0840_source_read_stops_at_thirty_million_frames_without_shortening_the_midi_clip() {
+    let (scratch, mut session) = project(|manifest| {
+        let clip = &mut manifest["tracks"][0]["audioClips"][0];
+        clip["sourceOffsetFrames"] = json!(100.75);
+        clip["lengthFrames"] = json!(30_000_001);
+    });
+    let path = scratch.path().join("source.wav");
+    let mut file = std::fs::File::create(path).unwrap();
+    Audio::write_wav_header(&mut file, 48_000, 30_000_200, 2).unwrap();
+    file.set_len(44 + 30_000_200 * 8).unwrap();
+    drop(file);
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let source = source(&session);
+    let input = MidiInput::open(
+        &source,
+        session.playback_tempo().unwrap(),
+        Timing::Source,
+        &mut job,
+    )
+    .unwrap();
+    assert_eq!(input.frames, 100..30_000_100);
+    input
+        .prepare_edit(
+            source,
+            MidiMode::Harmony,
+            vec![note(69, 312.5, 313.)],
+            &mut job,
+        )
+        .unwrap()
+        .commit(&mut session)
+        .unwrap();
+    let clip = &session.document().manifest()["tracks"][1]["midiClips"][0];
+    let beats = 30_000_001. / 24_000.;
+    assert!((clip["lengthBeats"].as_f64().unwrap() - beats).abs() < 1e-9);
+    assert!((clip["notes"][0]["start"].as_f64().unwrap() - beats / 2.).abs() < 1e-9);
+}
+
+#[test]
+fn f0840_melody_selects_by_amplitude_times_duration_and_keeps_touching_notes() {
+    let (_scratch, mut session) = project(|_| {});
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let source = source(&session);
+    let input = MidiInput::open(
+        &source,
+        session.playback_tempo().unwrap(),
+        Timing::Source,
+        &mut job,
+    )
+    .unwrap();
+    let chord = vec![
+        Note {
+            amplitude: 0.9,
+            ..note(76, 0.25, 0.65)
+        },
+        Note {
+            amplitude: 0.5,
+            ..note(69, 0.1, 1.1)
+        },
+        Note {
+            amplitude: 0.25,
+            ..note(74, 1.1, 1.6)
+        },
+    ];
+    input
+        .prepare_edit(source, MidiMode::Melody, chord, &mut job)
+        .unwrap()
+        .commit(&mut session)
+        .unwrap();
+    let notes = session.document().manifest()["tracks"][1]["midiClips"][0]["notes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["pitch"], 69);
+    assert_eq!(notes[0]["velocity"], 64. / 127.);
+    assert_eq!(notes[1]["pitch"], 74);
+    assert_eq!(notes[1]["velocity"], 32. / 127.);
 }
