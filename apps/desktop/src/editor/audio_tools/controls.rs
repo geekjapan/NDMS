@@ -922,19 +922,6 @@ pub(super) fn points(items: &[Item]) -> Vec<Point> {
     items.iter().map(|item| item.point).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn narrow_frame_grabs_the_nearest_scale_handle() {
-        let rect = Rect::from_min_max(pos2(5.0, 30.0), pos2(15.0, 60.0));
-        assert_eq!(Handle::hit(rect, rect.center_top()), Some(Handle::Top));
-        assert_eq!(Handle::hit(rect, rect.left_top()), Some(Handle::TiltLeft));
-        assert_eq!(Handle::hit(rect, rect.right_top()), Some(Handle::TiltRight));
-    }
-}
-
 /// A shape's name behind its outline, as Glyph.cs draws it on a 24 px field.
 fn shape_button(ui: &mut Ui, shape: Shape, label: &str, selected: bool) -> Response {
     const SIZE: f32 = 16.;
@@ -971,4 +958,17 @@ fn shape_button(ui: &mut Ui, shape: Shape, label: &str, selected: bool) -> Respo
         ui.painter().line(points, egui::Stroke::new(1.5, color));
     }
     button.response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_frame_grabs_the_nearest_scale_handle() {
+        let rect = Rect::from_min_max(pos2(5.0, 30.0), pos2(15.0, 60.0));
+        assert_eq!(Handle::hit(rect, rect.center_top()), Some(Handle::Top));
+        assert_eq!(Handle::hit(rect, rect.left_top()), Some(Handle::TiltLeft));
+        assert_eq!(Handle::hit(rect, rect.right_top()), Some(Handle::TiltRight));
+    }
 }
