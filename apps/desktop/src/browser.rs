@@ -1444,6 +1444,7 @@ impl BrowserState {
                     self.requests.push(Request::Relink);
                 }
             });
+            filter_changed |= self.index.similar_control(ui);
             if mode == Mode::Tree
                 && (!self.library.is_empty() || self.index.filtered())
                 && self.index.controls(ui, session.document(), start_beat)
@@ -2136,6 +2137,9 @@ impl BrowserState {
     }
 
     fn browse_to(&mut self, location: Option<PathBuf>) {
+        if self.files.location != location {
+            self.index.reveal(None);
+        }
         self.files.go(location);
         if self.files.cursor.is_none() {
             self.select_sample(None);
@@ -2255,6 +2259,7 @@ impl BrowserState {
                 self.files.focus_path = true;
             } else {
                 self.files.navigate(key);
+                self.index.reveal(None);
                 if self.files.cursor.is_none() {
                     self.select_sample(None);
                 }

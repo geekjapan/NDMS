@@ -235,7 +235,10 @@ fn f1781_browsing_a_volume_only_indexes_the_subfolder_added_from_its_menu() {
     let menu = browser.frame(vec![]);
     browser.click(&menu, "Add to sample folders", 0);
     browser.wait_for_scans();
-    assert_eq!(browser.state.preferences.roots, [selected.clone()]);
+    assert_eq!(
+        browser.state.preferences.roots,
+        std::slice::from_ref(&selected)
+    );
     assert!(
         !browser
             .state

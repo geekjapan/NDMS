@@ -410,6 +410,18 @@ impl Index {
         }
     }
 
+    pub(super) fn similar_control(&mut self, ui: &mut Ui) -> bool {
+        if let Some((path, _)) = &self.similar
+            && ui
+                .small_button(format!("Similar to {}  ×", super::navigation::name(path)))
+                .clicked()
+        {
+            self.similar = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn controls(
         &mut self,
         ui: &mut Ui,
@@ -417,15 +429,6 @@ impl Index {
         beat: f64,
     ) -> bool {
         let before = self.filter;
-        let mut changed = false;
-        if let Some((path, _)) = &self.similar
-            && ui
-                .small_button(format!("Similar to {}  ×", super::navigation::name(path)))
-                .clicked()
-        {
-            self.similar = None;
-            changed = true;
-        }
         let filter = &mut self.filter;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.;
@@ -507,7 +510,7 @@ impl Index {
                 },
             );
         });
-        changed || before != self.filter
+        before != self.filter
     }
 }
 
@@ -669,7 +672,14 @@ mod tests {
             repeat: false,
             modifiers,
         };
-        draw(&mut browser, vec![], Modifiers::NONE);
+        let frame = draw(&mut browser, vec![], Modifiers::NONE);
+        assert!(
+            frame.shapes.iter().any(|paint| matches!(
+                &paint.shape,
+                Shape::Text(text) if text.galley.text().contains("Similar to Loop_120_Am.wav")
+            )),
+            "Browse needs a way to close the similarity results"
+        );
         assert!(browser.files_have_focus(&ctx));
         draw(
             &mut browser,
@@ -750,6 +760,15 @@ mod tests {
         assert!(browser.query.is_empty());
         assert!(!browser.index.filtered());
         assert!(browser.files_have_focus(&ctx));
+
+        browser.index.similar = Some((anchor.clone(), vec![]));
+        draw(
+            &mut browser,
+            vec![key(Key::ArrowUp, Modifiers::COMMAND)],
+            Modifiers::COMMAND,
+        );
+        assert_eq!(browser.files.location.as_deref(), anchor.parent());
+        assert!(browser.index.similar().is_none());
     }
 
     #[test]
