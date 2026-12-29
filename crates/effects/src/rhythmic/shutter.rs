@@ -79,20 +79,8 @@ pub(super) fn prepare(
         filter_state: [[0.0; 2]; 2],
         pattern: Pattern::default(),
         midi_trigger: false,
+        takes_notes: true,
     }))
-}
-
-pub(crate) fn supports_authored_parameter(
-    index: usize,
-    authored: impl FnOnce(usize) -> Option<f32>,
-) -> bool {
-    supports_parameter(index, authored(24).unwrap_or(DEFAULTS[24]).clamp(0.0, 1.0))
-}
-
-fn supports_parameter(index: usize, pattern_retrigger: f32) -> bool {
-    index < DEFAULTS.len()
-        && !matches!(index, 24 | PATTERN_OUT)
-        && (index != 16 || pattern_retrigger < 0.5)
 }
 
 struct Shutter {
@@ -109,6 +97,7 @@ struct Shutter {
     filter_state: [[f32; 2]; 2],
     pattern: Pattern,
     midi_trigger: bool,
+    takes_notes: bool,
 }
 
 struct GateMeter {
@@ -444,6 +433,11 @@ impl Processor for Shutter {
         }
     }
 
+    fn begin_call(&mut self) {
+        // Shutter.h wantsMidiKey.
+        self.takes_notes = steps(self.params[16], 2) != 0 && self.params[24] >= 0.5;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = 0.0;
         let p = &self.params;
@@ -524,7 +518,7 @@ impl Processor for Shutter {
             let cycles = (context.beat * spb - lookahead as f64) * phase_increment;
             self.pattern.phase = cycles - cycles.floor();
         }
-        if std::mem::take(&mut self.midi_trigger) && pattern && retrigger {
+        if std::mem::take(&mut self.midi_trigger) && self.takes_notes && pattern && retrigger {
             self.pattern.phase = 0.0;
         }
         self.pattern.next_beat = playing.then_some(context.beat + frames.len() as f64 / spb);
@@ -867,7 +861,7 @@ impl Processor for Shutter {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        supports_parameter(index as usize, self.params[24])
+        index < self.parameter_count() && index as usize != PATTERN_OUT
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {

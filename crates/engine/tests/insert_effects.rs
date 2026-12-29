@@ -597,7 +597,7 @@ fn a_missing_plugin_id_plays_the_default_synth_without_loading_foreign_state() {
 }
 
 #[test]
-fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
+fn prepare_rejects_missing_state_unknown_devices_and_unknown_parameters() {
     for (device, extra, expected) in [
         (json!({"builtinKind":99}), json!([]), "effect kind 99"),
         (
@@ -617,8 +617,8 @@ fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
         ),
         (
             json!({"builtinKind":1}),
-            json!([{"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":3}]}]),
-            "parameter 7 automation",
+            json!([{"target":2,"deviceIndex":0,"paramIndex":99,"points":[{"beat":0,"value":3}]}]),
+            "parameter 99 automation",
         ),
     ] {
         let doc = ProjectDocument::new()
@@ -634,6 +634,18 @@ fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
         ));
         assert!(error.to_string().contains(expected), "{error}");
     }
+    // Nota plays the lane of the look-ahead (Device.h 107-119, Compressor.cpp 76-78).
+    let look_ahead = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{
+                "devices":[{"builtinKind":1}],
+                "automation":[{"target":2,"deviceIndex":0,"paramIndex":7,
+                    "points":[{"beat":0,"value":3}]}]
+            }]
+        }))
+        .unwrap();
+    Renderer::prepare(&look_ahead, RATE).unwrap();
     let bypassed = ProjectDocument::new().with_manifest(json!({
         "formatVersion":39,
         "tracks":[{"devices":[{"builtinKind":-1,"bypassed":true,"state":"plugin-states/missing.bin"}]}]

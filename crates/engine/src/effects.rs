@@ -102,6 +102,24 @@ impl Insert {
         }
     }
 
+    fn begin_call(&mut self) {
+        match self {
+            Self::Leaf(leaf) => leaf.begin_call(),
+            Self::Rack(rack) => rack.begin_call(),
+            _ => {}
+        }
+    }
+
+    fn ignores_automation(&self, child: Option<(usize, usize)>, index: u32) -> bool {
+        match (self, child) {
+            (Self::Leaf(leaf), None) => leaf.ignores_automation(index),
+            (Self::Rack(rack), Some((chain, slot))) => {
+                rack.ignores_chain_automation(chain, slot, index)
+            }
+            _ => false,
+        }
+    }
+
     fn set_parameter(&mut self, index: u32, value: f32) {
         match self {
             Self::OnWorker { .. } => unreachable!("controls run on the caller"),
@@ -784,13 +802,17 @@ impl Effects {
         child: Option<(usize, usize)>,
         parameter: u32,
     ) -> bool {
-        match (self.insert(id), child) {
-            (Some(Insert::Rack(rack)), Some((chain, slot))) => {
-                rack.supports_chain_parameter(chain, slot, parameter)
+        let Some(insert) = self.insert(id) else {
+            return false;
+        };
+        !insert.ignores_automation(child, parameter)
+            && match (insert, child) {
+                (Insert::Rack(rack), Some((chain, slot))) => {
+                    rack.supports_chain_parameter(chain, slot, parameter)
+                }
+                (insert, None) => insert.supports_parameter(parameter),
+                _ => false,
             }
-            (Some(insert), None) => insert.supports_parameter(parameter),
-            _ => false,
-        }
     }
 
     pub(crate) fn reserve_cv_writes(&mut self, count: usize) {
@@ -1373,25 +1395,14 @@ impl Effects {
                     }
                     _ => unreachable!("validated insert automation"),
                 };
+                if effect.ignores_automation(child, parameter) {
+                    continue;
+                }
                 let mut piece = host_span;
                 let value = if let Some(held) = self.held_beat {
                     lane.value_at(held)
                 } else {
-                    lane.sample_piece(
-                        frame,
-                        beat,
-                        |grid| {
-                            self.clock
-                                .tempo
-                                .playback_beat_at_sample(grid as f64, self.clock.sample_rate)
-                        },
-                        |beat| {
-                            self.clock
-                                .tempo
-                                .playback_sample_at(beat, self.clock.sample_rate)
-                        },
-                        &mut piece,
-                    )
+                    self.clock.sample(lane, frame, &mut piece)
                 };
                 span = span.min(piece);
                 let part = self.clock.piece(lane, segment, (frame, beat), piece);
@@ -1447,6 +1458,23 @@ impl Effects {
                         rack.set_chain_parameter(chain, slot, route.parameter, value);
                     }
                     _ => {}
+                }
+            }
+            // Nota sets every control at the start of a call before it plans the call
+            // (EngineAutomation.cpp 185-204).
+            if frame == segment.start {
+                effect.begin_call();
+                if let Insert::Rack(rack) = &mut *effect
+                    && !preview
+                {
+                    let last = segment.end - 1;
+                    for (child, parameter, lane) in automation.addressed_lanes() {
+                        if let (Some((chain, slot)), Parameter::Builtin(index)) = (child, parameter)
+                        {
+                            let value = self.clock.sample(lane, last, &mut 1);
+                            rack.end_call_with(chain, slot, index as u32, value);
+                        }
+                    }
                 }
             }
             if self.offline {
@@ -1534,6 +1562,21 @@ struct EffectClock {
 }
 
 impl EffectClock {
+    /// The value of a lane at `frame`. Shortens `piece` to the part of the lane that holds it.
+    fn sample(&self, lane: &ndms_mixer::Automation, frame: u64, piece: &mut usize) -> f32 {
+        let beat_at = |frame| {
+            self.tempo
+                .playback_beat_at_sample(frame as f64, self.sample_rate)
+        };
+        lane.sample_piece(
+            frame,
+            beat_at(frame),
+            beat_at,
+            |beat| self.tempo.playback_sample_at(beat, self.sample_rate),
+            piece,
+        )
+    }
+
     fn prepare(
         manifest: &Value,
         tempo: &TempoMap,
@@ -1750,9 +1793,12 @@ fn prepare_insert(
                 .get(chain)
                 .and_then(|chain| chain.effects.get(child))
                 .ok_or_else(|| invalid(location, "nested sidechain child does not exist"))?;
-            if let Some(mode) = ndms_effects::builtin_midi_key_mode(leaf.kind as u32, |index| {
+            let mode = ndms_effects::builtin_midi_key_mode(leaf.kind as u32, |index| {
                 leaf.params.get(index).copied()
-            }) {
+            });
+            if let Some(mode) =
+                mode.or_else(|| moving_key_mode(leaf.kind as u32, owner, &state.mappings))
+            {
                 midi_keys.connect(id, Some((chain, child)), route, doc, mode)?;
             }
             if !leaf.bypassed
@@ -1766,7 +1812,8 @@ fn prepare_insert(
             for (slot, child) in branch.effects.iter().enumerate() {
                 let mode = ndms_effects::builtin_midi_key_mode(child.kind as u32, |index| {
                     child.params.get(index).copied()
-                });
+                })
+                .or_else(|| moving_key_mode(child.kind as u32, owner, &state.mappings));
                 if let Some(
                     mode @ (ndms_effects::MidiKeyMode::Trigger | ndms_effects::MidiKeyMode::Tuning),
                 ) = mode
@@ -1796,9 +1843,10 @@ fn prepare_insert(
             .map_err(|source| rack::error(location, source))?;
         return Ok(Some(Insert::Rack(Box::new(rack))));
     }
-    if let Some(mode) = ndms_effects::builtin_midi_key_mode(kind, |index| {
+    let mode = ndms_effects::builtin_midi_key_mode(kind, |index| {
         device["params"][index].as_f64().map(|value| value as f32)
-    }) {
+    });
+    if let Some(mode) = mode.or_else(|| moving_key_mode(kind, owner, &[])) {
         midi_keys.connect(id, None, device, doc, mode)?;
     }
     let id = ndms_effects::builtin_id(kind);
@@ -1851,6 +1899,20 @@ fn read_state(doc: &ProjectDocument, state: &str, location: &str) -> Result<Vec<
     Ok(bytes)
 }
 
+/// Nota hands its notes to Shutter in each call that starts with the MIDI restart on. A lane,
+/// cable or macro can turn that on while the song plays, so the source stays wired.
+fn moving_key_mode(
+    kind: u32,
+    owner: &Value,
+    macros: &[ndms_racks::MacroMapping],
+) -> Option<ndms_effects::MidiKeyMode> {
+    let moving = !macros.is_empty()
+        || ["automation", "cvLinks", "midiEffects"]
+            .iter()
+            .any(|rows| owner[rows].as_array().is_some_and(|rows| !rows.is_empty()));
+    (kind == 19 && moving).then_some(ndms_effects::MidiKeyMode::Trigger)
+}
+
 fn validate_automation(
     owner: &Value,
     processors: &[Option<Insert>],
@@ -1897,11 +1959,8 @@ fn validate_automation(
             ));
         };
         let child = rack_path(lane)?;
-        // Color's retired Mode lane survives project round trips but drives no DSP.
-        if child.is_none()
-            && index == 24
-            && matches!(effect, Insert::Leaf(leaf) if leaf.id() == Some("color"))
-        {
+        // The lane survives project round trips but drives no DSP.
+        if effect.ignores_automation(child, index) {
             continue;
         }
         let supported = match (effect, child) {

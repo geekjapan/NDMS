@@ -4,12 +4,16 @@
 //! holds one clip and one device, and Nota renders it in calls of 8192 frames.
 //! The clip has gaps that are long enough to put every device to sleep.
 
+use std::path::Path;
+
 use ndms_engine::Renderer;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
+use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
 use serde_json::{Value, json};
 
 type Frame = [f32; 2];
+type Expected = &'static [(usize, Frame)];
 
 const RATE: u32 = 48_000;
 const CALL: usize = 8192;
@@ -20,7 +24,7 @@ struct Pin {
     kind: u32,
     params: &'static [(usize, f32)],
     lanes: &'static [(usize, &'static [(f64, f64)])],
-    expected: &'static [(usize, Frame)],
+    expected: Expected,
 }
 
 fn clip(frames: usize) -> Vec<Frame> {
@@ -51,14 +55,18 @@ fn device_params(kind: u32, changed: &[(usize, f32)]) -> Vec<f32> {
 fn play(project: &Value, rate: u32, last: usize, span: usize) -> Vec<Frame> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("samples")).unwrap();
+    play_in(dir.path(), project, rate, last, span)
+}
+
+fn play_in(dir: &Path, project: &Value, rate: u32, last: usize, span: usize) -> Vec<Frame> {
     Audio {
         sample_rate: RATE,
         frames: clip(98_304),
     }
-    .write_wav(&dir.path().join("samples/clip.wav"))
+    .write_wav(&dir.join("samples/clip.wav"))
     .unwrap();
-    std::fs::write(dir.path().join("project.json"), project.to_string()).unwrap();
-    let doc = ProjectDocument::open(dir.path()).unwrap();
+    std::fs::write(dir.join("project.json"), project.to_string()).unwrap();
+    let doc = ProjectDocument::open(dir).unwrap();
     Renderer::prepare(&doc, rate)
         .unwrap()
         .render((last + 1).next_multiple_of(CALL), span)
@@ -475,7 +483,7 @@ struct Song {
     meter: bool,
     device: Option<(u32, &'static [(usize, f32)])>,
     midi_effect: Option<usize>,
-    expected: &'static [(usize, Frame)],
+    expected: Expected,
 }
 
 /// The clip through a device, or notes through a MIDI effect, while the tempo rises.
@@ -699,4 +707,575 @@ fn devices_follow_the_tempo_map_of_nota() {
             .collect()
     });
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+// Nota refuses a lane only on the settings of `isLatencyConfigurationParam` (Device.h 107-119).
+// The look-ahead of a device follows its lane while the song keeps the prepared compensation
+// (Compressor.cpp 76-78, Ceiling.cpp 88-92, AutoGain.cpp 199-201, EngineDeviceParams.cpp 126-138).
+#[test]
+fn look_ahead_lanes_match_nota_pcm() {
+    assert_pins(&[
+        Pin {
+            name: "Compressor look-ahead",
+            kind: 1,
+            params: &[(0, -3e+01), (1, 6.0)],
+            lanes: &[(
+                7,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 5.0),
+                    (0.4059583333333333, 5.0),
+                    (0.4059583333333333, 2.0),
+                ],
+            )],
+            expected: &[
+                (745, [0.11256605, 0.037522018]),
+                (2247, [0.055621337, 0.052284054]),
+                (3756, [0.051005866, -0.026483817]),
+            ],
+        },
+        Pin {
+            name: "Ceiling look-ahead",
+            kind: 14,
+            params: &[(0, -9.0), (1, 6.0)],
+            lanes: &[(
+                5,
+                &[
+                    (0.0, 3.0),
+                    (0.030958333333333334, 3.0),
+                    (0.030958333333333334, 9.0),
+                    (0.4059583333333333, 9.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (2140, [0.13300891, 0.10231454]),
+                (3642, [0.14394303, -0.083966754]),
+                (5143, [0.09452528, -0.042011235]),
+            ],
+        },
+        Pin {
+            name: "Ceiling true peak",
+            kind: 14,
+            params: &[(0, -9.0), (1, 6.0)],
+            lanes: &[(
+                7,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 1.0),
+                    (0.4059583333333333, 1.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (2065, [-0.13918838, -0.009942027]),
+                (3607, [0.15714692, -0.10571701]),
+                (5116, [-0.18218747, -0.045546867]),
+            ],
+        },
+        Pin {
+            name: "Level safe",
+            kind: 18,
+            params: &[(7, 0.0)],
+            lanes: &[(
+                7,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 1.0),
+                    (0.4059583333333333, 1.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (1708, [-0.035907764, -0.102199025]),
+                (3215, [-0.124296114, -0.110485435]),
+                (4722, [0.09943689, -0.11877184]),
+            ],
+        },
+        Pin {
+            name: "Level response",
+            kind: 18,
+            params: &[(7, 1.0)],
+            lanes: &[(
+                4,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 1.0),
+                    (0.4059583333333333, 1.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (560, [0.15467961, 0.0690534]),
+                (2061, [-0.0027621358, -0.019334951]),
+                (3562, [-0.060766988, 0.024859222]),
+            ],
+        },
+    ]);
+}
+
+// EqDsp.cpp 254-307 designs the linear-phase kernel once per call and fades to it.
+#[test]
+fn linear_phase_eq_lanes_match_nota_pcm() {
+    assert_pins(&[
+        Pin {
+            name: "linear EQ frequency",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(
+                17,
+                &[
+                    (0.0, 9e+02),
+                    (0.030958333333333334, 9e+02),
+                    (0.030958333333333334, 3e+03),
+                    (0.4059583333333333, 3e+03),
+                    (0.4059583333333333, 2e+02),
+                ],
+            )],
+            expected: &[
+                (1391, [-0.06906476, -0.06843966]),
+                (4301, [-0.1424149, -0.068439715]),
+                (6017, [-0.090156786, -0.07498482]),
+            ],
+        },
+        Pin {
+            name: "linear EQ moving frequency",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(17, &[(0.0, 2e+02), (3.75, 8e+03)])],
+            expected: &[
+                (1342, [0.044626944, 0.0042836424]),
+                (2864, [0.032881718, 0.0002011916]),
+                (4382, [-0.027210286, -0.07033966]),
+            ],
+        },
+        Pin {
+            name: "linear EQ band switch",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 0.0),
+            ],
+            lanes: &[(
+                15,
+                &[
+                    (0.0, 1.0),
+                    (0.030958333333333334, 1.0),
+                    (0.030958333333333334, 0.0),
+                    (0.4059583333333333, 0.0),
+                    (0.4059583333333333, 1.0),
+                ],
+            )],
+            expected: &[
+                (943, [0.04333249, 0.025643198]),
+                (3451, [-0.04333249, 0.070488594]),
+                (5511, [-0.10315342, 0.07127965]),
+            ],
+        },
+        Pin {
+            name: "linear EQ band channel",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(
+                51,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 3.0),
+                    (0.4059583333333333, 3.0),
+                    (0.4059583333333333, 1.0),
+                ],
+            )],
+            expected: &[
+                (1396, [0.10027656, 0.03793077]),
+                (4403, [-0.015621173, 0.037930783]),
+                (6023, [-0.10394722, 0.07127756]),
+            ],
+        },
+        Pin {
+            name: "linear EQ solo",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(
+                72,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 4.0),
+                    (0.4059583333333333, 4.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (2061, [0.013316222, 0.023373973]),
+                (4095, [0.013316218, -0.013891031]),
+                (5903, [0.013316211, 0.02010189]),
+            ],
+        },
+    ]);
+}
+
+const STEPS: [f32; 8] = [1.0, 0.2, 0.7, 0.0, 1.0, 0.4, 0.1, 0.9];
+
+fn shutter(changed: &[(usize, f32)]) -> Value {
+    let mut params = device_params(19, changed);
+    params[28..36].copy_from_slice(&STEPS);
+    json!({"builtinKind":19, "params":params})
+}
+
+/// `first` until frame 743, `second` for 9000 frames, then `third`.
+fn steps(first: f32, second: f32, third: f32) -> Value {
+    let [on, off] = [743.0, 9743.0].map(|frame| frame / 24_000.0);
+    json!([
+        {"beat":0, "value":first, "curve":0},
+        {"beat":on, "value":first, "curve":0}, {"beat":on, "value":second, "curve":0},
+        {"beat":off, "value":second, "curve":0}, {"beat":off, "value":third, "curve":0}
+    ])
+}
+
+fn keys() -> Value {
+    let notes: Vec<_> = [
+        (60, 0.01, 0.2, 0.8),
+        (67, 0.13, 0.4, 0.9),
+        (72, 0.47, 0.6, 0.8),
+        (64, 1.1, 1.5, 0.7),
+    ]
+    .map(|(pitch, start, length, velocity)| {
+        json!({"pitch":pitch, "start":start, "length":length, "velocity":velocity})
+    })
+    .into();
+    json!({
+        "type":1, "volume":1, "pan":0, "instrument":{"kind":0},
+        "midiClips":[{"startBeat":0, "lengthBeats":4, "notes":notes}]
+    })
+}
+
+fn song(tracks: Value) -> Value {
+    json!({
+        "formatVersion":39, "mixer":{"panLaw":"balance"}, "transport":{"bpm":120}, "master":{},
+        "tracks":tracks
+    })
+}
+
+// Shutter.h 150-160 and Device.h 155. Nota decides once per call, after its lanes are set, if
+// the call hands notes to the pattern. A keyed Shutter hears the sound and the notes of its key.
+#[test]
+fn notes_restart_a_moving_shutter_pattern_like_nota() {
+    let owner = |target: f32, retrigger: f32, parameter: u32, points: Value| {
+        let mut track = keys();
+        track["devices"] = json!([shutter(&[
+            (0, 0.0),
+            (16, target),
+            (17, 0.0),
+            (18, 1.0),
+            (20, 0.1),
+            (22, 0.0),
+            (24, retrigger),
+        ])]);
+        track["automation"] = json!([
+            {"target":2, "deviceIndex":0, "paramIndex":parameter, "points":points}
+        ]);
+        song(json!([track]))
+    };
+    let keyed = |retrigger: f32, automation: Value| {
+        let mut device = shutter(&[
+            (0, 0.7),
+            (16, 0.5),
+            (17, 0.0),
+            (18, 0.6),
+            (20, 0.1),
+            (22, 0.0),
+            (24, retrigger),
+        ]);
+        device["sidechainSource"] = json!(0);
+        song(json!([keys(), {
+            "type":0, "volume":1, "pan":0,
+            "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+            "devices":[device], "automation":automation
+        }]))
+    };
+    let retrigger = steps(0.0, 1.0, 0.0);
+    let target = steps(0.0, 0.5, 0.0);
+    let cases: [(&str, Value, usize, Expected); 6] = [
+        (
+            "restart moves",
+            owner(0.5, 0.0, 24, retrigger.clone()),
+            1024,
+            &[
+                (3774, [0.095602065, 0.095602065]),
+                (5275, [-0.059460156, -0.059460156]),
+                (9536, [0.039366104, 0.039366104]),
+            ],
+        ),
+        (
+            "restart moves",
+            owner(0.5, 0.0, 24, retrigger.clone()),
+            CALL,
+            &[
+                (3085, [-0.032889076, -0.032889076]),
+                (6131, [-0.017750429, -0.017750429]),
+                (9169, [0.019464586, 0.019464586]),
+            ],
+        ),
+        (
+            "target moves",
+            owner(0.0, 1.0, 16, target.clone()),
+            1024,
+            &[
+                (6475, [0.013366824, 0.013366824]),
+                (8067, [0.013236613, 0.013236613]),
+                (9658, [0.03904725, 0.03904725]),
+            ],
+        ),
+        (
+            "target moves",
+            owner(0.0, 1.0, 16, target),
+            CALL,
+            &[
+                (4141, [0.023943266, 0.023943266]),
+                (6720, [0.013224897, 0.013224897]),
+                (9169, [0.039668247, 0.039668247]),
+            ],
+        ),
+        (
+            "keyed",
+            keyed(1.0, json!([])),
+            1024,
+            &[
+                (1501, [0.03681484, 0.069960445]),
+                (3002, [-0.00089002214, 0.13445452]),
+            ],
+        ),
+        (
+            "keyed, restart moves",
+            keyed(
+                0.0,
+                json!([{"target":2, "deviceIndex":0, "paramIndex":24, "points":retrigger}]),
+            ),
+            1024,
+            &[
+                (1501, [0.03681484, 0.069960445]),
+                (4322, [0.1833806, 0.11156513]),
+            ],
+        ),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .flat_map(|(name, song, call, expected)| {
+            let pcm = play(song, RATE, expected.last().unwrap().0, *call);
+            wrong_frames(&format!("{name}, call {call}"), expected, pcm)
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+// RackDevice.cpp 60-79, 221 and 266. A rack aligns its paths by the look-aheads at the start of
+// each call.
+#[test]
+fn racks_follow_a_moving_look_ahead_like_nota() {
+    let child = |kind: u32, changed: &[(usize, f32)]| Child {
+        kind: kind as i32,
+        params: device_params(kind, changed),
+        ..Child::default()
+    };
+    let play_rack = |rack: &RackState, automation: Value, last: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["samples", "plugin-states"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("plugin-states/rack.bin"),
+            rack.encode().unwrap(),
+        )
+        .unwrap();
+        let project = song(json!([{
+            "type":0, "volume":1, "pan":0,
+            "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+            "devices":[{"builtinKind":5, "state":"plugin-states/rack.bin"}],
+            "automation":[automation]
+        }]));
+        play_in(dir.path(), &project, RATE, last, CALL)
+    };
+    let nested = |parameter: u32, points: Value| {
+        json!({
+            "target":2, "deviceIndex":0, "chain":0, "slot":0,
+            "paramIndex":parameter, "points":points
+        })
+    };
+    let rack = |kind: u32, changed: &[(usize, f32)]| {
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains = vec![
+            Chain {
+                effects: vec![child(kind, changed)],
+                ..Chain::default()
+            },
+            Chain {
+                effects: vec![child(4, &[(0, -3.0)])],
+                ..Chain::default()
+            },
+        ];
+        rack.dry_wet = 0.6;
+        rack
+    };
+    let compressor = rack(1, &[(0, -30.0), (1, 6.0)]);
+    let mut mapped = compressor.clone();
+    mapped.mappings.push(MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: 0,
+        parameter: 7,
+        min: 0.0,
+        max: 10.0,
+        curve: 0,
+    });
+    let mut series = rack(14, &[(0, -9.0), (1, 6.0), (5, 2.0)]);
+    series.mode = 1;
+    let cases: [(&str, RackState, Value, Expected); 4] = [
+        (
+            "Compressor lane",
+            compressor,
+            nested(7, steps(0.0, 5.0, 2.0)),
+            &[
+                (745, [-0.039532002, 0.09996929]),
+                (2247, [-0.0828113, -0.04608564]),
+                (3756, [-0.08102434, -0.04094961]),
+            ],
+        ),
+        (
+            "Compressor macro",
+            mapped,
+            json!({"target":3, "deviceIndex":0, "pluginParamId":"macro1", "points":steps(0.25, 1.0, 0.0)}),
+            &[
+                (439, [0.22038247, 0.09838503]),
+                (1941, [0.101338826, 0.089416616]),
+                (3457, [0.12074827, 0.13512306]),
+            ],
+        ),
+        (
+            "Ceiling lane in series",
+            series,
+            nested(5, steps(2.0, 9.0, 0.0)),
+            &[
+                (1969, [0.003378307, 0.00033995317]),
+                (3521, [0.0027335135, 0.00957937]),
+                (5073, [-0.016440213, 0.019694513]),
+            ],
+        ),
+        (
+            "Level lane",
+            rack(18, &[(7, 1.0)]),
+            nested(7, steps(1.0, 0.0, 1.0)),
+            &[
+                (1280, [0.1275747, 0.056952994]),
+                (2781, [0.13773903, 0.16135144]),
+                (4282, [0.055095617, -0.15741605]),
+            ],
+        ),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .flat_map(|(name, rack, automation, expected)| {
+            let pcm = play_rack(rack, automation.clone(), expected.last().unwrap().0);
+            wrong_frames(name, expected, pcm)
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+// RenderParameterAutomation.cpp 104 and 131 pass over these lanes.
+#[test]
+fn lanes_on_configuration_settings_do_nothing() {
+    for (kind, changed, parameter, values) in [
+        (0, &[(15, 1.0), (17, 900.0), (18, 9.0)][..], 64, [0.0, 2.0]),
+        (
+            0,
+            &[(15, 1.0), (17, 900.0), (18, 9.0), (64, 2.0)],
+            65,
+            [0.0, 3.0],
+        ),
+        (4, &[], 15, [0.0, 1.0]),
+        (13, &[(0, 1.0)], 135, [0.0, 1.0]),
+        (19, &[(16, 0.5), (18, 1.0)], 27, [0.0, 1.0]),
+        (27, &[], 22, [0.0, 1.0]),
+        (27, &[], 28, [0.0, 1.0]),
+        (27, &[], 31, [0.0, 1.0]),
+        (29, &[], 4, [0.0, 1.0]),
+        (29, &[], 5, [0.0, 1.0]),
+    ] {
+        let render = |lanes: Value| {
+            let project = song(json!([{
+                "type":0, "volume":1, "pan":0,
+                "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+                "devices":[{"builtinKind":kind, "params":device_params(kind, changed)}],
+                "automation":lanes
+            }]));
+            play(&project, RATE, 8191, CALL)
+        };
+        let lane = json!([{
+            "target":2, "deviceIndex":0, "paramIndex":parameter,
+            "points":steps(values[0], values[1], values[0])
+        }]);
+        let plain = render(json!([]));
+        assert!(plain.iter().flatten().any(|sample| sample.abs() > 0.01));
+        assert!(
+            render(lane) == plain,
+            "device {kind}, parameter {parameter}"
+        );
+    }
 }

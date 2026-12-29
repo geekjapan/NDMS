@@ -55,11 +55,10 @@ fn shutter_picker_offers_renderable_edits_with_retrig_disabled() {
         .find(|(key, _)| *key == PATTERN_TARGET)
         .unwrap();
     assert_eq!(target.name, "Pattern Target");
-    assert!(
-        !controls
-            .iter()
-            .any(|(key, _)| [PATTERN_RETRIG, PATTERN_OUT].contains(key))
-    );
+    // Nota refuses lanes only on `isLatencyConfigurationParam` (Device.h 107-119). The output
+    // value is read-only (Shutter.h 88).
+    assert!(controls.iter().any(|(key, _)| *key == PATTERN_RETRIG));
+    assert!(!controls.iter().any(|(key, _)| *key == PATTERN_OUT));
 
     let target = target.lane.target;
     add_point(&mut session, target, 0.5);
@@ -67,7 +66,7 @@ fn shutter_picker_offers_renderable_edits_with_retrig_disabled() {
 }
 
 #[test]
-fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
+fn shutter_saved_lane_stays_editable_after_retrig_is_enabled() {
     let mut session = shutter(
         false,
         json!([{
@@ -97,14 +96,14 @@ fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
             }],
         )
         .unwrap();
-    let error = Renderer::prepare(session.document(), 48_000).err().unwrap();
-    assert!(error.to_string().contains("effect parameter 16 automation"));
+    // Nota plays the lane with either setting (Shutter.h 150-160).
+    Renderer::prepare(session.document(), 48_000).unwrap();
     lanes.begin(&session);
     let owner = Owner::new(&session, track);
     let row = lanes.rows.get_mut(&owner.id()).unwrap();
-    assert!(row.resolve(&owner, PATTERN_TARGET).is_none());
+    assert!(row.resolve(&owner, PATTERN_TARGET).is_some());
     assert!(
-        !owner
+        owner
             .controls(DeviceKind::Audio, 0)
             .any(|(key, _)| key == PATTERN_TARGET)
     );
@@ -127,14 +126,33 @@ fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
     lanes.begin(&session);
     let replaced = self::song(&session);
     let owner = Owner::new(&session, replaced.tracks.first());
-    assert!(
-        lanes
-            .rows
-            .entry(owner.id())
-            .or_default()
-            .resolve(&owner, PATTERN_TARGET)
-            .is_none()
+    let row = lanes.rows.entry(owner.id()).or_default();
+    assert!(row.resolve(&owner, PATTERN_TARGET).is_some());
+    assert!(row.resolve(&owner, PATTERN_OUT).is_none());
+}
+
+#[test]
+fn saved_lane_on_a_read_only_control_is_kept_but_not_offered() {
+    let mut session = shutter(
+        true,
+        json!([{
+            "target":2, "deviceIndex":0, "paramIndex":27,
+            "points":[{"beat":1.,"value":0.5,"curve":0.}],
+        }]),
     );
+    let song = song(&session);
+    let owner = Owner::new(&session, song.tracks.first());
+    let mut lanes = ArrangementLanes::default();
+    lanes.begin(&session);
+    let row = lanes.rows.entry(owner.id()).or_default();
+    assert!(row.resolve(&owner, PATTERN_OUT).is_none());
+    assert!(
+        !owner
+            .controls(DeviceKind::Audio, 0)
+            .any(|(key, _)| key == PATTERN_OUT)
+    );
+    assert_eq!(owner.points(PATTERN_OUT).unwrap().len(), 1);
+    Renderer::prepare(session.document(), 48_000).unwrap();
 }
 
 #[test]
