@@ -85,6 +85,11 @@ const CONTROLS: &[(u32, Option<&str>, Controls)] = &[
     // Graphs. One that edits two parameters offers the lane of the first.
     (1, None, &[("Drag ↔ threshold", 0)]),
     (4, None, &[("Stereo field", 2)]),
+    (
+        4,
+        Some("Mono"),
+        &[("Width by frequency", 4), ("60 Hz", 4), ("240 Hz", 4)],
+    ),
     (7, None, &[("Drag ↔ cutoff", 0)]),
     (12, None, &[("Drag ↔ rate", 0)]),
     (17, None, &[("Drag ↕ amount", 0)]),

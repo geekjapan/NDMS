@@ -359,14 +359,14 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     ui.horizontal_wrapped(|ui| {
         for hz in [60, 120, 240] {
-            if ui
+            let button = ui
                 .selectable_label(
                     curve.cutoff.is_some() && (cutoff - f64::from(hz)).abs() < 0.5,
                     format!("{hz} Hz"),
                 )
-                .on_hover_text("Enable bass mono at this frequency")
-                .clicked()
-            {
+                .on_hover_text("Enable bass mono at this frequency");
+            panel.automation(ui, 4, &button);
+            if button.clicked() {
                 panel.set(4, f64::from(hz));
                 panel.set(5, 1.0);
             }
