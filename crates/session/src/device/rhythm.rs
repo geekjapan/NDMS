@@ -464,7 +464,17 @@ pub(crate) fn assign_sample(
     let instrument = &edit.manifest["tracks"][index]["instrument"];
     check_instrument(instrument)?;
     let voice_index = checked(voice, VOICES)?;
-    let row = voice_samples(instrument)?[voice_index].map(|sample| sample.row);
+    let previous = voice_samples(instrument)?[voice_index];
+    if let Some(sample) = previous
+        && edit
+            .document
+            .prepared_audio(std::path::Path::new(sample.reference))
+            .is_some()
+    {
+        edit.sample_prune_candidates
+            .insert(sample.reference.to_owned());
+    }
+    let row = previous.map(|sample| sample.row);
     let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
         "prepared sample has non-UTF-8 reference",
     ))?;

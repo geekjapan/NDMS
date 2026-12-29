@@ -279,6 +279,47 @@ fn root_edit_keeps_sample_settings_and_checks_instrument_family() {
     assert!(session.is_dirty());
 }
 
+fn synthetic_hit(level: f32) -> ndms_project::PreparedAudio {
+    ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[level; 2]; 128],
+        }),
+        1,
+    )
+    .unwrap()
+}
+
+#[test]
+fn replaced_rhythm_audio_stays_available_to_other_pads_and_undo_only() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":12}}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let a = synthetic_hit(0.25);
+    let b = synthetic_hit(-0.5);
+    for (voice, asset, grants) in [(0, &a, 1), (1, &a, 1), (0, &b, 2), (1, &b, 1)] {
+        session
+            .assign_prepared_sample(
+                session.stamp(),
+                ndms_session::PreparedSampleTarget::RhythmVoice { track, voice },
+                asset.clone(),
+                60,
+                "Sample 1",
+            )
+            .unwrap();
+        assert_eq!(session.document().sample_files().count(), grants);
+    }
+    assert!(session.document().prepared_audio(a.path()).is_none());
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().prepared_audio(a.path()).is_some());
+    assert!(session.document().prepared_audio(b.path()).is_some());
+    session.redo(session.stamp()).unwrap();
+    assert!(session.document().prepared_audio(a.path()).is_none());
+    assert!(session.document().prepared_audio(b.path()).is_some());
+}
+
 #[test]
 fn replacing_a_missing_rhythm_sample_keeps_voice_metadata_and_undo_restores_the_reference() {
     let document = ProjectDocument::new()
@@ -293,14 +334,7 @@ fn replacing_a_missing_rhythm_sample_keeps_voice_metadata_and_undo_restores_the_
     let before = document.manifest().clone();
     let mut session = ProjectSession::new(document);
     let track = session.track_id(0).unwrap();
-    let asset = ndms_project::PreparedAudio::stage(
-        std::sync::Arc::new(ndms_media::Audio {
-            sample_rate: 48_000,
-            frames: vec![[0.25; 2]; 128],
-        }),
-        1,
-    )
-    .unwrap();
+    let asset = synthetic_hit(0.25);
     session
         .assign_prepared_sample(
             session.stamp(),
