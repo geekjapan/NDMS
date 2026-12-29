@@ -51,6 +51,14 @@ const BUILTIN_BLOCKS: &[(&str, ToolPatchPorts)] = &[
         "logic.if",
         ports(true, &["yes", "no"], &["value", "than"], &[], &["op"]),
     ),
+    (
+        "logic.forEach",
+        ports(true, &["each", "done"], &["list"], &["item", "index"], &[]),
+    ),
+    (
+        "logic.repeat",
+        ports(true, &["each", "done"], &["times"], &["index"], &[]),
+    ),
     ("logic.print", ports(true, &["done"], &["value"], &[], &[])),
     ("logic.math", OPERATOR),
     ("logic.compare", OPERATOR),
@@ -65,6 +73,20 @@ const BUILTIN_BLOCKS: &[(&str, ToolPatchPorts)] = &[
     ("value.text", LITERAL),
     ("value.yesNo", LITERAL),
     ("value.track", LITERAL),
+    (
+        "value.random",
+        ports(false, &[], &["min", "max"], &["out"], &[]),
+    ),
+    (
+        "list.make",
+        ports(false, &[], &["a", "b", "c", "d"], &["out"], &[]),
+    ),
+    ("list.range", ports(false, &[], &["count"], &["out"], &[])),
+    ("list.length", ports(false, &[], &["list"], &["out"], &[])),
+    (
+        "list.get",
+        ports(false, &[], &["list", "index"], &["out"], &[]),
+    ),
     (
         "value.param",
         ports(
@@ -152,7 +174,9 @@ impl From<ParameterKind> for ValueKind {
 fn output_kind(kind: &str, port: &str, params: Option<&Map<String, Value>>) -> Option<ValueKind> {
     use ValueKind::*;
     Some(match (kind, port) {
-        ("value.number" | "value.track" | "logic.math", "out") => Number,
+        ("value.number" | "value.track" | "value.random" | "logic.math" | "list.length", "out")
+        | ("logic.forEach" | "logic.repeat", "index") => Number,
+        ("list.make" | "list.range", "out") => List,
         ("value.yesNo" | "logic.compare" | "logic.and" | "logic.or" | "logic.not", "out") => Bool,
         ("value.text", "out") => Text,
         ("value.param", "out") => match params
@@ -253,6 +277,7 @@ struct FlowScope<'a> {
     event: &'a str,
     path: Vec<&'a str>,
     ran: BTreeSet<&'a str>,
+    loops: BTreeSet<&'a str>,
 }
 
 impl<'a> FlowScope<'a> {
@@ -261,6 +286,7 @@ impl<'a> FlowScope<'a> {
             event,
             path: Vec::new(),
             ran: BTreeSet::new(),
+            loops: BTreeSet::new(),
         }
     }
 
@@ -456,6 +482,16 @@ fn lower(
         return Ok((None, patch.meta));
     }
     let mut output = String::new();
+    let mut limits = String::new();
+    if patch.blocks.iter().any(|block| {
+        matches!(
+            block.kind.as_str(),
+            "logic.repeat" | "logic.forEach" | "list.range"
+        )
+    }) {
+        writeln!(limits, "let remaining = {MAX_EDITS};").unwrap();
+        writeln!(limits, "function bounded(n) {{ if (!Number.isFinite(n) || n > {MAX_EDITS}) throw Error('Patch count limit exceeded'); return Math.max(0,n); }}").unwrap();
+    }
     if let Some(run) = run {
         let name = if patch.meta.name.is_empty() {
             "Patch tool"
@@ -477,12 +513,14 @@ fn lower(
             Value::Object(parameters)
         )
         .unwrap();
+        output.push_str(&limits);
         output.push_str(&body);
         output.push_str("}});\n");
     }
     for event in events {
         let kind = event.kind.strip_prefix("event.").unwrap();
         writeln!(output, "on({}, function(ev) {{", json!(kind)).unwrap();
+        output.push_str(&limits);
         graph.follow(
             (&event.id, "fired"),
             &mut FlowScope::new(&event.id),
@@ -537,6 +575,31 @@ impl<'a> Graph<'a> {
                 "logic.print" => {
                     let value = self.expr(id, "value", scope, &mut Vec::new(), json!(""))?;
                     writeln!(out, "log({value});").unwrap();
+                    self.follow((id, "done"), scope, out)?;
+                }
+                "logic.repeat" | "logic.forEach" => {
+                    let name = result_id(id);
+                    let length = if block.kind == "logic.forEach" {
+                        let list = self.expr(id, "list", scope, &mut Vec::new(), Value::Null)?;
+                        writeln!(out, "{{ const list_{name} = ({list}) || [];").unwrap();
+                        format!("list_{name}.length")
+                    } else {
+                        let times = self.expr(id, "times", scope, &mut Vec::new(), json!(4))?;
+                        writeln!(out, "{{ const n_{name} = bounded(Math.floor({times}));").unwrap();
+                        format!("n_{name}")
+                    };
+                    writeln!(
+                        out,
+                        "for (let i_{name} = 0; i_{name} < {length}; i_{name}++) {{"
+                    )
+                    .unwrap();
+                    out.push_str(
+                        "if (--remaining < 0) throw Error('Patch iteration limit exceeded');\n",
+                    );
+                    let mut inner = scope.clone();
+                    inner.loops.insert(id);
+                    self.follow((id, "each"), &mut inner, out)?;
+                    out.push_str("}}\n");
                     self.follow((id, "done"), scope, out)?;
                 }
                 "logic.if" => {
@@ -885,6 +948,43 @@ impl<'a> Graph<'a> {
             "value.param" if self.block(scope.event)?.kind == "event.run" => {
                 format!("args[{}]", json!(parameter(block)?.0))
             }
+            "logic.repeat" | "logic.forEach" if scope.loops.contains(id) => {
+                let name = result_id(id);
+                if output == "index" {
+                    format!("i_{name}")
+                } else {
+                    format!("list_{name}[i_{name}]")
+                }
+            }
+            "value.random" => {
+                let min = self.expr(id, "min", scope, path, json!(0))?;
+                let max = self.expr(id, "max", scope, path, json!(1))?;
+                format!("((lo,hi)=>lo+Math.random()*(hi-lo))({min},{max})")
+            }
+            "list.make" => {
+                let mut items = Vec::new();
+                for key in ["a", "b", "c", "d"] {
+                    if self.values.contains_key(&(id, key))
+                        || block.params.get(key).is_some_and(|v| !v.is_null())
+                    {
+                        items.push(self.expr(id, key, scope, path, Value::Null)?);
+                    }
+                }
+                format!("[{}]", items.join(","))
+            }
+            "list.range" => {
+                let count = self.expr(id, "count", scope, path, json!(4))?;
+                format!("Array.from({{length:bounded(Math.ceil({count}))}},(_,i)=>i)")
+            }
+            "list.length" | "list.get" => {
+                let list = self.expr(id, "list", scope, path, Value::Null)?;
+                if block.kind == "list.length" {
+                    format!("(({list})||[]).length")
+                } else {
+                    let index = self.expr(id, "index", scope, path, json!(0))?;
+                    format!("(({list})||[])[{index}]")
+                }
+            }
             "value.get" => {
                 let value = self.expr(id, "from", scope, path, Value::Null)?;
                 let key = self.expr(id, "path", scope, path, json!(""))?;
@@ -905,10 +1005,13 @@ impl<'a> Graph<'a> {
                         .unwrap_or("+")
                     {
                         op @ ("+" | "-" | "*" | "/") => format!("(({a}){op}({b}))"),
+                        "−" => format!("(({a})-({b}))"),
+                        "×" => format!("(({a})*({b}))"),
+                        "÷" => format!("(({a})/({b}))"),
                         "min" => format!("Math.min({a},{b})"),
                         "max" => format!("Math.max({a},{b})"),
                         "power" => format!("Math.pow({a},{b})"),
-                        "mod" => format!("((({a})%({b})+({b}))%({b}))"),
+                        "mod" => format!("((a,b)=>((a%b)+b)%b)({a},{b})"),
                         _ => return Err(invalid(id, "unsupported math operation")),
                     },
                 }
@@ -978,8 +1081,8 @@ fn compare(block: &Block, a: &str, b: &str) -> Result<String, ScriptError> {
         .and_then(Value::as_str)
         .unwrap_or("=")
     {
-        "=" => "===",
-        "≠" => "!==",
+        "=" => "==",
+        "≠" => "!=",
         "≤" => "<=",
         "≥" => ">=",
         op @ ("<" | ">") => op,
