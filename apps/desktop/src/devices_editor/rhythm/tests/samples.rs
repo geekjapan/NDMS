@@ -291,7 +291,16 @@ fn missing_waveform_can_be_repaired_and_double_click_does_not_edit_the_region() 
     panel.session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let mut app = desktop(&panel);
     assert!(hit(session(&app), 0) == synth);
-    tests::text_position(&panel.frame_for(session(&app), vec![]).0, "Thump");
+    let shapes = panel.frame_for(session(&app), vec![]).0;
+    for label in [
+        "Kick",
+        "Thump",
+        "Load file…",
+        "Missing sample · Playing synth",
+    ] {
+        tests::text_position(&shapes, label);
+    }
+    assert!(tests::find_text_position(&shapes, "Reverse").is_none());
     assert!(click(&panel, &app, "Sample").is_empty());
     pick(&panel, &mut app, "Kick", None);
     assert!(click(&panel, &app, "Sample region").is_empty());
@@ -325,6 +334,9 @@ fn missing_waveform_can_be_repaired_and_double_click_does_not_edit_the_region() 
     signal(&path, 0.5);
     pick(&panel, &mut app, "Kick", Some(path));
     wait(&app, "0.000 – 0.100 s");
+    let shapes = panel.frame_for(session(&app), vec![]).0;
+    tests::text_position(&shapes, "Reverse");
+    assert!(tests::find_text_position(&shapes, "Missing sample · Playing synth").is_none());
     let loaded = hit(session(&app), 0);
     assert!(loaded != synth);
     graph_click(&app, 2.);

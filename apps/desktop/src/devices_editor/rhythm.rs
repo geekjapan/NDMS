@@ -123,12 +123,15 @@ pub(super) fn show(
             Target::TopLevel(FactoryKitDestination::Existing(chain.track)),
             state.factory_kit_id.as_deref(),
         );
+        let samples: [_; VOICES.len()] =
+            std::array::from_fn(|i| voice_sample(ui, chain, card, i as u8));
         ui.horizontal_wrapped(|ui| {
             for (index, label) in VOICES.into_iter().enumerate() {
                 let pad = index as u8;
-                let asset = voice_sample(card, pad);
+                let asset = samples[index];
                 let sample = asset.is_some() && state.sample_sources[index];
-                let name = asset.filter(|_| sample).map_or(label, |(name, _)| name);
+                let playing = sample && asset.is_some_and(|file| !file.missing);
+                let name = asset.filter(|_| playing).map_or(label, |file| file.name);
                 let mut text = egui::RichText::new(name);
                 if scope.is_some_and(|s| s[5 + index] > 0.1) {
                     text = text.color(theme::color(theme::GREEN));
@@ -174,7 +177,7 @@ pub(super) fn show(
                 }
                 response.on_hover_text(format!(
                     "{label} · {} · Drop audio or right-click to load",
-                    if sample { "Sample" } else { "Synth" }
+                    if playing { "Sample" } else { "Synth" }
                 ));
             }
         });
@@ -188,7 +191,15 @@ pub(super) fn show(
         ui.data_mut(|d| d.insert_temp(tab_id, tab));
 
         ui.push_id(("voice-controls", voice), |ui| match tab {
-            Tab::Sound => sound(ui, card, &state, chain, live, parameter, &mut edit),
+            Tab::Sound => sound(
+                ui,
+                samples[usize::from(voice)],
+                &state,
+                chain,
+                live,
+                parameter,
+                &mut edit,
+            ),
             Tab::Fx => open = voice_fx(ui, chain, voice, &mut edit, dock),
             Tab::Macros => macros::show(ui, chain, &state, registration.parameters, &mut edit),
         });
@@ -380,20 +391,22 @@ fn choose_sample(ui: &Ui, chain: Chain<'_>, voice: u8) {
     );
 }
 
+fn sample_resolves(chain: Chain<'_>, path: &str) -> bool {
+    let document = chain.session.document();
+    document
+        .resident_sample(std::path::Path::new(path))
+        .is_some()
+        || document.resolve_sample(path).is_ok()
+}
+
 fn play_sample(
     ui: &Ui,
     chain: Chain<'_>,
     voice: u8,
-    asset: Option<(&str, &str)>,
+    asset: Option<VoiceSample<'_>>,
     edit: &mut impl FnMut(RhythmEdit),
 ) {
-    let document = chain.session.document();
-    if asset.is_some_and(|(_, path)| {
-        document
-            .resident_sample(std::path::Path::new(path))
-            .is_some()
-            || document.resolve_sample(path).is_ok()
-    }) {
+    if asset.is_some_and(|file| sample_resolves(chain, file.path)) {
         edit(RhythmEdit::SetVoiceSource {
             voice,
             sample: true,
@@ -468,7 +481,35 @@ fn sample_drop(ui: &Ui, response: &Response, chain: Chain<'_>, voice: u8) {
     source.enqueue(ui.ctx(), chain.session.stamp(), track, voice);
 }
 
-fn voice_sample(card: Card<'_>, voice: u8) -> Option<(&str, &str)> {
+#[derive(Clone, Copy)]
+struct VoiceSample<'a> {
+    name: &'a str,
+    path: &'a str,
+    missing: bool,
+}
+
+fn sample_missing(ui: &Ui, chain: Chain<'_>, path: &str) -> bool {
+    if chain.session.document().warnings().is_empty() {
+        return false;
+    }
+    let key = ui.id().with(("rhythm-file", path));
+    let stamp = chain.session.stamp();
+    if let Some((cached, missing)) = ui.data(|data| data.get_temp::<(Stamp, bool)>(key))
+        && cached == stamp
+    {
+        return missing;
+    }
+    let missing = !sample_resolves(chain, path);
+    ui.data_mut(|data| data.insert_temp(key, (stamp, missing)));
+    missing
+}
+
+fn voice_sample<'a>(
+    ui: &Ui,
+    chain: Chain<'_>,
+    card: Card<'a>,
+    voice: u8,
+) -> Option<VoiceSample<'a>> {
     super::array(&card.value["voiceSamples"])
         .iter()
         .filter(|row| row["voice"].as_u64() == Some(u64::from(voice)))
@@ -490,13 +531,17 @@ fn voice_sample(card: Card<'_>, voice: u8) -> Option<(&str, &str)> {
                         && !rest.trim().is_empty()
                 })
                 .map_or(name, |(_, rest)| rest.trim_start());
-            Some((name, path))
+            Some(VoiceSample {
+                name,
+                path,
+                missing: sample_missing(ui, chain, path),
+            })
         })
 }
 
 fn sound(
     ui: &mut Ui,
-    card: Card<'_>,
+    asset: Option<VoiceSample<'_>>,
     state: &RhythmState,
     chain: Chain<'_>,
     live: Live<'_>,
@@ -505,8 +550,8 @@ fn sound(
 ) {
     let stamp = chain.session.stamp();
     let voice = state.selected_voice;
-    let asset = voice_sample(card, voice);
-    let sample = asset.is_some() && state.sample_sources[usize::from(voice)];
+    let region = asset.is_some() && state.sample_sources[usize::from(voice)];
+    let sample = region && asset.is_some_and(|file| !file.missing);
     let lookup = |id: &str| parameter(&format!("v{voice}_{id}"));
     ui.horizontal_wrapped(|ui| {
         if ui.selectable_label(!sample, "Synth").clicked() && sample {
@@ -520,7 +565,7 @@ fn sound(
         }
         let label = asset
             .filter(|_| sample)
-            .map_or("Load file…", |(name, _)| name);
+            .map_or("Load file…", |file| file.name);
         let file = ui.add(egui::Button::new(label).truncate());
         if file.clicked() {
             choose_sample(ui, chain, voice);
@@ -530,8 +575,8 @@ fn sound(
         } else {
             "Load a one-shot"
         });
-        if !sample && let Some((name, _)) = asset {
-            ui.add(egui::Label::new(theme::secondary(name)).truncate());
+        if !sample && let Some(file) = asset {
+            ui.add(egui::Label::new(theme::secondary(file.name)).truncate());
         }
         if sample && let Some((index, value)) = lookup("reverse") {
             let mut reverse = value >= 0.5;
@@ -542,18 +587,21 @@ fn sound(
             }
         }
     });
+    if region && !sample {
+        ui.label(theme::secondary("Missing sample · Playing synth"));
+    }
     let graph = ui.collapsing(
-        if sample {
+        if region {
             "Sample region"
         } else {
             "Hit contour"
         },
         |ui| {
-            let waveform = asset.filter(|_| sample).and_then(|(_, path)| {
+            let waveform = asset.filter(|_| region).and_then(|file| {
                 live.waveform.get(
                     ui.ctx(),
                     stamp.generation,
-                    source::Input::Project(chain.session.document(), path),
+                    source::Input::Project(chain.session.document(), file.path),
                 )
             });
             let unavailable = matches!(waveform, Some(Err(_)));
@@ -565,7 +613,7 @@ fn sound(
                     None
                 }
                 None => {
-                    if sample {
+                    if region {
                         ui.spinner();
                     }
                     None
@@ -573,7 +621,7 @@ fn sound(
             };
             if let Some(response) = sound_graph(
                 ui,
-                sample,
+                region,
                 wave.as_deref(),
                 live.scope.get(13 + usize::from(voice)).copied(),
                 chain,
@@ -581,13 +629,15 @@ fn sound(
                 edit,
             ) {
                 sample_drop(ui, &response, chain, voice);
-                if sample && (response.double_clicked() || unavailable && response.clicked()) {
+                if region && (response.double_clicked() || unavailable && response.clicked()) {
                     choose_sample(ui, chain, voice);
                 }
             }
         },
     );
-    graph.header_response.on_hover_text(if sample {
+    graph.header_response.on_hover_text(if region && !sample {
+        "Click the waveform or drop audio to replace the missing sample"
+    } else if sample {
         "Drag to edit start and end · Double-click to replace · Drop audio to load"
     } else {
         "Edit hit decay and tune"
