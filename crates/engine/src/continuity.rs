@@ -544,6 +544,7 @@ impl Renderer {
             }
         }
         self.continue_position_from(previous, frame);
+        self.loop_fade.continue_from(&previous.loop_fade);
         if let (Some(next), Some(old)) = (&mut self.metronome, &previous.metronome) {
             next.continue_from(old);
         }

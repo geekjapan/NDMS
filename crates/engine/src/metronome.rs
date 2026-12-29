@@ -189,6 +189,7 @@ impl Metronome {
         AuxInput {
             main: (self.destination != ClickDestination::Cue).then_some(pcm),
             cue: (self.destination != ClickDestination::Main).then_some(pcm),
+            main_gain: None,
         }
     }
 }

@@ -11,7 +11,7 @@ use super::{
     Card, Chain, kind,
     parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
-use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
+use crate::theme::{self, AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
 
 mod response;
 mod spectrum;
@@ -19,7 +19,7 @@ mod spectrum;
 mod tests;
 
 use response::Filter;
-pub(super) use spectrum::{SPECTRUM_SAMPLES, spectrum_bands};
+pub(crate) use spectrum::{SPECTRUM_SAMPLES, spectrum_bands};
 
 const HEIGHT: f32 = 104.0;
 const AXIS: f32 = 19.0;
@@ -214,12 +214,14 @@ fn draw(
             + ((TOP_DB - db) / (TOP_DB - FLOOR_DB)).clamp(0.0, 1.0) as f32 * (plot.height() - 6.0)
     };
 
-    painter.rect(plot, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let [amber, grid, ink, line, muted, solo, well] =
+        [AMBER, GRID, INK, LINE, MUTED, SOLO, WELL].map(theme::color);
+    painter.rect(plot, 3, well, Stroke::new(1.0, line), StrokeKind::Inside);
     for hz in [100.0, 1_000.0, 10_000.0] {
-        clipped.vline(x_at(hz), plot.y_range(), Stroke::new(1.0, GRID));
+        clipped.vline(x_at(hz), plot.y_range(), Stroke::new(1.0, grid));
     }
     for db in [0.0, -24.0] {
-        clipped.hline(plot.x_range(), y_at(db), Stroke::new(1.0, GRID));
+        clipped.hline(plot.x_range(), y_at(db), Stroke::new(1.0, grid));
     }
 
     if let Some(bands) = spectrum.and_then(|(rate, samples)| spectrum::bands(rate, samples, filter))
@@ -232,14 +234,14 @@ fn draw(
                 let y = plot.bottom() - ((db + 90.0) / 90.0).clamp(0.0, 1.0) * plot.height();
                 clipped.line_segment(
                     [egui::pos2(x, y), egui::pos2(x, plot.bottom())],
-                    Stroke::new(plot.width() / bands.len() as f32, SOLO.gamma_multiply(0.22)),
+                    Stroke::new(plot.width() / bands.len() as f32, solo.gamma_multiply(0.22)),
                 );
                 egui::pos2(x, y)
             })
             .collect::<Vec<_>>();
         clipped.add(Shape::line(
             points,
-            Stroke::new(1.0, SOLO.gamma_multiply(0.7)),
+            Stroke::new(1.0, solo.gamma_multiply(0.7)),
         ));
     }
 
@@ -260,13 +262,13 @@ fn draw(
     if !secondary.is_empty() {
         clipped.add(Shape::line(
             secondary,
-            Stroke::new(1.0, MUTED.gamma_multiply(0.65)),
+            Stroke::new(1.0, muted.gamma_multiply(0.65)),
         ));
     }
     if !edited.is_empty() {
-        clipped.add(Shape::line(edited, Stroke::new(1.0, MUTED)));
+        clipped.add(Shape::line(edited, Stroke::new(1.0, muted)));
     }
-    clipped.add(Shape::line(points, Stroke::new(1.5, AMBER)));
+    clipped.add(Shape::line(points, Stroke::new(1.5, amber)));
 
     let marker = egui::pos2(
         x_at(cutoff),
@@ -275,9 +277,9 @@ fn draw(
     clipped.vline(
         marker.x,
         marker.y..=plot.bottom(),
-        Stroke::new(1.0, AMBER.gamma_multiply(0.55)),
+        Stroke::new(1.0, amber.gamma_multiply(0.55)),
     );
-    clipped.circle(marker, 3.5, WELL, Stroke::new(1.5, AMBER));
+    clipped.circle(marker, 3.5, well, Stroke::new(1.5, amber));
 
     let font = FontId::monospace(10.0);
     for (label, db, align) in [
@@ -289,18 +291,18 @@ fn draw(
             align,
             label,
             font.clone(),
-            MUTED,
+            muted,
         );
     }
     let axis_y = plot.bottom() + AXIS / 2.0;
-    let label = painter.layout_no_wrap(hz_label(cutoff), font.clone(), AMBER);
+    let label = painter.layout_no_wrap(hz_label(cutoff), font.clone(), amber);
     let text_x = (marker.x - label.size().x / 2.0).clamp(
         plot.left(),
         (plot.right() - label.size().x).max(plot.left()),
     );
     let cutoff_pos = egui::pos2(text_x, axis_y - label.size().y / 2.0);
     for (hz, text) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
-        let axis = painter.layout_no_wrap(text.into(), font.clone(), MUTED);
+        let axis = painter.layout_no_wrap(text.into(), font.clone(), muted);
         let pos = egui::pos2(x_at(hz) - axis.size().x / 2.0, axis_y - axis.size().y / 2.0);
         if !Rect::from_min_size(pos, axis.size())
             .intersects(Rect::from_min_size(cutoff_pos, label.size()).expand(4.0))
@@ -314,12 +316,12 @@ fn draw(
         let hz = filter.hz(f64::from((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
         let db = filter.response(hz).gain_db;
         let y = y_at(db);
-        clipped.vline(at.x, plot.y_range(), Stroke::new(1.0, MUTED));
-        clipped.circle_filled(egui::pos2(at.x, y), 2.5, INK);
+        clipped.vline(at.x, plot.y_range(), Stroke::new(1.0, muted));
+        clipped.circle_filled(egui::pos2(at.x, y), 2.5, ink);
         let label = painter.layout_no_wrap(
             format!("{} · {}\n{db:+.1} dB", hz_label(hz), note_name(hz)),
             font,
-            INK,
+            ink,
         );
         let size = label.size() + egui::vec2(10.0, 6.0);
         let x = if at.x + size.x + 6.0 <= plot.right() {
@@ -331,7 +333,7 @@ fn draw(
             egui::pos2(x.max(plot.left()), (y - size.y - 6.0).max(plot.top())),
             size,
         );
-        clipped.rect(tip, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        clipped.rect(tip, 3, well, Stroke::new(1.0, line), StrokeKind::Inside);
         clipped.galley(tip.min + egui::vec2(5.0, 3.0), label, Color32::PLACEHOLDER);
     }
 }

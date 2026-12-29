@@ -24,7 +24,10 @@ use ndms_transport::TempoMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{Frame, ModulatorObservers, RenderError, TrackSource, effects::Effects, rack};
+use crate::{
+    Frame, ModulatorObservers, RenderError, TrackSource, effects::Effects,
+    instrument_automation::Cable, rack,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Endpoint {
@@ -226,6 +229,8 @@ pub(crate) struct Modulation {
     values: Vec<f32>,
     pub(crate) targets: Vec<(usize, CvParameterObserver)>,
     timing: Timing,
+    /// Frames left in the control interval, before and after the current span.
+    interval: Option<(usize, usize)>,
     beat: f64,
     seconds: f64,
     pub(crate) level: Vec<Option<f32>>,
@@ -237,6 +242,7 @@ impl Modulation {
         doc: &ProjectDocument,
         effects: &mut Effects,
         prepared: &mut [TrackSource],
+        sample_rate: f64,
     ) -> Result<Option<Self>, RenderError> {
         let root = doc.manifest();
         let tracks = rows(root, "tracks")?;
@@ -441,6 +447,39 @@ impl Modulation {
         if modulators.is_empty() && links.is_empty() {
             return Ok(None);
         }
+        let mut cables: HashMap<usize, Vec<Cable>> = HashMap::new();
+        for link in &links {
+            let Address {
+                endpoint,
+                parameter,
+            } = ports[link.target].address;
+            let (track, outer, chain) = match endpoint {
+                Endpoint::InstrumentParameter { track, outer } => (track, outer, None),
+                Endpoint::ChainInstrument {
+                    track,
+                    outer,
+                    chain,
+                } => (track, outer, Some(chain)),
+                _ => continue,
+            };
+            cables.entry(track).or_default().push(Cable {
+                outer,
+                chain,
+                parameter: parameter as usize,
+                range: link.reach(&modulators, ports[link.target].range),
+            });
+        }
+        for (track, cables) in cables {
+            if let TrackSource::Instrument(source) = &mut prepared[track] {
+                source.automation.reserve_cables(
+                    doc,
+                    &tracks[track],
+                    &source.instrument,
+                    &cables,
+                    sample_rate,
+                )?;
+            }
+        }
         for port in &mut ports {
             port.affected = std::mem::take(&mut port.mapped)
                 .into_iter()
@@ -499,6 +538,7 @@ impl Modulation {
             values,
             targets,
             timing: Timing::default(),
+            interval: None,
             level,
             midi,
             beat: 0.0,
@@ -515,6 +555,7 @@ impl Modulation {
         strip_before: impl Fn(usize) -> Option<usize>,
     ) {
         self.timing = std::mem::take(&mut previous.timing);
+        self.interval = previous.interval;
         self.beat = previous.beat;
         self.seconds = previous.seconds;
         for (&(strip, id), &index) in &self.indices {
@@ -540,6 +581,11 @@ impl Modulation {
                 *signals = std::mem::take(old);
             }
         }
+    }
+
+    /// Frames left in the current CV control interval, when the graph has links.
+    pub(crate) fn interval_left(&self) -> Option<usize> {
+        self.interval.map(|(left, _)| left)
     }
 
     pub(crate) fn chase(&mut self) {
@@ -577,6 +623,11 @@ impl Modulation {
         let seconds = frame as f64 / rate;
         let (frames, tick, control_beat, control_sec, update_frames) = if self.program.has_links() {
             let span = self.timing.segment(limit, false, beat, seconds);
+            let left = match self.interval {
+                Some((_, left)) if !span.tick => left,
+                _ => CONTROL_FRAMES,
+            };
+            self.interval = Some((left, left - span.frames));
             (
                 span.frames,
                 span.tick,

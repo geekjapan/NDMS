@@ -127,6 +127,13 @@ fn publish_each(
     spans
 }
 
+/// The song without any edit.
+fn render_plain(document: &ProjectDocument) -> Vec<[f32; 2]> {
+    let (mut control, mut audio) = connect(Renderer::prepare(document, RATE).unwrap(), FIRST);
+    control.play();
+    render(&mut audio, 2 * EDIT_AT)
+}
+
 fn assert_same(actual: &[[f32; 2]], expected: &[[f32; 2]], name: &str) {
     let peak = |pcm: &[[f32; 2]]| pcm.iter().flatten().fold(0.0_f32, |p, s| p.max(s.abs()));
     assert!(peak(expected) > 1e-4, "{name}: the reference is silent");
@@ -450,6 +457,32 @@ fn an_edit_that_moves_the_tempo_continues_nothing() {
     render(&mut audio, EDIT_AT);
     (control.publish(revision(1), Renderer::prepare(&next, RATE).unwrap())).unwrap();
     assert_same(&actual[1], &render(&mut audio, EDIT_AT), "tempo");
+}
+
+#[test]
+fn an_edit_just_after_a_loop_seam_finishes_its_fade() {
+    let (document, clip) = song(true);
+    // The seam comes 32 frames before the edit, inside the 1.5 ms fade.
+    let seam = EDIT_AT - 32;
+    let end = seam as f64 * 2.0 / f64::from(RATE);
+    let looped = |tracks: Value| {
+        (document.with_manifest(json!({
+            "formatVersion":39,"tracks":tracks,
+            "transport":{"bpm":120,"loopOn":true,"loopStart":0.0,"loopEnd":end}
+        })))
+        .unwrap()
+    };
+    let track = json!({"type":0,"audioClips":clip});
+    let before = looped(json!([track]));
+    let after = looped(json!([track, {"type":1,"instrument":{"kind":0}}]));
+    let played = play_through(&[&before, &before]);
+    let gain = |frame: usize| played[1][frame][0].abs() / played[0][frame + 32][0].abs();
+    assert!(gain(1) < 0.9 && gain(100) > 0.99, "the fade spans the edit");
+    assert_same(
+        &play_through(&[&before, &after])[1],
+        &render_plain(&before)[EDIT_AT..2 * EDIT_AT],
+        "loop fade",
+    );
 }
 
 #[test]

@@ -1058,8 +1058,11 @@ impl Renderer {
         mut cue: Option<&mut [Frame]>,
         monitor: Option<&mut crate::MonitorSource<'_>>,
     ) {
-        if !main.is_empty() && self.mixer.has_automation() {
-            self.mixer.hold_automation_at(Some(self.position));
+        if !main.is_empty() {
+            self.end_loop_fade();
+            if self.mixer.has_automation() {
+                self.mixer.hold_automation_at(Some(self.position));
+            }
         }
         let audible = monitor.is_some() || self.has_audible_preview();
         if (!audible && !self.needs_stopped_idle_render())
