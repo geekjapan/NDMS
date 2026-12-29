@@ -64,6 +64,16 @@ impl Rig {
         xdotool(&["mousemove", "--window", &window, "70", "45", "click", "1"]).unwrap();
     }
 
+    /// Work with the editor of this plug-in, as its card does.
+    fn show(&mut self, index: usize) {
+        let plugin = self.binaries[index].0;
+        self.app.device_editor.show_test_editor(plugin);
+    }
+
+    fn editors(&self) -> usize {
+        self.app.device_editor.test_editors()
+    }
+
     #[track_caller]
     fn editor_shows(&mut self, value: f32) {
         self.until("the editor to follow", |rig| {
@@ -236,6 +246,77 @@ fn f1706_card_knobs_of_an_instrument_play_and_stay() {
         rig.save_and_reopen();
         rig.settle(first * 0.5);
     }
+}
+
+/// Nota has one window for each plug-in (PluginEditorWindow.axaml.cs), so each editor stays.
+fn two_editors_play_and_stay(format: BinaryFormat, place: Place) {
+    let mut rig = Rig::plain(format, place);
+    let first = rig.steady() / FIRST;
+    rig.open_editor(0, false);
+    rig.show(0);
+    rig.until("the instrument's knob", |rig| {
+        rig.app.device_editor.test_editor_value().is_some()
+    });
+    let level = rig.app.device_editor.test_editor_value().unwrap();
+    let start = rig.session().stamp().revision;
+    rig.open_editor(1, true);
+    assert_eq!(rig.editors(), 2);
+
+    // Both follow the hand, whichever was opened last.
+    rig.click_window();
+    rig.settle(first * 0.25);
+    rig.show(0);
+    rig.card(level * 0.5, true);
+    rig.settle(first * 0.25 * 0.5);
+    rig.commit();
+    rig.settle(first * 0.25 * 0.5);
+    assert_eq!(rig.session().stamp().revision, start + 2);
+    rig.act(Action::Undo);
+    rig.settle(first * 0.25);
+    rig.editor_shows(level);
+    rig.act(Action::Redo);
+    rig.settle(first * 0.25 * 0.5);
+
+    // One save takes the last movement of each, and no window closes.
+    rig.card(level * 0.25, true);
+    rig.show(1);
+    rig.click_window();
+    rig.settle(first * 0.75 * 0.25);
+    rig.act(Action::Save);
+    rig.until("the project save", |rig| {
+        rig.app.pending_project_save.is_none() && !rig.app.dirty()
+    });
+    assert_eq!(rig.editors(), 2);
+
+    // Closing one leaves the other.
+    rig.show(0);
+    rig.app.device_editor.unload_test_editor();
+    rig.until("one editor", |rig| rig.editors() == 1);
+    rig.show(1);
+    assert!(rig.app.device_editor.test_editor_ready(true));
+    rig.card(0.5, true);
+    rig.settle(first * 0.5 * 0.25);
+    rig.commit();
+    rig.save_and_reopen();
+    rig.settle(first * 0.5 * 0.25);
+}
+
+#[test]
+#[ignore = "requires private Xvfb, xdotool, self-built VST2 and VST3 editors and sibling workers"]
+fn f1715_vst2_two_editors_stay_open_together() {
+    two_editors_play_and_stay(BinaryFormat::Vst2, Place::Track);
+}
+
+#[test]
+#[ignore = "requires private Xvfb, xdotool, self-built VST2 and VST3 editors and sibling workers"]
+fn f1715_vst3_two_editors_of_one_rack_stay_open_together() {
+    two_editors_play_and_stay(BinaryFormat::Vst3, Place::Rack);
+}
+
+#[test]
+#[ignore = "requires private Xvfb, xdotool, self-built VST2 and VST3 editors and sibling workers"]
+fn f1715_vst3_editors_of_a_track_and_master_stay_open_together() {
+    two_editors_play_and_stay(BinaryFormat::Vst3, Place::Master);
 }
 
 fn knobs_take_over_and_write_a_lane(format: BinaryFormat, place: Place) {

@@ -4,6 +4,15 @@ use std::task::Poll;
 use std::time::Instant;
 
 use super::*;
+use crate::playback::{GraphChange, RoutingEdit};
+
+/// The editors that a project save asks for their settings.
+#[derive(Default)]
+pub(super) struct Saving {
+    waiting: Vec<DeviceId>,
+    ready: Vec<(DeviceId, Settings)>,
+    change: Option<GraphChange>,
+}
 
 #[derive(Clone)]
 pub(super) struct Snapshot {
@@ -12,7 +21,9 @@ pub(super) struct Snapshot {
     pub(super) values: Vec<(u32, f32)>,
 }
 
-pub(super) type SnapshotResult = Result<Option<(Snapshot, Vec<u32>)>, String>;
+/// New settings with the changed parameters, or nothing new.
+type Settings = Option<(Snapshot, Vec<u32>)>;
+pub(super) type SnapshotResult = Result<Settings, String>;
 
 pub(super) struct Capture {
     started: Instant,
@@ -71,107 +82,156 @@ impl crate::devices_editor::DeviceEditor {
         &mut self,
         session: &ProjectSession,
     ) -> Result<bool, String> {
-        let Some(editor) = &mut self.plugins.editor else {
-            return Ok(false);
-        };
-        if !editor
-            .target
-            .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
-        {
-            return Err("The plug-in editor belongs to an earlier device state.".into());
+        let plugins = &mut self.plugins;
+        for editor in plugins.editors() {
+            if !editor
+                .target
+                .matches(session, &plugins.binaries, &plugins.rack_approved)
+            {
+                return Err("The plug-in editor belongs to an earlier device state.".into());
+            }
+            if editor.phase == Phase::CaptureFailed {
+                return Err("The plug-in editor stopped before saving its settings. Dismiss it to discard those settings.".into());
+            }
+            if editor.phase != Phase::Closing
+                && (editor.phase == Phase::Opening
+                    || editor.capture.is_some()
+                    || editor.mcp.is_some())
+            {
+                return Err(
+                    "Wait for the plug-in editor to finish its current operation and retry.".into(),
+                );
+            }
         }
-        if editor.phase == Phase::CaptureFailed {
-            return Err("The plug-in editor stopped before saving its settings. Dismiss it to discard those settings.".into());
+        plugins.saving = Saving::default();
+        for editor in plugins.editor.iter_mut().chain(&mut plugins.behind) {
+            // A closing editor gave its last settings to the project already.
+            if editor.phase != Phase::Closing {
+                editor.capture = Some(Capture {
+                    started: Instant::now(),
+                    reply: None,
+                });
+                plugins.saving.waiting.push(editor.target.device);
+            }
         }
-        // A closing editor gave its last settings to the project already.
-        if editor.phase == Phase::Closing {
-            return Ok(false);
-        }
-        if editor.phase == Phase::Opening || editor.capture.is_some() || editor.mcp.is_some() {
-            return Err(
-                "Wait for the plug-in editor to finish its current operation and retry.".into(),
-            );
-        }
-        editor.capture = Some(Capture {
-            started: Instant::now(),
-            reply: None,
-        });
-        Ok(true)
+        Ok(!plugins.saving.waiting.is_empty())
     }
 
+    /// The project takes the settings of all editors, or of none when one cannot answer.
     pub(crate) fn poll_project_snapshot(
         &mut self,
         ctx: &Context,
         session: Option<&mut ProjectSession>,
-    ) -> Poll<Result<Option<crate::playback::GraphChange>, String>> {
-        let Some(editor) = &mut self.plugins.editor else {
-            let error = self.plugins.notice.as_ref().map_or_else(
-                || "The plug-in editor stopped before returning its state.".into(),
-                |(_, error)| error.clone(),
-            );
-            return Poll::Ready(Err(error));
-        };
-        let Some(session) = session.filter(|session| {
-            editor
-                .target
-                .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
-        }) else {
-            return Poll::Ready(Err(
-                "The project changed or cannot be edited during this save.".into(),
-            ));
-        };
-        match editor.poll_snapshot() {
-            Poll::Pending => {
-                ctx.request_repaint_after(POLL);
-                Poll::Pending
+    ) -> Poll<Result<Option<GraphChange>, String>> {
+        let plugins = &mut self.plugins;
+        let ready = plugins.saving.ready.iter().map(|(device, _)| device);
+        let devices = plugins.saving.waiting.iter().chain(ready);
+        for device in devices {
+            let Some(editor) = plugins.editor_on(*device) else {
+                let error = plugins.notice.as_ref().map_or_else(
+                    || "The plug-in editor stopped before returning its state.".into(),
+                    |(_, error)| error.clone(),
+                );
+                return Poll::Ready(Err(error));
+            };
+            if !session.as_ref().is_some_and(|session| {
+                editor
+                    .target
+                    .matches(session, &plugins.binaries, &plugins.rack_approved)
+            }) {
+                return Poll::Ready(Err(
+                    "The project changed or cannot be edited during this save.".into(),
+                ));
             }
-            Poll::Ready(result) => Poll::Ready(result.and_then(|snapshot| {
-                let Some((mut snapshot, changed)) = snapshot else {
-                    return Ok(None);
-                };
-                if editor.parameters.picture_consent.load(Ordering::Acquire) % 2 == 0 {
-                    snapshot.picture = None;
-                }
-                let target = &mut editor.target;
-                let previous = session.stamp();
-                let before = snapshot
-                    .picture
-                    .is_some()
-                    .then(|| crate::playback::RoutingEdit::before(session));
-                let stamp = target
-                    .state_edit(
-                        snapshot.state.as_bytes().to_vec(),
-                        changed,
-                        snapshot.picture.take(),
-                    )
-                    .apply(session)
-                    .map_err(|error| error.to_string())?;
-                target.saved = target
-                    .current_state(session)
-                    .ok_or("The plug-in device disappeared during save.")?;
-                editor.snapshot = Some(snapshot);
-                Ok((stamp != previous).then(|| {
-                    if before.is_some_and(|before| before.presentation_only(session)) {
-                        crate::playback::GraphChange::Presentation
-                    } else {
-                        crate::playback::GraphChange::Replace
-                    }
-                }))
-            })),
         }
+        for device in std::mem::take(&mut plugins.saving.waiting) {
+            let editor = editors::find(&mut plugins.editor, &mut plugins.behind, device);
+            match editor.expect("a waiting editor").poll_snapshot() {
+                Poll::Pending => plugins.saving.waiting.push(device),
+                Poll::Ready(Ok(snapshot)) => {
+                    plugins.saving.ready.push((device, snapshot));
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            }
+        }
+        if !plugins.saving.waiting.is_empty() {
+            ctx.request_repaint_after(POLL);
+            return Poll::Pending;
+        }
+        if let Some(session) = session {
+            for (device, snapshot) in std::mem::take(&mut plugins.saving.ready) {
+                let editor = editors::find(&mut plugins.editor, &mut plugins.behind, device);
+                if let Some(snapshot) = snapshot
+                    && let Err(error) = editor.expect("a captured editor").keep_snapshot(
+                        session,
+                        snapshot,
+                        &mut plugins.saving.change,
+                    )
+                {
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        Poll::Ready(Ok(plugins.saving.change.take()))
     }
 
-    pub(crate) fn finish_project_snapshot(&mut self, captured: bool) {
-        let Some(editor) = &mut self.plugins.editor else {
-            return;
-        };
-        if editor.capture.take().is_some() && editor.phase == Phase::CaptureFailed && captured {
-            self.plugins.editor = None;
+    /// Returns an edit that the caller of a failed save has not heard of.
+    pub(crate) fn finish_project_snapshot(&mut self, captured: bool) -> Option<GraphChange> {
+        let plugins = &mut self.plugins;
+        let mut failed = Vec::new();
+        for editor in plugins.editor.iter_mut().chain(&mut plugins.behind) {
+            if editor.capture.take().is_some() && editor.phase == Phase::CaptureFailed && captured {
+                failed.push(editor.target.device);
+            }
         }
+        for device in failed {
+            plugins.close_editor(device);
+        }
+        std::mem::take(&mut plugins.saving).change
     }
 }
 
 impl ActiveEditor {
+    fn keep_snapshot(
+        &mut self,
+        session: &mut ProjectSession,
+        (mut snapshot, changed): (Snapshot, Vec<u32>),
+        change: &mut Option<GraphChange>,
+    ) -> Result<(), String> {
+        let consent = self.parameters.picture_consent.load(Ordering::Acquire);
+        if consent.is_multiple_of(2) {
+            snapshot.picture = None;
+        }
+        let previous = session.stamp();
+        let before = snapshot
+            .picture
+            .is_some()
+            .then(|| RoutingEdit::before(session));
+        let stamp = self
+            .target
+            .state_edit(
+                snapshot.state.as_bytes().to_vec(),
+                changed,
+                snapshot.picture.take(),
+            )
+            .apply(session)
+            .map_err(|error| error.to_string())?;
+        if stamp != previous {
+            let drawn = before.is_some_and(|before| before.presentation_only(session));
+            if !drawn {
+                *change = Some(GraphChange::Replace);
+            } else if change.is_none() {
+                *change = Some(GraphChange::Presentation);
+            }
+        }
+        self.target.saved = self
+            .target
+            .current_state(session)
+            .ok_or("The plug-in device disappeared during save.")?;
+        self.snapshot = Some(snapshot);
+        Ok(())
+    }
+
     fn poll_snapshot(&mut self) -> Poll<SnapshotResult> {
         let Some((started, waiting)) =
             (self.capture.as_ref()).map(|capture| (capture.started, capture.reply.is_none()))

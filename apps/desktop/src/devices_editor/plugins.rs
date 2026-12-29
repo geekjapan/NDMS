@@ -27,6 +27,7 @@ use crate::{
 
 mod binaries;
 mod card;
+mod editors;
 mod follow;
 mod live;
 mod mcp;
@@ -58,6 +59,11 @@ pub(super) struct PluginInspector {
     #[cfg(target_os = "macos")]
     catalog: Option<Result<Vec<PluginDescriptor>, String>>,
     editor: Option<ActiveEditor>,
+    /// Other open editors, the last one in front.
+    behind: Vec<ActiveEditor>,
+    /// A hand moved a control in the editor of this device.
+    touched: Option<DeviceId>,
+    saving: project_save::Saving,
     parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
     live: live::Live,
@@ -192,6 +198,36 @@ impl ActiveEditor {
             )
     }
 
+    fn input(
+        &mut self,
+        ctx: &Context,
+        layout: Option<&[Option<i32>]>,
+    ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
+        let visible = self.phase == Phase::EditorOpen;
+        let active = layout.filter(|_| visible);
+        let requested: Vec<_> = active.into_iter().flatten().flatten().copied().collect();
+        if visible {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if self.capture.is_some() {
+            return None;
+        }
+        if requested != self.claims {
+            self.keys.clear();
+            let next = self.claim_version.wrapping_add(1);
+            if self
+                .request
+                .try_send(HostCommand::Claims(next, requested.clone()))
+                .is_ok()
+            {
+                self.claim_version = next;
+                self.claims = requested;
+            }
+            return None;
+        }
+        active.map(|_| std::mem::take(&mut self.keys))
+    }
+
     fn show_settings(
         &mut self,
         ui: &mut Ui,
@@ -265,13 +301,12 @@ impl super::DeviceEditor {
     pub(crate) fn set_plugin_preferences(&mut self, settings: &crate::settings::Settings) {
         self.plugins.binaries.store = Arc::clone(&settings.plugin_catalog);
         let enabled = settings.current.save_plugin_card_pictures;
-        if self.plugins.save_card_pictures
-            && !enabled
-            && let Some(editor) = &self.plugins.editor
-        {
-            let consent = &editor.parameters.picture_consent;
-            if consent.load(Ordering::Acquire) % 2 != 0 {
-                consent.fetch_add(1, Ordering::Release);
+        if self.plugins.save_card_pictures && !enabled {
+            for editor in self.plugins.editors() {
+                let consent = &editor.parameters.picture_consent;
+                if consent.load(Ordering::Acquire) % 2 != 0 {
+                    consent.fetch_add(1, Ordering::Release);
+                }
             }
         }
         self.plugins.save_card_pictures = enabled;
@@ -290,7 +325,14 @@ impl super::DeviceEditor {
         &self,
         session: &ProjectSession,
     ) -> Option<hosted::Surface<'_>> {
-        let editor = self.plugins.editor.as_ref()?;
+        self.editor_surface(session, self.plugins.editor.as_ref()?)
+    }
+
+    fn editor_surface<'a>(
+        &self,
+        session: &ProjectSession,
+        editor: &'a ActiveEditor,
+    ) -> Option<hosted::Surface<'a>> {
         editor
             .target
             .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
@@ -311,23 +353,23 @@ impl super::DeviceEditor {
                 self.move_playing(session, edit, now);
             }
         }
-        let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
-            editor.parameters_enabled()
-                && editor.target.matches(
-                    session,
-                    &self.plugins.binaries,
-                    &self.plugins.rack_approved,
-                )
-        }) else {
-            return;
-        };
-        for edit in edits {
-            editor
-                .parameters
-                .stage_midi(editor.target.midi_device(), edit);
-        }
-        if !editor.flush() {
-            ctx.request_repaint_after(Duration::from_millis(10));
+        let plugins = &mut self.plugins;
+        for editor in plugins.editor.iter_mut().chain(&mut plugins.behind) {
+            if !editor.parameters_enabled()
+                || !editor
+                    .target
+                    .matches(session, &plugins.binaries, &plugins.rack_approved)
+            {
+                continue;
+            }
+            for edit in &edits {
+                editor
+                    .parameters
+                    .stage_midi(editor.target.midi_device(), *edit);
+            }
+            if !editor.flush() {
+                ctx.request_repaint_after(Duration::from_millis(10));
+            }
         }
     }
 
@@ -336,30 +378,15 @@ impl super::DeviceEditor {
         ctx: &Context,
         layout: Option<&[Option<i32>]>,
     ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
-        let editor = self.plugins.editor.as_mut()?;
-        let visible = editor.phase == Phase::EditorOpen;
-        let active = layout.filter(|_| visible);
-        let requested: Vec<_> = active.into_iter().flatten().flatten().copied().collect();
-        if visible {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
-        if editor.capture.is_some() {
-            return None;
-        }
-        if requested != editor.claims {
-            editor.keys.clear();
-            let next = editor.claim_version.wrapping_add(1);
-            if editor
-                .request
-                .try_send(HostCommand::Claims(next, requested.clone()))
-                .is_ok()
-            {
-                editor.claim_version = next;
-                editor.claims = requested;
+        let plugins = &mut self.plugins;
+        let mut keys = None;
+        // Any of the windows can have the keyboard.
+        for editor in plugins.editor.iter_mut().chain(&mut plugins.behind) {
+            if let Some(mut pressed) = editor.input(ctx, layout) {
+                keys.get_or_insert_with(Vec::new).append(&mut pressed);
             }
-            return None;
         }
-        active.map(|_| std::mem::take(&mut editor.keys))
+        keys
     }
 }
 
@@ -404,9 +431,7 @@ impl PluginInspector {
         &self,
         device: DeviceId,
     ) -> Option<&[ndms_plugins::ParameterInfo]> {
-        self.editor
-            .as_ref()
-            .filter(|editor| editor.target.device == device)
+        self.editor_on(device)
             .and_then(|editor| editor.parameters.info.as_ref())
             .map(|info| info.parameters.as_slice())
             .or_else(|| self.rack_parameters.get(&device).map(AsRef::as_ref))
@@ -420,11 +445,26 @@ impl PluginInspector {
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
+        request: super::RackHostedRequest,
+        bypassed: bool,
+    ) {
+        match session.rack_hosted_id(request.rack, request.address) {
+            Some(device) => self.with_editor(device, |plugins| {
+                plugins.show_rack_child(ui, session, request, Some(device), bypassed);
+            }),
+            None => self.show_rack_child(ui, session, request, None, bypassed),
+        }
+    }
+
+    fn show_rack_child(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
         mut request: super::RackHostedRequest,
+        device: Option<DeviceId>,
         bypassed: bool,
     ) {
         let plugin = request.plugin;
-        let device = session.rack_hosted_id(request.rack, request.address);
         let approved = device.and_then(|id| self.rack_approved.get(&id));
         let instrument = request.address.slot.is_none();
         let binary = self.rack_approval(plugin, instrument);
@@ -497,7 +537,7 @@ impl PluginInspector {
             return;
         }
         if self.editor.is_some() {
-            self.show_editor_controls(ui, session, device, plugin, ViewState::default());
+            self.show_editor_controls(ui, session, plugin, ViewState::default());
         } else if open_editor_button(ui, self.pending_open.is_none()) {
             self.pending_open = Some((target, true));
             ui.ctx().request_repaint();
@@ -514,13 +554,7 @@ impl PluginInspector {
         {
             self.pending_open = None;
         }
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.target.device == device)
-        {
-            self.editor = None;
-        }
+        self.close_editor(device);
     }
 
     pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, HostedProcessing)> {
@@ -590,6 +624,18 @@ impl PluginInspector {
         if self.effect_approval(plugin).is_none() {
             return;
         }
+        self.with_editor(card.id, |plugins| {
+            plugins.show_master_controls(ui, session, card, plugin);
+        });
+    }
+
+    fn show_master_controls(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        card: Card<'_>,
+        plugin: PluginId,
+    ) {
         self.show_editor_notice(ui, card.id);
         if self.show_load_failure(ui, session, card.id) {
             return;
@@ -597,7 +643,7 @@ impl PluginInspector {
         if self.editor.is_some() {
             let mut view = ViewState::load(ui);
             view.full = true;
-            self.show_editor_controls(ui, session, card.id, plugin, view);
+            self.show_editor_controls(ui, session, plugin, view);
         } else if ui
             .add_enabled(
                 self.pending_open.is_none(),
@@ -618,7 +664,7 @@ impl PluginInspector {
         plugin: PluginId,
         native: bool,
     ) -> bool {
-        if self.editor.is_some() || self.pending_open.is_some() {
+        if self.editor_on(device).is_some() || self.pending_open.is_some() {
             return false;
         }
         let Some((index, value)) = super::parameter_device(session, track, device, plugin) else {
@@ -689,11 +735,7 @@ impl PluginInspector {
     }
 
     pub(super) fn poll(&mut self, ctx: &Context, session: Option<&ProjectSession>) {
-        if self
-            .editor
-            .as_ref()
-            .is_none_or(|editor| editor.capture.is_none())
-        {
+        if self.editors().all(|editor| editor.capture.is_none()) {
             self.binaries.poll(ctx, session);
         }
         let generation = session.map(|session| session.stamp().generation);
@@ -726,7 +768,7 @@ impl PluginInspector {
         if let Some((target, native_first)) = self
             .pending_open
             .take_if(|(target, _)| !self.live.moved(target.device))
-            && self.editor.is_none()
+            && self.editor_on(target.device).is_none()
             && let Some(session) = session
                 .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
         {
@@ -736,7 +778,7 @@ impl PluginInspector {
                 && matches!(target.saved, SavedState::Insert(_));
             match start_editor(ctx, session, target.clone(), native_first, capture) {
                 Ok(editor) => {
-                    self.editor = Some(editor);
+                    self.add_editor(editor);
                     self.notice = None;
                 }
                 Err(reason) => self.record_load_failure(target, native_first, reason),
@@ -758,11 +800,11 @@ impl PluginInspector {
             }
         }
 
-        self.poll_editor(ctx, session);
+        self.poll_editors(ctx, session);
     }
 
-    /// Follow the open editor. This also runs while a take records.
-    pub(super) fn poll_editor(&mut self, ctx: &Context, session: Option<&ProjectSession>) {
+    /// Follow the editor in front.
+    fn poll_editor(&mut self, ctx: &Context, session: Option<&ProjectSession>) {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -817,6 +859,9 @@ impl PluginInspector {
         match event {
             Ok(HostEvent::Keys(version, keys)) => {
                 if editor.claim_version == version {
+                    if !keys.is_empty() {
+                        self.touched = Some(device);
+                    }
                     editor.keys = keys;
                 }
                 ctx.request_repaint();
@@ -1021,9 +1066,27 @@ impl PluginInspector {
         modular_small: Option<bool>,
         commands: &mut Vec<Command>,
     ) {
-        let Some(plugin) = plugin_id(card) else {
-            return;
-        };
+        if let Some(plugin) = plugin_id(card) {
+            self.with_editor(card.id, |plugins| {
+                plugins.show_card(ui, session, track, card, plugin, modular_small, commands);
+            });
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the card's own drawing, split only for its editor"
+    )]
+    fn show_card(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: TrackId,
+        card: Card<'_>,
+        plugin: PluginId,
+        modular_small: Option<bool>,
+        commands: &mut Vec<Command>,
+    ) {
         let backdrop = picture::Backdrop::begin(ui, card.value["preview"].as_str());
         let mut full_picture_bottom = None;
         (|| {
@@ -1156,7 +1219,7 @@ impl PluginInspector {
             }
             full_picture_bottom = info_bottom.filter(|_| view.full);
             if self.editor.is_some() {
-                self.show_editor_controls(ui, session, card.id, plugin, view);
+                self.show_editor_controls(ui, session, plugin, view);
             } else {
                 if view.full {
                     ui.label(theme::secondary(
@@ -1227,15 +1290,10 @@ impl PluginInspector {
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
-        device: DeviceId,
         plugin: PluginId,
         view: ViewState,
     ) {
         if let Some(editor) = self.editor.as_mut() {
-            if editor.target.device != device {
-                ui.label(theme::secondary("Another plug-in editor is open."));
-                return;
-            }
             if editor.capture.is_some() {
                 ui.spinner();
                 ui.label(theme::secondary(

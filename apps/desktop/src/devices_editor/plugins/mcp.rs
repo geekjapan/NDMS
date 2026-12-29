@@ -94,9 +94,13 @@ impl PluginInspector {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
         };
-        if let Some(editor) = self.editor.as_mut() {
-            if editor.target.device != target.device
-                || editor.mcp.is_some()
+        if self.editor_on(target.device).is_some() {
+            self.bring(target.device);
+        }
+        if let Some(editor) =
+            (self.editor.as_mut()).filter(|editor| editor.target.device == target.device)
+        {
+            if editor.mcp.is_some()
                 || editor.capture.is_some()
                 || editor.unloading()
                 || !editor
@@ -136,7 +140,7 @@ impl PluginInspector {
             match start_editor(ctx, session, target, true, false) {
                 Ok(mut editor) => {
                     editor.mcp = Some(request);
-                    self.editor = Some(editor);
+                    self.add_editor(editor);
                     self.notice = None;
                 }
                 Err(_) => request.finish(Err(HostRequestError::Failed), stamp),

@@ -27,10 +27,7 @@ impl PluginInspector {
         card: Card<'_>,
         plugin: PluginId,
     ) {
-        let editor = self
-            .editor
-            .as_ref()
-            .filter(|editor| editor.target.device == card.id);
+        let editor = self.editor.as_ref();
         let pending = self
             .pending_open
             .as_ref()
@@ -142,9 +139,8 @@ impl crate::Desktop {
         if !target.matches(session, &inspector.binaries, &inspector.rack_approved)
             || (loading
                 && (inspector
-                    .editor
-                    .as_ref()
-                    .is_some_and(|e| e.target.device == device && !e.takes_settings())
+                    .editor_on(device)
+                    .is_some_and(|editor| !editor.takes_settings())
                     || inspector
                         .pending_open
                         .as_ref()

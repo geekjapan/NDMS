@@ -26,6 +26,15 @@ impl crate::devices_editor::DeviceEditor {
         })
     }
 
+    pub(crate) fn test_editors(&self) -> usize {
+        self.plugins.editors().count()
+    }
+
+    pub(crate) fn show_test_editor(&mut self, plugin: PluginId) {
+        let target = self.plugins.live.target_of(plugin).expect("playing");
+        self.plugins.bring(target.device);
+    }
+
     /// Turn the card's knob of parameter 0.
     pub(crate) fn turn_test_card(&mut self, value: f32, released: bool) {
         let editor = self.plugins.editor.as_mut().expect("an open editor");

@@ -233,6 +233,7 @@ impl PluginInspector {
         let now = Instant::now();
         for turn in turns {
             if turn.by_hand {
+                self.touched = Some(editor.target.device);
                 if turn.released {
                     editor.follow.held.remove(&turn.parameter);
                 } else {
@@ -284,9 +285,8 @@ impl PluginInspector {
     }
 
     pub(super) fn editor_of(&mut self, device: DeviceId) -> Option<&mut ActiveEditor> {
-        self.editor
-            .as_mut()
-            .filter(|editor| editor.target.device == device && editor.phase != Phase::CaptureFailed)
+        editors::find(&mut self.editor, &mut self.behind, device)
+            .filter(|editor| editor.phase != Phase::CaptureFailed)
     }
 }
 

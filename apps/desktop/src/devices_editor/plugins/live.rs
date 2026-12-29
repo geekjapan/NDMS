@@ -332,7 +332,8 @@ impl crate::devices_editor::DeviceEditor {
         };
         // An open editor keeps its moves for the project, even when its plug-in does not play.
         let edited = |target: &Target| {
-            (plugins.editor.as_ref()).is_some_and(|editor| editor.target.device == target.device)
+            (plugins.editor.iter().chain(&plugins.behind))
+                .any(|editor| editor.target.device == target.device)
                 && target.matches(session, &plugins.binaries, &plugins.rack_approved)
         };
         let live = &mut plugins.live;
@@ -399,17 +400,19 @@ impl crate::devices_editor::DeviceEditor {
         session: &ProjectSession,
     ) -> Option<hosted::Surfaces<'_>> {
         hosted::Surfaces::new(
-            self.hosted_automation_surface(session).into_iter().chain(
-                self.plugins
-                    .live
-                    .playing
-                    .iter()
-                    .filter(|playing| {
-                        matches!(playing.target.saved, SavedState::Insert(_))
-                            && !self.plugins.editing(playing.target.device)
-                    })
-                    .map(Playing::surface),
-            ),
+            (self.plugins.editors())
+                .filter_map(|editor| self.editor_surface(session, editor))
+                .chain(
+                    self.plugins
+                        .live
+                        .playing
+                        .iter()
+                        .filter(|playing| {
+                            matches!(playing.target.saved, SavedState::Insert(_))
+                                && !self.plugins.editing(playing.target.device)
+                        })
+                        .map(Playing::surface),
+                ),
         )
     }
 
@@ -555,10 +558,8 @@ impl crate::devices_editor::DeviceEditor {
             let Some(job) = &moves.job else {
                 let held = moves.last.elapsed();
                 let playing = (plugins.live.playing.iter()).any(|p| p.target.device == device);
-                let editor = plugins
-                    .editor
-                    .as_mut()
-                    .filter(|e| e.target.device == device && e.phase != Phase::CaptureFailed);
+                let editor = editors::find(&mut plugins.editor, &mut plugins.behind, device)
+                    .filter(|editor| editor.phase != Phase::CaptureFailed);
                 let pause = if editor.as_ref().is_some_and(|editor| editor.held()) {
                     HELD_STILL
                 } else {
@@ -797,8 +798,7 @@ impl crate::Desktop {
 
 impl PluginInspector {
     fn editing(&self, device: DeviceId) -> bool {
-        (self.editor.as_ref()).is_some_and(|editor| editor.target.device == device)
-            || self.opening(device)
+        self.editor_on(device).is_some() || self.opening(device)
     }
 
     fn opening(&self, device: DeviceId) -> bool {

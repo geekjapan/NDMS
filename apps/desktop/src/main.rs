@@ -1510,7 +1510,9 @@ impl Desktop {
         {
             let captured = result.is_ok();
             self.complete_project_save(ctx, save, result);
-            self.device_editor.finish_project_snapshot(captured);
+            if let Some(change) = self.device_editor.finish_project_snapshot(captured) {
+                self.revision_changed_for_graph(ctx, change);
+            }
         }
     }
 

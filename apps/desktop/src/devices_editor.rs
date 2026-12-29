@@ -402,7 +402,12 @@ impl DeviceEditor {
         unreachable!("plug-in editors are unavailable on this platform")
     }
 
-    pub(crate) fn finish_project_snapshot(&mut self, _captured: bool) {}
+    pub(crate) fn finish_project_snapshot(
+        &mut self,
+        _captured: bool,
+    ) -> Option<crate::playback::GraphChange> {
+        None
+    }
 
     pub(crate) fn editor_input(
         &mut self,
@@ -588,7 +593,7 @@ impl DeviceEditor {
         let _ = (ctx, session);
     }
 
-    /// Follow only the open editor, which stays in use while a take records.
+    /// Follow only the open editors, which stay in use while a take records.
     pub(crate) fn poll_open_editor(
         &mut self,
         ctx: &egui::Context,
@@ -601,7 +606,7 @@ impl DeviceEditor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        self.plugins.poll_editor(ctx, session);
+        self.plugins.poll_editors(ctx, session);
         #[cfg(not(any(
             target_os = "macos",
             all(

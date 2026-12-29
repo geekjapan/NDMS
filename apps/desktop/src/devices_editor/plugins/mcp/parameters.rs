@@ -139,9 +139,8 @@ impl crate::devices_editor::DeviceEditor {
 
 impl PluginInspector {
     fn available_for_parameters(&self, target: &Target, session: &ProjectSession) -> bool {
-        self.editor
-            .as_ref()
-            .is_none_or(|e| e.target.device != target.device || e.takes_settings())
+        self.editor_on(target.device)
+            .is_none_or(ActiveEditor::takes_settings)
             && self
                 .pending_open
                 .as_ref()
