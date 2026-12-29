@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
-# Parameter-only entries from FactoryPresetCatalog.cs and VoltPort.cs at ea4778c2d0b1048340542d955fdaec28642636e7.
+# Presets from FactoryPresetCatalog.cs and VoltPort.cs at ea4778c2d0b1048340542d955fdaec28642636e7.
 {"id":"synth/Init Saw","category":"","builtinKind":0,"namedParams":{"wave":0},"kind":"instrument"}
 {"id":"synth/Warm Pad","category":"Pads","builtinKind":0,"namedParams":{"wave":0,"attack":0.55,"decay":0.55,"sustain":0.85,"release":0.78,"cutoff":0.46,"resonance":0.1,"filenv":0.6,"unison":0.667,"detune":0.6,"spread":0.6,"velamp":0.5,"gain":0.78},"kind":"instrument"}
 {"id":"synth/Glass Pad","category":"Pads","builtinKind":0,"namedParams":{"wave":0.667,"attack":0.45,"decay":0.6,"sustain":0.7,"release":0.82,"cutoff":0.84,"resonance":0.08,"unison":0.667,"detune":0.58,"spread":0.7,"gain":0.76},"kind":"instrument"}
@@ -269,6 +269,8 @@
 {"id":"grain/Sample Plus","category":"Basics","builtinKind":10,"namedParams":{"scanmode":0.5,"grainsize":0.45,"density":0.7,"spread":0.8,"panrand":0.6,"pitchrand":0.02,"drywet":0.25,"attack":0.1,"release":0.5,"volume":0.8},"kind":"instrument"}
 {"id":"grain/Plain Sampler","category":"Basics","builtinKind":10,"namedParams":{"drywet":0,"filfreq":1,"attack":0.05,"release":0.45,"volume":0.8},"kind":"instrument"}
 {"id":"grain/Slow Scan","category":"Basics","builtinKind":10,"namedParams":{"scanmode":0,"scan":0.56,"position":0,"grainsize":0.6,"density":0.8,"spread":0.6,"posrand":0.05,"attack":0.3,"release":0.6,"volume":0.8},"kind":"instrument"}
+{"id":"grain/Glitch Spray","category":"Loops & Sequences","builtinKind":10,"grainSource":"bits","namedParams":{"scanmode":0.5,"grainsize":0.15,"density":0.9,"spray":0.6,"posrand":0.5,"pitchrand":0.3,"attack":0.02,"release":0.2,"volume":0.61},"kind":"instrument"}
+{"id":"grain/Bit Rain","category":"Loops & Sequences","builtinKind":10,"grainSource":"bits","namedParams":{"scanmode":0.5,"grainshape":1,"grainsize":0.05,"density":0.35,"spray":0.8,"posrand":0.8,"pitchrand":0.5,"panrand":1,"filtype":0.5,"filfreq":0.45,"attack":0.05,"release":0.4,"volume":0.84},"kind":"instrument"}
 {"id":"flux/Warm Drift","category":"Pads","builtinKind":11,"namedParams":{"vecx":0.34,"vecy":0.28,"age":0.3,"motion":0.45,"motrate":0.4,"filter":0.62,"env":0.55,"space":0.4,"listen":0.72,"target":1},"kind":"instrument"}
 {"id":"flux/Velvet Pad","category":"Pads","builtinKind":11,"namedParams":{"vecx":0.12,"vecy":0.18,"age":0.35,"motion":0.35,"motrate":0.2,"filter":0.5,"env":0.1,"space":0.6,"listen":0.5,"target":1},"kind":"instrument"}
 {"id":"flux/Grain Pad","category":"Pads","builtinKind":11,"namedParams":{"vecx":0.8,"vecy":0.85,"age":0.6,"motion":0.5,"motrate":0.2,"filter":0.5,"env":0.35,"space":0.55,"listen":0.5,"target":1},"kind":"instrument"}

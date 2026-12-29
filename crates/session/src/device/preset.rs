@@ -19,6 +19,8 @@ use super::{
     code, defaults, get, get_mut, insert, node, read_native_state, set_native_state, set_parameter,
 };
 
+mod grain;
+pub use grain::GrainSource;
 mod rack;
 pub(super) use rack::apply as apply_rack;
 pub use rack::{RackPreset, capture_rack, rack_preset_label};
@@ -40,6 +42,8 @@ pub struct PresetPatch {
     pub kind: DeviceKind,
     pub builtin_kind: i32,
     pub values: Vec<Option<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain_source: Option<GrainSource>,
     #[serde(skip)]
     aurora_tables: Option<PresetTables>,
 }
@@ -51,6 +55,7 @@ pub struct FactoryPreset {
     pub category: String,
     pub kind: DeviceKind,
     pub builtin_kind: i32,
+    pub grain_source: Option<GrainSource>,
     named_params: BTreeMap<String, f32>,
 }
 
@@ -60,7 +65,10 @@ impl FactoryPreset {
     }
 
     pub fn patch(&self, reset: bool) -> Option<PresetPatch> {
-        PresetPatch::factory(self.kind, self.builtin_kind, &self.named_params, reset)
+        let mut patch =
+            PresetPatch::factory(self.kind, self.builtin_kind, &self.named_params, reset)?;
+        patch.grain_source = self.grain_source;
+        Some(patch)
     }
 }
 
@@ -239,6 +247,7 @@ impl PresetPatch {
             kind,
             builtin_kind,
             values,
+            grain_source: None,
             aurora_tables: None,
         })
     }
@@ -301,6 +310,7 @@ impl PresetPatch {
             kind,
             builtin_kind,
             values,
+            grain_source: None,
             aurora_tables: None,
         })
     }
@@ -457,7 +467,9 @@ pub fn state(
 impl PresetPatch {
     fn validate(&self) -> Result<(), SessionError> {
         let controls = controls(self.kind, self.builtin_kind).ok_or(UNSUPPORTED)?;
-        if controls.len() != self.values.len()
+        if self.grain_source.is_some()
+            && (self.kind != DeviceKind::Instrument || self.builtin_kind != 10)
+            || controls.len() != self.values.len()
             || controls
                 .iter()
                 .zip(&self.values)
@@ -470,7 +482,7 @@ impl PresetPatch {
 
     pub fn rack_parameters(&self) -> Option<Vec<(usize, f32)>> {
         self.validate().ok()?;
-        self.aurora_tables.is_none().then(|| {
+        (self.aurora_tables.is_none() && self.grain_source.is_none()).then(|| {
             self.values
                 .iter()
                 .enumerate()
@@ -543,6 +555,20 @@ pub(super) fn apply(
         return Err(SessionError::InvalidEdit(
             "preset needs a matching built-in device",
         ));
+    }
+    if let Some(source) = patch.grain_source {
+        let (asset, root) = source.prepare()?;
+        let sample_id = crate::PreparedSampleInfo::id_for(asset.info());
+        let id = edit.ids.0[track].id;
+        crate::prepared_sample::InstrumentSample::new(
+            crate::SampleInstrumentKind::Grain,
+            asset,
+            root,
+            "Sample 1".to_owned(),
+        )
+        .install(edit, id)?;
+        get_mut(edit, pos)?["sampler"]["ndmsGrainSource"] =
+            json!({"id":source, "sampleId":sample_id});
     }
     if let Some(tables) = &patch.aurora_tables {
         if kind != DeviceKind::Instrument || builtin != AURORA {
