@@ -16,7 +16,7 @@ mod slot;
 #[cfg(test)]
 pub(crate) mod stepped;
 pub(crate) mod tempo;
-pub(crate) use slot::{RemoteSlotTake, elapsed};
+pub(crate) use slot::{RemoteSlotTake, elapsed, over_clip_notice};
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionClipPreview {

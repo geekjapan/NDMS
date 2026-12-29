@@ -91,12 +91,16 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                let frame_count = selected.frame_count.min(
-                    timeline
+                // An overdub runs over the clip until it is stopped.
+                let end = match plan.overdub_length() {
+                    Some(_) => plan.stop_frame.unwrap_or(u64::MAX),
+                    None => timeline
                         .map
-                        .beat_to_frame(plan.start_beat + length, plan.rate)
-                        .saturating_sub(plan.start_frame),
-                );
+                        .beat_to_frame(plan.start_beat + length, plan.rate),
+                };
+                let frame_count = selected
+                    .frame_count
+                    .min(end.saturating_sub(plan.start_frame));
                 let span = Take {
                     start_frame: plan.start_frame,
                     frame_count,
@@ -126,7 +130,6 @@ impl Recording {
                         }
                         _ => None,
                     });
-                let mut clip = json!({"notes":[]});
                 let mut placement = fold_midi(
                     &mut MidiFold::default(),
                     events,
@@ -138,7 +141,22 @@ impl Recording {
                     .controllers
                     .retain(|&(_, controller), _| !written.contains(&controller));
                 let audible = !placement.notes.is_empty();
-                placement.add_to_clip(&mut clip, 0.0, &timeline, None)?;
+                let clip = if let Some(length) = plan.overdub_length() {
+                    // RecordingMidiFold.cpp:202-216 leaves the clip as it is when nothing was played.
+                    if placement.is_empty() && written.is_empty() {
+                        return Err(RecordingError::Empty);
+                    }
+                    let mut clip = plan
+                        .held_clip(session)
+                        .cloned()
+                        .ok_or(RecordingError::Data("Session slot is empty"))?;
+                    placement.overdub(&mut clip, length, &timeline)?;
+                    clip
+                } else {
+                    let mut clip = json!({"notes":[]});
+                    placement.add_to_clip(&mut clip, 0.0, &timeline, None)?;
+                    clip
+                };
                 (SessionTakeMaterial::Midi { clip }, audible)
             }
         };
@@ -1274,6 +1292,73 @@ impl MidiPlacement {
             let mut event = event.clone();
             event["beat"] = json!(local.max(0.));
             array(&mut clip["events"])?.push(event);
+        }
+        Ok(())
+    }
+}
+
+impl MidiPlacement {
+    /// Adds every lap of a take to a looped clip, as RecordingMidiFold.cpp:226-252 folds it.
+    fn overdub(
+        &self,
+        clip: &mut Value,
+        length: f64,
+        timeline: &Timeline,
+    ) -> Result<(), RecordingError> {
+        for note in &self.notes {
+            let mut note = note.clone();
+            let [start, held] = ["start", "length"].map(|key| {
+                note[key]
+                    .as_f64()
+                    .expect("recorded note")
+                    .rem_euclid(length)
+            });
+            note["start"] = json!(start);
+            note["length"] = json!(if held > 0.0 { held } else { 0.1 });
+            array(&mut clip["notes"])?.push(note);
+        }
+        for event in &self.events {
+            let mut event = event.clone();
+            let beat = event["beat"].as_f64().expect("recorded event beat");
+            event["beat"] = json!(beat.rem_euclid(length));
+            array(&mut clip["events"])?.push(event);
+        }
+        if self.controllers.is_empty() {
+            return Ok(());
+        }
+        // Each lap replaces the span of the curves that it moved, over the lap before it.
+        let first_beat = timeline.beat(self.start_frame);
+        let end = self.start_frame + self.frame_count;
+        let mut start = self.start_frame;
+        for lap in 1_u32.. {
+            let next = timeline
+                .map
+                .beat_to_frame(first_beat + f64::from(lap) * length, timeline.rate)
+                .clamp(start + 1, end.max(start + 1));
+            let from = i128::from(start - self.start_frame);
+            let to = i128::from(next - self.start_frame);
+            let controllers = self
+                .controllers
+                .iter()
+                .map(|(&key, points)| {
+                    let points = points
+                        .range(from..to)
+                        .map(|(&frame, &value)| (frame - from, value))
+                        .collect();
+                    (key, points)
+                })
+                .collect();
+            MidiPlacement {
+                controllers,
+                start_frame: start,
+                frame_count: next - start,
+                ..MidiPlacement::default()
+            }
+            .add_to_clip(clip, 0.0, timeline, None)?;
+            if next >= end {
+                break;
+            }
+            start = next;
         }
         Ok(())
     }

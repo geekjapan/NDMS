@@ -617,7 +617,7 @@ static TOOLS: &[Tool] = &[
     tool!("set_session_slot_take_length", ["session"], Change, "Prepare the length for the next take in an empty Session slot.", "trackId":"integer","scene":"integer","mode":"string","bars":"integer?" = 0,"beats":"integer?" = 0),
     tool!("set_session_slot_landing_rule", ["session"], Change, "Set the Session scene to follow a newly recorded take.", "trackId":"integer","scene":"integer","action":"string","targetScene":"integer?" = 0,"quantBeats":"number?" = -1),
     tool!("capture_scene", ["session"], HostChange, "Request owner approval to insert a scene containing the currently playing Session clips.", "at":"integer"),
-    tool!("record_session_slot", ["session"], HostChange, "Request owner approval to record into an empty Session slot.", "trackId":"integer","scene":"integer"),
+    tool!("record_session_slot", ["session"], HostChange, "Request owner approval to record into a Session slot. A filled MIDI slot takes the notes as an overdub, and a filled audio slot gets a new recording.", "trackId":"integer","scene":"integer"),
     tool!("record_session_scene", ["session"], HostChange, "Request owner approval to record into the first eligible armed slot in a Session scene.", "scene":"integer"),
     tool!("stop_session_record_slot", ["session"], HostChange, "Request owner approval to stop recording the track's Session slot.", "trackId":"integer"),
     tool!(

@@ -487,3 +487,235 @@ fn record_midi(
     let recording = recorder.finish(stop).unwrap();
     (directory, recording, plan)
 }
+
+/// One slot that already holds a clip, with an own take length and a landing rule that a take
+/// over a clip ignores (EngineSession.cpp:492-506, 536-564).
+fn filled(kind: u8, record_length: f64, slot: serde_json::Value) -> ProjectSession {
+    let base = project(kind);
+    let mut manifest = base.document().manifest().clone();
+    manifest["session"]["recordLength"] = json!(record_length);
+    manifest["tracks"][0]["sessionTakeLengths"] = json!([{"scene":0,"mode":2,"bars":2,"beats":0}]);
+    manifest["tracks"][0]["sessionSlots"] = json!([slot]);
+    ProjectSession::new(base.document().with_manifest(manifest).unwrap())
+}
+
+fn overdub(
+    session: &mut ProjectSession,
+    events: &[(f64, MidiEventKind)],
+    beats: f64,
+) -> (
+    SessionTakePlan,
+    Result<(ndms_session::Stamp, Option<SessionTakeFollow>), ndms_recording::RecordingError>,
+) {
+    let plan =
+        SessionTakePlan::new(session, session.track_id(0).unwrap(), 0, RATE, BEFORE).unwrap();
+    let mut config = configuration(&plan);
+    config.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(directory.path(), config).unwrap();
+    let events: Vec<_> = events
+        .iter()
+        .map(|&(beat, kind)| MidiEvent {
+            frame_offset: (beat * 24_000.0) as u32,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind,
+        })
+        .collect();
+    assert_eq!(
+        stream.midi.push(plan.stamp.generation, START, &events),
+        events.len()
+    );
+    let recording = recorder.finish(START + (beats * 24_000.0) as u64).unwrap();
+    let landed = recording.commit_session_slot(session, &plan);
+    (plan, landed)
+}
+
+fn key(pitch: u8, down: bool) -> MidiEventKind {
+    let note_id = pitch.into();
+    if down {
+        MidiEventKind::NoteOn {
+            pitch,
+            note_id,
+            velocity: ndms_midi::normalized_velocity(100),
+        }
+    } else {
+        MidiEventKind::NoteOff {
+            pitch,
+            note_id,
+            velocity: 0,
+        }
+    }
+}
+
+/// EngineRecordingAudio.cpp:251-279 puts a new recording into the clip and keeps its settings.
+#[test]
+fn f2228_an_audio_take_replaces_only_the_recording_of_a_filled_slot() {
+    let held = json!({
+        "scene":0,"name":"Old","color":3,"launchMode":2,"quant":1,"loop":false,"lengthBeats":8,
+        "audio":{"sample":"samples/old.wav","gain":0.5,"takeId":3,"sourceOffsetFrames":40}
+    });
+    let mut session = filled(0, 0.125, held.clone());
+    let original = session.document().manifest().clone();
+    let plan =
+        SessionTakePlan::new(&session, session.track_id(0).unwrap(), 0, RATE, BEFORE).unwrap();
+    // The Session record length and quantum apply, and nothing follows the take.
+    assert_eq!(
+        (plan.start_frame, plan.stop_frame),
+        (START, Some(START + 3_000))
+    );
+    assert_eq!(plan.follow, None);
+    assert_eq!(plan.overdub_length(), None);
+    let mut config = configuration(&plan);
+    config.audio.push(AudioRoute {
+        track: 0,
+        channels: 2,
+        source: Source::Internal,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(directory.path(), config).unwrap();
+    assert_eq!(
+        stream.audio[0].push(plan.stamp.generation, START, &[[0.25; 2]; 3_000]),
+        3_000
+    );
+    let recording = recorder.finish(START + 3_000).unwrap();
+    let (stamp, follow) = recording.commit_session_slot(&mut session, &plan).unwrap();
+    assert_eq!(follow, None);
+    let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+    assert_eq!(slots.as_array().unwrap().len(), 1);
+    let slot = &slots[0];
+    for key in ["scene", "name", "color", "launchMode", "quant", "loop"] {
+        assert_eq!(slot[key], held[key], "{key}");
+    }
+    assert_eq!(slot["lengthBeats"], 0.125);
+    assert_eq!(slot["audio"]["gain"], 1.0);
+    assert_eq!(slot["audio"]["sourceOffsetFrames"], 0);
+    assert!(slot["audio"]["takeId"].is_null());
+    assert_ne!(slot["audio"]["sample"], held["audio"]["sample"]);
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+/// RecordingMidiFold.cpp:221-251 folds every lap into the loop and leaves the clip its notes.
+#[test]
+fn f2228_a_midi_take_adds_every_lap_to_the_clip_in_the_slot() {
+    let held = json!({
+        "scene":0,"name":"Loop","lengthBeats":4,"loop":true,
+        "notes":[{"pitch":48,"start":1.0,"length":1.0,"velocity":0.5,"articulation":2}]
+    });
+    let mut session = filled(1, 0.0, held.clone());
+    let original = session.document().manifest().clone();
+    let clip = |session: &ProjectSession| {
+        session.document().manifest()["tracks"][0]["sessionSlots"][0].clone()
+    };
+    let (plan, landed) = overdub(
+        &mut session,
+        &[
+            (1.0, key(60, true)),
+            (1.5, key(60, false)),
+            (5.0, key(62, true)),
+            (5.5, key(62, false)),
+            (7.5, key(64, true)),
+            (8.5, key(64, false)),
+        ],
+        9.0,
+    );
+    assert_eq!(plan.stop_frame, None);
+    assert_eq!(plan.overdub_length(), Some(4.0));
+    let (stamp, follow) = landed.unwrap();
+    assert_eq!(follow, None);
+    let slot = clip(&session);
+    assert_eq!(
+        (&slot["name"], &slot["loop"]),
+        (&json!("Loop"), &json!(true))
+    );
+    assert_eq!(slot["lengthBeats"], 4.0);
+    let notes = slot["notes"].as_array().unwrap();
+    assert_eq!(notes[0], held["notes"][0]);
+    let placed: Vec<_> = notes[1..]
+        .iter()
+        .map(|note| {
+            (
+                note["pitch"].as_u64().unwrap(),
+                note["start"].as_f64().unwrap(),
+                note["length"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(placed, [(60, 1.0, 0.5), (62, 1.0, 0.5), (64, 3.5, 1.0)]);
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+
+    // EngineSession.cpp:541: the Session record length counts over the laps of the loop.
+    let mut session = filled(1, 8.0, held);
+    let (plan, landed) = overdub(
+        &mut session,
+        &[
+            (1.0, key(60, true)),
+            (1.5, key(60, false)),
+            (6.0, key(62, true)),
+            (6.5, key(62, false)),
+        ],
+        10.0,
+    );
+    assert_eq!(plan.stop_frame, Some(START + 8 * 24_000));
+    landed.unwrap();
+    let slot = clip(&session);
+    assert_eq!(slot["lengthBeats"], 4.0);
+    assert_eq!(slot["notes"][2]["start"], 2.0);
+}
+
+#[test]
+fn f2228_an_overdub_without_notes_leaves_the_clip_and_history_alone() {
+    let mut session = filled(1, 0.0, json!({"scene":0,"lengthBeats":4,"notes":[]}));
+    let original = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let (_, landed) = overdub(&mut session, &[], 6.0);
+    assert!(matches!(landed, Err(ndms_recording::RecordingError::Empty)));
+    assert_eq!(session.document().manifest(), &original);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+/// Each lap replaces only the span of a controller curve that it moved.
+#[test]
+fn f2228_an_overdub_moves_a_controller_from_where_a_lap_touches_it() {
+    let mut session = filled(
+        1,
+        0.0,
+        json!({
+            "scene":0,"lengthBeats":4,"notes":[],
+            "controllers":[{"channel":1,"ctl":1,"beats":[0.0,3.5],"values":[0.25,0.75]}]
+        }),
+    );
+    let cc = |value| MidiEventKind::ControlChange {
+        controller: 1,
+        value,
+    };
+    let (_, landed) = overdub(&mut session, &[(5.0, cc(127)), (5.5, cc(0))], 6.0);
+    landed.unwrap();
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    let curve = &slot["controllers"][0];
+    let points: Vec<_> = curve["beats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(curve["values"].as_array().unwrap())
+        .map(|(beat, value)| (beat.as_f64().unwrap(), value.as_f64().unwrap()))
+        .collect();
+    assert_eq!(points.first(), Some(&(0.0, 0.25)), "{points:?}");
+    assert_eq!(points.last(), Some(&(3.5, 0.75)), "{points:?}");
+    assert!(points.contains(&(1.0, 1.0)), "{points:?}");
+    assert!(points.contains(&(1.5, 0.0)), "{points:?}");
+    // The take stopped at beat 2 of its second lap, where the authored curve goes on.
+    assert!(
+        points.iter().all(|&(beat, _)| beat <= 2.0 || beat == 3.5),
+        "{points:?}"
+    );
+}

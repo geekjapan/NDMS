@@ -175,7 +175,12 @@ impl Review {
         };
         let prompt = match action {
             RecorderAction::RecordSlot { track, scene } => {
-                format!("Record scene {} on {}?", scene + 1, track_label(*track))
+                format!(
+                    "Record scene {} on {}?{}",
+                    scene + 1,
+                    track_label(*track),
+                    crate::record::over_clip_notice(session, *track, *scene)
+                )
             }
             RecorderAction::RecordScene { scene } => {
                 format!(

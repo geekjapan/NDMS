@@ -645,10 +645,12 @@ impl Playback {
         let Some(snapshot) = self.slot_recording_clock(session) else {
             return Err("Playback changed before the Session recording started.".into());
         };
-        if self
-            .slots
-            .get(&plan.track_index)
-            .is_none_or(|slot| slot.active.is_none() && slot.pending.is_none())
+        // An overdub plays the clip that it adds to, so it launches from an idle track too.
+        if plan.overdub_length().is_none()
+            && self
+                .slots
+                .get(&plan.track_index)
+                .is_none_or(|slot| slot.active.is_none() && slot.pending.is_none())
         {
             return Ok(false);
         }

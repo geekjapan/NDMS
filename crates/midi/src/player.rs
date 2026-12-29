@@ -801,9 +801,31 @@ impl MidiPlayer {
         self.queue_recording(timeline, track, scene, boundary)
     }
 
+    /// The MIDI clip that a take records over. It plays while the take adds to it, and it
+    /// launches on its own quantum (EngineSession.cpp:584).
+    fn overdubbed_slot(
+        &self,
+        timeline: &MidiTimeline,
+        track: usize,
+        scene: usize,
+    ) -> Option<usize> {
+        let track = timeline.tracks.get(track)?;
+        (track.kind != TrackKind::Audio)
+            .then(|| slot_index(track, scene))
+            .flatten()
+    }
+
+    fn recording_quant(&self, timeline: &MidiTimeline, track: usize, scene: usize) -> f64 {
+        self.overdubbed_slot(timeline, track, scene)
+            .map(|slot| timeline.tracks[track].slots[slot].rules.quant)
+            .filter(|quant| *quant >= 0.0)
+            .unwrap_or(self.quant)
+    }
+
     /// Where a take that follows the launch quantum starts in a song that runs on.
-    pub fn recording_quantum(&self) -> u64 {
-        let beat = self.launch_beat(self.beat(), self.quant);
+    pub fn recording_quantum(&self, timeline: &MidiTimeline, track: usize, scene: usize) -> u64 {
+        let quant = self.recording_quant(timeline, track, scene);
+        let beat = self.launch_beat(self.beat(), quant);
         self.clock().frame(beat, 0.0).max(self.position)
     }
 
@@ -821,14 +843,15 @@ impl MidiPlayer {
         let quantum = if boundary == RecordingBoundary::Immediate {
             0.0
         } else {
-            self.quant
+            self.recording_quant(timeline, track, scene)
         };
         if let RecordingBoundary::Reserved(frame) = boundary
-            && self.recording_quantum() != frame
+            && self.recording_quantum(timeline, track, scene) != frame
         {
             return Err(MidiError::RecordingBoundaryMissed);
         }
-        Ok(self.schedule_empty_slot(track, scene, quantum, LaunchOrigin::Recording))
+        let slot = self.overdubbed_slot(timeline, track, scene);
+        Ok(self.schedule_slot(track, scene, quantum, LaunchOrigin::Recording, slot))
     }
 
     fn queue_slot_request(
@@ -1017,6 +1040,17 @@ impl MidiPlayer {
         quantum: f64,
         origin: LaunchOrigin,
     ) -> u64 {
+        self.schedule_slot(track, scene, quantum, origin, None)
+    }
+
+    fn schedule_slot(
+        &mut self,
+        track: usize,
+        scene: usize,
+        quantum: f64,
+        origin: LaunchOrigin,
+        slot: Option<usize>,
+    ) -> u64 {
         self.repeats[track] = None;
         let beat = self.launch_beat(self.beat(), quantum);
         self.schedule_track(
@@ -1026,7 +1060,7 @@ impl MidiPlayer {
                 quantum,
                 origin,
                 committed: false,
-                slot: None,
+                slot,
                 gain: 1.0,
             },
         )
@@ -1677,7 +1711,8 @@ impl MidiPlayer {
                         track,
                         launch.slot,
                         launch.timing.beat,
-                        true,
+                        // A take counts its beats from the start of the clip.
+                        launch.origin != LaunchOrigin::Recording,
                         launch.gain,
                     )?;
                     self.record_slot_change(track, previous, None, frame_offset);

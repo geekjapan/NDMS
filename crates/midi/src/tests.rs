@@ -2021,3 +2021,58 @@ fn bend_route_packing_matches_nota_channel_range_and_cc_limits() {
         assert_eq!(BendRoute::from_packed(invalid), None);
     }
 }
+
+/// EngineSession.cpp:556-584 launches the clip that a MIDI take adds to, on the clip's own
+/// quantum. The recorded audio of a slot stays silent under its new take (:510-515).
+#[test]
+fn f2228_a_take_over_a_clip_plays_a_midi_slot_and_silences_an_audio_track() {
+    use crate::RecordingBoundary::{Immediate, Next, Reserved};
+    let note = json!([{"pitch": 60, "start": 0, "length": 1}]);
+    let midi = timeline(
+        json!([
+            {"type": 1, "sessionSlots": [
+                {"scene": 0, "lengthBeats": 4, "notes": note},
+                {"scene": 1, "lengthBeats": 4, "quant": 1, "legato": true, "notes": note}
+            ]},
+            {"type": 1}
+        ]),
+        json!({"launchQuant": 4}),
+    );
+    let onsets = |scene, boundary| {
+        let mut player = midi.new_player();
+        player.sync_arrangement(500); // Beat 1.
+        let at = player.queue_recording(&midi, 0, scene, boundary)?;
+        let mut onsets = Vec::new();
+        player
+            .process(&midi, 3_000, |event| {
+                if matches!(event.kind, MidiEventKind::NoteOn { .. }) {
+                    onsets.push(500 + u64::from(event.frame_offset));
+                }
+            })
+            .unwrap();
+        Ok::<_, MidiError>((at, onsets))
+    };
+    assert_eq!(onsets(0, Next).unwrap(), (2_000, vec![2_000]));
+    assert_eq!(onsets(0, Reserved(2_000)).unwrap(), (2_000, vec![2_000]));
+    assert_eq!(onsets(0, Immediate).unwrap(), (500, vec![500, 2_500]));
+    // The clip's own quantum of one beat, which is this frame.
+    assert_eq!(onsets(1, Next).unwrap(), (500, vec![500, 2_500]));
+    assert!(matches!(
+        onsets(1, Reserved(2_000)),
+        Err(MidiError::RecordingBoundaryMissed)
+    ));
+
+    // A legato clip starts at its first beat, where the take counts from.
+    let mut player = midi.new_player();
+    player.queue_slot_immediate(&midi, 0, 0).unwrap();
+    player.process(&midi, 750, |_| {}).unwrap();
+    player.queue_recording(&midi, 0, 1, Immediate).unwrap();
+    player.process(&midi, 1, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), Some((1, 1.5)));
+    assert!(player.active_slot_position(&midi, 0).unwrap() < 0.01);
+
+    let mut player = midi.new_player();
+    player.queue_recording(&midi, 1, 0, Immediate).unwrap();
+    player.process(&midi, 100, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 1), None);
+}

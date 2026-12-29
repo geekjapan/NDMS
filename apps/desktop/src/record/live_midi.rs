@@ -31,6 +31,22 @@ struct LiveNote {
     colour_progress: f32,
 }
 
+impl LiveNote {
+    /// The note as a loop of `length` beats plays it, cut where the loop starts again.
+    fn laps(&self, length: f64) -> impl Iterator<Item = Self> + '_ {
+        let first = (self.start / length).floor();
+        let last = (self.end / length).ceil().max(first + 1.0);
+        (first as u64..last as u64).map(move |lap| {
+            let from = lap as f64 * length;
+            Self {
+                start: (self.start - from).max(0.0),
+                end: (self.end - from).min(length),
+                ..self.clone()
+            }
+        })
+    }
+}
+
 fn colour_progress(age: i128, rate: u32) -> f32 {
     let progress = (age as f64 / (0.15 * f64::from(rate))).clamp(0.0, 1.0);
     (1.0 - (1.0 - progress).powi(2)) as f32
@@ -187,8 +203,12 @@ impl RecordingState {
                         .max(i128::from(plan.start_frame));
                     (tempo.beat_at_sample(frame as f64, plan.rate) - plan.start_beat).max(0.0)
                 };
-                let notes = MidiTake::notes(&preview, now.into(), plan.rate, relative);
-                let position = relative(now.into());
+                let mut notes = MidiTake::notes(&preview, now.into(), plan.rate, relative);
+                let mut position = relative(now.into());
+                if let Some(length) = plan.overdub_length() {
+                    notes = notes.iter().flat_map(|note| note.laps(length)).collect();
+                    position %= length;
+                }
                 let length = plan
                     .clip_length(&tempo, elapsed)
                     .unwrap_or(4.0)

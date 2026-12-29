@@ -827,7 +827,8 @@ impl MidiRender {
         // moves by one frame when the loop is not a whole number of frames long.
         let at_seam = match (boundary, seam) {
             (Reserved(frame), Some(seam))
-                if frame.abs_diff(seam) <= 1 && self.player.recording_quantum() > seam =>
+                if frame.abs_diff(seam) <= 1
+                    && self.player.recording_quantum(&self.timeline, track, scene) > seam =>
             {
                 Some(frame)
             }

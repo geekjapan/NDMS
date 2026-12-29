@@ -39,6 +39,9 @@ pub struct SessionTakePlan {
     /// Every frame of the plan runs on from there without wrapping.
     pub looped_frames: u64,
     pub follow: Option<SessionTakeFollow>,
+    /// The length of the clip that the slot already holds. An audio take replaces its
+    /// recording, and a MIDI take adds to it (EngineSession.cpp:492-506, 536-564).
+    held_length: Option<f64>,
     fixed_length: Option<f64>,
     own_length: bool,
     rounding: f64,
@@ -116,22 +119,29 @@ impl SessionTakePlan {
         }
         let project = session.document().manifest();
         let tracks = &project["tracks"];
-        let (track_index, kind) = empty_slot(session, track, scene)?;
+        let (track_index, kind, held) = take_slot(session, track, scene)?;
+        let held_length = held.map(slot_length);
         let tempo = session
             .playback_tempo()
             .map_err(|_| SessionError::InvalidEdit("invalid recording tempo"))?;
         let beat = tempo.frame_to_beat(capture_frame, rate);
         let transport = &project["session"];
         let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
-        let start_beat = if quant > 0.0
+        // An overdub plays the clip, which launches on its own quantum when it has one.
+        let start_quant = held
+            .filter(|_| kind == SessionTakeKind::Midi)
+            .and_then(|row| row["quant"].as_f64())
+            .filter(|quant| *quant >= 0.0)
+            .unwrap_or(quant);
+        let start_beat = if start_quant > 0.0
             && count_in_frames.is_none()
             && !(audio_at_once && kind == SessionTakeKind::Audio)
         {
-            let nearest = (beat / quant).round() * quant;
+            let nearest = (beat / start_quant).round() * start_quant;
             let next = if tempo.beat_to_frame(nearest, rate) == capture_frame {
                 nearest
             } else {
-                (beat / quant - 1e-9).ceil() * quant
+                (beat / start_quant - 1e-9).ceil() * start_quant
             };
             // A waiting slot starts at the loop seam when the song wraps before its quantum.
             song_loop_end(&project["transport"])
@@ -144,7 +154,12 @@ impl SessionTakePlan {
             return Err(SessionError::InvalidEdit("invalid recording boundary"));
         }
         let start_frame = tempo.beat_to_frame(start_beat, rate).max(capture_frame);
-        let setting = at_scene(&tracks[track_index]["sessionTakeLengths"], scene);
+        // The slot's own take length and landing rule belong to a take into an empty slot.
+        let of_empty_slot = |rows| match held {
+            Some(_) => &Value::Null,
+            None => at_scene(rows, scene),
+        };
+        let setting = of_empty_slot(&tracks[track_index]["sessionTakeLengths"]);
         let mode = setting["mode"].as_u64().unwrap_or(0);
         let fixed_length = match mode {
             1 => None,
@@ -171,7 +186,7 @@ impl SessionTakePlan {
         {
             return Err(SessionError::InvalidEdit("recording clock overflow"));
         }
-        let rule = at_scene(&tracks[track_index]["sessionLandingRules"], scene);
+        let rule = of_empty_slot(&tracks[track_index]["sessionLandingRules"]);
         let destination = match rule["action"].as_u64() {
             Some(1) => Some((scene + 1) % scene_count(project)),
             Some(2) => rule["targetScene"]
@@ -200,6 +215,7 @@ impl SessionTakePlan {
             stop_frame,
             start_beat,
             looped_frames: 0,
+            held_length,
             fixed_length,
             own_length: mode == 2,
             // EngineSessionSlots.cpp roundedTakeBeats.
@@ -214,9 +230,33 @@ impl SessionTakePlan {
         self
     }
 
+    /// What a take into this slot would record over, for the owner to approve.
+    pub fn records_over(
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+    ) -> Option<SessionTakeKind> {
+        let (_, kind, held) = take_slot(session, track, scene).ok()?;
+        held.map(|_| kind)
+    }
+
+    /// The loop that a MIDI take records over, when its slot already holds a clip.
+    pub fn overdub_length(&self) -> Option<f64> {
+        self.held_length
+            .filter(|_| self.kind == SessionTakeKind::Midi)
+    }
+
+    /// The clip that the take records over.
+    pub fn held_clip<'a>(&self, session: &'a ProjectSession) -> Option<&'a Value> {
+        take_slot(session, self.track, self.scene).ok()?.2
+    }
+
     pub fn clip_length(&self, tempo: &TempoMap, stop: u64) -> Option<f64> {
         if stop <= self.start_frame {
             return None;
+        }
+        if let Some(length) = self.overdub_length() {
+            return Some(length);
         }
         if let Some(length) = self.fixed_length
             && (!self.own_length || self.stop_frame.is_some_and(|end| stop >= end))
@@ -230,7 +270,8 @@ impl SessionTakePlan {
 }
 
 impl ProjectSession {
-    /// Lands a capture in its original empty slot as one undoable edit.
+    /// Lands a capture in its slot as one undoable edit. Over a clip, the row keeps every
+    /// setting that the take does not record.
     pub fn commit_session_take(
         &mut self,
         plan: &SessionTakePlan,
@@ -270,8 +311,14 @@ impl ProjectSession {
         if previous_landing.is_some_and(|stamp| stamp != self.stamp() || !self.can_undo()) {
             return Err(SessionError::InvalidEdit("Session take history changed"));
         }
-        let (track, kind) = empty_slot(self, plan.track, plan.scene)?;
-        if track != plan.track_index || kind != plan.kind || !length.is_finite() || length <= 0.0 {
+        let (track, kind, held) = take_slot(self, plan.track, plan.scene)?;
+        let over_clip = held.is_some();
+        if track != plan.track_index
+            || kind != plan.kind
+            || held.map(slot_length) != plan.held_length
+            || !length.is_finite()
+            || length <= 0.0
+        {
             return Err(SessionError::InvalidEdit(
                 "recording target or length changed",
             ));
@@ -316,8 +363,12 @@ impl ProjectSession {
                         ));
                     }
                 }
-                crate::session_slots::Slot::resolve(candidate, plan.track, plan.scene)?
-                    .insert(candidate, slot)
+                let place = crate::session_slots::Slot::resolve(candidate, plan.track, plan.scene)?;
+                if over_clip {
+                    place.record_over(candidate, slot)
+                } else {
+                    place.insert(candidate, slot)
+                }
             },
             false,
         )?;
@@ -347,18 +398,12 @@ fn at_scene(rows: &Value, scene: usize) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
-fn empty_slot(
-    session: &ProjectSession,
-    track: TrackId,
-    scene: usize,
-) -> Result<(usize, SessionTakeKind), SessionError> {
-    let (index, kind, held) = take_slot(session, track, scene)?;
-    if held.is_some() {
-        return Err(SessionError::InvalidEdit(
-            "the Session slot already holds a clip",
-        ));
-    }
-    Ok((index, kind))
+/// EngineSession.cpp and RecordingMidiFold.cpp:221 read a missing length as one bar of 4.
+fn slot_length(row: &Value) -> f64 {
+    row["lengthBeats"]
+        .as_f64()
+        .filter(|length| *length > 0.0)
+        .unwrap_or(4.0)
 }
 
 /// The slot that a take records into and the clip that it holds. As in

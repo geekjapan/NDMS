@@ -365,6 +365,33 @@ impl Slot {
         self.restore_stop_button(track)
     }
 
+    /// Puts what a take recorded into the clip that the slot holds, which keeps its name,
+    /// colour, launch settings and loop (EngineRecordingAudio.cpp:258-276).
+    pub(crate) fn record_over(
+        self,
+        edit: &mut Candidate<'_>,
+        mut take: Value,
+    ) -> Result<(), SessionError> {
+        let index = self.existing(edit)?;
+        let row = &mut edit.manifest["tracks"][self.track][SLOTS][index];
+        for key in ["lengthBeats", "audio", "notes", "controllers", "events"] {
+            if let Some(value) = take.get_mut(key) {
+                row[key] = value.take();
+            }
+        }
+        let recorded = ClipIdentity::from_clip(row);
+        let held = &mut edit.ids.0[self.track].slots[index];
+        if self.kind == ClipKind::Audio {
+            *held = recorded;
+        } else {
+            // Recorded notes follow the ones that the clip held.
+            let kept = held.notes.len().min(recorded.notes.len());
+            held.notes.truncate(kept);
+            held.notes.extend(&recorded.notes[kept..]);
+        }
+        Ok(())
+    }
+
     fn remove(self, edit: &mut Candidate<'_>) -> Result<(), SessionError> {
         let index = self.existing(edit)?;
         let track = &mut edit.manifest["tracks"][self.track];

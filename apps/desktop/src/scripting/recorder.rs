@@ -15,9 +15,10 @@ pub(super) fn prompt(
     match action {
         RecorderCommand::RecordSlot { track, scene } => (
             format!(
-                "Record into {} in scene {} using its configured input?",
+                "Record into {} in scene {} using its configured input?{}",
                 label(track),
-                scene + 1
+                scene + 1,
+                crate::record::over_clip_notice(session, track, scene)
             ),
             "Record slot",
         ),

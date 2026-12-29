@@ -685,11 +685,12 @@ fn recording_clip(
             ),
             SessionTakeKind::Midi => {
                 let notes = preview.notes().iter().map(|note| {
-                    (
-                        note.pitch,
-                        relative_beat(note.start),
-                        relative_beat(note.end.unwrap_or(frame)),
-                    )
+                    let start = relative_beat(note.start);
+                    let end = relative_beat(note.end.unwrap_or(frame));
+                    let lap = plan
+                        .overdub_length()
+                        .map_or(0.0, |length| (start / length).floor() * length);
+                    (note.pitch, start - lap, end - lap)
                 });
                 let end = notes.clone().map(|(_, _, end)| end).fold(0.0, f64::max);
                 let length = (((end + 1e-6) / 4.0).ceil() * 4.0).max(4.0);
