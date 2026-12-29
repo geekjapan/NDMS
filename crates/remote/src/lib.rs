@@ -14,11 +14,12 @@ mod pairing;
 mod previews;
 mod protocol;
 mod snapshot;
+pub mod trust;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -39,7 +40,7 @@ pub use local_address::{
     ApprovedBinding, LocalAddress, LocalAddressKind, LocalBinding, LocalInterfaces,
     local_addresses, local_interfaces,
 };
-pub use pairing::{Access, Device, PairingCode};
+pub use pairing::{Access, Device, PairingCode, TRUST_LIFETIME, TrustedDevice};
 pub use previews::{ClipContent, ClipPreview};
 
 use listener_policy::ListenerPolicy;
@@ -372,7 +373,8 @@ impl RemoteHub {
 
     /// Start plaintext HTTP and WebSocket on the selected local private address.
     /// Callers must show the transport risks and obtain approval for this start.
-    /// Starting clears the previous pairing code and trusted devices.
+    /// Starting clears the previous pairing code, and the paired devices unless the host
+    /// remembers them. A remembered device only connects at the address it paired with.
     pub fn start_private(&mut self, network: PrivateNetwork, port: u16) -> io::Result<SocketAddr> {
         self.start_listening(ListenerPolicy::Private(network), port, None)
     }
@@ -422,6 +424,9 @@ impl RemoteHub {
             core.queue.clear();
         }
         let addr = server.address;
+        if let IpAddr::V4(address) = addr.ip() {
+            core.pairing.listen(address);
+        }
         self.server = Some(server);
         Ok(addr)
     }
@@ -482,6 +487,22 @@ impl RemoteHub {
 
     pub fn devices(&self) -> Vec<Device> {
         lock(&self.core).pairing.devices()
+    }
+
+    /// Continue with devices saved from an earlier hub. Call this before starting. Without it,
+    /// devices are forgotten with the hub, or when private access starts or stops.
+    pub fn remember(&self, devices: Vec<TrustedDevice>) {
+        lock(&self.core).pairing.remember(devices);
+    }
+
+    /// The paired devices as the host shows and saves them.
+    pub fn trusted(&self) -> Vec<TrustedDevice> {
+        lock(&self.core).pairing.trusted()
+    }
+
+    /// Changes whenever `trusted` should be saved again.
+    pub fn trust_revision(&self) -> u64 {
+        lock(&self.core).pairing.revision()
     }
 
     pub fn active_clients(&self) -> Vec<Client> {
@@ -1027,13 +1048,16 @@ impl Core {
             Packet::Pair {
                 code,
                 name,
+                token,
                 v,
                 client,
             } if peer.device.is_none() => {
                 let paired = if v > VERSION {
                     Err("version")
                 } else {
-                    self.pairing.pair(&code, &name, now)
+                    self.pairing
+                        .pair(&code, &name, now)
+                        .map(|(device, new)| (self.pairing.supersede(&token, device), new))
                 };
                 match paired {
                     Ok((device, token)) => {
@@ -1153,6 +1177,9 @@ impl Core {
         let mut welcome = json!({"t":"welcome","v":VERSION,"id":device.id,"name":device.name,"host":host,"conn":connection,"via":peer.via});
         if let Some(token) = token {
             welcome["token"] = json!(token);
+        }
+        if self.pairing.remembers() {
+            welcome["keep"] = json!(true);
         }
         peer.send(welcome);
     }

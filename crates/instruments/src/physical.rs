@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Key, Stage, Sustain, exp_map,
-    expression_coeff, pitch_ratio, steps, subtractive_env, velocity, wheel, xorshift32,
+    expression_coeff, pitch_ratio, steps, subtractive_env, velocity, xorshift32,
 };
 use crate::units::physical::{CONTACT, DECAY, MODES, NOISE_HZ, NOTE_OFF, TUNE_SEMITONES, VOICES};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
@@ -663,7 +663,7 @@ impl VoiceEngine for Physical {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -680,9 +680,10 @@ impl VoiceEngine for Physical {
                 pitch,
                 velocity,
             } => self.note_on(key(note_id, pitch), velocity),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 // Instrument has already combined the pedal sources across channels.
                 self.sustain.pedal(0, value);
@@ -690,17 +691,26 @@ impl VoiceEngine for Physical {
                     self.release(released);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }
             | MidiEventKind::AllNotesOff => self.stop(),
-            MidiEventKind::PitchBend { value } => self.expression[0] = wheel(value) * 2.0,
-            MidiEventKind::ChannelPressure { value } => self.expression[1] = velocity(value),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.expression[0] = value * 2.0,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.expression[1] = value,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.expression[2] = velocity(value) - 0.5,
+                ..
+            } => self.expression[2] = value - 0.5,
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
                     if voice.strike == Strike::Held

@@ -252,14 +252,11 @@ impl Playback {
         Ok(reply)
     }
 
-    pub(crate) fn pending_mcp_slot_stop(&self) -> bool {
+    /// True until the audio callback acknowledges a Session request from an MCP client.
+    pub(crate) fn pending_mcp_session_request(&self) -> bool {
         self.studio_requests.values().flatten().any(|origin| {
-            let super::StudioRequest::Mcp(request) = origin else {
-                return false;
-            };
-            matches!(request.action(), HostAction::Session(action)
-                if crate::mcp_host::recording_stop(*action).is_some())
-                && !request.is_cancelled()
+            matches!(origin, super::StudioRequest::Mcp(request)
+                if matches!(request.action(), HostAction::Session(_)) && !request.is_cancelled())
         })
     }
 
