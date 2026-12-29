@@ -33,7 +33,7 @@ const COUNT: usize = BANK_SWITCH + 1;
 const STATE_CHECK_RATE: f64 = 48_000.0;
 
 pub(crate) fn supports_live_parameter(index: usize) -> bool {
-    matches!(index, BANK | BANK_SWITCH | VOLUME)
+    index < MACRO || matches!(index, BANK | BANK_SWITCH)
 }
 
 const fn param(id: &'static str, default: f32, units: &'static str) -> Parameter {
@@ -395,6 +395,7 @@ struct Sample {
     reverse: bool,
 }
 
+#[derive(Default)]
 struct Pad {
     voice: Voice,
     sample: Option<Sample>,
@@ -416,26 +417,27 @@ impl Pad {
         sample: Option<Audio>,
         sample_rate: f64,
     ) -> Self {
+        let mut pad = Self {
+            sample: sample.map(|audio| Sample {
+                audio,
+                rate: 1.,
+                start: 0.,
+                end: 0.,
+                reverse: false,
+            }),
+            ..Self::default()
+        };
+        pad.configure(index, values, sample_rate);
+        pad
+    }
+
+    fn configure(&mut self, index: usize, values: &[f32; COUNT], sample_rate: f64) {
         let [tune, decay, punch, tone, drive, level, pan]: [f32; 7] =
             values[index * 7..][..7].try_into().unwrap();
-        let [start, length, reverse]: [f32; 3] =
-            values[REGION + index * 3..][..3].try_into().unwrap();
         let inverse_rate = 1.0 / sample_rate;
-        let sample = sample.map(|audio| {
-            let frames = audio.frames.len() as f64;
-            let start = f64::from(start) * frames;
-            let end = (start + f64::from(length) * frames).clamp(frames.min(start + 48.0), frames);
-            let rate = (f64::from(audio.sample_rate) / sample_rate)
+        let (hz, seconds, secondary) = if let Some(sample) = &mut self.sample {
+            sample.rate = (f64::from(sample.audio.sample_rate) / sample_rate)
                 * ((f64::from(tune) - 0.5) * 2.0).exp2();
-            Sample {
-                audio,
-                rate,
-                start,
-                end,
-                reverse: reverse >= 0.5,
-            }
-        });
-        let (hz, seconds, secondary) = if sample.is_some() {
             (0.0, exp_map(decay, 0.05, 2.0), 0.0)
         } else {
             match index {
@@ -481,22 +483,18 @@ impl Pad {
         };
         let second_step =
             f64::from(hz * if index == 1 { 1.6 } else { 1.0 + tone * 2.5 }) * inverse_rate;
-        Self {
-            voice: Voice::default(),
-            sample,
-            punch,
-            tone,
-            drive,
-            level,
-            phase_step,
-            second_step,
-            pan: [1.0 - pan.max(0.0), 1.0 + pan.min(0.0)],
-            env_decay: decay_coef(seconds, sample_rate),
-            secondary_decay: decay_coef(secondary, sample_rate),
-        }
+        self.punch = punch;
+        self.tone = tone;
+        self.drive = drive;
+        self.level = level;
+        self.phase_step = phase_step;
+        self.second_step = second_step;
+        self.pan = [1.0 - pan.max(0.0), 1.0 + pan.min(0.0)];
+        self.env_decay = decay_coef(seconds, sample_rate);
+        self.secondary_decay = decay_coef(secondary, sample_rate);
     }
 
-    fn trigger(&mut self, velocity: f32) {
+    fn trigger(&mut self, velocity: f32, region: &[f32]) {
         let voice = &mut self.voice;
         voice.active = true;
         voice.velocity = velocity;
@@ -508,7 +506,13 @@ impl Pad {
         voice.burst = 0;
         voice.burst_time = 0.0;
         voice.lowpass = [0.0; 2];
-        if let Some(sample) = &self.sample {
+        if let Some(sample) = &mut self.sample {
+            // RhythmVoiceDsp latches the region and direction only on retrigger.
+            let frames = sample.audio.frames.len() as f64;
+            sample.start = f64::from(region[0]) * frames;
+            sample.end = (sample.start + f64::from(region[1]) * frames)
+                .clamp(frames.min(sample.start + 48.0), frames);
+            sample.reverse = region[2] >= 0.5;
             voice.position = if sample.reverse {
                 sample.start.max(sample.end - 1.0)
             } else {
@@ -670,14 +674,8 @@ pub(crate) struct Rhythm {
     frame: u64,
     pattern: Pattern,
     flashes: [f32; PADS],
-    bank: usize,
+    values: [f32; COUNT],
     play_bank: usize,
-    switch_at_pattern: bool,
-    swing: f64,
-    humanize: f32,
-    accent: f32,
-    volume: f32,
-    glue: f32,
     glue_coeffs: [f32; 3],
     glue_reduction: f32,
     glue_peak: f32,
@@ -789,14 +787,8 @@ impl Rhythm {
             frame: 0,
             pattern,
             flashes: [0.0; PADS],
-            bank: (values[BANK] * 3.0).round() as usize,
+            values,
             play_bank: (values[BANK] * 3.0).round() as usize,
-            switch_at_pattern: values[BANK_SWITCH] >= 0.5,
-            swing: f64::from(values[SWING]) * 0.5,
-            humanize: values[HUMANIZE],
-            accent: 1.0 + values[ACCENT],
-            volume: values[VOLUME] * 1.2,
-            glue: values[GLUE],
             glue_coeffs,
             glue_reduction: 0.0,
             glue_peak: 0.0,
@@ -824,10 +816,14 @@ impl Rhythm {
 
     fn trigger(&mut self, index: usize, velocity: f32) {
         self.flashes[index] = 1.0;
-        self.pads[index].trigger(velocity);
+        self.pads[index].trigger(velocity, &self.values[REGION + index * 3..]);
         if index == 4 {
             self.pads[5].voice.active = false;
         }
+    }
+
+    fn bank(&self) -> usize {
+        (self.values[BANK] * 3.0).round() as usize
     }
 
     fn sequence(&mut self, beat: f64) {
@@ -838,18 +834,22 @@ impl Rhythm {
             self.last_step = Some(step);
             self.armed = true;
         }
-        let delay = if column % 2 == 1 { self.swing } else { 0.0 };
+        let delay = if column % 2 == 1 {
+            f64::from(self.values[SWING]) * 0.5
+        } else {
+            0.0
+        };
         if !self.armed || position - position.floor() < delay {
             return;
         }
         self.armed = false;
         let previous = self.last_triggered_step.replace(step);
-        if !self.switch_at_pattern
+        if self.values[BANK_SWITCH] < 0.5
             || previous.is_none_or(|last| {
                 step < last || step.div_euclid(STEPS as i64) != last.div_euclid(STEPS as i64)
             })
         {
-            self.play_bank = self.bank;
+            self.play_bank = self.bank();
         }
         for index in 0..PADS {
             let event = self.pattern[self.play_bank][index][column];
@@ -858,10 +858,10 @@ impl Rhythm {
             }
             let mut velocity = f32::from(event.velocity) / 255.0;
             if event.accent {
-                velocity = (velocity * self.accent).min(1.0);
+                velocity = (velocity * (1. + self.values[ACCENT])).min(1.0);
             }
-            if self.humanize > 0.0 {
-                let jitter = (xorshift32(&mut self.rng) * 2.0 - 1.0) * self.humanize * 0.25;
+            if self.values[HUMANIZE] > 0.0 {
+                let jitter = (xorshift32(&mut self.rng) * 2.0 - 1.0) * self.values[HUMANIZE] * 0.25;
                 velocity = (velocity + jitter).clamp(0.0, 1.0);
             }
             self.trigger(index, velocity);
@@ -875,8 +875,8 @@ impl Rhythm {
         } else {
             -120.0
         };
-        let threshold = -8.0 - self.glue * 16.0;
-        let ratio = 1.5 + self.glue * 2.5;
+        let threshold = -8.0 - self.values[GLUE] * 16.0;
+        let ratio = 1.5 + self.values[GLUE] * 2.5;
         let target = (level - threshold).max(0.0) * (1.0 - 1.0 / ratio);
         let [attack, release, average] = self.glue_coeffs;
         let c = if target > self.glue_reduction {
@@ -928,13 +928,13 @@ impl VoiceEngine for Rhythm {
     fn synth_scope(&self) -> Option<crate::SynthScope> {
         let mut values = [0.0; crate::scope::RHYTHM_SCOPE_VALUES];
         values[0] = self
-            .last_step
+            .last_triggered_step
             .filter(|_| self.playing)
             .map_or(-1.0, |step| step.rem_euclid(STEPS as i64) as f32);
-        values[1] = if self.playing && self.switch_at_pattern {
+        values[1] = if self.playing && self.values[BANK_SWITCH] >= 0.5 {
             self.play_bank
         } else {
-            self.bank
+            self.bank()
         } as f32;
         values[3] = self.active_voices().unwrap_or_default() as f32;
         values[4] = self.glue_peak;
@@ -952,11 +952,13 @@ impl VoiceEngine for Rhythm {
     }
 
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        match index {
-            VOLUME => self.volume = value * 1.2,
-            BANK => self.bank = (value * 3.0).round() as usize,
-            BANK_SWITCH => self.switch_at_pattern = value >= 0.5,
-            _ => {}
+        if index >= COUNT || self.values[index] == value {
+            return;
+        }
+        self.values[index] = value;
+        if index < SWING {
+            let pad = index / 7;
+            self.pads[pad].configure(pad, &self.values, self.rate);
         }
     }
 
@@ -1089,15 +1091,18 @@ impl VoiceEngine for Rhythm {
                 }
             }
             for (frame, mut mixed) in output.iter_mut().zip(mix) {
-                if self.glue > 0.001 {
+                if self.values[GLUE] > 0.001 {
                     mixed = self.compress(mixed);
                     self.glue_peak = self.glue_peak.max(self.glue_reduction);
+                } else {
+                    self.glue_reduction = 0.;
+                    self.glue_average = 0.;
                 }
                 if self.audition_quiet.is_some() {
                     bus_peak = bus_peak.max(mixed[0].abs()).max(mixed[1].abs());
                 }
-                frame[0] += mixed[0] * self.volume;
-                frame[1] += mixed[1] * self.volume;
+                frame[0] += mixed[0] * (self.values[VOLUME] * 1.2);
+                frame[1] += mixed[1] * (self.values[VOLUME] * 1.2);
             }
             if tapping {
                 self.part_at = self.part_at.saturating_add(output.len());

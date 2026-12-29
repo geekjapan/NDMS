@@ -136,7 +136,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (1 | 2 | 5 | 8 | 9 | 11 | 13 | 14 | 15, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (12, "bank" | "bank_switch" | "volume") => Some(id),
+        (12, _) if rhythm::supports_live_parameter(index) => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
@@ -205,7 +205,8 @@ pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
             (kind, *id),
             (5, "bend" | "cutoff")
                 | (6, "fil1freq")
-                | (12 | 18, _)
+                | (12, "bank" | "bank_switch" | "volume")
+                | (18, _)
                 | (16, "sym" | "dist" | "tremdepth")
         )
     })
