@@ -394,3 +394,30 @@ fn auto_shift_hears_scale_learn_in_stopped_live_input_without_a_note_sidechain()
     }
     assert_eq!(player.position(), 0);
 }
+
+#[test]
+fn auto_shift_distinguishes_the_last_struck_note_from_the_remaining_chord() {
+    let mut player = renderer(json!([
+        {"type":0,"devices":[{"builtinKind":10,"sidechainSource":1,
+            "params":[0,0.25,1,0.15,0.5,1,0.3636,0,1,1]}]},
+        {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[4,9]}]}
+    ]));
+    assert_eq!(player.midi_key_sources().collect::<Vec<_>>(), [1]);
+    let observer = player.observe_effects().pop().unwrap().observer.unwrap();
+    for (pitch, down, target, held, mask) in [
+        (60, true, 60, 1, 1),
+        (67, true, 67, 2, 129),
+        (67, false, 60, 1, 1),
+        (60, false, 67, 0, 1),
+    ] {
+        player.queue_live_midi(&[key(1, pitch, down)]).unwrap();
+        HEAP_OPS.set(Some(0));
+        player.process_live_preview(&mut [[0.; 2]; 512], None);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        let mut scope = [0.; 1196];
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert_eq!(scope[27], 4.);
+        assert_eq!(scope[26], mask as f32);
+        assert_eq!(&scope[11..15], &[target as f32, 99., held as f32, 1.]);
+    }
+}

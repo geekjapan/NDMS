@@ -1272,4 +1272,127 @@ mod tests {
         params[31] = 1.0;
         assert_eq!(tuning.target(57.0, &params, 0.01), Some(55.0));
     }
+
+    fn process_observed(effect: &mut crate::Effect, start: usize, frames: &mut [Frame]) {
+        effect.process(
+            frames,
+            ProcessContext {
+                start_frame: start as u64,
+                beat: start as f64 / 24000.,
+                bpm: 120.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+    }
+
+    #[test]
+    fn follow_and_midi_modes_switch_independently_without_a_restart() {
+        let mut params = DEFAULTS;
+        params[35] = 0.;
+        params[32] = 1.;
+        let mut effect = crate::Effect::prepare(
+            &serde_json::json!({"builtinKind":10,"sidechainSource":1,"params":&params[..]}),
+            48000,
+            4096,
+        )
+        .unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.; 1196];
+        // A4 input. The Scale contains only B, and the MIDI chord has C and G.
+        for (pass, (source, follow, mode, target, mask)) in [
+            (0.5, 0., 0., 69., 0xab5),
+            (0.5, 1., 0., 71., 0x800),
+            (1., 1., 0., 72., 0x081),
+            (1., 1., 1., 67., 0x081),
+            (0., 1., 1., 71., 0x800),
+            (0.5, 0., 1., 71., 0x800),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            effect.set_parameter(8, source);
+            effect.set_parameter(9, follow);
+            effect.set_parameter(30, mode);
+            effect.set_midi_key(MidiKey::Scale(AutoShiftScale::new(11, 1).unwrap()));
+            effect.set_midi_key(MidiKey::Tuning {
+                pitch: Some(72),
+                mask: 0x081,
+            });
+            let mut frames: [Frame; 4096] = std::array::from_fn(|i| {
+                [(0.3 * (std::f64::consts::TAU * 440. * (pass * 4096 + i) as f64 / 48000.).sin())
+                    as f32; 2]
+            });
+            process_observed(&mut effect, pass * 4096, &mut frames);
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            assert_eq!((scope[1], scope[26]), (target, mask as f32));
+            if pass == 3 {
+                let summary = effect.device_text(0).unwrap();
+                assert!(
+                    summary.contains("MIDI target - scale - latch - oct lock")
+                        && summary.contains("source routed"),
+                    "{summary}"
+                );
+                assert!(effect.device_text(1).unwrap().contains("MIDI C5"));
+            }
+        }
+    }
+
+    #[test]
+    fn sibilance_is_metered_regardless_of_whether_it_is_skipped() {
+        let mut seed = 17u32;
+        let noise: [Frame; 8192] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            [(seed as i32 as f32) / i32::MAX as f32 * 0.3; 2]
+        });
+        let render = |skip| {
+            let mut effect =
+                crate::Effect::prepare(&serde_json::json!({"builtinKind":10}), 48000, 8192)
+                    .unwrap();
+            effect.set_parameter(4, 0.8);
+            effect.set_parameter(16, skip);
+            let observer = effect.enable_observation().unwrap();
+            let mut frames = noise;
+            process_observed(&mut effect, 0, &mut frames);
+            let mut scope = [0.; 1196];
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            assert_eq!((scope[6], scope[7]), (0., 1.));
+            assert!(effect.device_text(1).unwrap().starts_with("sibilant"));
+            frames
+        };
+        let shifted = render(0.);
+        let skipped = render(1.);
+        assert!(skipped[4096..] != shifted[4096..]);
+    }
+
+    #[test]
+    fn auto_key_does_not_override_a_followed_named_scale_across_hops() {
+        let mut effect =
+            crate::Effect::prepare(&serde_json::json!({"builtinKind":10}), 48000, 8192).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.; 1196];
+        effect.set_parameter(8, 0.);
+        effect.set_parameter(9, 1.);
+        effect.set_midi_key(MidiKey::Scale(AutoShiftScale::new(0, 0xab5).unwrap()));
+        for block in 0..24 {
+            let mut input: [Frame; 8192] = std::array::from_fn(|i| {
+                [(0.4 * (std::f64::consts::TAU * 440. * (block * 8192 + i) as f64 / 48000.).sin())
+                    as f32; 2]
+            });
+            process_observed(&mut effect, block * 8192, &mut input);
+        }
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert!(scope[23] > 3.);
+        assert_eq!((scope[27], scope[26]), (0., 0xab5 as f32));
+        effect.set_parameter(9, 0.);
+        let mut extra = [[0.; 2]; 2048];
+        process_observed(&mut effect, 24 * 8192, &mut extra);
+        observer.read_scope(&mut scope);
+        assert_eq!(scope[27], 9.);
+        effect.device_action(0, 0, 0.);
+        process_observed(&mut effect, 24 * 8192 + 2048, &mut extra);
+        observer.read_scope(&mut scope);
+        assert!(scope[44..].iter().all(|v| *v == 0.));
+    }
 }
