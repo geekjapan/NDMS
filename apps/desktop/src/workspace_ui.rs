@@ -51,7 +51,7 @@ mod transport_readouts_tests;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
-pub(crate) use theme_offscreen::{PreviewScene, ScriptPreviews, render_theme};
+pub(crate) use theme_offscreen::{Canvas, PreviewScene, ScriptPreviews, render_theme};
 
 const INITIAL_SCENE_ROWS: usize = 8;
 
@@ -1892,12 +1892,14 @@ impl Desktop {
             return;
         }
         self.read_clip_presses(ctx);
-        ctx.show_viewport_immediate(
+        crate::window_chrome::MAIN_CHROME.secondary(
+            ctx,
             ViewportId::from_hash_of(CLIP_WINDOW_ID),
             ViewportBuilder::default()
                 .with_title("NDMS Clip Editor")
                 .with_inner_size([900.0, 620.0])
                 .with_min_inner_size([390.0, 330.0]),
+            self.settings.preview().ui_language(),
             |ctx, class| self.floating_clip_editor_contents(ctx, class, actions),
         );
     }
@@ -2194,12 +2196,14 @@ impl Desktop {
         let heights = mixer::heights(ctx, id);
         let chrome = dock::WINDOW_HEADER + 20. + ctx.style().spacing.item_spacing.y;
         let mut window_actions = Vec::new();
-        let (close_requested, minimized) = ctx.show_viewport_immediate(
+        let (close_requested, minimized) = crate::window_chrome::MAIN_CHROME.secondary(
+            ctx,
             id,
             ViewportBuilder::default()
                 .with_title(tr("Mixer · NDMS"))
                 .with_inner_size([720.0, (heights.natural + chrome).max(460.)])
                 .with_min_inner_size([440.0, heights.minimum + chrome]),
+            self.settings.preview().ui_language(),
             |ctx, class| {
                 let floating = class == ViewportClass::Immediate
                     && !ctx.input(|input| input.viewport().close_requested());

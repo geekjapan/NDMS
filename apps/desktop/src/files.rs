@@ -23,16 +23,21 @@ pub(crate) fn save_copy(
 }
 
 pub fn initial_path() -> Result<(Option<PathBuf>, bool), String> {
-    let mut args = std::env::args_os().skip(1).peekable();
+    parse_initial_path(std::env::args_os().skip(1))
+}
+
+fn parse_initial_path(
+    mut args: impl ExactSizeIterator<Item = std::ffi::OsString>,
+) -> Result<(Option<PathBuf>, bool), String> {
     let mut safe = false;
     let mut path = None;
     const USAGE: &str = "Usage: ndms-desktop [--safe-graphics] [PROJECT.nota]";
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--safe-graphics") => safe = true,
+            Some(flag) if flag.eq_ignore_ascii_case("--safe-graphics") => safe = true,
             Some("--help") => {
                 println!(
-                    "{USAGE}\n\n--safe-graphics (or NDMS_SAFE_GRAPHICS=1) requests Mesa software OpenGL on Linux or a Direct3D 12 CPU adapter on Windows, with automatic OpenGL as a fallback. Other platforms use automatic OpenGL.\n\nSet NDMS_DESKTOP_STATE_DIR to use a separate directory for recent projects and crash recovery."
+                    "{USAGE}\n\n--safe-graphics (or NOTA_SAFE_GRAPHICS=1 or NDMS_SAFE_GRAPHICS=1) draws with the CPU for this launch. Linux requires X11 or XWayland.\n\nSet NDMS_DESKTOP_STATE_DIR to use a separate directory for recent projects and crash recovery."
                 );
                 std::process::exit(0);
             }
@@ -498,5 +503,21 @@ mod tests {
         );
         assert_eq!(bundle_from_path("a.nota".into()), PathBuf::from("a.nota"));
         assert_eq!(bundle_from_path("project.json".into()), PathBuf::from("."));
+    }
+
+    #[test]
+    fn f2119_safe_switch_ignores_case_and_respects_the_path_separator() {
+        let (path, safe) = parse_initial_path(
+            ["--SAFE-Graphics", "--", "--draft.nota"]
+                .map(Into::into)
+                .into_iter(),
+        )
+        .unwrap();
+        assert!(safe);
+        assert_eq!(path, Some(PathBuf::from("--draft.nota")));
+        assert_eq!(
+            parse_initial_path(["--", "--safe-graphics"].map(Into::into).into_iter()).unwrap(),
+            (Some(PathBuf::from("--safe-graphics")), false)
+        );
     }
 }

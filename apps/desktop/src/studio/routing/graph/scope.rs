@@ -182,12 +182,14 @@ impl Editor {
             let wired = graph.wires.iter().any(|wire| wire.to == (id, Jack::CvA));
             let title = format!("{} · NDMS", node.title);
             let key = ("detached-cv-scope", generation, id);
-            let open = ctx.show_viewport_immediate(
+            let open = crate::window_chrome::MAIN_CHROME.secondary(
+                ctx,
                 egui::ViewportId::from_hash_of(key),
                 egui::ViewportBuilder::default()
                     .with_title(&title)
                     .with_inner_size([440.0, 235.0])
                     .with_min_inner_size([250.0, 136.0]),
+                language,
                 |ctx, class| {
                     let show = |ui: &mut Ui| {
                         let size = if class == egui::ViewportClass::Embedded {

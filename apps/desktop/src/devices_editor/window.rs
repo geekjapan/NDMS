@@ -412,12 +412,14 @@ impl DeviceEditor {
         let mut restore = false;
         let mut dock = false;
         let id = target.viewport();
-        ctx.show_viewport_immediate(
+        crate::window_chrome::MAIN_CHROME.secondary(
+            ctx,
             id,
             ViewportBuilder::default()
                 .with_title(&title)
                 .with_inner_size([width, 600.0])
                 .with_min_inner_size([280.0, 240.0]),
+            language,
             |ctx, class| {
                 let has_dialog =
                     self.racks.has_confirmation() || self.instrument_transfer.is_some();
@@ -440,8 +442,14 @@ impl DeviceEditor {
                             button.request_focus();
                         }
                         dock = button.clicked();
-                        ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
-                            .on_hover_text(&title);
+                        if class == ViewportClass::Embedded
+                            || crate::window_chrome::MAIN_CHROME
+                                == crate::window_chrome::Chrome::Native
+                            || ctx.input(|input| input.viewport().fullscreen == Some(true))
+                        {
+                            ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
+                                .on_hover_text(&title);
+                        }
                     });
                     if dock {
                         return;
