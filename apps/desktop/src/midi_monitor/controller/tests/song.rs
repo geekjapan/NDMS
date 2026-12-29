@@ -725,3 +725,149 @@ fn queued_packets_use_the_new_pin_in_a_separate_undo_step() {
         [Command::SetVolume { .. }]
     ));
 }
+
+#[test]
+fn shared_cc_in_a_saved_song_is_one_hardware_edit_then_relearn_moves_only_one_target() {
+    let mut project = song();
+    let cc = |number| Control {
+        kind: Kind::Cc,
+        channel: 0,
+        number,
+    };
+    let bind = |p: &ProjectSession, track, parameter, number| {
+        super::super::song::bind(
+            p,
+            cc(number),
+            LearnTarget::Fixed(p.track_id(track).unwrap(), parameter),
+        )
+        .unwrap()
+    };
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                bind(&project, 0, Parameter::Pan, 68),
+                bind(&project, 1, Parameter::Gain, 68),
+            ],
+        )
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let copy = ndms_storage::save_as(project.document(), &temp.path().join("shared.nota")).unwrap();
+    let ctx = context();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(
+        ndms_project::ProjectDocument::open(copy.root()).unwrap(),
+        &ctx,
+    );
+    let mut c = controller();
+    let p = &app.workspace.as_ref().unwrap().session;
+    c.sync_project(Some(p));
+    assert_eq!(p.song_midi_mappings().count(), 2);
+    c.queue_timed_for_test(p, [(midi_host_time(), [0xb0, 68, 127])], true);
+    let (edits, _, _, _) = c.poll_edits(
+        &ctx,
+        (Some(p), p.track_id(0)),
+        (true, false),
+        (None, None),
+        &mut |_, _, _, _| {},
+        None,
+    );
+    assert_eq!(edits.len(), 2);
+    app.dispatch_hardware_controller_commands(edits, &ctx);
+    let values = |app: &crate::Desktop| {
+        let p = &app.workspace.as_ref().unwrap().session;
+        let t = &p.document().manifest()["tracks"];
+        (
+            t[0]["pan"].as_f64().unwrap_or(0.0),
+            t[1]["volume"].as_f64().unwrap(),
+        )
+    };
+    assert_eq!(values(&app), (1.0, 1.5));
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(values(&app), (0.0, 0.5));
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert_eq!(values(&app), (1.0, 1.5));
+    let p = &app.workspace.as_ref().unwrap().session;
+    let edit = bind(p, 1, Parameter::Gain, 69);
+    app.dispatch(crate::Action::ControllerCommands(vec![edit]), &ctx);
+    let p = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        poll(&mut c, p, &[[0xb0, 68, 0]]),
+        [Command::SetPan {
+            track: p.track_id(0).unwrap(),
+            value: -1.
+        }]
+    );
+    assert_eq!(
+        poll(&mut c, p, &[[0xb0, 69, 0]]),
+        [Command::SetVolume {
+            track: p.track_id(1).unwrap(),
+            value: 0.
+        }]
+    );
+    app.dispatch(crate::Action::Undo, &ctx);
+    let p = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(poll(&mut c, p, &[[0xb0, 68, 0]]).len(), 2);
+    assert!(poll(&mut c, p, &[[0xb0, 69, 0]]).is_empty());
+}
+
+#[test]
+fn only_local_track_free_edits_set_defaults_and_the_first_strip_edit_takes_a_song_copy() {
+    let mut first = song();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &first, &ctx, Some("Song controller assignments"));
+    frame(&mut c, &first, &ctx, Some("1 · Track 0 · Gain"));
+    frame(&mut c, &first, &ctx, Some("Master volume"));
+    frame(&mut c, &first, &ctx, Some("Pin to control"));
+    let edits = frame(&mut c, &first, &ctx, Some("CC 105 · Ch 1"));
+    first.apply_manual(first.stamp(), &edits).unwrap();
+    assert!(matches!(
+        poll(&mut c, &first, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    let mut storage = Storage::default();
+    c.save(&mut storage);
+    let mut external = song();
+    external
+        .apply_manual(external.stamp(), &[pin(Target::Play, 105)])
+        .unwrap();
+    let mut fresh = Controller::load(Some(&storage));
+    fresh.rematch_profile(&Catalog::default());
+    fresh.profile_actions_enabled = true;
+    fresh.profile.pickup_choice = Some(false);
+    assert!(poll(&mut fresh, &external, &[[0xb0, 105, 127]]).is_empty());
+    assert!(fresh.profile_action.is_none() && fresh.feedback.is_none());
+    fresh.save(&mut storage);
+    let mut fresh = Controller::load(Some(&storage));
+    fresh.rematch_profile(&Catalog::default());
+    fresh.profile.pickup_choice = Some(false);
+    let mut second = song();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    assert!(!second.is_dirty());
+    let ctx = context();
+    frame(
+        &mut fresh,
+        &second,
+        &ctx,
+        Some("Song controller assignments"),
+    );
+    let edits = frame(&mut fresh, &second, &ctx, Some("Unbind"));
+    second.apply_manual(second.stamp(), &edits).unwrap();
+    assert_eq!(second.controller_overrides().len(), 2);
+    let copy = second.document().clone();
+    second.undo(second.stamp()).unwrap();
+    assert!(second.controller_overrides().is_empty());
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    let reopened = ProjectSession::new(copy);
+    assert!(matches!(
+        poll(&mut controller(), &reopened, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+}
