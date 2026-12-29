@@ -16,6 +16,9 @@ mod catalog_filter;
 #[path = "loopback/automation_controls.rs"]
 mod automation_controls;
 
+#[path = "loopback/instrument_automation.rs"]
+mod instrument_automation;
+
 #[path = "loopback/kits.rs"]
 mod kit_tools;
 

@@ -3,8 +3,8 @@
 
 use crate::automation_controls::AutomationPublication;
 use ndms_session::{
-    AutomationPoint, AutomationTarget, Command, DeviceKind, ProjectSession, Stamp, TrackId,
-    builtin_instrument_parameter_index,
+    AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceKind, ProjectSession,
+    Stamp, TrackId, builtin_instrument_parameter_index,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,35 +33,59 @@ struct Point {
     curve: f64,
 }
 
-fn lanes<'a>(
+fn lane_owner<'a>(
     args: &Value,
     session: &'a ProjectSession,
-) -> Result<(Option<TrackId>, &'a [Value]), String> {
+) -> Result<(Option<TrackId>, &'a Value), String> {
     if args["trackId"].as_u64() == Some(0) {
-        return Ok((
-            None,
-            items(&session.document().manifest()["master"]["automation"]),
-        ));
+        return Ok((None, &session.document().manifest()["master"]));
     }
     let (track, node) = track_at(session, args)?;
-    Ok((Some(track), items(&node["automation"])))
+    Ok((Some(track), node))
 }
 
-fn get_lane<'a>(args: &Value, lanes: &'a [Value]) -> Result<&'a Value, String> {
-    lanes
+fn get_lane<'a>(args: &Value, owner: &'a Value) -> Result<&'a Value, String> {
+    items(&owner["automation"])
         .get(index(args, "laneIndex")?)
         .ok_or_else(|| "Unknown automation lane index".into())
 }
 
+fn instrument_kind(owner: &Value) -> Option<i32> {
+    let instrument = &owner["instrument"];
+    if owner["type"] != 1 || !instrument["pluginId"].is_null() {
+        return None;
+    }
+    let kind = match &instrument["kind"] {
+        Value::Null => 0,
+        value => i32::try_from(value.as_i64()?).ok()?,
+    };
+    DeviceKind::is_instrument_leaf(kind).then_some(kind)
+}
+
+// Nota reports the live index for a named lane, even when the saved index is stale.
+fn listed_parameter(owner: &Value, lane: &Value) -> i64 {
+    if lane["target"] == 3
+        && (lane["deviceIndex"].is_null() || lane["deviceIndex"] == -1)
+        && lane["chain"].is_null()
+        && (lane["slot"].is_null() || lane["slot"] == -1)
+        && !lane["pluginParamId"].is_null()
+        && instrument_kind(owner).is_some()
+    {
+        return AutomationLaneKey::named_instrument(owner, lane).map_or(-1, |key| key.2);
+    }
+    lane["paramIndex"].as_i64().unwrap_or(-1)
+}
+
 pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let (track, all) = lanes(args, session)?;
+    let (track, owner) = lane_owner(args, session)?;
     if name == "list_automation" {
+        let all = items(&owner["automation"]);
         let overridden: std::collections::HashSet<_> =
             session.overridden_automation(track).collect();
         return Ok(json!(all.iter().enumerate().map(|(index, lane)| {
             let kind = lane["target"].as_u64().and_then(|kind| usize::try_from(kind).ok()).unwrap_or(0);
             let target = TARGETS.get(kind).copied().unwrap_or("unknown");
-            let param = lane["paramIndex"].as_i64().unwrap_or(-1);
+            let param = listed_parameter(owner, lane);
             let controller = (kind == 7).then(|| u64::try_from(param).map_or_else(
                 |_| format!("CC {param}"), controller_name
             ));
@@ -69,7 +93,7 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
                 "paramIndex":param,"pointCount":items(&lane["points"]).len(),"controller":controller,"overridden":overridden.contains(&index)})
         }).collect::<Vec<_>>()));
     }
-    let lane = get_lane(args, all)?;
+    let lane = get_lane(args, owner)?;
     Ok(json!(items(&lane["points"]).iter().map(|point| json!({
         "beat": point["beat"], "value": point["value"], "curve": point["curve"].as_f64().unwrap_or(0.)
     })).collect::<Vec<_>>()))
@@ -122,19 +146,27 @@ fn resolve_target(
     }
 }
 
-fn lane_key(lane: &Value) -> Option<(i64, i64, i64)> {
-    if !lane["chain"].is_null() || !lane["slot"].is_null() {
-        return None;
+fn lane_key(owner: &Value, lane: &Value) -> Result<AutomationLaneKey, &'static str> {
+    if owner["type"] == 1
+        && let Some(key) = AutomationLaneKey::named_instrument(owner, lane)
+    {
+        return Ok(key);
     }
-    Some((
-        lane["target"].as_i64().unwrap_or(0),
-        lane["deviceIndex"].as_i64().unwrap_or(-1),
-        lane["paramIndex"].as_i64().unwrap_or(-1),
-    ))
+    let key =
+        AutomationLaneKey::from_lane(lane).ok_or("Invalid or nested rack automation address")?;
+    // A legacy numeric placeholder must not redirect edits to a different, named row.
+    if let AutomationLaneKey(2, -1, param) = key
+        && let Some(kind) = instrument_kind(owner)
+        && let Ok(index) = usize::try_from(param)
+        && ndms_instruments::named_automation_parameter(kind, index).is_some()
+    {
+        return Err("This numeric instrument lane has no editable target");
+    }
+    Ok(key)
 }
 
 fn add_lane(args: &Value, session: &mut ProjectSession, stamp: Stamp) -> Result<Value, String> {
-    let (track, all) = lanes(args, session)?;
+    let (track, owner) = lane_owner(args, session)?;
     let target_name = args["target"]
         .as_str()
         .unwrap_or_default()
@@ -170,13 +202,14 @@ fn add_lane(args: &Value, session: &mut ProjectSession, stamp: Stamp) -> Result<
         _ => return Err("Unknown automation target".into()),
     };
     let target = resolve_target(session, track, kind, device, parameter)?;
-    let index = lane_index(all, (kind, device, parameter));
+    let index = lane_index(owner, AutomationLaneKey(kind, device, parameter));
     insert_lane(target, index, session, stamp)
 }
 
-fn lane_index(all: &[Value], address: (i64, i64, i64)) -> usize {
+fn lane_index(owner: &Value, address: AutomationLaneKey) -> usize {
+    let all = items(&owner["automation"]);
     all.iter()
-        .position(|lane| lane_key(lane) == Some(address))
+        .position(|lane| lane_key(owner, lane) == Ok(address))
         .unwrap_or(all.len())
 }
 
@@ -198,23 +231,17 @@ fn add_instrument_lane(
     stamp: Stamp,
 ) -> Result<Value, String> {
     let (track, node) = track_at(session, args)?;
-    let instrument = &node["instrument"];
-    let Some(kind) = instrument["kind"]
-        .as_i64()
-        .and_then(|kind| i32::try_from(kind).ok())
-    else {
-        return Err("The track has no editable built-in instrument".into());
-    };
-    if !instrument["pluginId"].is_null() {
+    if !node["instrument"]["pluginId"].is_null() {
         return Err("Hosted instrument parameter automation requires its plugin host".into());
     }
+    let kind = instrument_kind(node).ok_or("The track has no editable built-in instrument")?;
     let parameter_id = args["paramId"].as_str().unwrap_or_default();
     let param = builtin_instrument_parameter_index(kind, parameter_id)
         .ok_or("Unknown editable instrument parameter id; use describe_device")?;
     let device = session
         .device_id(track, DeviceKind::Instrument, 0)
         .ok_or("Unknown instrument")?;
-    let index = lane_index(items(&node["automation"]), (2, -1, param as i64));
+    let index = lane_index(node, AutomationLaneKey(2, -1, param as i64));
     insert_lane(
         AutomationTarget::Device { device, param },
         index,
@@ -236,7 +263,7 @@ pub(super) fn edit(
         return add_instrument_lane(args, session, stamp);
     }
     if name == "remove_automation_lane" {
-        let (track, _) = lanes(args, session)?;
+        let (track, _) = lane_owner(args, session)?;
         let index = index(args, "laneIndex")?;
         session
             .apply(stamp, &[Command::RemoveAutomationLane { track, index }])
@@ -265,7 +292,8 @@ pub(crate) fn add_hosted_lane(
     let Some(target) = entry.target(parameter) else {
         return Ok(json!(-1));
     };
-    let (_, all) = lanes(args, session)?;
+    let (_, owner) = lane_owner(args, session)?;
+    let all = items(&owner["automation"]);
     let index = all
         .iter()
         .position(|lane| {
@@ -285,10 +313,9 @@ pub(crate) fn set_points(
     stamp: Stamp,
     granted: Option<&AutomationPublication>,
 ) -> Result<Value, String> {
-    let (track, all) = lanes(args, session)?;
-    let lane = get_lane(args, all)?;
-    let (kind, device, parameter) =
-        lane_key(lane).ok_or("Nested rack automation edits are unavailable")?;
+    let (track, owner) = lane_owner(args, session)?;
+    let lane = get_lane(args, owner)?;
+    let AutomationLaneKey(kind, device, parameter) = lane_key(owner, lane)?;
     let hosted = if kind == 3 {
         let slot =
             usize::try_from(device).map_err(|_| "This hosted automation address is unavailable")?;
