@@ -71,6 +71,16 @@ pub(in crate::editor) struct TimeView {
 }
 
 impl Lanes {
+    pub(super) fn line_shapes(&mut self, ui: &mut Ui) {
+        for (shape, label) in [
+            (LineShape::Line, "Line"),
+            (LineShape::Curve, "Curve"),
+            (LineShape::Steps, "Steps"),
+        ] {
+            ui.selectable_value(&mut self.cc_line_shape, shape, label);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "shared MIDI lane layout and editing inputs"
@@ -108,15 +118,7 @@ impl Lanes {
                 .clicked();
         });
         if controls.tool == crate::editor::tools::Tool::Line {
-            ui.horizontal(|ui| {
-                for (shape, label) in [
-                    (LineShape::Line, "Line"),
-                    (LineShape::Curve, "Curve"),
-                    (LineShape::Steps, "Steps"),
-                ] {
-                    ui.selectable_value(&mut self.cc_line_shape, shape, label);
-                }
-            });
+            ui.horizontal(|ui| self.line_shapes(ui));
             controls.shape = self.cc_line_shape;
         }
         if add && let Some(cc) = available {

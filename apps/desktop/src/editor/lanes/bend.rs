@@ -12,13 +12,29 @@ pub(super) struct BendStroke {
     onset: f64,
     length: f64,
     original: Vec<Point>,
+    path: StrokePath,
+}
+
+pub(super) struct StrokePath {
     straight: Option<Point>,
     samples: Vec<Point>,
     cursor: usize,
 }
 
-impl BendStroke {
-    fn sample(&mut self, point: Point) {
+impl StrokePath {
+    pub(super) fn new(first: Point, straight: bool) -> Self {
+        Self {
+            straight: straight.then_some(first),
+            samples: vec![first],
+            cursor: 0,
+        }
+    }
+
+    pub(super) fn samples(&self) -> &[Point] {
+        &self.samples
+    }
+
+    pub(super) fn sample(&mut self, point: Point) {
         if let Some(anchor) = self.straight {
             self.samples.clear();
             self.samples.push(anchor);
@@ -38,32 +54,46 @@ impl BendStroke {
             self.cursor = start;
         }
     }
+}
 
-    fn curve(&self) -> Vec<Point> {
-        const JOIN: f64 = 0.001;
-        let a = self.samples[0].time - JOIN;
-        let b = self.samples.last().unwrap().time + JOIN;
-        let boundary = |time| Point {
-            time,
-            value: if self.original.is_empty() {
-                0.
-            } else {
-                lane_value(&self.original, time)
-            },
-            curve: 0.,
-        };
-        let mut points = Vec::with_capacity(self.original.len() + self.samples.len() + 2);
-        if a > 0. {
-            points.extend(self.original.iter().copied().take_while(|p| p.time < a));
-            points.push(boundary(a));
-        }
-        points.extend_from_slice(&self.samples);
-        if b < self.length && self.original.last().is_some_and(|p| p.time > b) {
-            points.push(boundary(b));
-            points.extend(self.original.iter().copied().filter(|p| p.time > b));
-        }
-        points
+pub(super) fn draw_curve(
+    original: &[Point],
+    samples: &[Point],
+    onset: f64,
+    length: f64,
+    neutral: f64,
+) -> Vec<Point> {
+    const JOIN: f64 = 0.001;
+    let relative = |time: f64| (time - onset).clamp(0., length);
+    let a = relative(samples[0].time) - JOIN;
+    let b = relative(samples.last().unwrap().time) + JOIN;
+    let boundary = |time| Point {
+        time,
+        value: if original.is_empty() {
+            neutral
+        } else {
+            lane_value(original, time)
+        },
+        curve: 0.,
+    };
+    let mut points = Vec::with_capacity(original.len() + samples.len() + 2);
+    if a > 0. {
+        points.extend(original.iter().copied().take_while(|p| p.time < a));
+        points.push(boundary(a));
     }
+    for sample in samples {
+        let time = relative(sample.time);
+        if let Some(last) = points.last_mut().filter(|p| p.time == time) {
+            last.value = sample.value;
+        } else {
+            points.push(Point { time, ..*sample });
+        }
+    }
+    if b < length && original.last().is_some_and(|p| p.time > b) {
+        points.push(boundary(b));
+        points.extend(original.iter().copied().filter(|p| p.time > b));
+    }
+    points
 }
 
 impl Lanes {
@@ -123,9 +153,7 @@ impl Editor {
                 onset,
                 length,
                 original: expression_points(hit.note.data(), "bend"),
-                straight: straight.then_some(first),
-                samples: vec![first],
-                cursor: 0,
+                path: StrokePath::new(first, straight),
             });
         }
         let mut stroke = self.lanes.bend.take()?;
@@ -146,7 +174,9 @@ impl Editor {
                     } => (pos, true),
                     _ => continue,
                 };
-                stroke.sample(sample(*pos, stroke.onset, stroke.length, pitch));
+                stroke
+                    .path
+                    .sample(sample(*pos, stroke.onset, stroke.length, pitch));
                 if release {
                     return (false, true);
                 }
@@ -156,7 +186,13 @@ impl Editor {
         let preview = ExpressionPreview {
             note: stroke.note,
             field: "bend",
-            points: stroke.curve(),
+            points: draw_curve(
+                &stroke.original,
+                stroke.path.samples(),
+                0.,
+                stroke.length,
+                0.,
+            ),
         };
         if released && preview.points != stroke.original {
             out.push(Command::SetNoteExpression {

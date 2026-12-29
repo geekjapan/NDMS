@@ -9,6 +9,8 @@ use controller::gesture::Controls;
 use eframe::egui::{Event, Key, PointerButton, Response, Shape};
 use std::collections::BTreeSet;
 
+mod shapes;
+
 #[derive(Default)]
 pub(super) struct State {
     drag: Option<Drag>,
@@ -16,10 +18,21 @@ pub(super) struct State {
 
 struct Drag {
     stamp: Stamp,
-    note: NoteId,
-    index: usize,
-    start: Point,
     last: Pos2,
+    mode: Mode,
+}
+
+enum Mode {
+    Move {
+        note: NoteId,
+        index: usize,
+        start: Point,
+    },
+    Draw {
+        targets: Vec<(NoteId, f64)>,
+        path: shapes::Path,
+        freehand: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +241,129 @@ impl<'a> Lane<'a> {
         clips.paint_gaps(&painter, grid, self.area);
     }
 
+    fn targets(
+        &self,
+        editor: &mut Editor,
+        clips: &ClipSet<'a>,
+        beat: f64,
+        shift: bool,
+    ) -> Vec<Span<'a>> {
+        let mut sources = BTreeSet::new();
+        let mut targets = self
+            .at(beat)
+            .filter(|s| editor.selected_notes.contains(&s.note.id) && sources.insert(s.source))
+            .collect::<Vec<_>>();
+        if targets.is_empty()
+            && let Some(span) = self.at(beat).max_by_key(|s| s.note.note.pitch as u8)
+        {
+            editor.pick_roll_note(clips, span.note, shift);
+            targets.push(span);
+        }
+        targets
+    }
+
+    fn begin(
+        &self,
+        editor: &mut Editor,
+        clips: &ClipSet<'a>,
+        pos: Pos2,
+        modifiers: eframe::egui::Modifiers,
+        controls: Controls<'_>,
+    ) -> Option<Mode> {
+        let start = self.point(pos);
+        if controls.tool == Tool::Select
+            && let Some((span, index)) = self.hit(&editor.selected_notes, pos)
+        {
+            return Some(Mode::Move {
+                note: span.note.id,
+                index,
+                start,
+            });
+        }
+        if !matches!(
+            controls.tool,
+            Tool::Draw | Tool::Paint | Tool::Line | Tool::Select
+        ) {
+            return None;
+        }
+        let targets = self.targets(editor, clips, start.time, modifiers.shift);
+        if targets.is_empty() || controls.tool == Tool::Select && !modifiers.alt {
+            return None;
+        }
+        Some(Mode::Draw {
+            targets: targets.into_iter().map(|s| (s.note.id, s.onset)).collect(),
+            path: shapes::Path::begin(controls, start, modifiers.alt),
+            freehand: controls.tool == Tool::Draw && !modifiers.alt,
+        })
+    }
+
+    fn preview(
+        &self,
+        drag: &Drag,
+        clips: &ClipSet<'a>,
+        released: bool,
+    ) -> Option<ExpressionPreviews> {
+        let mut previews = ExpressionPreviews::new();
+        let point = self.point(drag.last);
+        let mut update = |note: RollNote<'a>, points: Vec<Point>| {
+            let source = clips.expression_source(note);
+            previews.insert(
+                source,
+                ExpressionPreview {
+                    note: note.id,
+                    field: self.field,
+                    points,
+                },
+            );
+        };
+        match &drag.mode {
+            Mode::Move { note, index, start } => {
+                let note = clips.note(*note)?;
+                let mut points = expression_points(note.data(), self.field);
+                let old = *points.get(*index)?;
+                let new = Point {
+                    time: (old.time + (point.time - start.time))
+                        .clamp(0., note.data()["length"].as_f64()?.max(0.)),
+                    value: (old.value + (point.value - start.value))
+                        .clamp(self.range[0], self.range[1]),
+                    curve: 0.,
+                };
+                if old != new {
+                    points[*index] = new;
+                    points.sort_by(|a, b| a.time.total_cmp(&b.time));
+                    update(note, points);
+                }
+            }
+            Mode::Draw {
+                targets,
+                path,
+                freehand,
+            } => {
+                let mut samples = path.points(point);
+                if released && *freehand {
+                    let tolerance =
+                        (self.range[1] - self.range[0]) * 1.5 / f64::from(self.area.height() - 12.);
+                    shapes::thin(samples.to_mut(), tolerance);
+                }
+                let neutral = if self.dimension == ExpressionDimension::Slide {
+                    0.5
+                } else {
+                    0.
+                };
+                for &(id, onset) in targets {
+                    let note = clips.note(id)?;
+                    let length = note.data()["length"].as_f64().filter(|&v| v > 0.)?;
+                    let original = expression_points(note.data(), self.field);
+                    let points = bend::draw_curve(&original, &samples, onset, length, neutral);
+                    if points != original {
+                        update(note, points);
+                    }
+                }
+            }
+        }
+        Some(previews)
+    }
+
     fn edit(
         &self,
         editor: &mut Editor,
@@ -236,7 +372,7 @@ impl<'a> Lane<'a> {
         controls: Controls<'_>,
         out: &mut Vec<Command>,
     ) -> ExpressionPreviews {
-        let mut previews = ExpressionPreviews::new();
+        let previews = ExpressionPreviews::new();
         let stamp = clips.active.target.session.stamp();
         let mut drag = editor.lanes.mpe.drag.take();
         let ctx = &response.ctx;
@@ -252,7 +388,6 @@ impl<'a> Lane<'a> {
         let primary = PointerButton::Primary;
         let mut start = 0;
         if drag.is_none()
-            && controls.tool == Tool::Select
             && (response.is_pointer_button_down_on() || response.clicked_by(primary))
             && let Some((index, pos, modifiers)) = ctx.input(|i| {
                 i.events.iter().enumerate().find_map(|(index, e)| match e {
@@ -269,40 +404,37 @@ impl<'a> Lane<'a> {
             start = index + 1;
             response.request_focus();
             editor.lanes.cc_focus = Some(response.id);
-            let point = self.point(pos);
-            if let Some((span, index)) = self.hit(&editor.selected_notes, pos) {
-                drag = Some(Drag {
+            drag = self
+                .begin(editor, clips, pos, modifiers, controls)
+                .map(|mode| Drag {
                     stamp,
-                    note: span.note.id,
-                    index,
-                    start: point,
+                    mode,
                     last: pos,
                 });
-            } else if !self
-                .at(point.time)
-                .any(|span| editor.selected_notes.contains(&span.note.id))
-                && let Some(span) = self.at(point.time).max_by_key(|s| s.note.note.pitch as u8)
-            {
-                editor.pick_roll_note(clips, span.note, modifiers.shift);
-            }
         }
         let Some(mut drag) = drag else {
             return previews;
         };
         let released = ctx.input(|i| {
             for event in &i.events[start..] {
-                match event {
-                    Event::PointerMoved(pos) => drag.last = *pos,
+                let (pos, release) = match event {
+                    Event::PointerMoved(pos) => (*pos, false),
                     Event::PointerButton {
                         pos,
                         button: PointerButton::Primary,
                         pressed: false,
                         ..
-                    } => {
-                        drag.last = *pos;
-                        return true;
+                    } => (*pos, true),
+                    _ => continue,
+                };
+                if pos != drag.last {
+                    if let Mode::Draw { path, .. } = &mut drag.mode {
+                        path.sample(self.point(pos));
                     }
-                    _ => {}
+                    drag.last = pos;
+                }
+                if release {
+                    return true;
                 }
             }
             false
@@ -310,55 +442,29 @@ impl<'a> Lane<'a> {
         if !released && !ctx.input(|i| i.pointer.primary_down() && i.pointer.has_pointer()) {
             return previews;
         }
-        let Some(note) = clips
-            .note(drag.note)
-            .filter(|n| editor.selected_notes.contains(&n.id))
-        else {
+        let Some(previews) = self.preview(&drag, clips, released) else {
             return previews;
         };
-        let mut points = expression_points(note.data(), self.field);
-        let point = self.point(drag.last);
-        let Some(&old) = points.get(drag.index) else {
-            return previews;
-        };
-        let new = Point {
-            time: (old.time + (point.time - drag.start.time)).clamp(
-                0.,
-                note.data()["length"].as_f64().unwrap_or_default().max(0.),
-            ),
-            value: (old.value + (point.value - drag.start.value))
-                .clamp(self.range[0], self.range[1]),
-            curve: 0.,
-        };
-        if old != new {
-            points[drag.index] = new;
-            points.sort_by(|a, b| a.time.total_cmp(&b.time));
-            if released {
-                out.push(Command::SetNoteExpression {
-                    note: note.id,
-                    dimension: self.dimension,
-                    points: points.iter().map(|p| [p.time, p.value]).collect(),
-                });
-            }
-            let source = clips
-                .source_representative(note.clip)
-                .ids
-                .get(note.index)
-                .copied()
-                .unwrap_or(note.id);
-            previews.insert(
-                source,
-                ExpressionPreview {
-                    note: note.id,
-                    field: self.field,
-                    points,
-                },
-            );
-        }
-        if !released {
+        if released {
+            out.extend(previews.values().map(|p| Command::SetNoteExpression {
+                note: p.note,
+                dimension: self.dimension,
+                points: p.points.iter().map(|q| [q.time, q.value]).collect(),
+            }));
+        } else {
             editor.lanes.mpe.drag = Some(drag);
         }
         previews
+    }
+}
+
+impl<'a> ClipSet<'a> {
+    fn expression_source(&self, note: RollNote<'a>) -> NoteId {
+        self.source_representative(note.clip)
+            .ids
+            .get(note.index)
+            .copied()
+            .unwrap_or(note.id)
     }
 }
 
@@ -368,7 +474,7 @@ impl Editor {
         ui: &mut Ui,
         clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
-        controls: Controls<'_>,
+        mut controls: Controls<'_>,
         inline: Option<ExpressionPreview>,
         out: &mut Vec<Command>,
     ) -> ExpressionPreviews {
@@ -376,7 +482,7 @@ impl Editor {
         let clip = (!clips.multi()).then_some(clips.active.target.id);
         let range = ui
             .horizontal_wrapped(|ui| {
-                self.lanes.expression_controls(ui, clip, || {
+                let range = self.lanes.expression_controls(ui, clip, || {
                     clips
                         .clips
                         .iter()
@@ -384,7 +490,12 @@ impl Editor {
                         .flat_map(|c| array(&c.target.data["notes"]))
                         .map(peak_bend)
                         .fold(0., f64::max)
-                })
+                });
+                if controls.tool == Tool::Line {
+                    self.lanes.line_shapes(ui);
+                    controls.shape = self.lanes.cc_line_shape;
+                }
+                range
             })
             .inner;
         let (dimension, label, field) = DIMENSIONS[self.lanes.expression];
@@ -414,12 +525,7 @@ impl Editor {
         let previews = if let Some(draft) = inline
             && let Some(note) = clips.note(draft.note)
         {
-            let id = clips
-                .source_representative(note.clip)
-                .ids
-                .get(note.index)
-                .copied()
-                .unwrap_or(note.id);
+            let id = clips.expression_source(note);
             ExpressionPreviews::from([(id, draft)])
         } else {
             lane.edit(self, clips, &response, controls, out)
