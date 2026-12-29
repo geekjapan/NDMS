@@ -1901,7 +1901,7 @@ function restoreSessionGrid() {
 function restoreOpenGroups() {
   try {
     const saved = JSON.parse(localStorage.getItem(openGroupsStorage));
-    if (Array.isArray(saved)) return new Set(saved.filter(Number.isSafeInteger).slice(0, 128));
+    if (Array.isArray(saved)) return new Set(saved.filter(Number.isSafeInteger));
   } catch { /* Groups start folded. */ }
   return new Set();
 }
@@ -1997,8 +1997,8 @@ function readClips(message) {
     for (const key of model.clips.keys()) changed.add(key);
     model.clips.clear();
   }
-  const ids = new Set(model.project.tracks.filter(playable).slice(0, 128).map(track => track.id));
-  const count = Math.min(128, model.project.scenes ?? model.scene?.n ?? 0);
+  const ids = new Set(model.project.tracks.filter(playable).map(track => track.id));
+  const count = model.project.scenes ?? model.scene?.n ?? 0;
   for (const clip of message.s) {
     if (!Number.isSafeInteger(clip?.id) || !boundedInt(clip.i, 0, count - 1)) continue;
     const key = clipKey(clip.id, clip.i);

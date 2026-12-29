@@ -81,14 +81,14 @@ async function exercise(browser) {
     assert.equal(await group.isDisabled(), true);
     assert.equal(await selected.getAttribute('aria-current'), 'true');
     await selected.getByText('Tail clip', { exact: true }).waitFor();
-    await selected.getByText('4 beats', { exact: true }).waitFor();
+    await selected.getByText('1 bar', { exact: true }).waitFor();
     await selected.locator('canvas').waitFor();
     await step('grant');
     await page.locator('.scene-group-slot[data-row="128"]:enabled').waitFor();
     await button('Stop Large group').waitFor();
-    for (const [name, length] of [['edit', 2], ['undo', 4], ['redo', 2]]) {
+    for (const [name, length] of [['edit', '2 beats'], ['undo', '1 bar'], ['redo', '2 beats']]) {
       await step(name);
-      await selected.getByText(length + ' beats', { exact: true }).waitFor();
+      await selected.getByText(length, { exact: true }).waitFor();
     }
     assert.deepEqual(errors, []);
     return;
