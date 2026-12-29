@@ -511,6 +511,11 @@ impl Effects {
         Some(effect)
     }
 
+    pub(crate) fn has_builtin_rack(&self, node: NodeId, slot: usize) -> bool {
+        let slot = Some(slot);
+        matches!(self.insert(EffectId { node, slot }), Some(Insert::Rack(rack)) if rack.is_builtin())
+    }
+
     pub(crate) fn has_strata(&self, id: EffectId) -> bool {
         match self.insert(id) {
             Some(Insert::Leaf(effect)) => effect.id() == Some("strata"),

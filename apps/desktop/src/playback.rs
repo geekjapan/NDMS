@@ -418,6 +418,19 @@ pub(crate) fn node(session: &ProjectSession, track: TrackId) -> Option<ndms_engi
 }
 
 impl DeviceMeters {
+    fn follow_moved_racks(&mut self, previous: &Self, renderer: &Renderer) {
+        for rack in Arc::make_mut(&mut self.racks) {
+            if renderer.moves_rack(rack.node, rack.address)
+                && let Some(old) = previous
+                    .racks
+                    .iter()
+                    .find(|old| (old.node, old.address) == (rack.node, rack.address))
+            {
+                rack.readback = old.readback.clone();
+            }
+        }
+    }
+
     pub(crate) fn same_processors(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.effects, &other.effects)
     }
@@ -3221,6 +3234,7 @@ impl Playback {
                         && next.rate == old.rate
                     {
                         next.effects = Arc::clone(&old.effects);
+                        next.follow_moved_racks(old, &renderer);
                     }
                     if let GraphChange::StrataTempo { source, .. } = change
                         && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)

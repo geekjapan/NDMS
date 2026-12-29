@@ -12,6 +12,7 @@ pub enum RackAddress {
     Midi(usize),
 }
 
+#[derive(Clone)]
 pub struct RackObserver {
     pub node: NodeId,
     pub address: RackAddress,
@@ -42,6 +43,12 @@ impl Renderer {
     /// Enables readback when the renderer stays on the control thread.
     pub fn enable_rack_observation(&mut self) {
         self.visit_racks(|_| {});
+    }
+
+    /// Whether an edit that keeps the running inserts moves this rack whole, readback included.
+    /// Instrument racks keep their own readback and take over the voices instead.
+    pub fn moves_rack(&self, node: NodeId, address: RackAddress) -> bool {
+        matches!(address, RackAddress::Audio(slot) if self.effects.has_builtin_rack(node, slot))
     }
 
     pub fn rack_readback(&self, node: NodeId, address: RackAddress) -> Option<&RackReadback> {
