@@ -44,7 +44,7 @@ struct Metadata {
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 pub struct Block {
     pub id: String,
     #[serde(rename = "type")]
@@ -67,7 +67,7 @@ impl Block {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq, Hash)]
 pub struct Wire {
     pub from: String,
     pub to: String,

@@ -41,6 +41,7 @@ impl Editor {
             if let Some((revision, opposite)) = step {
                 opposite.push(std::mem::replace(source, revision));
                 history.editing = None;
+                self.feedback = None;
                 self.pending = None;
                 self.error = None;
                 self.view = None;
@@ -100,6 +101,7 @@ impl Editor {
         }
         self.history.editing = field;
         self.history.redo.clear();
+        self.feedback = None;
         self.pending = None;
         self.error = None;
         true

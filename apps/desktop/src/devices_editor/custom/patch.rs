@@ -3,6 +3,7 @@
 // Navigation follows Nota DevicePatchView.cs, PatchBoard.cs, and PatchMap.cs at ea4778c2.
 
 mod edit;
+mod feedback;
 mod history;
 mod inspector;
 mod palette;
@@ -33,6 +34,8 @@ const HEADER_HEIGHT: f32 = 35.0;
 
 #[derive(Default)]
 pub(super) struct Editor {
+    applied: Option<DevicePatch>,
+    feedback: Option<feedback::Feedback>,
     palette: palette::Palette,
     pending: Option<PendingWire>,
     history: history::History,
@@ -88,6 +91,9 @@ impl Editor {
                 return false;
             }
         };
+        self.feedback.get_or_insert_with(|| {
+            feedback::Feedback::check(source, kind, &patch, self.applied.as_ref())
+        });
         let mut document: Value = serde_json::from_str(source).expect("parsed patch");
         let definitions = definitions(kind);
         let script = patch.blocks.iter().any(|b| b.block_type == "script");
@@ -100,6 +106,7 @@ impl Editor {
         };
         let mut edit = self.board(ui, &patch, &ports, add, &document);
 
+        self.feedback(ui);
         if let Some(inspection) = self.inspect(ui, &patch, &ports, &definitions, &document) {
             edit = Some(inspection);
         }
@@ -117,9 +124,6 @@ impl Editor {
                     });
                 }
             });
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(theme::WARNING, error);
         }
         let Some(edit) = edit else {
             return false;
@@ -593,6 +597,14 @@ impl Editor {
                         },
                         StrokeKind::Inside,
                     );
+                    if let Some(stroke) = self.feedback.as_ref().and_then(|f| f.stroke(&block.id)) {
+                        painter.rect_stroke(
+                            rect.expand(2.0),
+                            4.0 * zoom,
+                            stroke,
+                            StrokeKind::Outside,
+                        );
+                    }
                     for (row, label) in [&block.block_type, &block.id].into_iter().enumerate() {
                         painter.with_clip_rect(rect.shrink(4.0 * zoom)).text(
                             rect.left_top() + Vec2::new(6.0, 4.0 + 14.0 * row as f32) * zoom,
@@ -883,7 +895,7 @@ mod tests {
                         stamp,
                         source: source.to_owned(),
                         samples: None,
-                        patch_editor: Default::default(),
+                        patch_editor: super::Editor::new(Some(source)),
                         validation: None,
                         submitted: false,
                     }),

@@ -77,6 +77,16 @@ fn f2379_palette_selection_move_duplicate_and_delete_are_one_step_each() {
 }
 
 impl Headless {
+    fn shows_text(&mut self, label: &str) -> bool {
+        self.frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some(label))
+    }
+
     fn replace(&mut self, label: &str, text: &str) {
         use eframe::egui::{Event, Key, Modifiers};
         self.click(label);
@@ -243,4 +253,61 @@ fn f2379_new_parameter_drives_the_parameters_box_and_has_a_recoverable_limit() {
     ui.click("Add parameter");
     assert_eq!(ui.graph(), full);
     assert!(ui.control("Undo patch edit").1.is_disabled());
+}
+
+#[test]
+fn f2379_invalid_formula_and_wire_reveal_the_problem_and_block_saving() {
+    use serde_json::json;
+    let mut graph = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"audioEffect",
+        "blocks":[{"id":"f.x","type":"formula","outputs":["out"],"formula":"let phase = 0\nout = sinn(phase)"},
+                  {"id":"out","type":"audio.out"}],
+        "layout":{"f.x":[4200,0],"out":[0,0]},
+        "wires":[{"from":"f.x.out","to":"out.in"}],
+    });
+    let mut ui = Headless::new(&graph.to_string());
+    ui.click("Validate draft");
+    assert!(
+        ui.draft()
+            .validation
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("line 2, column 7: f.x:")
+    );
+    assert!(ui.control("Save source").1.is_disabled());
+    ui.click("Show problem in f.x");
+    assert!(ui.find("f.x Formula").is_some());
+    ui.click("f.x Formula");
+    ui.key(eframe::egui::Key::A, eframe::egui::Modifiers::COMMAND);
+    ui.frame(vec![eframe::egui::Event::Paste("out = 0.25".into())]);
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    assert!(ui.find("Show problem in f.x").is_none());
+    graph["wires"][0]["to"] = "out.missing".into();
+    let mut ui = Headless::new(&graph.to_string());
+    ui.click("Convert to code");
+    assert_eq!(ui.graph(), graph);
+    ui.click("Show problem in out");
+    assert!(ui.find("Remove box").is_some());
+}
+
+#[test]
+fn f2379_draft_diff_counts_boxes_and_wire_changes_but_ignores_positions() {
+    let mut ui = Headless::new(super::SOURCE);
+    let start = ui.bounds("Select gain").center();
+    ui.pointer_drag(start, start + eframe::egui::vec2(13.0, 19.0));
+    let summary = "0 new · 1 changed · 0 removed · 0 wire changes";
+    assert!(!ui.shows_text(summary));
+    ui.replace("gain.amount value", "0.375");
+    assert_eq!(ui.graph()["blocks"][2]["params"]["amount"], 0.375);
+    assert!(ui.shows_text(summary));
+    ui.click("Duplicate box");
+    ui.click("Select gain");
+    ui.click("Remove box");
+    assert!(ui.shows_text("1 new · 0 changed · 1 removed · 1 wire changes"));
+    ui.click("Undo patch edit");
+    ui.click("Undo patch edit");
+    assert!(ui.shows_text(summary));
 }

@@ -103,14 +103,16 @@ impl Inspector {
             .device_id(track, stage, slot)
             .ok_or("Unknown audio effect.")?;
         validate(source, Kind::Audio)?;
+        let target = Device { track, id, stage };
+        let applied = Review::read(session, target).ok();
         self.proposal = Some(Proposal {
             origin,
-            target: Device { track, id, stage },
+            target,
             draft: Draft {
                 stamp,
                 source: source.to_owned(),
                 samples: None,
-                patch_editor: patch::Editor::default(),
+                patch_editor: patch::Editor::new(applied.as_ref().map(|r| r.source.as_str())),
                 validation: None,
                 submitted: false,
             },
@@ -172,7 +174,9 @@ impl Inspector {
                             stamp,
                             source: file.source,
                             samples: file.samples.map(Arc::from),
-                            patch_editor: patch::Editor::default(),
+                            patch_editor: patch::Editor::new(
+                                selection.review.as_ref().map(|r| r.source.as_str()),
+                            ),
                             validation: None,
                             submitted: false,
                         });
@@ -435,7 +439,7 @@ impl Inspector {
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
                     samples: None,
-                    patch_editor: patch::Editor::default(),
+                    patch_editor: patch::Editor::new(review.map(|r| r.source.as_str())),
                     validation: None,
                     submitted: false,
                 });
