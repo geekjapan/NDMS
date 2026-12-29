@@ -1467,6 +1467,43 @@ impl Editor {
         }
     }
 
+    // The roll's resolved subdivision applies even with pointer snap disabled.
+    // A nudge adds that duration, preserving the offset of an off-grid note.
+    pub(super) fn roll_key_step(&self, clips: &ClipSet<'_>) -> f64 {
+        let edit = self.edit_grid(clips.active.target);
+        if edit.meter.at_beat(0.).marker.beats_per_bar() == clips.bar_beats {
+            return edit.step(0.);
+        }
+        let meter = ndms_transport::MeterMap::new(&[ndms_transport::MeterMarker::new(
+            0,
+            clips.bar_beats as u32,
+            4,
+        )])
+        .expect("roll numerator is in 1..=32");
+        EditGrid {
+            meter: &meter,
+            ..edit
+        }
+        .step(0.)
+    }
+
+    pub(super) fn resize_with_keys(
+        &self,
+        clips: &ClipSet<'_>,
+        members: &[RollNote<'_>],
+        direction: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let step = self.roll_key_step(clips);
+        let minimum = if self.grid_settings.snap {
+            step
+        } else {
+            step.min(0.125)
+        }
+        .max(MIN_LENGTH);
+        out.extend(clips.resize_notes(members, false, minimum * direction, minimum, |_, _, _| {}));
+    }
+
     pub(super) fn multi_keys(
         &mut self,
         ui: &Ui,
@@ -1504,7 +1541,7 @@ impl Editor {
             self.update_note_index(clips.active.target);
         }
         let members = self.selected_roll_notes(clips, self.note);
-        let Some(focus) = members.first() else {
+        if members.is_empty() {
             if consume(ui, Key::Insert) {
                 let pitch = grid
                     .pitches
@@ -1512,7 +1549,7 @@ impl Editor {
                 out.extend(self.create_multi_note(clips, self.anchor, pitch));
             }
             return;
-        };
+        }
         if delete_pressed(ui) {
             out.extend(
                 members
@@ -1522,33 +1559,11 @@ impl Editor {
             self.clear_notes();
             return;
         }
-        let absolute = focus.clip.target.clip.start + focus.note.start;
-        let edit = self.edit_grid(focus.clip.target);
         for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
             if roll_arrow(ui, Modifiers::SHIFT, key) {
-                let step = if self.grid_settings.snap {
-                    edit.step(absolute)
-                } else {
-                    MIN_LENGTH
-                };
-                out.extend(members.iter().filter_map(|&member| {
-                    Some(Command::SetNoteLength {
-                        note: member.id,
-                        length: if clips.expand && direction > 0. {
-                            member.note.end - member.note.start + step
-                        } else {
-                            resized_length(member, step * direction)?
-                        },
-                    })
-                }));
+                self.resize_with_keys(clips, &members, direction, out);
             } else if roll_arrow(ui, Modifiers::NONE, key) {
-                let delta = if clips.expand && self.grid_settings.snap {
-                    edit.step(absolute) * direction
-                } else if self.grid_settings.snap {
-                    edit.nudge(absolute, direction) - absolute
-                } else {
-                    0.125 * direction
-                };
+                let delta = self.roll_key_step(clips) * direction;
                 let delta = clips.keyboard_delta(&members, delta);
                 self.move_roll_notes(
                     clips,

@@ -2494,35 +2494,10 @@ impl Editor {
                 }
                 for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
                     if roll_arrow(ui, Modifiers::SHIFT, key) {
-                        let step = if !self.grid_settings.snap {
-                            MIN_LENGTH
-                        } else {
-                            self.edit_grid(target)
-                                .step(target.clip.start + original.start)
-                        };
-                        for (id, index) in self.selected_note_indices(ids) {
-                            let before = notes[index].end - notes[index].start;
-                            let end = length - notes[index].start;
-                            let after = if direction > 0.0 {
-                                (before + step).min(end.max(before))
-                            } else {
-                                (before - step).max(MIN_LENGTH.min(before))
-                            };
-                            if (after - before).abs() > 1e-9 {
-                                out.push(Command::SetNoteLength {
-                                    note: id,
-                                    length: after,
-                                });
-                            }
-                        }
+                        let members = self.selected_roll_notes(clips, self.note);
+                        self.resize_with_keys(clips, &members, direction, out);
                     } else if roll_arrow(ui, Modifiers::NONE, key) {
-                        let start = if !self.grid_settings.snap {
-                            original.start + direction * 0.125
-                        } else {
-                            self.edit_grid(target)
-                                .nudge(target.clip.start + original.start, direction)
-                                - target.clip.start
-                        };
+                        let start = original.start + direction * self.roll_key_step(clips);
                         if self.selected_notes.len() > 1 {
                             let members = self.selected_note_indices(ids);
                             let delta =

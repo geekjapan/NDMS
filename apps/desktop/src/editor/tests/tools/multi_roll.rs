@@ -367,7 +367,9 @@ fn quantize_and_clip_transforms_share_canvas_note_selection_across_tracks() {
     let mut roll = selected_roll(false, false);
     let (canvas, _) = grid(&mut roll);
     let before = roll.session.document().manifest().clone();
-    roll.editor.grid_settings.snap = false;
+    // Walk both notes by a 1/32 before using the independent 1/16 Quantize step.
+    roll.editor.grid_settings =
+        serde_json::from_value(json!({"auto":false,"fixed":0,"snap":false})).unwrap();
     let first = at(canvas, 2.625, 60);
     let second = at(canvas, 8.375, 63);
     assert!(roll.click(first, Modifiers::NONE).is_empty());
