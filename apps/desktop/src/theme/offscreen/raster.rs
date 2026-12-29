@@ -77,7 +77,7 @@ impl Canvas {
                 clipped.clip_rect = clipped.clip_rect * scale;
                 if let Primitive::Mesh(mesh) = &mut clipped.primitive {
                     for vertex in &mut mesh.vertices {
-                        vertex.pos = vertex.pos * scale;
+                        vertex.pos *= scale;
                     }
                 }
             }
@@ -326,6 +326,31 @@ mod tests {
         assert_eq!(&pixels[..3], &[255; 3]);
         assert_eq!(&pixels[pixels.len() - 3..], &[0; 3]);
     }
+
+    #[test]
+    fn f2119_solid_scanlines_match_textured_meshes_at_fractional_clip_edges() {
+        let texture = ColorImage::filled([1, 1], Color32::WHITE);
+        let clip = Rect::from_min_max(pos2(0.5, 1.5), pos2(8.5, 8.5));
+        for points in [
+            [pos2(-2., 1.5), pos2(11., 1.5), pos2(2., 9.)],
+            [pos2(2.5, 9.), pos2(7., 9.), pos2(4., -1.)],
+            [pos2(9., 0.), pos2(0., 9.), pos2(9., 9.)],
+            [pos2(0., 9.), pos2(9., 0.), pos2(0., 0.)],
+        ] {
+            let mut vertices = points.map(|pos| Vertex {
+                pos,
+                uv: WHITE_UV,
+                color: Color32::from_rgba_premultiplied(100, 30, 63, 128),
+            });
+            let mut solid = [21; 9 * 9 * 3];
+            let mut textured = solid;
+            triangle(&mut solid, 9, clip, &texture, vertices, &mut 81).unwrap();
+            vertices[1].uv.x = 1.;
+            triangle(&mut textured, 9, clip, &texture, vertices, &mut 81).unwrap();
+            assert_eq!(solid, textured);
+        }
+    }
+
     #[test]
     fn f2119_scaled_cpu_windows_share_font_textures_and_obey_clip_edges() {
         use eframe::egui::{Mesh, TextureOptions, epaint::ImageDelta};
