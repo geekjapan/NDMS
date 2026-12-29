@@ -274,8 +274,8 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             edit.validate_audio_routes |= validate;
         }
         SetDeviceFolded { device, folded } => {
-            let position = position(edit, *device)?;
-            set_bool(get_mut(edit, position)?, "folded", *folded)?;
+            let location = Location::resolve(&edit.ids, *device)?;
+            set_bool(location.get_mut(edit)?, "folded", *folded)?;
         }
         SetTrackSidechain {
             track,

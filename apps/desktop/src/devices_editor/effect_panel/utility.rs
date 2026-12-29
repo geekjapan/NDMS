@@ -831,7 +831,7 @@ mod tests {
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             Pos2::ZERO,
-                            egui::vec2(320.0, 600.0),
+                            egui::vec2(280.0, 600.0),
                         )),
                         events,
                         ..Default::default()

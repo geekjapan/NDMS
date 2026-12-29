@@ -1063,6 +1063,12 @@ impl BrowserState {
         self.devices.focus_search = true;
     }
 
+    /// Show Instruments with the keyboard in its search.
+    pub(crate) fn find_instrument(&mut self) {
+        self.select_tab(Tab::Instruments);
+        self.devices.focus_search = true;
+    }
+
     pub(crate) fn set_modular_context(&mut self, in_modular: bool) {
         if self.in_modular != in_modular {
             self.in_modular = in_modular;

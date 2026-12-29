@@ -516,16 +516,16 @@ fn grain_picker_and_shape_buttons_follow_the_playable_parameters() {
     let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
     let ctx = device_tests::test_context();
     let mut editor = DeviceEditor::default();
-    select(&ctx, &mut editor, &session, 365.);
+    select(&ctx, &mut editor, &session, 280.);
     for (label, index) in [("Gauss", 21), ("Key", 11)] {
-        let output = screen(&ctx, &mut editor, &session, 365., vec![]).0;
+        let output = screen(&ctx, &mut editor, &session, 280., vec![]).0;
         let at = device_tests::text_position(&output.shapes, label);
         take(&ctx);
         let (_, commands) = screen(
             &ctx,
             &mut editor,
             &session,
-            365.,
+            280.,
             vec![
                 Event::PointerMoved(at),
                 pointer(at, true),

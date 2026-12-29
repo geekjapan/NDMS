@@ -1043,13 +1043,27 @@ pub(crate) fn drop_on(
     stage: Option<DeviceKind>,
     insert_at: Option<f32>,
 ) -> bool {
+    drop_marked(ui, rect, session, target, stage, || {
+        highlight(ui, rect, insert_at);
+    })
+}
+
+/// Takes a dragged device, and calls `mark` while it hovers.
+fn drop_marked(
+    ui: &Ui,
+    rect: Rect,
+    session: &ProjectSession,
+    target: Target,
+    stage: Option<DeviceKind>,
+    mark: impl FnOnce(),
+) -> bool {
     if matches!(target, Target::NewTrack { .. })
         && super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp())
     {
         return true;
     }
     if matches!(target, Target::Master) && TrackDrop::drop_on(ui, rect, session, TrackId::MASTER) {
-        highlight(ui, rect, insert_at);
+        mark();
         return true;
     }
     let Some(drag) = hovered(ui, rect, session.stamp()) else {
@@ -1060,7 +1074,7 @@ pub(crate) fn drop_on(
     {
         return false;
     }
-    highlight(ui, rect, insert_at);
+    mark();
     if is_release(ui) {
         egui::DragAndDrop::clear_payload(ui.ctx());
         drag.source.clone().queue(ui.ctx(), drag.stamp, target);
@@ -1106,45 +1120,70 @@ pub(crate) fn timeline_drop(
     drop_on(ui, rect, session, target, None, None)
 }
 
+/// A quarter of the card at each side inserts beside it, and the middle replaces it
+/// (ChainInsertion.cs:22). The gaps, `gap` wide, belong to the nearer card.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn card_drop(
     ui: &Ui,
-    rect: Rect,
+    card: Rect,
+    gap: f32,
+    stacked: bool,
     session: &ProjectSession,
     track: TrackId,
     stage: DeviceKind,
     slot: usize,
-) {
-    let first = rect.top() + rect.height() * 0.25;
-    let last = rect.bottom() - rect.height() * 0.25;
-    for (top, bottom, placement, line) in [
-        (rect.top(), first, Placement::Insert(slot), Some(rect.top())),
-        (first, last, Placement::Replace(slot), None),
-        (
-            last,
-            rect.bottom(),
-            Placement::Insert(slot + 1),
-            Some(rect.bottom()),
-        ),
+) -> bool {
+    let axis = usize::from(stacked);
+    let side = 0.25 * card.size()[axis];
+    let mut around = card;
+    around.min[axis] -= 0.5 * gap;
+    around.max[axis] += 0.5 * gap;
+    let (mut before, mut middle, mut after) = (around, card, around);
+    before.max[axis] = card.min[axis] + side;
+    middle.min[axis] = before.max[axis];
+    middle.max[axis] = card.max[axis] - side;
+    after.min[axis] = middle.max[axis];
+    for (zone, placement, line) in [
+        (before, Placement::Insert(slot), Some(false)),
+        (middle, Placement::Replace(slot), None),
+        (after, Placement::Insert(slot + 1), Some(true)),
     ] {
-        let zone = Rect::from_min_max(
-            egui::pos2(rect.left(), top),
-            egui::pos2(rect.right(), bottom),
-        );
-        if drop_on(
-            ui,
-            zone,
-            session,
-            Target::Track {
-                track,
-                scene: 0,
-                placement,
-            },
-            Some(stage),
-            line,
-        ) {
-            break;
+        let target = Target::Track {
+            track,
+            scene: 0,
+            placement,
+        };
+        let mark = || match line {
+            Some(after) => insertion_line(ui, card, gap, stacked, after),
+            None => highlight(ui, card, None),
+        };
+        if drop_marked(ui, zone, session, target, Some(stage), mark) {
+            return true;
         }
     }
+    false
+}
+
+/// The mark beside a card where a dragged device lands: in the middle of the gap before the
+/// card, or after it.
+pub(crate) fn insertion_line(ui: &Ui, card: Rect, gap: f32, stacked: bool, after: bool) {
+    let axis = usize::from(stacked);
+    let at = if after {
+        card.max[axis] + 0.5 * gap
+    } else {
+        card.min[axis] - 0.5 * gap
+    };
+    let color = crate::theme::role_color("AccentBright", crate::theme::color(crate::theme::AMBER));
+    let stroke = egui::Stroke::new(3.0, color);
+    if stacked {
+        ui.painter().hline(card.x_range().shrink(6.0), at, stroke);
+    } else {
+        ui.painter().vline(at, card.y_range().shrink(6.0), stroke);
+    }
+}
+
+pub(crate) fn is_dragging(ctx: &Context) -> bool {
+    egui::DragAndDrop::has_payload_of_type::<Drag>(ctx)
 }
 
 pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {

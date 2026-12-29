@@ -142,7 +142,8 @@ fn compact_view_keeps_filter_one_and_edits_the_same_patch_as_large() {
             _ => None,
         })
         .expect("compact filter response");
-    assert!((plot.width() - 260.0).abs() < 0.1);
+    // The whole card is 260 wide (VoltInstrumentCard.cs:52), and its edge and padding take 14.
+    assert!((plot.width() - 246.0).abs() < 0.1);
 
     let from = plot.center();
     let to = egui::pos2(

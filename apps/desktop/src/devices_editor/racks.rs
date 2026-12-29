@@ -280,6 +280,11 @@ impl RackInspector {
         self.confirmation = Some(ConfirmRackEdit::remove(stamp, track, name, commands));
     }
 
+    /// Moves an open confirmation from the inspector that was in front.
+    pub(super) fn take_confirmation(&mut self, from: &mut Self) {
+        self.confirmation = from.confirmation.take();
+    }
+
     pub(super) fn has_confirmation(&self) -> bool {
         self.confirmation.is_some()
     }

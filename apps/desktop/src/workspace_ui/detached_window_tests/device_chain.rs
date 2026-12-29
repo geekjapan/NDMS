@@ -139,11 +139,12 @@ fn f2003_devices_visibility_persists_and_is_independent_of_the_root_dock() {
         })
     };
     let with_chain = roll_bottom(&ui);
-    assert!(ui.inspect(clip, |out| text_is_painted(out, "Instrument")));
+    // The row has no headings, so its card stands for it (DeviceChainView.cs:230).
+    assert!(ui.inspect(clip, |out| text_is_painted(out, "Synth")));
     pointer_click(&mut ui, clip, TOGGLE);
     assert_eq!(shown(&ui), Some(Toggled::False));
     assert!(roll_bottom(&ui) > with_chain);
-    assert!(!ui.inspect(clip, |out| text_is_painted(out, "Instrument")));
+    assert!(!ui.inspect(clip, |out| text_is_painted(out, "Synth")));
     assert!(ui.root.viewport_output.contains_key(&mixer_id()));
     let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
     ui.control(clip, "Dock clip editor", AccessAction::Click, None);
@@ -178,6 +179,7 @@ fn f2003_devices_visibility_persists_and_is_independent_of_the_root_dock() {
     ui.inspect(clip, |out| {
         let toggle = control(out, TOGGLE).1.bounds().unwrap();
         assert!(toggle.x1 < 390.0 && toggle.y1 < 330.0);
-        assert!(text_is_painted(out, "Keys"));
+        // The list named the track, Keys. The row shows its cards alone.
+        assert!(text_is_painted(out, "Synth"));
     });
 }

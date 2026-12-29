@@ -439,7 +439,8 @@ fn f1799_card_boundaries_insert_and_center_requires_confirmation_to_replace() {
     let frame = search(&ctx, &mut app, "Pris");
     let source = text_position(&frame, "Prism").unwrap();
     let card = bounds(&frame, "Compressor");
-    let gap = Pos2::new(card.center().x, card.top() - 4.0);
+    // The cards stand side by side, so the gap is at the left (DeviceChainView.cs:230).
+    let gap = Pos2::new(card.left() - 8.0, card.center().y);
     let before = session(&app).document().manifest().clone();
     let first = session(&app)
         .device_id(track, DeviceKind::Audio, 0)

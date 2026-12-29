@@ -81,6 +81,10 @@ impl Editor {
         self.snapshot = None;
     }
 
+    pub(super) fn is_placed(&self) -> bool {
+        matches!(&self.snapshot, Some(Ok(snapshot)) if snapshot.placed)
+    }
+
     /// The saved program is gone from the project. Looks for it again twice a second, as
     /// `CustomDeviceCard.Poll` in Nota DAW does.
     pub(super) fn source_missing(

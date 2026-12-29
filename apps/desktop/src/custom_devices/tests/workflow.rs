@@ -104,7 +104,7 @@ impl Editor {
         let mut commands = Vec::new();
         let output = self.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2400.0))),
                 events,
                 dropped_files,
                 time,
@@ -114,7 +114,8 @@ impl Editor {
                 playback.publish_custom_readbacks(ctx);
                 editor.capture_patch_shortcuts(ctx);
                 egui::SidePanel::right("custom-roundtrip")
-                    .exact_width(480.0)
+                    // The Inspector opens the selected card alone, so a label names one control.
+                    .exact_width(270.0)
                     .show(ctx, |ui| {
                         editor.show(ui, session, Some(track), &mut commands)
                     });
@@ -473,8 +474,11 @@ fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants
     editor.click("Sample slots");
     let shapes = editor.frame(vec![]);
     let bound = text_positions(&shapes, "Slot 1 · Bound").next().unwrap();
+    // The key wraps under the name of the slot in the narrow card.
     let remove = text_positions(&shapes, "Remove")
-        .find(|pos| (pos.y - bound.y).abs() < 5.0)
+        .filter(|pos| pos.y > bound.y - 5.0)
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .filter(|pos| pos.y - bound.y < 60.0)
         .unwrap();
     editor.click_at(remove);
     editor.verify(true, false);

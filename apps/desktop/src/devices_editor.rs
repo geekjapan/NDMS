@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::browser::device_drop;
 use crate::settings::Language;
-use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
+use crate::theme::{self, LINE, WARNING};
 use crate::workspace_ui::documentation;
 
 mod aurora;
@@ -65,6 +65,7 @@ pub(crate) use racks::take_drum_audition;
 #[path = "devices_editor/replacement_tests.rs"]
 mod replacement_tests;
 mod rhythm;
+mod row;
 mod sampler;
 pub(crate) use sampler::FileDrop as SamplerFileDrop;
 mod selection;
@@ -205,8 +206,12 @@ pub(crate) struct DeviceEditor {
     reveal: Option<DeviceId>,
     /// The key after the last device asks the window for the browser's effect search.
     find_effect: bool,
+    /// The empty instrument card asks it for the browser's instrument search.
+    find_instrument: bool,
     selection: selection::ChainSelection,
     last_header_click: Option<DeviceId>,
+    /// A control in the body of a card that the keyboard has just reached.
+    focused_control: Option<egui::Rect>,
     location: window::EditorLocation,
     child_window: Option<window::ChildWindow>,
     compare: Compare,
@@ -214,8 +219,13 @@ pub(crate) struct DeviceEditor {
     instrument_transfer: Option<transfer::InstrumentTransfer>,
     transfers: transfer::Transfers,
     instrument_values: Option<InstrumentValues>,
+    /// The values for the other place that shows a track: the row or the separate window.
+    other_instrument_values: Option<InstrumentValues>,
     /// The controls that running instrument plug-ins offer to CV cables.
     pub(crate) cv_ports: crate::studio::CvPorts,
+    /// The instrument that the editors below belong to, and those of the one shown before it.
+    instrument_owner: Option<DeviceId>,
+    other_instrument: Option<(DeviceId, Box<InstrumentEditors>)>,
     aurora: aurora::Editor,
     sampler: sampler::Editor,
     rhythm_waveform: sampler::source::Source,
@@ -224,9 +234,14 @@ pub(crate) struct DeviceEditor {
     pub(crate) device_meters: Option<crate::playback::DeviceMeters>,
     pub(crate) rack_plugin_visibility: crate::settings::plugin_visibility::Visibility,
     grain: grain::Editor,
-    automation_support: Option<AutomationSupport>,
-    automation: AutomationEditor,
+    automation_support: BTreeMap<DeviceId, AutomationSupport>,
+    automation: BTreeMap<DeviceId, AutomationEditor>,
+    /// The rack in front: the selected one, or the one that is being drawn.
     racks: RackInspector,
+    rack_owner: Option<DeviceId>,
+    other_racks: BTreeMap<DeviceId, RackInspector>,
+    /// Whether the open confirmation belongs to the separate window, or to the row.
+    dialog_in_window: Option<bool>,
     modular_racks: BTreeMap<DeviceId, RackInspector>,
     modular_track: Option<(Stamp, TrackId)>,
     custom: custom::Inspector,
@@ -243,6 +258,10 @@ pub(crate) struct DeviceEditor {
 impl DeviceEditor {
     pub(crate) fn take_find_effect(&mut self) -> bool {
         std::mem::take(&mut self.find_effect)
+    }
+
+    pub(crate) fn take_find_instrument(&mut self) -> bool {
+        std::mem::take(&mut self.find_instrument)
     }
 
     pub(crate) fn take_hosted_focus(&mut self) -> Option<HostedFocus> {
@@ -302,6 +321,16 @@ struct InstrumentValues {
     values: Option<Result<Vec<f32>, String>>,
 }
 
+/// What the editors of one instrument keep between frames.
+#[derive(Default)]
+struct InstrumentEditors {
+    aurora: aurora::Editor,
+    sampler: sampler::Editor,
+    rhythm_waveform: sampler::source::Source,
+    mosaic: mosaic::Editor,
+    grain: grain::Editor,
+}
+
 #[derive(Default)]
 struct CardLayout {
     dock: Option<window::DockControls>,
@@ -313,7 +342,6 @@ struct CardLayout {
 
 struct AutomationSupport {
     stamp: Stamp,
-    device: DeviceId,
     parameters: Result<Vec<usize>, String>,
 }
 
@@ -492,6 +520,7 @@ impl DeviceEditor {
         self.reveal = None;
         self.instrument_menu = None;
         self.grain = grain::Editor::default();
+        self.other_instrument = None;
         self.external = external_midi::Editor::default();
         self.close_window();
     }
@@ -616,8 +645,9 @@ impl DeviceEditor {
             .pending_custom
             .take()
             .or_else(|| {
-                self.modular_racks
+                self.other_racks
                     .values_mut()
+                    .chain(self.modular_racks.values_mut())
                     .find_map(|rack| rack.pending_custom.take())
             })
             .or_else(|| self.custom.take_action())
@@ -868,11 +898,22 @@ impl DeviceEditor {
         let node = track
             .and_then(|track| device_owner(session, track))
             .map(|(node, _)| node);
-        if !self
+        let current = |cached: &Option<InstrumentValues>| {
+            cached
+                .as_ref()
+                .is_some_and(|cached| cached.stamp == stamp && cached.track == track)
+        };
+        if self
             .instrument_values
             .as_ref()
-            .is_some_and(|cached| cached.stamp == stamp && cached.track == track)
+            .is_some_and(|cached| cached.track != track)
         {
+            std::mem::swap(
+                &mut self.instrument_values,
+                &mut self.other_instrument_values,
+            );
+        }
+        if !current(&self.instrument_values) {
             let values = node
                 .map(|track| &track["instrument"])
                 .filter(|instrument| {
@@ -903,19 +944,103 @@ impl DeviceEditor {
             .zip(node)
             .zip(selected)
             .and_then(|((track, node), id)| find_card(session, track, node, id));
-        self.racks.refresh(session.document(), stamp, selected);
-        if let Some(card) =
-            selected.filter(|card| card.stage == DeviceKind::Audio && rack_kind(*card).is_none())
+        if let Some(card) = selected {
+            self.refresh_card(session, card);
+        } else if self.rack_owner.is_none() {
+            self.racks.refresh(session.document(), stamp, None);
+        }
+    }
+
+    /// Reads what the body of this card needs, and brings its own editor to the front.
+    fn refresh_card(&mut self, session: &ProjectSession, card: Card<'_>) {
+        let stamp = session.stamp();
+        if rack_kind(card).is_some() {
+            self.focus_rack(card.id);
+            self.racks.refresh(session.document(), stamp, Some(card));
+        } else if card.stage == DeviceKind::Audio
             && !self
                 .automation_support
-                .as_ref()
-                .is_some_and(|cached| cached.stamp == stamp && cached.device == card.id)
+                .get(&card.id)
+                .is_some_and(|cached| cached.stamp == stamp)
         {
-            self.automation_support = Some(AutomationSupport {
-                stamp,
-                device: card.id,
-                parameters: parameters::automation_support(session.document(), card),
-            });
+            let parameters = parameters::automation_support(session.document(), card);
+            self.automation_support
+                .insert(card.id, AutomationSupport { stamp, parameters });
+        }
+    }
+
+    /// Every rack of the row keeps its own inspector. The confirmation stays in front.
+    fn focus_rack(&mut self, rack: DeviceId) {
+        let Some(owner) = self.rack_owner.replace(rack).filter(|owner| *owner != rack) else {
+            return;
+        };
+        let mut next = self.other_racks.remove(&rack).unwrap_or_default();
+        next.take_confirmation(&mut self.racks);
+        let previous = std::mem::replace(&mut self.racks, next);
+        self.other_racks.insert(owner, previous);
+    }
+
+    /// The row and the separate window may show the instruments of two tracks.
+    fn focus_instrument(&mut self, device: DeviceId) {
+        let Some(owner) = self
+            .instrument_owner
+            .replace(device)
+            .filter(|owner| *owner != device)
+        else {
+            return;
+        };
+        let mut other = match self.other_instrument.take() {
+            Some((id, other)) if id == device => other,
+            _ => Box::default(),
+        };
+        std::mem::swap(&mut self.aurora, &mut other.aurora);
+        std::mem::swap(&mut self.sampler, &mut other.sampler);
+        std::mem::swap(&mut self.rhythm_waveform, &mut other.rhythm_waveform);
+        std::mem::swap(&mut self.mosaic, &mut other.mosaic);
+        std::mem::swap(&mut self.grain, &mut other.grain);
+        self.other_instrument = Some((owner, other));
+    }
+
+    /// Forgets the editors of devices that neither the row nor the separate window shows.
+    fn retain_cards(&mut self, cards: &[Card<'_>]) {
+        let window = self.window_device();
+        let shown = |id: &DeviceId| window == Some(*id) || cards.iter().any(|card| card.id == *id);
+        self.other_racks.retain(|id, _| shown(id));
+        self.other_instrument.take_if(|(id, _)| !shown(id));
+        self.automation_support.retain(|id, _| shown(id));
+        self.automation.retain(|id, _| shown(id));
+    }
+
+    /// Whether the open dialog, or the one that this place has just asked for, belongs here.
+    fn owns_dialog(&mut self, in_window: bool) -> bool {
+        if !self.racks.has_confirmation() && self.instrument_transfer.is_none() {
+            self.dialog_in_window = None;
+            return false;
+        }
+        *self.dialog_in_window.get_or_insert(in_window) == in_window
+    }
+
+    fn show_dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        session: &ProjectSession,
+        track: TrackId,
+        in_window: bool,
+        commands: &mut Vec<Command>,
+    ) {
+        if self.owns_dialog(in_window) {
+            self.racks.show_confirmation(ctx, session, track, commands);
+            self.show_instrument_transfer(ctx, session, track, commands);
+            self.owns_dialog(in_window);
+        }
+    }
+
+    /// Drops a dialog that the row opened. One of the separate window stays there.
+    fn cancel_row_dialogs(&mut self) {
+        if self.owns_dialog(false) {
+            self.racks.cancel_confirmation();
+            self.cancel_instrument_transfer();
+            self.dialog_in_window = None;
         }
     }
 
@@ -1031,21 +1156,9 @@ impl DeviceEditor {
     pub(crate) const XL_DOCK_HEIGHT: f32 = xl::DOCK_HEIGHT;
 
     pub(crate) fn has_docked_xl(&self, session: &ProjectSession, track: Option<TrackId>) -> bool {
-        if !matches!(
-            self.location,
-            window::EditorLocation::Docked | window::EditorLocation::Returning(..)
-        ) {
-            return false;
-        }
         track.is_some_and(|track| {
-            session.track_index(track).is_some_and(|index| {
-                xl::active(
-                    session,
-                    track,
-                    &session.document().manifest()["tracks"][index],
-                )
-                .is_some()
-            })
+            device_owner(session, track)
+                .is_some_and(|(node, _)| xl::active(session, track, node).is_some())
         })
     }
 
@@ -1058,246 +1171,112 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         dock: Option<window::DockControls>,
     ) {
-        self.aurora
-            .retain(session.stamp(), selected_track, self.selected);
-        let Some((track, index)) =
-            selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
+        let Some((track, (node, name))) =
+            selected_track.and_then(|track| Some((track, device_owner(session, track)?)))
         else {
             self.track_selection(None);
-            self.racks.cancel_confirmation();
-            self.cancel_instrument_transfer();
+            self.cancel_row_dialogs();
             ui.label(theme::secondary("Select a track to edit its devices."));
             return;
         };
-        let tracks = array(&session.document().manifest()["tracks"]);
-        let node = &tracks[index];
         self.track_selection(Some((session.stamp().generation, track)));
+        self.retain_aurora(session, track);
+        let cards = selection::track_cards(session, track, node);
+        self.retain_cards(&cards);
+        let chain = Chain {
+            session,
+            track,
+            tracks: array(&session.document().manifest()["tracks"]),
+            node,
+            len: stage_values(node, DeviceKind::Audio).len(),
+            language,
+        };
+        let name = if track == TrackId::MASTER {
+            "Master · Audio Effects".to_owned()
+        } else {
+            name
+        };
 
-        ui.add(egui::Label::new(theme::strong(track_name(node, index), 15.0)).truncate());
         clipboard::show_notice(ui, session);
-        ui.separator();
+        let available = ui.available_height();
+        let stacked = row::is_narrow(ui);
+        let row = row::CARD_HEIGHT + 2.0 * row::GAP;
+        // A window too short for the panel and the row scrolls (DeviceChainView.cs:171-180).
         ScrollArea::vertical()
-            .id_salt(("device-chain", track))
+            .id_salt("device-view")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let expanded = xl::active(session, track, node).map(|card| {
-                    let chain = Chain {
-                        session,
-                        track,
-                        tracks,
-                        node,
-                        len: stage_values(node, card.stage).len(),
-                        language,
-                    };
-                    let height = (ui.clip_rect().height() - 145.0).clamp(300.0, 640.0);
-                    let rect = ScrollArea::vertical()
-                        .id_salt(("xl-panel", card.id))
-                        .max_height(height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            self.chain_card(ui, card, chain, commands, dock, xl::Placement::Panel);
-                        })
-                        .inner_rect;
-                    ui.separator();
-                    (card.id, rect)
-                });
-                for stage in [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio] {
-                    if stage != DeviceKind::Audio && node["type"].as_u64() != Some(1) {
-                        continue;
-                    }
-                    let values = stage_values(node, stage);
-                    ui.push_id(stage_label(stage), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let stage_label = ui.add(
-                                egui::Label::new(theme::strong(stage_label(stage), 13.0))
-                                    .sense(egui::Sense::click()),
-                            );
-                            self.stage_clipboard(
-                                ui,
-                                &stage_label,
-                                Chain {
-                                    session,
-                                    track,
-                                    tracks,
-                                    node,
-                                    len: values.len(),
-                                    language,
-                                },
-                                commands,
-                            );
-                            device_drop::drop_on(
-                                ui,
-                                stage_label.rect,
-                                session,
-                                device_drop::Target::track(track),
-                                Some(stage),
-                                None,
-                            );
-                            if ui.is_enabled()
-                                && stage_label
-                                    .dnd_hover_payload::<crate::custom_devices::library::Drag>()
-                                    .is_some_and(|drag| drag.entry.stage() == stage)
-                            {
-                                ui.painter().rect_stroke(
-                                    stage_label.rect.expand(2.0),
-                                    2.0,
-                                    ui.visuals().selection.stroke,
-                                    egui::StrokeKind::Outside,
-                                );
-                                if let Some(drag) = stage_label
-                                    .dnd_release_payload::<crate::custom_devices::library::Drag>()
-                                {
-                                    match (*drag).clone().insert(session, track) {
-                                        Ok(command) => commands.push(command),
-                                        Err(error) => {
-                                            ui.label(RichText::new(error).color(WARNING));
-                                        }
-                                    }
-                                }
-                            }
-                            let label = match stage {
-                                DeviceKind::Instrument => {
-                                    commands
-                                        .extend(self.choose_instrument(ui, session, track, index));
-                                    return;
-                                }
-                                DeviceKind::Midi => "Add MIDI effect",
-                                DeviceKind::Audio => "Add audio effect",
-                            };
-                            if let Some(builtin_kind) =
-                                device_picker(ui, label, available_devices(stage))
-                            {
-                                commands.push(Command::InsertDevice {
-                                    track,
-                                    kind: stage,
-                                    builtin_kind,
-                                    index: values.len(),
-                                });
-                            }
-                        });
-
-                        #[cfg(any(
-                            target_os = "macos",
-                            all(
-                                any(windows, target_os = "linux"),
-                                any(target_arch = "x86_64", target_arch = "aarch64")
-                            )
-                        ))]
-                        if stage == DeviceKind::Audio {
-                            self.plugins.catalog(
-                                ui,
-                                session,
-                                track,
-                                values.len(),
-                                &self.rack_plugin_visibility,
-                                commands,
-                            );
-                        }
-
-                        if values.is_empty() {
-                            let row = ui.label(theme::secondary(match stage {
-                                DeviceKind::Midi => "MIDI passes through.",
-                                DeviceKind::Instrument => "No instrument.",
-                                DeviceKind::Audio => "Audio passes through.",
-                            }));
-                            let mut rect = row.rect;
-                            rect.max.x = ui.clip_rect().right();
-                            device_drop::drop_on(
-                                ui,
-                                rect,
-                                session,
-                                device_drop::Target::track(track),
-                                Some(stage),
-                                None,
-                            );
-                        }
-
-                        let spacing = ui.spacing().item_spacing.y;
-                        for (slot, value) in values.iter().enumerate() {
-                            if let Some(id) = session.device_id(track, stage, slot) {
-                                let card = Card {
-                                    id,
-                                    stage,
-                                    slot,
-                                    value,
-                                };
-                                let chain = Chain {
-                                    session,
-                                    track,
-                                    tracks,
-                                    node,
-                                    len: values.len(),
-                                    language,
-                                };
-                                let placement = match expanded {
-                                    Some((owner, rect)) if owner == id => {
-                                        xl::Placement::Placeholder(rect)
-                                    }
-                                    _ => xl::Placement::Inline,
-                                };
-                                let rect =
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let panel = xl::active(session, track, node)
+                    .filter(|card| !self.is_in_window(track, card.id))
+                    .map(|card| {
+                        let height = (available - row - row::GAP).max(xl::MIN_HEIGHT);
+                        let margin = egui::Margin {
+                            bottom: 0,
+                            ..egui::Margin::same(row::GAP as i8)
+                        };
+                        let panel = egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt(("xl-panel", card.id))
+                                .max_height(height)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let placement = xl::Placement::Panel;
                                     self.chain_card(ui, card, chain, commands, dock, placement);
-                                if stage == DeviceKind::Instrument {
-                                    device_drop::drop_on(
-                                        ui,
-                                        rect,
-                                        session,
-                                        device_drop::Target::track(track),
-                                        Some(stage),
-                                        None,
-                                    );
-                                } else {
-                                    let rect = rect.expand2(egui::vec2(0.0, 0.5 * spacing));
-                                    device_drop::card_drop(ui, rect, session, track, stage, slot);
-                                }
-                            }
-                        }
+                                })
+                                .inner_rect
+                        });
+                        (card.id, panel.inner)
                     });
-                    ui.add_space(5.0);
-                }
-                let add = ui
-                    .add(Button::new("+").min_size(egui::vec2(28.0, 22.0)))
-                    .on_hover_text("Add an audio effect: search the browser");
-                add.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        "Add an audio effect",
-                    )
-                });
-                self.find_effect |= add.clicked();
-                let height = ui.clip_rect().bottom() - ui.cursor().top();
-                if height > 0.0
-                    && ui
-                        .allocate_response(
-                            egui::vec2(ui.available_width(), height),
-                            egui::Sense::click(),
-                        )
-                        .clicked()
-                {
-                    self.select_one(None);
-                }
+                let height = if panel.is_some() {
+                    row::CARD_HEIGHT
+                } else {
+                    (available - 2.0 * row::GAP).max(row::CARD_HEIGHT)
+                };
+                let row = row::Row {
+                    name: &name,
+                    height,
+                    stacked,
+                    panel,
+                    dock,
+                };
+                self.show_row(ui, chain, row, commands);
             });
-        self.aurora
-            .retain(session.stamp(), selected_track, self.selected);
+        self.retain_aurora(session, track);
+        // The selected rack stays in front for the shortcuts and the assistant.
+        if let Some(rack) = cards
+            .iter()
+            .find(|card| self.selected == Some(card.id) && rack_kind(**card).is_some())
+        {
+            self.focus_rack(rack.id);
+        }
         if ui.is_enabled() {
-            self.racks
-                .show_confirmation(ui.ctx(), session, track, commands);
-            self.show_instrument_transfer(ui.ctx(), session, track, commands);
-        } else {
+            self.show_dialogs(ui.ctx(), session, track, false, commands);
+        } else if self.owns_dialog(false) {
             self.cancel_instrument_transfer();
         }
     }
 
+    /// Aurora drops its previews and imports when its instrument is no longer shown.
+    fn retain_aurora(&mut self, session: &ProjectSession, track: TrackId) {
+        let instrument = session.device_id(track, DeviceKind::Instrument, 0);
+        if let Some(device) = instrument {
+            self.focus_instrument(device);
+        } else if self.window_device() == self.instrument_owner {
+            return;
+        }
+        self.aurora.retain(session.stamp(), Some(track), instrument);
+    }
+
+    /// The card of the separate window.
     fn card(
         &mut self,
         ui: &mut Ui,
         card: Card<'_>,
         chain: Chain<'_>,
         commands: &mut Vec<Command>,
-        dock: Option<window::DockControls>,
     ) -> egui::Rect {
-        self.chain_card(ui, card, chain, commands, dock, xl::Placement::Inline)
+        self.chain_card(ui, card, chain, commands, None, xl::Placement::Window)
     }
 
     fn chain_card(
@@ -1338,10 +1317,12 @@ impl DeviceEditor {
         dock: Option<window::DockControls>,
         placement: xl::Placement,
     ) {
+        self.refresh_card(chain.session, card);
         let expanded = matches!(placement, xl::Placement::Panel);
+        let in_window = matches!(placement, xl::Placement::Window);
+        let in_row = !expanded && !in_window;
+        let stacked = in_row && row::is_stacked(ui);
         let dock = dock.map(|dock| dock.for_card(card, chain));
-        let name = card_name(card);
-        let in_window = self.location.is_detached() && dock.is_none();
         let instrument = self
             .instrument_values
             .as_ref()
@@ -1349,116 +1330,54 @@ impl DeviceEditor {
                 cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
             })
             .and_then(|cached| cached.values.as_ref());
-        let instrument_view = |builtin| {
-            if card.stage != DeviceKind::Instrument || kind(card) != Some(builtin) {
-                return None;
-            }
-            window::controls::instrument_view(builtin, instrument?.as_deref().ok())
-        };
-        let volt_view = instrument_view(volt::KIND);
-        let keys_view = instrument_view(keys::KIND).filter(|_| !in_window);
-        let effect_view = (!in_window)
-            .then(|| effect_panel::compact_view(card))
+        let volt_view = (card.stage == DeviceKind::Instrument && kind(card) == Some(volt::KIND))
+            .then(|| window::controls::instrument_view(volt::KIND, instrument?.as_deref().ok()))
             .flatten();
         let xl_view = (!in_window).then(|| xl::view(card)).flatten();
-        let open = self.selected == Some(card.id) || in_window || expanded;
         let highlighted = in_window || self.is_selected(card.id);
-        let folded = !in_window && card.value["folded"].as_bool().unwrap_or(false);
-        let border = if highlighted {
+        let folded = in_row && row::is_folded(card);
+        // A ring outside the card marks it in the row.
+        let edge = if highlighted && (!in_row || stacked) {
             ui.visuals().selection.stroke.color
         } else {
             theme::role_color("BorderDefault", LINE)
         };
-        let fill = if highlighted {
-            theme::color(SELECTED)
-        } else {
-            theme::role_color("SurfaceCard", theme::color(PANEL))
-        };
-        theme::panel(PANEL, 8, 6)
-            .fill(fill)
-            .corner_radius(theme::radius(theme::RadiusStep::Card, 4))
-            .stroke(egui::Stroke::new(1.0, border))
+        let strip = folded && !stacked;
+        row::card_frame(strip)
+            .stroke(egui::Stroke::new(1.0, edge))
             .show(ui, |ui| {
-                let width = if expanded {
-                    ui.available_width()
-                } else if matches!(placement, xl::Placement::Placeholder(_)) {
-                    ui.available_width().min(260.0)
-                } else if card.stage == DeviceKind::Audio
-                    && kind(card) == Some(19)
-                    && !is_plugin(card)
-                {
-                    ui.available_width()
-                        .min(effect_panel::shutter::preferred_width(card.value))
-                } else if matches!(keys_view, Some((_, true))) {
-                    ui.available_width().min(260.0)
-                } else if let Some((_, small)) = effect_view {
-                    ui.available_width().min(if small { 260.0 } else { 700.0 })
-                } else {
-                    ui.available_width()
-                };
-                // The expanded editor has a key that closes it instead.
-                let removable = !in_window && !expanded;
-                ui.set_width(if removable { width - REMOVE_KEY } else { width });
+                ui.set_width(ui.available_width());
+                if in_row && !stacked {
+                    ui.set_min_height(ui.available_height());
+                }
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.spacing_mut().interact_size.y = 22.0;
 
-                let title = |ui: &mut Ui, width| {
-                    ui.add(
-                        Button::new(theme::strong(&name, 13.0))
-                            .selected(highlighted)
-                            .sense(if !in_window && !expanded {
-                                egui::Sense::click_and_drag()
-                            } else {
-                                egui::Sense::click()
-                            })
-                            .truncate()
-                            .min_size(egui::vec2(width, 22.0)),
-                    )
-                    .on_hover_text(&name)
-                };
-                let mut new_size = None;
-                let title = if folded {
-                    ui.horizontal(|ui| {
-                        self.bypass_checkbox(ui, card, chain, &name, commands);
-                        title(ui, ui.available_width())
-                    })
-                    .inner
-                } else if let Some((index, mut size)) = xl_view {
-                    if size == xl::Size::Xl && matches!(placement, xl::Placement::Inline) {
-                        size = xl::Size::Large;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        let width = ui.available_width();
-                        let title = title(ui, if width >= 145.0 { width - 92.0 } else { width });
-                        new_size = xl::choose(ui, chain.language, size).map(|size| (index, size));
-                        title
-                    })
-                    .inner
-                } else if let Some((index, small)) = effect_view
-                    .or(keys_view)
-                    .or(volt_view.filter(|_| !in_window))
+                let mut size = self
+                    .header_size(card, chain)
+                    .filter(|_| !in_window && !matches!(placement, xl::Placement::Away));
+                if let Some(size) = &mut size
+                    && size.current == xl::Size::Xl
+                    && matches!(placement, xl::Placement::Inline)
                 {
-                    ui.horizontal(|ui| {
-                        let title = title(ui, (ui.available_width() - 58.0).max(0.0));
-                        if let Some(next) = window::controls::size(ui, chain.language, small) {
-                            commands.push(Command::SetDeviceParameter {
-                                device: card.id,
-                                index,
-                                value: f64::from(next),
-                            });
-                        }
-                        title
-                    })
-                    .inner
-                } else {
-                    title(ui, ui.available_width())
+                    size.current = xl::Size::Large;
+                }
+                let header = row::Header {
+                    highlighted,
+                    draggable: in_row,
+                    // The expanded editor has a key that closes it instead.
+                    removable: in_row,
+                    power: !in_window && !stacked,
+                    size,
+                    dock,
                 };
-
-                if removable {
-                    ui.set_width(width);
-                    if remove_key(ui, title.rect, &name) {
-                        self.remove_cards(chain, &[card], commands);
-                    }
+                let (title, edit) = if strip {
+                    self.folded_header(ui, card, chain, header, commands)
+                } else {
+                    self.card_header(ui, card, chain, header, commands)
+                };
+                if edit.remove {
+                    self.remove_cards(chain, &[card], commands);
                 }
 
                 if let Some(anchor) = crate::connections::assistant_manual::current_anchor(ui.ctx())
@@ -1471,17 +1390,34 @@ impl DeviceEditor {
                     crate::connections::assistant_manual::outline(ui, &title, anchor);
                 }
                 if self.reveal == Some(card.id)
+                    && (!in_row || stacked)
                     && !matches!(placement, xl::Placement::Placeholder(_))
                 {
                     title.scroll_to_me(Some(egui::Align::Center));
                     self.reveal = None;
                 }
-                if let Some((index, size)) = new_size {
-                    xl::set_size(card, chain, index, size, commands);
-                    if size == xl::Size::Xl || expanded {
-                        self.select_one(Some(card.id));
-                        self.reveal = Some(card.id);
+                if let Some(next) = edit.size
+                    && let Some(row::Size { index, with_xl, .. }) = size
+                {
+                    if with_xl {
+                        xl::set_size(card, chain, index, next, commands);
+                        if next == xl::Size::Xl || expanded {
+                            self.select_one(Some(card.id));
+                            self.reveal = Some(card.id);
+                        }
+                    } else {
+                        commands.push(Command::SetDeviceParameter {
+                            device: card.id,
+                            index,
+                            value: f64::from(next as u8),
+                        });
                     }
+                }
+                if edit.popped_out
+                    && !matches!(placement, xl::Placement::Inline)
+                    && let Some((index, _)) = xl_view
+                {
+                    xl::set_size(card, chain, index, xl::Size::Large, commands);
                 }
                 let can_compare = !is_plugin(card)
                     && !external_midi(card)
@@ -1520,7 +1456,7 @@ impl DeviceEditor {
                         title.request_focus();
                         let modifiers = ui.input(|input| input.modifiers);
                         if title.double_clicked()
-                            && !expanded
+                            && in_row
                             && self.last_header_click == Some(card.id)
                             && modifiers.is_none()
                         {
@@ -1540,8 +1476,8 @@ impl DeviceEditor {
                             data.insert_temp(egui::Id::new("palette-chain-focus"), title.id);
                         });
                     }
-                    if !expanded {
-                        self.header_drag(ui, &title, card, chain, commands);
+                    if in_row {
+                        self.header_drag(ui, &title, card, chain);
                     }
                     if expanded
                         && title.enabled()
@@ -1557,7 +1493,7 @@ impl DeviceEditor {
                     }
                     self.header_keys(ui, &title, chain, commands);
                     title.context_menu(|ui| {
-                        self.selection_menu(ui, card, chain, commands, |editor, ui| {
+                        self.selection_menu(ui, card, chain, stacked, commands, |editor, ui| {
                             if !folded {
                                 details(editor, ui);
                                 ui.separator();
@@ -1565,38 +1501,41 @@ impl DeviceEditor {
                         });
                     });
                 }
+                if stacked {
+                    self.bypass_checkbox(ui, card, chain, &card_name(card), commands);
+                }
                 if folded {
                     return;
                 }
-                ui.push_id("pop-out-control", |ui| {
-                    if let Some(dock) = dock
-                        && self.pop_out_control(ui, card, chain, dock)
-                        && !matches!(placement, xl::Placement::Inline)
-                        && let Some((index, _)) = xl_view
-                    {
-                        xl::set_size(card, chain, index, xl::Size::Large, commands);
+                match placement {
+                    xl::Placement::Placeholder(rect) => {
+                        if ui
+                            .button(window::controls::localized(
+                                chain.language,
+                                "Show XL editor above",
+                                "上の特大エディターを表示",
+                            ))
+                            .clicked()
+                            || title.clicked()
+                        {
+                            self.select_one(Some(card.id));
+                            ui.scroll_to_rect(rect, Some(egui::Align::Min));
+                        }
+                        return;
                     }
-                });
-                if !in_window {
-                    self.bypass_checkbox(ui, card, chain, &name, commands);
-                }
-                if let xl::Placement::Placeholder(rect) = placement {
-                    if ui
-                        .button(window::controls::localized(
-                            chain.language,
-                            "Show XL editor above",
-                            "上の特大エディターを表示",
-                        ))
-                        .clicked()
-                        || title.clicked()
-                    {
-                        self.select_one(Some(card.id));
-                        ui.scroll_to_rect(rect, Some(egui::Align::Min));
+                    xl::Placement::Away => {
+                        self.show_away(ui, card, chain);
+                        return;
                     }
-                    return;
-                }
-                if !open {
-                    return;
+                    xl::Placement::Inline if stacked => {
+                        // There is room for one open card at a time.
+                        if self.selected != Some(card.id) {
+                            return;
+                        }
+                        self.stacked_keys(ui, card, chain, commands);
+                    }
+                    xl::Placement::Inline if !row::is_near_view(ui) => return,
+                    xl::Placement::Inline | xl::Placement::Panel | xl::Placement::Window => {}
                 }
 
                 if expanded {
@@ -1613,54 +1552,38 @@ impl DeviceEditor {
                         self.reveal = Some(card.id);
                     }
                     xl::presets(ui, card, chain, commands);
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        if card.stage == DeviceKind::Instrument {
-                            for (label, copy) in
-                                [("Move to track…", false), ("Copy to track…", true)]
-                            {
-                                if ui.button(label).clicked() {
-                                    self.begin_instrument_transfer(card, chain, copy);
-                                }
-                            }
-                        } else {
-                            for (label, slot) in [
-                                ("Move up", card.slot.checked_sub(1)),
-                                (
-                                    "Move down",
-                                    (card.slot + 1 < chain.len).then_some(card.slot + 1),
-                                ),
-                            ] {
-                                if ui.add_enabled(slot.is_some(), Button::new(label)).clicked()
-                                    && let Some(index) = slot
-                                {
-                                    commands.push(Command::MoveDevice {
-                                        device: card.id,
-                                        index,
-                                    });
-                                }
-                            }
-                        }
-                        if ui.button("Remove").clicked() {
-                            self.remove_cards(chain, &[card], commands);
-                        }
-                    });
                 }
-                self.card_body(
-                    ui,
-                    card,
-                    chain,
-                    commands,
-                    CardLayout {
+                let mut body = |ui: &mut Ui| {
+                    self.master_gain_match(ui, card, chain);
+                    let layout = CardLayout {
                         dock,
                         in_window,
                         volt_view,
                         modular_small: None,
                         xl: expanded,
-                    },
-                );
+                    };
+                    self.card_body(ui, card, chain, commands, layout);
+                };
+                let mut focused = None;
+                if in_row && !stacked {
+                    // The body of a card may be taller than the row.
+                    ScrollArea::vertical()
+                        .id_salt("card-body")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            body(ui);
+                            focused = row::moved_focus(ui);
+                            if let Some(rect) = focused {
+                                ui.scroll_to_rect(rect, None);
+                            }
+                        });
+                    self.focused_control = focused.or(self.focused_control);
+                } else {
+                    body(ui);
+                }
             });
     }
+
     pub(crate) fn refresh_modular(&mut self, session: &ProjectSession, track: TrackId) {
         let stamp = session.stamp();
         if self.modular_track != Some((stamp, track)) {
@@ -1833,6 +1756,12 @@ impl DeviceEditor {
             xl,
         }: CardLayout,
     ) {
+        if self.master_body(ui, card, chain) {
+            return;
+        }
+        if card.stage == DeviceKind::Instrument {
+            self.focus_instrument(card.id);
+        }
         #[cfg(any(
             target_os = "macos",
             all(
@@ -2295,13 +2224,16 @@ impl DeviceEditor {
                         commands,
                     );
                 }
-                let automation_support = self.automation_support.as_ref().filter(|cached| {
-                    cached.stamp == chain.session.stamp() && cached.device == card.id
-                });
+                let automation_support = self
+                    .automation_support
+                    .get(&card.id)
+                    .filter(|cached| cached.stamp == chain.session.stamp());
                 if let Some(support) = automation_support {
                     match &support.parameters {
                         Ok(eligible) => self
                             .automation
+                            .entry(card.id)
+                            .or_default()
                             .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
                             ui.collapsing("Automation", |ui| {
@@ -2367,6 +2299,7 @@ struct Chain<'a> {
     track: TrackId,
     tracks: &'a [Value],
     node: &'a Value,
+    /// How many devices the stage of the card holds.
     len: usize,
     language: Language,
 }
@@ -2834,28 +2767,6 @@ fn instrument_picker(
         });
     });
     selected
-}
-
-const REMOVE_KEY: f32 = 22.0;
-
-/// The Remove key at the right end of a card's header row.
-fn remove_key(ui: &mut Ui, header: egui::Rect, name: &str) -> bool {
-    let size = egui::vec2(REMOVE_KEY - 4.0, header.height());
-    let corner = egui::pos2(ui.max_rect().right() - size.x, header.top());
-    let mut end =
-        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(corner, size)));
-    end.spacing_mut().button_padding.x = 0.0;
-    let key = end
-        .add(Button::new("×").frame_when_inactive(false).min_size(size))
-        .on_hover_text("Remove device");
-    key.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            end.is_enabled(),
-            format!("Remove {name}"),
-        )
-    });
-    key.clicked()
 }
 
 fn external_midi(card: Card<'_>) -> bool {

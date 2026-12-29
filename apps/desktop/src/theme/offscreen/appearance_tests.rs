@@ -1052,7 +1052,8 @@ fn f1916_text_size_changes_editors_but_keeps_device_card_text_fixed() {
         assert_eq!(theme::numeric(12.).size, 12. + f32::from(step));
         for (label, size) in [
             ("Synth", 13.),
-            ("Remove", 13.),
+            // The key at the end of the header (DeviceChainView.Shell.cs:271).
+            ("×", 13.),
             ("Input", 13. + f32::from(step)),
             ("Readout", 12. + f32::from(step)),
         ] {

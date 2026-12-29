@@ -40,6 +40,10 @@ impl Target {
         }
     }
 
+    fn bring_forward(self, ctx: &Context) {
+        ctx.send_viewport_cmd_to(self.viewport(), egui::ViewportCommand::Focus);
+    }
+
     /// The device, the name of its track or the Master, and the row that holds it.
     fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, String, &serde_json::Value)> {
         if self.generation != session.stamp().generation {
@@ -64,12 +68,6 @@ pub(super) enum EditorLocation {
         focus_dock: bool,
     },
     Returning(Target, Option<PageMode>),
-}
-
-impl EditorLocation {
-    pub(super) fn is_detached(&self) -> bool {
-        matches!(self, Self::Detached { .. })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -149,18 +147,19 @@ impl DeviceEditor {
         root_dock: bool,
     ) {
         let (restore, restore_mode) = match self.location {
-            EditorLocation::Opening(_) | EditorLocation::Detached { .. } => {
+            EditorLocation::Returning(target, mode) => {
+                self.location = EditorLocation::Docked;
+                ((track == Some(target.track)).then_some(target), mode)
+            }
+            EditorLocation::Docked => (None, None),
+            _ if super::row::is_narrow(ui) => {
                 ui.label(theme::secondary(match language {
                     Language::English => "Device editor is open in a separate window.",
                     Language::Japanese => "デバイスエディターを別ウィンドウで表示中です。",
                 }));
                 return;
             }
-            EditorLocation::Returning(target, mode) => {
-                self.location = EditorLocation::Docked;
-                ((track == Some(target.track)).then_some(target), mode)
-            }
-            EditorLocation::Docked => (None, None),
+            _ => (None, None),
         };
         if root_dock {
             let frame = ui.ctx().cumulative_frame_nr();
@@ -206,7 +205,7 @@ impl DeviceEditor {
                     .then_some(crate::custom_devices::Device { track, id, stage })
             })
             .min_by_key(|d| Some(d.id) != focused)?;
-        self.custom.can_edit_script(device).then_some(device)
+        self.custom.can_edit_script().then_some(device)
     }
 
     pub(crate) fn edit_script(
@@ -229,18 +228,76 @@ impl DeviceEditor {
         );
     }
 
-    pub(super) fn pop_out_control(
+    /// The device whose card, or a device inside it, is in the separate window.
+    pub(super) fn window_device(&self) -> Option<DeviceId> {
+        match self.location {
+            EditorLocation::Opening(target) | EditorLocation::Detached { target, .. } => {
+                Some(target.device)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the separate window shows this card in place of the row.
+    pub(super) fn is_in_window(&self, track: TrackId, device: DeviceId) -> bool {
+        matches!(
+            self.location,
+            EditorLocation::Opening(target) | EditorLocation::Detached { target, .. }
+                if target.track == track && target.device == device && target.child.is_none()
+        )
+    }
+
+    /// The key that opens the card in a separate window, or brings that window forward.
+    pub(super) fn pop_out_key(
         &mut self,
         ui: &mut Ui,
         card: Card<'_>,
         chain: Chain<'_>,
         dock: DockControls,
+        size: egui::Vec2,
     ) -> bool {
         let target = Target::new(card, chain, None);
-        let help = pop_out_hint(dock.language);
-        let button = ui
-            .small_button(dock.language.text("Pop out"))
-            .on_hover_text(help);
+        let open = self.is_in_window(chain.track, card.id);
+        let help = if open {
+            controls::localized(dock.language, "Show window", "ウィンドウを表示")
+        } else {
+            pop_out_hint(dock.language)
+        };
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let button = response.on_hover_text(help);
+        let style = ui.style().interact(&button);
+        if button.hovered() || button.has_focus() {
+            ui.painter().rect(
+                rect.shrink(1.0),
+                style.corner_radius,
+                style.weak_bg_fill,
+                style.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        // A window with an arrow that leaves it. The bundled fonts have no such glyph.
+        let stroke = egui::Stroke::new(1.2, style.text_color());
+        let frame = egui::Rect::from_center_size(rect.center(), egui::vec2(9.0, 9.0));
+        let painter = ui.painter();
+        painter.line(
+            vec![
+                frame.center_top(),
+                frame.left_top(),
+                frame.left_bottom(),
+                frame.right_bottom(),
+                frame.right_center(),
+            ],
+            stroke,
+        );
+        painter.line_segment([frame.center(), frame.right_top()], stroke);
+        painter.line(
+            vec![
+                frame.right_top() - egui::vec2(3.5, 0.0),
+                frame.right_top(),
+                frame.right_top() + egui::vec2(0.0, 3.5),
+            ],
+            stroke,
+        );
         button.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
@@ -252,11 +309,44 @@ impl DeviceEditor {
             button.request_focus();
             button.scroll_to_me(None);
         }
-        let clicked = button.clicked();
-        if clicked {
+        if !button.clicked() {
+            return false;
+        }
+        if open {
+            target.bring_forward(ui.ctx());
+        } else {
             self.open_detached(ui.ctx(), target, None);
         }
-        clicked
+        !open
+    }
+
+    /// What the row shows in place of a card that is in the separate window.
+    pub(super) fn show_away(&mut self, ui: &mut Ui, card: Card<'_>, chain: Chain<'_>) {
+        let caption = controls::localized(
+            chain.language,
+            "Open in its own window",
+            "別ウィンドウで表示中",
+        );
+        let help = controls::localized(
+            chain.language,
+            "The editor is open in its own window. Press to bring it forward.",
+            "エディターは別ウィンドウにあります。押すと前面に出します。",
+        );
+        let mut size = ui.available_size();
+        if super::row::is_stacked(ui) {
+            size.y = 0.0;
+        }
+        let place = ui
+            .add(
+                egui::Button::new(theme::secondary(caption))
+                    .frame_when_inactive(false)
+                    .min_size(size),
+            )
+            .on_hover_text(help);
+        if place.clicked() {
+            self.select_one(Some(card.id));
+            Target::new(card, chain, None).bring_forward(ui.ctx());
+        }
     }
 
     pub(super) fn open_child(
@@ -387,6 +477,7 @@ impl DeviceEditor {
         if !blocked {
             self.refresh_device(session, Some(target.track), Some(target.device));
         }
+        self.focus_instrument(target.device);
         let mut child = self.child_window.take();
         let mut mode = child.as_ref().map_or(PageMode::Gui, |child| child.mode);
         let (child_page, mut own) =
@@ -476,8 +567,7 @@ impl DeviceEditor {
                 .with_min_inner_size([280.0, 240.0]),
             language,
             |ctx, class| {
-                let has_dialog =
-                    self.racks.has_confirmation() || self.instrument_transfer.is_some();
+                let has_dialog = self.owns_dialog(true);
                 let mut content = |ui: &mut Ui| {
                     if blocked {
                         ui.label(match language {
@@ -690,7 +780,7 @@ impl DeviceEditor {
                                 );
                             }
                         } else {
-                            self.card(ui, card, chain, edits, None);
+                            self.card(ui, card, chain, edits);
                         }
                     });
                 };
@@ -712,17 +802,14 @@ impl DeviceEditor {
                     egui::CentralPanel::default().show(ctx, &mut content);
                 }
                 if open && !dock {
-                    let showing_dialog =
-                        self.racks.has_confirmation() || self.instrument_transfer.is_some();
+                    let showing_dialog = self.owns_dialog(true);
                     if !blocked {
                         let rack_edits = if child_page.is_some() {
                             &mut child_commands
                         } else {
                             &mut *commands
                         };
-                        self.racks
-                            .show_confirmation(ctx, session, target.track, rack_edits);
-                        self.show_instrument_transfer(ctx, session, target.track, commands);
+                        self.show_dialogs(ctx, session, target.track, true, rack_edits);
                     }
                     if class != ViewportClass::Embedded && !has_dialog && !showing_dialog {
                         shortcuts(ctx, false);

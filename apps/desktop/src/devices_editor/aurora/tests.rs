@@ -329,7 +329,7 @@ fn stale_revision_and_selected_track_cannot_receive_import_results() {
     let other = session.track_id(1).unwrap();
     let mut devices = DeviceEditor::default();
     let ctx = editor::test_context();
-    let open = open(&ctx, &mut devices, &session, track, 360.0);
+    let open = open(&ctx, &mut devices, &session, track, 280.0);
     let plots = plot_rects(&open);
     assert_eq!(plots.len(), 2);
     assert_eq!(plots[0].left(), plots[1].left());
@@ -341,7 +341,7 @@ fn stale_revision_and_selected_track_cannot_receive_import_results() {
             &mut devices,
             &session,
             track,
-            360.0,
+            280.0,
             vec![Event::PointerMoved(point)],
             drop_file(&file),
         );
@@ -352,7 +352,7 @@ fn stale_revision_and_selected_track_cannot_receive_import_results() {
         );
         if switch_track {
             assert!(
-                frame(&ctx, &mut devices, &session, other, 360.0, vec![], vec![])
+                frame(&ctx, &mut devices, &session, other, 280.0, vec![], vec![])
                     .1
                     .is_empty()
             );
@@ -368,7 +368,7 @@ fn stale_revision_and_selected_track_cannot_receive_import_results() {
                 .unwrap();
         }
         assert!(
-            frame(&ctx, &mut devices, &session, track, 360.0, vec![], vec![])
+            frame(&ctx, &mut devices, &session, track, 280.0, vec![], vec![])
                 .1
                 .is_empty()
         );

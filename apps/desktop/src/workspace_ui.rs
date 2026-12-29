@@ -602,6 +602,11 @@ impl Desktop {
             self.browser.find_audio_effect();
             ctx.request_repaint();
         }
+        if self.device_editor.take_find_instrument() {
+            self.browser_visible = true;
+            self.browser.find_instrument();
+            ctx.request_repaint();
+        }
         if let Some(focus) = self.device_editor.take_hosted_focus()
             && let Some(workspace) = &mut self.workspace
             && workspace
@@ -1808,10 +1813,15 @@ impl Desktop {
                     workspace.session.document().manifest()["tracks"][row]["instrument"]["kind"]
                         == 4
                 });
+        let devices_owner = if workspace.arrangement.master_selected {
+            Some(ndms_session::TrackId::MASTER)
+        } else {
+            devices_track
+        };
         let devices_xl = tab == Tab::Devices
             && self
                 .device_editor
-                .has_docked_xl(&workspace.session, devices_track);
+                .has_docked_xl(&workspace.session, devices_owner);
         let area = ctx.available_rect();
         let edge = dock::Edge::Clip(tab);
         let mixer_space = if mixer_docked {
@@ -1998,22 +2008,13 @@ impl Desktop {
                 if next == Tab::Devices {
                     let mut commands = Vec::new();
                     ui.add_enabled_ui(!blocked, |ui| {
-                        if workspace.arrangement.master_selected {
-                            self.device_editor.show_master_chain(
-                                ui,
-                                &workspace.session,
-                                language,
-                                &mut commands,
-                            );
-                        } else {
-                            self.device_editor.show_dock(
-                                ui,
-                                &workspace.session,
-                                devices_track,
-                                language,
-                                &mut commands,
-                            );
-                        }
+                        self.device_editor.show_dock(
+                            ui,
+                            &workspace.session,
+                            devices_owner,
+                            language,
+                            &mut commands,
+                        );
                     });
                     if !commands.is_empty() {
                         actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
