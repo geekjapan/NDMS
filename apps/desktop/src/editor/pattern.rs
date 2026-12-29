@@ -92,6 +92,7 @@ pub(super) struct Pattern {
     pitch: Option<u8>,
     page_beat: Option<f64>,
     stroke: Option<Stroke>,
+    wheel: Option<Wheel>,
     held_row: Option<RowTarget>,
     row_menu: Option<RowMenu>,
     pub(super) audition: Option<(usize, u8)>,
@@ -147,6 +148,13 @@ enum Gesture {
     Brush,
 }
 
+struct Wheel {
+    start: Stamp,
+    expected: Stamp,
+    until: f64,
+    tip: (Pos2, f64),
+}
+
 struct Stroke {
     stamp: Stamp,
     row: (u8, Resolution, f64, f64, f32),
@@ -195,17 +203,20 @@ impl Stroke {
                     .take(first.max(last) + 1)
                     .skip(first.min(last))
                 {
-                    let x = point.x.clamp(rect.left(), rect.right());
-                    let delta = point.x - self.last.x;
-                    let y = if delta == 0.0 {
-                        point.y
+                    // PatternLane samples every two pixels and keeps the first sample in a step.
+                    let delta = point - self.last;
+                    let n = (delta.x.abs().max(delta.y.abs()) / 2.).ceil().max(1.);
+                    let sample = if step == first {
+                        0.
+                    } else if delta.x > 0. {
+                        ((rect.left() - self.last.x) * n / delta.x).ceil()
                     } else {
-                        let fraction = ((x - self.last.x) / delta).clamp(0.0, 1.0);
-                        egui::lerp(self.last.y..=point.y, fraction)
+                        ((rect.right() - self.last.x) * n / delta.x).floor() + 1.
                     };
+                    let at = self.last + delta * (sample / n).clamp(0., 1.);
                     self.values
                         .entry(step)
-                        .or_insert_with(|| velocity_at(rect, pos2(x, y)));
+                        .or_insert_with(|| velocity_at(rect, at));
                 }
             }
             Gesture::Accent => unreachable!("accents are committed on release"),
@@ -221,6 +232,7 @@ fn velocity_at(rect: Rect, point: Pos2) -> f64 {
 impl Pattern {
     pub(super) fn cancel(&mut self) {
         self.stroke = None;
+        self.wheel = None;
         self.held_row = None;
         self.row_menu = None;
         self.audition = None;
@@ -313,6 +325,16 @@ impl Pattern {
             )
         });
         let stamp = target.session.stamp();
+        let now = ui.input(|i| i.time);
+        if cancelled
+            || press.is_some()
+            || self
+                .wheel
+                .as_ref()
+                .is_some_and(|w| w.expected != stamp || now >= w.until)
+        {
+            self.wheel = None;
+        }
         let viewport = ui.ctx().viewport_id();
         if self.stroke.as_ref().is_some_and(|stroke| {
             stroke.stamp != stamp
@@ -678,6 +700,8 @@ impl Pattern {
                                     &response,
                                     |velocity| create(start, velocity),
                                     cancelled || self.stroke.is_some(),
+                                    &mut self.wheel,
+                                    stamp,
                                     out,
                                 );
                             }
@@ -714,6 +738,11 @@ impl Pattern {
         if let Some(left) = grid_left {
             pattern_ruler(ui, ruler, left, first..end, beat_width, meter, cursor);
         }
+        if let Some(wheel) = &self.wheel {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wheel.until - now));
+            velocity_tip(ui, wheel.tip);
+        }
         if self.held_row.is_some_and(|row| row.viewport == viewport) && self.audition.is_none() {
             self.held_row = None;
         }
@@ -740,6 +769,21 @@ impl Pattern {
             egui::Popup::close_id(ctx, menu.popup);
         }
     }
+}
+
+fn velocity_tip(ui: &Ui, (at, velocity): (Pos2, f64)) {
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id()));
+    let label = Rect::from_center_size(at - vec2(0., 18.), vec2(85., 18.));
+    painter.rect_filled(label, 3., crate::theme::WELL);
+    painter.text(
+        label.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("Velocity {:.0}", (velocity * 127.).round_ties_even()),
+        crate::theme::numeric(11.),
+        crate::theme::INK,
+    );
 }
 
 fn pattern_ruler(
@@ -1001,6 +1045,8 @@ impl Cell {
         response: &egui::Response,
         create: impl Fn(f64) -> Command,
         stroke_active: bool,
+        wheel: &mut Option<Wheel>,
+        stamp: Stamp,
         out: &mut Vec<Command>,
     ) {
         if !self.notes.is_empty() {
@@ -1017,21 +1063,44 @@ impl Cell {
             return;
         }
         if response.hovered() && self.on_grid {
-            let delta = ui.input(|input| {
-                if input.modifiers.command || input.modifiers.ctrl {
-                    input.raw_scroll_delta.y
-                } else {
-                    0.0
+            let mut velocity = self.loudest;
+            let mut nudged = false;
+            ui.input_mut(|input| {
+                for event in &input.events {
+                    if let egui::Event::MouseWheel {
+                        delta, modifiers, ..
+                    } = event
+                        && (modifiers.command || modifiers.ctrl)
+                        && delta.y != 0.
+                    {
+                        velocity = (velocity + f64::from(delta.y.signum()) * 4. / 127.)
+                            .clamp(MIN_VELOCITY, 1.);
+                        nudged = true;
+                    }
+                }
+                if nudged {
+                    input.smooth_scroll_delta = egui::Vec2::ZERO;
+                    input.raw_scroll_delta = egui::Vec2::ZERO;
                 }
             });
-            if delta != 0.0 {
-                ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
-                self.write(
-                    Gesture::Velocity,
-                    self.loudest + delta.signum() as f64 * 4.0 / 127.0,
-                    &create,
-                    out,
-                );
+            if nudged {
+                let start = wheel.as_ref().map_or(stamp, |wheel| wheel.start);
+                out.push(Command::WheelNoteVelocity {
+                    start,
+                    values: self.notes.iter().map(|&note| (note, velocity)).collect(),
+                });
+                *wheel = Some(Wheel {
+                    start,
+                    expected: Stamp {
+                        revision: stamp.revision + 1,
+                        ..stamp
+                    },
+                    until: ui.input(|i| i.time) + 0.4,
+                    tip: (
+                        response.hover_pos().unwrap_or(response.rect.center()),
+                        velocity,
+                    ),
+                });
             }
         }
         if response.clicked() {
