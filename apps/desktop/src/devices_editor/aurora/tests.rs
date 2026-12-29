@@ -319,23 +319,35 @@ fn oscillator_drop_targets_each_split_plot_and_survives_undo_and_project_reload(
     }
 }
 
+/// AuroraInstrumentCard.cs:501-523 installs the table whenever the instrument is still there.
 #[test]
-fn stale_revision_and_selected_track_cannot_receive_import_results() {
+fn an_import_outlasts_edits_and_a_visit_to_another_track_but_not_its_instrument() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("stale.wav");
+    let file = dir.path().join("late.wav");
     wave(&file, 64);
     let mut session = session();
     let track = session.track_id(0).unwrap();
     let other = session.track_id(1).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
     let mut devices = DeviceEditor::default();
     let ctx = editor::test_context();
-    let open = open(&ctx, &mut devices, &session, track, 360.0);
-    let plots = plot_rects(&open);
-    assert_eq!(plots.len(), 2);
-    assert_eq!(plots[0].left(), plots[1].left());
-    assert!(plots[0].bottom() < plots[1].top());
-    let point = plots[0].center();
-    for switch_track in [false, true] {
+    let mut card = open(&ctx, &mut devices, &session, track, 360.0);
+    let parameter = |value| Command::SetDeviceParameter {
+        device,
+        index: 0,
+        value,
+    };
+    for (shown, edit) in [
+        (track, parameter(0.25)),
+        (other, parameter(0.5)),
+        (track, Command::ReplaceBuiltinInstrument { track, kind: 0 }),
+    ] {
+        let removed = !matches!(edit, Command::SetDeviceParameter { .. });
+        let plots = plot_rects(&card);
+        assert_eq!(plots.len(), 2);
+        assert_eq!(plots[0].left(), plots[1].left());
+        assert!(plots[0].bottom() < plots[1].top());
+        let point = plots[0].center();
         let (_, commands) = frame(
             &ctx,
             &mut devices,
@@ -347,34 +359,111 @@ fn stale_revision_and_selected_track_cannot_receive_import_results() {
         );
         assert!(commands.is_empty());
         assert!(
-            devices.aurora.jobs[0].is_some(),
+            devices.aurora.importing(device, 0),
             "drop did not start an import"
         );
-        if switch_track {
-            assert!(
-                frame(&ctx, &mut devices, &session, other, 360.0, vec![], vec![])
-                    .1
-                    .is_empty()
-            );
-        } else {
-            session
-                .apply(
-                    session.stamp(),
-                    &[Command::RenameTrack {
-                        track,
-                        name: "Revised".into(),
-                    }],
-                )
-                .unwrap();
+        session.apply(session.stamp(), &[edit]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !devices.aurora.jobs.is_empty() {
+            let (_, commands) = frame(&ctx, &mut devices, &session, shown, 360.0, vec![], vec![]);
+            assert!(Instant::now() < deadline, "the import never ended");
+            if !commands.is_empty() {
+                assert!(!removed);
+                session.apply(session.stamp(), &commands).unwrap();
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            frame(&ctx, &mut devices, &session, track, 360.0, vec![], vec![])
-                .1
-                .is_empty()
-        );
-        assert!(devices.aurora.jobs.iter().all(Option::is_none));
-        assert!(preview(&session).iter().all(|table| table.frames == 0));
+        if removed {
+            continue;
+        }
+        let [first, second] = preview(&session);
+        assert_eq!((first.name.as_str(), second.frames), ("late.wav", 0));
+        // Undo takes back the table alone, and then the edit made while it was read.
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(preview(&session)[0].frames, 0);
+        session.redo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        for _ in 0..2 {
+            card = frame(&ctx, &mut devices, &session, track, 360.0, vec![], vec![]).0;
+        }
+        if plot_rects(&card).is_empty() {
+            card = open(&ctx, &mut devices, &session, track, 360.0);
+        }
     }
+}
+
+/// AuroraInstrumentCard.cs:499 and 541-549: each oscillator has its own import, and a drop of
+/// several files reads the first that fits.
+#[test]
+fn both_oscillators_import_at_once_and_a_drop_of_several_files_reads_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    for name in ["one.wav", "two.wav", "three.wav"] {
+        wave(&path(name), 64);
+    }
+    std::fs::write(path("notes.txt"), "not audio").unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut devices = DeviceEditor::default();
+    let ctx = editor::test_context();
+    let card = open(&ctx, &mut devices, &session, track, 940.0);
+    let plots = plot_rects(&card);
+    let drops = [
+        (0, &["notes.txt", "one.wav", "three.wav"][..]),
+        (1, &["two.wav"]),
+    ];
+    for (osc, names) in drops {
+        let files = names.iter().flat_map(|name| drop_file(&path(name)));
+        let events = vec![Event::PointerMoved(plots[osc].center())];
+        let files = files.collect();
+        // A job that is done already may be handed over here.
+        let (_, edits) = frame(&ctx, &mut devices, &session, track, 940.0, events, files);
+        if !edits.is_empty() {
+            session.apply(session.stamp(), &edits).unwrap();
+        }
+        assert_eq!(devices.aurora.errors, [None, None]);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !devices.aurora.jobs.is_empty() {
+        let (_, edits) = frame(&ctx, &mut devices, &session, track, 940.0, vec![], vec![]);
+        assert!(edits.len() < 2, "one undo step for each table");
+        if !edits.is_empty() {
+            session.apply(session.stamp(), &edits).unwrap();
+        }
+        assert!(Instant::now() < deadline, "the imports never ended");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(devices.aurora.errors, [None, None]);
+    let names = |session: &ProjectSession| preview(session).map(|table| table.name);
+    assert_eq!(names(&session), ["one.wav", "two.wav"]);
+    session.undo(session.stamp()).unwrap();
+    let left = names(&session).into_iter().filter(|name| !name.is_empty());
+    assert_eq!(left.count(), 1);
+    session.undo(session.stamp()).unwrap();
+    assert!(preview(&session).iter().all(|table| table.frames == 0));
+
+    // While one is being read, another file for the same oscillator is left alone.
+    let (sender, result) = mpsc::channel();
+    devices.aurora.jobs.push(Import {
+        generation: session.stamp().generation,
+        device,
+        osc: 0,
+        result,
+    });
+    for osc in [0, 1] {
+        assert_eq!(devices.aurora.importing(device, osc), osc == 0);
+    }
+    let events = vec![Event::PointerMoved(plots[0].center())];
+    let files = drop_file(&path("three.wav"));
+    let (_, edits) = frame(&ctx, &mut devices, &session, track, 940.0, events, files);
+    assert!(edits.is_empty());
+    assert_eq!(devices.aurora.jobs.len(), 1);
+    sender.send(Err("Synthetic failure".into())).unwrap();
+    frame(&ctx, &mut devices, &session, track, 940.0, vec![], vec![]);
+    assert!(devices.aurora.jobs.is_empty());
+    let error = devices.aurora.errors[0].as_deref();
+    assert_eq!(error, Some("Synthetic failure"));
 }
 
 #[test]

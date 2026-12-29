@@ -1059,6 +1059,19 @@ impl DeviceEditor {
     ) {
         self.aurora
             .retain(session.stamp(), selected_track, self.selected);
+        if ui.is_enabled() {
+            let available = |device| {
+                session
+                    .song_midi_device(device)
+                    .is_some_and(|(_, stage, kind)| {
+                        stage == DeviceKind::Instrument && kind == aurora::KIND
+                    })
+            };
+            self.aurora.finish_imports(available, commands);
+            if !commands.is_empty() {
+                ui.ctx().request_repaint();
+            }
+        }
         let Some((track, index)) =
             selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
         else {
