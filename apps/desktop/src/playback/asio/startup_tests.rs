@@ -20,6 +20,13 @@ pub(in crate::playback) mod host {
         pub(super) problem: Option<OutputProblem>,
         /// The driver opened but has not asked for audio.
         pub(super) not_run: bool,
+        pub(in crate::playback) devices: Vec<AudioDeviceInfo>,
+        pub(in crate::playback) exclusive_failure: Option<fn() -> IoError>,
+        /// Requested settings of every exclusive and shared attempt.
+        pub(in crate::playback) exclusive_opened: Vec<OutputSettings>,
+        pub(in crate::playback) shared_opened: Vec<OutputSettings>,
+        /// How many of the next shared attempts fail.
+        pub(in crate::playback) shared_failures: usize,
     }
 
     thread_local! {
@@ -62,6 +69,43 @@ pub(in crate::playback) mod host {
                 .push((driver.into(), input_pair, settings.clone()));
             match script.start_failure {
                 Some(detail) => Err(start_error(detail)),
+                None => Ok(Output::negotiate_silent()),
+            }
+        })
+    }
+
+    pub(in crate::playback) fn devices() -> Result<Vec<AudioDeviceInfo>, IoError> {
+        Ok(script(|script| script.devices.clone()))
+    }
+
+    pub(in crate::playback) fn exclusive(
+        settings: &OutputSettings,
+    ) -> Result<OutputNegotiation, IoError> {
+        script(|script| {
+            script.exclusive_opened.push(settings.clone());
+            script
+                .exclusive_failure
+                .map_or_else(|| Ok(Output::negotiate_silent()), |error| Err(error()))
+        })
+    }
+
+    pub(in crate::playback) fn set_exclusive_pairs(
+        _: &mut OutputNegotiation,
+        _: OutputPairs,
+    ) -> Result<(), IoError> {
+        Ok(())
+    }
+
+    pub(in crate::playback) fn shared(
+        settings: &OutputSettings,
+    ) -> Result<OutputNegotiation, IoError> {
+        script(|script| {
+            script.shared_opened.push(settings.clone());
+            match script.shared_failures.checked_sub(1) {
+                Some(left) => {
+                    script.shared_failures = left;
+                    Err(IoError::NoDefaultOutput)
+                }
                 None => Ok(Output::negotiate_silent()),
             }
         })
@@ -125,14 +169,14 @@ fn selection() -> Selection {
 }
 
 /// One user's profile across several launches.
-struct Launches {
-    ctx: Context,
+pub(in crate::playback) struct Launches {
+    pub(in crate::playback) ctx: Context,
     root: tempfile::TempDir,
     storage: Profile,
 }
 
 impl Launches {
-    fn new() -> Self {
+    pub(in crate::playback) fn new() -> Self {
         script(|script| {
             *script = host::Script {
                 installed: vec![synthetic()],
@@ -156,7 +200,7 @@ impl Launches {
         launches
     }
 
-    fn start(&self) -> Desktop {
+    pub(in crate::playback) fn start(&self) -> Desktop {
         self.start_with(Preferences::default())
     }
 
@@ -196,7 +240,7 @@ impl Launches {
     }
 
     /// Run frames until no output is opening and the current one has produced audio.
-    fn settle(&self, app: &mut Desktop) {
+    pub(in crate::playback) fn settle(&self, app: &mut Desktop) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             app.tick(&self.ctx);
@@ -208,7 +252,7 @@ impl Launches {
         }
     }
 
-    fn close(&mut self, mut app: Desktop) {
+    pub(in crate::playback) fn close(&mut self, mut app: Desktop) {
         eframe::App::save(&mut app, &mut self.storage);
     }
 
@@ -225,13 +269,13 @@ fn route(app: &Desktop) -> Option<&str> {
     app.playback.route.settings.device_id.as_deref()
 }
 
-fn notice(app: &Desktop) -> &str {
+pub(in crate::playback) fn notice(app: &Desktop) -> &str {
     app.notice
         .as_ref()
         .map_or("", |notice| notice.message.as_str())
 }
 
-fn play(app: &mut Desktop, ctx: &Context) -> Result<(), String> {
+pub(in crate::playback) fn play(app: &mut Desktop, ctx: &Context) -> Result<(), String> {
     let session = &app.workspace.as_ref().unwrap().session;
     let tempo = session.playback_tempo().unwrap();
     app.playback.play(ctx, session, &tempo, 0.0)

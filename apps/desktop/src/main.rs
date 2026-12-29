@@ -1050,7 +1050,7 @@ impl Desktop {
         self.studio.load_routing_layout(&workspace.session);
         self.workspace = Some(workspace);
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-        self.playback.schedule_asio_resume(ctx);
+        self.playback.schedule_output_resume(ctx);
         self.inspector = Inspector::Selection;
         self.dirty_since = None;
         self.autosave_at = None;
@@ -5213,7 +5213,7 @@ impl Desktop {
             self.finish_transport_automation(ctx);
         }
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-        if let Some(fallback) = self.playback.take_asio_notice() {
+        if let Some(fallback) = self.playback.take_output_notice() {
             // At startup this follows a notice about plug-ins or recovery. Keep both.
             let message = match self.notice.take() {
                 Some(earlier) => format!("{} {fallback}", earlier.message),

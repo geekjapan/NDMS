@@ -353,15 +353,28 @@ impl Playback {
         )
     }
 
-    /// Reopen the driver for the project that replaced the last one.
-    pub(crate) fn schedule_asio_resume(&mut self, ctx: &Context) {
-        self.asio_resume = asio_id(&self.route.settings).is_some();
-        if self.asio_resume {
+    /// Reopen a saved driver or exclusive device for the project that replaced the last one.
+    pub(crate) fn schedule_output_resume(&mut self, ctx: &Context) {
+        self.output_resume = asio_id(&self.route.settings).is_some()
+            || self.route.mode.is_exclusive() && self.preferred.exclusive;
+        if self.output_resume {
             ctx.request_repaint();
         }
     }
 
-    pub(super) fn poll_asio_start(
+    fn resume_saved_output(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+    ) -> Result<(), String> {
+        if self.route.mode.is_exclusive() {
+            self.resume_wasapi_exclusive(ctx, session, None)
+        } else {
+            self.resume_asio(ctx, session, None)
+        }
+    }
+
+    pub(super) fn poll_output_start(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
@@ -373,10 +386,10 @@ impl Playback {
         {
             self.setup_failed(error);
         }
-        if std::mem::take(&mut self.asio_resume)
+        if std::mem::take(&mut self.output_resume)
             && self.output.is_none()
             && !self.connecting_output()
-            && let Err(error) = self.resume_asio(ctx, session, None)
+            && let Err(error) = self.resume_saved_output(ctx, session)
         {
             self.setup_failed(error);
         }
@@ -435,10 +448,13 @@ impl Playback {
         })
     }
 
-    /// Tell the main window once why the chosen driver is not in use.
-    pub(crate) fn take_asio_notice(&mut self) -> Option<String> {
+    /// Tell the main window once why the chosen driver or exclusive device is not in use.
+    pub(crate) fn take_output_notice(&mut self) -> Option<String> {
         if self.preparing {
             return None;
+        }
+        if let Some(notice) = self.exclusive_notice.take() {
+            return Some(notice).filter(|_| self.output.is_some());
         }
         let status = self.fallback_status()?;
         let fallback = self.asio_fallback.as_mut()?;

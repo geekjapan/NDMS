@@ -17,6 +17,8 @@ pub(super) struct Preference {
     pub(super) sample_rate: Option<u32>,
     pub(super) buffer_frames: Option<u32>,
     pub(super) exclusive: bool,
+    /// The device that opened in exclusive mode, also when the request is the system default.
+    pub(super) exclusive_device: Option<String>,
     pub(super) asio: Option<Driver>,
 }
 
@@ -59,6 +61,7 @@ impl Preference {
             sample_rate: route.settings.sample_rate,
             buffer_frames: route.settings.buffer_frames,
             exclusive: route.mode.is_exclusive(),
+            exclusive_device: None,
             asio: None,
         }
     }
@@ -449,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn f2056_device_request_survives_fallback_and_play_reopens_only_asio() {
+    fn f2056_device_request_survives_fallback_and_play_reopens_it() {
         let mut store = Memory::default();
         let request = OutputRoute {
             settings: OutputSettings {
@@ -476,12 +479,16 @@ mod tests {
         assert!(reopened.output.is_none() && reopened.mapped_output.is_none());
         let session = ProjectSession::new(ProjectDocument::new());
         let tempo = session.playback_tempo().unwrap();
-        assert!(
-            reopened
-                .play(&Context::default(), &session, &tempo, 0.0)
-                .unwrap_err()
-                .contains("exclusive")
-        );
+        // This test once expected Play to refuse until the user connects again. Nota opens its
+        // saved request itself (AudioSessionManager.cpp lines 66 to 111, MiniaudioDriver.cpp
+        // lines 100 to 107), so Play now opens the exclusive device and, below, the driver.
+        script(|script| *script = Default::default());
+        reopened
+            .play(&Context::default(), &session, &tempo, 0.0)
+            .unwrap();
+        script(|script| assert_eq!(script.exclusive_opened, [request.settings]));
+        assert!(reopened.connecting_output() && reopened.mapped_output.is_none());
+        reopened.disconnect_output();
 
         original.preferred.asio = Some(Driver {
             id: "mock".into(),
@@ -511,8 +518,6 @@ mod tests {
         assert_eq!(reopened.route.settings.sample_rate, Some(88_200));
         assert!(reopened.output.is_none() && reopened.mapped_output.is_none());
 
-        // This test once expected Play to ask for a manual connection. Nota opens its saved
-        // ASIO driver itself (AudioSessionManager.cpp lines 66 to 111), so Play now does too.
         script(|script| {
             *script = Default::default();
             script.installed = vec![ndms_io::AsioDriver {

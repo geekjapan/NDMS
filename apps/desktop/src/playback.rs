@@ -899,7 +899,10 @@ pub struct Playback {
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_resets: asio::Resets,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-    asio_resume: bool,
+    output_resume: bool,
+    /// Why the exclusive device is not in use, until the main window shows it.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    exclusive_notice: Option<String>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_fallback: Option<asio::Fallback>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -1937,8 +1940,9 @@ impl Playback {
             self.asio_fallback = None;
             self.asio_recovery = None;
         }
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         {
+            self.exclusive_notice = None;
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
                 self.release_output_to_reopen();
@@ -2289,6 +2293,13 @@ impl Playback {
         if selected || mapped_output.is_some() {
             self.mapped_output = mapped_output;
         }
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        if route.mode.is_exclusive() {
+            self.preferred.exclusive_device = self
+                .output
+                .as_ref()
+                .map(|output| output.config().device_id.clone());
+        }
         self.route = route;
         self.restore_click_output();
         self.graph_target = Some(stamp);
@@ -2380,8 +2391,9 @@ impl Playback {
             .as_ref()
             .is_none_or(|output| output.status().needs_reconnect);
         let exclusive = self.route.mode.is_exclusive();
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if needs_reconnect && exclusive {
-            return Err("Reconnect WASAPI exclusive output in Audio and MIDI devices.".into());
+            return self.resume_wasapi_exclusive(ctx, session, Some(self.beat));
         }
         if !needs_reconnect
             && self.external_midi.graph_dirty
@@ -3367,7 +3379,7 @@ impl Playback {
                             self.playing = false;
                             self.peak = [0.0; 2];
                         }
-                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
                             if let Err(error) =
                                 self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
@@ -3443,7 +3455,7 @@ impl Playback {
             self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         }
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-        self.poll_asio_start(ctx, session, recording.transport);
+        self.poll_output_start(ctx, session, recording.transport);
         if self.hosted_install.is_none()
             && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
         {

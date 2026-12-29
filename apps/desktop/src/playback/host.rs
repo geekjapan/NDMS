@@ -35,6 +35,25 @@ pub(super) fn open(
     Ok(negotiation)
 }
 
+pub(super) fn devices() -> Result<Vec<AudioDeviceInfo>, IoError> {
+    ndms_io::enumerate_audio()
+}
+
+pub(super) fn exclusive(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+    Output::negotiate_wasapi_exclusive(settings)
+}
+
+pub(super) fn set_exclusive_pairs(
+    negotiation: &mut OutputNegotiation,
+    pairs: OutputPairs,
+) -> Result<(), IoError> {
+    negotiation.set_wasapi_output_pairs(pairs.main, pairs.cue)
+}
+
+pub(super) fn shared(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+    Output::negotiate(settings)
+}
+
 /// Open the system default output with its own saved pairs.
 pub(super) fn default_output(
     playback: &Playback,
