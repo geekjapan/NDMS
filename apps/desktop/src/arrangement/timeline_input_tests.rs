@@ -999,5 +999,88 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
     assert_eq!(ui.workspace().session.document().manifest(), &after);
 }
 
+#[test]
+fn f1933_clip_menu_header_has_the_track_colour_first_and_the_kind_at_the_right() {
+    use crate::theme::{DANGER, color, track_color};
+    use egui::Shape;
+    fn texts<'a>(menu: &'a FullOutput, label: &str) -> Vec<&'a egui::epaint::TextShape> {
+        menu.shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+    let mut ui = Harness::new(28.0);
+    ui.ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let initial = ui.frame(vec![]);
+    let at = bounds(control(&initial, "Phrase").1).center();
+    let open = |ui: &mut Harness| {
+        let secondary = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        ui.frame(vec![Event::PointerMoved(at), secondary(true)]);
+        ui.frame(vec![secondary(false)]);
+        ui.frame(vec![])
+    };
+    let menu = open(&mut ui);
+    let kind = *texts(&menu, "MIDI clip").last().expect("clip kind");
+    let name = *texts(&menu, "Phrase").last().unwrap();
+    assert!((name.pos.y - kind.pos.y).abs() < 6.0);
+    let right = |text: &egui::epaint::TextShape| text.pos.x + text.galley.size().x;
+    let copy = control(&menu, "Copy clip").1;
+    let key = *texts(&menu, copy.keyboard_shortcut().unwrap())
+        .last()
+        .unwrap();
+    assert!((right(kind) - right(key)).abs() < 12.0, "shared right edge");
+    let track = &ui.workspace().song.tracks[0];
+    let fill = track_color(track.color);
+    let row = name.pos.y + name.galley.size().y / 2.0;
+    assert!(menu.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Rect(chip) if chip.fill == fill && chip.rect.size() == vec2(8.0, 8.0)
+            && chip.rect.right() < name.pos.x && chip.rect.y_range().contains(row))));
+    let icon = |label: &str| {
+        let text = *texts(&menu, label).last().unwrap();
+        let row = text.pos.y..text.pos.y + text.galley.size().y;
+        menu.shapes.iter().any(|shape| {
+            let area = shape.shape.visual_bounding_rect();
+            !matches!(shape.shape, Shape::Text(_))
+                && (3.0..14.0).contains(&area.width())
+                && area.right() <= text.pos.x
+                && area.left() > text.pos.x - 24.0
+                && row.contains(&area.center().y)
+        })
+    };
+    for label in [
+        "Split here",
+        "Consolidate clips",
+        "Deactivate",
+        "Loop selection",
+        "Make unique",
+        "Copy to Session",
+        "Copy to scene",
+        "Copy clip",
+        "Delete clip",
+    ] {
+        assert!(icon(label), "no icon before {label}");
+    }
+    let delete = *texts(&menu, "Delete clip").last().unwrap();
+    assert_eq!(delete.galley.job.sections[0].format.color, color(DANGER));
+
+    click_control(&mut ui, &menu, "Deactivate");
+    let clip = |ui: &Harness| {
+        ui.workspace().session.document().manifest()["tracks"][0]["midiClips"][0].clone()
+    };
+    assert_eq!(clip(&ui)["active"], false);
+    ui.frame(vec![]);
+    let menu = open(&mut ui);
+    click_control(&mut ui, &menu, "Activate");
+    assert_ne!(clip(&ui)["active"], false);
+}
+
 #[path = "clip_edit_tests.rs"]
 mod clip_edit_tests;

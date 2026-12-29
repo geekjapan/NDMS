@@ -2,25 +2,51 @@
 // Object menu groups adapted from Nota MenuKit at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{self, Button, Key, Modifiers, Ui};
+use eframe::egui::{
+    self, Atom, AtomExt as _, AtomLayout, Button, Color32, Rect, RichText, Ui, Vec2,
+};
 
-use super::{DANGER, SUBTLE, color, digits, readable, strong};
+pub(crate) use super::glyph::Glyph;
+use super::{DANGER, SUBTLE, color, digits, glyph, readable, strong};
+use crate::settings::{Shortcut, default_key, shown_key};
 
-pub(crate) fn header(ui: &mut Ui, name: &str, badge: &str) {
+const ICON: f32 = 11.0;
+const CHIP: f32 = 8.0;
+
+/// The object a menu acts on: its colour, its name and, at the right edge, what it is.
+pub(crate) fn header(ui: &mut Ui, name: &str, chip: Option<Color32>, badge: &str) {
+    dense(ui);
+    let chip_id = egui::Id::new("menu-header-chip");
+    let mut row = AtomLayout::new(()).min_size(egui::vec2(0.0, 28.0));
+    if chip.is_some() {
+        row.push_right(Atom::custom(chip_id, Vec2::splat(CHIP)));
+    }
+    row.push_right(strong(name, 12.0).atom_shrink(true));
+    if !badge.is_empty() {
+        row.push_right(Atom::grow());
+        row.push_right(digits(badge, 11.0).color(color(SUBTLE)));
+    }
+    let row = row.wrap_mode(egui::TextWrapMode::Truncate).show(ui);
+    if let Some(rect) = row.rect(chip_id)
+        && let Some(chip) = chip
+    {
+        ui.painter().rect_filled(rect, 2.0, chip);
+    }
+    row.response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} · {badge}"))
+    });
+    row.response.on_hover_text(name);
+    ui.separator();
+}
+
+/// The row height and type of object menus, for one that has no header.
+pub(crate) fn dense(ui: &mut Ui) {
     ui.set_min_width(154.0);
     ui.spacing_mut().item_spacing.y = 2.0;
     ui.spacing_mut().interact_size.y = 24.0;
     ui.style_mut()
         .text_styles
         .insert(egui::TextStyle::Button, readable(11.0));
-    ui.horizontal(|ui| {
-        ui.set_min_height(28.0);
-        ui.add(egui::Label::new(strong(name, 12.0)).truncate());
-        if !badge.is_empty() {
-            ui.label(digits(badge, 11.0).color(color(SUBTLE)));
-        }
-    });
-    ui.separator();
 }
 
 #[derive(Clone, Copy)]
@@ -32,10 +58,21 @@ pub(crate) enum Clipboard {
     Duplicate,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Object {
     Device,
     Clip,
     Selection,
+}
+
+impl Object {
+    fn key(self, ctx: &egui::Context, id: Shortcut) -> String {
+        match self {
+            // The device chain reads the default keys only.
+            Self::Device => default_key(ctx, id),
+            Self::Clip | Self::Selection => shown_key(ctx, id),
+        }
+    }
 }
 
 pub(crate) fn clipboard(
@@ -46,69 +83,109 @@ pub(crate) fn clipboard(
     paste_linked: Option<bool>,
     duplicate: Option<bool>,
 ) -> Option<Clipboard> {
+    use Shortcut::{EditCopy, EditCut, EditDuplicate, EditPaste, EditPasteLinked};
     let (copy, cut, dup) = match object {
         Object::Device => ("Copy", "Cut", "Duplicate"),
         Object::Clip => ("Copy clip", "Cut clip", "Duplicate clip"),
         Object::Selection => ("Copy selection", "Cut selection", "Duplicate selection"),
     };
-    let duplicate_key = (!matches!(object, Object::Clip)).then_some(Key::D);
     let mut selected = None;
-    for (action, label, enabled, key) in [
-        (Clipboard::Copy, copy, Some(can_copy), Some(Key::C)),
-        (Clipboard::Cut, cut, Some(can_copy), Some(Key::X)),
-        (Clipboard::Paste, "Paste", Some(can_paste), Some(Key::V)),
-        (Clipboard::PasteLinked, "Paste linked", paste_linked, None),
-        (Clipboard::Duplicate, dup, duplicate, duplicate_key),
+    for (action, icon, label, enabled, key) in [
+        (Clipboard::Copy, Glyph::Copy, copy, Some(can_copy), EditCopy),
+        (Clipboard::Cut, Glyph::Cut, cut, Some(can_copy), EditCut),
+        (
+            Clipboard::Paste,
+            Glyph::Paste,
+            "Paste",
+            Some(can_paste),
+            EditPaste,
+        ),
+        (
+            Clipboard::PasteLinked,
+            Glyph::Paste,
+            "Paste linked",
+            paste_linked,
+            EditPasteLinked,
+        ),
+        (
+            Clipboard::Duplicate,
+            Glyph::Duplicate,
+            dup,
+            duplicate,
+            EditDuplicate,
+        ),
     ] {
-        let Some(enabled) = enabled else { continue };
-        if command(
-            ui,
-            label.into(),
-            enabled,
-            key.map(|key| (Modifiers::COMMAND, key)),
-        ) {
+        let key = object.key(ui.ctx(), key);
+        if let Some(enabled) = enabled
+            && item(ui, icon, label, enabled, &key)
+        {
             selected = Some(action);
         }
     }
     selected
 }
 
-pub(crate) fn delete(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+pub(crate) fn delete(ui: &mut Ui, object: Object, label: &str, enabled: bool) -> bool {
     ui.separator();
-    let key = if cfg!(target_os = "macos") {
-        Key::Backspace
-    } else {
-        Key::Delete
-    };
-    command(
-        ui,
-        egui::RichText::new(label).color(color(DANGER)),
-        enabled,
-        Some((Modifiers::NONE, key)),
-    )
+    let key = object.key(ui.ctx(), Shortcut::EditDelete);
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key)
 }
 
-fn command(
+/// A command with its icon. Give a `key` only where pressing it performs the same command.
+pub(crate) fn item(ui: &mut Ui, icon: Glyph, label: &str, enabled: bool, key: &str) -> bool {
+    row(ui, icon, label, None, enabled, key)
+}
+
+pub(crate) fn submenu<R>(
     ui: &mut Ui,
-    label: egui::RichText,
+    icon: Glyph,
+    label: &str,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::Response {
+    let button = ui.menu_button((slot(), label), contents).response;
+    let left = button.rect.left_center() + egui::vec2(ui.spacing().button_padding.x, 0.0);
+    let ink = ui.style().interact(&button).text_color();
+    glyph::paint(
+        ui.painter(),
+        Rect::from_center_size(left + egui::vec2(ICON / 2.0, 0.0), Vec2::splat(ICON)),
+        icon,
+        ink,
+    );
+    button
+}
+
+fn slot() -> Atom<'static> {
+    Atom::custom(egui::Id::new("menu-icon"), Vec2::splat(ICON))
+}
+
+fn row(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    ink: Option<Color32>,
     enabled: bool,
-    key: Option<(Modifiers, Key)>,
+    key: &str,
 ) -> bool {
-    let shortcut = key.map(|(mods, key)| {
-        ui.ctx()
-            .format_shortcut(&egui::KeyboardShortcut::new(mods, key))
-    });
-    let mut button = Button::new(label.clone());
-    if let Some(shortcut) = &shortcut {
-        button = button.shortcut_text(digits(shortcut, 10.0).color(color(super::MUTED)));
+    let mut text = RichText::new(label);
+    if let Some(ink) = ink {
+        text = text.color(ink);
     }
-    let row = ui.add_enabled(enabled, button);
-    row.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, row.enabled(), label.text())
+    let mut button = Button::new((slot(), text));
+    if !key.is_empty() {
+        button = button.shortcut_text(digits(key, 10.0).color(color(super::MUTED)));
+    }
+    let row = ui.add_enabled(enabled, |ui: &mut Ui| {
+        let row = button.atom_ui(ui);
+        if let Some(rect) = row.rect(egui::Id::new("menu-icon")) {
+            let ink = ink.unwrap_or_else(|| ui.style().interact(&row.response).text_color());
+            glyph::paint(ui.painter(), rect, icon, ink);
+        }
+        row.response
     });
-    if let Some(shortcut) = shortcut {
+    row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, row.enabled(), label));
+    if !key.is_empty() {
         ui.ctx()
-            .accesskit_node_builder(row.id, |node| node.set_keyboard_shortcut(shortcut));
+            .accesskit_node_builder(row.id, |node| node.set_keyboard_shortcut(key));
     }
     if row.clicked() {
         ui.close();

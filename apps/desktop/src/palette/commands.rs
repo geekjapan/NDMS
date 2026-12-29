@@ -238,19 +238,12 @@ impl Desktop {
                 return Err("Open Arrangement first.");
             }
             PopOutDetail | MidiLearn => Action::WindowCommand(id),
-            EditCopyAcross if self.view == View::Session => {
-                let (track, scene) = self
-                    .studio
-                    .selected_clip_slot(session)
-                    .ok_or("Select a Session clip first.")?;
-                Action::PanelCommands(
-                    stamp,
-                    vec![Command::SessionSlotToArrangement {
-                        track,
-                        scene,
-                        start_beat: self.playback.beat,
-                    }],
-                )
+            EditCut | EditCopy | EditPaste | EditDuplicate | EditDelete | EditCopyAcross
+                if self.view == View::Session =>
+            {
+                self.studio
+                    .selection_edit(session, id, self.playback.beat)?;
+                Action::SessionEdit(stamp, id)
             }
             EditCut | EditCopy | EditPaste | EditPasteLinked => {
                 use crate::arrangement::ClipClipboardAction;
@@ -492,6 +485,16 @@ impl Desktop {
                 Action::PanelCommands(stamp, commands)
             }
             StopAll => Action::Studio(StudioPlayback::StopAll),
+            InsertScene if self.view == View::Session => {
+                let scenes = crate::studio::scene_count(session);
+                let scene = match self.studio.session_selection(session) {
+                    Some(SessionSelection::Slot { scene, .. } | SessionSelection::Scene(scene)) => {
+                        (scene + 1).min(scenes)
+                    }
+                    None => scenes,
+                };
+                Action::PanelCommands(stamp, vec![Command::InsertSessionScene { scene }])
+            }
             LaunchScene | InsertScene | ToggleSlot | StopTrack => {
                 if self.view != View::Session {
                     return Err("Open the Session view first.");
@@ -499,14 +502,10 @@ impl Desktop {
                 let (scene, track) = match self.studio.session_selection(session) {
                     Some(SessionSelection::Slot { scene, track }) => (scene, Some(track)),
                     Some(SessionSelection::Scene(scene)) => (scene, None),
-                    None if id == InsertScene => (crate::studio::scene_count(session), None),
                     None => return Err("Select a scene or slot first."),
                 };
                 match id {
                     LaunchScene => Action::Studio(StudioPlayback::LaunchScene(scene)),
-                    InsertScene => {
-                        Action::PanelCommands(stamp, vec![Command::InsertSessionScene { scene }])
-                    }
                     ToggleSlot => Action::Studio(StudioPlayback::ToggleSlot {
                         track: track.ok_or("Select a slot first.")?,
                         scene,

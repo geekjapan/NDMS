@@ -10,6 +10,7 @@ use std::{
 mod appearance;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
+pub(crate) use clip_keys::{default_key, shown_key};
 mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
@@ -732,6 +733,46 @@ impl Language {
         }
         match english {
             "File" => "ファイル",
+            "Copy" => "コピー",
+            "Cut" => "カット",
+            "Paste" => "ペースト",
+            "Paste and replace" => "ペーストして置き換え",
+            "Launch" => "起動",
+            "Cancel launch" => "起動を取り消す",
+            "Stop scene" => "シーンを停止",
+            "Record here" => "ここに録音",
+            "Insert scene below" => "下にシーンを挿入",
+            "Capture playing clips below" => "再生中のクリップを下に取り込む",
+            "Copy scene to Arrangement" => "シーンをアレンジメントにコピー",
+            "Duplicate scene" => "シーンを複製",
+            "Delete scene" => "シーンを削除",
+            "Copy to Arrangement" => "アレンジメントにコピー",
+            "Bypass follow actions" => "フォローアクションを無効にする",
+            "Restore follow actions" => "フォローアクションを有効に戻す",
+            "New MIDI clip" => "MIDI クリップを作成",
+            "Add stop button" => "停止ボタンを追加",
+            "Remove stop button" => "停止ボタンを外す",
+            "Duplicate below" => "下に複製",
+            "Delete clip" => "クリップを削除",
+            "MIDI clip" => "MIDI クリップ",
+            "Audio clip" => "オーディオクリップ",
+            "{count} clips" => "{count} 個のクリップ",
+            "Activate" => "有効にする",
+            "Deactivate" => "無効にする",
+            "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
+            "Select a Session clip first." => "先にセッションのクリップを選んでください。",
+            "Copy a Session clip first." => "先にセッションのクリップをコピーしてください。",
+            "Paste onto another slot of the same kind of track." => {
+                "同じ種類のトラックにある別のスロットに貼り付けてください。"
+            }
+            "The slot below is taken." => "下のスロットは使用中です。",
+            "This scene has no clips." => "このシーンにはクリップがありません。",
+            "The Session has no room for another scene." => {
+                "セッションにはこれ以上シーンを追加できません。"
+            }
+            "A Session keeps at least one scene." => {
+                "セッションには少なくとも 1 つのシーンが必要です。"
+            }
             "Edit" => "編集",
             "Audio envelope" => "オーディオエンベロープ",
             "Select all envelope points" => "エンベロープの全点を選択",

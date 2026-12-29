@@ -422,6 +422,7 @@ enum Action {
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
     ClipEdit(ndms_session::Stamp, arrangement::ClipEdit),
+    SessionEdit(ndms_session::Stamp, settings::Shortcut),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
@@ -3158,6 +3159,7 @@ impl Desktop {
                     | Action::ClipClipboard(_)
                     | Action::PasteBounced(..)
                     | Action::ClipEdit(..)
+                    | Action::SessionEdit(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
@@ -3512,6 +3514,26 @@ impl Desktop {
                     }
                     Ok(commands) => self.dispatch(Action::Commands(commands), ctx),
                     Err(error) => self.status(error),
+                }
+            }
+            Action::SessionEdit(stamp, id) => {
+                let Some(session) = self
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| &workspace.session)
+                    .filter(|session| session.stamp() == stamp)
+                else {
+                    return;
+                };
+                match self.studio.edit_selection(session, id, self.playback.beat) {
+                    Ok(commands) if !commands.is_empty() => {
+                        self.dispatch(Action::PanelCommands(stamp, commands), ctx)
+                    }
+                    Ok(_) if id != settings::Shortcut::Rename => {
+                        self.status(self.settings.current.ui_language().text("Clip copied"))
+                    }
+                    Ok(_) => ctx.request_repaint(),
+                    Err(reason) => self.status(self.settings.current.ui_language().text(reason)),
                 }
             }
             Action::TrackEdit(stamp, edit, tracks) => {
@@ -5627,9 +5649,13 @@ impl Desktop {
             && !self.show_welcome
             && !popup_open
             && text_active.is_none()
-            && ctx.input_mut(|input| shortcuts.consume(input, EditCopyAcross))
+            && let Some(workspace) = &self.workspace
         {
-            Some(EditCopyAcross)
+            let keys = self.studio.edit_keys(ctx, &workspace.session);
+            if let Some(id) = ctx.input_mut(|input| shortcuts.cell_key(input, keys)) {
+                actions.push(Action::SessionEdit(workspace.session.stamp(), id));
+            }
+            None
         } else {
             None
         };
