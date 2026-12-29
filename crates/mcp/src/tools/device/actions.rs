@@ -9,9 +9,6 @@ mod level;
 
 use super::{DeviceRef, Value, builtin_kind, identity, json, state};
 
-const RESTART_DESCRIPTION: &str =
-    "Restart a Nota Arp's pattern from step 1 (like its Restart button).";
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
     Numbered(DeviceAction),
@@ -162,11 +159,35 @@ impl DeviceActionRequest {
         self,
         session: &mut ProjectSession,
         readback: DeviceActionReadback,
+        request: &crate::HostRequest,
     ) -> Result<Value, String> {
         let (target, node) = self.resolve(session)?;
         let (family, kind) = match target {
             DeviceActionTarget::Audio { kind, .. } => (DeviceKind::Audio, kind as i32),
-            DeviceActionTarget::RestartArp { .. } => (DeviceKind::Midi, 0),
+            DeviceActionTarget::RestartArp { .. } => {
+                let DeviceActionReadback::State { live } = readback else {
+                    return Err("Expected an Arp restart receipt".into());
+                };
+                let host = request
+                    .publications
+                    .lock()
+                    .expect("MCP catalog lock")
+                    .host
+                    .clone();
+                return super::resolve(self.device, session)?
+                    .observe_midi(session, host.midi_effects.as_ref())
+                    .state(
+                        false,
+                        crate::TransportView {
+                            playing: live,
+                            ..Default::default()
+                        },
+                        &[],
+                        None,
+                        session,
+                        &host,
+                    );
+            }
             DeviceActionTarget::MatchLevel { .. } => (DeviceKind::Audio, 18),
         };
         let mut description = identity(family, kind, node["name"].as_str());
@@ -297,7 +318,7 @@ impl crate::HostRequest {
         } else if let crate::HostAction::DeviceAction(action) = self.action() {
             outcome
                 .map_err(|error| error.message().to_owned())
-                .and_then(|readback| action.finish(session, readback))
+                .and_then(|readback| action.finish(session, readback, &self))
         } else {
             Err(crate::HostRequestError::Denied.message().into())
         };
@@ -326,7 +347,6 @@ fn integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
 
 pub(super) fn profile(identity: &mut Value, family: DeviceKind, kind: i32) -> Value {
     let (slug, name, description) = match (family, kind) {
-        (DeviceKind::Midi, 0) => ("nota-arp", "restart", RESTART_DESCRIPTION),
         (DeviceKind::Audio, 18) => ("nota-level", "match", level::MATCH_DESCRIPTION),
         _ => return Value::Null,
     };

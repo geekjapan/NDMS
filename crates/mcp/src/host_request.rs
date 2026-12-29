@@ -428,8 +428,19 @@ impl HostRequestError {
     }
 }
 
+type MidiEffectReader = dyn Fn(
+        &ndms_session::ProjectSession,
+        TrackId,
+        usize,
+    ) -> Option<ndms_midi_effects::MidiEffectObserver>
+    + Send
+    + Sync;
+
+pub(crate) type MidiEffectView = (Stamp, Arc<MidiEffectReader>);
+
 #[derive(Clone, Default)]
 pub(crate) struct HostPublications {
+    pub midi_effects: Option<MidiEffectView>,
     pub version: u64,
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,

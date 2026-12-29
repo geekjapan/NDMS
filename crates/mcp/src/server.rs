@@ -882,8 +882,24 @@ impl McpServer {
         {
             state.host.live_lease = Arc::default();
         }
+        state.host.midi_effects = None;
         state.diagnostics = view;
         Ok(())
+    }
+
+    /// Attach MIDI activity to this diagnostics publication. Publishing new diagnostics revokes it.
+    pub fn set_midi_effect_reader(
+        &mut self,
+        stamp: Stamp,
+        read: impl Fn(&ProjectSession, TrackId, usize) -> Option<ndms_midi_effects::MidiEffectObserver>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if state.diagnostics.is_some_and(|view| view.stamp == stamp) {
+            state.host.midi_effects = Some((stamp, Arc::new(read)));
+        }
     }
 
     /// Separately authorize control of monitoring previously approved record input.
@@ -1648,6 +1664,7 @@ impl Drop for McpServer {
             catalogs.meters = None;
             catalogs.audio_inputs = None;
             catalogs.diagnostics = None;
+            catalogs.host.midi_effects = None;
             catalogs.host.set_appearance_view(None);
         }
         *self.stamp.lock().expect("MCP stamp lock") = None;

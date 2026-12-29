@@ -21,6 +21,7 @@ mod eq3;
 mod eq8;
 mod eq_meters;
 mod keys;
+mod midi;
 mod raw;
 mod sampler;
 mod text;
@@ -137,6 +138,7 @@ fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Device
 }
 
 struct Resolved<'a> {
+    midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -225,6 +227,7 @@ fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>,
     }
     let kind = builtin_kind(node, address.chain).ok_or("Invalid built-in device kind")?;
     Ok(Resolved {
+        midi_observer: None,
         address,
         id,
         node,
@@ -233,6 +236,20 @@ fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>,
 }
 
 impl Resolved<'_> {
+    fn observe_midi(
+        mut self,
+        session: &ProjectSession,
+        view: Option<&crate::host_request::MidiEffectView>,
+    ) -> Self {
+        if midi::profile(&self).is_some()
+            && let Some((stamp, reader)) = view
+            && *stamp == session.stamp()
+        {
+            self.midi_observer = reader(session, self.address.track, self.address.index as usize);
+        }
+        self
+    }
+
     fn identity(&self) -> Value {
         let mut identity = identity(self.address.chain, self.kind, self.node["name"].as_str());
         if self.has_eq3_profile() {
@@ -246,6 +263,8 @@ impl Resolved<'_> {
             identity["name"] = json!(keys::SLUG);
             identity["profile"] = json!(keys::SLUG);
             identity["profileVersion"] = json!(1);
+        } else if let Some(profile) = midi::profile(self) {
+            profile.identify(&mut identity);
         }
         identity
     }
@@ -294,7 +313,7 @@ impl Resolved<'_> {
     fn state(
         &self,
         raw: bool,
-        live: bool,
+        transport: crate::TransportView,
         text_ids: &[i32],
         preview: Option<&ProjectDocument>,
         session: &ProjectSession,
@@ -308,11 +327,16 @@ impl Resolved<'_> {
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
-        let mut view = state(self.identity(), None, live);
+        let mut view = state(self.identity(), None, transport.playing);
+        if let Some(profile) = midi::profile(self) {
+            view["readouts"] = profile.readouts(self, session, transport)?;
+        }
         let observed = host
             .effect_readings
             .as_ref()
-            .filter(|readings| live && preview.is_none() && readings.stamp == session.stamp())
+            .filter(|readings| {
+                transport.playing && preview.is_none() && readings.stamp == session.stamp()
+            })
             .and_then(|readings| readings.effects.get(&self.id));
         if self.address.chain == DeviceKind::Audio {
             text::read(&mut view, self, document, session, text_ids, observed);
@@ -856,6 +880,8 @@ pub(super) fn query(
                     sampler::profile()
                 } else if keys::supports(&resolved) {
                     keys::profile()
+                } else if let Some(profile) = midi::profile(&resolved) {
+                    profile.describe()
                 } else {
                     actions::profile(&mut identity, resolved.address.chain, resolved.kind)
                 };
@@ -930,7 +956,8 @@ pub(super) fn query(
                     transport.playing,
                 ));
             }
-            resolved.state(raw, transport.playing, &text_ids, None, session, host)
+            let resolved = resolved.observe_midi(session, host.midi_effects.as_ref());
+            resolved.state(raw, transport, &text_ids, None, session, host)
         }
         _ => Err("Unsupported device query".into()),
     }
@@ -998,8 +1025,11 @@ pub(crate) fn edit_parameters(
     host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let target = resolve_arg(args, session)?;
-    if !eq8::supports(&target) && (!args["part"].is_null() || !args["partIndex"].is_null()) {
+    let target = resolve_arg(args, session)?.observe_midi(session, host.midi_effects.as_ref());
+    if !eq8::supports(&target)
+        && midi::profile(&target).is_none()
+        && (!args["part"].is_null() || !args["partIndex"].is_null())
+    {
         return Err("This device interface requires raw parameter edits".into());
     }
     let parameters = if let Some(address) = target.address.rack {
@@ -1015,7 +1045,9 @@ pub(crate) fn edit_parameters(
         .transpose()?
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
-    let commands = if eq8::supports(&target) {
+    let commands = if let Some(profile) = midi::profile(&target) {
+        profile.changes(&target, &parameters, args, transport)?
+    } else if eq8::supports(&target) {
         eq8::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
@@ -1071,14 +1103,21 @@ pub(crate) fn edit_parameters(
     } else {
         &chain[target.address.index as usize]
     };
-    let staged = Resolved { node, ..target };
+    // The active renderer predates this preview and cannot describe its notes.
+    let staged = Resolved {
+        node,
+        midi_observer: None,
+        ..target
+    };
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
+        && (midi::profile(&staged).is_none()
+            || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
         && (!keys::supports(&staged) || args["values"].is_null());
     let state = staged.state(
         raw,
-        transport.playing,
+        transport,
         &[],
         (!commands.is_empty()).then_some(document),
         session,

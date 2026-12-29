@@ -114,6 +114,10 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
                 let state = result(&reply);
                 assert_eq!(state["identity"]["family"], family);
                 assert_eq!(state["identity"]["kind"], kind);
+                if family == "midi" {
+                    assert_eq!(state["readouts"]["order"], "up");
+                    assert_eq!(state["identity"]["profile"], "nota-arp");
+                }
                 assert_eq!(state["live"], false);
                 assert_eq!(recent(&reply), current);
             }
