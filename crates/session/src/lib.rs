@@ -133,7 +133,8 @@ pub use session_scenes::{
     SessionTimeSignature,
 };
 pub use studio::{
-    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvRouteRef, CvRouteSource,
+    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvRouteRef,
+    CvRouteSource,
 };
 
 use std::collections::{HashMap, VecDeque};
