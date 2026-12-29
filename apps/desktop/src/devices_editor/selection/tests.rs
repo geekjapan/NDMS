@@ -7,8 +7,9 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde_json::json;
 
+use super::{chain_cards, group_selection};
 use crate::devices_editor::{
-    DeviceEditor,
+    Chain, DeviceEditor,
     tests::{find_text_position, test_context, text_position},
 };
 
@@ -432,6 +433,8 @@ fn dragging_selected_effects_keeps_their_order_and_groups_the_same_devices() {
         Modifiers::NONE,
     );
     session.apply_manual(session.stamp(), &commands).unwrap();
+    let (shapes, _) = ui.frame(&session, track, None);
+    text_position(&shapes, "Put 2 devices in an Audio Effect Rack.");
     let chain = &session.document().manifest()["tracks"][0]["devices"];
     assert_eq!(chain.as_array().unwrap().len(), 3);
     assert_eq!(chain[1]["builtinKind"], 5);
@@ -1581,5 +1584,75 @@ fn f1647_ungroup_reports_only_discarded_settings_and_restores_the_rack_on_undo()
             saved.manifest()["tracks"][1]["devices"],
             after["tracks"][1]["devices"]
         );
+    }
+}
+
+#[test]
+fn a_selection_that_cannot_be_grouped_says_why() {
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [
+                    {
+                        "type": 1,
+                        "midiEffects": [{"kind": 0}, {"kind": 1}, {"kind": 7}],
+                        "instrument": {"kind": 6},
+                        "devices": [{"builtinKind": 4}, {"builtinKind": 3}, {"builtinKind": 5}]
+                    },
+                    {"type": 1, "instrument": {"kind": 3}, "devices": [{"builtinKind": 4}]}
+                ]
+            }))
+            .unwrap(),
+    );
+    use DeviceKind::{Audio, Instrument, Midi};
+    const APART: &str = "Select devices next to each other.";
+    for (index, members, expected) in [
+        (0, vec![], Err("Select devices to put them in a rack.")),
+        (0, vec![(Audio, 0), (Audio, 2)], Err(APART)),
+        (0, vec![(Midi, 0), (Instrument, 0)], Err(APART)),
+        (0, vec![(Instrument, 0), (Audio, 1)], Err(APART)),
+        (
+            0,
+            vec![(Midi, 0), (Audio, 0)],
+            Err("Select the instrument too. MIDI and audio effects share only its rack."),
+        ),
+        (
+            0,
+            vec![(Audio, 1), (Audio, 2)],
+            Err("A rack cannot go inside another rack."),
+        ),
+        (
+            0,
+            vec![(Midi, 1), (Midi, 2)],
+            Err("A MIDI Effect Rack holds built-in MIDI effects only."),
+        ),
+        (
+            1,
+            vec![(Instrument, 0), (Audio, 0)],
+            Err("This instrument cannot go in a rack."),
+        ),
+        (0, vec![(Audio, 0), (Audio, 1)], Ok((0, 2))),
+    ] {
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+        let track = session.track_id(index).unwrap();
+        let chain = Chain {
+            session: &session,
+            track,
+            tracks,
+            node: &tracks[index],
+            len: 0,
+            language: crate::settings::Language::English,
+        };
+        let selected: Vec<_> = chain_cards(chain)
+            .into_iter()
+            .filter(|card| members.contains(&(card.stage, card.slot)))
+            .collect();
+        assert_eq!(selected.len(), members.len());
+        let group = group_selection(&selected, chain).map(|command| match command {
+            Command::GroupDeviceCards { effects, .. } => effects,
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(group, expected, "{members:?}");
     }
 }
