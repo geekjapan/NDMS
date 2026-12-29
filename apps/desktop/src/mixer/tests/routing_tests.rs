@@ -271,8 +271,8 @@ fn return_solo_follows_the_saved_main_output_through_export_undo_and_redo() {
     check_return_export(true);
 }
 
-/// Nota keeps a fader step as one value (EngineHistory.cpp:463) and undoes only that value
-/// (applyMix, 315-345). MixKind has no Mute or Solo, so a later Solo stays as it is.
+/// Nota keeps a fader step as one value (EngineHistory.cpp:464) and undoes only that value
+/// (applyMix, 283-343). MixKind has no Mute or Solo, so a later Solo stays as it is.
 #[test]
 fn f2418_undo_of_a_return_fader_leaves_a_later_solo_alone() {
     let document = ProjectDocument::new()

@@ -1255,7 +1255,7 @@ fn f2418_history_separates_mixer_steps_from_every_other_edit() {
             only_mixer,
             "undo {name}"
         );
-        assert!(!song.next_mixer_step(true).unwrap().is_some());
+        assert!(song.next_mixer_step(true).unwrap().is_none());
         let edited = song.document().manifest().clone();
         song.undo(song.stamp()).unwrap();
         assert_eq!(
@@ -1263,7 +1263,7 @@ fn f2418_history_separates_mixer_steps_from_every_other_edit() {
             only_mixer,
             "redo {name}"
         );
-        assert!(!song.next_mixer_step(false).unwrap().is_some());
+        assert!(song.next_mixer_step(false).unwrap().is_none());
         song.redo(song.stamp()).unwrap();
         assert_eq!(song.document().manifest(), &edited, "{name}");
     };
@@ -1298,7 +1298,7 @@ fn f2418_history_separates_mixer_steps_from_every_other_edit() {
     ];
     for (index, edit) in mixer.iter().enumerate() {
         let mut song = start();
-        assert!(!song.next_mixer_step(false).unwrap().is_some());
+        assert!(song.next_mixer_step(false).unwrap().is_none());
         let commands = edit(&song);
         song.apply(song.stamp(), &commands).unwrap();
         // Only the batch that mutes a track changes more than faders, a name or a color.
