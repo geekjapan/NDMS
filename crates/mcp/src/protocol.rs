@@ -670,16 +670,15 @@ impl Call {
                 &self.arguments,
                 session,
                 published.midi_routes.as_deref(),
+                &published.midi_dropped,
             ),
-            Access::MidiInputEdit
-            | Access::MidiRoleEdit
-            | Access::MidiRoleDelete
-            | Access::MidiOutputEdit
+            // Only a rebind moves several running tracks at once (MidiOutputRoles.cs:76-82).
+            Access::MidiOutputEdit
                 if transport.playing
-                    && !(tool.name == "rebind_midi_output_role"
-                        && self.arguments["preview"] == true) =>
+                    && tool.name == "rebind_midi_output_role"
+                    && self.arguments["preview"] != true =>
             {
-                Err("Stop playback before editing MIDI routing".into())
+                Err("Stop playback before rebinding a MIDI output role".into())
             }
             Access::MidiInputEdit
             | Access::MidiRoleEdit
@@ -1217,7 +1216,6 @@ mod tests {
         assert_eq!(no_input["selectedInputs"][1]["name"], "Twin");
         assert_eq!(no_input["selectedInputs"][1]["availability"], "over-limit");
         assert_eq!(no_input["selectedInputs"][1]["available"], false);
-        denied(call(&mut session, &catalogs, set, edit.clone(), true));
         for invalid in [
             json!({"trackId":track,"uid":"midi-input-7","inputs":edit["inputs"]}),
             json!({"trackId":track,"channel":4,"inputs":edit["inputs"]}),
@@ -1233,7 +1231,8 @@ mod tests {
         assert_eq!(session.stamp(), before);
         assert!(!session.can_undo());
 
-        result(call(&mut session, &catalogs, set, edit.clone(), false));
+        // The original also edits a track that is playing (MixerTools.cs:110-133).
+        result(call(&mut session, &catalogs, set, edit.clone(), true));
         let routes = result(call(
             &mut session,
             &catalogs,
@@ -1241,9 +1240,18 @@ mod tests {
             json!({"source":"midi-input-9"}),
             false,
         ));
-        assert_eq!(routes.as_array().unwrap().len(), 2);
+        // A track on every input is listed for "all" only (MidiRoutesQuery.cs:111).
+        assert_eq!(routes.as_array().unwrap().len(), 1);
         assert_eq!(routes[0]["trackId"], json!(track));
-        assert_eq!(routes[1]["trackId"], json!(all));
+        let routes = result(call(
+            &mut session,
+            &catalogs,
+            "get_midi_routes",
+            json!({"source":"all"}),
+            false,
+        ));
+        assert_eq!(routes.as_array().unwrap().len(), 1);
+        assert_eq!(routes[0]["trackId"], json!(all));
         let input = result(call(&mut session, &catalogs, get, arguments.clone(), false));
         assert_eq!(input["uid"], "midi-input-9");
         assert_eq!(input["inputs"][0]["channels"], json!([4, 15]));
@@ -1394,8 +1402,9 @@ mod tests {
             vec![json!(ids[0]), json!(ids[2])]
         );
         assert_eq!(
+            // A track on every input is listed for "all" only (MidiRoutesQuery.cs:111).
             track_ids(read(json!({"source":"midi-input-7"}))),
-            vec![json!(ids[0]), json!(ids[2]), json!(ids[3])]
+            vec![json!(ids[3])]
         );
         let source = format!("track:{}", json!(ids[0]));
         let internal = read(json!({"source":source}));

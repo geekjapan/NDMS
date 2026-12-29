@@ -99,14 +99,11 @@ impl Grants {
             }
         }
         if server.has_toolset("mixer") {
-            ui.checkbox(&mut self.editing, "Allow MIDI input edits while stopped");
+            ui.checkbox(&mut self.editing, "Allow MIDI input edits");
             ui.small("Choose MIDI inputs in Settings or Recording. MCP can edit track routes.");
         }
         if server.has_toolset("arrangement") {
-            ui.checkbox(
-                &mut self.editing_roles,
-                "Allow MIDI output role edits while stopped",
-            );
+            ui.checkbox(&mut self.editing_roles, "Allow MIDI output role edits");
             for port in crate::playback::external_midi::outputs(inventory)
                 .filter_map(|p| preferences.midi_output(p.id))
             {

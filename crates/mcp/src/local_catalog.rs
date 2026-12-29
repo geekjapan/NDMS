@@ -358,6 +358,8 @@ pub(crate) struct LocalCatalogs {
     pub meters: Option<Arc<crate::MeterView>>,
     pub audio_inputs: Option<Arc<crate::AudioInputView>>,
     pub midi_routes: Option<Arc<crate::MidiRouteView>>,
+    /// Events that the shared outputs lost, by External MIDI track.
+    pub midi_dropped: Arc<BTreeMap<ndms_session::TrackId, u64>>,
     pub diagnostics: Option<crate::EngineDiagnosticsView>,
     pub monitor_control: bool,
 }

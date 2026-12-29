@@ -502,6 +502,11 @@ impl Desktop {
             .midi
             .view(&self.settings.selected_midi_sources(), idle);
         server.set_midi_route_view_and_scripts(midi_view, self.mcp.host.midi.script_access(idle));
+        server.set_midi_output_drops(if self.mcp.host.midi.sharing {
+            self.playback.midi_output_drops(&workspace.session)
+        } else {
+            Default::default()
+        });
     }
 
     pub(super) fn sync_script_views(&mut self) {

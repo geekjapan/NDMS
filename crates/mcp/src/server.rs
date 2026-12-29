@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Protocol compatibility with Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -926,6 +927,14 @@ impl McpServer {
             state.host.script_output = output;
         }
         state.midi_routes = view.map(Arc::new);
+    }
+
+    /// Publish how many events the outputs shared with MCP lost, by External MIDI track.
+    pub fn set_midi_output_drops(&mut self, dropped: BTreeMap<TrackId, u64>) {
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if *state.midi_dropped != dropped {
+            state.midi_dropped = Arc::new(dropped);
+        }
     }
 
     /// Set the active render rate for consolidation on the owner thread.
