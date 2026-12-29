@@ -74,7 +74,11 @@ impl Library {
             .filter_map(|id| self.tag_definitions.get(id))
             .map(|tag| {
                 let [r, g, b] = tag.color;
-                (tag.title.as_str(), Color32::from_rgb(r, g, b))
+                // BrowserView.cs:1135.
+                (
+                    tag.title.as_str(),
+                    theme::ink(u32::from_be_bytes([0, r, g, b])),
+                )
             })
     }
 
@@ -291,7 +295,9 @@ fn tag_button(ui: &mut Ui, label: &str, color: Option<[u8; 3]>, selected: bool) 
         .frame_when_inactive(color.is_some() || selected)
         .truncate();
     if let Some([r, g, b]) = color {
-        button = button.stroke(Stroke::new(1.0, Color32::from_rgb(r, g, b)));
+        // TagEditorWindow.cs:111.
+        let ink = theme::ink(u32::from_be_bytes([0, r, g, b]));
+        button = button.stroke(Stroke::new(1.0, ink));
     }
     let response = ui.add(button).on_hover_text(label);
     response.widget_info(|| {
