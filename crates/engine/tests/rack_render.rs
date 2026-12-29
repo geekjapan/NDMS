@@ -344,6 +344,62 @@ fn offline_chamber_ramp_matches_the_direct_insert_even_when_rendering_pauses() {
 }
 
 #[test]
+fn chamber_macro_reaches_rack_inserts_before_serial_and_parallel_rendering() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut rack = RackState::empty(RackKind::Instrument);
+    let voice = Child {
+        kind: 6,
+        ..Child::default()
+    };
+    rack.chains.push(Chain {
+        instrument: voice.clone(),
+        effects: vec![Child {
+            kind: 20,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    rack.chains.push(Chain {
+        instrument: voice,
+        ..Chain::default()
+    });
+    rack.mappings.push(ndms_racks::MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: 0,
+        parameter: 6,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    });
+    let mut track = instrument(3, "rack.bin", json!([note(60, 90, 1, 640)]));
+    track["automation"] = json!([{
+        "target":3, "deviceIndex":-1, "pluginParamId":"macro1",
+        "points":[{"beat":0,"value":0.375}]
+    }]);
+    let doc = project(
+        folder.path(),
+        json!([track]),
+        &[("rack.bin", &rack.encode().unwrap())],
+    );
+    let render = |count| {
+        let mut workers = ndms_engine::RenderWorkers::new(count).unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let readback = renderer.observe_instrument_racks().remove(0).readback;
+        let mut pcm = [[0.0; 2]; 1024];
+        workers
+            .process_offline_observed(&mut renderer, &mut pcm, None, |_, _, _| {}, |_| {})
+            .unwrap();
+        let mut scope = [0.0; 22];
+        assert_eq!(readback.effect(0, 0).unwrap().read_scope(&mut scope), 22);
+        assert_eq!((scope[8], scope[12]), (0.0, 0.8));
+        assert!(pcm.iter().flatten().any(|&x| x != 0.0));
+        pcm
+    };
+    assert_eq!(render(0), render(2));
+}
+
+#[test]
 fn cv_drives_audio_rack_children_and_observes_their_live_parameter() {
     let folder = tempfile::tempdir().unwrap();
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/impulse.wav");
