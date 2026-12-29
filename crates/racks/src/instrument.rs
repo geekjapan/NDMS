@@ -95,7 +95,7 @@ fn macro_target(
             Source::Hosted(host) => {
                 let parameter = parameter as u32;
                 host.bind_macro_parameter(parameter).then_some(())?;
-                host.set_macro_parameter(parameter, mapping.value(initial));
+                host.start_macro_parameter(parameter, mapping.value(initial));
                 Some(MacroTarget::Hosted(chain, parameter))
             }
             Source::Instrument(_) => Some(MacroTarget::Leaf(chain, parameter as usize)),
@@ -124,7 +124,7 @@ fn macro_target(
             let effect = branch.effects.get_mut(slot)?;
             if let AudioChild::Hosted(host) = effect {
                 host.bind_macro_parameter(parameter).then_some(())?;
-                host.set_macro_parameter(parameter, mapping.value(initial));
+                host.start_macro_parameter(parameter, mapping.value(initial));
             } else if let AudioChild::Custom(custom) = effect {
                 custom.set_parameter(parameter, mapping.value(initial));
             } else if !effect.supports_parameter(parameter) {

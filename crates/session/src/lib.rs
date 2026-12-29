@@ -303,6 +303,7 @@ pub struct ProjectSession {
     preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
+    direct_parameters: Vec<rack_edit::direct::DirectParameter>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
@@ -593,6 +594,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            direct_parameters: Vec::new(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
@@ -1367,6 +1369,7 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.redo.push(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1384,6 +1387,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.undo.push_back(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)

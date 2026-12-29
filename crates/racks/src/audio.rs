@@ -456,7 +456,7 @@ impl AudioRack {
                 } = binding.target
                     && let AudioChild::Hosted(host) = &mut chains[chain].devices[slot]
                 {
-                    host.set_macro_parameter(
+                    host.start_macro_parameter(
                         parameter,
                         binding.mapping.value(state.macro_values[index]),
                     );
