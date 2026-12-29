@@ -42,6 +42,11 @@ impl Editor {
                         return true;
                     };
                     let cut = action == ClipClipboardAction::Cut;
+                    // egui-winit consumes Ctrl+V without delivering any event if the
+                    // system clipboard has no text. Publish only the count, keeping
+                    // authored MIDI and linked-source metadata inside the project.
+                    ui.ctx()
+                        .copy_text(format!("NDMS piano roll ({})", notes.len()));
                     self.note_clipboard = Clipboard { notes, cut };
                     if cut {
                         out.extend(members.iter().map(|n| Command::DeleteNote { note: n.id }));

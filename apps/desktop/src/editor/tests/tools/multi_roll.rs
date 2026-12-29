@@ -2113,8 +2113,19 @@ fn f0495_marquee_copy_cut_and_paste_are_local_and_preserve_linked_expression() {
     let selection = [roll.at(0.3, 61), roll.at(2.35, 57)];
     assert!(roll.stroke(&selection).is_empty());
     assert_eq!(roll.editor.selected_notes.len(), 2);
-    assert!(roll.frame(vec![Event::Copy]).1.is_empty());
-    let edits = roll.frame(vec![Event::Paste(String::new())]).1;
+    let (copied, edits) = roll.frame(vec![Event::Copy]);
+    assert!(edits.is_empty());
+    let marker = copied
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("Native paste requires non-empty clipboard text");
+    assert_eq!(marker, "NDMS piano roll (2)");
+    let edits = roll.frame(vec![Event::Paste(marker)]).1;
     assert!(!edits.is_empty());
     roll.apply(&edits);
     for i in [0, 1] {
