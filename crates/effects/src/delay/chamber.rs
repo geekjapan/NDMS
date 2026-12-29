@@ -158,6 +158,16 @@ pub(super) fn prepare(
     }))
 }
 
+fn big_block(rate: f64) -> usize {
+    if rate <= 50_000.0 {
+        1024
+    } else if rate <= 100_000.0 {
+        2048
+    } else {
+        4096
+    }
+}
+
 fn build(
     params: &[f32; 46],
     rate: f64,
@@ -267,13 +277,6 @@ fn build(
         reverse: params[13] >= 0.5,
         max_seconds: [3.0, 6.0, 10.0][quality],
     };
-    let big = if rate <= 50_000.0 {
-        1024
-    } else if rate <= 100_000.0 {
-        2048
-    } else {
-        4096
-    };
     let response = if show.is_some() {
         ir::shape(impulse, &channels, &shape, rate)
     } else {
@@ -289,7 +292,7 @@ fn build(
         };
         Some(channel_envelope(&[&response[0], &response[right]]))
     };
-    let kernel = kernel::Kernel::new(&response, paths, mono, params[44] >= 0.5, big);
+    let kernel = kernel::Kernel::new(&response, paths, mono, params[44] >= 0.5, big_block(rate));
     Ok(Box::new(rebuild::Prepared {
         kernel,
         key: rebuild::signature(params),
@@ -670,6 +673,11 @@ impl Processor for Chamber {
         self.convolution.pending() || self.convolution.count() > 1
     }
 
+    fn is_idle(&self) -> bool {
+        // Pad auditions stop calling process entirely once every insert sleeps.
+        self.sleep.idle && self.params[24] < 0.5 && !self.has_pending_update()
+    }
+
     fn scope_cpu_index(&self) -> Option<usize> {
         Some(5)
     }
@@ -689,13 +697,6 @@ impl Processor for Chamber {
                     )
                 });
         let kernel_seconds = self.convolution.current.kernel.length as f64 / self.rate;
-        let block = if self.rate <= 50_000.0 {
-            1024.0
-        } else if self.rate <= 100_000.0 {
-            2048.0
-        } else {
-            4096.0
-        };
         output.copy_from_slice(&[
             wet,
             wet,
@@ -712,7 +713,7 @@ impl Processor for Chamber {
             kernel_seconds as f32,
             (self.rate * 60.0 / self.spb) as f32,
             f32::from(u8::from(self.params[24] >= 0.5)),
-            block,
+            big_block(self.rate) as f32,
             f32::from(u8::from(self.convolution.current.waves.user_ir.is_some())),
             input,
             self.convolution.count() as f32,
@@ -1016,12 +1017,15 @@ impl Processor for Chamber {
             self.algorithm_quiet = 0;
             self.algo.reset(false);
         }
+        // Chamber.cpp allows a large convolution block and half a second for
+        // the FDN, even with zero-latency convolution. Also guard sparse tails.
         let flight = f64::from(
             self.predelay[0]
                 .current
                 .max(self.predelay[1].current)
                 .max(0.0),
-        ) + (self.convolution.current.kernel.latency + algo_flight) as f64;
+        ) + big_block(rate) as f64
+            + 0.5 * rate;
         let rings = mix.conv_active
             && (self.convolution.current.kernel.remaining > 0 || self.convolution.count() > 1)
             || mix.algo_active && self.algorithm_remaining > 0;
@@ -1030,7 +1034,7 @@ impl Processor for Chamber {
             output_peak,
             feed_peak,
             frames.len(),
-            flight.ceil() as u64,
+            flight as u64,
         );
     }
 }
