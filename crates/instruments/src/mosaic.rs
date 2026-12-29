@@ -68,6 +68,15 @@ impl<'a> MosaicActivity<'a> {
         (scope.len() == MOSAIC_SCOPE_VALUES).then_some(Self { scope })
     }
 
+    /// Every sounding voice, including releases.
+    pub fn voices(self) -> usize {
+        self.scope[0] as usize
+    }
+
+    pub fn pedal_down(self) -> bool {
+        self.scope[5] > 0.5
+    }
+
     /// State values are 0 (held), 1 (sustained) and 2 (releasing).
     pub fn zones(self) -> impl Iterator<Item = (usize, u8)> + 'a {
         let count = (self.scope[15] as usize).min(SCOPE_KEYS - SCOPE_ZONES);

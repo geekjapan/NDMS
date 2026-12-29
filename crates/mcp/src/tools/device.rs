@@ -885,6 +885,7 @@ pub(super) fn query(
                     raw,
                     transport.playing,
                     mosaic::include_zones(&args["options"])?,
+                    None,
                 );
             }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
@@ -1102,7 +1103,15 @@ pub(crate) fn edit_parameters(
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null());
     let state = if mosaic::supports(&staged) {
-        mosaic::state(&staged, session, document, raw, transport.playing, false)?
+        mosaic::state(
+            &staged,
+            session,
+            document,
+            raw,
+            transport.playing,
+            false,
+            None,
+        )?
     } else {
         staged.state(raw, transport, &[], document, session, sample)?
     };

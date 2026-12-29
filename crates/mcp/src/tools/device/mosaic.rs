@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ndms_instruments::MosaicLayout;
+use ndms_instruments::{MosaicActivity, MosaicLayout};
 
 use crate::multisample::mapping::note_name;
 
@@ -257,6 +257,7 @@ pub(super) fn state(
     raw: bool,
     live: bool,
     include_zones: bool,
+    activity: Option<MosaicActivity<'_>>,
 ) -> Result<Value, String> {
     let layout = session
         .mosaic_layout(target.address.track)
@@ -315,12 +316,99 @@ pub(super) fn state(
         "files":layout.file_slots.len(),"missingFiles":missing,
         "ramMb":(bytes as f64 * 10.0 / 1048576.0).round_ties_even()/10.0,
         "zones":layout.zones.len(),"roots":layout.summary.roots,"velocityLayers":layout.summary.velocity_layers,
-        "releaseZones":layout.summary.release_zones,"activeVoices":0,"voiceLimit":voice_limit,
-        "perKey":per_key,"pedalDown":false,"zoneList":null,"preset":preset
+        "releaseZones":layout.summary.release_zones,"activeVoices":activity.map_or(0, MosaicActivity::voices),"voiceLimit":voice_limit,
+        "perKey":per_key,"pedalDown":activity.is_some_and(MosaicActivity::pedal_down),"zoneList":null,"preset":preset
     });
     view["readouts"]["groups"] = Value::Array(groups(&layout));
     if include_zones {
         view["readouts"]["zoneList"] = Value::Array(zones(&layout));
     }
     Ok(view)
+}
+
+#[cfg(test)]
+#[test]
+fn mosaic_reports_sounding_voices_and_pedal_only_from_a_live_scope() {
+    use std::sync::Arc;
+
+    use ndms_engine::{LiveMidiKind, MidiWireEvent};
+    use ndms_project::PreparedAudio;
+
+    let manifest = json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":17}}]});
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 4_800],
+    };
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(track),
+            "Mosaic",
+            "mosaic 1\nfile bundleSample:0\ngroup name=Held\nzone f=0 g=0\n",
+            vec![PreparedAudio::stage(Arc::new(audio), 1).unwrap()],
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let document = session.document();
+    let node = &document.manifest()["tracks"][0];
+    let mut synth = ndms_instruments::Instrument::prepare(document, node, 48_000).unwrap();
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut play = |events: &[LiveMidiKind]| {
+        let events: Vec<_> = events
+            .iter()
+            .map(|&kind| MidiWireEvent {
+                frame_offset: 0,
+                track: 0,
+                role: 0,
+                channel: 0,
+                kind,
+            })
+            .collect();
+        synth.process(&mut [[0.; 2]; 128], &events);
+        let mut values = [0.; 138];
+        assert_eq!(scope.read(&mut values), values.len());
+        values
+    };
+    let address = json!({"device":{"track":track,"chain":"instrument"}});
+    let target = super::resolve(super::from_args(&address, &session).unwrap(), &session).unwrap();
+    let read = |scope: &[f32]| {
+        let activity = MosaicActivity::read(scope);
+        state(&target, &session, document, false, true, false, activity).unwrap()["readouts"].take()
+    };
+    let idle = read(&[]);
+    assert_eq!(idle["activeVoices"], 0);
+    assert_eq!(idle["pedalDown"], false);
+
+    let note = |pitch| LiveMidiKind::NoteOn {
+        note_id: u64::from(pitch),
+        pitch,
+        velocity: 0.75,
+    };
+    let pedal = |value| LiveMidiKind::ControlChange {
+        controller: 64,
+        value,
+    };
+    let release = LiveMidiKind::NoteOff {
+        note_id: 60,
+        pitch: 60,
+        velocity: 0,
+    };
+    // As in Nota, a pedal change takes effect when its block renders.
+    play(&[pedal(127), note(60), note(64)]);
+    let sustained = play(&[release]);
+    play(&[pedal(0)]);
+    for _ in 0..15 {
+        play(&[]);
+    }
+    for (scope, voices, down) in [(sustained, 2, true), (play(&[]), 1, false)] {
+        let mut live = read(&scope);
+        assert_eq!(live["activeVoices"], voices);
+        assert_eq!(live["pedalDown"], down);
+        live["activeVoices"] = json!(0);
+        live["pedalDown"] = json!(false);
+        assert_eq!(live, idle);
+    }
 }
