@@ -1224,10 +1224,19 @@ impl Effects {
                 if source.instrument.active_voices() == Some(0))
             && frames.iter().all(|frame| *frame == [0.0; 2])
         {
-            if self.offline
-                && let Some(Insert::Leaf(leaf)) = &mut strip[slot]
-            {
+            let Some(Insert::Leaf(leaf)) = &mut strip[slot] else {
+                return false;
+            };
+            if self.offline {
                 leaf.advance_offline_history(frames.len());
+            }
+            let mut offset = 0;
+            while offset < frames.len() {
+                let frame = start.saturating_add(offset as u64);
+                let span = self.clock.limit_span(frame, frames.len() - offset);
+                leaf.set_ramp_frames(self.clock.host_span(segment, frame, span));
+                leaf.skip_silence(span);
+                offset += span;
             }
             return false;
         }

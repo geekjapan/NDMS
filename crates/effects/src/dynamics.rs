@@ -113,6 +113,15 @@ impl Delay {
         self.write = 0;
     }
 
+    fn write_silence(&mut self, count: usize) {
+        let len = self.frames.len();
+        let count_to_clear = count.min(len);
+        let first = count_to_clear.min(len - self.write);
+        self.frames[self.write..self.write + first].fill([0.0; 2]);
+        self.frames[..count_to_clear - first].fill([0.0; 2]);
+        self.write = (self.write + count % len) % len;
+    }
+
     fn tick(&mut self, frame: Frame, delay: usize) -> Frame {
         let len = self.frames.len();
         self.frames[self.write] = frame;

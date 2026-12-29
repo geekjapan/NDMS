@@ -7,7 +7,8 @@ use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use super::{Delay, fast_exp2, fast_gain, retain};
 use crate::eq::filter::{self, Coefficients, STAGES, Shape};
 use crate::eq::natural::Natural;
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
+use crate::idle::{SleepGate, replay};
+use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, Sidechain};
 
 mod observation;
 use observation::Meter;
@@ -356,7 +357,9 @@ pub(super) struct DynamicEq {
     /// Band controls glide only after the first processed block.
     primed: bool,
     control: usize,
-    quiet: usize,
+    gate: SleepGate,
+    /// Whether the call holds every band still. The control interval then stops.
+    static_path: bool,
     meter: Option<Meter>,
 }
 
@@ -386,7 +389,8 @@ impl DynamicEq {
             dirty: false,
             primed: false,
             control: 0,
-            quiet: 0,
+            gate: SleepGate::default(),
+            static_path: false,
             meter: None,
         };
         result.reset();
@@ -434,11 +438,137 @@ impl DynamicEq {
         }
         self.solo.stages = stages;
     }
+
+    fn run(&mut self, frames: &mut [Frame], context: ProcessContext<'_>, starts: bool) {
+        let external = external_key(&context, frames.len());
+        let solo = self.solo_index();
+        let changed = self.dirty;
+        if self.dirty {
+            let natural = self.params[134].round() >= 1.0;
+            let phase_changed = natural != self.natural_on;
+            if phase_changed {
+                self.natural = Natural::default();
+                self.natural_on = natural;
+            }
+            let dsp_rate = self.dsp_rate();
+            for (index, band) in self.bands.iter_mut().enumerate() {
+                let config = BandConfig::read(&self.params, index, self.rate, solo);
+                if !self.primed {
+                    band.glide = config.target;
+                }
+                band.configure(config, self.rate, dsp_rate, phase_changed);
+            }
+            self.dirty = false;
+        }
+        self.primed = true;
+        self.solo_key = self.solo_key.filter(|_| solo.is_some());
+        if let Some(index) = solo {
+            self.rebuild_solo(index);
+        }
+        let external_gain = external.map_or(1.0, |key| fast_gain(key.gain_db));
+        let output_gain = fast_gain(self.params[80]);
+        let delay = self.latency_frames();
+        let detector = 1.0 - retain(self.rate, 0.005);
+        let adaptive = 1.0 - retain(self.rate, 1.2);
+        let glide = 1.0 - retain(self.rate, 0.02 / CONTROL as f64);
+        let dsp_rate = self.dsp_rate();
+        if starts || changed {
+            self.static_path = solo.is_none()
+                && delay == 0
+                && !self.natural_on
+                && self.bands.iter().filter(|b| b.config.active).all(|b| {
+                    b.config.mode == 0
+                        && b.config.route == Route::Stereo
+                        && (!b.config.external || external.is_none())
+                        && !b.config.adaptive
+                        && b.glide == b.config.target
+                });
+        }
+        let static_path = self.static_path;
+        let mut peaks = [0.0; 2];
+        let mut levels = [-120.0_f64; BANDS];
+        if let Some(meter) = &mut self.meter {
+            meter.begin();
+        }
+        for (index, frame) in frames.iter_mut().enumerate() {
+            let input = *frame;
+            if !static_path {
+                if self.control == 0 {
+                    for band in self.bands.iter_mut().filter(|b| b.config.active) {
+                        band.control(self.rate, dsp_rate, glide);
+                    }
+                    if let Some(index) = solo {
+                        self.rebuild_solo(index);
+                    }
+                    self.control = CONTROL;
+                }
+                self.control -= 1;
+            }
+            let key = external.map(|key| key.frames[index].map(|x| x * external_gain));
+            for (band, level) in self
+                .bands
+                .iter_mut()
+                .zip(&mut levels)
+                .filter(|(b, _)| b.config.active)
+            {
+                band.detect(*frame, key, detector, adaptive);
+                if self.meter.is_some() {
+                    *level = level.max(level_db(band.envelope));
+                }
+            }
+            let program = if delay != 0 {
+                self.delay.tick(*frame, delay)
+            } else {
+                *frame
+            };
+            let solo_route = solo.map(|index| self.bands[index].config.route);
+            let mut run_bands = |frame: Frame| {
+                let mut x = frame.map(f64::from);
+                for band in self.bands.iter_mut().filter(|b| b.config.active) {
+                    x = band.cascade.run(x, band.config.route, false);
+                }
+                x.map(|x| x as f32)
+            };
+            let output = if let Some(route) = solo_route {
+                self.solo
+                    .run(program.map(f64::from), route, true)
+                    .map(|x| x as f32)
+            } else if self.natural_on {
+                let stages = self.natural.upsample(program).map(run_bands);
+                self.natural.downsample(stages)
+            } else {
+                run_bands(program)
+            };
+            *frame = output.map(|x| x * output_gain);
+            if let Some(meter) = &mut self.meter {
+                meter.sample(input, *frame, key.unwrap_or_default(), &mut peaks);
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            let seconds = frames.len() as f64 / self.rate;
+            let fall = (-seconds / 0.3).exp() as f32;
+            for ((held, measured), band) in meter.levels.iter_mut().zip(levels).zip(&self.bands) {
+                *held = if band.config.active {
+                    measured.max(*held - seconds * 40.0)
+                } else {
+                    -120.0
+                };
+            }
+            for (held, measured) in meter.peaks.iter_mut().zip(peaks) {
+                *held = measured.max(*held * fall);
+            }
+            meter.publish(&self.bands, delay, external.is_some());
+        }
+    }
+}
+
+fn external_key<'a>(context: &ProcessContext<'a>, frames: usize) -> Option<Sidechain<'a>> {
+    context.sidechain.filter(|key| key.frames.len() >= frames)
 }
 
 impl Processor for DynamicEq {
     fn is_idle(&self) -> bool {
-        self.quiet > 16_384
+        self.gate.is_asleep()
     }
 
     fn device_text(&self, id: i32) -> Option<String> {
@@ -570,19 +700,23 @@ impl Processor for DynamicEq {
         Some(text)
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
-        let external = context
-            .sidechain
-            .filter(|key| key.frames.len() >= frames.len());
-        let silent = |frames: &[Frame]| frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
-        let silent_input = silent(frames);
-        if self.is_idle()
-            && silent_input
-            && external.is_none_or(|e| silent(&e.frames[..frames.len()]))
-        {
+        let remaining = self.gate.enter(frames.len());
+        let external = external_key(&context, frames.len());
+        let silent = crate::quiet_audio(frames)
+            && external.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
+        if silent && self.gate.sleeps() {
             let latency = self.latency_frames();
             if let Some(meter) = &mut self.meter {
                 let mut block = [0.0; 2];
@@ -594,128 +728,20 @@ impl Processor for DynamicEq {
                 meter.peaks.iter_mut().for_each(|peak| *peak *= fall);
                 meter.publish(&self.bands, latency, external.is_some());
             }
+            self.gate.sleep();
             return;
         }
-
-        let solo = self.solo_index();
-        if self.dirty {
-            let natural = self.params[134].round() >= 1.0;
-            let phase_changed = natural != self.natural_on;
-            if phase_changed {
-                self.natural = Natural::default();
-                self.natural_on = natural;
-            }
-            let dsp_rate = self.dsp_rate();
-            for (index, band) in self.bands.iter_mut().enumerate() {
-                let config = BandConfig::read(&self.params, index, self.rate, solo);
-                if !self.primed {
-                    band.glide = config.target;
-                }
-                band.configure(config, self.rate, dsp_rate, phase_changed);
-            }
-            self.dirty = false;
-        }
-        self.primed = true;
-        self.solo_key = self.solo_key.filter(|_| solo.is_some());
-        if let Some(index) = solo {
-            self.rebuild_solo(index);
-        }
-        let external_gain = external.map_or(1.0, |key| fast_gain(key.gain_db));
-        let output_gain = fast_gain(self.params[80]);
-        let delay = self.latency_frames();
-        let detector = 1.0 - retain(self.rate, 0.005);
-        let adaptive = 1.0 - retain(self.rate, 1.2);
-        let glide = 1.0 - retain(self.rate, 0.02 / CONTROL as f64);
-        let dsp_rate = self.dsp_rate();
-        let static_path = solo.is_none()
-            && delay == 0
-            && !self.natural_on
-            && self.bands.iter().filter(|b| b.config.active).all(|b| {
-                b.config.mode == 0
-                    && b.config.route == Route::Stereo
-                    && (!b.config.external || external.is_none())
-                    && !b.config.adaptive
-                    && b.glide == b.config.target
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            let call = slept + remaining;
+            replay(slept, remaining, context, |silence, context, left| {
+                self.run(silence, context, left == call);
             });
-        let mut peaks = [0.0; 2];
-        let mut levels = [-120.0_f64; BANDS];
-        if let Some(meter) = &mut self.meter {
-            meter.begin();
+            self.meter = meter;
         }
-        for (index, frame) in frames.iter_mut().enumerate() {
-            let input = *frame;
-            if !static_path {
-                if self.control == 0 {
-                    for band in self.bands.iter_mut().filter(|b| b.config.active) {
-                        band.control(self.rate, dsp_rate, glide);
-                    }
-                    if let Some(index) = solo {
-                        self.rebuild_solo(index);
-                    }
-                    self.control = CONTROL;
-                }
-                self.control -= 1;
-            }
-            let key = external.map(|key| key.frames[index].map(|x| x * external_gain));
-            for (band, level) in self
-                .bands
-                .iter_mut()
-                .zip(&mut levels)
-                .filter(|(b, _)| b.config.active)
-            {
-                band.detect(*frame, key, detector, adaptive);
-                if self.meter.is_some() {
-                    *level = level.max(level_db(band.envelope));
-                }
-            }
-            let program = if delay != 0 {
-                self.delay.tick(*frame, delay)
-            } else {
-                *frame
-            };
-            let solo_route = solo.map(|index| self.bands[index].config.route);
-            let mut run_bands = |frame: Frame| {
-                let mut x = frame.map(f64::from);
-                for band in self.bands.iter_mut().filter(|b| b.config.active) {
-                    x = band.cascade.run(x, band.config.route, false);
-                }
-                x.map(|x| x as f32)
-            };
-            let output = if let Some(route) = solo_route {
-                self.solo
-                    .run(program.map(f64::from), route, true)
-                    .map(|x| x as f32)
-            } else if self.natural_on {
-                let stages = self.natural.upsample(program).map(run_bands);
-                self.natural.downsample(stages)
-            } else {
-                run_bands(program)
-            };
-            *frame = output.map(|x| x * output_gain);
-            if let Some(meter) = &mut self.meter {
-                meter.sample(input, *frame, key.unwrap_or_default(), &mut peaks);
-            }
-        }
-        if let Some(meter) = &mut self.meter {
-            let seconds = frames.len() as f64 / self.rate;
-            let fall = (-seconds / 0.3).exp() as f32;
-            for ((held, measured), band) in meter.levels.iter_mut().zip(levels).zip(&self.bands) {
-                *held = if band.config.active {
-                    measured.max(*held - seconds * 40.0)
-                } else {
-                    -120.0
-                };
-            }
-            for (held, measured) in meter.peaks.iter_mut().zip(peaks) {
-                *held = measured.max(*held * fall);
-            }
-            meter.publish(&self.bands, delay, external.is_some());
-        }
-        self.quiet = if silent_input && silent(frames) {
-            self.quiet.saturating_add(frames.len())
-        } else {
-            0
-        };
+        self.run(frames, context, self.gate.call.starts());
+        self.gate.observe(silent && crate::quiet_audio(frames));
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -763,7 +789,7 @@ impl Processor for DynamicEq {
         self.dirty = false;
         self.primed = false;
         self.control = 0;
-        self.quiet = 0;
+        self.gate = SleepGate::default();
         let latency = self.latency_frames();
         if let Some(meter) = &mut self.meter {
             meter.reset();
@@ -776,6 +802,7 @@ impl Processor for DynamicEq {
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
+        self.gate.stay_awake();
         let index = index as usize;
         if let Some(param) = self.params.get_mut(index) {
             let (min, max) = limits(index);
@@ -786,7 +813,6 @@ impl Processor for DynamicEq {
             if *param != value {
                 *param = value;
                 self.dirty = true;
-                self.quiet = 0;
                 if let Some(meter) = &self.meter {
                     meter.set_controls(&self.params);
                 }

@@ -229,10 +229,14 @@ pub trait Processor: Send + std::any::Any {
     /// Advance only the display when offline rendering skips a silent strip.
     fn advance_offline_history(&mut self, _frames: usize) {}
 
-    /// Set where Nota would end the device call that starts with the next `process`.
-    /// Its block gain ramps depend on that length, so a caller that divides calls
-    /// differently reports it here. Without this, a ramp ends with the call.
+    /// Set how many frames from the next `process` Nota would end its device call.
+    /// Its block gain ramps and its silence hold depend on that call, so a caller that
+    /// divides calls differently reports it here. Without this, each `process` is a call.
     fn set_ramp_frames(&mut self, _frames: usize) {}
+
+    /// Pass a silent span that the engine does not process because every insert is idle.
+    /// [`Self::set_ramp_frames`] applies to it as to a processed span.
+    fn skip_silence(&mut self, _frames: usize) {}
 
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
@@ -739,6 +743,12 @@ impl Effect {
     pub fn set_ramp_frames(&mut self, frames: usize) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_ramp_frames(frames);
+        }
+    }
+
+    pub fn skip_silence(&mut self, frames: usize) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.skip_silence(frames);
         }
     }
 
