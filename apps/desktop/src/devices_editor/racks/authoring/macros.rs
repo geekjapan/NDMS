@@ -3,13 +3,15 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{self, Stroke, Ui};
+use ndms_engine::RackControl;
 use ndms_plugins::PluginId;
 use ndms_racks::{MacroMapping, RackKind, RackState};
 use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
 use super::super::{ChainDetails, ChildAddress, ChildDetails, collapse_title, parameter_groups};
 use super::zones::{Bar, bar};
-use super::{ChainControls, RackControls, RackEditor, edit_name, scalar};
+use super::{ChainControls, RackControls, RackEditor, edit_name, indexed_scalar, scalar};
+use crate::devices_editor::Audition;
 use crate::{mixer, theme};
 
 const MAPPING_LIMIT: usize = 8192;
@@ -153,7 +155,7 @@ impl RackControls {
                 available = true;
                 self.macros
                     .pick_control(ui, edit, target, Some(param.value() as f32), |ui| {
-                        parameter_groups(ui, std::slice::from_ref(param), None, |_, _| {});
+                        parameter_groups(ui, std::slice::from_ref(param), None, None, |_, _| {});
                     });
             }
         }
@@ -375,7 +377,7 @@ impl Macros {
                 value: Some(value),
                 name: None,
             };
-            egui::CollapsingHeader::new(collapse_title(ui, &title))
+            let slot = egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
                     let position = if graphs {
@@ -388,6 +390,7 @@ impl Macros {
                             0.001,
                             theme::AMBER,
                         );
+                        level.hold(edit.held(RackControl::Macro), index);
                         let response = level.response.labelled_by(label.id);
                         edit.press(ui, &response, set(f64::from(self.values[index])));
                         if let Some(value) = level.committed {
@@ -405,16 +408,13 @@ impl Macros {
                             name: Some(name),
                         });
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(theme::secondary("Macro value"));
-                        let value = f64::from(self.values[index]);
-                        let (typed, response) =
-                            mixer::number_response(ui, value, 0.0..=1.0, 0.01, 3, "Macro value");
-                        edit.press(ui, &response, set(value));
-                        if let Some(value) = typed {
+                    let held = (edit.held(RackControl::Macro), index);
+                    let value = self.values[index];
+                    let response =
+                        indexed_scalar(ui, "Macro value", value, 0.0..=1.0, held, |value| {
                             edit.apply(set(value));
-                        }
-                    });
+                        });
+                    edit.press(ui, &response, set(f64::from(value)));
                     ui.horizontal_wrapped(|ui| {
                         if graphs
                             && ui
@@ -435,6 +435,10 @@ impl Macros {
                         self.mapping(ui, id, mapping, edit, position);
                     }
                 });
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if edit.outer_chain.is_none() {
+                crate::midi_monitor::marks::rack_macro(ui, &slot.header_response, edit.rack, index);
+            }
         }
     }
 
@@ -533,12 +537,14 @@ impl Macros {
             .iter()
             .find(|target| target.edit == destination)
         {
+            let unheard = Audition::silent(edit.session);
             self.pick_control(ui, edit, target, Some(current), |ui| {
                 scalar(
                     ui,
                     label,
                     current,
                     f64::from(target.min)..=f64::from(target.max),
+                    unheard,
                     |_| {},
                 );
             });

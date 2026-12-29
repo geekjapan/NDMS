@@ -5,10 +5,12 @@
 pub(crate) mod plugin;
 
 use std::{
-    collections::BTreeSet,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use serde_json::Value;
@@ -21,13 +23,17 @@ use crate::{
     source,
 };
 
-pub(crate) const MAX_FILES: usize = 8192;
+pub(crate) const MAX_FILES: usize = 65_536;
+/// `ndms_plugins::StagedBinary` accepts no larger bundle for approval.
+const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_BUNDLE_ENTRIES: usize = 8192;
+const MAX_ZIP_DIRECTORY_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 const MAX_SKILL_FILES: usize = 128;
 
 pub(crate) enum Primary {
     DataSha256(String),
-    PluginBundles(Vec<String>),
+    PluginBundles(Vec<String>, plugin::Skipped),
 }
 
 pub(crate) fn stage(
@@ -71,9 +77,8 @@ pub(crate) fn stage(
     }
     archive.seek(SeekFrom::Start(0))?;
     let primary = if package.key.kind == Kind::Plugin {
-        Some(Primary::PluginBundles(plugin::stage(
-            asset, archive, dir, cancel,
-        )?))
+        let (names, skipped) = plugin::stage(asset, archive, dir, cancel)?;
+        Some(Primary::PluginBundles(names, skipped))
     } else {
         stage_zip(package, archive, dir, cancel)?
     };
@@ -86,7 +91,7 @@ fn stage_zip(
     dir: &Path,
     cancel: &Cancellation,
 ) -> Result<Option<Primary>, Error> {
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = open_zip(file)?;
     let is_skill = package.key.kind == Kind::Skill;
     let asset = package.asset.as_ref().ok_or(Error::Unavailable)?;
     let (max_files, max_bytes) = if is_skill {
@@ -236,13 +241,56 @@ fn stage_zip(
     Ok(skill_sha256.map(Primary::DataSha256))
 }
 
+/// A file whose reads can be limited while a ZIP directory is loaded into memory.
+struct Metered {
+    file: File,
+    left: Rc<Cell<u64>>,
+}
+
+impl Read for Metered {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.left.set(self.left.get().saturating_sub(count as u64));
+        if self.left.get() == 0 {
+            return Err(io::Error::other("ZIP directory exceeds its size limit"));
+        }
+        Ok(count)
+    }
+}
+
+impl Seek for Metered {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+fn open_zip(file: File) -> Result<zip::ZipArchive<Metered>, Error> {
+    let left = Rc::new(Cell::new(MAX_ZIP_DIRECTORY_BYTES));
+    let zip = zip::ZipArchive::new(Metered {
+        file,
+        left: left.clone(),
+    });
+    if left.replace(u64::MAX) == 0 {
+        return Err(Error::Invalid("ZIP directory exceeds its size limit"));
+    }
+    Ok(zip?)
+}
+
 pub(crate) fn valid_bundle_name(name: &str) -> bool {
     !name.contains('/') && safe_path(name).is_ok() && plugin_module(name).is_some()
 }
 
+/// Installed receipts keep this digest, so a bundle without links must keep its value.
 pub(crate) fn bundle_sha256(root: &Path, cancel: &Cancellation) -> Result<String, Error> {
-    let mut pending = vec![root.to_path_buf()];
+    let mut pending = Vec::new();
     let mut files = BTreeSet::new();
+    let mut links = BTreeMap::new();
+    if fs::symlink_metadata(root)?.is_dir() {
+        pending.push(root.to_path_buf());
+    } else {
+        // A single-file VST3 has no paths inside it.
+        files.insert(PathBuf::new());
+    }
     let mut count = 0;
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir)? {
@@ -251,7 +299,7 @@ pub(crate) fn bundle_sha256(root: &Path, cancel: &Cancellation) -> Result<String
             let path = entry.path();
             let relative = path.strip_prefix(root).map_err(|_| Error::Unavailable)?;
             count += 1;
-            if count > MAX_FILES || relative.components().count() > 12 {
+            if count > MAX_BUNDLE_ENTRIES || relative.components().count() > 12 {
                 return Err(Error::Invalid("VST3 bundle exceeds the directory limits"));
             }
             let kind = entry.file_type()?;
@@ -259,20 +307,35 @@ pub(crate) fn bundle_sha256(root: &Path, cancel: &Cancellation) -> Result<String
                 pending.push(path);
             } else if kind.is_file() {
                 files.insert(relative.to_owned());
+            } else if kind.is_symlink() {
+                links.insert(relative.to_owned(), fs::read_link(&path)?);
             } else {
                 return Err(Error::Invalid("Unexpected entry in VST3 bundle"));
             }
         }
     }
     let mut sha = Sha256::new();
-    let mut remaining = MAX_PACK_EXPANDED_BYTES;
+    let mut remaining = MAX_BUNDLE_BYTES;
     for relative in files {
-        let mut file = source::regular_file(&root.join(&relative))?;
+        let path = match relative.as_os_str().is_empty() {
+            true => root.to_owned(),
+            false => root.join(&relative),
+        };
+        let mut file = source::regular_file(&path)?;
         let name = relative.to_str().ok_or(Error::Unavailable)?;
         sha.update((name.len() as u64).to_le_bytes());
         sha.update(name.as_bytes());
         sha.update(file.metadata()?.len().to_le_bytes());
         remaining -= source::copy(&mut file, &mut sha, remaining, cancel, |_| {})?;
+    }
+    for (relative, target) in links {
+        // No file name has this length, so a link cannot stand in for a file.
+        sha.update(u64::MAX.to_le_bytes());
+        for text in [&relative, &target] {
+            let text = text.to_str().ok_or(Error::Unavailable)?;
+            sha.update((text.len() as u64).to_le_bytes());
+            sha.update(text.as_bytes());
+        }
     }
     Ok(format!("{:x}", sha.finalize()))
 }

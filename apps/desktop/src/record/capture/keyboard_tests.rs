@@ -757,3 +757,50 @@ fn f0691_rolling_boundary_keeps_only_keys_still_down_when_the_callback_starts() 
     assert_eq!(notes[0]["pitch"], 64, "{clip}");
     assert!(notes[0]["length"].as_f64().unwrap() < clip["lengthBeats"].as_f64().unwrap());
 }
+
+#[test]
+fn f0863_a_changed_track_input_keeps_the_keys_other_tracks_hold() {
+    let track = json!({"type":1,"armed":true,"instrument":{"kind":0}});
+    let (ctx, mut app, _root) = fixture(json!([track, track]));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let [a, b] = [0, 1].map(|i| session.track_id(i).unwrap());
+    app.playback.connect_recording_test_clock(session);
+    until_audio(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+    });
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    let pressed = |app: &mut Desktop, track| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.pressed_pitches(session, track)
+    };
+    until_audio(&mut app, &ctx, |app| {
+        [a, b]
+            .into_iter()
+            .all(|track| pressed(app, track) == Some(1 << 60))
+    });
+
+    // Channel 1 carries the computer keyboard.
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.dispatch(
+        Action::PanelCommands(
+            stamp,
+            vec![ndms_session::Command::SetTrackMidiInput {
+                track: a,
+                input: ndms_session::MidiInputRouting::All(!1),
+            }],
+        ),
+        &ctx,
+    );
+    // The running graph follows the edit at once instead of starting again.
+    assert_eq!(pressed(&mut app, b), Some(1 << 60));
+    frame(&mut app, &ctx, vec![]);
+    until_audio(&mut app, &ctx, |app| pressed(app, a) == Some(0));
+    assert_eq!(pressed(&mut app, b), Some(1 << 60));
+
+    frame(&mut app, &ctx, vec![key(Key::D, true)]);
+    until_audio(&mut app, &ctx, |app| {
+        pressed(app, b) == Some((1 << 60) | (1 << 64))
+    });
+    assert_eq!(pressed(&mut app, a), Some(0));
+}

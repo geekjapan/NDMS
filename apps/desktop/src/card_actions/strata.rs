@@ -26,11 +26,25 @@ impl Desktop {
         self.strata_capture.is_some() || self.card_job.as_ref().is_some_and(|job| job.storing_loop)
     }
 
+    /// The command behind the loop being recorded, or `None` once only storing it remains.
+    pub(crate) fn strata_take(&self) -> Option<ndms_realtime::SessionRequestId> {
+        self.strata_capture
+            .as_ref()
+            .filter(|capture| {
+                self.playback.card_action_pending(capture.request)
+                    || capture
+                        .observer
+                        .strata_status()
+                        .is_none_or(|status| status.recording || status.queued)
+            })
+            .map(|capture| capture.request)
+    }
+
     pub(super) fn strata_action(
         &mut self,
         ctx: &Context,
         target: &EffectTarget,
-        track: usize,
+        effect: ndms_engine::EffectId,
         action: DeviceAction,
     ) -> Result<(), String> {
         if !ndms_effects::accepts_live_action(15, action) {
@@ -53,8 +67,7 @@ impl Desktop {
             return Err("Finish the current device operation first.".into());
         }
         let layer = action.index as usize;
-        let bypassed = session.document().manifest()["tracks"][track]["devices"][target.slot]["bypassed"]
-            == true;
+        let bypassed = super::insert_row(session, effect)["bypassed"] == true;
         if !self.playback.playing || bypassed {
             if self.strata_capture.is_some() || action.id < 5 {
                 return Err("Start playback with Strata enabled to use the loop transport.".into());
@@ -101,15 +114,12 @@ impl Desktop {
         }
         let request = self
             .playback
-            .submit_card_action(session, track, target.slot, 15, action)?;
+            .submit_card_action(session, effect, 15, action)?;
         if before.recording || self.strata_capture.is_some() || !matches!(action.id, 2 | 3) {
             self.strata_capture = Some(Capture {
                 stamp: expected,
                 device,
-                effect: ndms_engine::EffectId {
-                    node: ndms_engine::NodeId::Track(track),
-                    slot: Some(target.slot),
-                },
+                effect,
                 request,
                 observer,
                 before,
@@ -150,6 +160,7 @@ impl Desktop {
             && !capture.before.recording
             && !capture.before.queued
         {
+            self.recording.strata_settled();
             return;
         }
         let status = capture.observer.strata_status();

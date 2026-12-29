@@ -4,15 +4,12 @@ use super::{documentation, project_focus, quiet_button, strong};
 use crate::{Action, settings::Translation};
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui, vec2};
 
+mod notices;
 mod release_notes;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RETURN_FOCUS: &str = "help-return-focus";
 const AUTHORS: &str = include_str!("../../../../AUTHORS");
-const STRETCH_NOTICE: &str =
-    include_str!("../../../../crates/clip/vendor/signalsmith-stretch/LICENSE.txt");
-const LINEAR_NOTICE: &str =
-    include_str!("../../../../crates/clip/vendor/signalsmith-linear/LICENSE.txt");
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
@@ -38,6 +35,7 @@ pub(crate) struct Dialog {
     source: Option<Id>,
     releases: release_notes::Range,
     initial_focus: bool,
+    notices: notices::View,
 }
 
 impl Dialog {
@@ -47,6 +45,7 @@ impl Dialog {
             source: None,
             releases: release_notes::Range::Current,
             initial_focus: true,
+            notices: Default::default(),
         }
     }
 
@@ -56,6 +55,7 @@ impl Dialog {
             source: None,
             releases,
             initial_focus: true,
+            notices: Default::default(),
         })
     }
 
@@ -69,6 +69,7 @@ impl Dialog {
         let tr = |text: &'static str| language.text(text);
         let width = (ctx.content_rect().width() - 40.0).clamp(120.0, 504.0);
         let height = (ctx.content_rect().height() - 130.0).clamp(36.0, 360.0);
+        let notices = &mut self.notices;
         let result = egui::Modal::new(Id::new("help-dialog")).show(ctx, |ui| {
             ui.set_width(width);
             let mut page = self.page;
@@ -91,7 +92,7 @@ impl Dialog {
             }
             ui.separator();
             egui::ScrollArea::vertical()
-                .id_salt(page)
+                .id_salt((page, notices.open))
                 .animated(false)
                 .auto_shrink([false, true])
                 .max_height(height)
@@ -111,7 +112,7 @@ impl Dialog {
                         }
                     }
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    content(ui, page, language, self.releases);
+                    content(ui, page, language, self.releases, notices);
                 });
             self.page = page;
             ui.separator();
@@ -180,6 +181,7 @@ pub(super) fn menu(
             source: Some(return_focus.unwrap_or(menu.response.id)),
             releases: release_notes::Range::Current,
             initial_focus: true,
+            notices: Default::default(),
         }));
     } else if opened_docs
         || (menu.inner.is_some() && ui.input(|input| input.key_pressed(Key::Escape)))
@@ -230,6 +232,7 @@ fn open_notes(ui: &Ui, response: egui::Response, actions: &mut Vec<Action>) {
             source: Some(response.id),
             releases: release_notes::Range::Current,
             initial_focus: true,
+            notices: Default::default(),
         }));
     }
 }
@@ -248,7 +251,13 @@ pub(super) fn opener_focus(ui: &Ui, response: egui::Response) -> egui::Response 
     project_focus(ui, response)
 }
 
-fn content(ui: &mut Ui, page: Page, language: &Translation, releases: release_notes::Range) {
+fn content(
+    ui: &mut Ui,
+    page: Page,
+    language: &Translation,
+    releases: release_notes::Range,
+    notices: &mut notices::View,
+) {
     let tr = |text: &'static str| language.text(text);
     match page {
         Page::About => {
@@ -269,14 +278,7 @@ fn content(ui: &mut Ui, page: Page, language: &Translation, releases: release_no
                 }
             }
         }
-        Page::Notices => {
-            ui.label(tr("Cargo dependency notices in the NDMS source tree"));
-            ui.label(egui::RichText::new("packaging/cargo-notices/").monospace());
-            ui.label(strong("Signalsmith Stretch", 14.0));
-            ui.label(STRETCH_NOTICE.trim());
-            ui.label(strong("Signalsmith Linear", 14.0));
-            ui.label(LINEAR_NOTICE.trim());
-        }
+        Page::Notices => notices.show(ui, language),
         Page::WhatsNew => release_notes::show(ui, language, releases),
     }
 }

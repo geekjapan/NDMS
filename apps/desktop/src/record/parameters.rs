@@ -186,6 +186,30 @@ pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: boo
     });
 }
 
+/// Take back what panels reported for a card that stands in for a rack child.
+/// Its parameters have no automation lane of their own.
+pub(crate) fn take_touches_of(
+    ctx: &Context,
+    device: ndms_session::DeviceId,
+) -> Vec<(usize, f64, bool)> {
+    let mut taken = Vec::new();
+    ctx.data_mut(|data| {
+        let touches = data.get_temp_mut_or_default::<Vec<(Stamp, Command, bool)>>(Id::new(TOUCHES));
+        touches.retain(|(_, command, released)| match *command {
+            Command::SetDeviceParameter {
+                device: owner,
+                index,
+                value,
+            } if owner == device => {
+                taken.push((index, value, *released));
+                false
+            }
+            _ => true,
+        });
+    });
+    taken
+}
+
 impl ParameterRecording {
     fn advance_take(&mut self, capture: &mut Capture, position: ParameterPosition) -> bool {
         let mut simplified = false;
@@ -330,22 +354,24 @@ impl ParameterRecording {
     pub(crate) fn effect_previews(
         &self,
         session: &ndms_session::ProjectSession,
-    ) -> Vec<(ndms_engine::EffectId, u32, f32)> {
+    ) -> Vec<ndms_engine::EffectTouch> {
         let stamp = session.stamp();
         self.latched
             .iter()
             .chain(&self.pointer)
             .filter(|pass| pass.stamp == stamp)
             .filter_map(|pass| {
-                let AutomationTarget::Device { device, param } = pass.target else {
-                    return None;
+                let (device, param) = match pass.target {
+                    AutomationTarget::Device { device, param } => (device, param),
+                    AutomationTarget::MasterDevice { index, param } => {
+                        (session.master_audio_device_id(index)?, param)
+                    }
+                    _ => return None,
                 };
-                let (track, slot) = session.audio_device_slot(device)?;
                 Some((
-                    ndms_engine::EffectId {
-                        node: ndms_engine::NodeId::Track(track),
-                        slot: Some(slot),
-                    },
+                    ndms_engine::EffectTarget::Insert(crate::devices_editor::insert_id(
+                        session, device,
+                    )?),
                     u32::try_from(param).ok()?,
                     pass.samples.last()?.value as f32,
                 ))
@@ -1212,6 +1238,44 @@ mod tests {
         app.dispatch(Action::Stop, &ctx);
         assert!(session(&app).document().manifest() == &previous);
         assert!(!session(&app).can_undo());
+    }
+
+    #[test]
+    fn recorded_effect_values_are_heard_on_tracks_and_the_master() {
+        use ndms_engine::{EffectId, EffectTarget, NodeId};
+        let ctx = Context::default();
+        let device = json!({"builtinKind":4});
+        let document = ProjectDocument::new()
+            .with_manifest(
+                json!({"formatVersion":39,"tracks":[{"type":0,"devices":[device]}],
+                "master":{"devices":[{"builtinKind":1},device]}}),
+            )
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        let track = session(&app).track_id(0).unwrap();
+        let track = session(&app).device_id(track, DeviceKind::Audio, 0);
+        let master = session(&app).master_audio_device_id(1);
+        for (device, node, slot, value) in [
+            (track, NodeId::Track(0), 0, -3.),
+            (master, NodeId::Master, 1, -9.),
+        ] {
+            app.dispatch(
+                Action::ControllerCommands(vec![Command::SetDeviceParameter {
+                    device: device.unwrap(),
+                    index: 0,
+                    value,
+                }]),
+                &ctx,
+            );
+            let slot = Some(slot);
+            let target = EffectTarget::Insert(EffectId { node, slot });
+            let heard = app.parameter_recording.effect_previews(session(&app));
+            assert!(heard.contains(&(target, 0, value as f32)), "{heard:?}");
+        }
     }
 
     #[test]

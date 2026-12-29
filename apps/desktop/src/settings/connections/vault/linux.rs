@@ -59,10 +59,8 @@ impl Vault for Native {
     }
 
     fn save(&self, token: &Token) -> bool {
-        matches!(
-            self.run(&["store", "--label=NDMS (GitHub themes)"], Some(token)),
-            Ok(Some(_))
-        )
+        let label = format!("--label={}", self.label);
+        matches!(self.run(&["store", &label], Some(token)), Ok(Some(_)))
     }
 
     fn forget(&self) -> bool {
@@ -101,6 +99,7 @@ esac
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
         let vault = Native {
             account: "github-themes-mock".into(),
+            label: "NDMS (GitHub themes)",
             tool,
         };
         assert!(vault.save(&Token("0".repeat(16))));

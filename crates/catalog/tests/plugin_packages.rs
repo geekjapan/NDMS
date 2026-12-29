@@ -320,7 +320,6 @@ fn unsafe_or_inconsistent_archives_leave_no_installed_bundle() {
 
     for (case, bytes) in [
         ("exact duplicate paths", duplicate),
-        ("multiple bundles", archive("Other.vst3/Contents/module")),
         (
             "case collision",
             archive("release/Test.vst3/contents/Readme"),
@@ -334,10 +333,6 @@ fn unsafe_or_inconsistent_archives_leave_no_installed_bundle() {
             archive("release/Test.vst3/Other.vst3/Contents/module"),
         ),
         ("traversal", archive("../escaped")),
-        (
-            "symlink outside declared bundle",
-            zip(&[(&module_entry, b"fixture")], true),
-        ),
         ("module empty", zip(&[(&module_entry, b"")], false)),
         (
             "module missing",
@@ -385,7 +380,7 @@ fn unsupported_plugin_manifests_are_reference_only() {
             json!([BUNDLE, format!("{BUNDLE}/Contents/Other.vst3")]),
         ),
         ("bundles", json!(["../Test.vst3"])),
-        ("size", json!(64 * 1024 * 1024 + 1)),
+        ("size", json!(2_u64 * 1024 * 1024 * 1024 + 1)),
     ] {
         let mut invalid = fixture.clone();
         let asset = &mut invalid["plugins"][0]["versions"][0]["assets"][platform()];
@@ -652,7 +647,7 @@ fn f1687_unsafe_or_incomplete_archives_install_nothing() {
     let entry = |path: &str, kind| {
         with(&|out| out.append(&raw(path, kind, 0), &b""[..]).map(drop).unwrap())
     };
-    use tar::EntryType::{Char, Link, Regular, Symlink};
+    use tar::EntryType::{Char, Link, Regular};
     let one_bundle = tar(&files[..1]);
     let cut = gz(&tar(&files));
     for (case, reason, name, inner, bytes) in [
@@ -672,7 +667,11 @@ fn f1687_unsafe_or_incomplete_archives_install_nothing() {
         ),
         (
             "repeated path",
-            "exactly the declared",
+            if cfg!(windows) {
+                "conflicting"
+            } else {
+                "exactly the declared"
+            },
             "a.tar",
             None,
             entry(BUNDLE, Regular),
@@ -685,32 +684,35 @@ fn f1687_unsafe_or_incomplete_archives_install_nothing() {
             entry("release/readme.TXT", Regular),
         ),
         (
-            "symlink",
+            "hard link in a bundle",
             "Links and special",
             "a.tar",
             None,
-            entry("release/link", Symlink),
+            entry("release/Test.vst3/link", Link),
         ),
         (
-            "hard link",
+            "device in a bundle",
             "Links and special",
             "a.tar",
             None,
-            entry("release/link", Link),
+            entry("release/Test.vst3/null", Char),
         ),
         (
-            "device",
-            "Links and special",
-            "a.tar",
-            None,
-            entry("release/null", Char),
-        ),
-        (
-            "undeclared bundle",
+            "bundle in a bundle",
             "exactly the declared",
             "a.tar",
             None,
-            entry("Third.vst3/module", Regular),
+            entry("release/Test.vst3/Third.vst3/module", Regular),
+        ),
+        (
+            "bundle too large to approve",
+            "larger than NDMS can approve",
+            "a.tar",
+            None,
+            with(&|out| {
+                let header = raw("release/Test.vst3/huge", Regular, 512 << 20);
+                out.append(&header, &b""[..]).unwrap();
+            }),
         ),
         (
             "expanded size",
@@ -780,6 +782,334 @@ fn f1687_unsafe_or_incomplete_archives_install_nothing() {
     }
 }
 
+/// A tar entry without data. `target` is used by links.
+fn special(out: &mut tar::Builder<Vec<u8>>, path: &str, kind: tar::EntryType, target: &str) {
+    let mut header = tar::Header::new_gnu();
+    header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+    header.set_entry_type(kind);
+    header.set_link_name_literal(target).unwrap();
+    header.set_size(0);
+    header.set_cksum();
+    out.append(&header, &b""[..]).unwrap();
+}
+
+fn regular(out: &mut tar::Builder<Vec<u8>>, path: &str, bytes: &[u8]) {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    out.append_data(&mut header, path, bytes).unwrap();
+}
+
+/// Nota's `PluginStore.Place` copies only the bundles that the registry declares.
+#[test]
+fn f1687_items_beside_the_declared_bundles_are_skipped_and_reported() {
+    use tar::EntryType::{Char, Link, Symlink};
+    type Add = fn(&mut tar::Builder<Vec<u8>>);
+    let root = tempfile::tempdir().unwrap();
+    let files = two_bundles();
+    let archive = |add: Add| {
+        let mut out = tar::Builder::new(Vec::new());
+        add(&mut out);
+        for (path, bytes) in &files {
+            regular(&mut out, path, bytes);
+        }
+        add_end(&mut out);
+        out.into_inner().unwrap()
+    };
+    fn add_end(out: &mut tar::Builder<Vec<u8>>) {
+        regular(out, "Third.vst3/Contents/x86_64-linux/Third.so", b"x");
+    }
+    let linked_zip = {
+        let module_entry = format!("{BUNDLE}/{}", module());
+        let second = format!("{SECOND}/{}", module().replace("Test", "Second"));
+        zip(
+            &[
+                (&module_entry, b"first module"),
+                (&second, b"second module"),
+                ("Third.vst3/module", b"x"),
+            ],
+            true,
+        )
+    };
+    let cases: [(&str, Vec<u8>, &[&str]); 5] = [
+        (
+            "a.tar",
+            archive(|out| special(out, "release/link", Symlink, "/etc")),
+            &["release/link", "Third.vst3"],
+        ),
+        (
+            "a.tar",
+            archive(|out| special(out, "release/link", Link, "../outside")),
+            &["release/link", "Third.vst3"],
+        ),
+        (
+            "a.tar",
+            archive(|out| special(out, "release/null", Char, "")),
+            &["release/null", "Third.vst3"],
+        ),
+        (
+            "a.tar",
+            archive(|out| regular(out, "Third.vst3/Contents/moduleinfo.json", b"{}")),
+            &["Third.vst3"],
+        ),
+        ("a.zip", linked_zip, &["Third.vst3", "release/link"]),
+    ];
+    for (name, bytes, names) in cases {
+        let dir = tempfile::tempdir_in(root.path()).unwrap();
+        let (store, key, installed) = install(dir.path(), name, &bytes, |_| {});
+        let installed = installed.unwrap_or_else(|error| panic!("{names:?}: {error}"));
+        assert_eq!(installed[0].skipped.names, names);
+        assert_eq!(installed[0].skipped.count, names.len());
+        assert_eq!(store.installed().unwrap(), installed);
+        let bundle = store.installed_plugin_path(&key).unwrap().unwrap();
+        let mut placed: Vec<_> = fs::read_dir(bundle.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        placed.sort();
+        assert_eq!(placed, ["Second.vst3", "Test.vst3"], "{names:?}");
+    }
+    // Ordinary documentation is not worth a report.
+    let (_, _, installed) = install(
+        &root.path().join("plain"),
+        "a.tar",
+        &tar(&[
+            (files[0].0.as_str(), files[0].1),
+            (files[1].0.as_str(), files[1].1),
+            ("release/README.txt", b"ignored"),
+        ]),
+        |_| {},
+    );
+    assert!(installed.unwrap()[0].skipped.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn f1687_relative_links_inside_a_bundle_are_kept_and_verified() {
+    use tar::EntryType::Symlink;
+    let root = tempfile::tempdir().unwrap();
+    let mut out = tar::Builder::new(Vec::new());
+    // The links come before the files they lead to.
+    let frameworks = format!("{BUNDLE}/Contents/Frameworks");
+    let links = [
+        ("Versions/Current", "A"),
+        ("Module", "Versions/Current/Module"),
+        ("alias", "../Frameworks/./Module"),
+        ("Folder", "Versions/Current/"),
+    ];
+    for (path, target) in links {
+        special(&mut out, &format!("{frameworks}/{path}"), Symlink, target);
+    }
+    for (path, bytes) in two_bundles() {
+        regular(&mut out, &path, bytes);
+    }
+    regular(
+        &mut out,
+        &format!("{frameworks}/Versions/A/Module"),
+        b"framework",
+    );
+    let bytes = out.into_inner().unwrap();
+    let (store, key, installed) = install(root.path(), "a.tar", &bytes, |_| {});
+    assert!(installed.unwrap()[0].skipped.is_empty());
+    let bundle = store.installed_plugin_path(&key).unwrap().unwrap();
+    let folder = bundle.join("Contents/Frameworks");
+    for (path, target) in links {
+        assert_eq!(fs::read_link(folder.join(path)).unwrap(), Path::new(target));
+    }
+    assert_eq!(fs::read(folder.join("alias")).unwrap(), b"framework");
+    // The digest covers where a link leads, even if the files stay the same.
+    fs::remove_file(folder.join("alias")).unwrap();
+    std::os::unix::fs::symlink("Versions/A/Module", folder.join("alias")).unwrap();
+    assert!(store.installed_plugin_path(&key).is_err());
+}
+
+#[test]
+fn f1687_links_that_leave_a_bundle_install_nothing() {
+    use tar::EntryType::Symlink;
+    let root = tempfile::tempdir().unwrap();
+    let bundle = |links: &[(&str, &str)], after: Option<&str>| {
+        let mut out = tar::Builder::new(Vec::new());
+        for (path, bytes) in two_bundles() {
+            regular(&mut out, &path, bytes);
+        }
+        for (path, target) in links {
+            special(&mut out, &format!("{BUNDLE}/{path}"), Symlink, target);
+        }
+        if let Some(path) = after {
+            regular(&mut out, &format!("{BUNDLE}/{path}"), b"written through");
+        }
+        out.into_inner().unwrap()
+    };
+    for (case, bytes) in [
+        ("absolute", bundle(&[("link", "/etc/passwd")], None)),
+        ("parent", bundle(&[("link", "../Second.vst3")], None)),
+        (
+            "parent through a link",
+            bundle(
+                &[
+                    ("Contents/up", ".."),
+                    ("link", "Contents/up/../Second.vst3"),
+                ],
+                None,
+            ),
+        ),
+        ("cycle", bundle(&[("a", "b"), ("b", "a")], None)),
+        ("own folder", bundle(&[("Contents/up", ".")], None)),
+        (
+            "folders that lead to each other",
+            bundle(&[("A/to-b", "../B"), ("B/to-a", "../A")], None),
+        ),
+        ("missing", bundle(&[("link", "Contents/none")], None)),
+        ("empty", bundle(&[("link", "")], None)),
+        (
+            "file as a folder",
+            bundle(&[("link", "Contents/Resources/../../link2/x")], None),
+        ),
+        (
+            "file under a link",
+            bundle(&[("link", "Contents")], Some("link/file")),
+        ),
+        (
+            "same name later",
+            bundle(&[("link", "Contents")], Some("link")),
+        ),
+        ("bundle", {
+            let mut out = tar::Builder::new(Vec::new());
+            special(&mut out, BUNDLE, Symlink, "Second.vst3");
+            for (path, bytes) in &two_bundles()[1..] {
+                regular(&mut out, path, bytes);
+            }
+            out.into_inner().unwrap()
+        }),
+    ] {
+        let dir = tempfile::tempdir_in(root.path()).unwrap();
+        let (store, _, result) = install(dir.path(), "a.tar", &bytes, |_| {});
+        assert!(result.is_err(), "{case}");
+        assert!(store.installed().unwrap().is_empty(), "{case}");
+        let left: Vec<_> = fs::read_dir(dir.path().join("store"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [".lock"], "{case}");
+    }
+}
+
+/// Run alone: it compares the peak memory of the whole process.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "writes and installs a 400 MiB package"]
+fn f1687_large_packages_are_installed_without_holding_them_in_memory() {
+    let peak = || -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status
+            .lines()
+            .find(|line| line.starts_with("VmHWM"))
+            .unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    const MIB: usize = 1024 * 1024;
+    const LARGE: usize = 200 * MIB;
+    let root = tempfile::tempdir().unwrap();
+    let mut out = ZipWriter::new(fs::File::create_new(root.path().join("large.zip")).unwrap());
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (path, bytes) in two_bundles() {
+        out.start_file(path, options).unwrap();
+        out.write_all(bytes).unwrap();
+    }
+    let block: Vec<u8> = (0..MIB).map(|index| ((index * 31) >> 3) as u8).collect();
+    for path in [
+        format!("{BUNDLE}/Contents/Resources/samples"),
+        "manual.pdf".into(),
+    ] {
+        out.start_file(path, options).unwrap();
+        for _ in 0..LARGE / MIB {
+            out.write_all(&block).unwrap();
+        }
+    }
+    out.finish().unwrap();
+    let mut sha = Sha256::new();
+    let mut file = fs::File::open(root.path().join("large.zip")).unwrap();
+    std::io::copy(&mut file, &mut sha).unwrap();
+    let size = file.metadata().unwrap().len();
+    let mut index = index("1.0", b"");
+    let asset = &mut index["plugins"][0]["versions"][0]["assets"][platform()];
+    asset["url"] = json!("large.zip");
+    asset["size"] = json!(size);
+    asset["sha256"] = json!(format!("{:x}", sha.finalize()));
+    asset["bundles"] = json!([BUNDLE, SECOND]);
+    fs::write(root.path().join("index.json"), index.to_string()).unwrap();
+    let source = Source::file(&root.path().join("index.json")).unwrap();
+    let catalog = Catalog::load(source, &Cancellation::default()).unwrap();
+    let store = Store::new(root.path().join("store"));
+    let key = catalog.packages()[0].key.clone();
+    let before = peak();
+    let plan = store
+        .plan_desktop_install(&catalog, std::slice::from_ref(&key))
+        .unwrap();
+    store
+        .apply(plan, "INSTALL", &Cancellation::default(), |_| {})
+        .unwrap();
+    let grown = peak() - before;
+    println!(
+        "package {} KiB, peak memory grew by {grown} KiB",
+        size / 1024
+    );
+    assert!(grown < 16 * 1024, "{grown} KiB");
+    let bundle = store.installed_plugin_path(&key).unwrap().unwrap();
+    let copied = fs::metadata(bundle.join("Contents/Resources/samples")).unwrap();
+    assert_eq!(copied.len(), LARGE as u64);
+}
+
+/// Receipts from before links were kept must still match their bundles.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn f1687_receipts_from_earlier_versions_still_verify() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = ".package-0123456789ab";
+    let bundle = root.path().join(folder).join("Test.vst3");
+    fs::create_dir_all(bundle.join("Contents/x86_64-linux")).unwrap();
+    fs::create_dir_all(bundle.join("Contents/Resources")).unwrap();
+    fs::write(bundle.join(module()), b"synthetic module").unwrap();
+    fs::write(bundle.join("Contents/Resources/preset.json"), b"{}").unwrap();
+    let key = Key {
+        kind: Kind::Plugin,
+        id: "earlier".into(),
+    };
+    let write = |bundle_sha256: Value, name: &str| {
+        let receipt = json!({"installed": [{
+            "key": key, "name": "Earlier", "version": "1.0", "license": "MIT", "author": "Test",
+            "attribution": "", "publisherSource": "", "catalogSource": "", "assetSource": "",
+            "sha256": "00".repeat(32), "catalogSha256": "00".repeat(32), "size": 1,
+            "installedAt": 0, "directory": folder, "pluginBundle": name,
+            "bundleSha256": bundle_sha256,
+        }]});
+        fs::write(root.path().join("installed.json"), receipt.to_string()).unwrap();
+    };
+    let store = Store::new(root.path().to_owned());
+    // Written by the previous version for the same two files.
+    write(
+        json!("b5b4f9ec984ed1a65078b667366c1187e0e2009140478c6ab784e0cfbc7f2af9"),
+        "Test.vst3",
+    );
+    assert_eq!(store.installed_plugin_path(&key).unwrap(), Some(bundle));
+
+    // A single file, as Windows packages can be, needs a digest too.
+    let file = root.path().join(folder).join("Single.vst3");
+    fs::write(&file, b"module").unwrap();
+    write(
+        json!("489d682d58783225e522b93f67b95f93bc30caa117e3bc718a4249a2895fce68"),
+        "Single.vst3",
+    );
+    assert_eq!(
+        store.installed_plugin_path(&key).unwrap(),
+        Some(file.clone())
+    );
+    fs::write(&file, b"MODULE").unwrap();
+    assert!(store.installed_plugin_path(&key).is_err());
+    fs::write(&file, b"module").unwrap();
+    write(Value::Null, "Single.vst3");
+    assert!(store.installed_plugin_path(&key).is_err());
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn f1687_macos_archives_are_reference_only_on_other_systems() {
@@ -813,6 +1143,8 @@ fn f1687_disk_images_and_installers_install_without_running() {
         fs::write(path, bytes).unwrap();
     }
     std::os::unix::fs::symlink("/Library", payload.join("Install here")).unwrap();
+    let link = payload.join(BUNDLE).join("Contents/link");
+    std::os::unix::fs::symlink("MacOS", link).unwrap();
     let scripts = root.path().join("scripts");
     let ran = root.path().join("ran");
     fs::create_dir(&scripts).unwrap();
@@ -863,6 +1195,9 @@ fn f1687_disk_images_and_installers_install_without_running() {
             .unwrap();
         let module = second.join(module().replace("Test", "Second"));
         assert_eq!(fs::read(module).unwrap(), b"second module");
+        let first = store.installed_plugin_path(&key).unwrap().unwrap();
+        let link = fs::read_link(first.join("Contents/link")).unwrap();
+        assert_eq!(link, Path::new("MacOS"));
         assert!(!ran.exists(), "installer scripts must not run");
     }
 }

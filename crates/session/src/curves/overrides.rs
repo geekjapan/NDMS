@@ -22,7 +22,6 @@ pub(crate) enum ManualTarget {
     Parameter(DeviceId, usize),
     Custom(DeviceId, u32),
     RackMidi(DeviceId, usize, usize, usize),
-    RackMacro(DeviceId, usize),
     RackCustom(DeviceId, crate::RackCustomParameter),
     HostedParameter(DeviceId, crate::PluginId, u32),
     RackHostedParameter {
@@ -67,7 +66,7 @@ impl ManualTarget {
                         value: Some(_),
                         ..
                     },
-            } => Some(Self::RackMacro(rack, index)),
+            } => Some(Self::Parameter(rack, index)),
             Command::SetTempo { .. } => Some(Self::Tempo),
             _ => None,
         }
@@ -148,47 +147,21 @@ impl ManualTarget {
                         && super::RackMidiLane::matches(lane, chain, slot)
                 });
             }
-            Self::RackMacro(rack, index) => {
-                let pos = ids.device_position(rack)?;
-                let slot = pos.index as i64;
-                return locate_lane(manifest, Some(pos.track), |lane| {
-                    lane["chain"].is_null()
-                        && match pos.kind {
-                            DeviceKind::Midi => {
-                                lane["target"] == 4
-                                    && lane["deviceIndex"] == slot
-                                    && lane["paramIndex"] == index
-                            }
-                            kind => {
-                                let device = if kind == DeviceKind::Audio { slot } else { -1 };
-                                lane["target"] == 3
-                                    && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
-                                    && lane["pluginParamId"]
-                                        .as_str()
-                                        .and_then(|id| id.strip_prefix("macro"))
-                                        .and_then(|number| number.parse::<usize>().ok())
-                                        .and_then(|number| number.checked_sub(1))
-                                        == Some(index)
-                            }
-                        }
-                });
-            }
             Self::Parameter(device, parameter) => {
-                let pos = ids.device_position(device)?;
-                let (target, device) = match pos.kind {
-                    DeviceKind::Audio => (2, pos.index as i64),
-                    DeviceKind::Midi => (4, pos.index as i64),
-                    DeviceKind::Instrument => {
-                        let node = crate::device::node(manifest, pos);
-                        parameter_id = ndms_instruments::named_automation_parameter(
-                            crate::device::code(node, pos.kind).ok()?,
-                            parameter,
-                        )
-                        .map(ParameterId::Builtin);
-                        (if parameter_id.is_some() { 3 } else { 2 }, -1)
-                    }
+                let location = crate::device::Location::resolve(ids, device).ok()?;
+                let kind = location.kind();
+                parameter_id = crate::device::code(location.node(manifest), kind)
+                    .ok()
+                    .and_then(|code| crate::device::automation_id(kind, code, parameter))
+                    .map(ParameterId::Builtin);
+                let named = if parameter_id.is_some() { 3 } else { 2 };
+                let (target, device) = match kind {
+                    DeviceKind::Audio => (named, location.index() as i64),
+                    DeviceKind::Midi => (4, location.index() as i64),
+                    DeviceKind::Instrument => (named, -1),
                 };
-                (Some(pos.track), target, device, parameter as i64)
+                let track = location.track().ok().map(|pos| pos.track);
+                (track, target, device, parameter as i64)
             }
         };
         locate_lane(manifest, track, |lane| {
