@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Routing {
     physical: OutputConfig,
+    latency_ns: u64,
     mono_mix: Option<(OutputConfig, Vec<f32>)>,
 }
 
@@ -17,7 +18,12 @@ impl Routing {
             let scratch = vec![0.0; frames as usize * usize::from(mix.channels)];
             (mix, scratch)
         });
-        Self { physical, mono_mix }
+        let latency_ns = input::asio::latency_ns(physical.latency_frames, physical.sample_rate);
+        Self {
+            physical,
+            mono_mix,
+            latency_ns,
+        }
     }
 
     pub(super) fn render(
@@ -26,7 +32,11 @@ impl Routing {
         output: &mut [f32],
         counters: &Counters,
         monitor: &mut MonitorEndpoint,
+        callback_ns: u64,
     ) {
+        counters
+            .callback_host_time
+            .store(callback_ns.saturating_add(self.latency_ns), Relaxed);
         let (main, cue) = counters.output_pairs(&self.physical);
         if main.left != main.right {
             write_routed_output(
@@ -88,7 +98,7 @@ fn f2062_mono_asio_route_switches_to_stereo_on_the_next_block() {
             pair: ChannelPair { left: 4, right: 4 },
             cue_pair: Some(ChannelPair { left: 2, right: 3 }),
             buffer_frames: Some(1),
-            latency_frames: None,
+            latency_frames: Some(12),
             sample_format: "ASIO".into(),
         },
         1,
@@ -104,9 +114,10 @@ fn f2062_mono_asio_route_switches_to_stereo_on_the_next_block() {
             }),
         )
         .unwrap();
+    let before = 1_000_000_000;
     let mut render = || {
         let mut output = [f32::NAN; 5];
-        routing.render(&mut endpoint, &mut output, &counters, &mut monitor);
+        routing.render(&mut endpoint, &mut output, &counters, &mut monitor, before);
         output
     };
 
@@ -121,4 +132,6 @@ fn f2062_mono_asio_route_switches_to_stereo_on_the_next_block() {
     assert_eq!(render(), [0.0; 5]);
     assert_eq!(control.snapshot().position, 1);
     assert_eq!(counters.callback_count.load(Relaxed), 4);
+    // ASIO reports 12 frames at 48 kHz between the switch and audible output.
+    assert_eq!(counters.callback_host_time.load(Relaxed), before + 250_000);
 }

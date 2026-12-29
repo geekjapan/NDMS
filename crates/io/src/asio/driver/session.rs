@@ -12,8 +12,35 @@ use std::{slice, thread};
 
 use crate::asio_format::{SampleFormat, clear};
 
-use super::abi::Buffer;
-use super::{DriverConfig, Render};
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
+
+#[derive(Debug, Clone)]
+pub struct DriverConfig {
+    pub driver_name: String,
+    pub sample_rate: u32,
+    pub rate_refused: bool,
+    pub buffer_frames: u32,
+    pub input_latency: u32,
+    pub output_latency: u32,
+    pub input_channels: Vec<String>,
+    pub output_channels: Vec<String>,
+    pub supported_inputs: Vec<bool>,
+    /// The driver may restrict buffered input channels to the requested pair.
+    pub active_inputs: Vec<bool>,
+    pub supported_outputs: Vec<bool>,
+}
+
+pub(super) type Render = Box<dyn FnMut(Option<i64>, &[f32], &mut [f32]) + Send>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Buffer {
+    pub(super) input: i32,
+    pub(super) channel: i32,
+    pub(super) halves: [*mut u8; 2],
+}
 
 const OPEN: u8 = 1;
 const BUSY: u8 = 2;
@@ -26,6 +53,7 @@ pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const RESET: u32 = 1;
 pub(super) const LATENCIES: u32 = 4;
 pub(super) const RATE: u32 = 8;
+#[cfg(all(windows, target_pointer_width = "64"))]
 pub(super) const PANEL_FAILED: u32 = 16;
 pub(super) const FAILED: u32 = 32;
 const RESET_PENDING: u32 = 64;
@@ -254,6 +282,7 @@ pub(super) trait Device {
     fn start(&self) -> Result<(), String>;
     fn stop(&self) -> Result<(), String>;
     fn dispose_buffers(&self) -> Result<(), String>;
+    #[cfg(all(windows, target_pointer_width = "64"))]
     fn control_panel(&self) -> Result<(), String>;
 }
 

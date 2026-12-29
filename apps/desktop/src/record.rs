@@ -1390,7 +1390,10 @@ impl RecordingState {
                     ui.label("Output frames");
                     ui.add(egui::DragValue::new(&mut self.settings.delay_out).range(0..=96_000));
                 });
-                ui.label(secondary("Use measurements at the selected device’s sample rate. Zero disables correction."));
+                ui.label(secondary("Enter the remaining delay in frames at the current sample rate. Zero turns off manual correction."));
+                if self.settings.audio_device.as_deref().is_some_and(|id| id.starts_with("asio:")) {
+                    ui.label(secondary("ASIO timing already includes the latencies reported by the driver. If you previously entered the full round trip, recalibrate from zero."));
+                }
             });
         }
         ui.collapsing("Punch and loop", |ui| {

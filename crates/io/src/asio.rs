@@ -230,14 +230,17 @@ impl Device {
         let mut routing = asio_output::Routing::new(config.clone(), info.buffer_frames);
         let channels = usize::from(config.channels);
         let mut cursor = 0i64;
+        let _ = midi_host_time();
         driver
             .start(Box::new(move |position, samples, output| {
+                // Use the same switch time for both sides of the device round trip.
+                let callback_ns = midi_host_time();
                 if let Some(writer) = writer.as_mut() {
                     let start = position.unwrap_or(cursor);
-                    writer.process(Some(start), samples);
+                    writer.process_at(Some(start), samples, callback_ns);
                     cursor = start.saturating_add((output.len() / channels) as i64);
                 }
-                routing.render(&mut endpoint, output, &counters, &mut monitor);
+                routing.render(&mut endpoint, output, &counters, &mut monitor, callback_ns);
             }))
             .map_err(|detail| backend_error("start ASIO callbacks", detail))?;
         Ok((Stream::Asio(Box::new(Active { driver, input })), config))

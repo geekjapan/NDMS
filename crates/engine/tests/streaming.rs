@@ -144,7 +144,8 @@ fn paused_attach_warms_only_the_current_span_at_high_playback_rates() {
 fn attach_only_requests_the_loop_head_when_this_callback_wraps() {
     let (_dir, doc, _) = project(2);
     let mut manifest = doc.manifest().clone();
-    let start = 11 * PAGE + 32;
+    // The two sides of the wrap used to compete for one direct-mapped slot.
+    let start = 9 * PAGE + 32;
     let end = 17 * PAGE + 512;
     manifest["transport"] = json!({
         "bpm":120, "loopOn":true,

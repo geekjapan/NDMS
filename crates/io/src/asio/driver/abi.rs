@@ -5,6 +5,8 @@ use std::ffi::c_void;
 
 use windows_sys::core::GUID;
 
+pub(super) use super::session::Buffer;
+
 pub(super) const OK: i32 = 0;
 
 #[repr(C)]
@@ -55,14 +57,6 @@ pub(super) struct ChannelInfo {
     pub(super) group: i32,
     pub(super) format: i32,
     pub(super) name: [u8; 32],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Buffer {
-    pub(super) input: i32,
-    pub(super) channel: i32,
-    pub(super) halves: [*mut u8; 2],
 }
 
 #[repr(C)]

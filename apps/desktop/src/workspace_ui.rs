@@ -2391,11 +2391,9 @@ impl Desktop {
                     {
                         ui.small(fps);
                     }
-                    if let Some(action) =
-                        self.playback
-                            .audio_status()
-                            .controls(ui, language, self.recording.busy())
-                    {
+                    let audio = self.playback.audio_status();
+                    let dropout = self.playback.dropout_notice(&audio, ctx, language);
+                    if let Some(action) = audio.controls(ui, language, self.recording.busy()) {
                         actions.push(action);
                     }
                     let issue_count = self.workspace.as_ref().map_or(0, Workspace::issue_count);
@@ -2445,6 +2443,8 @@ impl Desktop {
                         (tr("Playback unavailable for this project").into(), WARNING)
                     } else if self.playback.preparing {
                         (tr("Preparing the audio graph…").into(), MUTED)
+                    } else if let Some(message) = dropout {
+                        (message, WARNING)
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {
                             self.playback.hosted_graph_ready(&workspace.session)

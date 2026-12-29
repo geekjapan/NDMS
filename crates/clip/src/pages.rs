@@ -9,6 +9,7 @@ use std::sync::{
 
 pub const PAGE_FRAMES: usize = 8192;
 pub(crate) const CACHE_PAGES: usize = 8;
+const WAYS: usize = 4;
 const SYNCHRONOUS: u64 = 1 << 63;
 const REVERSE: u64 = 1 << 62;
 const INDEX_BITS: u64 = (1 << 30) - 1;
@@ -61,6 +62,7 @@ impl PageObserver {
 struct Page {
     version: AtomicU64,
     identity: AtomicU64,
+    stamp: AtomicU64,
     samples: Box<[AtomicU64]>,
 }
 
@@ -69,6 +71,7 @@ impl Page {
         Self {
             version: AtomicU64::new(0),
             identity: AtomicU64::new(u64::MAX),
+            stamp: AtomicU64::new(0),
             samples: (0..PAGE_FRAMES).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -98,6 +101,7 @@ pub struct ClipPages {
     frames: usize,
     slots: Box<[Page]>,
     head: OnceLock<(usize, Box<[Page]>)>,
+    access: AtomicU64,
     request: AtomicU64,
     settled: AtomicU64,
     observer: PageObserver,
@@ -112,6 +116,7 @@ impl ClipPages {
             frames,
             slots: (0..slots).map(|_| Page::new()).collect(),
             head: OnceLock::new(),
+            access: AtomicU64::new(1),
             request: AtomicU64::new(0),
             settled: AtomicU64::new(0),
             observer: PageObserver(Arc::new(PageCounters {
@@ -146,18 +151,38 @@ impl ClipPages {
         });
     }
 
-    fn slot(&self, page: usize) -> &Page {
-        if let Some((first, head)) = self.head.get()
-            && let Some(offset) = page.checked_sub(*first)
-            && let Some(pinned) = head.get(offset)
-        {
-            return pinned;
+    fn pinned(&self, page: usize) -> Option<&Page> {
+        let (first, head) = self.head.get()?;
+        head.get(page.checked_sub(*first)?)
+    }
+
+    fn candidates(&self, page: usize) -> &[Page] {
+        if self.frames.div_ceil(PAGE_FRAMES) <= CACHE_PAGES {
+            return &self.slots[page..=page];
         }
-        &self.slots[page % self.slots.len()]
+        let base = (page % (CACHE_PAGES / WAYS)) * WAYS;
+        &self.slots[base..base + WAYS]
+    }
+
+    fn slot(&self, page: usize) -> Option<&Page> {
+        self.pinned(page).or_else(|| {
+            self.candidates(page)
+                .iter()
+                .find(|slot| slot.identity.load(Ordering::Relaxed) == page as u64)
+        })
+    }
+
+    fn touch(&self, slot: &Page) {
+        let stamp = self.access.fetch_add(1, Ordering::Relaxed);
+        slot.stamp.store(stamp, Ordering::Relaxed);
     }
 
     pub fn resident(&self, page: usize) -> bool {
-        page < self.frames.div_ceil(PAGE_FRAMES) && self.slot(page).read(page, 0).is_some()
+        page < self.frames.div_ceil(PAGE_FRAMES)
+            && self
+                .slot(page)
+                .and_then(|slot| slot.read(page, 0))
+                .is_some()
     }
 
     pub fn preroll_window(&self, mut window: PageWindow) -> PageWindow {
@@ -188,6 +213,12 @@ impl ClipPages {
         let pages = self.frames.div_ceil(PAGE_FRAMES);
         if pages == 0 || window.first > window.last || window.last >= pages {
             return;
+        }
+        // Refresh only the playback span, never speculative pages or worker polls.
+        for page in (window.first..=window.last).take(CACHE_PAGES) {
+            if let Some(slot) = self.slot(page) {
+                self.touch(slot);
+            }
         }
         if read_ahead {
             let count = window.last - window.first + 1;
@@ -237,7 +268,19 @@ impl ClipPages {
     }
 
     pub fn publish(&self, page: usize, frames: &[[f32; 2]], synchronous: bool) {
-        let slot = self.slot(page);
+        let slot = self.slot(page).unwrap_or_else(|| {
+            let request = self.requested();
+            // Preserve the rest of the window even while filling it in reverse.
+            self.candidates(page)
+                .iter()
+                .min_by_key(|slot| {
+                    let id = slot.identity.load(Ordering::Relaxed) as usize;
+                    let needed =
+                        request.is_some_and(|r| (r.window.first..=r.window.last).contains(&id));
+                    (needed, slot.stamp.load(Ordering::Relaxed))
+                })
+                .expect("a valid WAV page has a cache set")
+        });
         slot.version.fetch_add(1, Ordering::AcqRel);
         for (word, &[left, right]) in slot.samples.iter().zip(frames) {
             word.store(
@@ -245,6 +288,7 @@ impl ClipPages {
                 Ordering::Relaxed,
             );
         }
+        self.touch(slot);
         slot.identity.store(page as u64, Ordering::Relaxed);
         slot.version.fetch_add(1, Ordering::Release);
         let fills = if synchronous {
@@ -267,7 +311,7 @@ impl ClipPages {
                 return Some([0.0; 2]);
             }
             let page = frame / PAGE_FRAMES;
-            self.slot(page).read(page, frame % PAGE_FRAMES)
+            self.slot(page)?.read(page, frame % PAGE_FRAMES)
         };
         match (
             read(frame),
@@ -281,5 +325,39 @@ impl ClipPages {
                 [0.0; 2]
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_keeps_a_hot_page_across_colliding_prefetches() {
+        let cache = ClipPages::new(48_000, 40 * PAGE_FRAMES);
+        for page in [0, 8, 16, 24] {
+            cache.publish(page, &[[page as f32 + 1.0; 2]; 2], true);
+        }
+        cache.request(
+            PageWindow {
+                first: 0,
+                last: 0,
+                reverse: false,
+            },
+            false,
+        );
+        cache.request_exact_async(PageWindow {
+            first: 32,
+            last: 32,
+            reverse: false,
+        });
+        cache.publish(32, &[[33.0; 2]; 2], false);
+
+        for page in [0, 16, 24, 32] {
+            let frame = (page * PAGE_FRAMES) as f64;
+            assert_eq!(cache.interpolate(frame), [page as f32 + 1.0; 2]);
+        }
+        assert!(!cache.resident(8));
+        assert_eq!(cache.observer().stats().rt_underruns, 0);
     }
 }

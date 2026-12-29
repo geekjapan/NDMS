@@ -24,6 +24,33 @@ enum BufferOwner {
 }
 
 #[derive(Default)]
+pub(super) struct DropoutCounter {
+    baseline: u64,
+    reported: u64,
+    notice_until: f64,
+}
+
+impl DropoutCounter {
+    fn count(&self, total: u64) -> u64 {
+        total.saturating_sub(self.baseline)
+    }
+
+    fn log_new(&mut self, total: u64) -> bool {
+        use std::io::Write;
+        if total <= self.reported {
+            return false;
+        }
+        self.reported = total;
+        let _ = writeln!(
+            std::io::stderr(),
+            "[xrun] audio dropout #{total} at {:?}",
+            std::time::SystemTime::now()
+        );
+        true
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct AudioStatus {
     rate: Option<u32>,
     callback_frames: Option<u32>,
@@ -59,7 +86,7 @@ impl Playback {
         #[cfg(not(windows))]
         let reports_dropouts = true;
         if reports_dropouts {
-            audio.dropouts = output.xrun_count().saturating_sub(self.dropout_baseline);
+            audio.dropouts = self.dropouts.count(output.xrun_count());
         }
         audio.owner = buffer_owner(output);
         audio.can_change = !self.preparing;
@@ -68,8 +95,33 @@ impl Playback {
 
     pub(crate) fn reset_dropouts(&mut self) {
         if let Some(output) = &self.output {
-            self.dropout_baseline = output.xrun_count();
+            let total = output.xrun_count();
+            self.dropouts.log_new(total);
+            self.dropouts.baseline = total;
+            self.dropouts.notice_until = 0.0;
         }
+    }
+
+    pub(crate) fn dropout_notice(
+        &mut self,
+        audio: &AudioStatus,
+        ctx: &Context,
+        language: Language,
+    ) -> Option<String> {
+        let count = audio.dropouts;
+        if count == 0 {
+            return None;
+        }
+        let now = ctx.input(|input| input.time);
+        let total = self.dropouts.baseline + count;
+        if self.dropouts.log_new(total) {
+            self.dropouts.notice_until = now + 3.0;
+            ctx.request_repaint_after(Duration::from_secs(3));
+        }
+        (now < self.dropouts.notice_until).then(|| match language {
+            Language::English => format!("Audio dropout #{count} detected."),
+            Language::Japanese => format!("音切れが {count} 件発生しました。"),
+        })
     }
 
     pub(crate) fn change_output_buffer(
@@ -349,15 +401,51 @@ mod tests {
             output: Some(make_output()),
             ..Playback::default()
         };
-        let output = playback.output.as_ref().unwrap();
-        assert!(output.xrun_selftest());
-        assert!(output.xrun_selftest());
+        let ctx = Context::default();
+        let notice = |playback: &mut Playback, time, language| {
+            let mut text = None;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    // Simulate an overload-reporting device using the silent stream's real counter.
+                    let audio = AudioStatus {
+                        dropouts: playback
+                            .dropouts
+                            .count(playback.output.as_ref().unwrap().xrun_count()),
+                        ..AudioStatus::default()
+                    };
+                    text = playback.dropout_notice(&audio, ctx, language);
+                },
+            );
+            text
+        };
+        assert_eq!(notice(&mut playback, 0.0, Language::English), None);
+        assert!(playback.output.as_ref().unwrap().xrun_selftest());
+        assert_eq!(
+            notice(&mut playback, 1.0, Language::English).as_deref(),
+            Some("Audio dropout #1 detected.")
+        );
+        assert_eq!(notice(&mut playback, 4.1, Language::English), None);
+        assert!(playback.output.as_ref().unwrap().xrun_selftest());
+        assert_eq!(
+            notice(&mut playback, 4.15, Language::English).as_deref(),
+            Some("Audio dropout #2 detected.")
+        );
+        assert!(playback.output.as_ref().unwrap().xrun_selftest());
         playback.reset_dropouts();
+        assert_eq!(notice(&mut playback, 4.2, Language::English), None);
         let output = playback.output.as_ref().unwrap();
         assert!(output.xrun_selftest());
-        assert_eq!(output.xrun_count() - playback.dropout_baseline, 1);
+        assert_eq!(playback.dropouts.count(output.xrun_count()), 1);
         assert_eq!(playback.audio_status().dropouts, 0);
         assert!(playback.audio_status().callback_frames.is_none());
+        assert_eq!(
+            notice(&mut playback, 4.3, Language::Japanese).as_deref(),
+            Some("音切れが 1 件発生しました。")
+        );
 
         playback.output = Some(make_output());
         playback.install_stream_state(
@@ -370,6 +458,7 @@ mod tests {
         );
         let output = playback.output.as_ref().unwrap();
         assert!(output.xrun_selftest());
-        assert_eq!(output.xrun_count() - playback.dropout_baseline, 1);
+        assert_eq!(playback.dropouts.count(output.xrun_count()), 1);
+        assert!(notice(&mut playback, 10.0, Language::English).is_some());
     }
 }

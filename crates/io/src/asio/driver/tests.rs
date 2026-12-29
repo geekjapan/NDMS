@@ -7,9 +7,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::abi::Buffer;
-use super::session::{
-    CALL_TIMEOUT, Channel, Device, FAILED, LATENCIES, OutputReady, RATE, RESET, Route, Session,
+use super::{
+    Buffer, CALL_TIMEOUT, Channel, Device, FAILED, LATENCIES, OutputReady, RATE, RESET, Route,
+    Session,
 };
 
 struct MockLane {
@@ -156,6 +156,7 @@ impl Device for Mock {
         Ok(())
     }
 
+    #[cfg(all(windows, target_pointer_width = "64"))]
     fn control_panel(&self) -> Result<(), String> {
         Ok(())
     }

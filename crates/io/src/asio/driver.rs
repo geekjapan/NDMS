@@ -5,13 +5,10 @@ mod abi;
 mod session;
 mod windows;
 
-#[cfg(test)]
-#[path = "driver/tests.rs"]
-mod tests;
-
 use std::time::Instant;
 
-use session::{FAILED, RATE};
+pub use session::DriverConfig;
+use session::{FAILED, RATE, Render};
 use windows::{Control, ROUTE};
 
 #[derive(Debug, Clone)]
@@ -19,24 +16,6 @@ pub struct DriverInfo {
     pub id: String,
     pub name: String,
 }
-
-#[derive(Debug, Clone)]
-pub struct DriverConfig {
-    pub driver_name: String,
-    pub sample_rate: u32,
-    pub rate_refused: bool,
-    pub buffer_frames: u32,
-    pub input_latency: u32,
-    pub output_latency: u32,
-    pub input_channels: Vec<String>,
-    pub output_channels: Vec<String>,
-    pub supported_inputs: Vec<bool>,
-    /// The driver may restrict buffered input channels to the requested pair.
-    pub active_inputs: Vec<bool>,
-    pub supported_outputs: Vec<bool>,
-}
-
-type Render = Box<dyn FnMut(Option<i64>, &[f32], &mut [f32]) + Send>;
 
 pub(crate) fn enumerate() -> Result<Vec<DriverInfo>, String> {
     windows::enumerate()

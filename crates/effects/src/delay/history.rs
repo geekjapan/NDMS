@@ -2,11 +2,54 @@
 // Layout adapted from Nota's LevelHistory.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
 use crate::{Frame, LayerWaves, observation::WaveWriter};
 
 pub(super) const LENGTHS: [usize; 3] = [1536, 1536, 2048];
 
+const BUCKET_NS: u64 = 4_000_000;
+const STALE_NS: u64 = 60_000_000;
+const WATCH_NS: u64 = 1_000_000_000;
+
+struct HistoryClock {
+    origin: Instant,
+    published: AtomicU64,
+    stale_after: AtomicU64,
+    last_read: AtomicU64,
+    #[cfg(test)]
+    simulated: AtomicU64,
+}
+
+impl HistoryClock {
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        if let now @ 1.. = self.simulated.load(Ordering::Relaxed) {
+            return now;
+        }
+        self.origin.elapsed().as_nanos() as u64 + 1
+    }
+
+    fn idle_ns(&self, now: u64) -> u64 {
+        let last = self.published.load(Ordering::Acquire);
+        let gap = now.saturating_sub(last);
+        if last != 0 && gap > self.stale_after.load(Ordering::Relaxed) {
+            gap
+        } else {
+            0
+        }
+    }
+}
+
 pub(super) struct EchoMeter {
+    clock: Arc<HistoryClock>,
+    block_ns: Option<u64>,
     wave: WaveWriter<3>,
     count: usize,
     bucket: usize,
@@ -19,6 +62,16 @@ pub(super) struct EchoMeter {
 impl EchoMeter {
     pub fn new(rate: f64) -> Self {
         let mut meter = Self {
+            clock: Arc::new(HistoryClock {
+                origin: Instant::now(),
+                published: AtomicU64::new(0),
+                stale_after: AtomicU64::new(STALE_NS),
+                // Enabling observation starts the first one-second watch period.
+                last_read: AtomicU64::new(0),
+                #[cfg(test)]
+                simulated: AtomicU64::new(0),
+            }),
+            block_ns: None,
             wave: WaveWriter::new(LENGTHS),
             count: 0,
             bucket: (rate * 0.004).round().max(1.0) as usize,
@@ -34,11 +87,28 @@ impl EchoMeter {
     pub fn begin(&mut self, frames: usize, rate: f64) {
         self.current = [0.0; 3];
         self.decay = (-(frames as f64) / (0.3 * rate)).exp() as f32;
+        let now = self.clock.now();
+        if now.saturating_sub(self.clock.last_read.load(Ordering::Relaxed)) >= WATCH_NS {
+            self.block_ns = None;
+            return;
+        }
+        self.block_ns = Some((frames as f64 / rate * 1e9) as u64);
         self.wave.begin();
+        let gap = self.clock.idle_ns(now);
+        if gap > 0 {
+            let skipped = (gap as f64 * 1e-9 * rate) as usize;
+            self.fill_silence(skipped.min(self.bucket.saturating_mul(LENGTHS[0] + 1)));
+        }
     }
 
     pub fn push(&mut self, input: Frame, wet: Frame, output: Frame, wet_mono: f32, wet_gain: f32) {
         let peak = |frame: Frame| frame[0].abs().max(frame[1].abs());
+        self.current[0] = self.current[0].max(peak(wet) * wet_gain);
+        self.current[1] = self.current[1].max(output[0].abs());
+        self.current[2] = self.current[2].max(output[1].abs());
+        if self.block_ns.is_none() {
+            return;
+        }
         self.column[0] = self.column[0].max(peak(input));
         self.column[1] = self.column[1].max(peak(wet));
         self.wave.push(2, wet_mono);
@@ -46,16 +116,21 @@ impl EchoMeter {
         if self.count >= self.bucket {
             self.flush_column();
         }
-        self.current[0] = self.current[0].max(peak(wet) * wet_gain);
-        self.current[1] = self.current[1].max(output[0].abs());
-        self.current[2] = self.current[2].max(output[1].abs());
     }
 
     pub fn end(&mut self) {
         for (held, peak) in self.peaks.iter_mut().zip(self.current) {
             *held = peak.max(*held * self.decay);
         }
-        self.wave.end();
+        if let Some(block_ns) = self.block_ns.take() {
+            self.clock
+                .stale_after
+                .store(STALE_NS.max(block_ns.saturating_mul(3)), Ordering::Relaxed);
+            self.clock
+                .published
+                .store(self.clock.now(), Ordering::Release);
+            self.wave.end();
+        }
     }
 
     pub fn silence(&mut self, frames: usize, rate: f64) {
@@ -68,7 +143,14 @@ impl EchoMeter {
 
     pub fn push_silence(&mut self, frames: usize, rate: f64) {
         self.begin(frames, rate);
-        self.wave.push_repeated(2, 0.0, frames);
+        if self.block_ns.is_some() {
+            self.fill_silence(frames);
+        }
+        self.end();
+    }
+
+    fn fill_silence(&mut self, frames: usize) {
+        self.wave.push_repeated(2, 0.0, frames.min(LENGTHS[2]));
 
         let until_column = self.bucket - self.count;
         if frames >= until_column {
@@ -83,7 +165,6 @@ impl EchoMeter {
         } else {
             self.count += frames;
         }
-        self.end();
     }
 
     fn flush_column(&mut self) {
@@ -95,7 +176,25 @@ impl EchoMeter {
     }
 
     pub fn readback(&self) -> LayerWaves {
-        self.wave.readback()
+        let wave = self.wave.readback();
+        let clock = Arc::clone(&self.clock);
+        LayerWaves::from_static(move |layer, output| {
+            let now = clock.now();
+            clock.last_read.store(now, Ordering::Relaxed);
+            let count = wave.read(layer, output);
+            let idle = clock.idle_ns(now);
+            if idle > 0 {
+                let output = &mut output[..count];
+                if layer == 2 {
+                    output.fill(0.0);
+                } else {
+                    let skip = (idle / BUCKET_NS).min(count as u64) as usize;
+                    output.copy_within(skip.., 0);
+                    output[count - skip..].fill(-120.0);
+                }
+            }
+            count
+        })
     }
 
     pub fn reset(&mut self) {
@@ -103,6 +202,7 @@ impl EchoMeter {
         self.column = [0.0; 2];
         self.current = [0.0; 3];
         self.peaks = [0.0; 3];
+        self.clock.published.store(0, Ordering::Release);
         self.wave.fill([-120.0, -120.0, 0.0]);
     }
 }
@@ -110,6 +210,98 @@ impl EchoMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_history_scrolls_without_callbacks_and_clears_the_spectrum() {
+        let mut meter = EchoMeter::new(1000.0);
+        let at_ms = |ms: u64| ms * 1_000_000 + 1;
+        meter.clock.simulated.store(at_ms(0), Ordering::Relaxed);
+        let history = meter.readback();
+        meter.begin(4, 1000.0);
+        for _ in 0..4 {
+            meter.push([1.0; 2], [1.0; 2], [1.0; 2], 1.0, 1.0);
+        }
+        meter.end();
+        let mut level = [0.0; 1];
+        assert_eq!(history.read(0, &mut level), 1);
+        assert_eq!(level, [0.0]);
+
+        meter.clock.simulated.store(at_ms(60), Ordering::Relaxed);
+        assert_eq!(history.read(2, &mut level), 1);
+        assert_eq!(level, [1.0]);
+        meter.clock.simulated.store(at_ms(80), Ordering::Relaxed);
+        for layer in [0, 1] {
+            assert_eq!(history.read(layer, &mut level), 1);
+            assert_eq!(level, [-120.0]);
+        }
+        assert_eq!(history.read(2, &mut level), 1);
+        assert_eq!(level, [0.0]);
+
+        let mut trace = [0.0; 22];
+        let mut expected = [-120.0; 22];
+        expected[1] = 0.0;
+        for layer in [0, 1] {
+            assert_eq!(history.read(layer, &mut trace), trace.len());
+            assert_eq!(trace, expected);
+        }
+        meter.push_silence(4, 1000.0);
+        expected.swap(0, 1);
+        assert_eq!(history.read(0, &mut trace), trace.len());
+        assert_eq!(trace, expected);
+    }
+
+    #[test]
+    fn long_callbacks_get_three_periods_before_the_history_expires() {
+        let mut meter = EchoMeter::new(1000.0);
+        let history = meter.readback();
+        meter.clock.simulated.store(1, Ordering::Relaxed);
+        meter.begin(40, 1000.0);
+        for _ in 0..40 {
+            meter.push([1.0; 2], [1.0; 2], [1.0; 2], 0.5, 1.0);
+        }
+        meter.end();
+        let mut spectrum = [0.0; 4];
+        for (now, value) in [(120_000_001, 0.5), (120_000_002, 0.0)] {
+            meter.clock.simulated.store(now, Ordering::Relaxed);
+            assert_eq!(history.read(2, &mut spectrum), 4);
+            assert_eq!(spectrum, [value; 4]);
+        }
+        meter.reset();
+        assert_eq!(history.read(0, &mut spectrum), 4);
+        assert_eq!(spectrum, [-120.0; 4]);
+    }
+
+    #[test]
+    fn an_idle_observer_resumes_on_the_next_block_without_losing_peak_metering() {
+        let mut meter = EchoMeter::new(1000.0);
+        let history = meter.readback();
+        meter.clock.simulated.store(WATCH_NS + 1, Ordering::Relaxed);
+        let feed = |meter: &mut EchoMeter| {
+            meter.begin(4, 1000.0);
+            for _ in 0..4 {
+                meter.push([1.0; 2], [1.0; 2], [1.0; 2], 0.25, 1.0);
+            }
+            meter.end();
+        };
+        feed(&mut meter);
+        assert_eq!(meter.peaks, [1.0; 3]);
+        let mut samples = [0.0; 4];
+        assert_eq!(history.read(0, &mut samples), 4);
+        assert_eq!(samples, [-120.0; 4]);
+        feed(&mut meter);
+        assert_eq!(history.read(2, &mut samples), 4);
+        assert_eq!(samples, [0.25; 4]);
+
+        meter
+            .clock
+            .simulated
+            .store(60 * WATCH_NS, Ordering::Relaxed);
+        assert_eq!(history.read(0, &mut samples), 4);
+        assert_eq!(samples, [-120.0; 4]);
+        feed(&mut meter);
+        assert_eq!(history.read(0, &mut samples), 4);
+        assert_eq!(samples, [-120.0, -120.0, -120.0, 0.0]);
+    }
 
     #[test]
     fn silent_history_keeps_partial_columns_and_resumes_at_the_same_position() {

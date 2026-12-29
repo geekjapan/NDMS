@@ -461,6 +461,7 @@ enum Retired {
     Graph(Box<Graph>),
     Closed {
         graph: Option<Box<Graph>>,
+        pending: Consumer<Box<Graph>>,
         midi_batch: Box<[ndms_engine::LiveMidiEvent]>,
     },
     Panic(Box<dyn Any + Send>),
@@ -661,7 +662,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             cached: Cell::new(snapshot),
         },
         AudioEndpoint {
-            pending: pending_in,
+            pending: Some(pending_in),
             retired: retired_out,
             session: session_audio,
             bus: bus_audio,
@@ -1837,7 +1838,17 @@ impl Control {
                     drop(graph);
                     count += 1;
                 }
-                Retired::Closed { graph, midi_batch } => {
+                Retired::Closed {
+                    graph,
+                    mut pending,
+                    midi_batch,
+                } => {
+                    // A publication racing with close can still be in the queue.
+                    // Its workers must also be joined here on the control thread.
+                    while let Ok(queued) = pending.pop() {
+                        drop(queued);
+                        count += 1;
+                    }
                     count += usize::from(graph.is_some());
                     drop((graph, midi_batch));
                 }
@@ -1858,7 +1869,7 @@ impl Drop for Control {
 
 /// Single consumer owned by the audio callback. Move it to the device before playback.
 pub struct AudioEndpoint {
-    pending: Consumer<Box<Graph>>,
+    pending: Option<Consumer<Box<Graph>>>,
     retired: Producer<Retired>,
     session: SessionAudio,
     bus: bus_capture::Audio,
@@ -2103,10 +2114,11 @@ impl AudioEndpoint {
             if self.retired.slots() <= 2 {
                 break;
             }
-            let Ok(graph) = self.pending.peek() else {
+            let pending = self.pending.as_mut().expect("open endpoint");
+            let Ok(graph) = pending.peek() else {
                 break;
             };
-            let alone = self.pending.slots() == 1;
+            let alone = pending.slots() == 1;
             let can_defer = alone && (frames == 0 || self.graph_page_wait < GRAPH_PAGE_WAIT_BLOCKS);
             let current = self.active.as_ref().expect("active graph");
             let same_stamp_attach = graph
@@ -2152,7 +2164,7 @@ impl AudioEndpoint {
             let Ok(slot) = self.retired.write_chunk_uninit(1) else {
                 break;
             };
-            let Ok(mut graph) = self.pending.pop() else {
+            let Ok(mut graph) = pending.pop() else {
                 break;
             };
             self.graph_page_wait = 0;
@@ -2885,6 +2897,7 @@ impl Drop for AudioEndpoint {
             .expect("reserved graph teardown slot")
             .fill_from_iter([Retired::Closed {
                 graph: self.active.take(),
+                pending: self.pending.take().expect("open endpoint"),
                 midi_batch: self.live.take_batch(),
             }]);
     }
