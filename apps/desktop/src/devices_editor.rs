@@ -481,6 +481,26 @@ impl DeviceEditor {
         self.close_window();
     }
 
+    pub(crate) fn reveal_manual_device(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        stage: DeviceKind,
+        kind: i32,
+    ) -> bool {
+        let Some(row) = session.track_index(track) else {
+            return false;
+        };
+        let chain = stage_values(&session.document().manifest()["tracks"][row], stage);
+        let Some(slot) = chain.iter().position(|value| {
+            !value["pluginId"].is_string() && builtin_kind(stage, value) == Some(kind)
+        }) else {
+            return false;
+        };
+        self.reveal = session.device_id_at_track_index(row, stage, slot);
+        self.reveal.is_some()
+    }
+
     pub(crate) fn reveal_from_mixer(
         &mut self,
         session: &ProjectSession,
@@ -1361,6 +1381,15 @@ impl DeviceEditor {
                     title(ui, ui.available_width())
                 };
 
+                if let Some(anchor) = crate::connections::assistant_manual::current_anchor(ui.ctx())
+                    && let Some((stage, id)) =
+                        crate::workspace_ui::documentation::manual_device(anchor)
+                    && stage == card.stage
+                    && kind(card) == Some(id)
+                    && !is_plugin(card)
+                {
+                    crate::connections::assistant_manual::outline(ui, &title, anchor);
+                }
                 if self.reveal == Some(card.id)
                     && !matches!(placement, xl::Placement::Placeholder(_))
                 {

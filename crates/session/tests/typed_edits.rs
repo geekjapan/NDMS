@@ -1211,3 +1211,164 @@ fn imported_tempo_and_pitch_use_one_validated_undo_and_reject_bad_adjustments() 
     assert_eq!(session.document().sample_files().count(), 0);
     assert!(session.clip_id(track, ClipKind::Audio, 0).is_none());
 }
+
+#[test]
+fn f2418_manual_solo_roundtrips_saved_mute_without_eating_redo() {
+    let mut song = session(json!([{"type":1,"mute":true},{"type":0}]));
+    let first = song.track_id(0).unwrap();
+    let second = song.track_id(1).unwrap();
+    let solo = |track, value| Command::SetSolo { track, value };
+    let initial = song.stamp();
+    song.apply_manual(initial, &[solo(first, true)]).unwrap();
+    assert!(!song.can_undo());
+    assert!(song.is_dirty());
+    assert!(song.apply_manual(initial, &[solo(second, true)]).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("solo.nota");
+    song.mark_saved_as(ndms_storage::save_as(song.document(), &path).unwrap())
+        .unwrap();
+    assert!(!song.is_dirty());
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let row = &reopened.document().manifest()["tracks"][0];
+    assert_eq!(row["solo"], true);
+    assert_eq!(row["mute"], false);
+    assert_eq!(row["muteBeforeSolo"], true);
+    let track = reopened.track_id(0).unwrap();
+    reopened
+        .apply_manual(reopened.stamp(), &[solo(track, false)])
+        .unwrap();
+    assert_eq!(reopened.document().manifest()["tracks"][0]["mute"], true);
+    assert!(!reopened.can_undo());
+
+    song.apply_manual(
+        song.stamp(),
+        &[Command::SetPan {
+            track: first,
+            value: 0.25,
+        }],
+    )
+    .unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert!(!song.is_dirty());
+    song.apply_manual(song.stamp(), &[solo(first, false), solo(second, true)])
+        .unwrap();
+    assert!(song.can_redo());
+    assert!(!song.can_undo());
+    song.redo(song.stamp()).unwrap();
+    let tracks = &song.document().manifest()["tracks"];
+    assert_eq!(tracks[0]["pan"], 0.25);
+    assert_eq!(tracks[0]["mute"], true);
+    assert!(tracks[0].get("muteBeforeSolo").is_none());
+    assert_eq!(tracks[1]["solo"], true);
+
+    song.apply(song.stamp(), &[solo(first, true), solo(second, false)])
+        .unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest()["tracks"][1]["solo"], true);
+    assert_eq!(song.document().manifest()["tracks"][0]["mute"], true);
+}
+
+#[test]
+fn f2418_history_separates_mixer_steps_from_every_other_edit() {
+    let start = || {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion": 39, "tracks": [
+                {"type": 1, "volume": 1.0}, {"type": 1, "volume": 1.0},
+                {"type": 1, "volume": 1.0, "midiClips": [{"startBeat": 0, "lengthBeats": 4,
+                    "notes": [{"pitch": 60, "start": 0, "length": 1}]}]}
+            ]}))
+            .unwrap();
+        ProjectSession::new(document)
+    };
+    let check = |song: &mut ProjectSession, only_mixer: bool, name: &str| {
+        assert_eq!(
+            song.next_mixer_step(false).unwrap().is_some(),
+            only_mixer,
+            "undo {name}"
+        );
+        assert!(song.next_mixer_step(true).unwrap().is_none());
+        let edited = song.document().manifest().clone();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(
+            song.next_mixer_step(true).unwrap().is_some(),
+            only_mixer,
+            "redo {name}"
+        );
+        assert!(song.next_mixer_step(false).unwrap().is_none());
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &edited, "{name}");
+    };
+    let mixer: [fn(&ProjectSession) -> Vec<Command>; 6] = [
+        |song| {
+            vec![Command::SetVolume {
+                track: song.track_id(0).unwrap(),
+                value: 0.5,
+            }]
+        },
+        |song| {
+            vec![Command::SetPan {
+                track: song.track_id(0).unwrap(),
+                value: 0.5,
+            }]
+        },
+        |_| vec![Command::SetMasterVolume { volume: 0.5 }],
+        |_| vec![Command::SetMasterPan { pan: 0.5 }],
+        |song| {
+            let track = song.track_id(0).unwrap();
+            vec![
+                Command::SetMute { track, value: true },
+                Command::SetVolume { track, value: 0.5 },
+            ]
+        },
+        |song| {
+            vec![Command::RenameTrack {
+                track: song.track_id(0).unwrap(),
+                name: "Keys".into(),
+            }]
+        },
+    ];
+    for (index, edit) in mixer.iter().enumerate() {
+        let mut song = start();
+        assert!(song.next_mixer_step(false).unwrap().is_none());
+        let commands = edit(&song);
+        song.apply(song.stamp(), &commands).unwrap();
+        // Only the batch that mutes a track changes more than faders, a name or a color.
+        let step = song.next_mixer_step(false).unwrap().unwrap();
+        assert_eq!(step.reroutes, index == 4, "mixer {index}");
+        assert_eq!(step.faders.len(), usize::from(index != 5), "mixer {index}");
+        check(&mut song, true, &format!("mixer {index}"));
+    }
+
+    // Two empty tracks look the same after they trade places.
+    let mut song = start();
+    let track = song.track_id(0).unwrap();
+    song.apply(song.stamp(), &[Command::MoveTrack { track, index: 1 }])
+        .unwrap();
+    assert_eq!(
+        song.document().manifest(),
+        start().document().manifest(),
+        "the rows alone cannot show the move"
+    );
+    check(&mut song, false, "track order");
+
+    // A batch that also edits something else is not a mixer step.
+    let mut song = start();
+    let track = song.track_id(0).unwrap();
+    song.apply(
+        song.stamp(),
+        &[
+            Command::SetVolume { track, value: 0.5 },
+            Command::SetTempo { bpm: 90. },
+        ],
+    )
+    .unwrap();
+    check(&mut song, false, "fader and tempo");
+
+    let mut song = start();
+    let track = song.track_id(2).unwrap();
+    let clip = song.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let note = song.note_id(clip, 0).unwrap();
+    song.apply(song.stamp(), &[Command::MoveNote { note, start: 1. }])
+        .unwrap();
+    check(&mut song, false, "note start");
+}

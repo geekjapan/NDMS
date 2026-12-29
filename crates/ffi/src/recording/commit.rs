@@ -9,6 +9,7 @@ use ndms_session::SessionMedia;
 use serde_json::{Value, json};
 
 use super::{AudioLane, LoopWindow, MidiLane, Take};
+use crate::transport::clock;
 use crate::{NotaResult, state::Engine};
 
 struct FilePlacement {
@@ -169,21 +170,28 @@ pub(super) fn place(
             } else {
                 0
             };
+            // A lane places the whole take on the tempo it was captured with. Without one, the
+            // project BPM in force when the take lands measures it.
+            let tempo = if take.tempo.has_tempo_lane() || engine.tempo().has_tempo_lane() {
+                &take.tempo
+            } else {
+                engine.tempo()
+            };
             let seconds =
-                take.tempo.seconds_at(take.audio_start) - f64::from(latency_frames) / rate;
+                clock::seconds_at(tempo, take.audio_start) - f64::from(latency_frames) / rate;
             let offset = (-seconds * rate).round() as usize;
             let len = lane.captured.len().saturating_sub(offset);
             if len == 0 {
                 continue;
             }
             let seconds = seconds.max(0.0);
-            let start = engine.beat_at_seconds(seconds);
+            let start = clock::beat_at_seconds(tempo, seconds);
             carves.push(make_carve(
                 engine,
                 take,
                 track,
                 start,
-                engine.beat_at_seconds(seconds + len as f64 / rate),
+                clock::beat_at_seconds(tempo, seconds + len as f64 / rate),
             )?);
             files.push(FilePlacement {
                 track,
@@ -251,7 +259,7 @@ pub(super) fn place(
         place_midi_lane(clips, take, lane, stop_beat)?;
     }
     let map = match &tempo {
-        Some(points) => ndms_transport::TempoMap::from_manifest(&json!({
+        Some(points) => clock::tempo_of(&json!({
             "master": {"automation": [{"target":6,"points":points}]}
         }))
         .map_err(|_| NotaResult::InvalidArg)?,

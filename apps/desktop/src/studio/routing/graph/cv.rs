@@ -8,8 +8,8 @@ use ndms_session::{
     CvRouteSource, ProjectSession, TrackId,
 };
 
-use super::model::{CvLink, Graph, Jack, Node, NodeId, Port};
-use super::{Language, StudioInput};
+use super::model::{CvLink, Graph, Jack, Node, NodeId, Port, Wire};
+use super::{Language, Strip, StudioInput};
 use crate::studio::cv::{CvPort, port};
 
 #[derive(Clone, Copy)]
@@ -270,11 +270,7 @@ impl Editor {
         link: &CvLink,
         input: &mut StudioInput,
     ) {
-        let route = CvRouteRef {
-            owner: link.owner,
-            index: link.index,
-            expected: link.identity,
-        };
+        let route = route(link);
         let [mode, add, multiply, replace, reconnect, remove] = match language {
             Language::English => [
                 "CV mode",
@@ -323,6 +319,61 @@ impl Editor {
                 ui.close();
             }
         });
+    }
+
+    /// One parameter route. Returns its source when the user asks to go there.
+    pub(super) fn inspect_wire<'a>(
+        &mut self,
+        ui: &mut Ui,
+        (graph, strips, wire): (&'a Graph, &[Strip<'_>], &Wire),
+        editable: bool,
+        language: Language,
+        input: &mut StudioInput,
+    ) -> Option<&'a Node> {
+        let link = wire.cv.as_ref()?;
+        let source = graph.nodes.iter().find(|node| node.id == wire.from.0)?;
+        let name = match link.source {
+            Some(parameter) => format!("{} · {parameter}", source.title),
+            None => source.title.clone(),
+        };
+        let mut locate = false;
+        ui.push_id((wire.from, link.index), |ui| {
+            let caption = format!("{name} → {}", link.target);
+            ui.label(&caption);
+            if wire.from.0 != wire.to.0 {
+                let owner = strips
+                    .iter()
+                    .find(|strip| Some(strip.id) == source.owner)
+                    .map_or("Master", |strip| strip.name.as_str());
+                let caption = match language {
+                    Language::English => "Go to source",
+                    Language::Japanese => "送信元へ移動",
+                };
+                if ui.button(format!("{caption} · {owner} / {name}")).clicked() {
+                    locate = true;
+                    ui.close();
+                }
+            }
+            if editable {
+                self.inspect_route(ui, language, link, input);
+            }
+            if let Some(depth) = crate::mixer::number(
+                ui,
+                link.depth,
+                -1.0..=1.0,
+                0.01,
+                2,
+                &format!("CV depth · {caption}"),
+            ) {
+                input.commands.push(Command::SetCvDepth {
+                    owner: link.owner,
+                    index: link.index,
+                    expected: link.identity,
+                    depth,
+                });
+            }
+        });
+        locate.then_some(source)
     }
 
     pub(super) fn show_status(&self, ui: &mut Ui, language: Language) {
@@ -514,6 +565,40 @@ impl Editor {
     }
 }
 
+fn route(link: &CvLink) -> CvRouteRef {
+    CvRouteRef {
+        owner: link.owner,
+        index: link.index,
+        expected: link.identity,
+    }
+}
+
+/// Removes a parameter route, or clears the math input at the end of the wire.
+pub(super) fn remove(session: &ProjectSession, wire: &Wire, input: &mut StudioInput) {
+    if let Some(link) = &wire.cv {
+        push(input, CvEdit::Remove { route: route(link) });
+    } else {
+        clear_input(session, wire.to, input);
+    }
+}
+
+fn clear_input(session: &ProjectSession, to: Port, input: &mut StudioInput) {
+    if let Some((owner, target, port)) = input_port(to)
+        && let Some(Some(expected)) = session.cv_input(owner, target, port)
+    {
+        push(
+            input,
+            CvEdit::SetInput {
+                owner,
+                target,
+                port,
+                expected: Some(expected),
+                source: None,
+            },
+        );
+    }
+}
+
 pub(super) fn inspect_input(
     ui: &mut Ui,
     session: &ProjectSession,
@@ -525,9 +610,9 @@ pub(super) fn inspect_input(
     let Some((owner, target, port)) = input_port(to) else {
         return;
     };
-    let Some(Some(expected)) = session.cv_input(owner, target, port) else {
+    if !matches!(session.cv_input(owner, target, port), Some(Some(_))) {
         return;
-    };
+    }
     if let Some(wire) = graph.wires.iter().find(|wire| wire.to == to)
         && let Some(node) = graph.nodes.iter().find(|node| node.id == wire.from.0)
     {
@@ -538,16 +623,7 @@ pub(super) fn inspect_input(
         Language::Japanese => "CV を削除",
     };
     if ui.button(remove).clicked() {
-        push(
-            input,
-            CvEdit::SetInput {
-                owner,
-                target,
-                port,
-                expected: Some(expected),
-                source: None,
-            },
-        );
+        clear_input(session, to, input);
         ui.close();
     }
 }

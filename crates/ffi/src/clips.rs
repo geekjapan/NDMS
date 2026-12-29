@@ -10,6 +10,8 @@ mod media;
 mod occurrence;
 mod ranges;
 mod takes;
+#[cfg(test)]
+pub(crate) mod tempo_table_tests;
 mod warp;
 
 pub(crate) use arrangement::{reshape_midi_time, slice_clip as slice_arrangement};

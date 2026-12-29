@@ -1380,6 +1380,90 @@ fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
 }
 
 #[test]
+fn instrument_rack_gain_ramps_end_at_the_next_midi_event() {
+    const FRAMES: usize = 4096;
+    const EDIT: usize = 743;
+    let amp = json!({"builtinKind":6});
+    let folder = tempfile::tempdir().unwrap();
+    let song = |with_amp: bool, notes: &Value| {
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.mappings.push(ndms_racks::MacroMapping {
+            macro_index: 0,
+            chain: 0,
+            device: 0,
+            parameter: 6,
+            min: 2.0,
+            max: 8.0,
+            curve: 0,
+        });
+        let effect = Child {
+            kind: 6,
+            params: ndms_effects::builtin_parameters(6)
+                .unwrap()
+                .iter()
+                .map(|parameter| parameter.default)
+                .collect(),
+            ..Child::default()
+        };
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: 6,
+                ..Child::default()
+            },
+            effects: if with_amp { vec![effect] } else { vec![] },
+            ..Chain::default()
+        });
+        let mut track = instrument(3, "rack.bin", notes.clone());
+        let beat = EDIT as f64 / FPB;
+        track["automation"] = json!([{"target":3, "deviceIndex":-1, "pluginParamId":"macro1",
+            "points":[{"beat":0,"value":0},{"beat":beat,"value":0},{"beat":beat,"value":1}]}]);
+        project(
+            folder.path(),
+            json!([track]),
+            &[("rack.bin", &rack.encode().unwrap())],
+        )
+    };
+
+    // The second note starts, or the only note ends, inside the 256-frame ramp.
+    for (notes, event) in [
+        (json!([note(60, 100, 0, 4000)]), None),
+        (
+            json!([note(60, 100, 0, 4000), note(67, 100, 833, 3000)]),
+            Some(833),
+        ),
+        (json!([note(60, 100, 0, 791)]), Some(791)),
+    ] {
+        let dry = tap(&song(false, &notes), 0, FRAMES, 256);
+        let doc = song(true, &notes);
+        for block in [64, 256, 257, 512, FRAMES] {
+            let mut cuts: Vec<_> = (0..FRAMES).step_by(block).chain([EDIT, FRAMES]).collect();
+            cuts.extend(event);
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut effect = ndms_effects::Effect::prepare(&amp, RATE, FRAMES).unwrap();
+            let mut expected = dry.clone();
+            for call in cuts.windows(2) {
+                effect.set_parameter(6, if call[0] >= EDIT { 8.0 } else { 2.0 });
+                effect.process(
+                    &mut expected[call[0]..call[1]],
+                    ndms_effects::ProcessContext {
+                        start_frame: call[0] as u64,
+                        beat: call[0] as f64 / FPB,
+                        bpm: 120.0,
+                        playing: true,
+                        beats_per_bar: 4.0,
+                        sidechain: None,
+                    },
+                );
+            }
+            let actual = tap(&doc, 0, FRAMES, block);
+            let first = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert_eq!(first, None, "event {event:?}, block {block}");
+        }
+    }
+}
+
+#[test]
 fn observing_midi_instrument_and_audio_racks_preserves_pcm_without_heap_operations() {
     use ndms_racks::EmbeddedSample;
 

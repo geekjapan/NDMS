@@ -12,14 +12,17 @@ use super::{Strip, StudioInput};
 use crate::{devices_editor::ModularCardSize, settings::Language, theme};
 
 pub(crate) mod activity;
+mod cables;
 mod cv;
 mod layout;
 mod midi;
 mod model;
 mod scope;
+mod shortcuts;
 #[cfg(test)]
 mod tests;
 
+use cables::{Cable, curve};
 use layout::{COORDINATE_LIMIT, Layout, Placement};
 use model::{Graph, Jack, Node, NodeId, Port, Signals};
 
@@ -44,6 +47,7 @@ pub(in crate::studio) struct Editor {
     projection: Option<(Stamp, Graph)>,
     approval_revision: u64,
     patch: Option<(Stamp, Port)>,
+    cables: cables::Selection,
     cv: cv::Editor,
     cv_scopes: scope::Editor,
     front: Option<NodeId>,
@@ -53,6 +57,8 @@ pub(in crate::studio) struct Editor {
     no_match: bool,
     signals: Signals,
     selected_paths: bool,
+    fit: bool,
+    canvas_transform: egui::emath::TSTransform,
     summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
     palette_node: Option<(NodeId, Option<Pos2>)>,
@@ -126,7 +132,9 @@ impl Editor {
         if drawn != stamp || view != self.view || (view == View::Track && scope != track) {
             return None;
         }
-        let point = pointer.filter(|point| bounds.contains(*point));
+        let point = pointer
+            .map(|pos| self.canvas_transform.inverse() * pos)
+            .filter(|point| bounds.contains(*point));
         Some((point.unwrap_or_else(|| bounds.center()) - origin).to_pos2())
     }
 
@@ -284,6 +292,13 @@ impl Editor {
                     return;
                 }
             }
+            if !self.detached {
+                let fit = match language {
+                    Language::English => "Fit",
+                    Language::Japanese => "全体表示",
+                };
+                ui.toggle_value(&mut self.fit, fit);
+            }
             let label = ui.label(find);
             let search = ui
                 .add(egui::TextEdit::singleline(&mut self.search).desired_width(155.0))
@@ -403,6 +418,29 @@ impl Editor {
             self.signals.shows_node(node)
                 && paths.as_ref().is_none_or(|paths| paths.contains(&node.id))
         });
+        let bounds = nodes.iter().fold(Rect::NOTHING, |r, (_, p)| {
+            r.union(Rect::from_min_size(p.position, p.size))
+        });
+        let fitted = self.fit && !self.detached && bounds.is_positive();
+        let mut canvas;
+        let mut transform = egui::emath::TSTransform::IDENTITY;
+        let mut min = min;
+        let mut max = max;
+        let mut available = available;
+        let mut scroll_offset = scroll_offset;
+        let ui = if fitted {
+            (canvas, transform) = shortcuts::fitted_canvas(ui, self.view, bounds);
+            available = canvas.available_size();
+            let half = (available * 0.5).max(bounds.size() * 0.5 + Vec2::splat(8.));
+            min = bounds.center().to_vec2() - half;
+            max = min + half * 2. - Vec2::splat(16.);
+            scroll_offset = (half - available * 0.5).max(Vec2::ZERO);
+            &mut canvas
+        } else {
+            ui
+        };
+        self.canvas_transform = transform;
+        let mut locate: Option<&Node> = None;
         let viewport = egui::ScrollArea::both()
             .id_salt("routing-graph-scroll")
             .auto_shrink([false, false])
@@ -444,45 +482,90 @@ impl Editor {
                     activity.request();
                     ui.ctx().request_repaint_after(Duration::from_millis(33));
                 }
-                for wire in &graph.wires {
-                    if let (Some(from), Some(to)) =
-                        (anchor(wire.from, true), anchor(wire.to, false))
+                let drawn: Vec<_> = graph
+                    .wires
+                    .iter()
+                    .filter_map(|wire| {
+                        let from = anchor(wire.from, true)?;
+                        Some(Cable::new(wire, from, anchor(wire.to, false)?))
+                    })
+                    .collect();
+                let cables = self.cables.sense(
+                    ui,
+                    canvas,
+                    transform.scaling,
+                    (graph, &drawn),
+                    |point| positioned.values().any(|(_, rect)| rect.contains(point)),
+                    cards.shortcuts,
+                );
+                for cable in &drawn {
+                    let wire = cable.wire;
+                    let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
+                        theme::DANGER
+                    } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain) {
+                        wire.from.1.color()
+                    } else {
+                        theme::LINE
+                    };
+                    let color = if scope.is_none()
+                        && wire.from.1 != Jack::Cv
+                        && !matches!(wire.from.0, NodeId::MissingMidi(..))
                     {
-                        let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
-                            theme::DANGER
-                        } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain)
-                        {
-                            wire.from.1.color()
-                        } else {
-                            theme::LINE
-                        };
-                        let color = if scope.is_none()
-                            && wire.from.1 != Jack::Cv
-                            && !matches!(wire.from.0, NodeId::MissingMidi(..))
-                        {
-                            color.gamma_multiply(activity::opacity(
-                                cards.activity,
-                                session,
-                                graph,
-                                wire,
-                                positioned[&wire.from.0].0.owner,
-                                now,
-                            ))
-                        } else {
-                            color
-                        };
-                        let mut width = 2.0;
-                        if let NodeId::Modulator(track, id) = wire.from.0
-                            && let Some(readback) = cv_readback.filter(|cv| cv.running)
-                            && let Some(observer) = readback.node(track, id)
-                        {
-                            let value = observer.value.get();
-                            if value.is_finite() {
-                                width += 1.5 * value.abs().min(1.0);
-                            }
-                            ui.ctx().request_repaint_after(Duration::from_millis(33));
+                        color.gamma_multiply(activity::opacity(
+                            cards.activity,
+                            session,
+                            graph,
+                            wire,
+                            positioned[&wire.from.0].0.owner,
+                            now,
+                        ))
+                    } else {
+                        color
+                    };
+                    let mut width = 2.0;
+                    if let NodeId::Modulator(track, id) = wire.from.0
+                        && let Some(readback) = cv_readback.filter(|cv| cv.running)
+                        && let Some(observer) = readback.node(track, id)
+                    {
+                        let value = observer.value.get();
+                        if value.is_finite() {
+                            width += 1.5 * value.abs().min(1.0);
                         }
-                        cable(painter, from, to, Stroke::new(width, color));
+                        ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    }
+                    let stroke = if cables.hot(wire) {
+                        Stroke::new(width + 1.0, theme::color(theme::INK))
+                    } else {
+                        Stroke::new(width, color)
+                    };
+                    cable.draw(painter, stroke);
+                }
+                cables.popup(|ui, wire| {
+                    if wire.cv.is_some() {
+                        locate = self.cv.inspect_wire(
+                            ui,
+                            (graph, strips, wire),
+                            scope.is_none(),
+                            language,
+                            input,
+                        );
+                    } else if matches!(wire.to.1, Jack::CvA | Jack::CvB) {
+                        cv::inspect_input(ui, session, graph, wire.to, language, input);
+                    } else if let Some(track) = graph.midi_target(session, wire) {
+                        midi::inspect(ui, session, strips, track, language, input);
+                    } else {
+                        cables::inspect(ui, session, strips, (graph, wire), language, input);
+                    }
+                });
+                if cables.delete
+                    && let Some(wire) = cables.selected()
+                {
+                    if wire.from.1 == Jack::Cv {
+                        cv::remove(session, wire, input);
+                    } else {
+                        input
+                            .commands
+                            .extend(graph.command(session, strips, wire.from, wire.to, false));
                     }
                 }
 
@@ -922,74 +1005,14 @@ impl Editor {
                                         for wire in
                                             graph.wires.iter().filter(|wire| wire.to == port)
                                         {
-                                            let (Some(link), Some(source)) = (
-                                                &wire.cv,
-                                                graph
-                                                    .nodes
-                                                    .iter()
-                                                    .find(|node| node.id == wire.from.0),
-                                            ) else {
-                                                continue;
-                                            };
-                                            let name = match link.source {
-                                                Some(parameter) => {
-                                                    format!("{} · {parameter}", source.title)
-                                                }
-                                                None => source.title.clone(),
-                                            };
-                                            ui.push_id((wire.from, link.index), |ui| {
-                                                let caption = format!("{name} → {}", link.target);
-                                                ui.label(&caption);
-                                                if source.id != node.id {
-                                                    let owner = strips
-                                                        .iter()
-                                                        .find(|strip| {
-                                                            Some(strip.id) == source.owner
-                                                        })
-                                                        .map_or("Master", |strip| {
-                                                            strip.name.as_str()
-                                                        });
-                                                    let locate = match language {
-                                                        Language::English => "Go to source",
-                                                        Language::Japanese => "送信元へ移動",
-                                                    };
-                                                    if ui
-                                                        .button(format!(
-                                                            "{locate} · {owner} / {name}"
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        if scope.is_some() && source.owner.is_none()
-                                                        {
-                                                            self.view = View::Global;
-                                                        }
-                                                        input.select_track = source.owner;
-                                                        self.reveal = Some(source.id);
-                                                        self.patch = None;
-                                                        ui.ctx().request_repaint();
-                                                        ui.close();
-                                                    }
-                                                }
-                                                if scope.is_none() {
-                                                    self.cv
-                                                        .inspect_route(ui, language, link, input);
-                                                }
-                                                if let Some(depth) = crate::mixer::number(
-                                                    ui,
-                                                    link.depth,
-                                                    -1.0..=1.0,
-                                                    0.01,
-                                                    2,
-                                                    &format!("CV depth · {caption}"),
-                                                ) {
-                                                    input.commands.push(Command::SetCvDepth {
-                                                        owner: link.owner,
-                                                        index: link.index,
-                                                        expected: link.identity,
-                                                        depth,
-                                                    });
-                                                }
-                                            });
+                                            let found = self.cv.inspect_wire(
+                                                ui,
+                                                (graph, strips, wire),
+                                                scope.is_none(),
+                                                language,
+                                                input,
+                                            );
+                                            locate = found.or(locate);
                                         }
                                     });
                             } else {
@@ -1017,7 +1040,9 @@ impl Editor {
                 if let Some((_, from)) = self.patch {
                     let (position, released, held) = ui.input(|i| {
                         (
-                            i.pointer.interact_pos(),
+                            i.pointer
+                                .interact_pos()
+                                .map(|pos| transform.inverse() * pos),
                             i.pointer.button_released(egui::PointerButton::Primary),
                             i.pointer.primary_down(),
                         )
@@ -1027,12 +1052,11 @@ impl Editor {
                     });
                     if let Some(pointer) = position {
                         if let Some(start) = anchor(from, true) {
-                            cable(
-                                ui.painter(),
+                            ui.painter().add(curve(
                                 start,
                                 pointer,
                                 Stroke::new(2.0, from.1.color()),
-                            );
+                            ));
                         }
                         if !cancelled
                             && let Some((id, rect)) = header_target
@@ -1040,10 +1064,13 @@ impl Editor {
                             && id != source
                             && let Some(strip) = strips.iter().find(|s| s.id == id)
                         {
-                            let overlay =
-                                ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(rect);
+                            // The headers sit outside the fitted layer. Its own painter
+                            // clips at the layer origin, so pass the header as the clip.
+                            let rect = transform.inverse() * rect;
+                            let overlay = egui::Painter::new(ui.ctx().clone(), ui.layer_id(), rect);
                             if let Some(start) = anchor(from, true) {
-                                cable(&overlay, start, pointer, Stroke::new(2., Jack::Cv.color()));
+                                let stroke = Stroke::new(2., Jack::Cv.color());
+                                overlay.add(curve(start, pointer, stroke));
                             }
                             overlay.rect_stroke(
                                 rect,
@@ -1105,6 +1132,15 @@ impl Editor {
                 }
                 origin
             });
+        if let Some(source) = locate {
+            if scope.is_some() && source.owner.is_none() {
+                self.view = View::Global;
+            }
+            input.select_track = source.owner;
+            self.reveal = Some(source.id);
+            self.patch = None;
+            ui.ctx().request_repaint();
+        }
         self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
         if device_edits
             && let Some(track) = scope
@@ -1149,7 +1185,7 @@ impl Editor {
             layout.changed = true;
             ui.ctx().request_repaint();
         }
-        if viewport.state.offset != current_scroll {
+        if !fitted && viewport.state.offset != current_scroll {
             if let Some(track) = scope {
                 layout.track_scrolls.insert(track, viewport.state.offset);
             } else {
@@ -1196,14 +1232,4 @@ fn port_anchor(node: &Node, rect: Rect, jack: Jack, output: bool) -> Option<Pos2
         if output { rect.right() } else { rect.left() },
         rect.top() + HEADER + 15.0 + 21.0 * row as f32,
     ))
-}
-
-fn cable(painter: &egui::Painter, from: Pos2, to: Pos2, stroke: Stroke) {
-    let bend = egui::vec2((to.x - from.x).abs().mul_add(0.45, 25.0), 0.0);
-    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-        [from, from + bend, to - bend, to],
-        false,
-        egui::Color32::TRANSPARENT,
-        stroke,
-    ));
 }
