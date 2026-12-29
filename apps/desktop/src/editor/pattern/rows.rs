@@ -21,6 +21,7 @@ impl Rows {
         metadata: &mut PatternTrack,
         pads: Option<&[(u8, String)]>,
         hits: &BTreeMap<u8, Vec<Hit>>,
+        seeds: &mut BTreeMap<TrackId, std::ops::RangeInclusive<u8>>,
     ) -> Self {
         let seeded = metadata.rows.is_none() && pads.is_none();
         let all = if let Some(pads) = pads {
@@ -32,13 +33,17 @@ impl Rows {
                 .collect()
         } else {
             metadata.rows.take().unwrap_or_else(|| {
-                let low = hits
-                    .first_key_value()
-                    .map_or(36, |(&pitch, _)| pitch / 12 * 12);
-                let high = hits
-                    .last_key_value()
-                    .map_or(47, |(&pitch, _)| (pitch / 12 * 12 + 11).min(127));
-                (low..=high)
+                let range = seeds.entry(track).or_insert_with(|| {
+                    let low = hits
+                        .first_key_value()
+                        .map_or(36, |(&pitch, _)| pitch / 12 * 12);
+                    let high = hits
+                        .last_key_value()
+                        .map_or(47, |(&pitch, _)| (pitch / 12 * 12 + 11).min(127));
+                    low..=high
+                });
+                range
+                    .clone()
                     .map(|pitch| PatternRow { pitch, name: None })
                     .collect()
             })
@@ -162,6 +167,7 @@ impl Rows {
         }
     }
 
+    /// Returns a step size when the user asks to apply it to the entire track.
     pub fn menu(
         &self,
         ui: &mut Ui,
@@ -170,7 +176,7 @@ impl Rows {
         hits: &[Hit],
         (length, current_step): (f64, Resolution),
         out: &mut Vec<Command>,
-    ) {
+    ) -> Option<Resolution> {
         let pitch = row.pitch;
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let label = ui.label(format!("Row name · {}", note_name(pitch)));
@@ -205,17 +211,15 @@ impl Rows {
                 );
             }
             ui.close();
-            return;
+            return None;
         }
         if ui.button("Detect from notes").clicked() {
             self.set_step(pitch, choose(hits, length, None, Some(current_step)), out);
             ui.close();
         }
         if ui.button("Apply step size to all rows").clicked() {
-            for row in &self.all {
-                self.set_step(row.pitch, current_step, out);
-            }
             ui.close();
+            return Some(current_step);
         }
         if !self.pads {
             ui.separator();
@@ -251,6 +255,7 @@ impl Rows {
                 ui.close();
             }
         }
+        None
     }
 }
 

@@ -88,6 +88,8 @@ impl Resolution {
 
 #[derive(Default)]
 pub(super) struct Pattern {
+    // Automatically seeded octaves belong to the track, but do not dirty the project.
+    seeds: BTreeMap<ndms_session::TrackId, std::ops::RangeInclusive<u8>>,
     rows: BTreeMap<u8, (Option<Resolution>, Resolution)>,
     pitch: Option<u8>,
     page_beat: Option<f64>,
@@ -232,6 +234,22 @@ fn velocity_at(rect: Rect, point: Pos2) -> f64 {
 }
 
 impl Pattern {
+    pub(super) fn change_clip(&mut self) {
+        *self = Self {
+            seeds: std::mem::take(&mut self.seeds),
+            ..Self::default()
+        };
+    }
+
+    fn set_all_steps(&mut self, layout: &Rows, res: Resolution, out: &mut Vec<Command>) {
+        for (&pitch, choice) in &mut self.rows {
+            if *choice != (Some(res), res) {
+                layout.set_step(pitch, res, out);
+                *choice = (Some(res), res);
+            }
+        }
+    }
+
     pub(super) fn preview(&self, stamp: Stamp) -> Option<(u64, &[Command])> {
         let stroke = self.stroke.as_ref()?;
         (stroke.stamp == stamp && !stroke.preview.is_empty())
@@ -277,7 +295,7 @@ impl Pattern {
             return;
         };
         let solo = soloed_pitch(&hits);
-        let layout = Rows::new(target.track.id, &mut meta, pads, &hits);
+        let layout = Rows::new(target.track.id, &mut meta, pads, &hits, &mut self.seeds);
         if pads.is_some() && layout.all.is_empty() {
             self.cancel();
             ui.label(secondary("Load a Drum Rack pad to add Pattern steps."));
@@ -425,12 +443,7 @@ impl Pattern {
             if !layout.all.is_empty()
                 && let Some(res) = resolution_picker(ui, "all-rows", "All rows", common)
             {
-                for (&pitch, choice) in &mut self.rows {
-                    if *choice != (Some(res), res) {
-                        layout.set_step(pitch, res, out);
-                        *choice = (Some(res), res);
-                    }
-                }
+                self.set_all_steps(&layout, res, out);
             }
             let finest = rows
                 .iter()
@@ -532,6 +545,7 @@ impl Pattern {
             scroll = scroll.vertical_scroll_offset(index as f32 * (height + row_spacing));
         }
         let mut menu_shown = false;
+        let mut all_steps = None;
         scroll.show_rows(ui, height, rows.len(), |ui, visible| {
             ui.spacing_mut().interact_size.y = height.min(ui.spacing().interact_size.y);
             ui.spacing_mut().button_padding = vec2(3.0, 1.0);
@@ -596,7 +610,7 @@ impl Pattern {
                                         .open_memory(None)
                                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                         .show(|ui| {
-                                            layout.menu(
+                                            all_steps = layout.menu(
                                                 ui,
                                                 menu,
                                                 row,
@@ -752,6 +766,9 @@ impl Pattern {
                 });
             }
         });
+        if let Some(res) = all_steps {
+            self.set_all_steps(&layout, res, out);
+        }
         if let Some(left) = grid_left {
             pattern_ruler(ui, ruler, left, first..end, beat_width, meter, cursor);
         }

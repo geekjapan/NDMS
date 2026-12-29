@@ -57,10 +57,7 @@ impl RoutingEdit {
             return false;
         }
         if before == after {
-            let next = session.document();
-            return self.document.same_pattern_rows(next)
-                && (self.document.midi_map_rows() != next.midi_map_rows()
-                    || !self.document.same_controller_overrides(next));
+            return !self.document.same_track_sidecars(session.document());
         }
         let fold = |old: &Value, next: &Value| same_except(old, next, &["folded", "preview"]);
         same_except(before, after, &["tracks", "master"])

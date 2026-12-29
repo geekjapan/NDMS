@@ -741,7 +741,7 @@ impl Editor {
             self.tools.reset_target();
             self.note_copy = None;
             self.cancel_gestures();
-            self.pattern = pattern::Pattern::default();
+            self.pattern.change_clip();
             self.lanes.change_clip();
             if !same_track {
                 self.follow_origin = None;
