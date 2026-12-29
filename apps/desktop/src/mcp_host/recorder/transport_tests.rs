@@ -55,13 +55,17 @@ pub(super) fn under_review(app: &Desktop) -> bool {
 
 /// Choose a button in the on-screen review as the owner would.
 pub(super) fn choose(app: &mut Desktop, ctx: &Context, choice: &str) {
+    click(ctx, choice, |ctx| app.mcp_reviews(ctx));
+}
+
+fn click(ctx: &Context, choice: &str, mut show: impl FnMut(&Context)) {
     let mut frame = |events| {
         ctx.run(
             egui::RawInput {
                 events,
                 ..Default::default()
             },
-            |ctx| app.mcp_reviews(ctx),
+            &mut show,
         )
     };
     frame(vec![]);
@@ -120,6 +124,34 @@ fn reviewed(app: &mut Desktop, ctx: &Context, name: &str, choice: &str) -> Value
         |app| choose(app, ctx, choice),
         |app| app.recording_tick(ctx),
     )
+}
+
+#[test]
+fn f2195_playback_commands_can_be_allowed_and_withdrawn_while_the_server_runs() {
+    let ctx = Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut app = start(&ctx, root.path(), hardware_project());
+    app.dispatch(Action::StopMcp, &ctx);
+    assert!(!app.mcp.allow_transport);
+    app.dispatch(Action::StartMcp, &ctx);
+    app.mcp.visible = true;
+    let seek = |app: &mut Desktop, beat: f64| {
+        let reply = call(app, &ctx, "seek", json!({"beat":beat}), |_| {});
+        (reply["result"]["isError"] == false, app.playback.beat)
+    };
+    let toggle = |app: &mut Desktop| {
+        click(&ctx, "Allow playback commands", |ctx| {
+            app.mcp_window(ctx, &mut Vec::new())
+        });
+    };
+    assert_eq!(seek(&mut app, 2.0), (false, 0.0));
+    toggle(&mut app);
+    assert_eq!(seek(&mut app, 2.0), (true, 2.0));
+    toggle(&mut app);
+    assert_eq!(seek(&mut app, 3.0), (false, 2.0));
+    toggle(&mut app);
+    app.dispatch(Action::StopMcp, &ctx);
+    assert!(!app.mcp.allow_transport);
 }
 
 fn hardware_project() -> ProjectDocument {

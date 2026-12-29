@@ -3160,7 +3160,7 @@ impl Desktop {
         }
     }
 
-    fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    pub(crate) fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let mut visible = self.mcp.visible;
         if !visible {
             return;
@@ -4239,11 +4239,11 @@ impl crate::McpSettings {
             "Local clients can read and edit the open project while the server is on.",
         ));
         ui.add_space(8.0);
-        let endpoint = if let Some(server) = &self.server {
+        let endpoint = if let Some(server) = &mut self.server {
             let endpoint = format!("http://{}/mcp", server.local_addr());
             property(ui, "Toolsets", &self.toolsets);
-            if self.allow_transport {
-                ui.label(secondary("Playback commands allowed"));
+            if allow_transport(ui, &mut self.allow_transport) {
+                server.enable_transport_commands(self.allow_transport);
             }
             ui.horizontal(|ui| {
                 ui.label(digits(&endpoint, 12.0))
@@ -4284,8 +4284,7 @@ impl crate::McpSettings {
                     });
                     ui.end_row();
                 });
-            ui.checkbox(&mut self.allow_transport, "Allow playback commands")
-                .on_hover_text("Allow local clients to play, stop, and seek.");
+            allow_transport(ui, &mut self.allow_transport);
             if ui
                 .add_enabled(can_start, primary_button("Start local server"))
                 .on_disabled_hover_text("Open or create a project first.")
@@ -4312,6 +4311,12 @@ impl crate::McpSettings {
             ui.label(RichText::new(error).color(DANGER));
         }
     }
+}
+
+fn allow_transport(ui: &mut Ui, allowed: &mut bool) -> bool {
+    ui.checkbox(allowed, "Allow playback commands")
+        .on_hover_text("Allow local clients to play, stop, and seek.")
+        .changed()
 }
 
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
