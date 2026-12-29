@@ -19,6 +19,13 @@ pub(super) fn session(kind: u32) -> ProjectSession {
     )
 }
 
+pub(super) fn reopen(song: &ProjectSession) -> ProjectSession {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("effect.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    ProjectSession::new(ProjectDocument::open(&path).unwrap())
+}
+
 pub(super) fn frame(
     ctx: &Context,
     session: &ProjectSession,
@@ -249,10 +256,7 @@ fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
     assert_eq!(song.document().manifest(), &before);
     song.redo(song.stamp()).unwrap();
     song.redo(song.stamp()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("crush.nota");
-    ndms_storage::save_as(song.document(), &path).unwrap();
-    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let reopened = reopen(&song);
     editor::text_position(
         &frame(&ctx, &reopened, vec![]).0.shapes,
         "12.0 bit · 8000 Hz · 6.0 samples/hold",
@@ -315,10 +319,7 @@ fn shifter_lfo_types_duty_phase_and_switches_rate_and_amount_with_mode() {
     at(&song, "0 Hz");
     song.redo(song.stamp()).unwrap();
     at(&song, "2500 Hz");
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("shifter.nota");
-    ndms_storage::save_as(song.document(), &path).unwrap();
-    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let reopened = reopen(&song);
     for label in ["-50%", "90°", "1/8T", "270°", "2500 Hz"] {
         at(&reopened, label);
     }

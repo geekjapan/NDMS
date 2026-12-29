@@ -531,6 +531,14 @@ mod tests {
             assert_eq!(*song.document().manifest(), expected);
         }
         assert!(!song.can_undo());
+        for _ in 0..3 {
+            song.redo(song.stamp()).unwrap();
+        }
+        let reopened = super::super::tests::reopen(&song);
+        let (output, _) = render(&reopened, vec![]);
+        for label in ["Low/Mid 750 Hz", "Mid/High 1500 Hz", "Low -6.0 dB"] {
+            editor::text_position(&output.shapes, label);
+        }
     }
 
     #[test]

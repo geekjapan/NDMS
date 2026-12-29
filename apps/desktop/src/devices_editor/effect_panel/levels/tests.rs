@@ -119,6 +119,8 @@ fn correction_fader_follows_auto_then_drags_manual_gain_with_one_undo() {
         "{commands:?}"
     );
     song.apply(song.stamp(), &commands).unwrap();
+    let reopened = panel_tests::reopen(&song);
+    editor::text_position(&render(&reopened, vec![]).0.shapes, "Gain -3.6 dB");
     // Let the Option-click leave egui's triple-click interval.
     for _ in 0..3 {
         render(&song, vec![]);

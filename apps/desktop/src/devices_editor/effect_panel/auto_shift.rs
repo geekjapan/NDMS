@@ -708,6 +708,11 @@ pub(super) mod tests {
         assert_eq!(*song.document().manifest(), before);
         song.redo(song.stamp()).unwrap();
         assert_eq!(*song.document().manifest(), after);
+        let reopened = super::super::tests::reopen(&song);
+        assert_eq!(
+            reopened.document().manifest()["tracks"][0]["devices"][0],
+            after["tracks"][0]["devices"][0]
+        );
     }
 
     #[test]
