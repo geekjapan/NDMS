@@ -9,7 +9,7 @@ use crate::{AnalysisError, Cancellation, Input, TensorRunner, element_count};
 #[cfg(feature = "onnx")]
 mod models;
 #[cfg(feature = "onnx")]
-pub use models::{decoder_pins, open_decoders};
+pub use models::{DECODER_NAMES, DecoderPair, MAX_DECODER_BYTES, decoder_pins, open_decoders};
 
 pub const RATE: f64 = 200.0;
 
@@ -49,7 +49,7 @@ pub struct Note {
     pub dynamics: f32,
 }
 
-pub const MISSING_MODEL_IDENTITY: &str = "LILT requires approved local decoder identities for LILT_Vibrato_v1.onnx and LILT_Expression_v2.onnx";
+pub const MISSING_MODEL_IDENTITY: &str = "Set up both LILT decoders in Audio analysis > AI models using the provider's sizes and SHA-256 values.";
 
 pub fn generate(
     note: &Note,

@@ -168,7 +168,7 @@ pub(crate) fn checked_bytes(
     {
         return Err(asset(AssetStatus::InvalidPin));
     }
-    let metadata = path.metadata().map_err(|error| {
+    let metadata = path.symlink_metadata().map_err(|error| {
         asset(if error.kind() == std::io::ErrorKind::NotFound {
             AssetStatus::Missing
         } else {
@@ -177,6 +177,9 @@ pub(crate) fn checked_bytes(
     })?;
     if !metadata.is_file() {
         return Err(asset(AssetStatus::NotAFile));
+    }
+    if path.file_name() != Some(pin.name.as_ref()) {
+        return Err(asset(AssetStatus::InvalidPin));
     }
     let mut file = File::open(path).map_err(|_| asset(AssetStatus::Unreadable))?;
     let metadata = file
