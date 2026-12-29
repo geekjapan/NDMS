@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 
 use ndms_instruments::soundfont::{
     Sf2ImportError, Sf2PresetSelector, import_sf2_tsv, inspect_sf2, prepare_mosaic_soundfont,
@@ -55,6 +55,16 @@ fn synthetic_font(major: u8) -> Vec<u8> {
         ),
         chunk(b"sm24", vec![128; (4 * half) as usize]),
     ];
+    let hydra = synthetic_hydra(half);
+    let mut form = b"sfbk".to_vec();
+    form.extend(list(b"INFO", [chunk(b"ifil", vec![major, 0, 4, 0])]));
+    form.extend(list(b"sdta", data));
+    form.extend(hydra);
+    chunk(b"RIFF", form)
+}
+
+/// Presets, instruments and four samples of `half` frames each.
+fn synthetic_hydra(half: u32) -> Vec<u8> {
     let mut presets = Vec::new();
     for (i, name, bank, program) in [
         (0, b"High".as_slice(), 128, 0),
@@ -113,11 +123,7 @@ fn synthetic_font(major: u8) -> Vec<u8> {
         ),
         chunk(b"shdr", samples),
     ];
-    let mut form = b"sfbk".to_vec();
-    form.extend(list(b"INFO", [chunk(b"ifil", vec![major, 0, 4, 0])]));
-    form.extend(list(b"sdta", data));
-    form.extend(list(b"pdta", hydra));
-    chunk(b"RIFF", form)
+    list(b"pdta", hydra)
 }
 
 #[test]
@@ -139,7 +145,9 @@ fn f1273_presets_keep_duplicate_addresses_and_file_indices() {
 #[test]
 fn portable_sf2_selection_reports_audible_mosaic_zones() {
     let bytes = synthetic_font(2);
-    let prepare = |selector| prepare_mosaic_soundfont(&bytes, "合成 Bank\nfile invalid", selector);
+    let prepare = |selector| {
+        prepare_mosaic_soundfont(Cursor::new(&bytes), "合成 Bank\nfile invalid", selector)
+    };
     let default = prepare(Sf2PresetSelector::Default).unwrap();
     assert_eq!(default.preset.index, 1);
     assert_eq!(default.preset.label(), "000:005 First");
@@ -236,15 +244,55 @@ fn portable_sf2_selection_reports_audible_mosaic_zones() {
     assert!(block.iter().all(|frame| frame[1] == 0.0));
 }
 
+/// Nota reads a preset's samples straight from the file, whatever else the file holds
+/// (MosaicProgram.cpp:203-214).
+#[test]
+fn a_large_sf2_loads_only_the_samples_its_preset_plays() {
+    let frames = 17_000_000_u32;
+    let data = 4 * frames * 2;
+    let mut form = b"sfbk".to_vec();
+    form.extend(list(b"INFO", [chunk(b"ifil", vec![2, 0, 4, 0])]));
+    form.extend(synthetic_hydra(frames));
+    for (tag, size) in [(b"LIST", data + 12), (b"sdta", 0), (b"smpl", data)] {
+        form.extend(tag);
+        if size > 0 {
+            form.extend(size.to_le_bytes());
+        }
+    }
+    let length = 8 + form.len() as u64 + u64::from(data);
+    assert!(length > 128 * 1024 * 1024);
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"RIFF").unwrap();
+    file.write_all(&(length as u32 - 8).to_le_bytes()).unwrap();
+    file.write_all(&form).unwrap();
+    file.set_len(length).unwrap();
+
+    let address = Sf2PresetSelector::BankProgram {
+        bank: 0,
+        program: 5,
+    };
+    let import = prepare_mosaic_soundfont(&file, "large", address).unwrap();
+    assert_eq!(import.samples.len(), 1);
+    assert!(import.samples[0].frames.len() >= frames as usize);
+}
+
 #[test]
 fn portable_sf2_rejects_invalid_files_and_keeps_legacy_tsv() {
     let bytes = synthetic_font(2);
     assert!(matches!(
-        prepare_mosaic_soundfont(&bytes[..12], "short", Sf2PresetSelector::Default),
+        prepare_mosaic_soundfont(
+            Cursor::new(&bytes[..12]),
+            "short",
+            Sf2PresetSelector::Default
+        ),
         Err(Sf2ImportError::Truncated)
     ));
     assert!(matches!(
-        prepare_mosaic_soundfont(&synthetic_font(3), "sf3", Sf2PresetSelector::Default),
+        prepare_mosaic_soundfont(
+            Cursor::new(synthetic_font(3)),
+            "sf3",
+            Sf2PresetSelector::Default
+        ),
         Err(Sf2ImportError::Unsupported)
     ));
     assert_eq!(

@@ -278,11 +278,7 @@ impl Instrument {
                 ..
             } => self.express(None, 2, f64::from(value)),
             MidiEventKind::PitchBend { value } => {
-                self.express(
-                    None,
-                    0,
-                    (f64::from(value.min(16_383)) - 8192.0) / 8192.0 * 2.0,
-                );
+                self.express(None, 0, f64::from(ndms_midi::normalized_wheel(value)) * 2.0);
             }
             MidiEventKind::PolyPressure { pitch, value } => {
                 self.express(Some((pitch, 0)), 1, f64::from(value.min(127)) / 127.0);

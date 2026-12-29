@@ -232,6 +232,10 @@ fn initial_marker_edit_keeps_the_base_signature_and_imported_meter_can_move() {
 #[test]
 fn marker_edits_with_unknown_fields_save_and_reopen() {
     let marker = |bar: u32, numerator: u32, tag: &str| json!({"bar": bar, "numerator": numerator, "denominator": 4, "extension": {"tag": tag}});
+    let plain = |bar: u32, numerator: u32, denominator: u32| {
+        json!({"bar": bar, "numerator": numerator, "denominator": denominator,
+            "clickCount": 0, "clickAccents": 0, "gridCount": 0, "gridAccents": 0})
+    };
     let first = marker(0, 4, "first");
     let cases = [
         (
@@ -258,6 +262,20 @@ fn marker_edits_with_unknown_fields_save_and_reopen() {
             "delete and change the next one",
             vec![Command::DeleteMeterMarker { bar: 2 }, set(Some(5), 5, 7, 4)],
             json!([first, marker(5, 7, "b")]),
+        ),
+        (
+            "delete and place another in its bar",
+            vec![Command::DeleteMeterMarker { bar: 2 }, set(None, 2, 7, 8)],
+            json!([first, plain(2, 7, 8), marker(5, 2, "b")]),
+        ),
+        (
+            "move, delete and place another in the first bar",
+            vec![
+                set(Some(2), 3, 3, 4),
+                Command::DeleteMeterMarker { bar: 3 },
+                set(None, 2, 7, 8),
+            ],
+            json!([first, plain(2, 7, 8), marker(5, 2, "b")]),
         ),
     ];
     let root = tempfile::tempdir().unwrap();

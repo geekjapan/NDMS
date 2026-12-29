@@ -260,7 +260,7 @@ impl Desktop {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return false;
         }
-        if workspace.session.is_dirty()
+        if (workspace.session.is_dirty() || self.scripts.unsaved_drafts())
             && matches!(
                 action,
                 ProjectHistoryAction::Switch {
@@ -281,7 +281,9 @@ impl Desktop {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let in_place = workspace.working_copy.as_ref().and_then(|_| match action {
             ProjectHistoryAction::Save { .. } => Some("Save in this project"),
-            ProjectHistoryAction::Switch { .. } if workspace.session.is_dirty() => {
+            ProjectHistoryAction::Switch { .. }
+                if (workspace.session.is_dirty() || self.scripts.unsaved_drafts()) =>
+            {
                 Some("Discard edits and switch here")
             }
             ProjectHistoryAction::Switch { .. } => Some("Switch in this project"),
@@ -308,7 +310,7 @@ impl Desktop {
                     ui.label(format!(
                         "Open version {version_id}. Undo history will start fresh."
                     ));
-                    if workspace.session.is_dirty() {
+                    if workspace.session.is_dirty() || self.scripts.unsaved_drafts() {
                         ui.label(
                             "This will discard your unsaved changes from the editing session.",
                         );
@@ -487,7 +489,7 @@ impl Desktop {
             if save && !self.settings.current.record_version_history {
                 return Err(HostRequestError::Unavailable);
             }
-            if workspace.session.is_dirty()
+            if (workspace.session.is_dirty() || self.scripts.unsaved_drafts())
                 && matches!(
                     action,
                     ProjectHistoryAction::Switch {

@@ -3,22 +3,24 @@
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use ndms_engine::{EffectId, Renderer};
+use ndms_engine::{EffectTarget, EffectTouch, Renderer};
 
 const IDLE: u32 = f32::NAN.to_bits();
 
 pub(super) struct Previews {
     changed: AtomicBool,
+    /// One bit per value. Racks offer thousands of controls, but a gesture moves only a few.
+    dirty: Box<[AtomicU64]>,
     values: Box<[AtomicU32]>,
 }
 
 pub(super) struct Writer {
     shared: Arc<Previews>,
-    controls: Vec<(EffectId, u32, RangeInclusive<f32>)>,
+    controls: Vec<(EffectTarget, u32, RangeInclusive<f32>)>,
     next: Vec<u32>,
     active: bool,
 }
@@ -28,6 +30,7 @@ pub(super) fn connect(renderer: &Renderer) -> (Writer, Arc<Previews>) {
     let count = controls.len();
     let shared = Arc::new(Previews {
         changed: AtomicBool::new(false),
+        dirty: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         values: (0..count).map(|_| AtomicU32::new(IDLE)).collect(),
     });
     (
@@ -46,7 +49,7 @@ impl Writer {
         Arc::clone(&self.shared)
     }
 
-    pub(super) fn replace(&mut self, values: &[(EffectId, u32, f32)]) {
+    pub(super) fn replace(&mut self, values: &[EffectTouch]) {
         if !self.active && values.is_empty() {
             return;
         }
@@ -61,9 +64,10 @@ impl Writer {
             }
         }
         let mut changed = false;
-        for (slot, &value) in self.shared.values.iter().zip(&self.next) {
+        for (index, (slot, &value)) in self.shared.values.iter().zip(&self.next).enumerate() {
             if slot.load(Relaxed) != value {
                 slot.store(value, Relaxed);
+                self.shared.dirty[index / 64].fetch_or(1 << (index % 64), Release);
                 changed = true;
             }
         }
@@ -75,7 +79,10 @@ impl Writer {
 
 impl Previews {
     pub(super) fn refresh(&self) {
-        // Preserve the release sequence from the control thread's latest write.
+        // Preserve the release sequences from the control thread's latest write.
+        for word in &self.dirty {
+            word.fetch_or(u64::MAX, Relaxed);
+        }
         self.changed.fetch_or(true, Relaxed);
     }
 
@@ -83,10 +90,23 @@ impl Previews {
         if !self.changed.load(Relaxed) || !self.changed.swap(false, Acquire) {
             return;
         }
-        for (index, slot) in self.values.iter().enumerate() {
-            let bits = slot.load(Relaxed);
-            renderer
-                .set_effect_parameter_preview(index, (bits != IDLE).then(|| f32::from_bits(bits)));
+        for (word, dirty) in self.dirty.iter().enumerate() {
+            if dirty.load(Relaxed) == 0 {
+                continue;
+            }
+            let mut bits = dirty.swap(0, Acquire);
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let Some(slot) = self.values.get(index) else {
+                    break;
+                };
+                let value = slot.load(Relaxed);
+                renderer.set_effect_parameter_preview(
+                    index,
+                    (value != IDLE).then(|| f32::from_bits(value)),
+                );
+            }
         }
     }
 }
