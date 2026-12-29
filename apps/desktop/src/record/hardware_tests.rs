@@ -306,6 +306,17 @@ fn f0859_monitor_permission_cancels_before_open_and_expires_with_either_connecti
         assert!(!app.recording.monitor.pending());
     };
     enable(&mut app);
+    // A pending recording prompt is not an open take. Revocation must release the device now.
+    let (_send, receive) = mpsc::channel();
+    app.recording.phase = Phase::Authorizing(
+        receive,
+        app.workspace.as_ref().unwrap().session.stamp(),
+        Intent::Existing,
+    );
+    click_monitor(&mut app, &ctx);
+    assert!(app.recording.monitor.port().is_none());
+    app.recording.phase = Phase::Idle;
+    enable(&mut app);
     app.playback
         .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
     revoked(&mut app);

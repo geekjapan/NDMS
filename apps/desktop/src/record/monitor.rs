@@ -96,11 +96,18 @@ impl Monitoring {
         }
     }
 
-    fn revoke(&mut self, playback: &mut Playback, capturing: bool) {
+    fn revoke(&mut self, playback: &mut Playback) {
         self.grant = None;
         self.applied = None;
         self.detach(playback);
-        if !capturing {
+        self.release_idle_input();
+    }
+
+    fn release_idle_input(&mut self) {
+        if self.tap.is_none()
+            && (self.applied.is_some() || self.grant.is_none())
+            && self.source.as_ref().is_some_and(|s| !s.port.recording())
+        {
             self.source = None;
         }
     }
@@ -215,8 +222,7 @@ impl RecordingState {
 impl Desktop {
     pub(super) fn set_monitoring(&mut self, enable: bool, ctx: &Context) -> Result<(), String> {
         if !enable {
-            let capturing = self.recording.capturing();
-            self.recording.monitor.revoke(&mut self.playback, capturing);
+            self.recording.monitor.revoke(&mut self.playback);
         } else if self.recording.monitor.grant.is_none() {
             if self.recording.busy() {
                 return Err("Finish recording before enabling live monitoring.".into());
@@ -243,7 +249,7 @@ impl Desktop {
         let capturing = self.recording.capturing();
         if self.recording.monitor.grant.is_some() {
             if let Err(error) = self.refresh_monitor(capturing) {
-                self.recording.monitor.revoke(&mut self.playback, capturing);
+                self.recording.monitor.revoke(&mut self.playback);
                 self.recording.message = Some(format!("Live input monitoring stopped. {error}"));
             }
             let monitor = &mut self.recording.monitor;
@@ -264,12 +270,7 @@ impl Desktop {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
-        if !capturing
-            && self.recording.monitor.tap.is_none()
-            && (self.recording.monitor.applied.is_some() || self.recording.monitor.grant.is_none())
-        {
-            self.recording.monitor.source = None;
-        }
+        self.recording.monitor.release_idle_input();
     }
 
     fn refresh_monitor(&mut self, capturing: bool) -> Result<(), String> {

@@ -281,6 +281,13 @@ impl PartialEq for InputPort {
 }
 
 impl InputPort {
+    /// A monitor can be revoked without interrupting an independently authorized take.
+    pub fn recording(&self) -> bool {
+        self.0.captures[..MAX_CAPTURES]
+            .iter()
+            .any(CaptureSlot::is_open)
+    }
+
     pub fn device(&self) -> InputDevice {
         InputDevice {
             config: self.0.config.clone(),
@@ -374,14 +381,17 @@ mod tests {
                 }),
             )
             .unwrap();
+        assert!(!port.recording());
         writer.push(101, 1, &[0.0, 0.0, 0.125]);
         for i in 0..2 {
             let (record, mut data) = port.device().start_blocks(8).unwrap();
+            assert!(port.recording());
             assert_eq!(
                 heap_ops_during(|| writer.push(102 + i, 2, &[0.25, 0.0, 0.5])),
                 0
             );
             assert_eq!(record.stop().unwrap().next_frame, 1);
+            assert!(!port.recording());
             let mut frame = [0.0; 3];
             assert_eq!(data.read(&mut frame), 1);
             assert_eq!(frame, [0.25, 0.0, 0.5]);
