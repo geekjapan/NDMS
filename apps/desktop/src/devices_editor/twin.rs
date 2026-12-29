@@ -12,6 +12,7 @@ use super::{Card, Chain, parameters::Parameter};
 use crate::{mixer, theme};
 
 mod motion;
+mod parts;
 mod record;
 mod sequencer;
 
@@ -29,6 +30,7 @@ enum Tab {
     Pad,
     Matrix,
     Seq,
+    Voice,
 }
 
 struct Controls<'a> {
@@ -200,6 +202,7 @@ pub(super) fn show(
                 ui.selectable_value(&mut tab, Tab::Pad, "Pad");
                 ui.selectable_value(&mut tab, Tab::Matrix, "Matrix");
                 ui.selectable_value(&mut tab, Tab::Seq, "Seq");
+                ui.selectable_value(&mut tab, Tab::Voice, "Voice");
             }
             if mode >= 0.25 {
                 ui.selectable_value(&mut part, TwinPart::Lower, "Lower");
@@ -223,7 +226,13 @@ pub(super) fn show(
             params,
             commands,
         };
-        ui.horizontal_wrapped(|ui| controls.number(ui, &format!("{prefix}.morph"), "Morph"));
+        ui.horizontal_wrapped(|ui| {
+            controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
+            controls.number(ui, &format!("{prefix}.morph"), "Morph");
+            if !compact {
+                parts::sides(ui, &mut controls, part);
+            }
+        });
         let bank = if side == TwinSide::A { "a" } else { "b" };
         if compact {
             ui.horizontal_wrapped(|ui| {
@@ -237,7 +246,9 @@ pub(super) fn show(
                 }
             });
         }
-        if tab == Tab::Seq && !compact {
+        if tab == Tab::Voice && !compact {
+            parts::voice(ui, &mut controls, key, prefix, bank, live.scope);
+        } else if tab == Tab::Seq && !compact {
             ui.push_id((side as u8, part as u8, (mode * 2.).round() as u8), |ui| {
                 sequencer::show(ui, &mut controls, live, &format!("{prefix}.{bank}."))
             });

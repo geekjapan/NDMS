@@ -1083,3 +1083,88 @@ fn motion_record_samples_playback_steps_once_and_moves_with_the_selected_lane() 
     assert_eq!(&lanes[0].values[..2], &[Some(0.5), None]);
     assert_eq!(&lanes[1].values[..2], &[None, Some(0.5)]);
 }
+
+impl Panel {
+    fn control(&self, id: &str) -> f32 {
+        let values = self
+            .session
+            .twin_parameters(self.session.track_id(0).unwrap())
+            .unwrap();
+        values[ndms_instruments::twin_authoring::twin_parameter_index(id).unwrap()]
+    }
+}
+
+#[test]
+fn voice_menu_loads_only_the_donor_lower_and_copies_both_sides() {
+    let mut p = Panel::new(535.);
+    p.press("Seq");
+    p.edit("Add C4");
+    let before = p.pattern(0);
+    let cutoff = p.control("lo.a.ldcut");
+    p.press("Voice");
+    p.press("Load Upper");
+    p.edit("Warm Two-Filter Pad");
+    assert_eq!(p.control("mode"), 0.5);
+    assert_eq!(p.control("lo.a.ldcut"), cutoff);
+    assert_eq!(p.control("up.a.ldcut"), 0.593);
+    assert_eq!(p.pattern(0), before);
+    p.undo();
+    assert_eq!(p.control("mode"), 0.);
+    p.redo();
+    p.press("Upper");
+    let b = p.control("up.b.ldcut");
+    assert_ne!(b, 0.593);
+    p.edit("Swap sides");
+    assert_eq!(p.control("up.b.ldcut"), 0.593);
+    p.edit("B → A");
+    assert_eq!(p.control("up.a.ldcut"), 0.593);
+    p.undo();
+    assert_eq!(p.control("up.a.ldcut"), b);
+    p.edit("Swap parts");
+    assert_eq!(p.control("lo.b.ldcut"), 0.593);
+    assert_eq!(p.control("up.a.ldcut"), cutoff);
+    p.edit("Lower → Upper");
+    assert_eq!(p.control("up.a.ldcut"), b);
+    assert_eq!(p.control("up.b.ldcut"), 0.593);
+    p.undo();
+    p.redo();
+    assert_eq!(p.pattern(0), before);
+}
+
+#[test]
+fn split_learn_ignores_stale_key_and_stops_after_one_new_key() {
+    let mut p = Panel::new(232.);
+    p.press("Voice");
+    p.press("Single");
+    p.edit("Split");
+    assert!(p.press("Learn").is_empty());
+    let read = |p: &mut Panel, pitch: f32| {
+        let mut scope = [0.; 26];
+        scope[25] = pitch;
+        p.time += 0.1;
+        live_frame(
+            &p.ctx,
+            &p.session,
+            p.width,
+            p.time,
+            vec![],
+            Live {
+                scope: &scope,
+                reader: None,
+            },
+        )
+        .1
+    };
+    assert!(read(&mut p, 40.).is_empty());
+    assert!(read(&mut p, 40.).is_empty());
+    assert!(read(&mut p, -1.).is_empty());
+    let cmds = read(&mut p, 0.);
+    assert_eq!(cmds.len(), 1);
+    p.session.apply(p.session.stamp(), &cmds).unwrap();
+    assert_eq!(p.control("splitkey"), 0.);
+    assert!(read(&mut p, 1.).is_empty());
+    p.undo();
+    assert_eq!(p.control("splitkey"), 60. / 127.);
+    p.redo();
+    assert_eq!(p.control("splitkey"), 0.);
+}
