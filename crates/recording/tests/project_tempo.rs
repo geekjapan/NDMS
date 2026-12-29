@@ -330,3 +330,29 @@ fn a_scene_tempo_after_the_edit_still_writes_its_step_from_the_new_project_tempo
         assert_close(number(&slot["lengthBeats"]), 5.);
     }
 }
+
+#[test]
+fn a_tempo_set_as_the_take_stops_moves_only_the_audio_start() {
+    let root = tempfile::tempdir().unwrap();
+    let end = START + 72_000;
+    let change = ProjectTempo {
+        frame: end,
+        beat: 7.,
+        bpm: 150.,
+        previous: Some(120.),
+        held: false,
+    };
+    let [finished, _] = take(root.path(), None, (4., 120.), &[change], end);
+    for take in [&finished, &recover(finished.directory()).unwrap()] {
+        let mut session = project(json!([]));
+        retempo(&mut session, 150.);
+        let document = placed(take, &session);
+        let manifest = document.manifest();
+        let audio = &manifest["tracks"][0]["audioClips"][0];
+        assert_close(number(&audio["startBeat"]), 5.);
+        assert_eq!(audio["lengthFrames"], 72_000);
+        let clip = &manifest["tracks"][1]["midiClips"][0];
+        assert_close(number(&clip["startBeat"]), 4.);
+        assert_close(number(&clip["lengthBeats"]), 3.);
+    }
+}

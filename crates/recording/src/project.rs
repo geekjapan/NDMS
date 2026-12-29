@@ -228,7 +228,12 @@ impl Recording {
         let mut timeline = Timeline::new(self.take_tempo(document)?, self.config.sample_rate);
         let mut manifest = document.manifest().clone();
         let mut opening_bpm = None;
-        let events = self.event_range(0, selected.capture_start + selected.frame_count);
+        let end = selected.capture_start + selected.frame_count;
+        // An edit on the last boundary moves the take without playing in it.
+        let events = &self.events[..self.events.partition_point(|event| match event {
+            Event::ProjectTempo(change) => change.frame <= end,
+            event => event.frame() < end,
+        })];
         let edit = events.iter().rev().find_map(|event| match event {
             Event::ProjectTempo(change) => Some(change),
             _ => None,

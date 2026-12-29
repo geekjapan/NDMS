@@ -826,7 +826,11 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         }
     }
     let end = config.end(stop.map_or(observed, |stop| stop.frame));
-    events.retain(|event| event.frame() < end);
+    // A tempo edited but not played before the stop still moves the finished take.
+    events.retain(|event| match event {
+        Event::ProjectTempo(change) => change.frame <= end,
+        event => event.frame() < end,
+    });
     if begin == end
         || config.audio.is_empty()
             && parameters
