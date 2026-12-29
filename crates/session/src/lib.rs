@@ -81,10 +81,12 @@ mod section_edit;
 pub use section_edit::SessionMedia;
 pub mod session_scenes;
 mod session_slots;
-pub use ndms_clip::warp_play_window;
+pub use ndms_clip::{on_project_clock, warp_play_window};
 pub use session_slots::{SessionAudioDuration, warped_audio_length};
 mod strata;
-pub use strata::{STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo};
+pub use strata::{
+    STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo, StrataTarget,
+};
 mod studio;
 mod track_authoring;
 pub use track_authoring::TrackSnapshot;
@@ -112,7 +114,7 @@ pub use device::{
     preset, pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
-    read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
+    NotaPlugin, read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
@@ -438,6 +440,7 @@ pub struct PreparedSampleAssignment {
     target: PreparedSampleTarget,
     root: u8,
     published_name: String,
+    manual_automation: std::collections::HashSet<ManualTarget>,
 }
 
 impl PreparedSampleAssignment {
@@ -455,6 +458,7 @@ impl PreparedSampleAssignment {
         let mut preview = self.snapshot.build_preview(
             self.expected,
             |candidate| {
+                candidate.automation_overrides = Some(&self.manual_automation);
                 let select = match self.target {
                     PreparedSampleTarget::RhythmVoice { track, voice } => {
                         Some(Command::EditRhythm {
@@ -800,6 +804,7 @@ impl ProjectSession {
             target,
             root,
             published_name: published_name.to_owned(),
+            manual_automation: self.manual_automation.clone(),
         })
     }
 
@@ -1475,6 +1480,7 @@ impl CommandSnapshot {
         let mut destination = None;
         let mut local_audio_backing = None;
         let mut preview = self.current.build_preview(self.stamp, |candidate| {
+            candidate.automation_overrides = Some(&self.manual_automation);
             let (approved, backing, file) = candidate.document.with_staged_wav(staging_root, wav_path)?;
             let absolute = backing.path();
             let sample = absolute.to_str().ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?.to_owned();

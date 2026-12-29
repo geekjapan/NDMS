@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // TwinParts.LoadIntoPart and TwinInstrumentCard at ea4778c2.
-use eframe::egui::{ComboBox, Context, Id, Ui};
+use eframe::egui::{self, ComboBox, Context, Id, Sense, Stroke, Ui, pos2, vec2};
 use ndms_instruments::twin_authoring::{TwinPart as Part, part_parameter_range};
 use ndms_session::{
     Command, DeviceKind,
@@ -11,6 +11,7 @@ use ndms_session::{
 use std::sync::Arc;
 
 use super::{Controls, Gesture, KIND};
+use crate::theme;
 
 type Sounds = Arc<Vec<(String, PresetPatch)>>;
 
@@ -175,6 +176,52 @@ pub(super) fn voice(
     });
     if layout >= 0.75 {
         ui.horizontal_wrapped(|ui| split(ui, controls, scope));
+    }
+}
+
+/// The part's morph as it sounds and a dot for each of its voices, from A to B
+/// (TwinInstrumentCard.cs:1097-1105, TwinViews.cs:352-376).
+pub(super) fn morph_strip(ui: &mut Ui, controls: &Controls<'_>, part: TwinPart, scope: &[f32]) {
+    let size = vec2(72.0, 10.0);
+    ui.weak("A");
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.weak("B");
+    response.on_hover_text("The morph as it sounds now");
+    let painter = ui.painter();
+    let groove = rect.shrink2(vec2(3.0, 0.0));
+    painter.hline(
+        groove.x_range(),
+        rect.center().y,
+        Stroke::new(3.0, theme::color(theme::WELL)),
+    );
+    let (Some(&sounding), Some(voices)) = (scope.get(6 + part as usize), scope.get(8..20)) else {
+        return;
+    };
+    // The lower part takes the first voices in Layer and Split.
+    let cap = 4 + (controls.parameter("voices").1 * 8.0).round() as usize;
+    let lower = if controls.parameter("mode").1 < 0.25 {
+        cap
+    } else {
+        (2 + 2 * (controls.parameter("share").1 * 4.0).round() as usize).min(cap - 2)
+    };
+    let voices = match part {
+        TwinPart::Lower => &voices[..lower],
+        TwinPart::Upper => &voices[lower..cap],
+    };
+    let x = |morph: f32| egui::lerp(groove.x_range(), morph.clamp(0.0, 1.0));
+    for &morph in voices.iter().filter(|morph| **morph >= 0.0) {
+        painter.circle_filled(
+            pos2(x(morph), rect.center().y),
+            2.0,
+            theme::color(theme::INK),
+        );
+    }
+    if sounding >= 0.0 {
+        painter.vline(
+            x(sounding),
+            rect.y_range(),
+            Stroke::new(2.0, theme::color(theme::AMBER)),
+        );
     }
 }
 

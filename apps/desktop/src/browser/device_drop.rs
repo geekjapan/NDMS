@@ -7,7 +7,9 @@ use std::sync::{Arc, OnceLock};
 use eframe::egui::{self, Context, Rect, Response, Ui};
 use ndms_plugins::PluginId;
 use ndms_racks::RackKind;
-use ndms_session::preset::{FactoryPreset, PresetPatch, PresetTarget};
+use ndms_session::preset::{
+    CustomPreset, FactoryPreset, PresetPatch, PresetTarget, RackPreset, custom_preset_kind,
+};
 use ndms_session::{
     Command, DeviceId, DeviceKind, FactoryKitRecipe, PreparedFactoryKit,
     PreparedFactoryMosaicPreset, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
@@ -41,7 +43,62 @@ pub(crate) enum Source {
     /// A factory or pack preset of Mosaic whose samples are being prepared.
     Mosaic(Box<Source>, MosaicLoad),
     User(PresetPatch, String),
+    Whole(WholeDevice),
     SavedInstrument(crate::custom_devices::library::Drag),
+}
+
+/// A preset that replaces the whole device, not only its controls.
+#[derive(Clone)]
+pub(crate) enum WholeDevice {
+    Rack {
+        kind: DeviceKind,
+        builtin: i32,
+        preset: Arc<RackPreset>,
+    },
+    Custom {
+        kind: DeviceKind,
+        preset: Arc<CustomPreset>,
+    },
+}
+
+impl WholeDevice {
+    fn kind(&self) -> DeviceKind {
+        match self {
+            Self::Rack { kind, .. } | Self::Custom { kind, .. } => *kind,
+        }
+    }
+
+    fn builtin(&self) -> i32 {
+        match self {
+            Self::Rack { builtin, .. } => *builtin,
+            Self::Custom { kind, .. } => custom_preset_kind(*kind),
+        }
+    }
+
+    /// A Custom instrument preset without a state adds an empty device (PresetService.cs:481-492).
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Custom { kind: DeviceKind::Instrument, preset } if preset.state.is_empty())
+    }
+
+    pub(super) fn command(&self, target: PresetTarget) -> Command {
+        match self {
+            Self::Rack {
+                kind,
+                builtin,
+                preset,
+            } => Command::ApplyRackPreset {
+                target,
+                kind: *kind,
+                builtin_kind: *builtin,
+                preset: preset.clone(),
+            },
+            Self::Custom { kind, preset } => Command::ApplyCustomPreset {
+                target,
+                kind: *kind,
+                preset: preset.clone(),
+            },
+        }
+    }
 }
 
 impl Source {
@@ -69,6 +126,7 @@ impl Source {
             Self::Factory(preset) => preset.kind,
             Self::Mosaic(preset, _) => preset.stage(),
             Self::User(patch, _) => patch.kind,
+            Self::Whole(device) => device.kind(),
             Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) => DeviceKind::Instrument,
         }
     }
@@ -89,6 +147,7 @@ impl Source {
             Self::Pack(_) => Some(MOSAIC),
             Self::Mosaic(preset, _) => preset.builtin(),
             Self::User(patch, _) => Some(patch.builtin_kind),
+            Self::Whole(device) => Some(device.builtin()),
             Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
         }
     }
@@ -96,7 +155,7 @@ impl Source {
     fn is_preset(&self) -> bool {
         matches!(
             self,
-            Self::Factory(_) | Self::Pack(_) | Self::Mosaic(..) | Self::User(..)
+            Self::Factory(_) | Self::Pack(_) | Self::Mosaic(..) | Self::User(..) | Self::Whole(_)
         )
     }
 
@@ -435,7 +494,24 @@ impl Request {
         let mut commands = Vec::new();
         let mut confirmation = None;
         let mut created_track = None;
-        match self.target {
+        // Nota gives a rack or Custom preset its own track when the track has a rack
+        // (DeviceInsertService.cs:139-141 and 610-625).
+        let target = match self.target {
+            Target::Track { track, .. }
+                if matches!(self.source, Source::Whole(_))
+                    && self.source.stage() == DeviceKind::Instrument
+                    && track_node(session, track).is_some_and(|node| {
+                        matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4))
+                    }) =>
+            {
+                Target::NewTrack {
+                    beat: 0.0,
+                    after: None,
+                }
+            }
+            target => target,
+        };
+        match target {
             Target::NewAudioTrack => {
                 let reservation = session.reserve_track();
                 let track = reservation.id();
@@ -469,6 +545,7 @@ impl Request {
                     Source::Factory(_)
                         | Source::Mosaic(..)
                         | Source::User(..)
+                        | Source::Whole(_)
                         | Source::PluginPreset { .. }
                 ) {
                     commands.push(Command::CreateMidiClip {
@@ -502,6 +579,7 @@ impl Request {
                         plugin_id: *plugin_id,
                         name: name.clone(),
                     },
+                    Source::Whole(device) => device.command(PresetTarget::Append(TrackId::MASTER)),
                     _ => Command::AppendMasterBuiltinEffect {
                         kind: self.source.builtin().expect("built-in Master effect"),
                         preset: self.source.patch()?,
@@ -568,7 +646,7 @@ impl Request {
         Ok(Plan {
             stamp: self.stamp,
             commands,
-            target: self.target,
+            target,
             confirmation,
             created_track,
         })
@@ -611,6 +689,12 @@ impl Request {
             );
         }
         let empty = current.is_null() || current["kind"] == -2;
+        if let Source::Whole(device) = &self.source
+            && device.is_empty()
+            && current["kind"] == device.builtin()
+        {
+            return Err("This preset holds no saved Custom instrument.".into());
+        }
         let same_preset_kind = self.source.is_preset()
             && current["kind"].as_i64() == self.source.builtin().map(i64::from);
         if replacement.is_none() && !empty && !pristine_instrument(current) {
@@ -678,6 +762,11 @@ impl Request {
                 chain: None,
                 preset,
             });
+        }
+        if let Source::Whole(device) = &self.source
+            && !device.is_empty()
+        {
+            commands.push(device.command(PresetTarget::InPlace { track, index }));
         }
         if let Some((patch, tag)) = self.source.patch()? {
             commands.push(Command::ApplyDevicePreset {
@@ -884,6 +973,12 @@ impl Request {
 
 impl RackTarget {
     fn accepts(self, source: &Source) -> bool {
+        // Nota writes a Custom audio effect without its script (PresetService.cs:88-104), which
+        // is the Custom device that a chain already takes.
+        let blank = matches!(source, Source::Whole(WholeDevice::Custom { kind: DeviceKind::Audio, preset }) if preset.state.is_empty());
+        if matches!(source, Source::Whole(_)) && !blank {
+            return false;
+        }
         let Some(kind) = source.builtin() else {
             return match source {
                 Source::Plugin(DeviceKind::Instrument, ..) => {
@@ -901,7 +996,7 @@ impl RackTarget {
             }
             (RackKind::Audio | RackKind::Instrument | RackKind::Drum, DeviceKind::Audio) => {
                 kind != 5
-                    && (kind != 28 || matches!(source, Source::Builtin(..)))
+                    && (kind != 28 || blank || matches!(source, Source::Builtin(..)))
                     && (self.kind != RackKind::Drum
                         || matches!(self.placement, RackPlacement::Chain(_)))
             }

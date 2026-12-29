@@ -99,7 +99,12 @@ fn private_script_try_on_withdraws_shared_appearance_until_reverted() {
     let draft = ndms_mcp::theme_template(data).unwrap();
     let grant = std::sync::Arc::new(());
     assert!(settings.try_script_theme(&ctx, &draft, std::sync::Arc::downgrade(&grant)));
-    assert_eq!(theme::worn_surface(theme::AMBER, false), accent);
+    // The chosen hue at the lightness of the tried theme's accent (NotaThemeService.cs:71,
+    // NotaAccent.cs:38, Accent.cs:133-146).
+    assert_eq!(
+        theme::worn_surface(theme::AMBER, false),
+        egui::Color32::from_rgb(0x00, 0x85, 0x7A)
+    );
     reviews.sync_view(&mut server, &settings);
     assert!(!before.is_current());
     assert!(server.script_appearance_publication().is_none());

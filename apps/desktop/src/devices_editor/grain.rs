@@ -36,6 +36,13 @@ enum Tab {
     Amp,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Track(Option<&'a DeviceMeters>),
+    /// The chain's own scope and the rate of its graph. Its sample cannot be changed here.
+    Rack(&'a [f32], Option<f64>),
+}
+
 const MODES: &[&str] = &["Scan", "Freeze", "Key"];
 
 impl Editor {
@@ -45,17 +52,19 @@ impl Editor {
         card: Card<'_>,
         chain: Chain<'_>,
         params: &[Parameter],
-        meters: Option<&DeviceMeters>,
+        source: Source<'_>,
         commands: &mut Vec<Command>,
     ) -> Option<PathBuf> {
         let mut scope = [0.0; GRAIN_SCOPE_VALUES];
-        let readback =
-            meters.and_then(|meters| meters.grain(chain.session, chain.track, &mut scope));
-        let (live, heads, rate) = readback.unwrap_or((
-            &[],
-            [-1.0; ndms_instruments::SAMPLE_PLAYHEADS],
-            f64::from(EXPORT_RATE),
-        ));
+        let no_heads = [-1.0; ndms_instruments::SAMPLE_PLAYHEADS];
+        let (on_track, readback) = match source {
+            Source::Track(meters) => (
+                true,
+                meters.and_then(|meters| meters.grain(chain.session, chain.track, &mut scope)),
+            ),
+            Source::Rack(scope, rate) => (false, rate.map(|rate| (scope, no_heads, rate))),
+        };
+        let (live, heads, rate) = readback.unwrap_or((&[], no_heads, f64::from(EXPORT_RATE)));
         let stamp = chain.session.stamp();
         let sampler = &card.value["sampler"];
         let reference = sampler["sample"].as_str().unwrap_or_default();
@@ -111,7 +120,7 @@ impl Editor {
                     band: (mode != 2).then_some(controls.parameter("spray").value as f32 * 0.25),
                     rate: density * 1000.0 / size,
                 };
-                let (edit, path) = graph::show(ui, card, chain, &position, display);
+                let (edit, path) = graph::show(ui, card, chain, &position, display, on_track);
                 if let Some(value) = edit {
                     controls.set(position.index, value);
                 }
@@ -134,8 +143,9 @@ impl Editor {
                     }
                     Tab::Pitch => {
                         let label = format!("Root · {}", crate::editor::note_name(root));
-                        if let Some(note) =
-                            mixer::number(ui, root.into(), 0.0..=127.0, 0.25, 0, &label)
+                        if on_track
+                            && let Some(note) =
+                                mixer::number(ui, root.into(), 0.0..=127.0, 0.25, 0, &label)
                         {
                             controls.commands.push(Command::SetSampleRoot {
                                 track: chain.track,

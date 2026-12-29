@@ -34,7 +34,6 @@ pub(crate) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let rate = spec.sample_rate;
     Ok(Box::new(AutoPan {
         params: state

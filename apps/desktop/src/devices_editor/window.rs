@@ -887,6 +887,7 @@ impl DeviceEditor {
                                     edits,
                                     child::Editors {
                                         aurora: &mut self.aurora,
+                                        grain: &mut self.grain,
                                         sampler: &mut self.sampler,
                                         mosaic: &mut self.mosaic,
                                     },
