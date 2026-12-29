@@ -340,6 +340,10 @@ impl Index {
                 .is_some_and(|facts| self.filter.matches(facts))
     }
 
+    pub(super) fn similar_anchor(&self) -> Option<&Path> {
+        self.similar.as_ref().map(|(path, _)| path.as_path())
+    }
+
     pub(super) fn similar(&self) -> Option<&[PathBuf]> {
         self.similar.as_ref().map(|(_, paths)| paths.as_slice())
     }

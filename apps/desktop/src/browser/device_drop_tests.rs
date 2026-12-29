@@ -312,19 +312,24 @@ fn f1791_similar_menu_works_while_the_selected_file_is_waiting_for_analysis() {
     }
     let menu = desktop_draw(&ctx, &mut app, vec![]);
     desktop_draw(&ctx, &mut app, vec![click(&menu, "Show similar sounds")]);
+    // A second registered folder finishes scanning while the first waits for analysis.
+    let second = tempfile::tempdir().unwrap();
+    let another = second.path().canonicalize().unwrap();
+    std::fs::copy(root.join("A_hit.wav"), another.join("D_hit.wav")).unwrap();
+    app.browser.preferences.roots.push(another.clone());
+    app.browser.scan_folder(&ctx, another.clone());
     let until = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         app.poll_panels(&ctx);
-        if !app.browser.index.analysing() {
+        if app.browser.scans.is_empty() && !app.browser.index.analysing() {
             break;
         }
         assert!(std::time::Instant::now() < until);
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(
-        app.browser.index.similar().unwrap(),
-        [root.join("B_hit.wav")]
-    );
+    let mut matches = [root.join("B_hit.wav"), another.join("D_hit.wav")];
+    matches.sort();
+    assert_eq!(app.browser.index.similar().unwrap(), matches);
     assert!(!app.dirty());
 }
 
@@ -395,6 +400,15 @@ fn f1799_master_accepts_a_bypassed_catalog_effect_and_retains_existing_devices()
     assert_eq!(fx[0], before["master"]["devices"][0]);
     assert_eq!(fx[1]["pluginId"], plugin.to_string());
     assert_eq!(fx[1]["bypassed"], true);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Master.nota");
+    ndms_storage::save_as(session(&app).document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let (_, index, device) = reopened
+        .hosted_effect(ndms_session::HostedEffect::Master(1), plugin)
+        .unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(device, &fx[1]);
     assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(session(&app).document().manifest(), &before);

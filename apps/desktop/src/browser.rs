@@ -3085,7 +3085,23 @@ impl BrowserState {
         }
         self.scans = scans;
         if index_changed {
+            // Another folder can finish scanning after a row's context menu was used.
+            // Only the current scan can authorize retaining the query.
+            let anchor = self
+                .index
+                .similar_anchor()
+                .filter(|path| {
+                    self.in_approved_folder(path)
+                        && self
+                            .library
+                            .binary_search_by(|entry| entry.path.as_path().cmp(path))
+                            .is_ok()
+                })
+                .map(Path::to_owned);
             self.rebuild_files();
+            if let Some(path) = anchor {
+                self.index.find_similar(path);
+            }
         }
         if let Some(path) = &self.pending_clip_location
             && !self.scans.iter().any(|(root, _)| path.starts_with(root))
