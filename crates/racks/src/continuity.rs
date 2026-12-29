@@ -405,7 +405,7 @@ impl InstrumentRack {
                 (Some(Source::Instrument(next)), Some(Source::Instrument(old))) => {
                     match link.source {
                         None | Some(SourceLink::Kept) => {
-                            next.continue_from(old);
+                            next.continue_midi_routing_from(old);
                             true
                         }
                         Some(SourceLink::Rebuilt) => next.continue_program_from(old),

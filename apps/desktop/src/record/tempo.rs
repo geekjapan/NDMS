@@ -503,7 +503,7 @@ impl Desktop {
             Gesture::Release { bpm, changed } => (bpm, true, changed),
             Gesture::Set(bpm) => (bpm, true, true),
         };
-        if pass.is_none() && (!changed || bpm == workspace.song.tempo.bpm_at(beat)) {
+        if pass.is_none() && (!changed || bpm == workspace.song.tempo.clock_bpm(beat)) {
             return false;
         }
         if self.freeze.is_some()

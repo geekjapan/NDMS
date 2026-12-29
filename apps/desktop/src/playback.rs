@@ -36,6 +36,7 @@ pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
+pub(crate) use remote::PHONE_NOTES;
 #[cfg(test)]
 pub(crate) use remote::preview_mix;
 mod routing_edit;
@@ -424,6 +425,15 @@ pub(crate) struct DeviceMeters {
     effects: Arc<HashMap<ndms_engine::EffectId, ndms_engine::EffectObserver>>,
     racks: Arc<Vec<ndms_engine::RackObserver>>,
     midi_effects: Arc<HashMap<(usize, usize), ndms_engine::MidiEffectObserver>>,
+    rhythm: Arc<Vec<ndms_engine::RhythmObserver>>,
+}
+
+/// Readback and actions of one prepared effect inside a rack or a Rhythm voice.
+#[derive(Clone, Copy)]
+pub(crate) struct NestedEffect<'a> {
+    pub(crate) rate: f64,
+    pub(crate) observer: &'a ndms_engine::EffectObserver,
+    pub(crate) actions: Option<&'a ndms_effects::ActionSender>,
 }
 
 impl DeviceMeters {
@@ -448,6 +458,46 @@ impl DeviceMeters {
                 rack.readback.follow(&before.readback, map);
             }
         }
+        for insert in self.rhythm.iter() {
+            let before = previous.rhythm.iter().find(|before| {
+                (before.voice, before.slot) == (insert.voice, insert.slot)
+                    && map.tracks().next(before.track) == Some(insert.track)
+            });
+            if let Some(before) = before {
+                insert.observer.follow(&before.observer);
+            }
+        }
+    }
+
+    /// Choose each rack's readback when live processors move without a graph map.
+    fn follow_racks(
+        &mut self,
+        previous: &Self,
+        choose: impl Fn(
+            &ndms_engine::RackObserver,
+            &ndms_racks::RackReadback,
+        ) -> ndms_racks::RackReadback,
+    ) {
+        let readback = |rack: &ndms_engine::RackObserver| {
+            let prior = previous
+                .racks
+                .iter()
+                .find(|prior| (prior.node, prior.address) == (rack.node, rack.address));
+            prior.map_or_else(
+                || rack.readback.clone(),
+                |prior| choose(rack, &prior.readback),
+            )
+        };
+        self.racks = Arc::new(
+            self.racks
+                .iter()
+                .map(|rack| ndms_engine::RackObserver {
+                    node: rack.node,
+                    address: rack.address,
+                    readback: readback(rack),
+                })
+                .collect(),
+        );
     }
 
     pub(super) fn observe(
@@ -466,6 +516,8 @@ impl DeviceMeters {
             .into_iter()
             .map(|effect| ((effect.track, effect.slot), effect.observer))
             .collect();
+        // Rhythm itself has an instrument reader, so its voices need no check below.
+        let rhythm = renderer.enable_rhythm_observers();
         Ok((reader.is_some()
             || !effects.is_empty()
             || !racks.is_empty()
@@ -478,6 +530,7 @@ impl DeviceMeters {
             effects: Arc::new(effects),
             racks: Arc::new(racks),
             midi_effects: Arc::new(midi_effects),
+            rhythm: Arc::new(rhythm),
         }))
     }
 
@@ -548,6 +601,11 @@ impl DeviceMeters {
         reader.lfo_playback(index, 0, 0)
     }
 
+    /// The sample rate of the observed graph.
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
+
     pub(crate) fn instrument_actions(
         &self,
         session: &ProjectSession,
@@ -610,17 +668,34 @@ impl DeviceMeters {
         address: ndms_engine::RackAddress,
         chain: usize,
         slot: usize,
-    ) -> Option<(
-        f64,
-        &ndms_engine::EffectObserver,
-        Option<&ndms_effects::ActionSender>,
-    )> {
+    ) -> Option<NestedEffect<'_>> {
         let rack = self.rack(session, track, address)?;
-        Some((
-            self.rate,
-            rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot),
-        ))
+        Some(NestedEffect {
+            rate: self.rate,
+            observer: rack.effect(chain, slot)?,
+            actions: rack.effect_actions(chain, slot),
+        })
+    }
+
+    pub(crate) fn rhythm_effect(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        voice: u8,
+        slot: u8,
+    ) -> Option<NestedEffect<'_>> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        let track = session.track_index(track)?;
+        let effect = self.rhythm.iter().find(|effect| {
+            (effect.track, effect.voice, effect.slot) == (track, voice.into(), slot.into())
+        })?;
+        Some(NestedEffect {
+            rate: self.rate,
+            observer: &effect.observer,
+            actions: effect.actions.as_ref(),
+        })
     }
 
     pub(crate) fn rack(
@@ -3340,6 +3415,10 @@ impl Playback {
                         if hosted_attach.is_some() {
                             // An attach moves the live inserts with their observers.
                             next.effects = Arc::clone(&old.effects);
+                            next.follow_racks(old, |live, prior| match live.address {
+                                ndms_engine::RackAddress::Audio(_) => prior.clone(),
+                                _ => live.readback.clone(),
+                            });
                         } else if let Some(map) = &map {
                             next.follow(old, map);
                         }
@@ -3356,6 +3435,12 @@ impl Playback {
                                 *observer = previous.clone();
                             }
                         }
+                        next.follow_racks(old, |live, prior| match live.address {
+                            ndms_engine::RackAddress::Audio(_) => {
+                                live.readback.with_strata_from(prior)
+                            }
+                            _ => live.readback.clone(),
+                        });
                     }
                     let bindings = GraphBindings {
                         target,
@@ -3996,7 +4081,7 @@ impl Playback {
         }
         self.cv_monitors
             .as_ref()?
-            .active(session, self.snapshot?, tempo.bpm_at(self.beat))
+            .active(session, self.snapshot?, tempo.clock_bpm(self.beat))
     }
 
     pub(crate) fn mosaic_progress(

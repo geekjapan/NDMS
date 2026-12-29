@@ -218,7 +218,7 @@ impl TrackInstrument {
 
         match (self, previous, edit) {
             (Self::Leaf(next), Self::Leaf(old), InstrumentEdit::Kept) => {
-                next.continue_from(old);
+                next.continue_midi_routing_from(old);
                 true
             }
             (Self::Leaf(next), Self::Leaf(old), InstrumentEdit::Rebuilt) => {
@@ -230,11 +230,11 @@ impl TrackInstrument {
             }
             (Self::Rack(next, _), Self::Leaf(old), InstrumentEdit::Grouped { .. }) => next
                 .grouped_instrument_mut()
-                .map(|next| next.continue_from(old))
+                .map(|next| next.continue_midi_routing_from(old))
                 .is_some(),
             (Self::Leaf(next), Self::Rack(old, _), InstrumentEdit::Ungrouped { .. }) => old
                 .grouped_instrument_mut()
-                .map(|old| next.continue_from(old))
+                .map(|old| next.continue_midi_routing_from(old))
                 .is_some(),
             (Self::Custom(next), Self::Custom(old), InstrumentEdit::Kept)
                 if next.has_same_grant(old) =>
@@ -399,21 +399,6 @@ impl TrackInstrument {
         match self {
             Self::Rack(rack, _) => rack.part_output(part, pre),
             Self::Leaf(instrument) => instrument.part_output(part, pre),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn supports_lfo_preview(&self) -> bool {
-        matches!(self, Self::Leaf(instrument) if instrument.supports_lfo_preview())
-    }
-
-    pub(crate) fn lfo_playback(
-        &self,
-        part: usize,
-        lfo: usize,
-    ) -> Option<ndms_instruments::LfoPlayback> {
-        match self {
-            Self::Leaf(instrument) => instrument.lfo_playback(part, lfo),
             _ => None,
         }
     }

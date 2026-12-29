@@ -413,6 +413,34 @@ impl InstrumentRack {
         }
     }
 
+    pub fn has_strata(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            crate::audio::has_strata(&branch.effects)
+                || matches!(&branch.source, Some(Source::Drum(nested)) if nested.has_strata())
+        })
+    }
+
+    /// Keep the observed Strata loops playing when only the tempo changed. A loop that has moved
+    /// with the voices stays where it is.
+    pub fn continue_strata_from(&mut self, previous: &mut Self) {
+        for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
+            if self.readback.is_some() {
+                for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
+                    if let (AudioChild::Effect(next), AudioChild::Effect(old)) = (next, old)
+                        && next.id() == Some("strata")
+                    {
+                        next.continue_observed_runtime_from(old);
+                    }
+                }
+            }
+            if let (Some(Source::Drum(next)), Some(Source::Drum(old))) =
+                (&mut next.source, &mut old.source)
+            {
+                next.continue_strata_from(old);
+            }
+        }
+    }
+
     /// A new rack must admit releases for notes that entered its chain before grouping.
     pub fn seed_grouped_midi_pitches(&mut self, pitches: u128) {
         if let [branch] = self.branches.as_mut_slice() {

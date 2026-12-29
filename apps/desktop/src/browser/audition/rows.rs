@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Id, Response, Ui};
 use ndms_instruments::factory_kits::Kit;
 use ndms_session::{DeviceKind, preset::FactoryPreset};
 
-use super::{super::presets::Preset, DevicePreview};
+use super::{
+    super::{mosaic_packs::PackPreset, presets::Preset},
+    DevicePreview,
+};
 
 pub(in crate::browser) enum Item {
     Builtin(String, DeviceKind, i32),
     Factory(&'static FactoryPreset),
     Kit(&'static Kit, bool),
+    Pack(Arc<PackPreset>),
     Saved(usize),
     Unavailable(&'static str),
 }
@@ -31,6 +37,7 @@ impl Item {
                 Ok(DevicePreview::factory(factory, patch))
             }
             Self::Kit(kit, rhythm) => Ok(DevicePreview::kit(&kit.name, &kit.id, *rhythm)),
+            Self::Pack(preset) => Ok(DevicePreview::pack(preset)),
             Self::Saved(index) => {
                 let preset = saved.get(*index).ok_or(fallback)?;
                 let patch = preset.audition_patch().ok_or(fallback)?;

@@ -409,3 +409,20 @@ fn a_held_tempo_and_a_loop_keep_the_clip_under_the_pointer() {
         }
     }
 }
+
+#[test]
+fn a_take_section_is_trimmed_like_any_other_clip() {
+    // The section that the C ABI of Nota ea4778c2 prints for the same edit.
+    let section = json!({"takeId":1, "startBeat":1.899_994_754_109_9,
+        "sourceOffsetFrames":52_349., "lengthFrames":32_644});
+    let mut rig = Rig::new(&rising(), &[section]);
+    rig.drag(TrimEdge::Start, 1.3);
+    let clip = rig.clip();
+    assert_eq!(clip["takeId"], 1);
+    near(clip["startBeat"].as_f64().unwrap(), 1.3, 1e-9);
+    near(
+        clip["sourceOffsetFrames"].as_f64().unwrap(),
+        33_557.169_940_248,
+        1e-6,
+    );
+}
