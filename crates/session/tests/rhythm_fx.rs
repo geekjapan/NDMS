@@ -336,3 +336,76 @@ fn macro_map_rename_and_turn_apply_values_to_every_target_in_one_revision() {
         -4.
     );
 }
+
+#[test]
+fn rhythm_range_reapplies_one_macro_preserving_mapping_order_curve_and_history() {
+    let (mut session, _) = fixture(false);
+    let track = session.track_id(0).unwrap();
+    let edit = |edit| Command::EditRhythm { track, edit };
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RhythmEdit::AddVoiceFx { voice: 1, kind: 4 }),
+                edit(RhythmEdit::MapMacro {
+                    index: 3,
+                    target: RhythmMacroDestination::Parameter { index: 59 },
+                    minimum: 0.,
+                    maximum: 1.,
+                }),
+                edit(RhythmEdit::MapMacro {
+                    index: 0,
+                    target: RhythmMacroDestination::VoiceEffect {
+                        voice: 1,
+                        device: 0,
+                        parameter: 0,
+                    },
+                    minimum: -6.,
+                    maximum: 6.,
+                }),
+                edit(RhythmEdit::SetMacro {
+                    index: 0,
+                    name: None,
+                    value: Some(0.25),
+                }),
+            ],
+        )
+        .unwrap();
+    let mut blob = read_blob(&session);
+    let second_curve = blob.windows(4).position(|bytes| bytes == b"RMC1").unwrap() + 8 + 28 + 24;
+    blob[second_curve..second_curve + 4].copy_from_slice(&1_u32.to_le_bytes());
+    let (doc, state) = session.document().with_plugin_state(&blob).unwrap();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["state"] = json!(state);
+    let mut session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    let track = session.track_id(0).unwrap();
+    let range = |mapping, minimum, maximum| Command::EditRhythm {
+        track,
+        edit: serde_json::from_value(json!({
+            "op":"set_macro_range", "mapping":mapping, "minimum":minimum, "maximum":maximum
+        }))
+        .unwrap(),
+    };
+    let before = session.rhythm_macros(track).unwrap();
+    let stamp = session.stamp();
+    for invalid in [range(2, 0., 1.), range(0, -1., 1.), range(1, 25., -8.)] {
+        assert!(session.apply(stamp, &[invalid]).is_err());
+        assert_eq!(session.stamp(), stamp);
+    }
+    session.apply(stamp, &[range(1, 8., -8.)]).unwrap();
+    let after = session.rhythm_macros(track).unwrap();
+    assert_eq!(after[3], before[3]);
+    let target = &after[0].targets[0];
+    assert_eq!(
+        (target.mapping, target.curve, target.minimum, target.maximum),
+        (1, 1, 8., -8.)
+    );
+    assert_eq!(
+        session.rhythm_voice_fx(track, 1).unwrap()[0].parameters[0],
+        7.
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(read_blob(&session), blob);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rhythm_macros(track).unwrap(), after);
+}
