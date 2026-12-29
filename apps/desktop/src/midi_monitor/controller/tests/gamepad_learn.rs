@@ -34,6 +34,12 @@ impl Input {
         }
     }
 
+    /// Learning starts at the real time of `learn_target`, which passes this clock on a busy
+    /// machine. Input from before that start is not learned.
+    pub(super) fn follow_learning(&mut self, controller: &Controller) {
+        self.now = self.now.max(controller.learn_since);
+    }
+
     pub(super) fn sample(&mut self, elapsed_ms: u64, samples: &[Sample<'_>]) {
         self.now += elapsed_ms * self.ticks_per_ms;
         self.source.sample(samples, self.now);
@@ -71,6 +77,7 @@ impl Input {
         ms: u64,
         samples: &[Sample<'_>],
     ) -> GamepadActivity {
+        self.follow_learning(controller);
         self.sample(ms, samples);
         self.apply(controller, session, (true, true))
     }
@@ -295,6 +302,7 @@ fn gamepad_overrun_releases_the_mapping_without_learning_from_dropped_edges() {
     assert_eq!(gain(&session), 1.5);
 
     controller.learn_target(LearnTarget::Fixed(track, Parameter::Pan));
+    input.follow_learning(&controller);
     for step in 0..300 {
         input.sample(4, &sample(step % 2 == 1));
     }
