@@ -217,13 +217,83 @@ impl PaletteFixture {
     }
 }
 
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn assistant_opens_approved_tools_locally_and_rechecks_the_form_before_running() {
+    use egui::accesskit::{Action as AccessAction, ActionRequest};
+    let mut app = PaletteFixture::new();
+    app.desktop.set_assistant_visible(&app.ctx, true);
+    let frame = |app: &mut PaletteFixture, events| {
+        let mut actions = Vec::new();
+        let output = app.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 900.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.desktop.draw(ctx, &mut actions),
+        );
+        assert!(actions.is_empty());
+        output.platform_output.accesskit_update.unwrap().nodes
+    };
+    let click = |app: &mut PaletteFixture, label: &str| {
+        let (target, _) = frame(app, vec![])
+            .into_iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        frame(
+            app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AccessAction::Click,
+                target,
+                data: None,
+            })],
+        );
+    };
+    app.retain(0);
+    app.retain(1);
+    app.desktop.scripts_visible = false;
+    let before = app.session().document().manifest().clone();
+    click(&mut app, "Project tools");
+    let nodes = frame(&mut app, vec![]);
+    assert!(nodes.iter().any(|(_, n)| n.label() == Some(READ)));
+    assert!(!nodes.iter().any(|(_, n)| n.label() == Some(DESTROY)));
+    click(&mut app, EDIT);
+    assert_eq!(app.session().document().manifest(), &before);
+    app.frame(vec![]);
+    let actions = app.enter();
+    app.apply(actions);
+    let session = app.session();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Renamed"
+    );
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.0), 146.);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Renamed"
+    );
+    app.desktop.scripts_visible = false;
+    click(&mut app, EDIT);
+    fs::write(&app.paths[1], "// replaced").unwrap();
+    app.frame(vec![]);
+    assert!(app.enter().is_empty());
+    assert!(app.desktop.mcp.server.is_none());
+}
+
 fn has(nodes: &[Node], title: &str) -> bool {
     let label = format!("{title}   ·   Your tools · Script");
     nodes.iter().any(|node| node.label() == Some(&label))
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn finds_and_runs_multiple_kept_tools_with_arguments_in_one_undo_step() {
     let mut app = PaletteFixture::new();
     app.retain(0);
@@ -270,7 +340,7 @@ fn finds_and_runs_multiple_kept_tools_with_arguments_in_one_undo_step() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn stale_forms_and_withdrawn_kept_actions_cannot_edit() {
     let mut app = PaletteFixture::new();
     app.retain(0);
@@ -340,7 +410,7 @@ fn stale_forms_and_withdrawn_kept_actions_cannot_edit() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn reviewed_destructive_palette_tool_still_requires_confirmation() {
     let mut app = PaletteFixture::new();
     app.retain(0);
@@ -373,7 +443,7 @@ fn reviewed_destructive_palette_tool_still_requires_confirmation() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn tool_keyboard_shortcuts_run_defaults_and_revalidate_approval() {
     let mut app = PaletteFixture::new();
     app.inspect(1);

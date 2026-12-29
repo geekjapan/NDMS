@@ -143,13 +143,14 @@ def ndms_api(root):
             "|| (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
             "let catalog = state.borrow().user_tools.tools.clone()",
             'commands.set( "callUserTool",', "user_tools::invoke(ctx, &state, name, value, check_number)",
-            "let (can_midi_control, can_midi_destroy, can_index_mappings) = state .borrow() .project .midi_controller "
-            ".as_ref() .filter(|_| direct) .map_or((false, false, false), |offer| { "
-            "(true, offer.remove, offer.mapping_count.is_some()) });",
+            "let (can_midi_control, can_midi_destroy, can_index_mappings, can_reload_profiles) = state .borrow() .project .midi_controller "
+            ".as_ref() .filter(|_| direct) .map_or((false, false, false, false), |offer| { "
+            "( true, offer.remove, offer.mapping_count.is_some(), offer.reload_profiles, ) });",
             "let midi_available = move |name: &str| { let destructive = crate::controller::DESTROY_OPERATIONS "
             ".iter() .any(|(op, _)| *op == name); "
             'let indexed = matches!(name, "set_midi_mapping_range" | "remove_midi_mapping"); '
-            "can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings) };",
+            "can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings) "
+            '&& (name != "reload_controller_profiles" || can_reload_profiles) };',
             "let destructive: Vec<_> = DESTROY_OPERATIONS .iter() .chain(can_copy.then_some(&crate::project_history::SWITCH_OPERATION)) "
             ".chain( crate::controller::DESTROY_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
             ".chain( crate::theme::DESTROY_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .collect();",
@@ -290,6 +291,8 @@ def ndms_api(root):
         entries[name]["source"] = "crates/scripts/src/playback.rs"
     for name in (*midi_changes, *midi_destroys):
         permission = "separate removal permission" if name in destroys else "controller permission"
+        if name == "reload_controller_profiles":
+            permission += " and separate reload permission for owner-selected profiles"
         if name in {"set_midi_mapping_range", "remove_midi_mapping"}:
             permission += " and mapping read permission"
         entries[name].update(source="crates/scripts/src/controller.rs",

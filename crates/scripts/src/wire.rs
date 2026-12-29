@@ -1231,7 +1231,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("undo", &[]),
     ("redo", &[]),
-    ("create_midi_output_role", &["name"]),
+    ("create_midi_output_role", &["name", "outputUid"]),
     ("rename_midi_output_role", &["role", "name"]),
     ("set_external_midi_role", &["trackId", "role"]),
     ("set_external_midi", &["trackId", "outputUid", "channel"]),
@@ -1812,7 +1812,9 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_automation_points", &["trackId", "laneIndex"]),
 ];
 
-pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
+pub(crate) type Operation = (&'static str, &'static [&'static str]);
+
+pub(crate) fn project_operations() -> impl Iterator<Item = &'static Operation> {
     EDIT_OPERATIONS
         .iter()
         .chain(DESTROY_OPERATIONS)
@@ -1822,6 +1824,10 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
         .chain(crate::plugin_edits::OPERATIONS)
         .chain([&crate::factory_presets::APPLY_USER])
         .chain(crate::source_reads::READ_OPERATIONS)
+}
+
+pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
+    project_operations()
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)
 }

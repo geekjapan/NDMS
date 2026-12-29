@@ -228,7 +228,6 @@ impl PlaybackAction {
     }
 }
 
-#[cfg(feature = "worker")]
 pub(crate) const RECORDER_OPERATIONS: &[(&str, &[&str])] = &[
     ("record_session_slot", &["trackId", "scene"]),
     ("record_session_scene", &["scene"]),
@@ -329,7 +328,6 @@ pub(crate) fn transport_action(
     })
 }
 
-#[cfg(feature = "worker")]
 pub(crate) const SESSION_OPERATIONS: &[(&str, &[&str])] = &[
     ("launch_scene", &["scene"]),
     ("launch_slot", &["trackId", "scene", "velocity"]),

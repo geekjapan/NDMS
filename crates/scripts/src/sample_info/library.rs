@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Sample library tool contracts adapted from Nota DAW Team and contributors (2026).
 
+#[cfg(feature = "worker")]
 use ndms_mcp::{ApprovedSample, ApprovedSampleCatalog, SampleKind, TempoSource};
+#[cfg(feature = "worker")]
 use serde_json::Value;
 
+#[cfg(feature = "worker")]
 use super::{MAX_SAMPLE_INFO_TRACKS, SampleSnapshot};
+#[cfg(feature = "worker")]
 use crate::project_view::ProjectView;
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
@@ -17,6 +21,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
 
 pub(crate) const SIMILAR: (&str, &[&str]) = ("find_similar_samples", &["path", "count"]);
 
+#[cfg(feature = "worker")]
 pub(crate) fn description(name: &str) -> Option<&'static str> {
     match name {
         "search_samples" => Some(
@@ -29,6 +34,7 @@ pub(crate) fn description(name: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "worker")]
 pub(crate) fn capture(project: &ProjectView) -> std::io::Result<ApprovedSampleCatalog> {
     let samples = project
         .sample_infos
@@ -53,6 +59,7 @@ pub(crate) fn capture(project: &ProjectView) -> std::io::Result<ApprovedSampleCa
     ApprovedSampleCatalog::new(samples, 0)
 }
 
+#[cfg(feature = "worker")]
 pub(crate) fn query(
     catalog: &ApprovedSampleCatalog,
     name: &str,

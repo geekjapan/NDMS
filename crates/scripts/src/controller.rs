@@ -106,6 +106,7 @@ pub(crate) fn name(id: u16) -> String {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MidiControllerAction {
     ClearActivity,
+    ReloadProfiles,
     SetLearn(bool),
     ClearMappings,
     RemoveMapping(i32),
@@ -114,6 +115,18 @@ pub enum MidiControllerAction {
         min: f64,
         max: f64,
         invert: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetController {
+        port_uid: String,
+        profile_id: Option<String>,
+        enabled: Option<bool>,
+        pickup: Option<bool>,
+    },
+    #[serde(rename = "step_controller_device", rename_all = "camelCase")]
+    StepDevice {
+        direction: i8,
+        port_uid: Option<String>,
     },
     SetDeviceEnabled {
         uid: String,
@@ -126,6 +139,7 @@ pub enum MidiControllerAction {
 pub(crate) struct ControlOffer {
     pub uid: String,
     pub remove: bool,
+    pub reload_profiles: bool,
     pub mapping_count: Option<usize>,
 }
 
@@ -175,11 +189,37 @@ impl MidiControllerAction {
             return false;
         }
         match self {
+            Self::ReloadProfiles if !offer.reload_profiles => false,
             action if action.removes_mappings() => {
                 offer.remove && access == Some(ToolAccess::Destroy)
             }
             Self::SetMappingRange { min, max, .. }
                 if !(0.0..=1.0).contains(min) || !(0.0..=1.0).contains(max) =>
+            {
+                false
+            }
+            Self::SetController {
+                port_uid,
+                profile_id,
+                ..
+            } if port_uid != &offer.uid
+                || profile_id.as_ref().is_some_and(|id| {
+                    id.is_empty()
+                        || id.len() > 80
+                        || id.starts_with('.')
+                        || !id.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b' ' | b'-' | b'_' | b':' | b'.')
+                        })
+                }) =>
+            {
+                false
+            }
+            Self::StepDevice {
+                direction,
+                port_uid,
+            } if !matches!(direction, -1 | 1)
+                || port_uid.as_ref().is_some_and(|uid| uid != &offer.uid) =>
             {
                 false
             }
@@ -189,18 +229,22 @@ impl MidiControllerAction {
     }
 }
 
-#[cfg(feature = "worker")]
 pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("clear_midi_activity", &[]),
+    ("reload_controller_profiles", &[]),
     ("set_midi_learn", &["armed"]),
     (
         "set_midi_mapping_range",
         &["index", "rangeMin", "rangeMax", "invert"],
     ),
     ("set_midi_device_enabled", &["uid", "enabled"]),
+    (
+        "set_controller",
+        &["portUid", "profileId", "enabled", "pickup"],
+    ),
+    ("step_controller_device", &["direction", "portUid"]),
 ];
 
-#[cfg(feature = "worker")]
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
     ("clear_midi_mappings", &[]),
     ("remove_midi_mapping", &["index"]),
@@ -265,20 +309,22 @@ pub(crate) fn parse_control(name: &str, arguments: &str) -> Option<MidiControlle
                 invert,
             })
         }
-        "clear_midi_activity" | "clear_midi_mappings" => {
+        "clear_midi_activity" | "clear_midi_mappings" | "reload_controller_profiles" => {
             let fields: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(arguments).ok()?;
-            fields
-                .is_empty()
-                .then_some(if name == "clear_midi_activity" {
-                    ClearActivity
-                } else {
-                    ClearMappings
-                })
+            fields.is_empty().then_some(match name {
+                "clear_midi_activity" => ClearActivity,
+                "clear_midi_mappings" => ClearMappings,
+                _ => ReloadProfiles,
+            })
         }
         "set_midi_learn" => {
             let Learn { armed } = serde_json::from_str(arguments).ok()?;
             Some(SetLearn(armed))
+        }
+        "set_controller" | "step_controller_device" => {
+            let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+            serde_json::from_value(serde_json::json!({(name): args})).ok()
         }
         "set_midi_device_enabled" => {
             let Device { uid, enabled } = serde_json::from_str(arguments).ok()?;

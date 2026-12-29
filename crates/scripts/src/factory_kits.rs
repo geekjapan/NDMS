@@ -11,7 +11,6 @@ use crate::{arrangement::Arrangement, project_view::ProjectView, rack::RackChain
 // Each recipe can render and stage up to sixteen backing samples.
 const MAX_STAGED_KIT_PADS: usize = 32;
 
-#[cfg(feature = "worker")]
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("add_drum_kit_track", &["kitId"]),
     ("add_rhythm_kit_track", &["kitId"]),

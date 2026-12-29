@@ -396,6 +396,10 @@ fn stage_edit<'js>(
     } else {
         serde_json::Value::Null
     };
+    let output = (fields["operation"] == "create_midi_output_role")
+        .then(|| fields.remove("outputUid"))
+        .flatten()
+        .filter(|v| !v.is_null());
     let Ok(mut edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields)) else {
         return Err(state.reject(&ctx, "invalid Nota edit arguments"));
     };
@@ -410,6 +414,29 @@ fn stage_edit<'js>(
         && (state.listener || (state.accepting_declarations && edit.mosaic_import().is_none()))
     {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
+    }
+    if let Some(output) = output {
+        let serde_json::Value::String(output_uid) = output else {
+            return Err(state.reject(&ctx, "expected an approved MIDI output handle"));
+        };
+        if state.edits.len() + 2 > MAX_EDITS {
+            return Err(state.reject(&ctx, "edit size or count limit reached"));
+        }
+        let Some(serde_json::Value::String(role)) =
+            stage_project_edit(state, edit).map_err(|reason| state.reject(&ctx, reason))?
+        else {
+            return Err(state.reject(&ctx, "failed to create MIDI output role"));
+        };
+        stage_project_edit(
+            state,
+            Edit::RebindMidiOutputRole {
+                role: role.clone(),
+                output_uid,
+                preview: false,
+            },
+        )
+        .map_err(|reason| state.reject(&ctx, reason))?;
+        return role.into_js(&ctx);
     }
     if let Edit::SetDeviceParams { device, raw } = &mut edit {
         let result = state
@@ -1204,21 +1231,29 @@ fn install_bridge<'js>(
         });
         offer.check_mappings(mappings.as_deref());
     }
-    let (can_midi_control, can_midi_destroy, can_index_mappings) = state
+    let (can_midi_control, can_midi_destroy, can_index_mappings, can_reload_profiles) = state
         .borrow()
         .project
         .midi_controller
         .as_ref()
         .filter(|_| direct)
-        .map_or((false, false, false), |offer| {
-            (true, offer.remove, offer.mapping_count.is_some())
+        .map_or((false, false, false, false), |offer| {
+            (
+                true,
+                offer.remove,
+                offer.mapping_count.is_some(),
+                offer.reload_profiles,
+            )
         });
     let midi_available = move |name: &str| {
         let destructive = crate::controller::DESTROY_OPERATIONS
             .iter()
             .any(|(op, _)| *op == name);
         let indexed = matches!(name, "set_midi_mapping_range" | "remove_midi_mapping");
-        can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings)
+        can_midi_control
+            && (!destructive || can_midi_destroy)
+            && (!indexed || can_index_mappings)
+            && (name != "reload_controller_profiles" || can_reload_profiles)
     };
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
@@ -1766,7 +1801,13 @@ fn install_bridge<'js>(
     let catalog = state.borrow().user_tools.tools.clone();
     let user_operations: Vec<_> = catalog
         .iter()
-        .map(|(name, tool)| (name, &tool.declaration.description, tool.declaration.can))
+        .map(|(name, tool)| {
+            (
+                name,
+                tool.declaration.published_description(),
+                tool.declaration.can,
+            )
+        })
         .collect();
     let destructive: Vec<_> = DESTROY_OPERATIONS
         .iter()
@@ -2230,7 +2271,7 @@ fn install_bridge<'js>(
         if let Some(tool) = catalog.get(&name) {
             tool_state.borrow_mut().user_tools.record_use(tool);
             return ctx.json_parse(serialize(&serde_json::json!({
-                "description": tool.declaration.description,
+                "description": tool.declaration.published_description(),
                 "inputSchema": tool.declaration.input_schema(),
             }))?);
         }
@@ -2277,12 +2318,19 @@ fn install_bridge<'js>(
         let catalog = ndms_mcp::Toolsets::default();
         let is_library_operation =
             project_samples::description(&name).is_some() || name == project_samples::SIMILAR.0;
-        let tool = if samples_shared && is_library_operation {
+        let mut tool = if samples_shared && is_library_operation {
             catalog.definition(&name)
         } else {
             script_definition(&catalog, &name)
         }
         .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
+        if name == "create_midi_output_role" && !midi_output_edit {
+            tool["description"] =
+                "Create an unbound project MIDI output role and return its id.".into();
+            if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+                properties.remove("outputUid");
+            }
+        }
         ctx.json_parse(serialize(&tool)?)
     })?;
     let reference = Function::new(ctx.clone(), {
@@ -2579,9 +2627,18 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             "set_midi_mapping_range" => {
                 "Set normalized endpoints and inversion for a learned mapping by its index in get_midi_mappings."
             }
+            "reload_controller_profiles" => {
+                "Re-read the profile files selected by the owner and re-match connected controllers. Requires separate reload permission."
+            }
             "clear_midi_activity" => "Clear recent activity for the owner-selected MIDI input.",
             "set_midi_learn" => {
                 "Arm or disarm MIDI Learn for the owner-selected input. The owner selects the target in the MIDI monitor."
+            }
+            "set_controller" => {
+                "Choose auto, none or a loaded profile ID and optionally change monitoring or pickup for the owner-selected MIDI input. Omitted settings stay unchanged."
+            }
+            "step_controller_device" => {
+                "Move the controller focus to the next (1) or previous (-1) device on the selected track. If supplied, portUid must match the owner-selected input."
             }
             "set_midi_device_enabled" => {
                 "Resume or pause monitoring the already connected, owner-selected input. Use the approved UID from list_midi_devices."
@@ -2704,11 +2761,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             tool["description"] = "Read saved MIDI output roles, configured or unbound status, and follower track names.".into();
         }
         "create_midi_output_role" => {
-            tool["description"] =
-                "Create an unbound project MIDI output role and return its id.".into();
-            if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
-                properties.remove("outputUid");
-            }
+            tool["description"] = "Create a project MIDI output role and return its id. Optionally bind it to the selected output from list_midi_outputs while stopped.".into();
         }
         "rename_midi_output_role" => {
             tool["description"] = "Rename a project MIDI output role by id or name.".into();
@@ -2899,9 +2952,24 @@ fn strip_export(source: &str) -> std::borrow::Cow<'_, str> {
 fn registered_argument_names_match_their_published_contracts() {
     use std::collections::BTreeSet;
     let catalog = ndms_mcp::Toolsets::default();
+    let mut registered = BTreeSet::new();
+    let mut blocks = crate::tool_patch_block_kinds()
+        .filter(|kind| kind.starts_with("op."))
+        .collect::<BTreeSet<_>>();
     for &(name, fields) in EDIT_OPERATIONS
         .iter()
         .chain(SESSION_OPERATIONS)
+        .chain(crate::playback::RECORDER_OPERATIONS)
+        .chain(crate::tool_draft::OPERATIONS)
+        .chain(crate::mosaic::import::OPERATIONS)
+        .chain([
+            &crate::project_history::ANNOTATE_OPERATION,
+            &crate::project_history::SAVE_OPERATION,
+            &crate::project_history::SWITCH_OPERATION,
+            &crate::mosaic::LOAD_OPERATION,
+            &crate::factory_presets::APPLY_USER,
+            &project_samples::SIMILAR,
+        ])
         .chain(crate::controller::CHANGE_OPERATIONS)
         .chain(crate::controller::DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
@@ -2917,13 +2985,39 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(crate::sample_info::import::OPERATIONS)
         .chain(DESTROY_OPERATIONS)
     {
-        let definition = script_definition(&catalog, name).unwrap();
+        assert!(registered.insert(name), "duplicate registration for {name}");
+        if !matches!(name, "annotate_version" | "save_version" | "switch_version") {
+            let block = format!("op.{name}");
+            assert!(blocks.remove(&block), "missing {block}");
+            assert_eq!(
+                crate::tool_patch_ports(&block).unwrap().value_inputs,
+                fields,
+                "{block}"
+            );
+        }
+        let definition = if name == project_samples::SIMILAR.0 {
+            catalog.definition(name)
+        } else {
+            script_definition(&catalog, name)
+        }
+        .unwrap_or_else(|| panic!("{name}"));
+        let read = READ_OPERATIONS
+            .iter()
+            .chain(project_samples::READ_OPERATIONS)
+            .chain([&project_samples::SIMILAR])
+            .chain(crate::theme::READ_OPERATIONS)
+            .chain(crate::theme::RENDER_OPERATIONS)
+            .chain(crate::live::READ_OPERATIONS)
+            .chain(crate::source_reads::READ_OPERATIONS)
+            .any(|(operation, _)| *operation == name);
+        assert_eq!(definition["annotations"]["readOnlyHint"], read, "{name}");
         assert_eq!(
             definition["annotations"]["destructiveHint"],
             DESTROY_OPERATIONS
                 .iter()
                 .chain(crate::controller::DESTROY_OPERATIONS)
                 .chain(crate::theme::DESTROY_OPERATIONS)
+                .chain([&crate::project_history::SWITCH_OPERATION])
                 .any(|(operation, _)| *operation == name),
             "{name}"
         );
@@ -2939,4 +3033,5 @@ fn registered_argument_names_match_their_published_contracts() {
             "{name}"
         );
     }
+    assert!(blocks.is_empty(), "unregistered blocks: {blocks:?}");
 }

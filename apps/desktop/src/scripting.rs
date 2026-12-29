@@ -1185,6 +1185,32 @@ impl ScriptPanel {
         }
     }
 
+    pub(crate) fn assistant_tools(
+        &self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+    ) -> Option<PaletteTool> {
+        if self.kept.is_empty() && self.review.as_ref()?.inspection.as_ref()?.tool.is_none() {
+            return None;
+        }
+        ui.collapsing("Project tools", |ui| {
+            ui.label("Review and run a tool locally. No tool data goes to the model.");
+            let mut selected = None;
+            for tool in self.palette_tools(session) {
+                if ui
+                    .button(&tool.title)
+                    .on_hover_text(&tool.declaration.description)
+                    .clicked()
+                {
+                    selected = Some(tool);
+                }
+            }
+            selected
+        })
+        .body_returned
+        .flatten()
+    }
+
     pub(crate) fn palette_tools(&self, session: &ProjectSession) -> Vec<PaletteTool> {
         if self.busy() || self.has_manual_editor() {
             return Vec::new();
@@ -1619,6 +1645,7 @@ impl ScriptPanel {
                 .show(
                     ui,
                     self.library.available(),
+                    session,
                     &self.script_calls,
                     &mut self.source_editor,
                 )
@@ -1903,6 +1930,10 @@ impl ScriptPanel {
                         ui.strong(label);
                     }
                     let (message, label) = match action {
+                        ReloadProfiles => (
+                            "Reload the selected MIDI profile files and re-match all connected controllers?",
+                            "Reload profiles",
+                        ),
                         ClearActivity => (
                             "Clear recent activity for the selected MIDI input?",
                             "Clear activity",
@@ -1939,6 +1970,34 @@ impl ScriptPanel {
                         ClearMappings => (
                             "Clear the selected input's learned MIDI mappings, including bindings shared across projects? This cannot be undone.",
                             "Clear mappings",
+                        ),
+                        SetController {
+                            profile_id,
+                            enabled,
+                            pickup,
+                            ..
+                        } => {
+                            if let Some(profile) = profile_id {
+                                ui.label(format!("Profile: {profile}"));
+                            }
+                            if let Some(enabled) = enabled {
+                                ui.label(format!("Monitoring: {enabled}"));
+                            }
+                            if let Some(pickup) = pickup {
+                                ui.label(format!("Pickup: {pickup}"));
+                            }
+                            (
+                                "Change the selected MIDI controller settings?",
+                                "Change controller",
+                            )
+                        }
+                        StepDevice { direction: 1, .. } => (
+                            "Move controller focus to the next device on the selected track?",
+                            "Next device",
+                        ),
+                        StepDevice { .. } => (
+                            "Move controller focus to the previous device on the selected track?",
+                            "Previous device",
                         ),
                         SetDeviceEnabled { enabled: true, .. } => (
                             "Resume monitoring the selected MIDI input?",
@@ -3360,7 +3419,7 @@ mod mcp_tests;
 #[cfg(test)]
 pub(crate) use mcp_tests::http as mcp_test_http;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "palette/retained_tests.rs"]
 mod retained_palette_tests;
 

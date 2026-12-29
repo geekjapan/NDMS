@@ -13,7 +13,6 @@ use crate::{
     wire::{DeviceAddress, Edit, RunMode},
 };
 
-#[cfg(feature = "worker")]
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("load_device_file", &["trackId", "deviceIndex", "path"]),
     ("add_session_audio_file", &["trackId", "scene", "path"]),

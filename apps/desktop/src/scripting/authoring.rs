@@ -194,6 +194,7 @@ impl Draft {
         &mut self,
         ui: &mut Ui,
         library_available: bool,
+        session: &ProjectSession,
         tools: &[Arc<CallableTool>],
         source_editor: &mut Option<egui::Id>,
     ) -> Option<Intent> {
@@ -254,7 +255,7 @@ impl Draft {
             });
             if !self.patch_graph.raw {
                 self.patch_graph
-                    .show(ui, &mut asset.source, &asset.name, tools);
+                    .show(ui, &mut asset.source, &asset.name, session, tools);
             }
         }
         let hint = if asset.kind == ScriptAssetKind::ToolPatch {
@@ -1603,7 +1604,10 @@ mod tests {
         dispatch(&mut panel, &mut session, Intent::Publish);
         let original = panel.mcp_publications().next().cloned().unwrap();
         scripts.sync(&mut server, &mut panel, &session).unwrap();
-        assert_eq!(listed(endpoint).unwrap()["description"], "Set tempo to 133");
+        assert_eq!(
+            listed(endpoint).unwrap()["description"],
+            "Set tempo to 133. (User tool)"
+        );
 
         let mut disabled =
             McpServer::start_with_toolsets(0, Toolsets::parse("core").unwrap()).unwrap();
@@ -1650,7 +1654,10 @@ mod tests {
         approve_and_inspect(&mut panel, &mut session, 0);
         dispatch(&mut panel, &mut session, Intent::Publish);
         scripts.sync(&mut server, &mut panel, &session).unwrap();
-        assert_eq!(listed(endpoint).unwrap()["description"], "Set tempo to 147");
+        assert_eq!(
+            listed(endpoint).unwrap()["description"],
+            "Set tempo to 147. (User tool)"
+        );
         server.poll(&mut session);
         let current = std::thread::spawn(move || call(endpoint));
         let limit = Instant::now() + Duration::from_secs(3);

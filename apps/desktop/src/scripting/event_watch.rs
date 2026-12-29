@@ -65,7 +65,7 @@ pub(super) fn has_supported_listener(inspection: &ScriptInspection) -> bool {
 }
 
 struct Playback {
-    playing: Option<bool>,
+    playing: bool,
     meter: Option<MeterMap>,
     meter_lane: bool,
     step: Option<(u32, u32)>,
@@ -80,7 +80,7 @@ impl Playback {
         let wants = |event: &str| specs.iter().any(|listener| listener.event == event);
         let manifest = session.document().manifest();
         Ok(Self {
-            playing: None,
+            playing: false,
             step: None,
             bpm: None,
             section: None,
@@ -111,11 +111,8 @@ impl Playback {
         mut emit: impl FnMut(&str, Value),
     ) {
         let position = session_clock.map_or(position, |clock| clock.session_beat);
-        if self
-            .playing
-            .replace(playing)
-            .is_some_and(|old| old != playing)
-        {
+        if self.playing != playing {
+            self.playing = playing;
             self.step = None;
             self.section = None;
             emit(
@@ -218,27 +215,25 @@ impl EventWatch {
         beat: f64,
         session_clock: Option<&Snapshot>,
     ) {
-        if self
-            .playback
-            .playing
-            .is_some_and(|previous| previous != playing)
-        {
+        if self.playback.playing != playing {
             self.listener.clear_preview();
             // An accepted launch can start playback before its handler is dispatched.
-            let external = |slot: usize| {
-                matches!(
-                    self.listener.listeners()[slot].event.as_str(),
-                    "clipLaunch"
-                        | "sceneLaunch"
-                        | "selection"
-                        | "midiNote"
-                        | "midiCc"
-                        | "macro"
-                        | "param"
-                )
+            let retain = |slot: usize| {
+                let listener = &self.listener.listeners()[slot];
+                (playing || listener.on_stop == StopMode::Keep)
+                    && matches!(
+                        listener.event.as_str(),
+                        "clipLaunch"
+                            | "sceneLaunch"
+                            | "selection"
+                            | "midiNote"
+                            | "midiCc"
+                            | "macro"
+                            | "param"
+                    )
             };
-            self.pending.retain(|run| external(run.slot));
-            self.active = self.active.filter(|slot| external(*slot));
+            self.pending.retain(|run| retain(run.slot));
+            self.active = self.active.filter(|slot| retain(*slot));
         }
         self.playback
             .tick(playing, beat, session_clock, |event, payload| {
@@ -635,9 +630,6 @@ impl ScriptPanel {
                     .listener
                     .apply_event(&host, session, staged)
                     .map_err(|error| error.to_string())?;
-                if watch.playback.playing == Some(false) {
-                    watch.listener.clear_preview();
-                }
                 watch.refresh(session)?;
                 Ok(Completion::run(outcome, session.stamp() != before))
             });

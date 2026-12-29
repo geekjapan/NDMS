@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) mod import;
-#[cfg(feature = "worker")]
 pub(crate) mod library;
 pub(crate) mod publication;
 

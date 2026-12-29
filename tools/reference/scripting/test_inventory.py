@@ -53,8 +53,11 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("owner confirmation", inventory[name]["requires"])
         for name in ("clear_midi_activity", "set_midi_learn", "set_midi_device_enabled",
+                     "set_controller", "step_controller_device", "reload_controller_profiles",
                      "clear_midi_mappings", "set_midi_mapping_range", "remove_midi_mapping"):
             removal = name in {"clear_midi_mappings", "remove_midi_mapping"}
+            self.assertEqual("separate reload permission" in inventory[name]["requires"],
+                             name == "reload_controller_profiles")
             self.assertEqual("mapping read permission" in inventory[name]["requires"],
                              name in {"set_midi_mapping_range", "remove_midi_mapping"})
             self.assertEqual(inventory[name]["kind"], "destroy" if removal else "change")
@@ -157,7 +160,9 @@ class InventoryTest(unittest.TestCase):
             ("worker.rs", ".filter(|(name, _)| midi_available(name))", ".filter(|_| true)"),
             ("worker.rs", "!destructive || can_midi_destroy", "true"),
             ("worker.rs", "!indexed || can_index_mappings", "true"),
-            ("worker.rs", "(true, offer.remove,", "(true, true,"),
+            ("worker.rs", "offer.remove,", "true,"),
+            ("worker.rs", "offer.reload_profiles,", "true,"),
+            ("worker.rs", 'name != "reload_controller_profiles" || can_reload_profiles', "true"),
             ("controller.rs", '"clear_midi_mappings"', '"other_operation"'),
             ("controller.rs", '"remove_midi_mapping"', '"other_operation"'),
             ("wire.rs", ".chain(crate::live::READ_OPERATIONS)", ""),

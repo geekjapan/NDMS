@@ -3324,18 +3324,38 @@ impl Desktop {
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 if self.scripts.confirming_midi_controller(&action) {
                     if let Some(workspace) = &mut self.workspace {
+                        let track = workspace.selected_track();
                         self.scripts.resolve_midi_controller(
                             &action,
                             &mut workspace.session,
                             ctx,
                             controller_allowed,
                             |session, scope, request| {
-                                self.mcp.host.controllers.confirm_script_controller(
-                                    &mut self.midi_monitor,
-                                    session,
-                                    scope,
-                                    request,
-                                )
+                                if let Some(direction) =
+                                    self.mcp.host.controllers.confirm_script_controller(
+                                        &mut self.midi_monitor,
+                                        session,
+                                        scope,
+                                        request,
+                                    )?
+                                {
+                                    let current = track.and_then(|track| {
+                                        self.device_editor.hardware_focus_name(session, track)
+                                    });
+                                    if scope.focus.is_none()
+                                        || scope.focus != current.map(|(id, _)| id)
+                                    {
+                                        return Err(ndms_scripts::ScriptError::Input(
+                                            "Controller focus changed before confirmation",
+                                        ));
+                                    }
+                                    self.device_editor.controller_focus(
+                                        session,
+                                        track,
+                                        Some(direction),
+                                    );
+                                }
+                                Ok(())
                             },
                         );
                     }
@@ -3429,10 +3449,17 @@ impl Desktop {
                             ))]
                             let controls = controller_allowed
                                 .then(|| {
-                                    self.mcp
+                                    let mut run = self
+                                        .mcp
                                         .host
                                         .controllers
-                                        .controller_run(&self.midi_monitor, session)
+                                        .controller_run(&self.midi_monitor, session)?;
+                                    run.focus = track
+                                        .and_then(|track| {
+                                            self.device_editor.hardware_focus_name(session, track)
+                                        })
+                                        .map(|(id, _)| id);
+                                    Some(run)
                                 })
                                 .flatten();
                             #[cfg(not(any(

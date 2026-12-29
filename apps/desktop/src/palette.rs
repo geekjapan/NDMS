@@ -622,6 +622,15 @@ impl Desktop {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
+    pub(crate) fn review_assistant_tool(&mut self, ctx: &Context, tool: PaletteTool) {
+        if self.palette.is_none() && !self.recording.busy() {
+            self.toggle_palette(ctx);
+            if let Some(palette) = &mut self.palette {
+                palette.form = Some(Form::new(tool));
+            }
+        }
+    }
+
     pub(crate) fn toggle_palette(&mut self, ctx: &Context) {
         self.toggle_palette_from(ctx, PaletteOrigin::Current);
     }

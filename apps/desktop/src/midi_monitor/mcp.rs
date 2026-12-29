@@ -68,7 +68,7 @@ fn controller_info(
 pub(crate) struct ScriptInputScope {
     pub(crate) uid: String,
     connection: u64,
-    profile_scope: Option<u64>,
+    pub(crate) profile_scope: Option<u64>,
 }
 
 #[derive(PartialEq)]
@@ -184,7 +184,7 @@ impl Monitor {
         session: &ProjectSession,
         expected: &ScriptControllerSnapshot,
         lease: &Arc<()>,
-    ) -> Result<(), HostRequestError> {
+    ) -> Result<Option<i8>, HostRequestError> {
         self.controller.sync_project(Some(session));
         if self.script_controller_snapshot(session).as_ref() != Some(expected) {
             return Err(HostRequestError::Unavailable);
@@ -219,6 +219,13 @@ impl Monitor {
                 }
             }
             MidiControllerAction::ClearActivity => controller.activity.clear(),
+            MidiControllerAction::ReloadProfiles => {
+                if expected.scope.profile_scope.is_none() {
+                    return Err(HostRequestError::Unavailable);
+                }
+                self.reload_profiles(|| true)
+                    .ok_or(HostRequestError::Unavailable)?;
+            }
             MidiControllerAction::SetLearn(armed) => {
                 if !armed {
                     controller.script_learn = None;
@@ -242,6 +249,39 @@ impl Monitor {
                     .ok_or(HostRequestError::Unavailable)?;
                 clear_mappings(&mut controller.preferences.bindings, source, session);
             }
+            MidiControllerAction::SetController {
+                port_uid,
+                profile_id,
+                enabled,
+                pickup,
+            } => {
+                if port_uid != &expected.scope.uid {
+                    return Err(HostRequestError::Unavailable);
+                }
+                self.mcp(
+                    &ControllerAction::SetController {
+                        uid: port_uid.clone(),
+                        profile: profile_id.clone(),
+                        enabled: *enabled,
+                        pickup: *pickup,
+                    },
+                    session,
+                    Some(&expected.scope.uid),
+                )?;
+            }
+            MidiControllerAction::StepDevice {
+                direction,
+                port_uid,
+            } => {
+                if !matches!(direction, -1 | 1)
+                    || port_uid
+                        .as_ref()
+                        .is_some_and(|uid| uid != &expected.scope.uid)
+                {
+                    return Err(HostRequestError::Unavailable);
+                }
+                return Ok(Some(*direction));
+            }
             MidiControllerAction::SetDeviceEnabled { uid, enabled } => {
                 if uid != &expected.scope.uid {
                     return Err(HostRequestError::Unavailable);
@@ -249,7 +289,7 @@ impl Monitor {
                 set_listening_state(controller, *enabled);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(test)]

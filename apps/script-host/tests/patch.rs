@@ -194,3 +194,200 @@ fn eq3_patch_runs_with_named_raw_and_mixed_edits() {
         assert_eq!(session.document().manifest(), &before);
     }
 }
+
+fn run_patch(patch: serde_json::Value) -> Result<Vec<String>, ScriptError> {
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let review = put_patch(&mut session, patch.to_string());
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host.prepare_bundle(&session, &review, json!({}))?;
+    let staged = host.execute(run, &cancel)?;
+    Ok(host.commit(&mut session, staged, &cancel)?.log)
+}
+
+#[test]
+fn nota_patch_operators_and_values_run_in_the_worker() {
+    for (block, result) in [
+        (
+            json!({"type":"logic.math","params":{"a":6,"op":"×","b":2}}),
+            "12",
+        ),
+        (
+            json!({"type":"logic.math","params":{"a":6,"op":"−","b":2}}),
+            "4",
+        ),
+        (
+            json!({"type":"logic.math","params":{"a":6,"op":"÷","b":2}}),
+            "3",
+        ),
+        (
+            json!({"type":"logic.compare","params":{"a":"2","op":"=","b":2}}),
+            "true",
+        ),
+        (
+            json!({"type":"logic.compare","params":{"a":"2","op":"≠","b":2}}),
+            "false",
+        ),
+        (
+            json!({"type":"value.random","params":{"min":4,"max":4}}),
+            "4",
+        ),
+        (
+            json!({"type":"list.get","params":{"list":[1,2,3],"index":1}}),
+            "2",
+        ),
+        (json!({"type":"list.length","params":{"list":[1,2,3]}}), "3"),
+    ] {
+        let mut value = block;
+        value["id"] = json!("v");
+        let patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+            "blocks":[{"id":"start","type":"event.run"},value,{"id":"print","type":"logic.print"}],
+            "wires":[{"from":"start.fired","to":"print.run"},{"from":"v.out","to":"print.value"}]});
+        assert_eq!(run_patch(patch).unwrap(), [result], "{value}");
+    }
+}
+
+#[test]
+fn patch_loops_scope_item_and_index_and_bound_total_work() {
+    let mut patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+    "blocks":[
+        {"id":"run","type":"event.run"},
+        {"id":"list","type":"list.make","params":{"a":"A","c":false}},
+        {"id":"for","type":"logic.forEach"},
+        {"id":"repeat","type":"logic.repeat","params":{"times":2}},
+        {"id":"print","type":"logic.print"},
+        {"id":"i","type":"logic.print"},
+        {"id":"done","type":"logic.print","params":{"value":"end"}}
+    ],"wires":[
+        {"from":"run.fired","to":"for.run"},
+        {"from":"list.out","to":"for.list"},
+        {"from":"for.each","to":"repeat.run"},
+        {"from":"repeat.each","to":"print.run"},
+        {"from":"for.item","to":"print.value"},
+        {"from":"print.done","to":"i.run"},
+        {"from":"repeat.index","to":"i.value"},
+        {"from":"for.done","to":"done.run"}
+    ]});
+    assert_eq!(
+        run_patch(patch.clone()).unwrap(),
+        ["A", "0", "A", "1", "false", "0", "false", "1", "end"]
+    );
+    patch["blocks"][1] = json!({"id":"list","type":"list.range","params":{"count":2}});
+    assert_eq!(
+        run_patch(patch.clone()).unwrap(),
+        ["0", "0", "0", "1", "1", "0", "1", "1", "end"]
+    );
+    let mut scoped = patch.clone();
+    scoped["wires"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"for.index","to":"done.value"}));
+    assert!(matches!(
+        validate_tool_patch(&scoped.to_string()),
+        Err(ScriptError::Rejected(_))
+    ));
+    patch["blocks"][1]["params"]["count"] = json!(1_000_000);
+    assert!(matches!(
+        run_patch(patch.clone()),
+        Err(ScriptError::Rejected(_))
+    ));
+    patch["blocks"][1]["params"]["count"] = json!(200);
+    patch["wires"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|w| w["from"] != "repeat.each");
+    assert!(matches!(run_patch(patch), Err(ScriptError::Rejected(_))));
+}
+
+#[test]
+fn repeated_patch_edits_commit_together_and_reject_over_budget_without_writes() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for count in [3, 257] {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[
+            {"id":"run","type":"event.run"},
+            {"id":"loop","type":"logic.repeat","params":{"times":count}},
+            {"id":"bpm","type":"logic.math","params":{"a":105}},
+            {"id":"edit","type":"op.set_tempo"}
+        ],"wires":[
+            {"from":"run.fired","to":"loop.run"},
+            {"from":"loop.each","to":"edit.run"},
+            {"from":"loop.index","to":"bpm.b"},
+            {"from":"bpm.out","to":"edit.bpm"}
+        ]});
+        let review = put_patch(&mut session, patch.to_string());
+        let original = session.document().manifest().clone();
+        let stamp = session.stamp();
+        host.approve(review.fingerprint());
+        let run = host.prepare_bundle(&session, &review, json!({})).unwrap();
+        let result = host.execute(run, &cancel);
+        if count == 257 {
+            assert!(matches!(result, Err(ScriptError::Rejected(_))));
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(&original, session.document().manifest());
+            continue;
+        }
+        host.commit(&mut session, result.unwrap(), &cancel).unwrap();
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 107.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(&original, session.document().manifest());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 107.0);
+    }
+}
+
+#[test]
+fn controller_blocks_use_the_same_grant_and_confirmation_as_javascript() {
+    use ndms_scripts::MidiControllerAction;
+    use std::sync::Arc;
+    let mut patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[{"id":"start","type":"event.run"},
+            {"id":"set","type":"op.step_controller_device","params":{"direction":1}}],
+        "wires":[{"from":"start.fired","to":"set.run"}]});
+    let host = host();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let review = put_patch(&mut session, patch.to_string());
+    let stamp = session.stamp();
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let prepare = || host.prepare_bundle(&session, &review, json!({})).unwrap();
+    assert!(host.execute(prepare(), &cancel).is_err());
+    let lease = Arc::new(());
+    let granted = prepare()
+        .with_midi_controller_controls(
+            stamp,
+            "controller-0123456789abcdef".into(),
+            false,
+            None,
+            Arc::downgrade(&lease),
+        )
+        .unwrap();
+    let staged = host.execute(granted, &cancel).unwrap();
+    let expected = MidiControllerAction::StepDevice {
+        direction: 1,
+        port_uid: None,
+    };
+    assert_eq!(staged.midi_controller_action(), Some(&expected));
+    let mut calls = Vec::new();
+    host.commit_midi_controller_action(&mut session, staged, &cancel, &mut |_, action| {
+        calls.push(action.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, [expected]);
+    assert_eq!(session.stamp(), stamp);
+    patch["blocks"][0]["type"] = json!("event.beat");
+    assert!(
+        matches!(validate_tool_patch(&patch.to_string()),Err(ScriptError::Rejected(reason)) if reason.contains("On run"))
+    );
+    patch["blocks"][0]["type"] = json!("event.run");
+    patch["blocks"][1] = json!({"id":"set","type":"op.clear_midi_mappings"});
+    assert!(
+        ndms_scripts::preview_tool_patch(&patch.to_string())
+            .unwrap()
+            .contains("can:'destroy'")
+    );
+}

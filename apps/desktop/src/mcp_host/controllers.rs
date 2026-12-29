@@ -17,14 +17,17 @@ use crate::{
 
 struct ScriptGrant {
     lease: Arc<()>,
+    reload_profiles: bool,
     remove: bool,
 }
 
 pub(crate) struct ScriptControllerRun {
     lease: Weak<()>,
+    reload_profiles: bool,
     remove: bool,
     mapping_count: Option<usize>,
     snapshot: ScriptControllerSnapshot,
+    pub(crate) focus: Option<ndms_session::DeviceId>,
 }
 
 impl ScriptControllerRun {
@@ -33,13 +36,18 @@ impl ScriptControllerRun {
     }
 
     pub(crate) fn attach(&self, run: ScriptRun, stamp: Stamp) -> Result<ScriptRun, ScriptError> {
-        run.with_midi_controller_controls(
+        let run = run.with_midi_controller_controls(
             stamp,
             self.snapshot.scope.uid.clone(),
             self.remove,
             self.mapping_count,
             self.lease.clone(),
-        )
+        )?;
+        if self.reload_profiles {
+            run.with_controller_profile_reload()
+        } else {
+            Ok(run)
+        }
     }
 }
 
@@ -80,13 +88,24 @@ impl Grants {
                 &mut change,
                 "Let approved local scripts request changes to this MIDI input",
             );
+            let mut reload = self
+                .script_controls
+                .as_ref()
+                .is_some_and(|grant| grant.reload_profiles);
             if change {
+                if self
+                    .script_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.profile_scope.is_some())
+                {
+                    ui.checkbox(&mut reload, "Let approved local scripts request reloading the selected MIDI profiles for all connected controllers");
+                }
                 ui.checkbox(
                     &mut remove,
                     "Let approved local scripts request removing one or all learned mappings",
                 );
             }
-            self.set_script_controls(change, remove);
+            self.set_script_controls(change, remove, reload);
         } else {
             self.script_controls = None;
         }
@@ -113,16 +132,22 @@ impl Grants {
         }
     }
 
-    fn set_script_controls(&mut self, change: bool, remove: bool) {
+    fn set_script_controls(&mut self, change: bool, remove: bool, reload_profiles: bool) {
+        let reload_profiles = reload_profiles
+            && self
+                .script_scope
+                .as_ref()
+                .is_some_and(|scope| scope.profile_scope.is_some());
         if !change {
             self.script_controls = None;
         } else if self
             .script_controls
             .as_ref()
-            .is_none_or(|grant| grant.remove != remove)
+            .is_none_or(|grant| grant.remove != remove || grant.reload_profiles != reload_profiles)
         {
             self.script_controls = Some(ScriptGrant {
                 lease: Arc::new(()),
+                reload_profiles,
                 remove,
             });
         }
@@ -148,7 +173,12 @@ impl Grants {
         self.scripts = read;
         self.physical = monitor.mcp_input(session);
         self.sync_script_scope(monitor.script_input_scope(session));
-        self.set_script_controls(change, remove);
+        self.set_script_controls(change, remove, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_script_reload_for_test(&mut self) {
+        self.set_script_controls(true, false, true);
     }
 
     pub(crate) fn controller_run(
@@ -164,9 +194,11 @@ impl Grants {
         Some(ScriptControllerRun {
             lease: Arc::downgrade(&grant.lease),
             remove: grant.remove,
+            reload_profiles: grant.reload_profiles,
             mapping_count: (self.scripts && self.physical.as_ref() == Some(&snapshot.scope.uid))
                 .then_some(snapshot.mapping_count()),
             snapshot,
+            focus: None,
         })
     }
 
@@ -176,7 +208,7 @@ impl Grants {
         session: &ProjectSession,
         run: &ScriptControllerRun,
         action: &MidiControllerAction,
-    ) -> Result<(), ScriptError> {
+    ) -> Result<Option<i8>, ScriptError> {
         let grant = self
             .script_controls
             .as_ref()
@@ -185,6 +217,8 @@ impl Grants {
                     && self.script_scope.as_ref() == Some(&run.snapshot.scope)
                     && Weak::ptr_eq(&run.lease, &Arc::downgrade(&grant.lease))
                     && (!action.removes_mappings() || grant.remove)
+                    && (!matches!(action, MidiControllerAction::ReloadProfiles)
+                        || grant.reload_profiles)
                     && (action.mapping_index().is_none()
                         || (run.mapping_count.is_some()
                             && self.scripts

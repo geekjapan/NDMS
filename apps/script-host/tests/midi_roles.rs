@@ -771,6 +771,67 @@ fn selected_output_is_read_only_by_default_and_previews_do_not_edit() {
 }
 
 #[test]
+fn create_role_can_bind_only_the_selected_output_in_one_stopped_edit() {
+    let host = host();
+    let mut session = session();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:"change",run(){
+        const outputUid = nota.list_midi_outputs()[0].uid;
+        const role = nota.create_midi_output_role({name:"Keys", outputUid});
+        const trackId = nota.get_overview().tracks[0].id;
+        nota.set_external_midi_role({trackId, role});
+        return [nota.describe("create_midi_output_role").properties.outputUid.type,
+                nota.list_midi_output_roles().find(r=>r.id===role)];
+    }});"#;
+    assert!(selected_output(&host, &session, source, &cancel, false, || true).is_err());
+    let over_budget = source.replace(
+        "const role =",
+        "for(let i=0;i<255;i++) nota.set_tempo({bpm:130}); const role =",
+    );
+    assert!(selected_output(&host, &session, &over_budget, &cancel, true, || true).is_err());
+    let bad = source.replace("nota.list_midi_outputs()[0].uid", "'other-output'");
+    assert!(selected_output(&host, &session, &bad, &cancel, true, || true).is_err());
+    let run = selected_output(&host, &session, source, &cancel, true, || true).unwrap();
+    assert!(
+        host.commit_with_transport(
+            &mut session,
+            run,
+            &cancel,
+            ScriptTransport {
+                playing: true,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(session.document().manifest(), &before);
+    let run = selected_output(&host, &session, source, &cancel, true, || true).unwrap();
+    let result = host
+        .commit_with_transport(&mut session, run, &cancel, ScriptTransport::default())
+        .unwrap();
+    assert_eq!(result.result[0], json!(["string", "null"]));
+    let role = &result.result[1];
+    assert_eq!(role["availability"], "configured");
+    assert_eq!(role["usedBy"], json!(["Follower"]));
+    assert!(!role.to_string().contains("native-hidden-output"));
+    let saved = session.document().manifest().clone();
+    assert_eq!(
+        saved["midiOutputRoles"][2]["outputUid"],
+        "native-hidden-output"
+    );
+    assert_eq!(
+        saved["tracks"][0]["instrument"]["externalMidi"]["roleId"],
+        role["id"]
+    );
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &saved);
+}
+
+#[test]
 fn selected_output_rebinds_followers_and_supports_mpe_as_one_undoable_edit() {
     let host = host();
     let mut session = session();
