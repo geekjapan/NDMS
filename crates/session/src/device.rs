@@ -131,24 +131,26 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             )?;
         }
         RemoveDevice { device } => {
-            let position = position(edit, *device)?;
-            if position.kind == DeviceKind::Instrument {
-                require_unused_sidechain_part(&edit.manifest, position.track)?;
-            }
-            let count = edit.ids.0[position.track].devices(position.kind).len();
-            let mapping = (0..count)
-                .map(|old| (old != position.index).then(|| old - usize::from(old > position.index)))
-                .collect::<Vec<_>>();
-            remap(edit, position.track, position.kind, &mapping)?;
-            let node = &mut edit.manifest["tracks"][position.track];
-            if position.kind == DeviceKind::Instrument {
-                object(node, "track")?.insert("instrument".into(), json!({"kind":-2}));
-                edit.ids.0[position.track].instrument = None;
+            let location = Location::resolve(&edit.ids, *device)?;
+            let owner = location.owner();
+            let kind = location.kind();
+            let index = location.index();
+            if let Location::Track(pos) = location
+                && kind == DeviceKind::Instrument
+            {
+                require_unused_sidechain_part(&edit.manifest, pos.track)?;
+                remap(edit, pos.track, kind, &[None])?;
+                object(bus_mut(&mut edit.manifest, owner), "track")?
+                    .insert("instrument".into(), json!({"kind":-2}));
+                edit.ids.0[pos.track].instrument = None;
             } else {
-                list(node, field(position.kind))?.remove(position.index);
-                edit.ids.0[position.track]
-                    .device_chain_mut(position.kind)
-                    .remove(position.index);
+                let count = transfer::effect_ids(edit, owner, kind).len();
+                let mapping = (0..count)
+                    .map(|old| (old != index).then(|| old - usize::from(old > index)))
+                    .collect::<Vec<_>>();
+                remap_bus(edit, owner, kind, &mapping)?;
+                list(bus_mut(&mut edit.manifest, owner), field(kind))?.remove(index);
+                transfer::effect_ids(edit, owner, kind).remove(index);
             }
         }
         ApplyDevicePreset { target, patch, tag } => {
@@ -256,12 +258,15 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             )?;
         }
         SetDeviceBypass { device, bypassed } => {
-            let position = position(edit, *device)?;
-            if position.kind == DeviceKind::Instrument && *bypassed {
-                require_unused_sidechain_part(&edit.manifest, position.track)?;
+            let location = Location::resolve(&edit.ids, *device)?;
+            if let Location::Track(pos) = location
+                && pos.kind == DeviceKind::Instrument
+                && *bypassed
+            {
+                require_unused_sidechain_part(&edit.manifest, pos.track)?;
             }
-            let node = get_mut(edit, position)?;
-            let validate = position.kind == DeviceKind::Instrument
+            let node = location.get_mut(edit)?;
+            let validate = location.kind() == DeviceKind::Instrument
                 && node["kind"].as_i64() == Some(11)
                 && node["sidechainSource"].as_u64().is_some()
                 && node["bypassed"].as_bool().unwrap_or(false) != *bypassed;
@@ -432,6 +437,58 @@ fn set_sample_root(
     }
     object(sampler, "sampler")?.insert("rootNote".into(), json!(root));
     Ok(())
+}
+
+/// Master inserts have stable identities but no row in the track array.
+#[derive(Clone, Copy)]
+pub(crate) enum Location {
+    Track(DevicePosition),
+    Master(usize),
+}
+
+impl Location {
+    pub(crate) fn resolve(
+        ids: &crate::identity::Identities,
+        device: DeviceId,
+    ) -> Result<Self, SessionError> {
+        ids.device_position(device)
+            .map(Self::Track)
+            .or_else(|| ids.master_audio_device_index(device).map(Self::Master))
+            .ok_or(SessionError::UnknownDevice(device))
+    }
+
+    pub(crate) fn owner(self) -> LinkOwner {
+        match self {
+            Self::Master(_) => LinkOwner::Master,
+            Self::Track(pos) => LinkOwner::Track(pos.track),
+        }
+    }
+
+    pub(crate) fn kind(self) -> DeviceKind {
+        match self {
+            Self::Master(_) => DeviceKind::Audio,
+            Self::Track(pos) => pos.kind,
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Master(index) => index,
+            Self::Track(pos) => pos.index,
+        }
+    }
+
+    pub(crate) fn get_mut<'a>(
+        self,
+        edit: &'a mut Candidate<'_>,
+    ) -> Result<&'a mut Value, SessionError> {
+        match self {
+            Self::Master(index) => list(&mut edit.manifest["master"], "devices")?
+                .get_mut(index)
+                .ok_or(SessionError::MalformedField("devices")),
+            Self::Track(pos) => get_mut(edit, pos),
+        }
+    }
 }
 
 pub(crate) fn position(

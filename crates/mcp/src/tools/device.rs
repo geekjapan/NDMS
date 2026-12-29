@@ -141,6 +141,19 @@ struct Resolved<'a> {
     kind: i32,
 }
 
+fn device_owner<'a>(
+    session: &ProjectSession,
+    document: &'a ProjectDocument,
+    track: TrackId,
+) -> Result<&'a Value, String> {
+    if track == TrackId::MASTER {
+        Ok(&document.manifest()["master"])
+    } else {
+        let index = session.track_index(track).ok_or("Unknown track id")?;
+        Ok(&document.manifest()["tracks"][index])
+    }
+}
+
 fn chain(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Audio => "devices",
@@ -770,16 +783,12 @@ pub(super) fn query(
             } else {
                 DeviceKind::Midi
             };
-            let devices = if args["trackId"].as_u64() == Some(0) {
-                if kind == DeviceKind::Midi {
-                    return Ok(json!([]));
-                }
-                &session.document().manifest()["master"]["devices"]
-            } else {
-                let (_, track) = track_at(session, args)?;
-                &track[chain(kind)]
-            };
-            Ok(json!(super::devices(devices, kind)))
+            let track = super::track_id(args)?;
+            if track == TrackId::MASTER && kind == DeviceKind::Midi {
+                return Ok(json!([]));
+            }
+            let owner = device_owner(session, session.document(), track)?;
+            Ok(json!(super::devices(&owner[chain(kind)], kind)))
         }
         "describe_device" => {
             if !args["group"].is_null() {
@@ -1072,7 +1081,16 @@ pub(super) fn edit(
     if name == "move_device_to_track" {
         return transfer_device(args, session, stamp);
     }
-    let (track, node) = track_at(session, args)?;
+    let track = super::track_id(args)?;
+    if track == TrackId::MASTER
+        && !matches!(
+            name,
+            "add_device" | "remove_device" | "move_device" | "set_device_bypass"
+        )
+    {
+        return Err("The master has only audio inserts".into());
+    }
+    let node = device_owner(session, session.document(), track)?;
     let device = |kind, index| {
         session
             .device_id(track, kind, index)
@@ -1103,7 +1121,15 @@ pub(super) fn edit(
                 }
                 _ => return Err("This built-in device kind is unavailable".into()),
             };
-            let (command, result) = if kind == DeviceKind::Instrument {
+            let (command, result) = if track == TrackId::MASTER {
+                (
+                    Command::AppendMasterBuiltinEffect {
+                        kind: builtin_kind,
+                        preset: None,
+                    },
+                    json!(items(&node["devices"]).len()),
+                )
+            } else if kind == DeviceKind::Instrument {
                 if !node["instrument"]["pluginId"].is_null() {
                     return Err("Use the desktop to replace a hosted instrument".into());
                 }
@@ -1141,13 +1167,16 @@ pub(super) fn edit(
                 Value::Null,
             )
         }
-        "move_device" => (
-            vec![Command::MoveDevice {
-                device: device(DeviceKind::Audio, index(args, "fromIndex")?)?,
-                index: index(args, "toIndex")?,
-            }],
-            Value::Null,
-        ),
+        "move_device" => {
+            let device = device(DeviceKind::Audio, index(args, "fromIndex")?)?;
+            let index = index(args, "toIndex")?;
+            let command = if track == TrackId::MASTER {
+                Command::MoveMasterDeviceCard { device, index }
+            } else {
+                Command::MoveDevice { device, index }
+            };
+            (vec![command], Value::Null)
+        }
         "set_device_bypass" | "set_midi_fx_bypass" => {
             let device = match name {
                 "set_midi_fx_bypass" => device(DeviceKind::Midi, index(args, "index")?),

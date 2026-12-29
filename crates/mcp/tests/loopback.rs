@@ -4774,3 +4774,6 @@ fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
         assert_eq!(read(), 0.25);
     });
 }
+
+#[path = "loopback/master.rs"]
+mod master;
