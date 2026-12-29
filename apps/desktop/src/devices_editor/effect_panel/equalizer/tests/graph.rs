@@ -94,3 +94,134 @@ fn f1330_f1433_labels_focus_the_matching_field_and_replace_unicode_text() {
         assert_eq!(song.eq_band_labels(device).unwrap()[2], "存在感");
     }
 }
+
+#[test]
+fn f1330_scaled_gain_and_frequency_match_the_rendered_peak_and_reopen() {
+    let ctx = editor::test_context();
+    let mut song = session(0);
+    set(
+        &mut song,
+        &[(5, 0.), (30, 0.), (13, 3.), (14, 2.), (56, 200.)],
+    );
+    let before = render(&song, 300.);
+    assert!((gain(&before, 0) - 6.).abs() < 0.05);
+    let out = frame(&ctx, &song, vec![]).0;
+    let h = axis(&out).height();
+    let start = node(&out, 300.) - egui::vec2(0., h / 6.);
+    let end = node(&out, 1200.) - egui::vec2(0., h / 3.);
+    let edits = drag(&ctx, &song, start, end);
+    assert!((changed(&edits, 12) - 1200.).abs() < 0.01);
+    assert!((changed(&edits, 13) - 6.).abs() < 0.001);
+    song.apply(song.stamp(), &edits).unwrap();
+    let after = render(&song, 1200.);
+    eprintln!(
+        "EQ8 200% peak 300 Hz {:.5} dB -> 1200 Hz {:.5} dB",
+        gain(&before, 0),
+        gain(&after, 0)
+    );
+    assert!((gain(&after, 0) - 12.).abs() < 0.05);
+    assert!(gain(&render(&song, 300.), 0) < 3.);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(render(&song, 300.), before);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(render(&card::reopen(&song), 1200.), after);
+    set(&mut song, &[(56, 0.)]);
+    let start = node(&frame(&ctx, &song, vec![]).0, 1200.);
+    assert!(drag(&ctx, &song, start, start - egui::vec2(0., 20.)).is_empty());
+}
+
+#[test]
+fn f1433_live_spectrum_grab_replaces_an_inactive_dynamic_band_with_a_static_bell() {
+    let ctx = editor::test_context();
+    let mut song = session(13);
+    set(
+        &mut song,
+        &[(41, 0.), (43, -3.), (45, 2.), (97, 5.), (105, 3.)],
+    );
+    let old = song.document().manifest().clone();
+    let mut fx = Effect::prepare(&old["tracks"][0]["devices"][0], 48000, 128).unwrap();
+    let observer = fx.enable_observation().unwrap();
+    for block in 0..64 {
+        let mut tone = std::array::from_fn::<_, 128, _>(|i| {
+            [(std::f32::consts::TAU * i as f32 / 32.).sin() * 0.5; 2]
+        });
+        fx.process(
+            &mut tone,
+            ProcessContext {
+                start_frame: block * 128,
+                beat: 0.,
+                bpm: 120.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+    }
+    let mut scope = [0.; 1056];
+    assert_eq!(observer.read_desktop_scope(&mut scope), scope.len());
+    let draw = |events| {
+        custom_frame(
+            &ctx,
+            &song,
+            330.,
+            events,
+            Modifiers::NONE,
+            Scope::Partial(&scope),
+        )
+    };
+    let at = node(&draw(vec![]).0, 1650.) - egui::vec2(0., 32.);
+    let edits = draw(click(at)).1;
+    song.apply(song.stamp(), &edits).unwrap();
+    let p = params(&song);
+    for (i, v) in [
+        (40, 1.),
+        (41, 2.),
+        (43, 0.),
+        (44, 3.5),
+        (45, 0.),
+        (97, 0.),
+        (105, 0.),
+    ] {
+        assert_eq!(p[i], v);
+    }
+    let hz = p[42].as_f64().unwrap();
+    assert!((hz - 1500.).abs() < 45.);
+    eprintln!("Dynamic EQ-8 captured {hz:.2} Hz from 1500 Hz");
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), old);
+}
+
+#[test]
+fn f1433_dynamic_node_sets_frequency_gain_and_thresholded_audio() {
+    let ctx = editor::test_context();
+    let mut song = session(13);
+    set(&mut song, &[(0, 0.), (70, 0.)]);
+    let first = frame(&ctx, &song, vec![]).0;
+    let edits = drag(
+        &ctx,
+        &song,
+        node(&first, 800.),
+        node(&first, 1200.) - egui::vec2(0., axis(&first).height() / 6.),
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    let p = params(&song);
+    assert!((p[22].as_f64().unwrap() - 1200.).abs() < 0.01);
+    assert!((p[23].as_f64().unwrap() - 6.).abs() < 0.001);
+    let bell = render(&song, 1200.);
+    assert!((gain(&bell, 0) - 6.).abs() < 0.05);
+    set(
+        &mut song,
+        &[(25, 1.), (26, -45.), (27, -12.), (28, 1.), (119, 0.)],
+    );
+    let duck = render(&song, 1200.);
+    assert!((gain(&duck, 0) + 6.).abs() < 0.1);
+    eprintln!(
+        "Dynamic EQ-8 1200 Hz static {:.5}, duck {:.5} dB",
+        gain(&bell, 0),
+        gain(&duck, 0)
+    );
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(render(&song, 1200.), bell);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(render(&card::reopen(&song), 1200.), duck);
+}

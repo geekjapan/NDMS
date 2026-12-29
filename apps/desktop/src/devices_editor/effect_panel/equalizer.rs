@@ -167,7 +167,14 @@ impl Band {
     }
 
     fn node(self, axis: Axis) -> Pos2 {
-        axis.point(self.hz, if self.has_gain() { self.gain } else { 0.0 })
+        axis.point(
+            self.hz,
+            if self.has_gain() {
+                self.gain * axis.scale
+            } else {
+                0.0
+            },
+        )
     }
 
     fn range_handle(self, axis: Axis) -> Pos2 {
@@ -179,6 +186,7 @@ impl Band {
 struct Axis {
     rect: Rect,
     range: f64,
+    scale: f64,
 }
 
 impl Axis {
@@ -199,6 +207,15 @@ impl Axis {
 
     fn frequency_at(self, x: f32) -> f64 {
         frequency(f64::from((x - self.rect.left()) / self.rect.width()))
+    }
+
+    // Nodes and the transfer curve show scaled gain. Edits store the pre-scale value.
+    fn authored_gain(self, y: f32) -> f64 {
+        if self.scale > 0.01 {
+            (self.gain_at(y) / self.scale).clamp(-30., 30.)
+        } else {
+            0.
+        }
     }
 
     fn gain_at(self, y: f32) -> f64 {
@@ -388,7 +405,7 @@ fn add_band(
     if panel.value(layout.piano) >= 0.5 {
         hz = note_hz(piano_note(hz));
     }
-    let gain = axis.gain_at(pos.y);
+    let gain = axis.authored_gain(pos.y);
     let shape = match (fraction(hz), gain) {
         (x, db) if x < 0.14 && db < -6.0 => 0,
         (x, _) if x < 0.22 => 1,
@@ -405,7 +422,7 @@ fn add_band(
             shape,
             hz,
             gain: if matches!(shape, 0 | 5) { 0.0 } else { gain },
-            q: 0.71,
+            q: if layout.is_dynamic() { 1. } else { 0.71 },
             slope: 0,
             channel: 0,
             mode: 0,
@@ -454,7 +471,7 @@ fn edit_bands(
         hz = note_hz(piano_note(hz));
     }
     let dx = fraction(hz) - origin;
-    let gain_delta = -2.0 * axis.range * f64::from(delta.y / axis.rect.height()) * sense;
+    let gain_delta = (axis.authored_gain(g.at.y) - axis.authored_gain(g.start.y)) * sense;
     for (b, band) in bands
         .iter_mut()
         .enumerate()
@@ -471,7 +488,7 @@ fn edit_bands(
             }
         } else {
             band.hz = panel.edit(g, base + 2, frequency(fraction(band.hz) + dx));
-            if band.has_gain() {
+            if band.has_gain() && axis.scale > 0.01 {
                 band.gain = panel.edit(g, base + 3, band.gain + gain_delta);
             }
         }

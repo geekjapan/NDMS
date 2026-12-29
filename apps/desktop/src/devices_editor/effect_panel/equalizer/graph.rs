@@ -57,6 +57,11 @@ pub(super) fn show(
     let axis = Axis {
         rect,
         range: GRAPH_RANGES[choice(panel, layout.graph_range)],
+        scale: if layout.is_dynamic() {
+            1.
+        } else {
+            panel.value(56) / 100.
+        },
     };
     let hover = ui
         .rect_contains_pointer(plot.rect)
@@ -116,7 +121,7 @@ pub(super) fn show(
     let p = ui.painter().with_clip_rect(plot.rect);
     draw_grid(&p, axis, piano);
     analyzer.draw(&p, axis, reference);
-    let curves = Curves::new(panel, layout, bands);
+    let curves = Curves::new(panel, layout, bands, axis.scale);
     curves.draw(&p, axis, selection.band);
     let band_labels = (panel.value(layout.labels) >= 0.5)
         .then(|| labels::read(ui, panel).ok())
@@ -642,6 +647,7 @@ impl Peak {
             q: 3.5,
             slope: 0,
             channel: 0,
+            mode: 0,
             ..previous
         }
     }
@@ -667,8 +673,7 @@ impl<'a> Analyzer<'a> {
             && panel.scope[layout.scope.analysis_valid] >= 0.5)
             .then(|| &panel.scope[layout.scope.header..])
             .filter(|bins| bins.iter().all(|v| v.is_finite()));
-        let grab = (!layout.is_dynamic()
-            && mode != 2
+        let grab = (mode != 2
             && panel.card.value["bypassed"] != true
             && panel.scope.len() >= layout.scope.header + 3 * POINTS
             && panel.scope[layout.scope.analysis_valid] > 0.5)
@@ -831,17 +836,12 @@ struct Curves {
 }
 
 impl Curves {
-    fn new(panel: &Panel<'_>, layout: Layout, bands: &[Band; 8]) -> Self {
+    fn new(panel: &Panel<'_>, layout: Layout, bands: &[Band; 8], scale: f64) -> Self {
         let dynamic = layout.is_dynamic();
         let phase = choice(panel, layout.phase);
         let rate = panel.rate;
         let dsp_rate = if phase == 1 { 2.0 * rate } else { rate };
         let solo = choice(panel, layout.solo).checked_sub(1);
-        let scale = if dynamic {
-            1.0
-        } else {
-            panel.value(56) / 100.0
-        };
         let adaptive_q = !dynamic && panel.value(73) >= 0.5;
         let has_dynamic = dynamic && panel.value(83) >= 0.5;
         let band_live = |b: usize, band: Band| {
