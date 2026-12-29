@@ -9,7 +9,7 @@ use ndms_session::{Command, MidiInputPort, MidiInputRouting, ProjectSession, Tra
 use serde_json::Value;
 
 use super::{Availability, Ports, open, overview, remember_name};
-use crate::settings::Language;
+use crate::settings::Translation;
 
 /// What the track listens to, as far as one device and one channel can say it.
 struct Current {
@@ -57,18 +57,21 @@ fn routing(uid: Option<&str>, channel: u32) -> MidiInputRouting {
     }
 }
 
-fn summary(input: &MidiInputRouting, current: &Current, ports: &Ports, track: &Value) -> String {
+fn summary(
+    input: &MidiInputRouting,
+    current: &Current,
+    ports: &Ports,
+    track: &Value,
+    tr: &Translation,
+) -> String {
     let device = |uid: Option<&str>, detail: &str| match uid {
         Some(uid) => ports.input(track, uid, detail),
-        None => format!("{}{detail}", ports.language.text("All inputs")),
+        None => format!("{}{detail}", tr.text("All inputs")),
     };
     let channels = |mask| format!(" · {}", crate::mixer::midi_channels(mask));
     match input {
-        MidiInputRouting::Ports(list) if list.is_empty() => {
-            ports.language.text("No input").to_owned()
-        }
-        MidiInputRouting::Ports(list) if list.len() > 1 => ports
-            .language
+        MidiInputRouting::Ports(list) if list.is_empty() => tr.text("No input").to_owned(),
+        MidiInputRouting::Ports(list) if list.len() > 1 => tr
             .text("{count} ports")
             .replace("{count}", &list.len().to_string()),
         _ if !current.listed && current.channel == 0 => device(current.uid.as_deref(), ""),
@@ -84,10 +87,10 @@ pub(crate) fn show(
     session: &ProjectSession,
     track: TrackId,
     saved: &Value,
-    language: Language,
     commands: &mut Vec<Command>,
 ) {
     let ports = overview(ui.ctx());
+    let tr = &Translation::shared(ui.ctx());
     let input = MidiInputRouting::from_track(saved);
     let current = Current::of(&input);
     let mut pick = |ui: &Ui, uid: Option<&str>, channel| {
@@ -98,69 +101,63 @@ pub(crate) fn show(
         commands.push(Command::SetTrackMidiInput { track, input });
         ui.close();
     };
-    let caption = summary(&input, &current, &ports, saved);
-    ui.menu_button(
-        format!("{} · {caption}", language.text("MIDI input")),
-        |ui| {
-            let chosen = |uid: Option<&str>| !current.listed && current.uid.as_deref() == uid;
-            if ui
-                .radio(chosen(None), language.text("All inputs"))
-                .clicked()
-            {
-                pick(ui, None, current.channel);
-            }
+    let caption = summary(&input, &current, &ports, saved, tr);
+    ui.menu_button(format!("{} · {caption}", tr.text("MIDI input")), |ui| {
+        let chosen = |uid: Option<&str>| !current.listed && current.uid.as_deref() == uid;
+        if ui.radio(chosen(None), tr.text("All inputs")).clicked() {
+            pick(ui, None, current.channel);
+        }
+        egui::ScrollArea::vertical()
+            .max_height(200.0)
+            .show(ui, |ui| {
+                let own = current.uid.as_deref();
+                let connected = |uid: &str| {
+                    ports
+                        .inputs
+                        .get(uid)
+                        .is_some_and(|port| port.state == Availability::Available)
+                };
+                let available = ports.inputs.keys().map(String::as_str);
+                let devices = available.filter(|uid| connected(uid));
+                for uid in devices.chain(own.filter(|uid| !connected(uid))) {
+                    // The track's own device stays in the list while it is away.
+                    let label = ports.input(saved, uid, "");
+                    if ui.radio(chosen(Some(uid)), label).clicked() {
+                        pick(ui, Some(uid), current.channel);
+                    }
+                }
+            });
+        if ui
+            .radio(current.listed, tr.text("Ports and channels…"))
+            .clicked()
+        {
+            open(ui.ctx(), session, track, saved);
+            ui.close();
+        }
+        ui.separator();
+        let all = tr.text("All channels");
+        let channel = match current.channel {
+            0 => all.to_owned(),
+            channel => channel.to_string(),
+        };
+        ui.menu_button(format!("{} · {channel}", tr.text("Channel")), |ui| {
             egui::ScrollArea::vertical()
-                .max_height(200.0)
+                .max_height(260.0)
                 .show(ui, |ui| {
-                    let own = current.uid.as_deref();
-                    let connected = |uid: &str| {
-                        ports
-                            .inputs
-                            .get(uid)
-                            .is_some_and(|port| port.state == Availability::Available)
-                    };
-                    let available = ports.inputs.keys().map(String::as_str);
-                    let devices = available.filter(|uid| connected(uid));
-                    for uid in devices.chain(own.filter(|uid| !connected(uid))) {
-                        // The track's own device stays in the list while it is away.
-                        let label = ports.input(saved, uid, "");
-                        if ui.radio(chosen(Some(uid)), label).clicked() {
-                            pick(ui, Some(uid), current.channel);
+                    for channel in 0..=16 {
+                        let label = match channel {
+                            0 => all.to_owned(),
+                            _ => format!("{} {channel}", tr.text("Channel")),
+                        };
+                        if ui.radio(channel == current.channel, label).clicked() {
+                            pick(ui, current.uid.as_deref(), channel);
                         }
                     }
                 });
-            if ui
-                .radio(current.listed, language.text("Ports and channels…"))
-                .clicked()
-            {
-                open(ui.ctx(), session, track, saved);
-                ui.close();
-            }
-            ui.separator();
-            let all = language.text("All channels");
-            let channel = match current.channel {
-                0 => all.to_owned(),
-                channel => channel.to_string(),
-            };
-            ui.menu_button(format!("{} · {channel}", language.text("Channel")), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for channel in 0..=16 {
-                            let label = match channel {
-                                0 => all.to_owned(),
-                                _ => format!("{} {channel}", language.text("Channel")),
-                            };
-                            if ui.radio(channel == current.channel, label).clicked() {
-                                pick(ui, current.uid.as_deref(), channel);
-                            }
-                        }
-                    });
-            });
-            if current.channel > 0 && ports.mpe {
-                // An MPE controller plays each note on a channel of its own.
-                ui.label(language.text("MPE controller? Pick All channels"));
-            }
-        },
-    );
+        });
+        if current.channel > 0 && ports.mpe {
+            // An MPE controller plays each note on a channel of its own.
+            ui.label(tr.text("MPE controller? Pick All channels"));
+        }
+    });
 }

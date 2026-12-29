@@ -10,8 +10,7 @@ use eframe::egui::{self, Context, Id, Ui};
 use ndms_session::{Command, MidiInputPort, MidiInputRouting, ProjectSession, TrackId};
 use serde_json::Value;
 
-use crate::settings::{Language, Settings};
-use crate::{Action, record::midi_source_uid};
+use crate::{Action, record::midi_source_uid, settings::Settings};
 
 pub(crate) mod menu;
 
@@ -40,7 +39,6 @@ pub(crate) struct Ports {
     outputs: BTreeMap<String, Endpoint>,
     known: bool,
     mpe: bool,
-    language: Language,
 }
 
 impl Ports {
@@ -50,7 +48,6 @@ impl Ports {
         let mut ports = Ports {
             known,
             mpe: settings.current.midi_mpe.enabled,
-            language: settings.current.ui_language(),
             ..Default::default()
         };
         for id in settings.current.selected_midi_ports() {

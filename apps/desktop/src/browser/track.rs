@@ -9,8 +9,13 @@ use serde_json::Value;
 use super::BrowserTarget;
 use crate::record::input_setup::SharedInputs;
 use crate::{
-    Action, arrangement::Arrangement, editor::articulation, freeze, settings::Language,
-    song::track_title, theme,
+    Action,
+    arrangement::Arrangement,
+    editor::articulation,
+    freeze,
+    settings::{Language, Translation},
+    song::track_title,
+    theme,
 };
 
 pub(crate) struct Controls<'a> {
@@ -68,10 +73,11 @@ impl State {
         target: &BrowserTarget<'_>,
         controls: Option<Controls<'_>>,
     ) -> Vec<Command> {
+        let tr = &Translation::shared(ui.ctx());
         let session = target.session;
         let stamp = session.stamp();
         let manifest = session.document().manifest();
-        ui.label(theme::strong("Track inspector", 15.0));
+        ui.label(theme::strong(tr.text("Track inspector"), 15.0));
         let mut commands = Vec::new();
         if self.name.as_ref().is_some_and(|edit| {
             target.blocked || edit.stamp != stamp || Some(edit.track) != target.selected_track
@@ -84,9 +90,9 @@ impl State {
         else {
             self.name = None;
             if target.master_selected {
-                ui.label(track_name(&manifest["master"], "Master"));
+                ui.label(track_name(&manifest["master"], tr.text("Master")));
             } else {
-                ui.label(theme::secondary("Select a track to inspect it."));
+                ui.label(theme::secondary(tr.text("Select a track to inspect it.")));
             }
             return commands;
         };
@@ -97,11 +103,11 @@ impl State {
         let node = &tracks[index];
         let kind = node["type"].as_u64().unwrap_or(0);
         ui.label(theme::secondary(match kind {
-            0 => "Audio track",
-            1 => "Instrument track",
-            2 => "Return track",
-            3 => "Group track",
-            _ => "Track",
+            0 => tr.text("Audio track"),
+            1 => tr.text("Instrument track"),
+            2 => tr.text("Return track"),
+            3 => tr.text("Group track"),
+            _ => tr.text("Track"),
         }));
         egui::ScrollArea::vertical()
             .id_salt(("browser track", track))
@@ -109,7 +115,7 @@ impl State {
                 let live = crate::mixer::group_link::GroupLinks::live(ui.ctx(), stamp);
                 if let Some(links) = &live
                     && let Some(mut armed) = links.armed(track)
-                    && ui.checkbox(&mut armed, "Arm").changed()
+                    && ui.checkbox(&mut armed, tr.text("Arm")).changed()
                 {
                     commands.extend(links.arm_click(ui, track));
                 }
@@ -124,7 +130,7 @@ impl State {
                             automatic: node["name"].as_str().is_none_or(|s| s.trim().is_empty()),
                         }
                     });
-                    let label = ui.label("Track name");
+                    let label = ui.label(tr.text("Track name"));
                     let field = theme::text_edit(
                         ui,
                         egui::TextEdit::singleline(&mut edit.text)
@@ -132,7 +138,7 @@ impl State {
                             .desired_width(f32::INFINITY),
                     )
                     .labelled_by(label.id);
-                    let rename = ui.add_enabled(edit.changed(), Button::new("Rename"));
+                    let rename = ui.add_enabled(edit.changed(), Button::new(tr.text("Rename")));
                     if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape))
                     {
                         self.name = None;
@@ -140,8 +146,11 @@ impl State {
                         commands.extend(self.finish_name(target));
                     }
                     ui.horizontal_wrapped(|ui| {
-                        for (field, label) in [("mute", "Mute"), ("solo", "Solo"), ("armed", "Arm")]
-                        {
+                        for (field, label) in [
+                            ("mute", tr.text("Mute")),
+                            ("solo", tr.text("Solo")),
+                            ("armed", tr.text("Arm")),
+                        ] {
                             if (field == "solo" && kind == 2)
                                 || (field == "armed" && (kind > 1 || live.is_some()))
                             {
@@ -188,7 +197,7 @@ impl State {
                     let language = controls
                         .as_ref()
                         .map_or(Language::English, |controls| controls.language);
-                    ui.menu_button(language.text("Track color"), |ui| {
+                    ui.menu_button(tr.text("Track color"), |ui| {
                         let current = node["colorIndex"].as_i64().unwrap_or(-1);
                         if let Some(color_index) =
                             theme::track_palette::pick(ui, language, Some(current))
@@ -276,7 +285,13 @@ fn audio_input(
         commands,
     ) {
         let mut value = tracks[index]["monitor"].as_bool().unwrap_or(false);
-        if ui.checkbox(&mut value, "Monitor on record").changed() {
+        if ui
+            .checkbox(
+                &mut value,
+                Translation::shared(ui.ctx()).text("Monitor on record"),
+            )
+            .changed()
+        {
             commands.push(Command::SetInputMonitor { track, value });
         }
     }
@@ -302,6 +317,7 @@ fn record_input_choices(
     language: Language,
     commands: &mut Vec<Command>,
 ) -> bool {
+    let tr = &Translation::shared(ui.ctx());
     let menu = egui::containers::menu::is_in_menu(ui);
     let node = &tracks[index];
     let source = node["recordInput"]
@@ -323,13 +339,13 @@ fn record_input_choices(
                 let (first, width) = hardware?;
                 Some(shared.as_ref()?.caption(first, width, language))
             })
-            .unwrap_or_else(|| "Hardware channels".into()),
-        Some(-1) => "Master output".into(),
+            .unwrap_or_else(|| tr.text("Hardware channels").into()),
+        Some(-1) => tr.text("Master output").into(),
         Some(recorded) if recorded >= 2 => source_track.map_or_else(
-            || "Unavailable track".into(),
+            || tr.text("Unavailable track").into(),
             |row| track_title(&tracks[row], row),
         ),
-        _ => "Unavailable input".into(),
+        _ => tr.text("Unavailable input").into(),
     };
 
     let choices = |ui: &mut Ui| {
@@ -374,13 +390,13 @@ fn record_input_choices(
                 });
             }
         } else if ui
-            .selectable_label(source == Some(0), "Hardware channels")
+            .selectable_label(source == Some(0), tr.text("Hardware channels"))
             .clicked()
         {
             pick = Some(RecordInput::SavedHardware);
         }
         if ui
-            .selectable_label(source == Some(-1), "Master output")
+            .selectable_label(source == Some(-1), tr.text("Master output"))
             .clicked()
         {
             pick = Some(RecordInput::Master);
@@ -417,13 +433,13 @@ fn record_input_choices(
                 .max_height(200.0)
                 .show(ui, choices);
             ui.separator();
-            if ui.button(language.text("Audio I/O setup…")).clicked() {
+            if ui.button(tr.text("Audio I/O setup…")).clicked() {
                 SharedInputs::open_setup(ui.ctx());
                 ui.close();
             }
         });
     } else {
-        ui.label("Record input");
+        ui.label(tr.text("Record input"));
         ComboBox::from_id_salt("browser record input")
             .selected_text(caption)
             .truncate()
@@ -441,6 +457,7 @@ fn shared_inputs(
     language: Language,
 ) -> Option<(u16, u8)> {
     const GROUPED_PAST: usize = 16;
+    let tr = Translation::shared(ui.ctx());
     let layout = shared.layout();
     if let Some((first, width)) = current
         && !layout.is_standard_choice(first, width)
@@ -464,7 +481,7 @@ fn shared_inputs(
     };
     for (name, inputs) in [("Mono inputs", &mono), ("Stereo pairs", &pairs)] {
         if grouped && !inputs.is_empty() {
-            ui.menu_button(language.text(name), |ui| {
+            ui.menu_button(tr.text(name), |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
                     .show(ui, |ui| list(ui, inputs));
@@ -484,6 +501,7 @@ fn midi_input(
     tracks: &[Value],
     commands: &mut Vec<Command>,
 ) {
+    let tr = &Translation::shared(ui.ctx());
     let node = &tracks[index];
     let mut sources: Vec<_> = if let Some(rows) = node["midiFromTracks"].as_array() {
         rows.iter()
@@ -501,9 +519,10 @@ fn midi_input(
     };
     let selection = match MidiInputRouting::from_track(node) {
         MidiInputRouting::All(mask) => {
-            format!("All inputs · {}", crate::mixer::midi_channels(mask))
+            let channels = crate::mixer::midi_channels(mask);
+            tr.format("All inputs · {0}", &[tr.text(&channels)])
         }
-        MidiInputRouting::Ports(ports) if ports.is_empty() => "No input".into(),
+        MidiInputRouting::Ports(ports) if ports.is_empty() => tr.text("No input").into(),
         MidiInputRouting::Ports(ports) => {
             let names = crate::midi_monitor::ports::overview(ui.ctx());
             ports
@@ -517,21 +536,21 @@ fn midi_input(
         }
     };
     ui.horizontal(|ui| {
-        if ui.small_button("Ports and channels…").clicked() {
+        if ui.small_button(tr.text("Ports and channels…")).clicked() {
             crate::midi_monitor::ports::open(ui.ctx(), target.session, track, node);
         }
         ui.add(egui::Label::new(theme::secondary(&selection)).truncate())
             .on_hover_text(selection);
     });
     ui.horizontal(|ui| {
-        ui.label("MIDI from");
+        ui.label(tr.text("MIDI from"));
         ComboBox::from_id_salt("browser MIDI input")
             .width(ui.available_width())
             .truncate()
             .selected_text(if sources.is_empty() {
-                "None".into()
+                tr.text("None").to_owned()
             } else {
-                format!("{} tracks", sources.len())
+                tr.count("{0} tracks", "{0} track", sources.len())
             })
             .show_ui(ui, |ui| {
                 for (row, source) in tracks

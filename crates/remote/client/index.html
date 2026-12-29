@@ -22,7 +22,13 @@
         <h1>NDMS Remote</h1>
         <p id="host"></p>
       </div>
-      <output id="status" role="status"></output>
+      <div class="link">
+        <output id="status" role="status"></output>
+        <button type="button" id="about-link" aria-label="About this connection" hidden></button>
+      </div>
+      <button type="button" id="fullscreen" aria-label="Full-screen page" aria-pressed="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M2 10v4h4M14 10v4h-4"/></svg>
+      </button>
       <details id="appearance-options">
         <summary aria-label="Remote options">⋯</summary>
         <div class="panel">
@@ -33,15 +39,28 @@
             <option value="host">Follow NDMS</option>
             <option value="phone">Follow phone</option>
           </select>
+          <small id="theme-caption"></small>
           <label for="session-grid">Session grid</label>
           <select id="session-grid">
             <option value="nota">As in Nota</option>
             <option value="down">Scenes down</option>
             <option value="across">Scenes across</option>
           </select>
+          <small id="session-grid-caption"></small>
+          <label class="choice"><input id="haptics" type="checkbox"> Haptics on pads</label>
+          <label class="choice"><input id="count-in-choice" type="checkbox"> Count-in before recording</label>
         </div>
       </details>
     </header>
+    <section id="unreachable" class="panel" role="alert" hidden>
+      <h2>NDMS isn’t responding</h2>
+      <ol>
+        <li>NDMS is open on the computer.</li>
+        <li>Remote is on. The Remote button in the top bar of NDMS is lit.</li>
+        <li>The phone is on the same Wi-Fi. Guest networks often keep devices apart. Share the phone’s hotspot with the computer instead.</li>
+      </ol>
+      <p>Retrying every few seconds</p>
+    </section>
     <form id="pair-form" class="panel">
       <h2>Connect to NDMS</h2>
       <label for="code">Pairing code</label>
@@ -53,9 +72,13 @@
     </form>
     <section id="workspace" hidden aria-label="Remote controls">
       <p id="controller-focus" hidden></p>
+      <div id="learn" role="status" hidden><strong></strong><p></p></div>
       <div class="track-bar">
+        <button type="button" id="previous-track" aria-label="Previous track">‹</button>
         <label for="tracks">Track</label>
         <select id="tracks"></select>
+        <button type="button" id="next-track" aria-label="Next track">›</button>
+        <p id="track-info"></p>
         <label class="follow"><input id="follow" type="checkbox"> Follow host</label>
       </div>
       <div class="transport" aria-label="Transport">
@@ -96,6 +119,11 @@
     </section>
     <p id="notice" role="status"></p>
   </main>
+  <p id="toast" role="status" hidden></p>
+  <button type="button" id="count-in" aria-label="Cancel count-in" hidden>
+    <strong></strong>
+    <span>Count-in · recording starts on 1</span>
+  </button>
   <dialog id="macro-fullscreen" aria-labelledby="macro-fullscreen-title">
     <div id="macro-fullscreen-picture">
       <p id="macro-fullscreen-empty" role="status" hidden>Waiting for the device display…</p>

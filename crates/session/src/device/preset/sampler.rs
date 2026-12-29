@@ -27,6 +27,12 @@ pub struct SamplerSource {
 }
 
 impl SamplerSource {
+    /// The name that a project shows for a sample from elsewhere. File names stay out of it.
+    pub fn display_label(name: &str) -> String {
+        let shown = crate::prepared_sample::validate_name(name).is_ok();
+        if shown { name } else { "Sample 1" }.into()
+    }
+
     fn capture(
         session: &ProjectSession,
         track: TrackId,
@@ -119,6 +125,36 @@ impl SamplerPreset {
             state: sampler_program_state(sampler, state, &program)?.into(),
             source: SamplerSource::capture(session, track, sampler)?,
         })
+    }
+
+    /// Read the state of a preset file over the file's named controls. The state wins, as in
+    /// SamplerPresetSource.cs:37-51.
+    pub fn read(
+        named: &PresetPatch,
+        state: &[u8],
+        source: Option<SamplerSource>,
+    ) -> Result<Self, SessionError> {
+        let defaults = ndms_instruments::sampler_parameter_values(&Value::Null)?;
+        if (named.kind, named.builtin_kind) != (DeviceKind::Instrument, 1)
+            || named.values.len() != defaults.len()
+        {
+            return Err(INVALID);
+        }
+        let values: Vec<_> = named
+            .values
+            .iter()
+            .zip(defaults)
+            .map(|(value, default)| value.unwrap_or(default))
+            .collect();
+        let preset = Self {
+            state: ndms_instruments::sampler_preset_state(&values, state)?.into(),
+            source,
+        };
+        preset.patch().ok_or(INVALID)?;
+        if let Some(source) = &preset.source {
+            source.decode()?;
+        }
+        Ok(preset)
     }
 
     pub fn patch(&self) -> Option<PresetPatch> {
