@@ -755,6 +755,13 @@ pub enum Command {
         clips: Vec<(TrackId, f64, ClipSnapshot)>,
         manual_tempo: Option<f64>,
     },
+    /// Copy a dragged group together, preserving sources and replacing only its landing spans.
+    #[serde(skip)]
+    DuplicateClipBlock {
+        clips: Vec<(ClipId, TrackId, f64)>,
+        linked: bool,
+        manual_tempo: Option<f64>,
+    },
     DuplicateClip {
         clip: ClipId,
         track: TrackId,
