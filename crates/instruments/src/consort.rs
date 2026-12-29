@@ -64,6 +64,7 @@ macro_rules! parameters {
             Parameter { id: stringify!($field), default: $default, units: "normalized" }
         ),*];
 
+        #[derive(Clone, Copy)]
         struct Params { $($field: f32,)* }
         impl Params {
             const FIELDS: [fn(&mut Self) -> &mut f32; BASE_COUNT + 6] = [$(|p| &mut p.$field),*];
@@ -812,6 +813,7 @@ pub(crate) struct Consort {
     transport_known: bool,
     playing: bool,
     smoothed: Option<Smoothed>,
+    pitch_preview: Option<f32>,
     reset_expression: [f32; 3],
     circuit_dirty: bool,
     sequence_dirty: bool,
@@ -865,6 +867,7 @@ impl Consort {
             transport_known: false,
             playing: false,
             smoothed: None,
+            pitch_preview: None,
             reset_expression: [p.bend, p.modwheel, p.aftertouch],
             circuit_dirty: false,
             sequence_dirty: false,
@@ -1183,6 +1186,10 @@ fn start_poly(
 }
 
 impl VoiceEngine for Consort {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
             index,
@@ -1343,7 +1350,10 @@ impl VoiceEngine for Consort {
         } else {
             f64::from(exp_map(self.params.lforate, 0.05, 30.0) as f32) / sr
         };
-        let target = Smoothed::targets(&self.params);
+        let target = Smoothed::targets(&Params {
+            bend: self.pitch_preview.unwrap_or(self.params.bend),
+            ..self.params
+        });
         let mut sm = self.smoothed.unwrap_or(target);
         let os = self.circuit.os;
         let poly = self.params.truepoly > 0.5;

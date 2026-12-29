@@ -7,7 +7,12 @@ use ndms_engine::LiveMidiEvent;
 use ndms_instruments::PitchWheel;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
-use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+
+use crate::devices_editor::{
+    Card, Chain,
+    parameters::{instrument_control, record_touch},
+};
 
 const REQUEST: &str = "ndms.volt.pitch-wheel";
 const CENTER: u16 = 8192;
@@ -74,6 +79,28 @@ pub(in crate::devices_editor) enum Pitch {
     Added(f64),
 }
 
+/// The wheel of a card on `bend`, the control at `index`. A held wheel writes that control into
+/// an armed lane, and letting go puts the control back to its middle (PerformWheel.cs:72-87).
+pub(in crate::devices_editor) fn bend(
+    ui: &mut Ui,
+    (card, chain): (Card<'_>, Chain<'_>),
+    route: Option<Route<'_>>,
+    range: f64,
+    (index, shown, stored): (usize, f64, f64),
+    commands: &mut Vec<Command>,
+) {
+    let (response, held) = turn(ui, chain.session, route, range, Pitch::Stored(shown));
+    instrument_control(ui, &response, card, chain, index);
+    record_touch(ui, card, chain, index, held);
+    if matches!(held, Some((_, true))) && stored != 0.5 {
+        commands.push(Command::SetDeviceParameter {
+            device: card.id,
+            index,
+            value: 0.5,
+        });
+    }
+}
+
 pub(in crate::devices_editor) fn show(
     ui: &mut Ui,
     session: &ProjectSession,
@@ -81,6 +108,17 @@ pub(in crate::devices_editor) fn show(
     range: f64,
     pitch: Pitch,
 ) -> egui::Response {
+    turn(ui, session, route, range, pitch).0
+}
+
+/// The wheel with the bend it is held at, and the bend it springs back to when it is let go.
+fn turn(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    route: Option<Route<'_>>,
+    range: f64,
+    pitch: Pitch,
+) -> (egui::Response, Option<(f64, bool)>) {
     let (inline, resting) = match pitch {
         Pitch::Volt { inline } => (inline, CENTER),
         Pitch::Stored(bend) | Pitch::Added(bend) => {
@@ -136,7 +174,7 @@ pub(in crate::devices_editor) fn show(
             pointer || keyboard,
         )
     });
-    if let Some(route) = route
+    let touch = if let Some(route) = route
         && response.enabled()
         && focused
         && held
@@ -157,10 +195,12 @@ pub(in crate::devices_editor) fn show(
             data.insert_temp(key, (stamp, value));
             data.insert_temp(Id::new(REQUEST), request);
         });
+        Some((f64::from(value) / 16_384.0, false))
     } else {
         ui.data_mut(|data| data.remove::<(Stamp, u16)>(key));
         value = resting;
-    }
+        active.map(|_| (0.5, true))
+    };
     let semitones = (f64::from(value) / f64::from(CENTER) - 1.0) * range;
     let readout = if !matches!(pitch, Pitch::Volt { .. }) && semitones.abs() < 0.05 {
         format!("±{range:.0} st")
@@ -174,7 +214,7 @@ pub(in crate::devices_editor) fn show(
     });
     ui.label(crate::theme::secondary("Pitch"));
     ui.label(readout);
-    response
+    (response, touch)
 }
 
 #[derive(Default)]

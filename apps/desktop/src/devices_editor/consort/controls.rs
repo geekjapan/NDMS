@@ -3,8 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
-use crate::devices_editor::parameters::{
-    focus::Scope, instrument_control, record_touch, units::Quantity,
+use crate::devices_editor::{
+    parameters::{focus::Scope, instrument_control, record_touch, units::Quantity},
+    volt::wheel,
 };
 
 pub(super) struct Controls<'a, 'b> {
@@ -352,7 +353,13 @@ impl Controls<'_, '_> {
         );
     }
 
-    pub(super) fn voicing(&mut self, ui: &mut Ui, params: &[Parameter], scope: &[f32]) {
+    pub(super) fn voicing(
+        &mut self,
+        ui: &mut Ui,
+        params: &[Parameter],
+        scope: &[f32],
+        pitch_wheel: Option<wheel::Route<'_>>,
+    ) {
         let Some(
             [
                 tune,
@@ -408,28 +415,20 @@ impl Controls<'_, '_> {
             self.options(ui, oversample);
         });
         ui.horizontal_wrapped(|ui| {
-            use crate::devices_editor::volt::wheel;
-            if self
-                .chain
-                .session
-                .device_id(self.chain.track, self.card.stage, self.card.slot)
-                == Some(self.card.id)
-            {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(64., 0.),
-                    egui::Layout::top_down(egui::Align::Center),
-                    |ui| {
-                        let response = wheel::show(
-                            ui,
-                            self.chain.session,
-                            Some(wheel::Route::Track(self.chain.track, self.card.id)),
-                            1. + (bend.value() * 11.).round(),
-                            wheel::Pitch::Stored(pitch.value()),
-                        );
-                        instrument_control(ui, &response, self.card, self.chain, pitch.index);
-                    },
-                );
-            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(64., 0.),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    wheel::bend(
+                        ui,
+                        (self.card, self.chain),
+                        pitch_wheel,
+                        1. + (bend.value() * 11.).round(),
+                        (pitch.index, pitch.value(), pitch.value()),
+                        self.commands,
+                    );
+                },
+            );
             self.field(ui, pitch, "Bend");
             self.slider(ui, modulation, "Mod");
             self.field(ui, pressure, "Aftertouch");

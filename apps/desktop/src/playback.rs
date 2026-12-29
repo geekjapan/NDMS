@@ -530,6 +530,15 @@ impl DeviceMeters {
         reader.instrument_actions(index)
     }
 
+    pub(crate) fn pitch_wheel(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::PitchWheel> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.pitch_wheel(index)
+    }
+
     pub(crate) fn pendulum(
         &self,
         session: &ProjectSession,

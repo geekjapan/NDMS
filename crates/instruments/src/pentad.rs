@@ -189,6 +189,7 @@ pub(crate) struct Pentad {
     order: u64,
     round_robin: usize,
     global: [f32; 3],
+    pitch_preview: Option<f32>,
     mod_wheel: f32,
     lfo_phase: f64,
     transport: Transport,
@@ -305,6 +306,7 @@ impl Pentad {
             order: 0,
             round_robin: 0,
             global: [0.0; 3],
+            pitch_preview: None,
             mod_wheel: p(ModWheel),
             lfo_phase: 0.0,
             transport: Transport {
@@ -505,9 +507,10 @@ impl Pentad {
         use Param::*;
         let p = |param: Param| self.parameters[param as usize];
         let on = |param| p(param) > 0.5;
+        let bend = self.pitch_preview.unwrap_or(p(Bend));
         let target = [
             (p(Tune) - 0.5) * 2.0
-                + ((p(Bend) - 0.5) * 2.0 + self.global[0]) * (1 + steps(p(BendRange), 11.0)) as f32,
+                + ((bend - 0.5) * 2.0 + self.global[0]) * (1 + steps(p(BendRange), 11.0)) as f32,
             self.mod_wheel,
             (p(Aftertouch) + self.global[1]).min(1.0),
             20.0_f32.log2() + p(Cutoff) * 9.965_784 + self.global[2] * 4.0,
@@ -739,6 +742,10 @@ fn seed_of(value: f32) -> u32 {
 }
 
 impl VoiceEngine for Pentad {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
             index,

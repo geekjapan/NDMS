@@ -217,6 +217,7 @@ pub(crate) struct Monolith {
     voice: Voice,
     envelope_trace: [f32; 4],
     bend: f32,
+    pitch_preview: Option<f32>,
     mod_wheel: f32,
 }
 
@@ -245,6 +246,7 @@ impl Monolith {
             amp: params.amp(sample_rate),
             filter: params.filter(sample_rate),
             bend: params.bend,
+            pitch_preview: None,
             mod_wheel: params.modwheel,
             voice: Voice::default(),
             envelope_trace: IDLE_ENVELOPE_PAIR,
@@ -366,6 +368,10 @@ impl Params {
 }
 
 impl VoiceEngine for Monolith {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
             index,
@@ -444,10 +450,9 @@ impl VoiceEngine for Monolith {
             return;
         }
         let sr = self.sample_rate;
+        let bend = self.pitch_preview.unwrap_or(self.bend);
         let pitch = pitch_ratio((f64::from(p.tune) - 0.5) * 5.0)
-            * pitch_ratio(
-                (f64::from(self.bend) - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0),
-            );
+            * pitch_ratio((f64::from(bend) - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0));
         let wave = [p.o1wave, p.o2wave, p.o3wave].map(|w| steps(w, 5.0));
         let [rm1, rm2, rm3] = [p.o1range, p.o2range, p.o3range]
             .map(|r| [0.0625, 0.25, 0.5, 1.0, 2.0, 4.0][steps(r, 5.0)]);

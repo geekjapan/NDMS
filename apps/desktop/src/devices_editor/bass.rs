@@ -315,7 +315,8 @@ mod tests {
         renderer.process_live_preview(&mut [[0.0; 2]; 128], None);
         let (live, edits) = frame(&session, vec![]);
         assert!(edits.is_empty());
-        text_position(&live, "+1.0 st");
+        // Only the card's own wheel bends Bass (BassSynth.cpp:78-82).
+        text_position(&live, "±2 st");
         text_position(&live, "50%");
         let (_, edits) = frame(&session, click(text_position(&live, "±12")));
         assert!(matches!(

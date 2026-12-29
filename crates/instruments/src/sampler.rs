@@ -317,6 +317,7 @@ pub struct Sampler {
     controls_changed: bool,
     automation_tail: u64,
     bend_offset: f64,
+    pitch_preview: Option<f32>,
     glide: f64,
     envelope: Adsr,
     filter_env: Adsr,
@@ -594,6 +595,7 @@ impl Sampler {
             controls_changed: false,
             automation_tail: 0,
             bend_offset: (f64::from(params.bend) - 0.5) * 2.0 * f64::from(bend_range),
+            pitch_preview: None,
             filter_cutoff: exp_map(params.cutoff, 20.0, 20000.0),
             filter_k: 2.0 - 1.9 * f64::from(params.resonance),
             drive: if params.filterdrive > 0.001 {
@@ -870,6 +872,16 @@ impl Params {
 }
 
 impl VoiceEngine for Sampler {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
+    fn sync_pitch_preview(&mut self, wheel: Option<&crate::PitchWheel>) {
+        let preview = wheel.and_then(crate::PitchWheel::read);
+        self.controls_changed |= self.pitch_preview != preview;
+        self.pitch_preview = preview;
+    }
+
     fn has_damper(&self) -> bool {
         true
     }
@@ -1169,6 +1181,9 @@ impl VoiceEngine for Sampler {
         let Some(audio) = &self.sample else { return };
         let source_ratio = f64::from(audio.sample_rate) / self.sample_rate;
         let controls_changed = std::mem::take(&mut self.controls_changed);
+        let bend_offset = self.pitch_preview.map_or(self.bend_offset, |bend| {
+            (f64::from(bend) - 0.5) * 2.0 * f64::from(self.bend_range)
+        });
         let loop_len = self.loop_region.end - self.loop_region.start;
         let lfo_inc = if self.params.lfosync > 0.5 {
             const DIVISIONS: [f64; 8] = [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
@@ -1236,7 +1251,7 @@ impl VoiceEngine for Sampler {
                     } else {
                         voice.note
                     };
-                    let modulation = self.bend_offset
+                    let modulation = bend_offset
                         + voice.expression.bend()
                         + f64::from(lfo) * lfo_pitch
                         + f64::from(voice.pitch_env.level) * pitch_envelope;
