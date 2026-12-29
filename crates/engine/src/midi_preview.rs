@@ -239,7 +239,7 @@ impl Renderer {
             return false;
         };
         let phase = previous.tempo.sample_phase();
-        if !old.can_continue_arrangement(&next.timeline, &mut next.player, self.position, phase)
+        if !old.reconcile_arrangement(&mut next.timeline, &mut next.player, self.position, phase)
             || !self.continue_routing_from(previous)
         {
             return false;

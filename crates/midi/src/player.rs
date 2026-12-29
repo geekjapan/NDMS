@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Scene requests and follow rules derived from Nota ea4778c2.
 
+mod reconcile;
+pub(crate) use reconcile::EditIndex;
+
 use ndms_transport::TempoMap;
 
 use crate::articulation;
@@ -191,6 +194,9 @@ pub struct MidiPlayer {
     chase: Vec<bool>,
     resized: Vec<bool>,
     scratch: Vec<Scheduled>,
+    held: Vec<reconcile::Held>,
+    changes_at_edit: Vec<(usize, MidiEvent)>,
+    pending_edit: Option<u64>,
     articulation: articulation::State,
     indexed_seam: Option<u64>,
     session_seam: bool,
@@ -235,6 +241,9 @@ impl MidiPlayer {
             chase: vec![false; count],
             resized: vec![false; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
+            held: Vec::with_capacity(MAX_BLOCK_EVENTS),
+            changes_at_edit: Vec::with_capacity(MAX_BLOCK_EVENTS),
+            pending_edit: None,
             articulation,
             indexed_seam: None,
             session_seam: false,
@@ -1304,65 +1313,6 @@ impl MidiPlayer {
     /// Release switches when a track is muted without moving its Session or Arrangement clock.
     pub fn set_articulation_enabled(&mut self, track: usize, enabled: bool) {
         self.articulation.set_enabled(track, enabled);
-    }
-
-    /// Compare the events a seek would restore here, using the two players' reserved
-    /// buffers. Note IDs include loop occurrences and distinguish simultaneous unisons.
-    pub fn same_arrangement_at(
-        &mut self,
-        timeline: &MidiTimeline,
-        next: &mut Self,
-        replacement: &MidiTimeline,
-        frame: u64,
-        phase: f64,
-    ) -> bool {
-        let chase =
-            |timeline: &MidiTimeline, events: &mut Vec<Scheduled>| -> Result<(), MidiError> {
-                let clock =
-                    Clock::anchored(&timeline.tempo, timeline.sample_rate, 0.0, phase, 0.0, None);
-                events.clear();
-                let mut sink = Sink::new(events, MAX_BLOCK_EVENTS, frame..frame.saturating_add(1));
-                for track in &timeline.tracks {
-                    for lane in &track.controllers {
-                        lane.schedule_timeline(track.destination, &clock, true, &mut sink)?;
-                    }
-                    for clip in &track.arrangements {
-                        clip.schedule(
-                            track.destination,
-                            &clock,
-                            Placement::Arrangement,
-                            true,
-                            timeline.seed,
-                            &mut sink,
-                        )?;
-                    }
-                }
-                Ok(())
-            };
-        // A note due on the first sample and one chased from an earlier beat
-        // both appear at offset zero. Only the latter already has a voice.
-        let identity = |timeline: &MidiTimeline, event: MidiEvent| {
-            let onset = match event.kind {
-                crate::MidiEventKind::NoteOn { note_id, .. } => timeline
-                    .arrangement_notes
-                    .get((note_id >> 32) as usize)
-                    .copied()
-                    .flatten()
-                    .map(|index| {
-                        let clip = &timeline.tracks[index.track].arrangements[index.clip];
-                        (index.clip, clip.notes[index.note].start)
-                    }),
-                _ => None,
-            };
-            (event, onset)
-        };
-        chase(timeline, &mut self.scratch).is_ok()
-            && chase(replacement, &mut next.scratch).is_ok()
-            && self
-                .scratch
-                .iter()
-                .map(|e| identity(timeline, e.event))
-                .eq(next.scratch.iter().map(|e| identity(replacement, e.event)))
     }
 
     /// Align a freshly initialized player with a running indexed Arrangement.

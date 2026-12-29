@@ -508,18 +508,27 @@ impl MidiRender {
                 || self.preview_capacity && prepared.input_events <= self.input.capacity())
     }
 
-    pub(crate) fn can_continue_arrangement(
+    pub(crate) fn reconcile_arrangement(
         &mut self,
-        timeline: &MidiTimeline,
+        timeline: &mut MidiTimeline,
         player: &mut MidiPlayer,
         frame: u64,
         phase: f64,
     ) -> bool {
+        // Clearing the last clip must still silence an isolated preview immediately.
+        let clear = !timeline.has_arrangement_notes()
+            && self.timeline.has_arrangement_notes()
+            && !self.live.has_engaged_input();
         self.mode == Schedule::Indexed
             && !self.release_at_seam
-            && self
-                .player
-                .same_arrangement_at(&self.timeline, player, timeline, frame, phase)
+            && !clear
+            && player.reconcile_arrangement(
+                timeline,
+                &mut self.player,
+                &self.timeline,
+                frame,
+                phase,
+            )
     }
 
     pub(crate) fn swap_preview(
@@ -530,7 +539,7 @@ impl MidiRender {
     ) {
         use std::mem::swap;
         let keep_voices =
-            self.can_continue_arrangement(&prepared.timeline, &mut prepared.player, frame, phase);
+            self.reconcile_arrangement(&mut prepared.timeline, &mut prepared.player, frame, phase);
         if !keep_voices && self.preview_releases.is_empty() {
             self.timeline.release_events(|event| {
                 self.preview_releases.push(event);
@@ -546,6 +555,7 @@ impl MidiRender {
         if let Some(routes) = &mut self.routes {
             routes.reset(false);
         }
+        self.player.clear_note_edit();
         self.player.seek_with_phase(frame, phase);
         self.mode = Schedule::Chase;
         self.dispatched_stops = false;
@@ -630,6 +640,7 @@ impl MidiRender {
     pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
         self.release_at_seam = false;
         self.preview_releases.clear();
+        self.player.clear_note_edit();
         self.live.reset(release);
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
@@ -1078,6 +1089,9 @@ impl MidiRender {
     }
 
     pub(crate) fn continue_unchanged_schedule(&mut self, previous: &mut Self) {
+        if !self.player.has_note_edit() {
+            self.timeline.inherit_playback_ids(&mut previous.timeline);
+        }
         if previous.uses_player() {
             self.continue_session_from(previous);
         } else {
@@ -1285,9 +1299,12 @@ impl MidiRender {
                 if event.track != track {
                     break;
                 }
-                overflow |= !push_bounded(&mut self.input, event);
+                overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
             }
         } else {
+            for event in self.player.note_edit_events(track, start) {
+                overflow |= !push_bounded(&mut self.input, event);
+            }
             if self.release_at_seam
                 && let Some(releases) = &self.loop_releases
             {
@@ -1296,7 +1313,7 @@ impl MidiRender {
                     .iter()
                     .take_while(|event| event.track == track)
                 {
-                    overflow |= !push_bounded(&mut self.input, event);
+                    overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
                 }
             }
             let articulation_enabled = self.articulation_enabled[track];
@@ -1315,7 +1332,7 @@ impl MidiRender {
                     {
                         return;
                     }
-                    overflow |= !push_bounded(&mut self.input, event);
+                    overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
                 },
             );
         }

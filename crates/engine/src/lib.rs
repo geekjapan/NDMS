@@ -1205,6 +1205,9 @@ impl Renderer {
         }
         if let Some(midi) = &mut self.midi {
             midi.live.finish_block(output.len());
+            if !preview && !output.is_empty() {
+                midi.player.clear_note_edit();
+            }
         }
         if self.faulted() {
             output.fill([0.0; 2]);

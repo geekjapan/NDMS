@@ -205,6 +205,7 @@ pub(crate) fn parse(
         has_articulations: false,
         arrangement_tracks: Vec::new(),
         arrangement_notes: vec![None; id as usize + 1],
+        edit: Default::default(),
         duration: 0,
         scenes,
         quant,
