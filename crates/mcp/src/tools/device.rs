@@ -19,6 +19,8 @@ use super::{index, items, rack::Target, session_error, track_at, twin};
 mod actions;
 mod eq3;
 mod eq8;
+mod hosted;
+pub use hosted::{PluginParameterHost, PluginParameterRequest, PreparedPluginParameters};
 mod raw;
 mod sampler;
 mod text;
@@ -639,9 +641,9 @@ fn rack_queries(
         for (index, chain) in rack.chains.iter().enumerate() {
             if chain.instrument.kind == -1
                 && let Ok(id) = chain.instrument.plugin_id.parse()
-                && let Some(name) = catalog.name(id, true)
+                && let Some(entry) = catalog.entry_for(id, true)
             {
-                result["chains"][index]["instrumentName"] = json!(name);
+                result["chains"][index]["instrumentName"] = json!(entry.name());
             }
         }
     }

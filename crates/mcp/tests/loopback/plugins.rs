@@ -513,3 +513,136 @@ fn f2237_rack_names_use_only_the_shared_instrument_catalog() {
         });
     }
 }
+
+#[derive(Default)]
+struct Gain {
+    values: [f32; 2],
+    writes: Vec<u32>,
+}
+
+impl ndms_mcp::PluginParameterHost for Gain {
+    fn parameters(&self) -> impl Iterator<Item = (u32, &str, f32, f32)> {
+        [(19, "Level", 0., 1.), (8, "Mix", 0., 1.)].into_iter()
+    }
+    fn set(&mut self, id: u32, value: f32) -> Result<(), HostRequestError> {
+        self.writes.push(id);
+        if id == 8 && value == 1.0 {
+            return Err(HostRequestError::Failed);
+        }
+        self.values[usize::from(id == 8)] = value;
+        Ok(())
+    }
+    fn read(&mut self, id: u32) -> Result<(f32, String), HostRequestError> {
+        let value = self.values[usize::from(id == 8)];
+        Ok((value, format!("{}%", value * 100.0)))
+    }
+    fn save(&mut self) -> Result<Vec<u8>, HostRequestError> {
+        Ok(self.values.into_iter().flat_map(f32::to_le_bytes).collect())
+    }
+}
+
+#[test]
+fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and_revocation() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[1, 2].map(|index| Command::InsertHostedPlugin {
+                track,
+                index,
+                plugin_id: EFFECT,
+            }),
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let mut approved = catalog(1);
+    approved[0].share_parameters(device);
+    server.set_plugin_catalog(session.stamp().generation, Some(approved), permissions());
+    let before = session.document().manifest().clone();
+    let addr = json!({"track":track,"chain":"audio","index":1});
+    let client = Client(server.local_addr());
+    let mut writes = vec![];
+    let mut revoke = false;
+    thread::scope(|scope| {
+        let caller=scope.spawn(||{
+            let denied=client.tool("get_device_state",json!({"device":{"index":2,"track":track,"chain":"audio"},"raw":true}),None);
+            assert_eq!(denied["result"]["isError"],true);
+            let page=result(&client.tool("describe_device",json!({"device":addr,"offset":1,"limit":1,"group":"OTHER"}),None));
+            assert_eq!(page["parameterCount"],2);
+            assert_eq!(page["parameters"].as_array().unwrap().len(),1);
+            assert_eq!(page["parameters"][0]["id"],"vst2-p8");
+            assert_eq!(page["parameters"][0]["details"]["display"],"0%");
+            let empty=result(&client.tool("describe_device",json!({"device":addr,"group":"missing"}),None));
+            assert_eq!(empty["parameters"],json!([]));
+            for raw in [
+                json!([{"id":"vst2-p19","value":0.25},{"index":2,"value":0.5}]),
+                json!([{"index":0,"value":0.5},{"index":1,"value":1.0}]),
+            ] {
+                assert_eq!(client.tool("set_device_params",json!({"device":addr,"raw":raw}),None)["result"]["isError"],true);
+            }
+            let good=result(&client.tool("set_device_params",json!({"device":addr,"raw":[{"id":"vst2-p8","value":0.25},{"index":0,"value":0.75}]}),None));
+            assert_eq!(good["parameters"][0]["value"],0.75);
+            assert_eq!(good["parameters"][1]["value"],0.25);
+            for _ in 0..2 {
+                assert_eq!(client.tool("set_device_params",json!({"device":addr,"raw":[{"index":0,"value":0.1}]}),None)["result"]["isError"],true);
+            }
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !caller.is_finished() && Instant::now() < deadline {
+            let mut held = None;
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::PluginParameters(action) = request.action() else {
+                        unreachable!()
+                    };
+                    assert_eq!(action.device, device);
+                    let mut host = Gain::default();
+                    let response = action.prepare(&mut host);
+                    writes.push(host.writes);
+                    if revoke {
+                        held = Some((request, response));
+                    } else {
+                        revoke = action.changes_project() && response.is_ok();
+                        request.finish_plugin_parameters(session, response);
+                    }
+                },
+            );
+            if let Some((request, result)) = held {
+                server.set_plugin_catalog(
+                    session.stamp().generation,
+                    None,
+                    PluginPermissions::default(),
+                );
+                request.finish_plugin_parameters(&mut session, result);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        caller.join().unwrap();
+    });
+    assert_eq!(
+        writes,
+        [vec![], vec![], vec![], vec![19, 8], vec![8, 19], vec![19]]
+    );
+    let after = session.document().manifest().clone();
+    let bytes = ndms_session::read_hosted_plugin_state(
+        session.document(),
+        EFFECT,
+        after["tracks"][0]["devices"][1]["state"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bytes.as_bytes(),
+        [0.75f32.to_le_bytes(), 0.25f32.to_le_bytes()].concat()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}

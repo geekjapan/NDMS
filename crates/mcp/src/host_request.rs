@@ -352,6 +352,7 @@ pub enum HostAction {
     MosaicPack(crate::MosaicPackAction),
     ScriptDraft(crate::ScriptDraft),
     PluginEditor(crate::PluginEditorAction),
+    PluginParameters(Box<crate::PluginParameterRequest>),
     Controller(crate::ControllerAction),
 }
 

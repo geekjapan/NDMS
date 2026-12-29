@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool names and wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Mutex,
+};
 
 use ndms_session::{
     Command, DeviceId, DeviceKind, PluginId, ProjectSession, TrackId, read_hosted_plugin_state,
@@ -20,6 +23,7 @@ pub struct ApprovedPlugin {
     instrument: bool,
     vendor: Option<String>,
     category: Option<String>,
+    parameter_devices: BTreeSet<DeviceId>,
     approval_revision: u64,
 }
 
@@ -45,6 +49,7 @@ impl ApprovedPlugin {
             instrument,
             vendor: None,
             category: None,
+            parameter_devices: BTreeSet::new(),
             approval_revision,
         })
     }
@@ -58,6 +63,19 @@ impl ApprovedPlugin {
         self.vendor = vendor.and_then(field);
         self.category = category.and_then(field);
         self
+    }
+
+    /// Publish only instances whose exact processing approval the owner verified.
+    pub fn share_parameters(&mut self, device: DeviceId) {
+        self.parameter_devices.insert(device);
+    }
+
+    pub(crate) fn shares_parameters(&self, device: DeviceId) -> bool {
+        self.parameter_devices.contains(&device)
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn id(&self) -> PluginId {
@@ -209,6 +227,18 @@ impl PluginPublication {
     pub(crate) fn enabled(&self, name: &str) -> bool {
         match name {
             "list_plugins" | "find_plugin" => true,
+            "describe_device"
+            | "get_device_state"
+            | "set_device_params"
+            | "add_macro_mapping"
+            | "add_effect_rack_mapping" => {
+                (matches!(name, "describe_device" | "get_device_state")
+                    || self.permissions.edit_project)
+                    && self
+                        .plugins
+                        .iter()
+                        .any(|entry| !entry.parameter_devices.is_empty())
+            }
             "add_plugin_instrument" | "set_track_instrument_plugin" => {
                 self.permissions.edit_project && self.plugins.iter().any(|entry| entry.instrument)
             }
@@ -238,16 +268,15 @@ impl PluginPublication {
         session: &'a ProjectSession,
     ) -> Result<(DeviceId, PluginId, &'a Value), String> {
         let (device, plugin, node) = address.resolve(session).ok_or("Unknown hosted device")?;
-        self.name(plugin, address.audio_index.is_none())
+        self.entry_for(plugin, address.audio_index.is_none())
             .map(|_| (device, plugin, node))
             .ok_or_else(|| "The hosted device has no published approval".into())
     }
 
-    pub(crate) fn name(&self, plugin: PluginId, instrument: bool) -> Option<&str> {
+    pub(crate) fn entry_for(&self, plugin: PluginId, instrument: bool) -> Option<&ApprovedPlugin> {
         self.plugins
             .iter()
             .find(|item| item.id == plugin && item.instrument == instrument)
-            .map(|item| item.name.as_str())
     }
 
     pub(crate) fn listing(&self) -> Value {
