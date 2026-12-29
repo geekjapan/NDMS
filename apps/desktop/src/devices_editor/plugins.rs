@@ -515,11 +515,11 @@ impl PluginInspector {
         lang: crate::settings::Language,
         roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
         log_dir: Option<std::path::PathBuf>,
-    ) {
+    ) -> Option<crate::settings::plugin_scan::Roots> {
         if let Some(track) = session.track_id(0) {
             self.binaries.review(ui, track, None, true);
         }
-        self.binaries.show_inventory(ui, lang, roots, log_dir);
+        self.binaries.show_inventory(ui, lang, roots, log_dir)
     }
 
     pub(super) fn cancel_plugin_inventory(&mut self) {

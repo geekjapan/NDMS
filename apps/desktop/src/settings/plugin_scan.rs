@@ -36,7 +36,7 @@ pub(crate) struct Paths {
     au: Option<Vec<PathBuf>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Roots([Vec<PathBuf>; FORMAT_COUNT]);
 
 pub(crate) struct ResolvedRoots([(Vec<PathBuf>, bool); FORMAT_COUNT]);
@@ -292,6 +292,28 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub(super) fn search(&mut self, roots: Roots, lang: Language) {
+        self.scan = None;
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = Arc::clone(&cancelled);
+        self.error = None;
+        self.results = None;
+        match std::thread::Builder::new()
+            .name("ndms-plugin-discovery".into())
+            .spawn(move || {
+                let _ = sender.send(discover(roots, &cancellation));
+            }) {
+            Ok(_) => {
+                self.scan = Some(Discovery {
+                    results: receiver,
+                    cancelled,
+                });
+            }
+            Err(_) => self.error = Some(lang.text("The folder scan stopped.").into()),
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -395,26 +417,8 @@ impl Editor {
             )
             .clicked()
         {
-            let roots = paths.roots(state_root);
-            let (sender, receiver) = mpsc::channel();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let cancellation = Arc::clone(&cancelled);
-            self.error = None;
-            self.results = None;
-            match std::thread::Builder::new()
-                .name("ndms-plugin-discovery".into())
-                .spawn(move || {
-                    let _ = sender.send(discover(roots, &cancellation));
-                }) {
-                Ok(_) => {
-                    self.scan = Some(Discovery {
-                        results: receiver,
-                        cancelled,
-                    });
-                    ui.ctx().request_repaint_after(Duration::from_millis(50));
-                }
-                Err(_) => self.error = Some(tr("The folder scan stopped.").into()),
-            }
+            self.search(paths.roots(state_root), lang);
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         if let Some(scan) = &self.scan {
             ui.horizontal(|ui| {

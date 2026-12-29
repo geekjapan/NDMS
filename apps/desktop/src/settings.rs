@@ -1013,7 +1013,9 @@ impl Language {
             "Approved rescans use the saved scan folders." => {
                 "承認済みプラグインの再スキャンには保存済みの検索フォルダーを使います。"
             }
-            "Rescan approved plug-ins" => "承認済みプラグインを再スキャン",
+            "Search saved folders and rescan approved plug-ins" => {
+                "保存済みフォルダーを検索して承認済みプラグインを再スキャン"
+            }
             "Cancel approved scan" => "承認済みプラグインのスキャンをキャンセル",
             "Approved binaries checked" => "確認済みの承認済みバイナリー",
             "The approved plug-in scan was cancelled." => {
@@ -2909,13 +2911,15 @@ impl Settings {
                                         editor.select_discovered_plugin(session, format, path);
                                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                                     }
-                                    editor.review_discovered_plugins(
+                                    if let Some(roots) = editor.review_discovered_plugins(
                                         ui,
                                         session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
-                                    );
+                                    ) {
+                                        self.plugin_scan_editor.search(roots, lang);
+                                    }
                                 }
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);

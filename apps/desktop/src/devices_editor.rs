@@ -654,7 +654,7 @@ impl DeviceEditor {
         lang: crate::settings::Language,
         roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
         log_dir: Option<std::path::PathBuf>,
-    ) {
+    ) -> Option<crate::settings::plugin_scan::Roots> {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -662,8 +662,11 @@ impl DeviceEditor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        self.plugins
+        return self
+            .plugins
             .review_discovered_plugins(ui, session, lang, roots, log_dir);
+        #[allow(unreachable_code)]
+        None
     }
 
     pub(crate) fn cancel_plugin_inventory(&mut self) {

@@ -239,18 +239,23 @@ impl BinaryInspector {
         lang: Language,
         roots: impl FnOnce() -> Roots,
         log_dir: Option<PathBuf>,
-    ) {
+    ) -> Option<Roots> {
+        let mut search = None;
         let tr = |text| lang.text(text);
         let start = ui.add_enabled(
             self.can_choose() && self.candidate.is_none() && !self.approved.is_empty(),
-            egui::Button::new(tr("Rescan approved plug-ins")),
+            egui::Button::new(tr("Search saved folders and rescan approved plug-ins")),
         );
         ui.weak(tr("Approved rescans use the saved scan folders."));
         if start.clicked() {
             let jobs = self.inventory_jobs();
             self.inventory_report = None;
-            match Scan::start(jobs, roots(), log_dir) {
-                Ok(scan) => self.inventory = Some(scan),
+            let roots = roots();
+            match Scan::start(jobs, roots.clone(), log_dir) {
+                Ok(scan) => {
+                    self.inventory = Some(scan);
+                    search = Some(roots);
+                }
                 Err(_) => {
                     self.inventory_report = Some((
                         Counts::default(),
@@ -300,6 +305,7 @@ impl BinaryInspector {
                 ui.weak(tr("The scan log could not be saved."));
             }
         }
+        search
     }
 
     pub(super) fn cancel_inventory(&mut self) {
@@ -1055,6 +1061,116 @@ mod tests {
         check_approval(BinaryFormat::Vst2, PluginId::Vst2(23));
         #[cfg(target_os = "macos")]
         check_approval(BinaryFormat::Au, "au:aumu:NDN1:Ndms".parse().unwrap());
+    }
+
+    #[test]
+    fn f1676_refresh_finds_new_candidates_and_expires_only_reviewed_binaries() {
+        use crate::{devices_editor::DeviceEditor, settings::Settings};
+        use egui::accesskit::{Action, ActionRequest, TreeUpdate};
+        use std::time::{Duration, Instant};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch
+            .path()
+            .join(if cfg!(windows) { "Old.dll" } else { "Old.so" });
+        std::fs::write(&path, b"old synthetic identity").unwrap();
+        let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(scratch.path().join("New.vst3")).unwrap();
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        let session = ProjectSession::new(crate::project_template::new());
+        let generation = session.stamp().generation;
+        let mut editor = DeviceEditor::default();
+        let plugin = PluginId::Vst2(33);
+        let inspector = &mut editor.plugins.binaries;
+        inspector.generation = Some(generation);
+        inspector.approved.insert(
+            plugin,
+            (
+                PluginDescriptor {
+                    id: plugin,
+                    name: "Old".into(),
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                    instrument: false,
+                },
+                binary,
+            ),
+        );
+
+        let mut settings = Settings::default();
+        settings.current = serde_json::from_value(serde_json::json!({
+            "plugin_scan_paths": {"vst3": [scratch.path()], "vst2": [], "au": []}
+        }))
+        .unwrap();
+        settings.open();
+        let mut frame = |editor: &mut DeviceEditor, event: Option<egui::Event>| {
+            editor.poll_plugin(&ctx, Some(&session));
+            let catalog = editor.browser_plugin_catalog(generation);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400., 1300.),
+                    )),
+                    events: event.into_iter().collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    settings.show(
+                        ctx,
+                        true,
+                        &catalog,
+                        &[],
+                        Some((editor, &session)),
+                        |_, _, _| {},
+                    )
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let button = |tree: &TreeUpdate, label: &str| {
+            tree.nodes.iter().find_map(|(id, node)| {
+                (node.label() == Some(label) && node.supports_action(Action::Click)).then_some(*id)
+            })
+        };
+        frame(&mut editor, None);
+        for label in [
+            "Plug-ins",
+            "Search saved folders and rescan approved plug-ins",
+        ] {
+            let tree = frame(&mut editor, None);
+            let target = button(&tree, label).unwrap_or_else(|| panic!("Missing {label}"));
+            frame(
+                &mut editor,
+                Some(egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                })),
+            );
+        }
+        let start = Instant::now();
+        loop {
+            let tree = frame(&mut editor, None);
+            if button(&tree, "Review binary · New.vst3").is_some()
+                && editor.browser_plugin_catalog(generation).is_empty()
+            {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(editor.take_binary_selection_request().is_none());
+        assert!(!session.is_dirty());
     }
 
     #[test]
