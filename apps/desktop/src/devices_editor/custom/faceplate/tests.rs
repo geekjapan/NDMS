@@ -581,3 +581,134 @@ fn custom_faceplate_segments_fit_their_height_in_the_desktop_theme() {
         assert!(edge.0 <= edge.1 + 1.0, "{name} clipped at {edge:?}");
     }
 }
+
+#[test]
+fn f2372_knob_context_menu_reveals_its_automation_and_records_a_drag() {
+    use crate::{Action, Desktop, Workspace, control_automation};
+    use ndms_session::AutomationTarget;
+
+    let mut card = Card::new(json!([{"type":"knob","param":"mix","x":8,"y":8}]));
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(
+        card.session.document().clone(),
+        &card.ctx,
+        false,
+    ));
+    let session = &app.workspace.as_ref().unwrap().session;
+    card.target = device(session);
+    let mut editor = DeviceEditor::default();
+    let mut frame = |app: &mut Desktop, events| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let (output, commands) = frame_with_events_at_height(
+            &card.ctx,
+            &mut editor,
+            session,
+            card.target.track,
+            events,
+            1200.,
+        );
+        app.record_parameter_drags(&card.ctx);
+        if !commands.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, commands), &card.ctx);
+        }
+        output
+    };
+    let label = text_position(&frame(&mut app, vec![]).shapes, "Custom Audio Effect");
+    frame(
+        &mut app,
+        vec![
+            Event::PointerMoved(label),
+            button(label, true),
+            button(label, false),
+        ],
+    );
+    let output = frame(&mut app, vec![]);
+    let bounds = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| node.label() == Some("Reset mix"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let knob = pos2(
+        (bounds.x0 + bounds.x1) as f32 / 2.,
+        (bounds.y0 + bounds.y1) as f32 / 2.,
+    );
+    let secondary = |pressed| Event::PointerButton {
+        pos: knob,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(
+        &mut app,
+        vec![Event::PointerMoved(knob), secondary(true), secondary(false)],
+    );
+    let show = text_position(&frame(&mut app, vec![]).shapes, "Show automation");
+    frame(
+        &mut app,
+        vec![
+            Event::PointerMoved(show),
+            button(show, true),
+            button(show, false),
+        ],
+    );
+    let (stamp, request) = control_automation::take(&card.ctx).unwrap();
+    let control_automation::Request::Show(track, target) = request else {
+        panic!("Show automation")
+    };
+    assert_eq!(track, Some(card.target.track));
+    assert_eq!(
+        target,
+        AutomationTarget::Device {
+            device: card.target.id,
+            param: 2
+        }
+    );
+    let workspace = app.workspace.as_mut().unwrap();
+    assert_eq!(stamp, workspace.session.stamp());
+    assert!(workspace.arrangement.reveal_automation_control(
+        &workspace.session,
+        &workspace.song,
+        track,
+        target
+    ));
+
+    app.dispatch(Action::ToggleTempoRecording, &card.ctx);
+    app.playback.playing = true;
+    app.playback.beat = 1.;
+    frame(
+        &mut app,
+        vec![Event::PointerMoved(knob), button(knob, true)],
+    );
+    frame(&mut app, vec![Event::PointerMoved(knob + vec2(30., 0.))]);
+    app.playback.beat = 2.;
+    let end = knob + vec2(75., 0.);
+    frame(&mut app, vec![Event::PointerMoved(end), button(end, false)]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let lane = &session.document().manifest()["tracks"][0]["automation"][0];
+    assert_eq!(lane["paramIndex"], 2);
+    let points = lane["points"].as_array().unwrap();
+    assert!(
+        points
+            .iter()
+            .any(|p| p["beat"] == 1. && (p["value"].as_f64().unwrap() - 0.45).abs() < 1e-6),
+        "{points:?}"
+    );
+    assert_eq!(points.last().unwrap()["value"], 0.75);
+    app.dispatch(Action::Undo, &card.ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        card.session.document().manifest()
+    );
+}

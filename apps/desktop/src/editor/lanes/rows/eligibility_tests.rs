@@ -417,3 +417,54 @@ fn automation_picker_moves_marked_parameters_first_and_keeps_target_identity() {
         AutomationTarget::Device { device, param: 16 }
     );
 }
+
+#[test]
+fn f2372_custom_picker_follows_named_instrument_and_numeric_effects_without_running_code() {
+    let mut session = session(
+        json!({"type":1,"instrument":{"kind":20},"midiEffects":[{"kind":7}],"devices":[{"builtinKind":28}]}),
+    );
+    let track = session.track_id(0).unwrap();
+    for (stage, source, key) in [
+        (
+            DeviceKind::Instrument,
+            "export default device({kind:'instrument', params:{amount:percent(25)},voice:{process(){return [amount,0];}}});",
+            Address(2, -1, 0),
+        ),
+        (
+            DeviceKind::Midi,
+            "export default device({kind:'midi',params:{amount:percent(25)},onNote(n){send(n);}});",
+            Address(4, 0, 0),
+        ),
+        (
+            DeviceKind::Audio,
+            "export default device({params:{amount:percent(25)},process(l,r){return [amount*l,r];}});",
+            Address(2, 0, 0),
+        ),
+    ] {
+        let device = session.device_id(track, stage, 0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetCustomDeviceSource {
+                    device,
+                    source: source.into(),
+                }],
+            )
+            .unwrap();
+        let target = AutomationTarget::Device { device, param: 0 };
+        add_point(&mut session, target, 0.75);
+        let song = song(&session);
+        let owner = Owner::new(&session, song.tracks.first());
+        let mut lanes = ArrangementLanes::default();
+        assert!(
+            lanes.follow(&session, song.tracks.first(), target),
+            "{stage:?}"
+        );
+        let mut row = Row::default();
+        let control = row.resolve(&owner, key).unwrap();
+        assert_eq!(control.name, "amount");
+        assert_eq!(control.lane.range, [0., 1.]);
+        assert_eq!(control.lane.current, 0.25);
+        assert_eq!(owner.points(key).unwrap()[0]["value"], 0.75);
+    }
+}
