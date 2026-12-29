@@ -139,9 +139,7 @@ fn instrument_and_nested_drum_racks_reach_the_engine_from_native_states() {
     assert_eq!(first, tap(&doc, 0, 512, 127));
 }
 
-#[test]
-fn drum_sampler_releases_a_lifted_key_when_a_lane_ends_one_shot_playback() {
-    let folder = tempfile::tempdir().unwrap();
+fn sampler_drum(frames: i64) -> RackState {
     let mut drum = RackState::empty(RackKind::Drum);
     drum.chains.push(Chain {
         trigger: 60,
@@ -153,13 +151,19 @@ fn drum_sampler_releases_a_lifted_key_when_a_lane_ends_one_shot_playback() {
             root: 60,
             loop_enabled: false,
             channels: 1,
-            frames: 4096,
+            frames,
             sample_rate: RATE.into(),
-            samples: (0..4096).map(|i| (i % 53 - 26) as f32 / 64.).collect(),
+            samples: (0..frames).map(|i| (i % 53 - 26) as f32 / 64.).collect(),
         }),
         ..Chain::default()
     });
-    let state = drum.encode().unwrap();
+    drum
+}
+
+#[test]
+fn drum_sampler_releases_a_lifted_key_when_a_lane_ends_one_shot_playback() {
+    let folder = tempfile::tempdir().unwrap();
+    let state = sampler_drum(4096).encode().unwrap();
     let mut track = instrument(4, "drum.bin", json!([note(60, 127, 0, 256)]));
     let make = |track: &Value| project(folder.path(), json!([track]), &[("drum.bin", &state)]);
     let plain = tap(&make(&track), 0, 8192, 128);
@@ -176,6 +180,52 @@ fn drum_sampler_releases_a_lifted_key_when_a_lane_ends_one_shot_playback() {
         assert!(pcm[512..640].iter().any(|frame| frame[0].abs() > 0.01));
         assert!(pcm[1024..].iter().all(|frame| *frame == [0.; 2]), "{id}");
         assert_eq!(pcm, tap(&doc, 0, 8192, 73));
+    }
+}
+
+#[test]
+fn drum_exports_cover_unsliced_one_shots_at_the_played_pitch() {
+    let folder = tempfile::tempdir().unwrap();
+    for (explicit, tune, transpose, frames) in [
+        (false, 0, None, 16384),
+        (true, -12, None, 32768),
+        (false, 0, Some(0.0), 65536),
+    ] {
+        let mut drum = sampler_drum(16384);
+        let mut track = instrument(4, "drum.bin", json!([note(60, 127, 0, 256)]));
+        if explicit {
+            let program = ndms_instruments::SamplerProgram::default().rack_pad(0..16384);
+            let state =
+                ndms_instruments::sampler_program_state(&json!({}), None, &program).unwrap();
+            drum.chains[0].instrument.payload = Payload::Bytes(
+                ndms_instruments::sampler_control_state(&json!({}), &state, 17, 0.5).unwrap(),
+            );
+        }
+        drum.chains[0].tune = tune;
+        if let Some(value) = transpose {
+            track["automation"] = json!([{
+                "target":3, "chain":0, "slot":-1, "deviceIndex":-1, "pluginParamId":"transpose",
+                "points":[{"beat":0,"value":value}]
+            }]);
+        }
+        let doc = project(
+            folder.path(),
+            json!([track]),
+            &[("drum.bin", &drum.encode().unwrap())],
+        );
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let end = renderer.duration_frames() as usize;
+        assert!(
+            (frames..=frames * 2).contains(&end),
+            "{end} for {frames} frames"
+        );
+        let audio = renderer.render(end, 97).unwrap();
+        assert!(
+            audio.frames[frames - 32..frames]
+                .iter()
+                .any(|x| x[0].abs() > 0.01)
+        );
+        assert_eq!(audio.frames.last(), Some(&[0.; 2]));
     }
 }
 
