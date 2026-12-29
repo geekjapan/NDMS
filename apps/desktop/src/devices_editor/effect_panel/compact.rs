@@ -6,7 +6,8 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, beat_repeat, compressor, crush, delay, orbit, reverb, utility, valve,
+    vintage,
 };
 use crate::devices_editor::{Card, is_plugin, kind, parameters::cv_control};
 use crate::{control_automation, mixer};
@@ -24,6 +25,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         8 => vintage::small,
         9 => orbit::small,
         11 => beat_repeat::small,
+        12 => crush::small,
         _ => return None,
     })
 }
@@ -43,6 +45,26 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
         .filter(|value| value.is_finite())
         .unwrap_or(f64::from(info[index].default));
     Some((index, value.round_ties_even() == 1.0))
+}
+
+impl Panel<'_> {
+    pub(super) fn sections(
+        &mut self,
+        ui: &mut Ui,
+        center: impl FnOnce(&mut Ui, &mut Self),
+        right: impl FnOnce(&mut Ui, &mut Self),
+    ) {
+        if ui.available_width() >= 560.0 {
+            ui.columns(2, |columns| {
+                center(&mut columns[0], self);
+                right(&mut columns[1], self);
+            });
+        } else {
+            center(ui, self);
+            ui.separator();
+            right(ui, self);
+        }
+    }
 }
 
 pub(super) struct Controls {
@@ -189,6 +211,15 @@ impl Controls {
             })
             .inner
         })
+    }
+
+    pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+        let mut value = panel.value(index) >= 0.5;
+        let response = ui.checkbox(&mut value, label);
+        self.automation(ui, panel, index, &response, None);
+        if response.changed() {
+            panel.set(index, f64::from(value));
+        }
     }
 
     pub(super) fn segments(

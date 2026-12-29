@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 
 use eframe::egui::{self, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 
-use super::{Panel, fraction, frequency, physical::Dial, tabs};
+use super::{Panel, compact::Controls, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::parameters::graph_entry::option_clicked;
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
 
@@ -18,38 +18,110 @@ const DRIVE: usize = 10;
 const HEADER: usize = 32;
 const BANDS: usize = 40;
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let mut mode = (panel.value(MODE) * 2.0).round().clamp(0.0, 2.0) as usize;
-    ui.horizontal_wrapped(|ui| {
-        for (i, label) in ["Digital", "Analog", "Fold"].into_iter().enumerate() {
-            if ui.selectable_value(&mut mode, i, label).changed() {
-                panel.set(MODE, i as f64 / 2.0);
-            }
-        }
-    });
-    let settings = Settings {
-        bits: 1.0 + 23.0 * normalized(panel, BITS),
-        rate: reduced_rate(panel.rate, normalized(panel, RATE)),
-        drive: normalized(panel, DRIVE),
-        mode,
-    };
-    let tab = tabs(ui, &["Quantiser", "Spectrum", "Transfer"]);
-    match tab {
-        1 => spectrum(ui, panel, settings),
-        2 => transfer(ui, panel, settings),
-        _ => quantiser(ui, panel, settings),
-    }
+const MODES: [&str; 3] = ["Digital", "Analog", "Fold"];
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    quantiser(ui, panel, Settings::read(panel));
+    controls.segments(ui, panel, MODE, "Mode", &MODES);
     panel.dials(
         ui,
         &[
-            Dial::new(BITS, "Bits").highlight(tab == 0),
-            Dial::new(RATE, "Rate").highlight(tab != 2),
-            Dial::new(FILTER, "Post filter").highlight(tab == 1),
-            Dial::new(DRIVE, "Drive").highlight(tab == 2),
+            Dial::new(BITS, "Bits"),
+            Dial::new(RATE, "Rate"),
+            Dial::new(DRIVE, "Drive"),
             Dial::new(7, "Dry/Wet"),
-            Dial::new(9, "Output"),
         ],
     );
+}
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let tab = tabs(ui, &["Quantiser", "Spectrum", "Transfer"]);
+    let controls = Controls::new(panel);
+    panel.sections(
+        ui,
+        |ui, panel| {
+            let settings = Settings::read(panel);
+            match tab {
+                1 => spectrum(ui, panel, settings),
+                2 => {
+                    transfer(ui, panel, settings);
+                    controls.segments(ui, panel, MODE, "Mode", &MODES);
+                    panel.dials(ui, &[Dial::new(DRIVE, "Drive")]);
+                }
+                _ => {
+                    quantiser(ui, panel, settings);
+                    controls.toggle(ui, panel, 8, "Anti-alias");
+                    panel.dials(ui, &[Dial::new(BITS, "Bits"), Dial::new(RATE, "Rate")]);
+                }
+            }
+        },
+        |ui, panel| {
+            if tab == 0 {
+                ui.strong("Grit");
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(3, "Dither"),
+                        Dial::new(4, "Jitter"),
+                        Dial::new(5, "Noise"),
+                    ],
+                );
+                let nyquist = reduced_rate(panel.rate, panel.value(RATE)) / 2.;
+                ui.label(if post_filter(panel.value(FILTER)) < nyquist {
+                    "Filter cuts the images".to_owned()
+                } else {
+                    format!("Nyquist {nyquist:.0} Hz · filter above")
+                });
+            } else {
+                output(ui, panel, &controls);
+            }
+            panel.dials(
+                ui,
+                &[
+                    Dial::new(FILTER, "Post filter").highlight(tab == 1),
+                    Dial::new(7, "Dry/Wet"),
+                    Dial::new(9, "Output"),
+                ],
+            );
+        },
+    );
+}
+
+fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    ui.horizontal_wrapped(|ui| {
+        controls.toggle(ui, panel, 11, "Auto gain");
+        controls.toggle(ui, panel, 12, "DC filter");
+    });
+    let Some(header) = panel.scope.get(..HEADER) else {
+        ui.label("No live signal");
+        return;
+    };
+    let level = |db: f32| {
+        if db <= -119. {
+            "—".to_owned()
+        } else {
+            format!("{db:+.1} dB")
+        }
+    };
+    ui.label(format!(
+        "In {} · Out {}",
+        level(header[0]),
+        level(header[1])
+    ));
+    if header[3] > -119. {
+        ui.label(format!("Crest {:.1} dB", header[4]));
+    }
+    if panel.value(11) >= 0.5 {
+        ui.label(format!("Auto gain {:+.1} dB", header[13]));
+    }
+    if let Some((header, _)) = spectrum_scope(panel.scope) {
+        ui.label(format!(
+            "Images above {:.0} Hz {} · THD+N {:.1}%",
+            header[20],
+            level(header[12]),
+            header[11] * 100.
+        ));
+    }
 }
 
 struct Settings {
@@ -60,6 +132,15 @@ struct Settings {
 }
 
 impl Settings {
+    fn read(panel: &Panel<'_>) -> Self {
+        Self {
+            bits: 1.0 + 23.0 * panel.value(BITS),
+            rate: reduced_rate(panel.rate, panel.value(RATE)),
+            drive: panel.value(DRIVE),
+            mode: (panel.value(MODE) * 2.0).round() as usize,
+        }
+    }
+
     fn drive_db(&self) -> f32 {
         (self.drive as f32).mul_add(36.0, -12.0)
     }
@@ -367,6 +448,69 @@ mod tests {
             vec![Event::PointerMoved(at), button(at, true), button(at, false)],
         )
         .1
+    }
+
+    #[test]
+    fn small_card_edits_mode_and_large_tabs_select_grit_or_output() {
+        use crate::devices_editor::effect_panel::tests::check_sound_edit;
+        let ctx = editor::test_context();
+        let mut song = session(12);
+        let press = |song: &ProjectSession, label| {
+            let out = frame(&ctx, song, vec![]).0;
+            click(&ctx, song, editor::text_position(&out.shapes, label))
+        };
+        let aa = press(&song, "Anti-alias");
+        assert!(matches!(
+            &aa[..],
+            [Command::SetDeviceParameter {
+                index: 8,
+                value: 1.,
+                ..
+            }]
+        ));
+        let quant = frame(&ctx, &song, vec![]).0;
+        for label in ["Grit", "Dither", "Jitter", "Noise"] {
+            editor::text_position(&quant.shapes, label);
+        }
+        assert!(press(&song, "Spectrum").is_empty());
+        for (label, wanted) in [("Auto gain", 11), ("DC filter", 12)] {
+            let edits = press(&song, label);
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter{index,value:1., ..}] if *index == wanted)
+            );
+        }
+        let device = song
+            .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 13,
+                value: 1.,
+            }],
+        )
+        .unwrap();
+        let small = frame(&ctx, &song, vec![]).0;
+        assert!(plot(&small).width() <= 260.);
+        for label in [
+            "Bits", "Rate", "Drive", "Dry/Wet", "Digital", "Analog", "Fold",
+        ] {
+            editor::text_position(&small.shapes, label);
+        }
+        for label in ["Spectrum", "Grit", "Auto gain", "Post filter"] {
+            assert!(editor::find_text_position(&small.shapes, label).is_none());
+        }
+        let mode = press(&song, "Fold");
+        assert!(matches!(
+            mode[..],
+            [Command::SetDeviceParameter {
+                index: 2,
+                value: 1.,
+                ..
+            }]
+        ));
+        check_sound_edit(&mut song, &mode);
     }
 
     #[test]
