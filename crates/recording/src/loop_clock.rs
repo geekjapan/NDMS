@@ -151,16 +151,22 @@ impl LoopClock {
         let lap = self.lap_at(frame);
         let opens = self.lap_start(lap) == Some(frame);
         // A lap that an earlier edit opened on this frame stays open.
-        let opened =
-            replaced.is_some_and(|epoch| epoch.edit.is_some_and(|edit| edit.left.is_some()));
-        let wrapped = !opens && (region.wrapped || opened);
+        let opened = replaced.and_then(|epoch| epoch.edit).and_then(|edit| {
+            let left = edit.left?;
+            Some(if change.held {
+                left
+            } else {
+                left * change.bpm / edit.bpm
+            })
+        });
+        let wrapped = !opens && (region.wrapped || opened.is_some());
         self.epochs.push(Epoch {
             passes: Passes::landing(frame, region),
             lap: lap + u64::from(wrapped),
             opens: opens || wrapped,
             edit: Some(Tempo {
                 bpm: change.bpm,
-                left: wrapped.then_some(left),
+                left: wrapped.then_some(opened.unwrap_or(left)),
             }),
         });
         Ok(())

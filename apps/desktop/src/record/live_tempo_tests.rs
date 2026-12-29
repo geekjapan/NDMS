@@ -193,7 +193,9 @@ fn assert_lands(
         .as_f64()
         .unwrap();
     if held {
-        close(edits[0].1, beats(edits[0].0, 240.0));
+        // A late graph can start past the lane's step on beat 6.
+        let lane = ndms_transport::TempoMap::from_manifest(original).unwrap();
+        close(edits[0].1, lane.frame_to_beat(edits[0].0, RATE));
         for pair in edits.windows(2) {
             let (from, to) = (pair[0], pair[1]);
             close(to.1 - from.1, beats(to.0 - from.0, from.2));

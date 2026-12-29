@@ -51,8 +51,15 @@ fn transport(
 
 /// Play the current revision until the transport is on `beat`, or past it in the same lap.
 fn play_until(app: &mut Desktop, ctx: &Context, clock: &mut SteppedClock, beat: f64) {
+    let mut blocks = 0;
     clock.run_until(app, "the beat", |app| {
         tick(app, ctx);
+        blocks += 1;
+        if let Phase::Capturing(capture) = &app.recording.phase
+            && blocks % 16 == 0
+        {
+            capture.wait_for_journal();
+        }
         let playing = app.playback.recording_test_snapshot();
         playing.stamp.revision == session(app).stamp().revision
             && (beat..beat + 0.5).contains(&playing.session_beat)
@@ -148,7 +155,6 @@ fn f0140_a_loop_take_follows_every_tap_and_wraps_at_the_new_loop_end() {
     let beats = |frames: u64| LOOP[0] + frames as f64 * 300.0 / 60.0 / f64::from(RATE);
     let landed = manifest(&app).clone();
     let track = &landed["tracks"][1];
-    let number = |value: &Value| value.as_f64().unwrap();
     close(
         number(&track["takes"][0]["originBeat"]),
         beats(first - 48_000),
@@ -169,6 +175,21 @@ fn f0140_a_loop_take_follows_every_tap_and_wraps_at_the_new_loop_end() {
         app.dispatch(Action::Redo, &ctx);
     }
     assert_eq!(manifest(&app), &landed);
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().unwrap()
+}
+
+/// The recorded volume steps of the first track.
+fn assert_volume(app: &Desktop, expected: &[(f64, f64)]) {
+    let points = manifest(app)["tracks"][0]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    for &(beat, value) in expected {
+        let next = points.partition_point(|point| number(&point["beat"]) <= beat);
+        close(number(&points[next.max(1) - 1]["value"]), value);
+    }
 }
 
 /// A MIDI take over beats 0 to 4 at 120 BPM, which no output plays.
@@ -271,7 +292,6 @@ fn f0140_notes_and_automation_of_a_loop_take_follow_a_tap_into_the_next_lap() {
     stop_take(&mut app, &ctx);
     let landed = manifest(&app).clone();
     let clip = &landed["tracks"][0]["midiClips"][0];
-    let number = |value: &Value| value.as_f64().unwrap();
     let notes = (clip["notes"].as_array().unwrap().iter())
         .map(|note| {
             let start = number(&clip["startBeat"]) + number(&note["start"]);
@@ -285,15 +305,6 @@ fn f0140_notes_and_automation_of_a_loop_take_follow_a_tap_into_the_next_lap() {
     assert!(near(&notes), "{notes:?}");
 
     // Each lap keeps what was written while it passed.
-    let assert_volume = |app: &Desktop, expected: &[(f64, f64)]| {
-        let points = manifest(app)["tracks"][0]["automation"][0]["points"]
-            .as_array()
-            .unwrap();
-        for &(beat, value) in expected {
-            let next = points.partition_point(|point| number(&point["beat"]) <= beat);
-            close(number(&points[next - 1]["value"]), value);
-        }
-    };
     assert_volume(&app, &[(0.0, 0.5), (1.4, 0.5), (1.6, 0.75), (1.95, 0.75)]);
     app.recording_action(RecordingAction::SelectTake(0), &ctx);
     assert_volume(&app, &[(1.1, 0.25), (2.9, 0.25), (3.1, 0.5), (3.95, 0.5)]);
@@ -306,60 +317,86 @@ fn f0140_notes_and_automation_of_a_loop_take_follow_a_tap_into_the_next_lap() {
     assert_eq!(manifest(&app), &original);
 }
 
-#[test]
-fn f0140_a_slot_heard_in_a_loop_take_lands_as_the_live_laps_show_it() {
-    let ctx = Context::default();
-    let tmp = tempfile::tempdir().unwrap();
+/// A take over the song loop at 240 BPM in which a one-beat slot has just been launched.
+fn slot_take(
+    root: &Path,
+    ctx: &Context,
+    [first, last]: [f64; 2],
+    lane: Value,
+) -> (Desktop, SteppedClock) {
     let document = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion":39,"sceneCount":1,
-            "transport":{"bpm":240,"loopOn":true,"loopStart":4,"loopEnd":8},
-            "session":{"launchQuant":0},
+            "transport":{"bpm":240,"loopOn":true,"loopStart":first,"loopEnd":last},
+            "session":{"launchQuant":0}, "master":{"automation":lane},
             "tracks":[{"type":1,"armed":true,"instrument":{"kind":0},"sessionSlots":[
                 {"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0.25,"length":0.1}]}
             ]}]
         }))
         .unwrap();
-    let mut app = open(document, &ctx, tmp.path());
+    let mut app = open(document, ctx, root);
     app.recording.settings.gamepad = true;
-    let mut clock = start(&mut app, &ctx, 4.5);
+    let clock = start(&mut app, ctx, first + (last - first) / 8.0);
     let track = session(&app).track_id(0).unwrap();
-    app.dispatch(
-        Action::Studio(StudioPlayback::LaunchSlot { track, scene: 0 }),
-        &ctx,
-    );
+    let launch = StudioPlayback::LaunchSlot { track, scene: 0 };
+    app.dispatch(Action::Studio(launch), ctx);
+    (app, clock)
+}
+
+/// The start, end and phase of the slot in every lap.
+fn slot_spans(app: &Desktop) -> Vec<(f64, f64, f64)> {
+    (app.recording.session_clips(session(app)).iter())
+        .map(|clip| (clip.span.start_beat, clip.span.end_beat, clip.span.phase))
+        .collect()
+}
+
+/// The take frame on which the last lap starts.
+fn last_wrap(takes: &[ndms_recording::Take]) -> u64 {
+    let laps = &takes[..takes.len() - 1];
+    takes[0].start_frame + laps.iter().map(|take| take.frame_count).sum::<u64>()
+}
+
+/// Returns the tempo edits, which the journal holds in full once the take has ended.
+fn finish_slot_take(
+    app: &mut Desktop,
+    ctx: &Context,
+    clock: &mut SteppedClock,
+) -> Vec<(u64, f64, f64)> {
+    let directory = capture(app).directory().to_owned();
+    app.recording_action(RecordingAction::Stop, ctx);
+    // The gamepad was silent past the stop frame.
+    let sampled = ndms_io::midi_host_time() + 60_000_000_000;
+    clock.run_until(app, "the finished take", |app| {
+        (app.recording).record_gamepad_notes(sampled, Vec::new(), false);
+        app.recording_tick(ctx);
+        !app.recording.capturing()
+    });
+    let report = &review(app).report;
+    assert!(report.problem.is_none(), "{:?}", report.problem);
+    journal(&directory)
+}
+
+#[test]
+fn f0140_a_slot_heard_in_a_loop_take_lands_as_the_live_laps_show_it() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut clock) = slot_take(tmp.path(), &ctx, LOOP, json!([]));
     play_until(&mut app, &ctx, &mut clock, 7.0);
     tap(&mut app, &ctx, 150.0);
     play_until(&mut app, &ctx, &mut clock, 7.5);
     play_until(&mut app, &ctx, &mut clock, 5.0);
-    let spans = (app.recording.session_clips(session(&app)).iter())
-        .map(|clip| (clip.span.start_beat, clip.span.end_beat, clip.span.phase))
-        .collect::<Vec<_>>();
+    let spans = slot_spans(&app);
     // The slot counts the beats it has played: up to the loop end, then on from its start.
     assert_eq!(spans.len(), 2, "{spans:?}");
     close(spans[0].1, 8.0);
     close(spans[1].0, 4.0);
     let launch = spans[0].0;
+    let edit = finish_slot_take(&mut app, &ctx, &mut clock)[0];
     // Beats 7 to 8 at 240 BPM did not play. The playhead stayed on its sample, back on beat 4.4.
-    let edit = journal(capture(&app).directory())[0];
     let before = edit.0 as f64 / 12_000.0 - launch;
     let played = before + 8.0 - edit.1;
     close(spans[1].2, played);
-    app.recording_action(RecordingAction::Stop, &ctx);
-    // The gamepad was silent past the stop frame.
-    let sampled = ndms_io::midi_host_time() + 60_000_000_000;
-    clock.run_until(&mut app, "the finished take", |app| {
-        (app.recording).record_gamepad_notes(sampled, Vec::new(), false);
-        app.recording_tick(&ctx);
-        !app.recording.capturing()
-    });
-    assert!(
-        review(&app).report.problem.is_none(),
-        "{:?}",
-        review(&app).report.problem
-    );
 
-    let number = |value: &Value| value.as_f64().unwrap();
     let mut starts = Vec::new();
     for clip in manifest(&app)["tracks"][0]["midiClips"].as_array().unwrap() {
         for note in clip["notes"].as_array().unwrap() {
@@ -375,4 +412,90 @@ fn f0140_a_slot_heard_in_a_loop_take_lands_as_the_live_laps_show_it() {
         let phase = played + start - 4.0 - 0.25;
         assert!((phase - phase.round()).abs() < 1e-6, "{starts:?} {spans:?}");
     }
+}
+
+#[test]
+fn f0140_a_slot_opens_a_lap_where_a_faster_tempo_passes_the_loop_end() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut clock) = slot_take(tmp.path(), &ctx, LOOP, json!([]));
+    play_until(&mut app, &ctx, &mut clock, 7.0);
+    // Beat 7 at 240 BPM is beat 8.75 at 300 BPM, so the playhead wraps on the edited frame.
+    tap(&mut app, &ctx, 300.0);
+    play_until(&mut app, &ctx, &mut clock, 4.5);
+    let spans = slot_spans(&app);
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    let edit = finish_slot_take(&mut app, &ctx, &mut clock)[0];
+    close(edit.1, 4.0);
+    // The slot has played the first lap up to the edit. That lap ends where the playhead left.
+    let heard = edit.0 as f64 / 12_000.0;
+    close(spans[0].1, heard * 300.0 / 240.0);
+    close(spans[1].0, 4.0);
+    close(spans[1].2, heard - spans[0].0);
+    assert_eq!(last_wrap(review(&app).recording.takes()), edit.0);
+}
+
+#[test]
+fn f0140_a_tempo_held_over_the_lane_keeps_the_beat_in_a_loop_take() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let lane = json!([{"target":6,"points":[{"beat":0,"value":240},{"beat":32,"value":240}]}]);
+    let (mut app, mut clock) = slot_take(tmp.path(), &ctx, [4.0, 5.0], lane.clone());
+    play_until(&mut app, &ctx, &mut clock, 4.5);
+    tap(&mut app, &ctx, 60.0);
+    assert!(session(&app).tempo_overridden());
+    play_until(&mut app, &ctx, &mut clock, 4.75);
+    play_until(&mut app, &ctx, &mut clock, 4.25);
+    let spans = slot_spans(&app);
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    let (frame, beat, _) = finish_slot_take(&mut app, &ctx, &mut clock)[0];
+    // Reference Transport.cpp 32-46. The playhead stays on its beat, and the loop end is as far
+    // away as the beats that are left of it.
+    close(beat, frame as f64 / 12_000.0);
+    close(spans[0].1, 5.0);
+    close(spans[1].0, 4.0);
+    close(spans[1].2, 5.0 - spans[0].0);
+    let recording = &review(&app).recording;
+    let end = frame as f64 + (5.0 - beat) * f64::from(RATE);
+    assert!((last_wrap(recording.takes()) as f64 - end).abs() <= 1.0);
+    // Beat 4 at 60 BPM lies past every recorded frame. Recovery reads the take all the same.
+    let recovered = ndms_recording::recover(recording.directory()).unwrap();
+    assert_eq!(last_wrap(recovered.takes()), last_wrap(recording.takes()));
+    assert_eq!(manifest(&app)["master"]["automation"], lane);
+}
+
+#[test]
+fn f0140_automation_keeps_every_lap_and_return_that_passed_between_two_polls() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _input) = silent_take(tmp.path(), &ctx);
+    let track = session(&app).track_id(0).unwrap();
+    let volume = |app: &mut Desktop, value| {
+        let command = Command::SetVolume { track, value };
+        app.dispatch(Action::ControllerCommands(vec![command]), &ctx);
+    };
+    // Beat 2 at 120 BPM becomes beat 1 at 60 BPM after one second. The loop then ends on second
+    // 4 and on second 8. The next poll comes on beat 1 of the third lap.
+    play_input(&mut app, 24_000);
+    volume(&mut app, 0.25);
+    play_input(&mut app, 48_000);
+    tap(&mut app, &ctx, 60.0);
+    assert_eq!(bpm(&app), 60.0);
+    play_input(&mut app, 432_000);
+    volume(&mut app, 0.75);
+    play_input(&mut app, 480_000);
+    stop_take(&mut app, &ctx);
+    let laps: [&[(f64, f64)]; 3] = [
+        &[(1.1, 0.25), (1.9, 0.25), (3.95, 0.25)],
+        &[(0.0, 0.25), (1.1, 0.25), (3.95, 0.25)],
+        &[(0.0, 0.25), (0.9, 0.25), (1.1, 0.75), (1.95, 0.75)],
+    ];
+    for (take, expected) in laps.into_iter().enumerate() {
+        app.recording_action(RecordingAction::SelectTake(take), &ctx);
+        assert_eq!(review(&app).recording.selected_take(), Some(take));
+        assert_volume(&app, expected);
+    }
+    // Nothing was written before beat 1 of the first lap.
+    app.recording_action(RecordingAction::SelectTake(0), &ctx);
+    assert_volume(&app, &[(0.5, 1.0)]);
 }
