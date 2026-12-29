@@ -100,15 +100,30 @@ mod tests {
             http_tests::result(&request(&mut app, device, device_args.clone())),
             "Draft saved: the user reviews and applies it in the device's editor."
         );
-        for (name, args) in [(patch, &patch_args), (device, &device_args)] {
-            let duplicate = request(&mut app, name, args.clone());
-            assert_eq!(duplicate["result"]["isError"], true, "{duplicate}");
+        let duplicate = request(&mut app, device, device_args.clone());
+        assert_eq!(duplicate["result"]["isError"], true, "{duplicate}");
+        let second = http_tests::result(&request(&mut app, patch, patch_args.clone()));
+        let second = second.as_str().unwrap();
+        assert_ne!(second, id);
+        // The client lists and reads back what it sent, and nothing that the owner keeps.
+        let listed = http_tests::result(&request(&mut app, "list_user_tools", json!({})));
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        for (entry, id) in listed.iter().zip([id, second]) {
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["hasDraft"], true);
+            assert_eq!(entry["trust"], "untrusted");
         }
+        let read = http_tests::result(&request(&mut app, "read_user_tool", json!({"id":second})));
+        assert_eq!(read["draftSource"], patch_args["patch"]);
+        assert_eq!(read["source"], "");
 
         app.mcp.host.script_drafts = false;
         assert!(!http_tests::publishes(&mut app, patch));
+        assert!(!http_tests::publishes(&mut app, "read_user_tool"));
         http_tests::assert_disabled(&request(&mut app, device, device_args.clone()));
         assert!(!app.scripts.has_mcp_draft(id));
+        assert!(!app.scripts.has_mcp_draft(second));
         app.mcp.host.script_drafts = true;
         http_tests::result(&request(&mut app, device, device_args));
 

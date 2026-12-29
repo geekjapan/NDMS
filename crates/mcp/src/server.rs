@@ -243,6 +243,24 @@ impl McpServer {
         Ok(())
     }
 
+    /// Let clients read back the proposals that they sent and the owner has not decided on.
+    pub fn publish_script_drafts(&mut self, drafts: Vec<crate::PendingUserTool>) -> io::Result<()> {
+        if !drafts.is_empty()
+            && (!self.toolsets.includes("scripting")
+                || !drafts.iter().all(crate::PendingUserTool::valid))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid user tool draft publication",
+            ));
+        }
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .script_drafts = drafts.into();
+        Ok(())
+    }
+
     /// Permit owner review for writes to the desktop Browser preset store.
     pub fn set_preset_save_enabled(&mut self, enabled: bool) {
         let enabled = enabled && self.toolsets.includes("library");

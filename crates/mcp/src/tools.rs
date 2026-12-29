@@ -517,10 +517,10 @@ static TOOLS: &[Tool] = &[
         "list_user_tools",
         ["scripting"],
         ScriptView,
-        "List the selected user tool whose approved source the owner shares."
+        "List the user tool whose approved source the owner shares, and the drafts you sent that still wait for the owner."
     ),
-    tool!("read_user_tool", ["scripting"], ScriptView, "Read the source and declaration of the owner-shared tool. Omit id for the selected tool.", "id":"string?"),
-    tool!("draft_user_tool", ["scripting"], HostChange, "Propose JavaScript for the Scripts editor. Use export default tool({name, description, can, params, run(args) { … }}) to declare a tool. Omit id for a new script. Returns the item UUID after a syntax check. Saving and approving execution are owner actions.", "source":"string","id":"string?","request":"string?"),
+    tool!("read_user_tool", ["scripting"], ScriptView, "Read the source, declaration and waiting draft of the owner-shared tool. Omit id for the selected tool. An id from your own waiting drafts returns the draft text.", "id":"string?"),
+    tool!("draft_user_tool", ["scripting"], HostChange, "Propose JavaScript for the Scripts editor. Use export default tool({name, description, can, params, run(args) { … }}) to declare a tool. Omit id for a new script. Several items can hold a draft at once. A second draft for the same item replaces the first. Returns the item UUID after a syntax check. Saving and approving execution are owner actions.", "source":"string","id":"string?","request":"string?"),
     tool!("draft_tool_patch", ["scripting"], HostChange, "Propose a Nota v1 tool patch as JSON text. Omit id for a new item. The owner reviews the draft before saving it.", "patch":"string","id":"string?","request":"string?"),
     tool!("draft_custom_device", ["scripting"], HostChange, "Propose text DSP or a Nota v1 patch for a Custom audio effect. The owner reviews the draft in the device editor.", "trackId":"integer","deviceIndex":"integer","source":"string","request":"string?"),
     tool!("set_track_arm", ["mixer"], Change, "Change the saved track arming flag.", "trackId":"integer","armed":"boolean"),

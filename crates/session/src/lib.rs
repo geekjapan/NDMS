@@ -73,6 +73,7 @@ pub use session_take::{SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, 
 mod recording;
 pub use recording::performance::RecordedPass;
 mod routing;
+mod script_drafts;
 pub use routing::validate_audio as validate_audio_routes;
 mod section_edit;
 pub use section_edit::SessionMedia;
@@ -121,6 +122,7 @@ pub use rack_edit::parse_rack_midi_note;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
+pub use script_drafts::{ScriptDraft, script_drafts};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,

@@ -946,6 +946,7 @@ impl Desktop {
         self.workspace
             .as_ref()
             .is_some_and(|workspace| workspace.session.is_dirty())
+            || self.scripts.unsaved_drafts()
             || self.parameter_recording_pending()
     }
 
@@ -1332,6 +1333,7 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
+        self.keep_script_drafts(ctx);
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1650,6 +1652,7 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
+        self.keep_script_drafts(ctx);
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1746,7 +1749,7 @@ impl Desktop {
                 let closing = complete && next.is_some_and(Transition::quits);
                 if !closing {
                     self.browser.reset_for_saved_copy();
-                    self.scripts.reset();
+                    self.scripts.reset_for_saved_copy(&workspace.session);
                     if self
                         .playback
                         .update_graph_for_change(ctx, &workspace.session, change)
@@ -5231,14 +5234,15 @@ impl Desktop {
         self.tick_strata(ctx);
         self.tick_card_job(ctx);
         if let Some(workspace) = &self.workspace
-            && workspace.session.is_dirty()
+            && (workspace.session.is_dirty() || self.scripts.unsaved_drafts())
             && self.recovery_offer.is_none()
             && let Some(recovery) = &mut self.recovery
         {
             let now = Instant::now();
             let next = self.autosave_at.get_or_insert(now + RECOVERY_INTERVAL);
             if now >= *next {
-                let result = recovery.autosave(workspace.session.document(), workspace.path());
+                let document = self.scripts.document_with_drafts(&workspace.session);
+                let result = recovery.autosave(&document, workspace.path());
                 *next = now + RECOVERY_INTERVAL;
                 self.autosave_result(result, "Could not update crash recovery");
                 ctx.request_repaint_after(RECOVERY_INTERVAL);

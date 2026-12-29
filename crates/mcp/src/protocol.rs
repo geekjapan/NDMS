@@ -132,7 +132,9 @@ pub(crate) fn dispatch(
             Access::Models => catalogs.models_visible(),
             Access::SessionView => catalogs.session.is_some(),
             Access::DspSource => !catalogs.dsp_sources.is_empty(),
-            Access::ScriptView => catalogs.script_source.is_some(),
+            Access::ScriptView => {
+                catalogs.script_source.is_some() || !catalogs.script_drafts.is_empty()
+            }
             Access::Meters => catalogs.meters.is_some(),
             Access::AudioInputs => catalogs.audio_inputs.is_some(),
             Access::MidiRoutes => catalogs.midi_routes.is_some(),
@@ -646,11 +648,13 @@ impl Call {
                 crate::sample_load::info(tool.name, &self.arguments, session, &published.host)
             }
             Access::SampleInstrumentInfo => Err("Sample instrument metadata is not shared".into()),
-            Access::ScriptView => published
-                .script_source
-                .as_ref()
-                .ok_or_else(|| "User tool source is not shared".into())
-                .and_then(|view| view.query(tool.name, &self.arguments, session.stamp())),
+            Access::ScriptView => crate::script_tools::query(
+                published.script_source.as_deref(),
+                &published.script_drafts,
+                tool.name,
+                &self.arguments,
+                session.stamp(),
+            ),
             Access::DspSource => {
                 tools::dsp_source::read(&self.arguments, session, &published.dsp_sources)
             }
