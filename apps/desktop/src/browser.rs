@@ -39,7 +39,7 @@ pub(crate) use projects::{ProjectAction, ProjectTarget};
 pub(crate) use track::{Controls as TrackInspectorControls, record_input_menu};
 
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -328,6 +328,7 @@ pub(crate) struct Controls<'a> {
 #[derive(Clone)]
 pub(crate) struct OriginPaths {
     recent: Vec<PathBuf>,
+    older_sources: Arc<BTreeSet<String>>,
     roots: Vec<PathBuf>,
     state: Option<PathBuf>,
 }
@@ -344,6 +345,7 @@ impl OriginPaths {
                 .recent
                 .iter()
                 .any(|file| file.as_os_str() == path.as_os_str())
+                || self.older_sources.contains(reference)
                 || self
                     .roots
                     .iter()
@@ -615,6 +617,7 @@ impl BrowserState {
     pub(crate) fn origin_paths(&self) -> OriginPaths {
         OriginPaths {
             recent: self.preferences.recent.clone(),
+            older_sources: self.preferences.older_sources.clone(),
             roots: self.roots().cloned().collect(),
             state: self.state_root.clone(),
         }
@@ -3411,10 +3414,9 @@ impl BrowserState {
                         .to_string_lossy();
                     changed = true;
                     let recent = pending.original_source.as_ref().unwrap_or(&pending.source);
-                    if recent.to_str().is_some() {
-                        self.preferences.recent.retain(|path| path != recent);
-                        self.preferences.recent.insert(0, recent.clone());
-                        self.preferences.recent.truncate(20);
+                    if let Some(path) = recent.to_str() {
+                        self.preferences
+                            .remember_import(path, self.state_root.as_deref());
                         self.dirty = true;
                     }
                     if let AudioImportTarget::Session { scene, .. } = pending.destination.target {
@@ -5186,7 +5188,7 @@ mod tests {
         let state = root.join("State");
         Audio {
             sample_rate: 48_000,
-            frames: vec![[0.125, -0.125]; 512],
+            frames: vec![[0.125, -0.125]; 48_000],
         }
         .write_wav(&source)
         .unwrap();
@@ -5223,7 +5225,7 @@ mod tests {
         );
 
         let mut app = crate::Desktop::empty(None, Vec::new());
-        app.browser.configure(Some(state));
+        app.browser.configure(Some(state.clone()));
         let origins = app.browser.origin_paths();
         let mut forged = clip.clone();
         forged["source"] = serde_json::json!(other);
@@ -5252,13 +5254,117 @@ mod tests {
         app.dispatch(locate(), &ctx);
         assert!(!app.browser_visible);
         app.browser.preferences.roots.push(root.clone());
-        assert_eq!(
-            app.browser.origin_paths().resolve(&reference),
-            Some(source.clone())
+        let folder_grant = app.browser.origin_paths();
+        assert_eq!(folder_grant.resolve(&reference), Some(source.clone()));
+
+        let before = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert!(session.document().manifest()["tracks"][0]["audioClips"][0].is_null());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        for i in 0..20 {
+            let path = root.join(format!("Next {i}.wav"));
+            Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25, -0.25]; 512],
+            }
+            .write_wav(&path)
+            .unwrap();
+            browser.request_drop(
+                AudioDrop::File(path),
+                session.stamp(),
+                AudioImportTarget::Arrangement {
+                    track,
+                    beat: 4. + i as f64 * 4.,
+                },
+            );
+            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
+                assert!(Instant::now() < deadline, "sample import timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.browser.configure(Some(state));
+        assert_eq!(app.browser.preferences.recent.len(), 20);
+        assert!(!app.browser.preferences.recent.contains(&source));
+        let origins = app.browser.origin_paths();
+        assert_eq!(origins.resolve(&reference), Some(source.clone()));
+        assert!(origins.resolve(other.to_str().unwrap()).is_none());
+        assert!(
+            origins
+                .resolve(root.join("./Original.wav").to_str().unwrap())
+                .is_none()
         );
+        let reopened = ProjectDocument::open(&project).unwrap();
+        let original = reopened.manifest().clone();
+        app.workspace = Some(crate::Workspace::new(reopened, &ctx, false));
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        app.browser_visible = false;
+        app.show_mixer = false;
+        app.show_inspector = false;
+        for (label, button) in [
+            ("Original", egui::PointerButton::Secondary),
+            ("Locate ⏵", egui::PointerButton::Primary),
+            ("In browser", egui::PointerButton::Primary),
+        ] {
+            let tree = desktop_frame(&ctx, &mut app, vec![])
+                .platform_output
+                .accesskit_update
+                .unwrap();
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("Missing {label}"))
+                .1
+                .bounds()
+                .unwrap();
+            let pos = pos2(
+                (bounds.x0 + bounds.x1) as f32 / 2.,
+                (bounds.y0 + bounds.y1) as f32 / 2.,
+            );
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            desktop_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), pointer(true)],
+            );
+            desktop_frame(&ctx, &mut app, vec![pointer(false)]);
+        }
+        assert!(app.browser_visible);
+        assert!(app.browser.files.mode == Mode::Browse);
+        assert_eq!(app.browser.files.cursor.as_ref(), Some(&source));
+        assert!(!app.browser.in_approved_folder(&source));
+        let files = desktop_frame(&ctx, &mut app, vec![]);
+        assert!(label_position(&files, "Neighbor.wav").is_none());
+        assert!(
+            files
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| {
+                    node.label().or(node.value()) == Some("Original.wav")
+                        && node
+                            .description()
+                            .is_some_and(|s| s.starts_with("Source of the selected audio clip"))
+                })
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+        assert!(!app.playback.playing);
         fs::remove_file(&source).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&other, &source).unwrap();
+        assert!(folder_grant.resolve(&reference).is_none());
         assert!(app.browser.origin_paths().resolve(&reference).is_none());
     }
 

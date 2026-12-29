@@ -30,6 +30,8 @@ mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
 mod routing_edit;
+#[cfg(all(test, target_os = "linux"))]
+mod sample_rate_tests;
 mod scene_capture;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
@@ -1911,6 +1913,7 @@ impl Playback {
         route: OutputRoute,
     ) -> Result<(), String> {
         let preference = device_settings::Preference::native(&route);
+        let resume = self.playing.then_some(self.beat);
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -1920,20 +1923,27 @@ impl Playback {
             self.asio_recovery = None;
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
-                self.release_output();
+                self.release_output_to_reopen();
             }
             if route.mode.is_exclusive() {
-                self.connect_wasapi_exclusive(ctx, session, route)?;
+                self.connect_wasapi_exclusive(ctx, session, route, resume)
+                    .inspect_err(|_| self.retire_unconnected_loads())?;
                 self.preferred = preference;
                 return Ok(());
             }
         }
         self.selecting_mapped_output = true;
-        let result = self.connect_at(ctx, session, route, None, NativeConnection::Select);
+        let result = self.connect_at(ctx, session, route, resume, NativeConnection::Select);
         if result.is_err() {
             self.selecting_mapped_output = false;
+            self.retire_unconnected_loads();
         } else {
             self.preferred = preference;
+            if let Some(beat) = resume.filter(|_| !self.preparing)
+                && let Ok(tempo) = session.playback_tempo()
+            {
+                self.start_playing(&tempo, beat);
+            }
         }
         result
     }
@@ -1961,6 +1971,10 @@ impl Playback {
             }
             #[cfg(target_os = "linux")]
             NativeConnection::Resume => Output::negotiate_resume(settings),
+            // An explicit rate must not replace a working route with a fallback clock.
+            NativeConnection::Select if settings.sample_rate.is_some() => {
+                Output::negotiate(settings)
+            }
             _ => Output::negotiate_playback(settings),
         };
         if let Ok(next) = &negotiation {
@@ -2432,6 +2446,14 @@ impl Playback {
         self.arrangement_play_anchor = self.beat;
         self.playing = false;
         self.peak = [0.0; 2];
+        // The old stream still plays while its replacement is prepared.
+        if let Some(GraphRequest {
+            destination: GraphDestination::Open { start_at, .. },
+            ..
+        }) = &mut self.pending
+        {
+            *start_at = None;
+        }
     }
 
     pub(crate) fn browser_preview_output_available(&self) -> bool {
@@ -2547,6 +2569,24 @@ impl Playback {
             self.asio_recovery = None;
         }
         self.release_output();
+    }
+
+    /// Close a device that cannot stay open beside its replacement. Healthy plug-ins keep
+    /// running until the next graph takes over their live settings.
+    #[cfg(any(
+        all(test, target_os = "linux"),
+        all(windows, target_pointer_width = "64")
+    ))]
+    fn release_output_to_reopen(&mut self) {
+        let healthy = self
+            .output
+            .as_ref()
+            .is_none_or(|output| output.snapshot().hosted_unavailable == 0);
+        let workers = std::mem::take(&mut self.hosted_workers);
+        self.release_output();
+        if healthy {
+            self.hosted_workers = workers;
+        }
     }
 
     fn release_output(&mut self) {
@@ -2904,6 +2944,7 @@ impl Playback {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if self.output.is_none() {
+            self.hosted_workers.clear();
             self.hosted_loads.disconnect();
         }
     }
@@ -3310,7 +3351,7 @@ impl Playback {
                         #[cfg(all(windows, target_pointer_width = "64"))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
                             if let Err(error) =
-                                self.open_wasapi_shared_fallback(ctx, session, fallback)
+                                self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
                             {
                                 self.setup_failed(error);
                             }
