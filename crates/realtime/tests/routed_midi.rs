@@ -154,13 +154,16 @@ fn the_clock_runs_on_where_the_song_wraps() {
         ]
     );
     assert_eq!(through, 48_128);
-    assert_eq!(
-        transport(&items),
-        [
-            mark(0, Kind::Graph(STAMP)),
-            mark(0, Kind::Rolling { frame: 0 })
-        ]
-    );
+    let marks = transport(&items);
+    assert_eq!(marks[0], mark(0, Kind::Graph(STAMP)));
+    // A wrap is reported within the callback of 256 frames that plays it.
+    let passes: Vec<_> = marks[1..].iter().map(|mark| mark.clock / 24_000).collect();
+    assert_eq!(passes, [0, 1, 2]);
+    for marked in &marks[1..] {
+        let frame = marked.clock % 24_000;
+        assert_eq!(marked.kind, Kind::Rolling { frame });
+        assert!(frame < 256);
+    }
 }
 
 #[test]

@@ -29,7 +29,7 @@ pub struct RoutedMidi {
 pub enum RoutedMidiKind {
     /// The tracks of the following events are indices in this graph.
     Graph(GraphStamp),
-    /// The transport starts, or jumped, and rolls on from this song frame.
+    /// The transport starts, jumped or wrapped, and rolls on from this song frame.
     Rolling {
         frame: u64,
     },
@@ -132,6 +132,7 @@ impl Audio {
             self.push(self.clock, RoutedMidiKind::Stopped);
         }
         self.playing = playing;
+        self.next_frame = frame;
         if renderer.take_routed_restart() {
             self.push(self.clock, RoutedMidiKind::Restarted);
         }
@@ -143,7 +144,9 @@ impl Audio {
 
     /// Pass on what the renderer sent in the frames that it just rendered.
     pub(crate) fn rendered(&mut self, renderer: &mut Renderer, frames: usize) {
-        self.next_frame = renderer.position();
+        if self.playing {
+            self.next_frame += frames as u64;
+        }
         let mut capture = renderer.take_routed_capture();
         if capture.enabled() {
             for captured in &capture.events {
