@@ -6,6 +6,7 @@ mod automation;
 mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
+mod device_settings;
 mod dsp_monitor;
 mod external_midi;
 #[cfg(any(
@@ -848,6 +849,7 @@ pub struct Playback {
     unpublished_non_routing_edit: Option<GraphChange>,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
+    preferred: device_settings::Preference,
     output_pairs: BTreeMap<String, OutputPairs>,
     output_click: BTreeMap<String, ClickOutput>,
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -1814,6 +1816,7 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
     ) -> Result<(), String> {
+        let preference = device_settings::Preference::native(&route);
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -1826,13 +1829,17 @@ impl Playback {
                 self.release_output();
             }
             if route.mode.is_exclusive() {
-                return self.connect_wasapi_exclusive(ctx, session, route);
+                self.connect_wasapi_exclusive(ctx, session, route)?;
+                self.preferred = preference;
+                return Ok(());
             }
         }
         self.selecting_mapped_output = true;
         let result = self.connect_at(ctx, session, route, None, false);
         if result.is_err() {
             self.selecting_mapped_output = false;
+        } else {
+            self.preferred = preference;
         }
         result
     }
@@ -1845,11 +1852,11 @@ impl Playback {
         start_at: Option<f64>,
         change_buffer: bool,
     ) -> Result<(), String> {
-        let pairs_device = self.restore_output_pairs(&mut route);
-        let settings = &route.settings;
-        if asio_id(settings).is_some() {
+        if asio_id(&route.settings).is_some() {
             return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
         }
+        let pairs_device = self.restore_output_pairs(&mut route);
+        let settings = &route.settings;
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
         let negotiation = if change_buffer {
@@ -2427,7 +2434,9 @@ impl Playback {
         }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
-        self.route.mode = OutputMode::Default;
+        if !self.route.mode.is_exclusive() {
+            self.route.mode = OutputMode::Default;
+        }
         self.playing = false;
         self.peak = [0.0; 2];
         self.disk_observer = None;
@@ -4456,6 +4465,8 @@ impl Devices {
     fn refresh(&mut self) {
         self.editing_device = None;
         self.inventory = Some(ndms_io::enumerate().map_err(|error| error.to_string()));
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        self.asio.refresh();
     }
 
     pub fn show(
@@ -4689,8 +4700,6 @@ impl Devices {
             });
         if refresh {
             self.refresh();
-            #[cfg(all(windows, target_pointer_width = "64"))]
-            self.asio.refresh();
         }
         self.visible = visible;
         action

@@ -143,6 +143,7 @@ impl Playback {
         route.settings.buffer_frames = frames;
         let resume = self.playing.then_some(self.beat);
         self.connect_at(ctx, session, route, resume, true)?;
+        self.preferred.buffer_frames = frames;
         if let Some(beat) = resume.filter(|_| !self.preparing) {
             self.start_playing(tempo, beat);
         }

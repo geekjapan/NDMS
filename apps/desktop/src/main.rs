@@ -677,6 +677,8 @@ impl Desktop {
         )?);
         app.startup_notes_pending = true;
         app.recording.restore_loop_record_mode(creation.storage);
+        app.recording
+            .restore_input_inventory(|| ndms_io::enumerate_audio().ok());
         app.settings.apply_stored_appearance(&creation.egui_ctx);
         #[cfg(target_os = "macos")]
         let app = Self {
@@ -708,7 +710,6 @@ impl Desktop {
         theme::install(ctx);
         let mut app = Self::empty(state_root, Vec::new());
         app.playback.load_custom_approvals(storage);
-        app.playback.load_output_pairs(storage);
         app.articulation.load(storage);
         app.palette_usage = palette::Usage::load(storage);
         if let Some(listener) = &preferences.mcp_listener {
@@ -724,6 +725,8 @@ impl Desktop {
             app.settings.current.render_workers,
             app.settings.current.lookahead,
         );
+        app.playback.load_audio_settings(storage, &mut app.devices);
+        app.recording.load_input_device(storage);
         app
     }
 
@@ -5706,7 +5709,8 @@ impl eframe::App for Desktop {
         self.midi_monitor.save(storage);
         self.articulation.save(storage);
         self.playback.save_custom_approvals(storage);
-        self.playback.save_output_pairs(storage);
+        self.playback.save_audio_settings(storage);
+        self.recording.save_input_device(storage);
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {

@@ -64,7 +64,13 @@ impl Playback {
         self.asio_fallback = None;
         self.asio_recovery = None;
         self.release_output();
+        self.preferred.asio = Some(device_settings::Driver {
+            id: selection.driver.id.clone(),
+            input_pair: selection.input_pair,
+            output_pair: selection.output_pair,
+        });
         let mut settings = selection.settings();
+        settings.sample_rate = self.preferred.sample_rate;
         let id = settings.device_id.as_ref().unwrap().clone();
         let saved = self.output_pairs.entry(id).or_default();
         if saved.main.left == settings.pair.left && saved.main.left == saved.main.right {
@@ -115,6 +121,13 @@ impl Playback {
         {
             settings.cue_pair = negotiation.config().cue_pair;
         }
+        if settings
+            .sample_rate
+            .is_some_and(|rate| rate != negotiation.config().sample_rate)
+        {
+            self.preferred.sample_rate = None;
+            settings.sample_rate = None;
+        }
         settings.pair = negotiation.config().pair;
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, settings.into(), start_at)
@@ -157,6 +170,7 @@ impl Playback {
         self.release_output();
         if failure.rate_changed {
             self.route.settings.sample_rate = None;
+            self.preferred.sample_rate = None;
         }
         if let Some(pending) = pending_open {
             self.pending = Some(pending);
@@ -278,6 +292,12 @@ pub(super) struct Devices {
 }
 
 impl Devices {
+    pub(super) fn restore(&mut self, driver: &device_settings::Driver, first: u16) {
+        self.driver_id = Some(driver.id.clone());
+        self.input_pair = driver.input_pair;
+        self.output_pair = first;
+    }
+
     pub(super) fn refresh(&mut self) {
         self.inventory = Some(ndms_io::asio::drivers().map_err(|error| error.to_string()));
     }
