@@ -82,10 +82,6 @@ impl ProfileInput {
         })
     }
 
-    pub fn master_fader(self) -> bool {
-        self.declaration.role == Role::MasterFader
-    }
-
     pub fn action(self) -> Option<ProfileAction> {
         match self.declaration.role {
             Role::Pair(pair) => {
@@ -433,7 +429,7 @@ impl Runtime {
         input: ProfileInput,
         session: &ProjectSession,
         edits: &mut Edits,
-        target_is_learned: impl Fn(TrackId, Parameter) -> bool,
+        blocked: impl Fn(Target) -> bool,
     ) -> Option<Target> {
         let ProfileInput {
             address,
@@ -500,11 +496,11 @@ impl Runtime {
             }
             _ => return None,
         };
+        if blocked(target) {
+            return None;
+        }
         let position = match target {
             Target::Track(track, parameter) => {
-                if target_is_learned(track, parameter) {
-                    return None;
-                }
                 let current = current(session, track, parameter)?;
                 let held = match parameter {
                     Parameter::Gain => edits
@@ -615,7 +611,7 @@ mod tests {
                 |_| false,
             )
             .unwrap();
-        runtime.apply(input, &session, &mut Edits::default(), |_, _| false);
+        runtime.apply(input, &session, &mut Edits::default(), |_| false);
         assert_eq!(runtime.mode_label(false), "Volume");
     }
 
@@ -686,7 +682,7 @@ mod tests {
                 Signal::decode(ndms_io::MidiEvent::new(1, &[control.word(data).unwrap()]).unwrap())
                     .unwrap();
             if let Some(input) = runtime.decode(signal, false, |_| false) {
-                runtime.apply(input, session, &mut edits, |_, _| false);
+                runtime.apply(input, session, &mut edits, |_| false);
             }
             let commands = edits.commands_for(Some(session));
             assert_eq!(commands.len(), 1, "beat {beat}");

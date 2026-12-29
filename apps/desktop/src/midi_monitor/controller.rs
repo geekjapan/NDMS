@@ -1824,11 +1824,12 @@ impl Controller {
                                     &page,
                                     self.suppress_mirrored_faders,
                                     &mut edits,
-                                    |track, parameter| {
-                                        self.song.track_unbound(track, parameter)
-                                            || self.preferences.has_target(
+                                    |target| {
+                                        self.song.blocks_role(target, |track, parameter| {
+                                            self.preferences.has_target(
                                                 port, session, selected, track, parameter,
                                             )
+                                        })
                                     },
                                 )
                                 && profile_actions
@@ -2030,9 +2031,6 @@ impl Controller {
                                     }
                                     continue;
                                 }
-                                if profile_input.master_fader() && self.song.master_unbound() {
-                                    continue;
-                                }
                                 if profile_actions
                                     && let Some(action) = profile_input.action()
                                     && !self.song.blocks_action(action)
@@ -2083,18 +2081,13 @@ impl Controller {
                                         })
                                     } else {
                                         self.profile
-                                            .apply(
-                                                profile_input,
-                                                session,
-                                                &mut edits,
-                                                |track, parameter| {
-                                                    self.song.track_unbound(track, parameter)
-                                                        || self.preferences.has_target(
-                                                            port, session, selected, track,
-                                                            parameter,
-                                                        )
-                                                },
-                                            )
+                                            .apply(profile_input, session, &mut edits, |target| {
+                                                self.song.blocks_role(target, |track, parameter| {
+                                                    self.preferences.has_target(
+                                                        port, session, selected, track, parameter,
+                                                    )
+                                                })
+                                            })
                                             .map(minilab::Movement::Mixer)
                                     };
                                     if minilab_display && let Some(target) = target {
@@ -2228,9 +2221,11 @@ impl Controller {
                                 .then(|| self.song.feedback(&self.profile, address, session))
                                 .flatten()
                         },
-                        |track, parameter| {
-                            self.preferences
-                                .has_target(source, session, selected, track, parameter)
+                        |target| {
+                            self.song.blocks_role(target, |track, parameter| {
+                                self.preferences
+                                    .has_target(source, session, selected, track, parameter)
+                            })
                         },
                         &mut values,
                     );

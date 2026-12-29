@@ -175,8 +175,9 @@ impl Surface {
         knobs: &[DeviceKnob],
         suppress_mirrored_faders: bool,
         edits: &mut Edits,
-        learned: impl Fn(TrackId, Parameter) -> bool,
+        blocked: impl Fn(Target) -> bool,
     ) -> Option<ProfileAction> {
+        let learned = |track, param| blocked(Target::Track(track, param));
         let protocol = runtime.protocol()?;
         if suppress_mirrored_faders && matches!(input, Input::Fader(0..=3, _)) {
             return None;
@@ -280,6 +281,9 @@ impl Surface {
                 match runtime.knob_mode() {
                     Mode::Send(bus) => {
                         let track = track(strip)?;
+                        if blocked(Target::Send(track, bus)) {
+                            return None;
+                        }
                         let value = send_level(session, track, bus)?;
                         let position = edits.sends.entry((track, bus)).or_insert((value, value));
                         position.1 = (position.1 + amount * 2.0).clamp(0.0, 2.0);
@@ -1086,7 +1090,7 @@ mod tests {
                 &[],
                 false,
                 &mut edits,
-                |_, _| false,
+                |_| false,
             )
         };
         input([0x90, 104, 127]); // Touch track 0.
@@ -1143,7 +1147,7 @@ mod tests {
                     &[],
                     false,
                     &mut edits,
-                    |_, _| false,
+                    |_| false,
                 )
             };
             input([0xb0, 0x20, 50]); // Discard orphan LSB.
@@ -1165,7 +1169,7 @@ mod tests {
                 &[],
                 false,
                 &mut edits,
-                |_, _| false,
+                |_| false,
             )
         };
         input([0xb0, 0, 96]); // Cross the project value.

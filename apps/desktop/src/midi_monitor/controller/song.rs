@@ -157,6 +157,19 @@ impl Song {
         track_target(track, parameter).is_some_and(|t| self.unbound(t))
     }
 
+    pub(super) fn blocks_role(
+        &self,
+        target: Key,
+        learned: impl FnOnce(TrackId, Parameter) -> bool,
+    ) -> bool {
+        match target {
+            Key::Track(track, param) => self.track_unbound(track, param) || learned(track, param),
+            Key::Send(track, bus) => self.unbound(Target::Send(track, bus)),
+            Key::Master => self.master_unbound(),
+            _ => false,
+        }
+    }
+
     pub(super) fn blocks_action(&self, action: ProfileAction) -> bool {
         match action {
             ProfileAction::ArmStrip(t) => return self.unbound(Target::Arm(t)),
