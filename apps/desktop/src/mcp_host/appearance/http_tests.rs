@@ -112,6 +112,86 @@ fn no_review(app: &mut Desktop) {
 }
 
 #[test]
+fn live_theme_images_require_a_separate_grant_for_each_project() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, fixture.path(), "settings", ProjectDocument::new());
+    app.mcp.host.appearance.allow_render = true;
+    let preview = |app: &mut Desktop| {
+        let reply = call(
+            app,
+            &ctx,
+            "preview_theme",
+            json!({"theme":theme::templates().studio.data().to_string(),"surfaces":["top-bar"]}),
+            no_review,
+        );
+        assert_eq!(result(&reply)["rendered"], json!(["top-bar"]));
+        reply["result"]["content"][2]["data"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let sample = preview(&mut app);
+    app.playback.beat = 16.;
+    assert!(sample == preview(&mut app));
+    let controls = |app: &mut Desktop, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.mcp
+                        .host
+                        .appearance
+                        .controls(ui, app.mcp.server.as_mut().unwrap());
+                });
+            },
+        )
+    };
+    let target = controls(&mut app, vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some("Include the current project and browser in theme previews")
+        })
+        .expect("project-specific sharing switch")
+        .0;
+    let toggle = |app: &mut Desktop| {
+        controls(
+            app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target,
+                    data: None,
+                },
+            )],
+        );
+    };
+    toggle(&mut app);
+    let live = preview(&mut app);
+    assert!(sample != live);
+    app.playback.beat = 24.;
+    assert!(live != preview(&mut app));
+    toggle(&mut app);
+    assert!(sample == preview(&mut app));
+    toggle(&mut app);
+    assert!(sample != preview(&mut app));
+    app.workspace
+        .as_mut()
+        .unwrap()
+        .session
+        .replace(ProjectDocument::new());
+    assert!(sample == preview(&mut app));
+}
+
+#[test]
 fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     let fixture = tempfile::tempdir().unwrap();
     let ctx = Context::default();
