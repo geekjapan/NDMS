@@ -976,4 +976,37 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
     assert!(stored.preset_trash.is_empty());
     assert_eq!(stored.presets[0].name(), "Menu fixture (restored)");
     assert_eq!(stored.presets[1].name(), "Menu fixture");
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mock = state.path().join("mock-trash");
+        fs::create_dir(&mock).unwrap();
+        ui.app.browser.system_trash.mock = Some(mock.clone());
+        let current = ui.frame(vec![]);
+        open_menu(&mut ui, &current, "Menu fixture");
+        ui.click("Move to Preset Trash…");
+        ui.click("Move to Preset Trash and send a copy");
+        pump(&mut ui);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ui.app.browser.system_trash.busy() {
+            assert!(Instant::now() < deadline);
+            pump(&mut ui);
+            std::thread::yield_now();
+        }
+        let copied = fs::read_dir(&mock).unwrap().next().unwrap().unwrap().path();
+        assert_ne!(copied.file_name(), path.file_name());
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(copied).unwrap()).unwrap();
+        assert_eq!(data["name"], "Menu fixture");
+        assert_eq!(data["params"], json!([0.75]));
+        assert!(data.get("roots").is_none() && data.get("presets").is_none());
+        let saved = Preferences::load(&path).unwrap();
+        assert_eq!(saved.presets.len(), 1);
+        assert_eq!(saved.preset_trash.len(), 1);
+        ui.click("Preset Trash");
+        ui.click("Restore Menu fixture");
+        pump(&mut ui);
+        let restored = Preferences::load(&path).unwrap();
+        assert_eq!(restored.presets.len(), 2);
+        assert!(restored.preset_trash.is_empty());
+    }
 }

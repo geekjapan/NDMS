@@ -556,6 +556,7 @@ pub(super) enum StorageAction {
     RevealPreset(Arc<()>),
     RevealFolder,
     Trash(Arc<()>),
+    TrashWithSystemCopy(Arc<()>),
     Restore(Arc<()>),
 }
 
@@ -976,21 +977,33 @@ impl PresetState {
                     ui.heading("Move saved preset to Preset Trash?");
                     ui.label(name);
                     ui.label("You can restore this preset from Preset Trash.");
-                    ui.horizontal_wrapped(|ui| {
-                        let cancel = ui.button("Cancel");
-                        let confirm = ui.button("Move to Preset Trash");
-                        (
-                            project_focus(ui, cancel).clicked(),
-                            project_focus(ui, confirm).clicked(),
-                        )
-                    })
-                    .inner
+                    let copy = super::system_trash::SUPPORTED && {
+                        ui.label(
+                            "You can also send a JSON copy of just this preset to System Trash.",
+                        );
+                        let button = ui.button("Move to Preset Trash and send a copy");
+                        project_focus(ui, button).clicked()
+                    };
+                    let buttons = ui
+                        .horizontal_wrapped(|ui| {
+                            let cancel = ui.button("Cancel");
+                            let confirm = ui.button("Move to Preset Trash");
+                            (
+                                project_focus(ui, cancel).clicked(),
+                                project_focus(ui, confirm).clicked(),
+                            )
+                        })
+                        .inner;
+                    (buttons, copy)
                 });
-                let (cancel, confirm) = modal.inner;
-                if confirm {
+                let ((cancel, confirm), copy) = modal.inner;
+                if copy {
+                    self.storage_action =
+                        Some(StorageAction::TrashWithSystemCopy(identity.clone()));
+                } else if confirm {
                     self.storage_action = Some(StorageAction::Trash(identity.clone()));
                 }
-                if confirm || cancel || modal.should_close() {
+                if copy || confirm || cancel || modal.should_close() {
                     self.dialog = None;
                 }
             }
@@ -1123,7 +1136,7 @@ impl StorageAction {
         path: &Path,
     ) -> Result<String, String> {
         let (restore, identity) = match self {
-            Self::Trash(identity) => (false, identity),
+            Self::Trash(identity) | Self::TrashWithSystemCopy(identity) => (false, identity),
             Self::Restore(identity) => (true, identity),
             _ => unreachable!("reveal action cannot move a preset"),
         };

@@ -2705,11 +2705,30 @@ impl BrowserState {
                 crate::file_reveal::reveal(&path)
             };
         }
+        let system_copy = matches!(action, presets::StorageAction::TrashWithSystemCopy(_));
+        if system_copy && self.system_trash.busy() {
+            return Err("A System Trash operation is still in progress.".into());
+        }
         let notice = action.move_preset(&mut self.preferences, &path)?;
         self.dirty = false;
         self.presets.clear_storage_selection();
         self.preset_preview.reset_selection();
         self.dismiss_device_audition();
+        if system_copy {
+            // A preset is one entry in shared settings. Only send a standalone copy,
+            // after committing the local move so OS failure cannot lose the preset.
+            let moved = self
+                .preferences
+                .preset_trash
+                .last()
+                .expect("preset just moved");
+            self.preferences
+                .revealable_path(&path)
+                .and_then(|settings| self.system_trash.send_preset_copy(&settings, moved))
+                .map_err(|error| {
+                    format!("Preset saved in Preset Trash. Could not send the copy: {error}")
+                })?;
+        }
         self.notice = Some(Ok(notice));
         Ok(())
     }
@@ -2729,9 +2748,11 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
-        if let Some(result) = self.system_trash.poll(ctx) {
+        if let Some((result, refresh_projects)) = self.system_trash.poll(ctx) {
             self.notice = Some(result);
-            self.refresh_projects();
+            if refresh_projects {
+                self.refresh_projects();
+            }
         }
         let generation = session.stamp().generation;
         self.sync_preset_preview_generation(generation);
