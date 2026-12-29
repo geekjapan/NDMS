@@ -260,7 +260,7 @@ fn publish(
             name: "Inventory fixture".into(),
             slug: "inventory_fixture".into(),
             patch: false,
-            has_draft: false,
+            draft: None,
             read_only: true,
             source: "tool({name:'Inventory fixture', run(){ return 1; }});".into(),
             declaration_json:

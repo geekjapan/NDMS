@@ -205,6 +205,14 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
+    /// Change the flat tempo. Audio that keeps its own time moves to the same second.
+    pub(crate) fn set_base_tempo(&mut self, bpm: f64) -> Result<(), SessionError> {
+        crate::curves::mapping::place_for_bpm(&mut self.document, &mut self.manifest, bpm)?;
+        set_number(&mut self.manifest["transport"], "bpm", bpm, 120.)?;
+        self.automation_resumes.remove(&ManualTarget::Tempo);
+        Ok(())
+    }
+
     fn move_note_run(
         &mut self,
         position: ClipPosition,
@@ -298,13 +306,7 @@ impl<'a> Candidate<'a> {
             SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
             SetTempo { bpm } => {
                 validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
-                crate::curves::mapping::place_for_bpm(
-                    &mut self.document,
-                    &mut self.manifest,
-                    *bpm,
-                )?;
-                set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
-                self.automation_resumes.remove(&ManualTarget::Tempo);
+                self.set_base_tempo(*bpm)?;
             }
             MapTempoBoundary {
                 beat,

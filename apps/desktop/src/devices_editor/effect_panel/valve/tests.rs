@@ -97,6 +97,9 @@ pub(in crate::devices_editor::effect_panel) fn narrow(
                 draw(
                     ui,
                     &mut Panel {
+                        audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                            &song, card.id,
+                        ),
                         ctx: ui.ctx().clone(),
                         card,
                         stamp: song.stamp(),

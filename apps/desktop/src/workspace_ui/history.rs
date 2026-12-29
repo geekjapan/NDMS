@@ -701,6 +701,7 @@ impl Desktop {
             .as_ref()
             .filter(|w| {
                 !w.session.is_dirty()
+                    && !self.scripts.unsaved_drafts()
                     && !self.uncommitted_moves()
                     && !self.recording.busy()
                     && self.export.is_none()

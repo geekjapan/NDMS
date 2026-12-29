@@ -123,7 +123,7 @@ impl crate::ProjectSession {
         Some((track.and_then(|track| self.track_id(track)), index, node))
     }
 
-    /// Resolve a live hosted device. Instruments have no audio insert slot.
+    /// Resolve a live hosted device on a track or Master. Instruments have no audio insert slot.
     pub fn hosted_device(
         &self,
         track: TrackId,
@@ -131,7 +131,7 @@ impl crate::ProjectSession {
         plugin: PluginId,
     ) -> Option<(Option<usize>, &Value)> {
         let (owner, slot, node) = self.hosted_automation_device(device, plugin)?;
-        (owner == Some(track)).then_some((slot, node))
+        (owner.unwrap_or(TrackId::MASTER) == track).then_some((slot, node))
     }
 }
 

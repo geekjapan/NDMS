@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::playback::MappedSource;
 
 use super::{
-    GamepadActivity, hosted,
-    mapping::{Binding, Edits, LearnTarget, Preferences, ValueChange},
+    GamepadActivity,
+    controller::song::Song,
+    hosted,
+    mapping::{Binding, Edits, LearnTarget, MappingRange, Preferences, Source, ValueChange},
     rack_learn, session_launch,
 };
 
@@ -27,7 +29,7 @@ pub(super) enum PadControl {
 }
 
 impl PadControl {
-    fn launch_source(self) -> LaunchSource {
+    pub fn launch_source(self) -> LaunchSource {
         LaunchSource::Gamepad(match self {
             Self::Button(id) => id,
             Self::Axis(index) => -2000 - i32::from(index),
@@ -114,6 +116,7 @@ struct Hold {
     control: PadControl,
     pads: BTreeSet<PadId>,
     bindings: Vec<Binding>,
+    song: Vec<(LearnTarget, MappingRange)>,
     selected: Option<TrackId>,
 }
 
@@ -123,6 +126,7 @@ pub(super) struct State {
     holds: BTreeMap<PadControl, Hold>,
     generation: Option<u64>,
     receiving: bool,
+    transport_receiving: bool,
     launch_receiving: bool,
     launch_holds: session_launch::Holds<(PadId, PadControl)>,
 }
@@ -155,12 +159,17 @@ impl State {
             self.launch_receiving = false;
             self.axes.clear();
             self.receiving = false;
+            self.transport_receiving = false;
             self.generation = generation;
         }
         let mapping = routing.editing || routing.writing_parameters;
         let receiving = routing.receiving && mapping && !poll.overrun;
         let was_receiving = std::mem::replace(&mut self.receiving, receiving);
         let receiving = receiving && was_receiving;
+        // A take refuses edits, but Stop and Record still act on it.
+        let listening = routing.receiving && !poll.overrun;
+        let transport_receiving =
+            std::mem::replace(&mut self.transport_receiving, listening) && listening;
         let launch_enabled = routing.receiving
             && !poll.overrun
             && launch.is_some_and(|launch| launch.editing || !launch.recording.is_empty());
@@ -216,6 +225,9 @@ impl State {
             let control = PadControl::Button(edge.button);
             let source = MappedSource::Gamepad(edge.pad);
             if !edge.pressed {
+                if transport_receiving && attached(edge.pad) {
+                    learner.press_transport(control, (true, false), session, &mut edits);
+                }
                 if receiving && mapping && attached(edge.pad) {
                     rack_learn::apply(
                         learner.rack_mappings,
@@ -285,16 +297,18 @@ impl State {
                     &mut edits,
                 );
             }
-            let mut bindings = learner
-                .preferences
-                .gamepad_bindings(control, routing.selected, session)
-                .peekable();
-            if let Some(binding) = bindings.peek() {
-                activity
-                    .buttons
-                    .insert((edge.pad, edge.button), binding.label(Some(session)));
+            if transport_receiving && !initial && !captured {
+                learner.press_transport(control, (false, true), session, &mut edits);
+            }
+            let (song, bindings) = learner.assigned(control, &routing, session);
+            let label = song
+                .first()
+                .map(|(target, _)| target.song_label(session))
+                .or_else(|| Some(bindings.first()?.label(Some(session))));
+            if let Some(label) = label {
+                activity.buttons.insert((edge.pad, edge.button), label);
                 if live && !captured {
-                    self.press(edge, control, bindings, &routing, &mut edits);
+                    self.press(edge, control, (song, bindings), &routing, &mut edits);
                 }
             } else if captured {
                 activity
@@ -355,11 +369,28 @@ impl State {
                     &mut edits,
                 );
             }
-            for binding in
-                learner
-                    .preferences
-                    .gamepad_bindings(axis.control, routing.selected, session)
+            if transport_receiving
+                && !captured
+                && let Some(edges) = axis.change.edges
             {
+                learner.press_transport(axis.control, edges, session, &mut edits);
+            }
+            if captured {
+                activity
+                    .axes
+                    .entry(axis.pad)
+                    .or_insert_with(|| axis.control.label());
+            }
+            let (song, bindings) = learner.assigned(axis.control, &routing, session);
+            for (target, range) in song {
+                if receiving && !captured {
+                    target.apply(range, session, axis.change, &mut edits);
+                }
+                if captured || axis.from_rest {
+                    activity.axes.insert(axis.pad, target.song_label(session));
+                }
+            }
+            for binding in bindings {
                 if receiving && !captured {
                     binding.apply(
                         session,
@@ -377,11 +408,11 @@ impl State {
         edits
     }
 
-    fn press<'a>(
+    fn press(
         &mut self,
         edge: ButtonEdge,
         control: PadControl,
-        bindings: impl Iterator<Item = &'a Binding>,
+        (song, bindings): (Vec<(LearnTarget, MappingRange)>, Vec<Binding>),
         routing: &Routing<'_>,
         edits: &mut Edits,
     ) {
@@ -390,7 +421,8 @@ impl State {
         } else {
             let hold = Hold {
                 pads: BTreeSet::from([edge.pad]),
-                bindings: bindings.cloned().collect(),
+                bindings,
+                song,
                 control,
                 selected: routing.selected,
             };
@@ -420,20 +452,18 @@ impl Routing<'_> {
         edits: &mut Edits,
     ) -> bool {
         self.session.is_some_and(|session| {
+            let change = ValueChange {
+                normalized: if pressed { 1.0 } else { 0.0 },
+                source: Some(hold.control.launch_source()),
+                edges: physical_edge.then_some((!pressed, pressed)),
+                write_continuous: true,
+            };
             let mut applied = false;
+            for (target, range) in &hold.song {
+                applied |= target.apply(*range, session, change, edits);
+            }
             for binding in &hold.bindings {
-                applied |= binding.apply(
-                    session,
-                    hold.selected,
-                    self.surface,
-                    ValueChange {
-                        normalized: if pressed { 1.0 } else { 0.0 },
-                        source: Some(hold.control.launch_source()),
-                        edges: physical_edge.then_some((!pressed, pressed)),
-                        write_continuous: true,
-                    },
-                    edits,
-                );
+                applied |= binding.apply(session, hold.selected, self.surface, change, edits);
             }
             applied
         })
@@ -443,12 +473,51 @@ impl Routing<'_> {
 pub(super) struct Learner<'a> {
     pub rack_mappings: &'a rack_learn::Mappings,
     pub preferences: &'a mut Preferences,
+    pub song: &'a mut Song,
+    pub learn_in_song: bool,
     pub pending: &'a mut Option<LearnTarget>,
     pub error: &'a mut Option<&'static str>,
     pub since: u64,
 }
 
 impl Learner<'_> {
+    /// The song's targets for a control, then this computer's mappings the song leaves alone.
+    fn assigned(
+        &self,
+        control: PadControl,
+        routing: &Routing<'_>,
+        session: &ProjectSession,
+    ) -> (Vec<(LearnTarget, MappingRange)>, Vec<Binding>) {
+        let bindings = self.preferences.gamepad_bindings(
+            control,
+            routing.selected,
+            session,
+            routing.surface,
+            &self.song.routes,
+        );
+        (
+            self.song.assigned(control.launch_source()).to_vec(),
+            bindings.cloned().collect(),
+        )
+    }
+
+    fn press_transport(
+        &self,
+        control: PadControl,
+        edges: (bool, bool),
+        session: &ProjectSession,
+        edits: &mut Edits,
+    ) {
+        let pressed = self
+            .song
+            .transport(control.launch_source(), edges)
+            .or_else(|| {
+                self.preferences
+                    .transport(Source::Gamepad(control), edges, session)
+            });
+        edits.transport = pressed.or(edits.transport);
+    }
+
     fn bind(
         &mut self,
         control: PadControl,
@@ -469,6 +538,17 @@ impl Learner<'_> {
                 session,
             )
             .map(|command| edits.launch_mappings.push(command)),
+            LearnTarget::Fixed(..)
+            | LearnTarget::Device(_)
+            | LearnTarget::Master
+            | LearnTarget::CueLevel
+            | LearnTarget::Transport(_)
+                if self.learn_in_song =>
+            {
+                self.song
+                    .learn(session, control.launch_source(), target)
+                    .map(|command| edits.song_mappings.push(command))
+            }
             _ => self
                 .preferences
                 .bind_gamepad(control, target, session, surface),

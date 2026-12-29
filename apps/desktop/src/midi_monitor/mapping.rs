@@ -11,6 +11,7 @@ use ndms_session::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::cue_learn::Transport;
 use super::{gamepad::PadControl, hosted, minilab, profiles, tool_learn};
 
 pub(super) mod device;
@@ -179,6 +180,17 @@ pub(super) enum Parameter {
     Cue,
     CueLevel,
     Tool,
+    Transport,
+}
+
+impl Transport {
+    pub(super) fn action(self) -> profiles::ProfileAction {
+        match self {
+            Self::Play => profiles::ProfileAction::Play,
+            Self::Stop => profiles::ProfileAction::Stop,
+            Self::Record => profiles::ProfileAction::Record,
+        }
+    }
 }
 
 impl Parameter {
@@ -194,6 +206,7 @@ impl Parameter {
             Self::Cue => "Cue",
             Self::CueLevel => "Cue level",
             Self::Tool => "Run tool",
+            Self::Transport => "Transport",
         }
     }
 
@@ -208,7 +221,7 @@ impl Parameter {
             Self::Mute => u8::from(track["mute"].as_bool().unwrap_or(false)).into(),
             Self::Solo => u8::from(track["solo"].as_bool().unwrap_or(false)).into(),
             Self::Cue => u8::from(track["cue"] == true).into(),
-            Self::Device | Self::CueLevel | Self::Tool => return None,
+            Self::Device | Self::CueLevel | Self::Tool | Self::Transport => return None,
         };
         Some(value.clamp(0.0, 1.0))
     }
@@ -235,7 +248,7 @@ impl Parameter {
                 track,
                 value: value >= 0.5,
             },
-            Self::Device | Self::CueLevel | Self::Tool => return None,
+            Self::Device | Self::CueLevel | Self::Tool | Self::Transport => return None,
         })
     }
 }
@@ -248,6 +261,7 @@ pub(super) enum LearnTarget {
     Device(device::Target),
     Hosted(device::Target, String),
     CueLevel,
+    Transport(Transport),
     Session(super::session_launch::Learn),
     Tool(tool_learn::Pick),
     Rack(super::rack_learn::Pick),
@@ -323,6 +337,7 @@ impl TrackLocation {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum Scope {
     Selected,
+    Transport(Transport),
     CueLevel {
         project: Option<String>,
         #[serde(skip)]
@@ -409,7 +424,7 @@ pub(super) struct Binding {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Source<'a> {
+pub(super) enum Source<'a> {
     Midi(&'a Port, Control),
     Gamepad(PadControl),
 }
@@ -456,6 +471,12 @@ impl MappingRange {
     pub fn apply(self, value: f64) -> f64 {
         let value = if self.invert { 1.0 - value } else { value };
         self.min + value * (self.max - self.min)
+    }
+
+    /// Whether a move from one button state to the next presses the target.
+    pub(super) fn presses(self, (before, after): (bool, bool)) -> bool {
+        let active = |pressed| self.apply(if pressed { 1.0 } else { 0.0 }) >= 0.5;
+        active(after) && !active(before)
     }
 
     fn unapply(self, value: f64) -> f64 {
@@ -518,7 +539,7 @@ impl Binding {
 
     fn in_project(&self, session: Option<&ProjectSession>) -> bool {
         match &self.scope {
-            Scope::Selected => true,
+            Scope::Selected | Scope::Transport(_) => true,
             Scope::CueLevel {
                 project,
                 generation,
@@ -558,7 +579,10 @@ impl Binding {
         match self.scope {
             Scope::Selected => selected,
             Scope::Fixed { id, .. } => id,
-            Scope::Device { .. } | Scope::CueLevel { .. } | Scope::Tool { .. } => None,
+            Scope::Device { .. }
+            | Scope::CueLevel { .. }
+            | Scope::Tool { .. }
+            | Scope::Transport(_) => None,
         }
     }
 
@@ -566,6 +590,7 @@ impl Binding {
         let track = match &self.scope {
             Scope::Selected => "Selected track".into(),
             Scope::CueLevel { .. } => return self.parameter.label().into(),
+            Scope::Transport(button) => return button.label().into(),
             Scope::Tool { id, .. } => {
                 return session
                     .and_then(|session| crate::scripting::midi_tool_label(session, id))
@@ -687,6 +712,7 @@ impl Preferences {
                     Parameter::CueLevel => matches!(binding.scope, Scope::CueLevel { .. }),
                     Parameter::Tool => matches!(&binding.scope, Scope::Tool { id, .. } if crate::scripting::valid_midi_tool_id(id)),
                     Parameter::Cue => matches!(binding.scope, Scope::Fixed { .. }),
+                    Parameter::Transport => matches!(binding.scope, Scope::Transport(_)),
                     _ => matches!(binding.scope, Scope::Selected | Scope::Fixed { .. }),
                 }
         });
@@ -715,7 +741,7 @@ impl Preferences {
         let saved = session.filter(|session| session.is_saved_revision());
         for binding in &mut self.bindings {
             match &mut binding.scope {
-                Scope::Selected => {}
+                Scope::Selected | Scope::Transport(_) => {}
                 Scope::CueLevel {
                     project,
                     generation,
@@ -840,6 +866,7 @@ impl Preferences {
                 return Err("Use a MIDI CC or note and save in song to learn Master volume.");
             }
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
+            LearnTarget::Transport(button) => (Parameter::Transport, Scope::Transport(button)),
             LearnTarget::Tool(pick) => {
                 if pick.stamp != session.stamp()
                     || crate::scripting::midi_tool_label(session, &pick.id).is_none()
@@ -909,6 +936,7 @@ impl Preferences {
                 && match (&binding.scope, &scope) {
                     (Scope::Selected, Scope::Selected)
                     | (Scope::CueLevel { .. }, Scope::CueLevel { .. }) => true,
+                    (Scope::Transport(a), Scope::Transport(b)) => a == b,
                     (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a == b,
                     (Scope::Tool { id: a, .. }, Scope::Tool { id: b, .. }) => a == b,
                     (Scope::Device { target: a, .. }, Scope::Device { target: b, .. }) => a == b,
@@ -962,8 +990,31 @@ impl Preferences {
         control: PadControl,
         selected: Option<TrackId>,
         session: &ProjectSession,
+        hosted: Option<&hosted::Surfaces<'_>>,
+        song: &SongRoutes,
     ) -> impl Iterator<Item = &Binding> {
         self.active_bindings(Source::Gamepad(control), session, selected)
+            .filter(move |binding| {
+                binding
+                    .destination(session, selected, hosted)
+                    .is_none_or(|target| {
+                        !binding.overridden(target, Some(control.launch_source()), song)
+                    })
+            })
+    }
+
+    /// The transport button that this computer's own mappings press.
+    pub fn transport(
+        &self,
+        source: Source<'_>,
+        edges: (bool, bool),
+        session: &ProjectSession,
+    ) -> Option<profiles::ProfileAction> {
+        self.matching(source, session)
+            .find_map(|binding| match binding.scope {
+                Scope::Transport(button) if binding.range.presses(edges) => Some(button.action()),
+                _ => None,
+            })
     }
 
     fn matching(
@@ -1020,7 +1071,8 @@ impl Preferences {
         let mut bindings = self
             .active_bindings(Source::Midi(port, control), session, selected)
             .peekable();
-        let learned = song.and_then(|routes| routes.get(&control));
+        let source = control.launch_source();
+        let learned = song.and_then(|routes| routes.get(&source?));
         let automatic = selected
             .zip(control.auto_parameter())
             .filter(|&(track, parameter)| {
@@ -1037,16 +1089,8 @@ impl Preferences {
             });
         let local = bindings.filter_map(move |binding| {
             let target = binding.destination(session, selected, hosted)?;
-            let overridden = song.is_some_and(|routes| {
-                routes.iter().any(|(input, assignments)| {
-                    (*input == control || !matches!(binding.scope, Scope::Selected))
-                        && assignments.iter().any(|(t, _)| target.matches(t))
-                })
-            });
-            if overridden {
-                return None;
-            }
-            Some((target, binding.range))
+            let overridden = song.is_some_and(|song| binding.overridden(target, source, song));
+            (!overridden).then_some((target, binding.range))
         });
         learned
             .into_iter()
@@ -1078,7 +1122,10 @@ impl Preferences {
         });
         mapped
             .chain(auto)
-            .chain(song.into_iter().flat_map(|r| r.keys().copied()))
+            .chain(
+                song.into_iter()
+                    .flat_map(|routes| routes.keys().copied().filter_map(Control::from_launch)),
+            )
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .filter_map(|control| {
@@ -1180,6 +1227,19 @@ impl Binding {
             .is_some_and(|target| apply(target, self.range, session, change, edits))
     }
 
+    /// A song mapping to the same control takes the place of this one.
+    fn overridden(
+        &self,
+        target: Destination<'_>,
+        source: Option<LaunchSource>,
+        song: &SongRoutes,
+    ) -> bool {
+        song.iter().any(|(input, assignments)| {
+            (Some(*input) == source || !matches!(self.scope, Scope::Selected))
+                && assignments.iter().any(|(t, _)| target.matches(t))
+        })
+    }
+
     fn destination<'a>(
         &'a self,
         session: &ProjectSession,
@@ -1201,12 +1261,14 @@ impl Binding {
             }
             Scope::CueLevel { .. } => Some(Destination::CueLevel),
             Scope::Tool { id, .. } => Some(Destination::Tool(id)),
+            // A transport button changes no value in the song.
+            Scope::Transport(_) => None,
             _ => Some(Destination::Track(self.track(selected)?, self.parameter)),
         }
     }
 }
 
-pub(super) type SongRoutes = BTreeMap<Control, Vec<(LearnTarget, MappingRange)>>;
+pub(super) type SongRoutes = BTreeMap<LaunchSource, Vec<(LearnTarget, MappingRange)>>;
 
 impl LearnTarget {
     // A phone sends absolute positions, including returns to the original value
@@ -1233,6 +1295,33 @@ impl LearnTarget {
             }
             _ => return None,
         })
+    }
+
+    pub(super) fn song_label(&self, session: &ProjectSession) -> String {
+        match self {
+            Self::Fixed(track, parameter) => format!(
+                "{} · {}",
+                track_name(session, *track).unwrap_or("Missing track"),
+                parameter.label()
+            ),
+            Self::Device(target) => device::Location::capture(session, *target, None)
+                .map_or_else(|| "Missing target".into(), |location| location.label()),
+            Self::Master => "Master volume".into(),
+            Self::CueLevel => Parameter::CueLevel.label().into(),
+            Self::Transport(button) => button.label().into(),
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn apply(
+        &self,
+        range: MappingRange,
+        session: &ProjectSession,
+        change: ValueChange,
+        edits: &mut Edits,
+    ) -> bool {
+        self.song_destination()
+            .is_some_and(|target| apply(target, range, session, change, edits))
     }
 
     fn song_destination(&self) -> Option<Destination<'static>> {
@@ -1361,15 +1450,12 @@ fn apply(
                 return false;
             };
             if parameter.is_button() {
-                if let Some((before, after)) = change.edges {
-                    let active = |pressed| range.apply(if pressed { 1.0 } else { 0.0 }) >= 0.5;
-                    if active(after) && !active(before) {
-                        let position = edits
-                            .tracks
-                            .entry((track, parameter))
-                            .or_insert((current, current));
-                        position.1 = 1.0 - position.1;
-                    }
+                if change.edges.is_some_and(|edges| range.presses(edges)) {
+                    let position = edits
+                        .tracks
+                        .entry((track, parameter))
+                        .or_insert((current, current));
+                    position.1 = 1.0 - position.1;
                 }
             } else if change.write_continuous {
                 edits.tracks.insert((track, parameter), (current, value));
@@ -1435,6 +1521,7 @@ pub(super) struct Edits {
     pub master: Option<(f64, f64)>,
     pub cue_level: Option<(f64, f64)>,
     pub devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
+    pub macros: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub sends: BTreeMap<(TrackId, u8), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
     pub launches: Vec<super::session_launch::Edge>,
@@ -1442,6 +1529,8 @@ pub(super) struct Edits {
     pub launch_mappings: Vec<Command>,
     pub rack_mix: BTreeMap<super::rack_learn::Target, (bool, bool)>,
     pub song_mappings: Vec<Command>,
+    /// A learned transport button that a gamepad pressed.
+    pub transport: Option<profiles::ProfileAction>,
     rack_parameters: Vec<(device::Target, Option<Command>)>,
 }
 
@@ -1545,6 +1634,19 @@ impl Edits {
                             value,
                         };
                         should_send(&command, old, value).then_some(command)
+                    }),
+            )
+            .chain(
+                self.macros
+                    .into_iter()
+                    .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
+                    .map(|((rack, index), (_, value))| Command::EditRack {
+                        rack,
+                        edit: ndms_session::RackEdit::SetMacro {
+                            index,
+                            value: Some(value),
+                            name: None,
+                        },
                     }),
             )
             .chain(

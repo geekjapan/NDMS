@@ -79,6 +79,9 @@ fn allowed(target: ControllerTarget) -> bool {
             | ControllerTarget::Cue(_)
             | ControllerTarget::CueLevel
             | ControllerTarget::Master
+            | ControllerTarget::Play
+            | ControllerTarget::Stop
+            | ControllerTarget::Record
     )
 }
 
@@ -95,7 +98,7 @@ fn read_control(row: &Value, ids: &Identities) -> Option<LaunchMapping> {
     if !global(row) {
         return None;
     }
-    LaunchMapping::read(row).filter(|m| !matches!(m.source, LaunchSource::Gamepad(_)))
+    LaunchMapping::read(row)
 }
 
 impl ProjectSession {
@@ -161,13 +164,13 @@ pub(crate) fn edit(
     mapping: Option<LaunchMapping>,
     name: &str,
 ) -> Result<(), SessionError> {
-    if mapping.is_some_and(|m| !m.valid_control() || matches!(m.source, LaunchSource::Gamepad(_))) {
+    if mapping.is_some_and(|m| !m.valid_control()) {
         return Err(SessionError::InvalidEdit("invalid MIDI control"));
     }
     let (kind, track, slot, param, custom, builtin) = match target {
         SongMidiTarget::Mixer(t) => {
             if !allowed(t) {
-                return Err(SessionError::InvalidEdit("not a mixer target"));
+                return Err(SessionError::InvalidEdit("not a song MIDI target"));
             }
             let (kind, track) = t.address();
             let track = track

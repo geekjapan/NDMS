@@ -772,6 +772,31 @@ fn lens_trace_keeps_pass_through_pcm_and_captures_key_with_trigger() {
 }
 
 #[test]
+fn f2433_lens_reports_the_size_bin_width_and_span_of_its_fft() {
+    for (choice, size) in [512.0, 2048.0, 4096.0, 16384.0].into_iter().enumerate() {
+        let mut lens = fx(22, &[(4, choice as f32 / 3.0)], None);
+        let observer = lens.enable_observation().unwrap();
+        lens.process(
+            &mut [[0.5; 2]; 256],
+            ProcessContext {
+                start_frame: 0,
+                beat: 0.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+        let mut scope = [0.0; 22];
+        assert_eq!(observer.read_scope(&mut scope), 22);
+        assert_eq!(
+            scope[13..16],
+            [48_000.0 / size, size, size * 1000.0 / 48_000.0]
+        );
+    }
+}
+
+#[test]
 fn lens_main_and_key_reads_share_the_triggered_window() {
     let mut lens = fx(22, &[(36, 0.0)], None);
     let observer = lens.enable_observation().unwrap();

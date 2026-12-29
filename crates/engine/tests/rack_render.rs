@@ -1374,6 +1374,80 @@ fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
 }
 
 #[test]
+fn instrument_and_nested_drum_effect_previews_take_priority_over_cv_until_release() {
+    use ndms_engine::{EffectId, EffectTarget, NodeId};
+    use ndms_racks::HostedEffectAddress;
+    let folder = tempfile::tempdir().unwrap();
+    for nested in [false, true] {
+        let voice = Chain {
+            trigger: if nested { 36 } else { -1 },
+            instrument: Child {
+                kind: 0,
+                ..Child::default()
+            },
+            effects: vec![Child {
+                kind: 4,
+                ..Child::default()
+            }],
+            ..Default::default()
+        };
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains.push(if nested {
+            let mut drum = RackState::empty(RackKind::Drum);
+            drum.chains.push(voice);
+            Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                },
+                ..Default::default()
+            }
+        } else {
+            voice
+        });
+        let bytes = rack.encode().unwrap();
+        let mut track = instrument(3, "rack.bin", json!([note(36, 91, 17, 4800)]));
+        track["modulators"] = json!([{"id":0,"kind":4,"depth":1.0}]);
+        track["cvLinks"] = json!([{"source":0,"device":if nested {-100000} else {-1},"targetChain":0,"targetSlot":0,"param":7}]);
+        let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut reference = Renderer::prepare(&doc, RATE).unwrap();
+        let target = EffectTarget::Rack {
+            host: EffectId {
+                node: NodeId::Track(0),
+                slot: None,
+            },
+            child: HostedEffectAddress {
+                drum: nested.then_some(0),
+                chain: 0,
+                slot: 0,
+            },
+        };
+        let index = renderer
+            .effect_parameter_previews()
+            .position(|(id, param, _)| id == target && param == 7)
+            .unwrap();
+        for preview in [None, Some(0.), None] {
+            let mut actual = [[0.; 2]; 256];
+            let mut expected = actual;
+            reference.process(&mut expected);
+            assert!(expected.iter().any(|frame| frame[0].abs() > 0.001));
+            HEAP_OPS.set(Some(0));
+            renderer.set_effect_parameter_preview(index, preview);
+            renderer.process(&mut actual);
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            if preview.is_some() {
+                for frame in &mut expected {
+                    frame[0] = -frame[0];
+                }
+            }
+            assert_eq!(actual, expected, "nested {nested}, preview {preview:?}");
+        }
+    }
+}
+
+#[test]
 fn instrument_rack_gain_ramps_end_at_the_next_midi_event() {
     const FRAMES: usize = 4096;
     const EDIT: usize = 743;

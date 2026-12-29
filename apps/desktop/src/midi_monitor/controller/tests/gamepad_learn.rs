@@ -39,7 +39,7 @@ impl Input {
         self.source.sample(samples, self.now);
     }
 
-    fn apply(
+    pub(super) fn apply(
         &self,
         controller: &mut Controller,
         session: &mut ProjectSession,
@@ -64,7 +64,7 @@ impl Input {
         activity
     }
 
-    fn drive(
+    pub(super) fn drive(
         &mut self,
         controller: &mut Controller,
         session: &mut ProjectSession,

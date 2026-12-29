@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_mcp::{ApprovedPlugin, HostAction, HostOutcome, HostRequestError, PluginPermissions};
-use ndms_session::{DeviceKind, PluginId};
+use ndms_session::{DeviceId, DeviceKind, PluginId};
 
 use super::*;
 
@@ -762,6 +762,220 @@ fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and
     assert_eq!(session.document().manifest(), &before);
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
+}
+
+/// Nota's `TrackCollection.FindById` resolves track 0 to Master for every device tool.
+#[test]
+fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{RackEdit, RackHostedAddress, TrackId};
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: EFFECT.to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["master"] = json!({"devices":[{"builtinKind":5,"state":state}]});
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins,devices").unwrap()).unwrap();
+    server.set_plugin_catalog(session.stamp().generation, Some(catalog(1)), permissions());
+    server.poll(&mut session);
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(
+            result(&client.tool(
+                "add_plugin_effect",
+                json!({"trackId":0,"catalogIndex":0}),
+                None
+            )),
+            1
+        );
+    });
+    let insert = session.master_audio_device_id(1).unwrap();
+    let row = &session.document().manifest()["master"]["devices"][1];
+    assert_eq!(row["pluginId"], json!(EFFECT));
+    assert_eq!(row["bypassed"], true);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.master_audio_device_id(1), None);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.master_audio_device_id(1), Some(insert));
+
+    let root = session.master_audio_device_id(0).unwrap();
+    let activate = |session: &mut ProjectSession| {
+        let edit = RackEdit::ActivateHostedChild {
+            chain: 0,
+            slot: Some(0),
+            plugin_id: EFFECT,
+        };
+        session
+            .apply(session.stamp(), &[Command::EditRack { rack: root, edit }])
+            .unwrap();
+        let address = RackHostedAddress {
+            drum: None,
+            chain: 0,
+            slot: Some(0),
+        };
+        session.rack_hosted_id(root, address).unwrap()
+    };
+    let child = activate(&mut session);
+    let in_rack =
+        json!({"track":0,"chain":"audio","index":0,"rack":{"chain":0,"kind":"audio","slot":0}});
+    let on_master = json!({"track":0,"chain":"audio","index":1});
+    let mut hosts = std::collections::HashMap::<_, Gain>::new();
+    let mut run =
+        |server: &mut McpServer, session: &mut ProjectSession, tool: &str, args: Value| {
+            let client = Client(server.local_addr());
+            // A request is refused if the last published revision is older than the session.
+            server.poll(session);
+            thread::scope(|scope| {
+                let caller = scope.spawn(|| client.tool(tool, args, None));
+                let deadline = Instant::now() + TIMEOUT;
+                while !caller.is_finished() && Instant::now() < deadline {
+                    server.poll_with_host_requests(
+                        session,
+                        TransportView::default(),
+                        |_, _| unreachable!(),
+                        |_, _| unreachable!(),
+                        |session, request| {
+                            let HostAction::PluginParameters(action) = request.action() else {
+                                unreachable!()
+                            };
+                            assert_eq!(action.track, TrackId::MASTER);
+                            let response = action.prepare(hosts.entry(action.device).or_default());
+                            request.finish_plugin_parameters(session, response);
+                        },
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                caller.join().unwrap()
+            })
+        };
+
+    // Sharing the catalog alone does not share an instance that is not approved for processing.
+    for device in [&in_rack, &on_master] {
+        let denied = run(
+            &mut server,
+            &mut session,
+            "get_device_state",
+            json!({"device":device,"raw":true}),
+        );
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+    }
+    let share = |server: &mut McpServer, session: &ProjectSession, devices: &[DeviceId]| {
+        let mut approved = catalog(1);
+        for device in devices {
+            approved[0].share_parameters(*device);
+        }
+        server.set_plugin_catalog(session.stamp().generation, Some(approved), permissions());
+    };
+    share(&mut server, &session, &[child, insert]);
+
+    for (device, level) in [(&in_rack, 0.75), (&on_master, 0.25)] {
+        let before = session.document().manifest().clone();
+        let edited = result(&run(
+            &mut server,
+            &mut session,
+            "set_device_params",
+            json!({"device":device,"raw":[{"id":"vst2-p19","value":level}]}),
+        ));
+        assert_eq!(edited["parameters"][0]["value"], level);
+        let described = result(&run(
+            &mut server,
+            &mut session,
+            "describe_device",
+            json!({"device":device}),
+        ));
+        assert_eq!(described["identity"]["name"], "Fixture FX");
+        assert_eq!(described["parameters"][0]["value"], level);
+        let after = session.document().manifest().clone();
+        assert_ne!(after, before);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+    assert_eq!(
+        result(&run(
+            &mut server,
+            &mut session,
+            "add_effect_rack_mapping",
+            json!({"trackId":0,"deviceIndex":0,"macro":2,"chain":0,"targetDevice":0,"paramIndex":0,"rangeMin":1.0,"rangeMax":0.0}),
+        )),
+        0
+    );
+    result(&run(
+        &mut server,
+        &mut session,
+        "set_effect_rack_macro",
+        json!({"trackId":0,"deviceIndex":0,"macro":2,"value":0.75}),
+    ));
+    let read = json!({"device":in_rack,"raw":true});
+    let mapped = result(&run(&mut server, &mut session, "get_device_state", read));
+    assert_eq!(mapped["parameters"][0]["value"], 0.25);
+    owner(&mut server, &mut session, |client| {
+        let saved = result(&client.tool(
+            "get_plugin_state",
+            json!({"trackId":0,"deviceIndex":1}),
+            None,
+        ));
+        assert!(!saved.as_str().unwrap().is_empty());
+        let same = json!({"trackId":0,"deviceIndex":1,"base64State":saved});
+        assert!(result(&client.tool("set_plugin_state", same, None)).is_null());
+    });
+}
+
+/// Nota's `DeviceTools` edits every Master insert by index, hosted ones included.
+#[test]
+fn f1659_master_plugins_can_be_moved_bypassed_and_removed_by_index() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[],
+            "master":{"devices":[
+                {"builtinKind":0},
+                {"builtinKind":-1,"pluginId":EFFECT,"name":"Fixture FX","bypassed":true},
+            ]},
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let before = session.document().manifest().clone();
+    let hosted = session.master_audio_device_id(1).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    server.poll(&mut session);
+    owner(&mut server, &mut session, |client| {
+        for (tool, args) in [
+            (
+                "move_device",
+                json!({"trackId":0,"fromIndex":1,"toIndex":0}),
+            ),
+            (
+                "set_device_bypass",
+                json!({"trackId":0,"deviceIndex":0,"bypassed":false}),
+            ),
+        ] {
+            assert!(result(&client.tool(tool, args, None)).is_null());
+        }
+    });
+    assert_eq!(session.master_audio_device_id(0), Some(hosted));
+    let row = &session.document().manifest()["master"]["devices"][0];
+    assert_eq!(
+        (&row["pluginId"], &row["bypassed"]),
+        (&json!(EFFECT), &json!(false))
+    );
+    owner(&mut server, &mut session, |client| {
+        let args = json!({"trackId":0,"deviceIndex":0});
+        assert!(result(&client.tool("remove_device", args, None)).is_null());
+    });
+    assert_eq!(session.master_audio_device_id(1), None);
+    for _ in 0..3 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest(), &before);
 }
 
 #[test]

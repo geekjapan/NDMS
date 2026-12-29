@@ -39,6 +39,9 @@ impl crate::devices_editor::DeviceEditor {
         for ((_, device, plugin), approved) in playback.track_hosted_approvals(session) {
             share(device, plugin, approved.as_ref());
         }
+        for (device, plugin, approved) in playback.master_hosted_approvals(session) {
+            share(device, plugin, approved.as_ref());
+        }
         let rack_approvals = playback.rack_hosted_approvals(session);
         if !rack_approvals.is_empty() {
             for (device, plugin) in session.activated_rack_plugins() {
