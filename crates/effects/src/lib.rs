@@ -753,6 +753,11 @@ impl Effect {
             .any(|&(id, moving)| self.id == Some(id) && moving.contains(&(index as usize)))
     }
 
+    /// Adopt the latency that the graph of `next` compensates after an edit of a look-ahead.
+    pub fn adopt_latency_of(&mut self, next: &Self) {
+        self.lookahead = next.lookahead;
+    }
+
     /// What [`Self::playing_latency_frames`] reports once the control holds `value`.
     pub fn latency_frames_with(&mut self, index: u32, value: f32) -> usize {
         let moves = self.moves_look_ahead(index);

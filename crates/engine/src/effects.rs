@@ -490,12 +490,18 @@ impl Effects {
         // matches the new graph only after the mode is set on the live path.
         let fusion_mode = old.id() == Some("fusion") && matches!(index, 4 | 5);
         if new.id() != old.id()
-            || (!fusion_mode && new.latency_frames() != old.latency_frames())
+            || (!fusion_mode
+                && !old.moves_look_ahead(index)
+                && new.latency_frames() != old.latency_frames())
             || !old.supports_parameter(index)
         {
             return false;
         }
         old.set_parameter(index, value);
+        if old.moves_look_ahead(index) {
+            // Nota keeps the device and aligns the tracks again (EngineDeviceParams.cpp 126-131).
+            old.adopt_latency_of(new);
+        }
         let strip = match id.node {
             NodeId::Track(track) => track,
             NodeId::Master => previous.tails.len() - 1,
