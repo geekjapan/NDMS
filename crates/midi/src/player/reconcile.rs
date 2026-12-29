@@ -111,12 +111,16 @@ fn lookup(pairs: &[(u64, u64)], key: u64) -> Option<u64> {
         .map(|i| pairs[i].1)
 }
 
+/// Finer than the 1e-6 beats that Nota allows between two versions of one note
+/// (core/EngineLifecycle.cpp, `releaseVanishedClipNotes`). Splitting a clip rounds here.
+const ONSET_STEPS_PER_BEAT: f64 = (1 << 21) as f64;
+
+// Tracks and clips may move between two graphs, so a held note is known by its place in the
+// song. `track` is always an index of the newer graph.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Attack {
     track: usize,
-    clip: usize,
-    occurrence: u32,
-    start: u64,
+    onset: i64,
     role: u16,
     channel: u8,
     pitch: u8,
@@ -135,6 +139,13 @@ pub(super) struct Held {
 }
 
 impl Held {
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.off.total_cmp(&other.off))
+            .then(self.order.cmp(&other.order))
+    }
+
     fn edge(self, down: bool) -> MidiEvent {
         let pitch = self.key.pitch;
         MidiEvent {
@@ -165,12 +176,7 @@ impl MidiTimeline {
         if !self.collect_held(&self.edit.spans, frame as f64, phase, out) {
             return false;
         }
-        out.sort_unstable_by(|a, b| {
-            a.key
-                .cmp(&b.key)
-                .then_with(|| a.off.total_cmp(&b.off))
-                .then(a.order.cmp(&b.order))
-        });
+        out.sort_unstable_by(Held::order);
         true
     }
 
@@ -213,9 +219,8 @@ impl MidiTimeline {
                 route,
                 key: Attack {
                     track: on.event.track,
-                    clip: index.clip,
-                    occurrence: note_id as u32,
-                    start: note.start.to_bits(),
+                    onset: (clip.onset_beat(note, note_id as u32) * ONSET_STEPS_PER_BEAT).round()
+                        as i64,
                     role: on.event.role,
                     channel: on.event.channel,
                     pitch,
@@ -256,6 +261,7 @@ impl MidiTimeline {
 impl MidiPlayer {
     /// Compute frame-zero edges against the last rendered notes. More than one
     /// edit (including preview rollback) may arrive before the next sample.
+    /// `track_after` finds a track of the old timeline in the new one.
     pub fn reconcile_arrangement(
         &mut self,
         timeline: &mut MidiTimeline,
@@ -263,6 +269,7 @@ impl MidiPlayer {
         old: &MidiTimeline,
         window: std::ops::Range<u64>,
         phase: f64,
+        track_after: impl Fn(usize) -> Option<usize>,
     ) -> bool {
         let frame = window.start;
         self.clear_note_edit();
@@ -277,6 +284,17 @@ impl MidiPlayer {
                 held.id = old.edit.voice(held.id);
             }
         }
+        // The voices of a deleted track went away with its instrument.
+        previous
+            .held
+            .retain_mut(|held| match track_after(held.key.track) {
+                Some(track) => {
+                    held.key.track = track;
+                    true
+                }
+                None => false,
+            });
+        previous.held.sort_unstable_by(Held::order);
         if !timeline.held_before(frame, phase, &mut self.held) {
             return false;
         }

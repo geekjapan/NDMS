@@ -23,9 +23,43 @@ pub(crate) struct Step {
     pub count: usize,
 }
 
+/// Where a stage sits in its strip. It outlives the stage order, which any routing edit changes.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Tap {
+    Dry,
+    Insert(usize),
+    Aligned,
+    Post,
+    Cue,
+}
+
+/// A track index, or `MASTER`, and the tap.
+type Place = (usize, Tap);
+
+const MASTER: usize = usize::MAX;
+
+fn strip_of(node: NodeId) -> usize {
+    match node {
+        NodeId::Track(track) => track,
+        NodeId::Master => MASTER,
+    }
+}
+
+fn node_of(strip: usize) -> NodeId {
+    if strip == MASTER {
+        NodeId::Master
+    } else {
+        NodeId::Track(strip)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Graph {
     pub stages: Vec<Stage>,
+    // Sorted, so the audio thread can find the stages of the graph it replaces.
+    places: Vec<(Place, usize)>,
+    // Scratch for `continue_from`: the previous graph's stage for each stage.
+    before: Vec<Option<usize>>,
     pub waves: Vec<Step>,
     pub monitors: Option<Box<monitor::TrackMonitor>>,
     pub automated: bool,
@@ -97,6 +131,7 @@ pub(crate) struct Stage {
     pub rack_keys: Vec<(crate::RackKeyPath, Key)>,
     pub own_delay: Delay,
     pub arrival: usize,
+    place: Place,
     capture_source: Option<usize>,
 }
 
@@ -263,6 +298,7 @@ pub(crate) struct Input {
     pub from: usize,
     pub delay: Delay,
     gain: f32,
+    send: bool,
     enabled: bool,
     capture_allowed: bool,
 }
@@ -273,6 +309,7 @@ impl Input {
             from,
             delay: Delay::default(),
             gain: 1.0,
+            send: false,
             enabled: true,
             capture_allowed: false,
         }
@@ -355,7 +392,7 @@ impl Key {
     }
 
     fn continue_from(&mut self, previous: &mut Self) {
-        if self.from == previous.from && self.enabled && previous.enabled {
+        if self.enabled && previous.enabled {
             self.delay.continue_from(&mut previous.delay);
             if self.previous.is_some() && previous.previous.is_some() {
                 mem::swap(&mut self.previous, &mut previous.previous);
@@ -416,45 +453,72 @@ impl Key {
     }
 }
 
+/// Frames kept by a strip's compensation, so that another strip's latency can change its
+/// length without a gap (dsp/src/primitives/CompensationDelay.cpp 16).
+const COMPENSATION_FRAMES: usize = 1 << 16;
+
 #[derive(Debug, Default)]
 pub(crate) struct Delay {
-    frames: Vec<Frame>,
+    ring: Vec<Frame>,
     cursor: usize,
+    delay: usize,
+    // Frames written since the last reset. Older ring contents are stale and read as silence.
+    valid: usize,
 }
 
 impl Delay {
     fn new(frames: usize) -> Result<Self, MixerError> {
+        Self::with_history(frames, frames)
+    }
+
+    fn with_history(delay: usize, capacity: usize) -> Result<Self, MixerError> {
         Ok(Self {
-            frames: zeroed(frames)?,
+            ring: zeroed(capacity.max(delay))?,
             cursor: 0,
+            delay,
+            valid: 0,
         })
     }
 
+    /// Take over the audio in flight. A ring with room for another length keeps its history
+    /// and only moves the read position. An exact ring needs an equal length.
     fn continue_from(&mut self, previous: &mut Self) {
-        if self.frames.len() == previous.frames.len() {
+        if self.ring.len() == previous.ring.len() {
             mem::swap(self, previous);
+            mem::swap(&mut self.delay, &mut previous.delay);
         }
     }
 
     pub fn reset(&mut self) {
-        self.frames.fill([0.0; 2]);
         self.cursor = 0;
+        self.valid = 0;
     }
 
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.delay == 0
     }
 
     pub fn push(&mut self, frame: Frame) -> Frame {
-        if self.frames.is_empty() {
+        if self.delay == 0 {
             return frame;
         }
-        let previous = mem::replace(&mut self.frames[self.cursor], frame);
+        let from = if self.cursor >= self.delay {
+            self.cursor - self.delay
+        } else {
+            self.cursor + self.ring.len() - self.delay
+        };
+        let delayed = if self.valid < self.delay {
+            [0.0; 2]
+        } else {
+            self.ring[from]
+        };
+        self.ring[self.cursor] = frame;
+        self.valid = self.ring.len().min(self.valid + 1);
         self.cursor += 1;
-        if self.cursor == self.frames.len() {
+        if self.cursor == self.ring.len() {
             self.cursor = 0;
         }
-        previous
+        delayed
     }
 }
 
@@ -595,23 +659,78 @@ fn muted(strip: &Strip) -> bool {
 }
 
 impl Graph {
-    pub(crate) fn continue_delays(&mut self, previous: &mut Self) {
-        for (stage, old) in self.stages.iter_mut().zip(&mut previous.stages) {
+    /// Keep the audio in every delay line whose path is in both graphs. The closures find
+    /// this graph's strips and inserts in the previous one. Nota keys these lines by track ID,
+    /// target ID and send (routing/EngineRouting.cpp 663-712).
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        node_before: impl Fn(NodeId) -> Option<NodeId>,
+        insert_before: impl Fn(EffectId) -> Option<EffectId>,
+    ) {
+        let strip_before = |strip| node_before(node_of(strip)).map(strip_of);
+        for (stage, before) in self.stages.iter().zip(&mut self.before) {
+            let (strip, tap) = stage.place;
+            let place = match tap {
+                Tap::Insert(slot) => insert_before(EffectId {
+                    node: node_of(strip),
+                    slot: Some(slot),
+                })
+                .and_then(|id| Some((strip_of(id.node), Tap::Insert(id.slot?)))),
+                tap => strip_before(strip).map(|strip| (strip, tap)),
+            };
+            *before = place.and_then(|place| {
+                let index = previous
+                    .places
+                    .binary_search_by_key(&place, |&(place, _)| place)
+                    .ok()?;
+                Some(previous.places[index].1)
+            });
+        }
+        for index in 0..self.stages.len() {
+            let Some(old_index) = self.before[index] else {
+                continue;
+            };
+            let (ready, pending) = self.stages.split_at_mut(index);
+            let stage = &mut pending[0];
+            let (old_ready, old_pending) = previous.stages.split_at_mut(old_index);
+            let old = &mut old_pending[0];
             stage.own_delay.continue_from(&mut old.own_delay);
-            for (input, old) in stage.inputs.iter_mut().zip(&mut old.inputs) {
-                if input.from == old.from && input.enabled && old.enabled {
+            for input in stage.inputs.iter_mut().filter(|input| input.enabled) {
+                let Some(from) = strip_before(ready[input.from].place.0) else {
+                    continue;
+                };
+                if let Some(old) = old.inputs.iter_mut().find(|old| {
+                    old.enabled
+                        && old.send == input.send
+                        && old_ready[old.from].place.0 == from
+                        && old.delay.ring.len() == input.delay.ring.len()
+                }) {
                     input.delay.continue_from(&mut old.delay);
                 }
             }
-            if let (Some(key), Some(old)) = (&mut stage.key, &mut old.key) {
+            let same_source =
+                |key: &Key, old: &Key| key.from.and_then(|from| self.before[from]) == old.from;
+            if let (Some(key), Some(old)) = (&mut stage.key, &mut old.key)
+                && same_source(key, old)
+            {
                 key.continue_from(old);
             }
-            for ((path, key), (old_path, old)) in stage.rack_keys.iter_mut().zip(&mut old.rack_keys)
-            {
-                if path == old_path {
+            for (path, key) in &mut stage.rack_keys {
+                if let Some((_, old)) = old
+                    .rack_keys
+                    .iter_mut()
+                    .find(|(old_path, old)| old_path == path && same_source(key, old))
+                {
                     key.continue_from(old);
                 }
             }
+        }
+        if let (Some(monitors), Some(old)) = (&mut self.monitors, &mut previous.monitors) {
+            monitors.continue_from(old, |track| match node_before(NodeId::Track(track)) {
+                Some(NodeId::Track(track)) => Some(track),
+                _ => None,
+            });
         }
     }
 
@@ -662,9 +781,11 @@ impl Graph {
             let source = matches!(strip.kind, Kind::Audio | Kind::Instrument).then_some(index);
             let dry_source = source
                 .filter(|_| connections.own_solo[index] || strip.cue || !connections.solo[index]);
+            let place = |tap| (strip_of(strip.id), tap);
             let dry = builder.stage(
                 Operation::Source(dry_source, strip.id),
                 strip.source_latency.frames(),
+                place(Tap::Dry),
             );
             builder.stages[dry].capture_source = source.filter(|_| dry_source.is_none());
             if let Some(key) = strip.instrument_key.filter(|_| dry_source.is_some()) {
@@ -686,6 +807,7 @@ impl Graph {
                         lanes: insert.lanes,
                     },
                     insert.latency,
+                    place(insert.id.slot.map_or(Tap::Insert(0), Tap::Insert)),
                 );
                 builder.connect(effect, Input::new(wet));
                 if let Some(key) = insert.key {
@@ -706,9 +828,10 @@ impl Graph {
                 && strip.latency < max_latency
             {
                 let frames = (max_latency - strip.latency).min(u16::MAX as usize);
-                let compensated = builder.stage(Operation::Compensation, frames);
+                let compensated =
+                    builder.stage(Operation::Compensation, frames, place(Tap::Aligned));
                 let mut input = Input::new(wet);
-                input.delay = Delay::new(frames)?;
+                input.delay = Delay::with_history(frames, COMPENSATION_FRAMES)?;
                 builder.connect(compensated, input);
                 wet = compensated;
             }
@@ -722,6 +845,7 @@ impl Graph {
                     pan: strip.pan.clone(),
                 }),
                 0,
+                place(Tap::Post),
             );
             builder.connect(post, Input::new(wet));
             taps.push(Taps { dry, wet, post });
@@ -736,6 +860,7 @@ impl Graph {
                 pan: Control::new(0.0),
             }),
             0,
+            (MASTER, Tap::Cue),
         );
         let mut routing_order: Vec<_> = (0..master_index).collect();
         routing_order.sort_by_key(|&index| match strips[index].kind {
@@ -767,6 +892,7 @@ impl Graph {
                         connections.routes_without_solo(&strips, source, target);
                     input.enabled = input.capture_allowed && connections.solo[source];
                     input.gain = gain;
+                    input.send = true;
                     builder.connect(taps[target].dry, input);
                 }
             }
@@ -1044,7 +1170,7 @@ struct Builder {
 }
 
 impl Builder {
-    fn stage(&mut self, operation: Operation, latency: usize) -> usize {
+    fn stage(&mut self, operation: Operation, latency: usize, place: Place) -> usize {
         let index = self.stages.len();
         self.stages.push(Stage {
             operation,
@@ -1054,6 +1180,7 @@ impl Builder {
             rack_keys: Vec::new(),
             own_delay: Delay::default(),
             arrival: latency,
+            place,
             capture_source: None,
         });
         index
@@ -1124,6 +1251,8 @@ impl Builder {
             positions[stage] = position;
         }
         let mut graph = Graph {
+            before: vec![None; self.stages.len()],
+            places: Vec::with_capacity(self.stages.len()),
             stages: self.stages,
             waves: Vec::new(),
             main: positions[main],
@@ -1199,6 +1328,11 @@ impl Builder {
             }
             stage.buffer = zeroed(self.block)?;
         }
+        let places = graph.stages.iter().enumerate();
+        graph
+            .places
+            .extend(places.map(|(index, stage)| (stage.place, index)));
+        graph.places.sort_unstable();
         Ok(graph)
     }
 }

@@ -392,6 +392,12 @@ impl Clip {
         (length > 0.0).then_some(length)
     }
 
+    /// Where a note of the arrangement starts to sound, before any articulation or track shift.
+    pub fn onset_beat(&self, note: &Note, occurrence: u32) -> f64 {
+        let window = self.arrangement_occurrence(occurrence);
+        window.origin + note.start.max(window.begin)
+    }
+
     pub fn expression_at(
         &self,
         note: &Note,
