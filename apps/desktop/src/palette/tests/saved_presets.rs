@@ -302,3 +302,140 @@ fn f1880_a_preset_on_a_new_track_brings_no_clip() {
     assert_eq!(after.len(), 2);
     assert!(after[1]["midiClips"].as_array().is_none_or(Vec::is_empty));
 }
+
+/// A folder with one installed sample pack of a single note.
+fn pack_folder(app: &mut Desktop, ctx: &Context) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let pack = root.join("Downloaded/Harbor Keys");
+    std::fs::create_dir_all(&pack).unwrap();
+    let tone = |i: usize| (0.4 * (std::f64::consts::TAU * 261.63 * i as f64 / 48e3).sin()) as f32;
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: (0..12_000).map(|i| [tone(i); 2]).collect(),
+    }
+    .write_wav(&pack.join("Key.wav"))
+    .unwrap();
+    std::fs::write(pack.join(".nota-pack"), "harbor-keys").unwrap();
+    std::fs::write(pack.join("main.sfz"), "<region> sample=Key.wav key=61").unwrap();
+    app.browser.approve_folder(ctx, &root).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.browser.pack_presets(ctx).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no pack was found");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    directory
+}
+
+fn wait_for_sound(app: &mut Desktop, ctx: &Context) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.palette_sound.is_some() {
+        app.poll_panels(ctx);
+        assert!(std::time::Instant::now() < deadline, "no sound was loaded");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+}
+
+/// DeviceInsertService.cs 584-672 for a preset file and a factory preset of Mosaic.
+#[test]
+fn f1880_mosaic_sounds_of_the_factory_and_of_packs_go_in_from_the_palette_in_one_undo() {
+    for (query, name, row) in [
+        ("#harbor keys", "Harbor Keys", "Mosaic · Harbor Keys"),
+        ("#felt piano", "Felt Piano", "Factory preset"),
+    ] {
+        // An empty track, another instrument, the same Mosaic, and a rack that keeps its place.
+        for (kind, tracks) in [(-2, 1), (6, 1), (17, 1), (3, 2)] {
+            let ctx = Context::default();
+            let mut app = desktop(&ctx);
+            let _packs = pack_folder(&mut app, &ctx);
+            open_project(
+                &mut app,
+                &ctx,
+                json!([{"type":1,"name":"Keys","instrument":{"kind":kind}}]),
+            );
+            let before = session(&app).document().manifest().clone();
+            let start = session(&app).stamp();
+            open(&mut app, &ctx);
+            let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+            assert!(
+                nodes.iter().any(|(_, node)| node
+                    .label()
+                    .or(node.value())
+                    .is_some_and(|text| text.contains(row))),
+                "{name} on {kind}"
+            );
+            app.toggle_palette(&ctx);
+            insert(&mut app, &ctx, query);
+            assert_eq!(
+                session(&app).stamp(),
+                start,
+                "{name}: read off the UI thread"
+            );
+            wait_for_sound(&mut app, &ctx);
+            assert_eq!(
+                session(&app).stamp().revision,
+                start.revision + 1,
+                "{name} on {kind}"
+            );
+            let rows = self::tracks(&app);
+            assert_eq!(rows.len(), tracks);
+            let track = session(&app).track_id(tracks - 1).unwrap();
+            assert_eq!(rows[tracks - 1]["instrument"]["kind"], 17);
+            let zones = session(&app).mosaic_zone_layout(track).unwrap();
+            assert!(!zones.is_empty(), "{name} on {kind}");
+            if name == "Harbor Keys" {
+                assert_eq!(zones[0].keys, [61, 61]);
+            }
+            if tracks == 2 {
+                assert_eq!(rows[0], before["tracks"][0]);
+                assert_eq!(rows[1]["name"], name);
+                assert!(rows[1]["midiClips"].as_array().is_none_or(Vec::is_empty));
+            }
+            let notice = app.palette_undo.as_ref().unwrap();
+            assert_eq!(notice.stamp, session(&app).stamp());
+            assert_eq!(notice.message, format!("Applied {name}"));
+            assert_eq!(app.palette_usage.recent.len(), 1);
+            let after = session(&app).document().manifest().clone();
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(session(&app).document().manifest(), &before);
+            app.dispatch(Action::Redo, &ctx);
+            assert_eq!(session(&app).document().manifest(), &after);
+        }
+    }
+}
+
+#[test]
+fn f1880_a_mosaic_sound_waits_for_nothing_else_and_never_lands_on_a_changed_project() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let packs = pack_folder(&mut app, &ctx);
+    open_project(
+        &mut app,
+        &ctx,
+        json!([{"type":1,"name":"Keys","instrument":{"kind":17}}]),
+    );
+    insert(&mut app, &ctx, "#harbor keys");
+    let track = session(&app).track_id(0).unwrap();
+    app.edit(&ctx, |session| {
+        session.apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Lead".into(),
+            }],
+        )
+    });
+    let changed = session(&app).document().manifest().clone();
+    wait_for_sound(&mut app, &ctx);
+    assert_eq!(session(&app).document().manifest(), &changed);
+    assert!(app.palette_undo.is_none());
+    assert!(app.palette_usage.recent.is_empty());
+
+    // A pack whose audio has gone says so and changes nothing.
+    let audio = packs.path().join("Downloaded/Harbor Keys/Key.wav");
+    std::fs::remove_file(audio).unwrap();
+    insert(&mut app, &ctx, "#harbor keys");
+    wait_for_sound(&mut app, &ctx);
+    assert_eq!(session(&app).document().manifest(), &changed);
+    assert!(app.palette_undo.is_none());
+}

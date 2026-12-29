@@ -23,13 +23,17 @@ type Prepare =
 
 /// A Mosaic sound of an installed sample pack. Its samples are read when it is used.
 pub(crate) struct PackPreset {
-    pub(super) name: String,
+    pub(crate) name: String,
     pack: String,
-    pub(super) patch: PresetPatch,
+    pub(crate) patch: PresetPatch,
     prepare: Box<Prepare>,
 }
 
 impl PackPreset {
+    pub(crate) fn pack(&self) -> &str {
+        &self.pack
+    }
+
     pub(super) fn prepare(
         &self,
         cancelled: &dyn Fn() -> bool,
@@ -104,7 +108,7 @@ impl Packs {
         self.outdated = true;
     }
 
-    pub(super) fn update(&mut self, ctx: &Context, folder: Option<&Path>) {
+    fn update(&mut self, ctx: &Context, folder: Option<&Path>) {
         if self.folder.as_deref() != folder {
             self.folder = folder.map(Path::to_owned);
             self.presets.clear();
@@ -196,5 +200,24 @@ impl Packs {
             .iter()
             .find(|preset| preset.name == name)
             .cloned()
+    }
+}
+
+impl super::BrowserState {
+    /// Follows the folder of the packs. Presets that were found since the last call are listed.
+    pub(super) fn update_packs(&mut self, ctx: &Context) {
+        let folder = self.sample_pack_folder().cloned();
+        self.devices.packs.update(ctx, folder.as_deref());
+    }
+
+    /// The presets under Packs, after looking for new ones.
+    pub(crate) fn pack_presets(&mut self, ctx: &Context) -> &[Arc<PackPreset>] {
+        self.update_packs(ctx);
+        self.listed_packs()
+    }
+
+    /// The presets under Packs that the last look found.
+    pub(crate) fn listed_packs(&self) -> &[Arc<PackPreset>] {
+        &self.devices.packs.presets
     }
 }

@@ -703,6 +703,7 @@ struct Desktop {
     palette_return_focus: Option<egui::Id>,
     palette_undo: Option<palette::UndoNotice>,
     palette_kit: Option<palette::PendingKit>,
+    palette_sound: Option<palette::PendingSound>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -941,6 +942,7 @@ impl Desktop {
             palette_return_focus: None,
             palette_undo: None,
             palette_kit: None,
+            palette_sound: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -5061,6 +5063,7 @@ impl Desktop {
             self.palette_kit = None;
             self.error("Could not import audio or apply a library action", error);
         }
+        self.finish_palette_sound(ctx);
     }
 
     fn suspend_remote(&mut self) {

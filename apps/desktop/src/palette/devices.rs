@@ -2,23 +2,27 @@
 // Insertion targeting adapted from Nota PaletteTargets.cs and DeviceInsertService.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use eframe::egui::{self, Context, Id, Modifiers};
 use ndms_instruments::factory_kits::{Kit, factory_kits};
 use ndms_plugins::{PluginDescriptor, PluginId};
 use ndms_session::preset::{self, PresetPatch, PresetTarget};
-use ndms_session::{Command, DeviceId, DeviceKind, SessionError, Stamp, TrackId, TrackKind};
+use ndms_session::{
+    Command, DeviceId, DeviceKind, PreparedFactoryMosaicPreset, SessionError, Stamp, TrackId,
+    TrackKind,
+};
 
 use crate::devices_editor::{chain_rows, registered_slug, stage_values};
 use crate::settings::plugin_visibility::plugin_stage;
 use crate::{
     Action, Desktop, View, Workspace,
-    browser::{BrowserState, PaletteDevice},
+    browser::{BrowserState, PaletteDevice, device_drop, mosaic_packs::PackPreset},
 };
 
 use super::{UsageKey, UserPresetId, semantic};
 
+const MOSAIC: i32 = 17;
 const STAGES: [DeviceKind; 3] = [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi];
 
 #[derive(Clone, PartialEq)]
@@ -27,9 +31,24 @@ enum Source {
     Plugin(Box<PluginDescriptor>, String),
     Factory(&'static str),
     User(PresetPatch),
+    Pack(Pack),
     /// The flag says whether the device can be made: a plug-in has to be in the approved catalog.
     Saved(PaletteDevice, bool),
     Kit(&'static str),
+}
+
+/// A Mosaic sound of an installed sample pack, and how the palette describes it.
+#[derive(Clone)]
+struct Pack {
+    preset: Arc<PackPreset>,
+    detail: String,
+}
+
+/// A new look at the folder lists the same preset again.
+impl PartialEq for Pack {
+    fn eq(&self, other: &Self) -> bool {
+        (self.preset.pack(), &self.preset.name) == (other.preset.pack(), &other.preset.name)
+    }
 }
 
 impl Source {
@@ -39,7 +58,7 @@ impl Source {
             Self::Plugin(plugin, _) => UsageKey::Plugin(plugin.id),
             Self::Factory(id) => UsageKey::Factory(std::borrow::Cow::Borrowed(id)),
             Self::Kit(id) => UsageKey::Kit(builtin, std::borrow::Cow::Borrowed(id)),
-            Self::User(_) | Self::Saved(..) => {
+            Self::User(_) | Self::Pack(_) | Self::Saved(..) => {
                 UsageKey::User(UserPresetId::new(stage, builtin, name))
             }
         }
@@ -49,6 +68,17 @@ impl Source {
         match self {
             Self::Plugin(plugin, _) => Some(plugin.id),
             Self::Saved(preset, _) => preset.plugin(),
+            _ => None,
+        }
+    }
+
+    /// The browser's source of a Mosaic sound, whose samples have to be read before it is used.
+    fn sound(&self, builtin: i32) -> Option<device_drop::Source> {
+        match self {
+            Self::Pack(pack) => Some(device_drop::Source::Pack(pack.preset.clone())),
+            Self::Factory(id) if builtin == MOSAIC => preset::browser_factory_catalog()
+                .find(|row| row.id == *id)
+                .map(device_drop::Source::Factory),
             _ => None,
         }
     }
@@ -93,6 +123,7 @@ impl Entry {
             Source::Builtin => family(self.stage),
             Source::Factory(_) => "Factory preset",
             Source::User(_) | Source::Saved(..) => "User preset",
+            Source::Pack(pack) => &pack.detail,
             Source::Kit(_) if self.builtin == 12 => "Rhythm · Drum kit",
             Source::Kit(_) => "Drum Rack · Drum kit",
         }
@@ -225,8 +256,8 @@ fn builtins() -> &'static [Entry] {
 fn factory() -> &'static [Entry] {
     static ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
-        preset::factory_catalog()
-            .iter()
+        // Mosaic's own sounds come from the browser's catalog.
+        preset::browser_factory_catalog()
             .map(|preset| {
                 Entry::new(
                     preset.name().into(),
@@ -318,6 +349,27 @@ pub(super) fn user_presets(browser: &BrowserState, plugins: &[Entry]) -> Vec<Ent
                 descriptor,
             )
         }))
+        .chain(browser.listed_packs().iter().map(|preset| {
+            let (stage, builtin) = (preset.patch.kind, preset.patch.builtin_kind);
+            let pack = preset.pack();
+            let detail = format!("Mosaic · {pack}");
+            Entry::new(
+                preset.name.clone(),
+                stage,
+                builtin,
+                Source::Pack(Pack {
+                    preset: preset.clone(),
+                    detail: detail.clone(),
+                }),
+                &format!("{detail} pack"),
+                semantic::Descriptor::preset(
+                    stage,
+                    builtin,
+                    &semantic::normalize(&preset.name),
+                    &semantic::normalize(pack),
+                ),
+            )
+        }))
         .collect()
 }
 
@@ -375,14 +427,16 @@ impl ItemId {
     fn patch(&self, browser: &BrowserState) -> Option<(PresetPatch, (String, String))> {
         match &self.source {
             Source::Builtin | Source::Plugin(..) | Source::Saved(..) | Source::Kit(_) => None,
-            Source::Factory(id) => preset::factory_catalog()
-                .iter()
+            Source::Factory(id) => preset::browser_factory_catalog()
                 .find(|row| {
                     row.id == *id && row.kind == self.stage && row.builtin_kind == self.builtin
                 })
                 .and_then(|row| {
                     Some((row.placement_patch()?, (row.id.clone(), row.name().into())))
                 }),
+            Source::Pack(Pack { preset, .. }) => {
+                Some((preset.patch.clone(), (String::new(), preset.name.clone())))
+            }
             Source::User(expected) => browser
                 .palette_presets()
                 .find(|(name, patch)| *name == self.name && patch == expected)
@@ -502,12 +556,19 @@ impl Target {
                     Ok(Destination::Apply { track })
                 }
                 Some(current)
-                    if matches!(source, Source::Factory(_) | Source::User(_))
-                        && current == i64::from(builtin) =>
+                    if matches!(
+                        source,
+                        Source::Factory(_) | Source::User(_) | Source::Pack(_)
+                    ) && current == i64::from(builtin) =>
                 {
                     Ok(Destination::Apply { track })
                 }
-                Some(3 | 4) if matches!(source, Source::Factory(_) | Source::User(_)) => {
+                Some(3 | 4)
+                    if matches!(
+                        source,
+                        Source::Factory(_) | Source::User(_) | Source::Pack(_)
+                    ) =>
+                {
                     Ok(Destination::New)
                 }
                 Some(3 | 4) if matches!(builtin, 3 | 4 | 20) => {
@@ -761,6 +822,7 @@ impl Insert {
         &self,
         workspace: &Workspace,
         browser: &BrowserState,
+        sound: Option<PreparedFactoryMosaicPreset>,
     ) -> Result<(TrackId, usize, Vec<Command>, bool), SessionError> {
         use Destination::*;
         const UNAVAILABLE: SessionError =
@@ -893,6 +955,13 @@ impl Insert {
                 (track, 0, commands)
             }
         };
+        if let Some(preset) = sound {
+            commands.push(Command::LoadFactoryMosaicPreset {
+                track,
+                chain: None,
+                preset,
+            });
+        }
         if let Some((patch, tag)) = patch {
             commands.push(Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace { track, index },
@@ -919,6 +988,20 @@ pub(crate) struct PendingKit {
     kit: &'static Kit,
     name: String,
     usage: UsageKey,
+}
+
+/// A Mosaic sound whose samples are being read. It then goes where the user asked for it.
+pub(crate) struct PendingSound {
+    insert: Insert,
+    place: Place,
+    load: device_drop::MosaicLoad,
+}
+
+/// Where the palette was open.
+#[derive(Clone, Copy)]
+struct Place {
+    viewport: egui::ViewportId,
+    modular: bool,
 }
 
 impl Desktop {
@@ -988,7 +1071,7 @@ impl Desktop {
         use crate::arrangement::add_track::{AddTrack, NewTrack};
         use crate::browser::{
             DEFAULT_RHYTHM_KIT,
-            device_drop::{self, Placement, RHYTHM},
+            device_drop::{Placement, RHYTHM},
         };
         let item = &insert.item;
         if !matches!(item.source, Source::Builtin)
@@ -1090,24 +1173,84 @@ impl Desktop {
             self.await_palette_kit(insert, kit, name, ctx);
             return;
         }
-        let (track, index, commands, new_track) = match insert.commands(workspace, &self.browser) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.palette.as_mut().unwrap().device_notice = Some(error.to_string());
-                return;
-            }
+        let place = Place {
+            viewport: self.palette_host,
+            modular: self
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.modular.is_some()),
         };
-        let mut failure = None;
-        self.edit(ctx, |session| {
-            let result = session.apply(insert.stamp, &commands);
-            failure = result.as_ref().err().map(ToString::to_string);
-            result
-        });
-        let palette = self.palette.as_mut().unwrap();
-        palette.device_notice = failure;
-        if palette.device_notice.is_some() {
+        if let Some(source) = insert.item.source.sound(insert.item.builtin)
+            && let Some(load) = device_drop::load_sound(&source, ctx)
+        {
+            let keep_open = insert.mode.keep_open;
+            self.palette_sound = Some(PendingSound {
+                insert,
+                place,
+                load,
+            });
+            if !keep_open {
+                self.toggle_palette(ctx);
+            }
             return;
         }
+        let failure = self.place_palette_item(&insert, None, place, ctx).err();
+        let failed = failure.is_some();
+        if let Some(palette) = &mut self.palette {
+            palette.device_notice = failure;
+        }
+        if !failed && !insert.mode.keep_open && self.palette.is_some() {
+            self.toggle_palette(ctx);
+        }
+    }
+
+    /// Places a sound whose samples have been read since the palette asked for it.
+    pub(crate) fn finish_palette_sound(&mut self, ctx: &Context) {
+        let Some(sound) = self
+            .palette_sound
+            .as_ref()
+            .and_then(|pending| pending.load.get())
+        else {
+            return;
+        };
+        if self.recording.busy() || self.device_editing_blocked() {
+            return;
+        }
+        let sound = sound.clone();
+        let PendingSound { insert, place, .. } = self.palette_sound.take().expect("ready sound");
+        let result = sound.and_then(|sound| {
+            let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+            if session.is_none_or(|session| session.stamp() != insert.stamp) {
+                return Err(
+                    "The project changed before the palette item could be inserted.".into(),
+                );
+            }
+            self.place_palette_item(&insert, Some(sound), place, ctx)
+        });
+        if let Err(problem) = result {
+            self.status(problem);
+        }
+        ctx.request_repaint();
+    }
+
+    fn place_palette_item(
+        &mut self,
+        insert: &Insert,
+        sound: Option<PreparedFactoryMosaicPreset>,
+        place: Place,
+        ctx: &Context,
+    ) -> Result<(), String> {
+        let workspace = self.workspace.as_ref().expect("palette needs a workspace");
+        let (track, index, commands, new_track) = insert
+            .commands(workspace, &self.browser, sound)
+            .map_err(|error| error.to_string())?;
+        let mut result = Ok(());
+        self.edit(ctx, |session| {
+            let edit = session.apply(insert.stamp, &commands);
+            result = edit.as_ref().map(|_| ()).map_err(ToString::to_string);
+            edit
+        });
+        result?;
         let workspace = self.workspace.as_mut().expect("palette needs a workspace");
         let stamp = workspace.session.stamp();
         if new_track {
@@ -1122,7 +1265,7 @@ impl Desktop {
             self.device_editor
                 .select_palette_device(stamp, track, device);
         }
-        if palette.modular.is_none() {
+        if !place.modular {
             self.show_devices_detail();
         }
         let message = format!("Applied {}", insert.item.name);
@@ -1135,24 +1278,25 @@ impl Desktop {
         );
         if stamp != insert.stamp {
             self.palette_undo = Some(UndoNotice {
-                viewport: self.palette_host,
+                viewport: place.viewport,
                 stamp,
                 message,
-                expires: ctx.input_for(self.palette_host, |input| input.time) + 5.0,
+                expires: ctx.input_for(place.viewport, |input| input.time) + 5.0,
             });
         }
-        if insert.mode.keep_open {
-            if let Some(palette) = &mut self.palette {
-                palette.device_target = Target {
-                    track: Some(track),
-                    anchor: device,
-                };
-                palette.focus_search = true;
-                ctx.request_repaint_of(self.palette_host);
-            }
-        } else if self.palette.is_some() {
-            self.toggle_palette(ctx);
+        if insert.mode.keep_open
+            && self.palette_host == place.viewport
+            && let Some(palette) = &mut self.palette
+            && palette.device_target == insert.target
+        {
+            palette.device_target = Target {
+                track: Some(track),
+                anchor: device,
+            };
+            palette.focus_search = true;
+            ctx.request_repaint_of(place.viewport);
         }
+        Ok(())
     }
 
     fn await_palette_kit(
@@ -1269,7 +1413,7 @@ fn grain_palette_replacement_matches_a_fresh_preset() {
             .unwrap();
         let stamp = workspace.session.stamp();
         let insert = Insert::new(stamp, target, entry, Mode::default());
-        let (_, _, commands, _) = insert.commands(&workspace, &browser).unwrap();
+        let (_, _, commands, _) = insert.commands(&workspace, &browser, None).unwrap();
         workspace.session.apply_manual(stamp, &commands).unwrap();
         preset::capture(&workspace.session, track, DeviceKind::Instrument, 0)
             .unwrap()

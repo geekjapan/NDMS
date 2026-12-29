@@ -16,7 +16,7 @@ pub(crate) mod kit_samples;
 mod library;
 mod modular;
 pub(crate) mod mosaic;
-mod mosaic_packs;
+pub(crate) mod mosaic_packs;
 mod navigation;
 mod presets;
 mod projects;
@@ -1364,8 +1364,7 @@ impl BrowserState {
                                 _ => DeviceKind::Midi,
                             };
                             if stage == DeviceKind::Instrument {
-                                let folder = self.sample_pack_folder().cloned();
-                                self.devices.packs.update(ui.ctx(), folder.as_deref());
+                                self.update_packs(ui.ctx());
                             }
                             let (changed, edits, saved) = self.devices.show(
                                 ui,

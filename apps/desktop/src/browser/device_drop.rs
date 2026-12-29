@@ -25,7 +25,7 @@ pub(crate) const RHYTHM: i32 = 12;
 
 type TaggedPatch = (PresetPatch, (String, String));
 
-type MosaicLoad = Arc<OnceLock<Result<PreparedFactoryMosaicPreset, String>>>;
+pub(crate) type MosaicLoad = Arc<OnceLock<Result<PreparedFactoryMosaicPreset, String>>>;
 
 #[derive(Clone)]
 pub(crate) enum Source {
@@ -391,6 +391,46 @@ pub(crate) struct Plan {
     pub(crate) created_track: Option<TrackId>,
 }
 
+/// Prepare the samples of a Mosaic sound off the UI thread. The work stops when the result is
+/// dropped. None for a source that has no samples of its own.
+pub(crate) fn load_sound(source: &Source, ctx: &Context) -> Option<MosaicLoad> {
+    match source {
+        Source::Pack(_) => {}
+        Source::Factory(row)
+            if (row.kind, row.builtin_kind) == (DeviceKind::Instrument, MOSAIC) => {}
+        _ => return None,
+    }
+    let source = source.clone();
+    let load = MosaicLoad::default();
+    let worker = Arc::downgrade(&load);
+    let repaint = ctx.clone();
+    let task = std::thread::Builder::new()
+        .name("browser-mosaic".into())
+        .spawn(move || {
+            let cancelled = || worker.strong_count() == 0;
+            let prepared = match &source {
+                Source::Pack(preset) => preset.prepare(&cancelled),
+                Source::Factory(row) => ndms_session::factory_mosaic_presets()
+                    .iter()
+                    .find(|preset| preset.name == row.name())
+                    .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
+                    .and_then(|preset| {
+                        PreparedFactoryMosaicPreset::prepare(preset, cancelled)
+                            .map_err(|error| error.to_string())
+                    }),
+                _ => unreachable!("only a Mosaic sound is prepared"),
+            };
+            if let Some(load) = worker.upgrade() {
+                let _ = load.set(prepared);
+                repaint.request_repaint();
+            }
+        });
+    if let Err(error) = task {
+        let _ = load.set(Err(error.to_string()));
+    }
+    Some(load)
+}
+
 impl Request {
     fn queue(mut self, ctx: &Context) {
         if matches!(self.source, Source::Builtin(DeviceKind::Instrument, RHYTHM))
@@ -420,42 +460,7 @@ impl Request {
             }
             self.source = Source::Rhythm(kit);
         }
-        let sound = match &self.source {
-            Source::Pack(_) => true,
-            Source::Factory(row) => {
-                row.kind == DeviceKind::Instrument && row.builtin_kind == MOSAIC
-            }
-            _ => false,
-        };
-        if sound {
-            let source = self.source.clone();
-            let load = MosaicLoad::default();
-            let worker = Arc::downgrade(&load);
-            let repaint = ctx.clone();
-            let task = std::thread::Builder::new()
-                .name("browser-mosaic".into())
-                .spawn(move || {
-                    let cancelled = || worker.strong_count() == 0;
-                    let prepared = match &source {
-                        Source::Pack(preset) => preset.prepare(&cancelled),
-                        Source::Factory(row) => ndms_session::factory_mosaic_presets()
-                            .iter()
-                            .find(|preset| preset.name == row.name())
-                            .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
-                            .and_then(|preset| {
-                                PreparedFactoryMosaicPreset::prepare(preset, cancelled)
-                                    .map_err(|error| error.to_string())
-                            }),
-                        _ => unreachable!("only a Mosaic sound is prepared"),
-                    };
-                    if let Some(load) = worker.upgrade() {
-                        let _ = load.set(prepared);
-                        repaint.request_repaint();
-                    }
-                });
-            if let Err(error) = task {
-                let _ = load.set(Err(error.to_string()));
-            }
+        if let Some(load) = load_sound(&self.source, ctx) {
             self.source = Source::Mosaic(Box::new(self.source), load);
         }
         ctx.data_mut(|data| data.insert_temp(REQUEST.into(), Some(self)));

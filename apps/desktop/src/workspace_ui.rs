@@ -2830,22 +2830,28 @@ impl Desktop {
             self.device_editor.close_window();
             return;
         }
-        let Some(workspace) = &self.workspace else {
+        if self.workspace.is_none() {
             return;
-        };
+        }
+        let palette_available = self.detached_palette_available();
+        let target = self.device_editor.detached_target();
+        let hosting = target.is_some_and(|(id, _)| self.palette_host == id);
+        let hosts_palette = hosting && palette_available && self.palette.is_some();
+        if hosts_palette {
+            self.browser.pack_presets(ctx);
+        }
         let blocked = self.device_editing_blocked();
         let shortcuts = self
             .detached_keys_available()
             .then_some(&self.settings.current);
         let mut commands = Vec::new();
         let mut window_actions = Vec::new();
-        let palette_available = self.detached_palette_available();
-        let target = self.device_editor.detached_target();
-        let hosting = target.is_some_and(|(id, _)| self.palette_host == id);
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
-        let contents = (hosting && palette_available && self.palette.is_some())
-            .then(|| self.palette_contents(ctx, &translation));
+        let contents = hosts_palette.then(|| self.palette_contents(ctx, &translation));
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
         let mut toggle = None;
         let mut ime = false;
         let mut palette_action = None;

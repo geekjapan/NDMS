@@ -76,7 +76,7 @@ pub(super) fn matches(preferences: &Preferences, path: &Path, query: &str) -> bo
 }
 
 impl BrowserState {
-    pub(super) fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
+    pub(crate) fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
         let tr = &Translation::shared(ctx);
         let root = fs::canonicalize(root)
             .map_err(|error| tr.format("Could not open folder: {0}", &[&error.to_string()]))?;

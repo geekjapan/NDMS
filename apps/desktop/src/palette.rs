@@ -22,7 +22,7 @@ mod devices;
 mod search;
 mod semantic;
 mod session;
-pub(crate) use devices::{Insert, PendingKit, UndoNotice};
+pub(crate) use devices::{Insert, PendingKit, PendingSound, UndoNotice};
 pub(crate) use session::SessionStep;
 
 pub(crate) struct Palette {
@@ -92,9 +92,9 @@ impl UsageKey {
                 id.info().is_some() || SessionStep::ALL.iter().any(|row| row.1 == *id)
             }
             Self::User(id) => id.valid(),
-            Self::Factory(id) => ndms_session::preset::factory_catalog()
-                .iter()
-                .any(|row| row.id == *id),
+            Self::Factory(id) => {
+                ndms_session::preset::browser_factory_catalog().any(|row| row.id == *id)
+            }
             Self::Kit(4 | 12, id) => ndms_instruments::factory_kits::factory_kits()
                 .iter()
                 .any(|kit| kit.id == *id),
@@ -235,8 +235,7 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
                 name,
             )));
         }
-        return ndms_session::preset::factory_catalog()
-            .iter()
+        return ndms_session::preset::browser_factory_catalog()
             .find(|preset| preset.id == *id)
             .map(|preset| UsageKey::Factory(Cow::Borrowed(&preset.id)));
     }
@@ -827,6 +826,7 @@ impl Desktop {
             return;
         }
         let translation = self.settings.preview().translation();
+        self.browser.pack_presets(ctx);
         let contents = self.palette_contents(ctx, &translation);
         let palette = self.palette.as_mut().unwrap();
         let workspace = self.workspace.as_ref().unwrap();
