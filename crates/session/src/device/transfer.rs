@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_midi_effects::MidiEffectKind;
-use ndms_racks::links::LinkOwner;
+use ndms_racks::{grouping::paths, links::LinkOwner};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
@@ -141,7 +141,7 @@ pub(super) fn transfer(
         if policy != Policy::Card {
             validate_builtin_instrument_replacement(edit, source.track)?;
         }
-        transfer_instrument(edit, source, destination, copy)?;
+        result.links_dropped = transfer_instrument(edit, source, destination, copy, policy)?;
         result.source_track_removed = !copy;
         return Ok(result);
     }
@@ -164,12 +164,16 @@ pub(super) fn transfer(
     }
     let mut effect = transfer_row(effect);
     if kind == DeviceKind::Midi && has_cc_destination(&effect) {
-        if arp_cc_transfer_slot(old_track, slot).is_none() {
+        let nested = policy == Policy::Report
+            && effect["kind"] == MidiEffectKind::Arpeggiator as i32
+            && effect["ccDestChain"].as_u64().is_some()
+            && (effect["ccDestSlot"].is_null() || effect["ccDestSlot"].as_u64().is_some())
+            && paths::cc_address(&effect, false).is_some_and(|address| address.chain.is_some());
+        if !nested && arp_cc_transfer_slot(old_track, slot).is_none() {
             return Err(would_disconnect());
         }
         // The destination slot names an insert on the source track.
-        effect["ccDestDevice"] = json!(-1);
-        effect["ccDestParam"] = json!(-1);
+        paths::set_cc_address(&mut effect, false, None);
         result.links_dropped = true;
     }
     let linked = |raw: &Value, address: Address| {
@@ -179,7 +183,11 @@ pub(super) fn transfer(
         .iter()
         .any(|row| linked(&row["host"], Address::Host))
     {
-        return Err(would_disconnect());
+        if policy != Policy::Report {
+            return Err(would_disconnect());
+        }
+        // CC routes from a MIDI rack name inserts on its original track.
+        result.links_dropped = true;
     }
     let mut nested = select_rows(old_track, "nestedSidechains", copy, |row| {
         linked(&row["host"], Address::Host)
@@ -282,9 +290,10 @@ fn transfer_instrument(
     source: DevicePosition,
     destination: usize,
     copy: bool,
-) -> Result<(), SessionError> {
+    policy: Policy,
+) -> Result<bool, SessionError> {
     validate_builtin_instrument_replacement(edit, destination)?;
-    let links = modulation_count(&edit.manifest);
+    let links = (policy != Policy::Report).then(|| modulation_count(&edit.manifest));
     let mut instrument = transfer_row(get(edit, source));
     if instrument["kind"] == -2 {
         return Err(SessionError::InvalidEdit("source instrument is empty"));
@@ -319,11 +328,20 @@ fn transfer_instrument(
         ));
     }
     let source_track = &mut edit.manifest["tracks"][source.track];
-    if items(&source_track["nestedCcRoutes"])
+    let mut internal_cc = Vec::new();
+    let mut detached = false;
+    for row in items(&source_track["nestedCcRoutes"])
         .iter()
-        .any(|row| is_host(&row["host"]))
+        .filter(|row| is_host(&row["host"]))
     {
-        return Err(would_disconnect());
+        if policy != Policy::Report {
+            return Err(would_disconnect());
+        }
+        if is_host(&row["destDevice"]) && row["destChain"].as_u64().is_some() {
+            internal_cc.push(row.clone());
+        } else {
+            detached = true;
+        }
     }
     let nested = select_rows(source_track, "nestedSidechains", true, |row| {
         is_host(&row["host"])
@@ -347,6 +365,9 @@ fn transfer_instrument(
     }
     install_instrument(&mut edit.manifest, destination, instrument)?;
     let target = &mut edit.manifest["tracks"][destination];
+    if !internal_cc.is_empty() {
+        list(target, "nestedCcRoutes")?.extend(internal_cc);
+    }
     if !lanes.is_empty() {
         let target_lanes = list(target, "automation")?;
         for mut lane in lanes {
@@ -375,11 +396,12 @@ fn transfer_instrument(
             track: source_track,
         }])?;
     }
-    if modulation_count(&edit.manifest) != links {
+    // The native sourceTrackRemoved flag accounts for the removed track's links.
+    if links.is_some_and(|count| modulation_count(&edit.manifest) != count) {
         return Err(would_disconnect());
     }
     edit.validate_audio_routes = true;
-    Ok(())
+    Ok(detached)
 }
 
 fn direct_instrument_lane(lane: &Value) -> bool {
