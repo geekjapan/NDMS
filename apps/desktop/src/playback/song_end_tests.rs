@@ -134,3 +134,29 @@ fn f0142_play_from_behind_the_loop_and_the_song_goes_on_from_there() {
         app.playback.beat
     );
 }
+
+/// Nota plays the graph that is there and takes the edit when it is ready.
+#[test]
+fn f0120_play_does_not_wait_for_an_edit_that_is_being_prepared() {
+    let (ctx, mut app, mut clock) = open(short_song(json!({"bpm": 120})));
+    app.dispatch(Action::Seek(6.0), &ctx);
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    let edit = ndms_session::Command::SetPan { track, value: 0.5 };
+    app.dispatch(Action::Commands(vec![edit]), &ctx);
+    assert!(app.playback.preparing);
+    app.notice = None;
+    app.dispatch(Action::PlayStop, &ctx);
+    assert!(app.notice.is_none());
+    assert!(app.playback.playing);
+    clock.render(4);
+    tick(&mut app, &ctx);
+    assert!(app.playback.beat > 6.0, "{}", app.playback.beat);
+
+    app.playback.wait_for_prepared_graph();
+    let start = app.playback.beat;
+    run(&mut app, &ctx, &mut clock, 2);
+    assert!(!app.playback.preparing);
+    assert!(app.playback.playing);
+    let played = app.playback.beat - start;
+    assert!((3.9..4.1).contains(&played), "{played}");
+}

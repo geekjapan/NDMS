@@ -964,7 +964,7 @@ impl Desktop {
             quiet_button(play)
         };
         let play_button = ui
-            .add_enabled_ui((play_ready && !self.playback.preparing) || playing, |ui| {
+            .add_enabled_ui(play_ready || playing, |ui| {
                 ui.add_sized([64.0, 34.0], button)
             })
             .inner

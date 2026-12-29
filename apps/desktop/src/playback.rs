@@ -2430,8 +2430,13 @@ impl Playback {
         tempo: &TempoMap,
         _end_beat: f64,
     ) -> Result<(), String> {
-        if self.preparing {
-            return Err("The updated playback graph is still loading.".into());
+        if let Some(GraphRequest {
+            destination: GraphDestination::Open { start_at, .. },
+            ..
+        }) = &mut self.pending
+        {
+            *start_at = Some(self.beat);
+            return Ok(());
         }
         let needs_reconnect = self
             .output
@@ -2478,7 +2483,10 @@ impl Playback {
             }
         }
         let output = self.output.as_mut().expect("output connected");
-        if output.control().snapshot().stamp != stamp(session) {
+        let loaded = output.control().snapshot().stamp;
+        // The graph before an edit plays until the edited one takes over.
+        let editing = self.preparing && loaded.generation == session.stamp().generation;
+        if loaded != stamp(session) && !editing {
             return Err("The current edit has not reached the audio output.".into());
         }
         self.start_playing(tempo, self.beat);
@@ -2490,11 +2498,11 @@ impl Playback {
         let Some(output) = &mut self.output else {
             return;
         };
-        if self.listener_graph.transport.is_empty() {
+        if self.listener_graph.transport.is_empty() && !self.preparing {
             let frame = tempo.beat_to_frame(beat, output.sample_rate());
             output.control().seek(frame);
         } else {
-            // A stop handler's clock can still be active on the first block.
+            // A stop handler's clock, or the tempo before an edit, can be active on the first block.
             output.control().seek_beat(beat);
         }
         self.external_midi.playing(true);
