@@ -3251,7 +3251,7 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
-        if self.mixer_history_during_take(&action, ctx) {
+        if self.mixer_history_during_take(&action, ctx) || self.step_take_tempo(&action, ctx) {
             return;
         }
         if let Action::PanelCommands(stamp, commands) = &action

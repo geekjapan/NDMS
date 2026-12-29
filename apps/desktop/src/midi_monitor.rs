@@ -1270,7 +1270,7 @@ impl crate::Desktop {
             }
             StopAll => Action::Studio(studio::StudioPlayback::StopAll),
             Tempo(direction) => Action::ControllerCommands(vec![Command::SetTempo {
-                bpm: (workspace.song.base_bpm + f64::from(direction)).clamp(20.0, 300.0),
+                bpm: (workspace.song.base_bpm.round() + f64::from(direction)).clamp(20.0, 300.0),
             }]),
             Save => Action::Save,
             Undo => Action::Undo,

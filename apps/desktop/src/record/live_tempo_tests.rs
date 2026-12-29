@@ -313,6 +313,29 @@ fn f0140_a_tap_during_an_audio_take_changes_the_tempo_at_once_without_losing_a_f
     }
 }
 
+#[test]
+fn f0140_a_tempo_step_from_a_controller_changes_a_running_take() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = noise(tmp.path());
+    let document = bus_project(tmp.path(), source.len(), 240.0, json!([]));
+    let mut app = open(document, &ctx, tmp.path());
+    let original = manifest(&app).clone();
+    start_rolling(&mut app, &ctx, 4.0);
+    play_to(&mut app, &ctx, 5.0);
+
+    for bpm_after in [241.0, 242.0] {
+        let step = ndms_session::Command::SetTempo { bpm: bpm_after };
+        app.dispatch(Action::ControllerCommands(vec![step]), &ctx);
+        assert_eq!(bpm(&app), bpm_after);
+        assert_eq!(play_on(&mut app, &ctx), bpm_after);
+    }
+    assert!(!capture(&app).stopping());
+
+    let tempos = [241.0, 242.0];
+    assert_lands(&mut app, &ctx, tmp.path(), &source, &original, &tempos);
+}
+
 /// Stop before any tick can adopt the tempo that was just tapped.
 fn stop_at_once(app: &mut Desktop, ctx: &Context) {
     app.recording_action(RecordingAction::Stop, ctx);
