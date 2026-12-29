@@ -445,3 +445,60 @@ fn malformed_legacy_routes_are_rejected_without_interrupting_playback() {
     assert_eq!(nota_track_note_on(e, track, 60, 0.8), NotaResult::Ok);
     nota_engine_destroy(e);
 }
+
+#[test]
+fn shutter_pattern_output_only_drives_other_inputs() {
+    use crate::devices::{
+        nota_device_get_param, nota_device_set_param, nota_track_add_builtin_device,
+    };
+    let e = nota_engine_create();
+    let track = nota_engine_add_volt_synth_track(e);
+    assert_eq!(nota_track_add_builtin_device(e, track, 19), 0);
+    assert_eq!(nota_track_add_builtin_device(e, track, 4), 1);
+    for (parameter, value) in [
+        (6, 0.0),
+        (16, 1.0),
+        (17, 0.0),
+        (22, 0.0),
+        (28, 0.0),
+        (29, 1.0),
+    ] {
+        assert_eq!(
+            nota_device_set_param(e, track, 0, parameter, value),
+            NotaResult::Ok
+        );
+    }
+    let link = |from, output, to, input| {
+        nota_track_add_cv_link_from_param(e, track, from, output, track, to, input)
+    };
+    assert_eq!(link(0, 27, 1, 7), 0);
+    assert_eq!(link(1, 1, 0, 27), -1);
+    assert_eq!(link(0, 27, 0, 28), -1);
+    assert_eq!(link(1, 7, 0, 18), -1);
+    assert_eq!(nota_track_cv_link_count(e, track), 1);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
+    let step = || {
+        let mut pcm = [0.0; 1024];
+        assert_eq!(
+            unsafe { nota_engine_render_device_block(e, pcm.as_mut_ptr(), 512) },
+            NotaResult::Ok
+        );
+        assert!(pcm.iter().any(|v| v.abs() > 0.0001));
+        (
+            nota_device_get_param(e, track, 0, 27),
+            nota_device_get_param(e, track, 1, 7),
+        )
+    };
+    let first = step();
+    for _ in 0..6 {
+        step();
+    }
+    let second = step();
+    assert!(first.0 < 0.01 && first.1 < 0.01, "{first:?}");
+    assert!(second.0 > 0.99 && second.1 > 0.99, "{second:?}");
+    assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_device_get_param(e, track, 1, 7), 0.0);
+    assert_eq!(crate::history::nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, track), 1);
+    nota_engine_destroy(e);
+}
