@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod bm25;
+mod selector;
+pub use selector::{ToolDescriptor, ToolSelector};
 mod text;
 mod vocabulary;
 

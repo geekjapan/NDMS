@@ -3363,3 +3363,7 @@ pub(crate) use mcp_tests::http as mcp_test_http;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "palette/retained_tests.rs"]
 mod retained_palette_tests;
+
+#[cfg(test)]
+#[path = "connections/assistant/script_fixture.rs"]
+pub(crate) mod assistant_fixture;

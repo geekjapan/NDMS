@@ -2,7 +2,8 @@
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    ActProposal, Cancellation, Decision, ManualHit, preview_model_act, propose_act, search_manual,
+    ActProposal, Cancellation, Decision, ManualHit, Mode, preview_model_act, propose_act,
+    search_manual,
 };
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
@@ -14,17 +15,12 @@ mod local;
 pub(crate) mod manual;
 mod markdown;
 mod semantic;
+mod tools;
 use local::{Context, LocalPanel, Target};
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Mode {
-    #[default]
-    Ask,
-    Act,
-}
 
 pub(crate) enum AssistantAction {
     Search,
+    PollTool,
     Guide(&'static str),
     Preview(Stamp),
     Apply(Stamp),
@@ -44,6 +40,7 @@ pub(crate) struct AssistantPanel {
     status: Option<Status>,
     local: LocalPanel,
     history: history::History,
+    tool: Option<Box<tools::Call>>,
 }
 
 struct Proposal {
@@ -75,6 +72,7 @@ impl AssistantPanel {
 
     pub(crate) fn project_opened(&mut self, document: &ndms_project::ProjectDocument) {
         self.mode = Mode::Ask;
+        self.tool = None;
         self.history.open_project(document);
         self.end_manual_walk();
     }
@@ -95,6 +93,7 @@ impl AssistantPanel {
         self.end_manual_walk();
         self.proposal = None;
         self.local.reset();
+        self.tool = None;
         self.draft = Draft::default();
         self.status = None;
     }
@@ -111,6 +110,7 @@ impl AssistantPanel {
 
     pub(crate) fn cancel_turn(&mut self) {
         self.local.cancel_request();
+        self.tool = None;
         self.proposal = None;
     }
 
@@ -118,6 +118,7 @@ impl AssistantPanel {
         self.end_manual_walk();
         self.semantic = None;
         self.local.cancel();
+        self.tool = None;
         if self
             .proposal
             .as_ref()
@@ -132,7 +133,7 @@ impl AssistantPanel {
         ui: &mut Ui,
         session: Option<&ProjectSession>,
         recording: bool,
-        scripts: Option<&ScriptPanel>,
+        scripts: Option<(&ScriptPanel, bool)>,
     ) -> Option<AssistantAction> {
         self.sync_manual_search(recording);
         let mut mode = self.effective_mode(recording);
@@ -146,17 +147,22 @@ impl AssistantPanel {
             });
         }
 
-        if self.history.show(ui, mode == Mode::Ask) {
+        if self
+            .history
+            .show(ui, mode == Mode::Ask || self.history.last_is_tool())
+        {
             self.mode = Mode::Ask;
             mode = Mode::Ask;
             self.proposal = None;
             self.draft = Draft::default();
             self.local.clear_question();
+            self.tool = None;
             self.end_manual_walk();
             self.status = None;
         }
-        if mode == Mode::Ask {
-            self.history.show_transcript(ui);
+        let running = self.tool.as_ref().and_then(|call| call.running());
+        if mode == Mode::Ask || running.is_some() || self.history.last_is_tool() {
+            self.history.show_transcript(ui, running);
         }
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -173,9 +179,13 @@ impl AssistantPanel {
             self.end_manual_walk();
             self.proposal = None;
             self.local.cancel();
+            self.tool = None;
             self.status = None;
         }
         ui.separator();
+        if self.tool.is_some() {
+            return self.show_tool(ui, session);
+        }
         if !recording && mode == Mode::Ask {
             self.manual_model_controls(ui);
         }
@@ -203,6 +213,8 @@ impl AssistantPanel {
         };
         let script_context = if !recording && mode == Mode::Ask && self.local.enabled() {
             scripts
+                .filter(|(_, visible)| *visible)
+                .map(|(panel, _)| panel)
                 .zip(session)
                 .and_then(|(scripts, session)| scripts.assistant_script_context(session))
         } else {
@@ -213,10 +225,19 @@ impl AssistantPanel {
             mode,
             context,
             recording,
-            self.history.full(),
-            script_context.as_deref(),
+            local::Access {
+                session,
+                scripts: scripts.map(|(panel, _)| panel),
+                previous: self.history.previous_question(),
+                chat_full: self.history.full(),
+                script_context: script_context.as_deref(),
+            },
         ) {
             match reply {
+                local::Reply::Tool(call) => {
+                    self.tool = Some(call);
+                    self.status = None;
+                }
                 local::Reply::Act(target, reply) => {
                     if let Some(session) = session {
                         self.receive_model_proposal(session, target, &reply);

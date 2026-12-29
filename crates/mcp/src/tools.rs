@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::TransportView;
 
 mod arrangement;
+mod assistant;
 pub(crate) mod automation;
 pub(crate) mod device;
 mod device_ops;

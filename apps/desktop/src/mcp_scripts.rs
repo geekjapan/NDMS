@@ -29,7 +29,7 @@ struct SourceView {
     verify_at: Instant,
 }
 
-fn public_script_error(error: ScriptError) -> String {
+pub(crate) fn public_script_error(error: ScriptError) -> String {
     match error {
         ScriptError::Session(_) => "The project could not apply the requested changes.".into(),
         ScriptError::Host(_) | ScriptError::Protocol(_) => "User tool worker failed.".into(),

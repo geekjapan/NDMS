@@ -5,11 +5,16 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    AssistantError, Cancellation, LocalModel, LocalModelInfo, LocalModelProtocol, act_prompt,
+    AssistantError, Cancellation, LocalModel, LocalModelInfo, LocalModelProtocol, ModelReply,
+    act_prompt,
 };
 use ndms_session::{ProjectSession, Stamp, TrackId};
 
-use super::{Mode, history::Turn};
+use super::{
+    Mode,
+    history::Turn,
+    tools::{Call, Offer},
+};
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +29,15 @@ pub(super) struct Context<'a> {
 }
 
 #[derive(Default)]
+pub(super) struct Access<'a> {
+    pub session: Option<&'a ProjectSession>,
+    pub scripts: Option<&'a crate::scripting::ScriptPanel>,
+    pub script_context: Option<&'a str>,
+    pub previous: Option<&'a str>,
+    pub chat_full: bool,
+}
+
+#[derive(Default)]
 pub(super) struct LocalPanel {
     protocol: LocalModelProtocol,
     address: String,
@@ -32,6 +46,8 @@ pub(super) struct LocalPanel {
     models: Vec<LocalModelInfo>,
     question: String,
     enabled: bool,
+    offer_tools: bool,
+    pub(super) pinned: Vec<String>,
     model: Option<LocalModel>,
     pending: Option<Pending>,
     answer: Option<String>,
@@ -42,6 +58,7 @@ pub(super) struct LocalPanel {
 pub(super) enum Reply {
     Ask(Turn),
     Act(Target, String),
+    Tool(Box<Call>),
 }
 
 struct Discovery {
@@ -65,7 +82,8 @@ struct Pending {
     target: Option<Target>,
     ask: Option<String>,
     cancellation: Cancellation,
-    response: Receiver<Result<String, AssistantError>>,
+    offer: Option<Offer>,
+    response: Receiver<Result<ModelReply, AssistantError>>,
 }
 
 impl Drop for Pending {
@@ -76,6 +94,8 @@ impl Drop for Pending {
 
 impl LocalPanel {
     pub fn cancel(&mut self) {
+        self.pinned.clear();
+        self.offer_tools = false;
         self.cancel_request();
         self.cancel_discovery();
         self.answer = None;
@@ -125,8 +145,7 @@ impl LocalPanel {
         mode: Mode,
         context: Option<Context<'_>>,
         recording: bool,
-        chat_full: bool,
-        script_context: Option<&str>,
+        access: Access<'_>,
     ) -> Option<Reply> {
         self.poll_discovery();
         if self.discovery.is_some() {
@@ -163,7 +182,7 @@ impl LocalPanel {
                                 "Recording is active. Use manual search in Ask.",
                             ));
                         } else {
-                            self.request_ui(ui, mode, context, chat_full, script_context);
+                            self.request_ui(ui, mode, context, access);
                         }
                     }
                 }
@@ -422,8 +441,7 @@ impl LocalPanel {
         ui: &mut Ui,
         mode: Mode,
         context: Option<Context<'_>>,
-        chat_full: bool,
-        script_context: Option<&str>,
+        access: Access<'_>,
     ) {
         if self.pending.is_some() {
             ui.horizontal(|ui| {
@@ -438,7 +456,7 @@ impl LocalPanel {
                 .request_repaint_after(std::time::Duration::from_millis(50));
             return;
         }
-        if mode == Mode::Ask && chat_full {
+        if mode == Mode::Ask && access.chat_full {
             ui.label(theme::secondary(
                 "Start a new chat to send another Ask request.",
             ));
@@ -452,8 +470,31 @@ impl LocalPanel {
                 .char_limit(1_024),
         );
         let request = self.question.trim();
+        let target = context.as_ref().map(|c| c.target);
+        let can_offer = !access.chat_full && (mode == Mode::Ask || target.is_some());
+        let offer = access.session.filter(|_| can_offer).and_then(|session| {
+            ui.checkbox(&mut self.offer_tools, "Offer tools")
+                .on_hover_text("Include matching built-in tools and enabled tools you published. Review each call before it runs.");
+            (self.offer_tools && !request.is_empty()).then(|| {
+                Offer::new(
+                    session,
+                    access.scripts,
+                    target.map(|t| t.track),
+                    request,
+                    access.previous,
+                    &self.pinned,
+                )
+            })
+        });
         let submission = match (mode, context) {
-            (Mode::Ask, _) => Some((None, ask_prompt(request, script_context))),
+            (Mode::Ask, _) => Some((None, ask_prompt(request, access.script_context))),
+            (Mode::Act, Some(context)) if offer.is_some() => Some((
+                Some(context.target),
+                format!(
+                    "Propose one tool call. Use trackId {} for the selected track. Request: {request}",
+                    serde_json::json!(context.target.track)
+                ),
+            )),
             (Mode::Act, Some(context)) => {
                 act_prompt(request, context.session, context.target.track)
                     .map(|prompt| (Some(context.target), prompt))
@@ -470,6 +511,12 @@ impl LocalPanel {
                     .max_height(125.0)
                     .show(ui, |ui| {
                         ui.monospace(prompt);
+                        if let Some(offer) = &offer {
+                            ui.label("Tool definitions shared with this request");
+                            for tool in &offer.tools {
+                                ui.monospace(tool.function().to_string());
+                            }
+                        }
                     });
                 if LocalModel::validate_prompt(prompt).is_err() {
                     ui.label(theme::secondary(
@@ -500,12 +547,18 @@ impl LocalPanel {
             && let Some((target, prompt)) = submission
         {
             let ask = target.is_none().then(|| request.to_owned());
-            self.send(target, prompt, ask);
+            self.send(target, prompt, ask, offer);
             ui.ctx().request_repaint();
         }
     }
 
-    fn send(&mut self, target: Option<Target>, prompt: String, ask: Option<String>) {
+    fn send(
+        &mut self,
+        target: Option<Target>,
+        prompt: String,
+        ask: Option<String>,
+        offer: Option<Offer>,
+    ) {
         let Some(model) = self.model.clone() else {
             return;
         };
@@ -514,15 +567,18 @@ impl LocalPanel {
         let request = cancellation.clone();
         self.answer = None;
         self.status = None;
+        let tools = offer.as_ref().map(|o| o.tools.clone()).unwrap_or_default();
+        self.pinned.clear();
         if std::thread::Builder::new()
             .name("ndms-assistant-request".into())
             .spawn(move || {
-                let _ = send.send(model.reply(&prompt, &request));
+                let _ = send.send(model.reply_with_tools(&prompt, &tools, &request));
             })
             .is_ok()
         {
             self.pending = Some(Pending {
                 target,
+                offer,
                 ask,
                 response,
                 cancellation,
@@ -540,10 +596,11 @@ impl LocalPanel {
         result: Result<String, AssistantError>,
     ) -> Cancellation {
         let (send, response) = mpsc::channel();
-        send.send(result).unwrap();
+        send.send(result.map(ModelReply::Text)).unwrap();
         let cancellation = Cancellation::default();
         self.pending = Some(Pending {
             target,
+            offer: None,
             ask: question.map(str::to_owned),
             cancellation: cancellation.clone(),
             response,
@@ -560,11 +617,19 @@ impl LocalPanel {
         };
         let target = pending.target;
         let ask = pending.ask.take();
+        let offer = pending.offer.take();
         self.pending = None;
         match result {
-            Ok(answer) => match target {
+            Ok(ModelReply::ToolCall { name, arguments }) => offer?
+                .proposal(&name, arguments)
+                .map(|call| Reply::Tool(Box::new(call))),
+            Ok(ModelReply::Text(_)) if offer.is_some() && target.is_some() => {
+                self.status = Some("No tool was proposed. Try a more specific request.");
+                None
+            }
+            Ok(ModelReply::Text(answer)) => match target {
                 Some(target) => Some(Reply::Act(target, answer)),
-                None => ask.map(|question| Reply::Ask(Turn { question, answer })),
+                None => ask.map(|question| Reply::Ask(Turn::message(question, answer))),
             },
             Err(AssistantError::Cancelled) => None,
             Err(_) => {
@@ -602,3 +667,6 @@ fn ask_prompt(request: &str, script_context: Option<&str>) -> String {
 
 #[cfg(test)]
 mod retry_tests;
+
+#[cfg(test)]
+mod tool_tests;

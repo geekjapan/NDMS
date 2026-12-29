@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme;
 
+mod step;
+
 const VERSION: u32 = 1;
 const MAX_CHATS: usize = 32;
 const MAX_TURNS: usize = 32;
@@ -25,11 +27,25 @@ const TITLE_LENGTH: usize = 60;
 pub(super) struct Turn {
     pub(super) question: String,
     pub(super) answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<step::Step>,
 }
 
 impl Turn {
+    pub(super) fn message(question: String, answer: String) -> Self {
+        Self {
+            question,
+            answer,
+            step: None,
+        }
+    }
+
     fn valid(&self) -> bool {
-        valid_text(&self.question, MAX_QUESTION) && valid_text(&self.answer, MAX_ANSWER)
+        valid_text(&self.question, MAX_QUESTION)
+            && match &self.step {
+                Some(step) => self.answer.is_empty() && step.valid(),
+                None => valid_text(&self.answer, MAX_ANSWER),
+            }
     }
 }
 
@@ -211,6 +227,17 @@ impl History {
         }
     }
 
+    pub(super) fn previous_question(&self) -> Option<&str> {
+        self.draft.turns.last().map(|turn| turn.question.as_str())
+    }
+
+    pub(super) fn last_is_tool(&self) -> bool {
+        self.draft
+            .turns
+            .last()
+            .is_some_and(|turn| turn.step.is_some())
+    }
+
     pub(super) fn full(&self) -> bool {
         self.draft.turns.len() >= MAX_TURNS
     }
@@ -390,7 +417,7 @@ impl History {
             if ui.add_enabled(
                 ask && self.root.is_some() && !self.unavailable && !self.draft.turns.is_empty() && changed,
                 theme::quiet_button("Save chat"),
-            ).on_hover_text("Keep this Ask transcript on this device. Review it for private text before saving.").clicked() {
+            ).on_hover_text("Keep messages, tool arguments and results on this device. Review them for private text before saving.").clicked() {
                 self.save_chat();
             }
             if ui.add_enabled(self.current.is_some(), theme::quiet_button("Rename chat")).clicked() {
@@ -407,7 +434,7 @@ impl History {
         });
         if ask && self.root.is_some() && !self.draft.turns.is_empty() && self.current.is_none() {
             ui.label(theme::secondary(
-                "Save chat keeps these Ask messages on this device.",
+                "Save chat keeps these messages and tool results on this device.",
             ));
         }
         self.show_rename(ui, focus_rename);
@@ -463,8 +490,8 @@ impl History {
         select.is_some()
     }
 
-    pub(super) fn show_transcript(&self, ui: &mut Ui) {
-        if self.draft.turns.is_empty() {
+    pub(super) fn show_transcript(&self, ui: &mut Ui, running: Option<&Turn>) {
+        if self.draft.turns.is_empty() && running.is_none() {
             return;
         }
         egui::ScrollArea::vertical()
@@ -472,12 +499,16 @@ impl History {
             .max_height(170.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for (index, turn) in self.draft.turns.iter().enumerate() {
-                    ui.push_id(index, |ui| {
+                for (index, turn) in self.draft.turns.iter().chain(running).enumerate() {
+                    ui.push_id((index, &turn.question), |ui| {
                         ui.label(theme::secondary("You"));
                         ui.label(&turn.question);
                         ui.label(theme::secondary("Assistant"));
-                        super::markdown::reply(ui, &turn.answer);
+                        if let Some(step) = &turn.step {
+                            step.show(ui);
+                        } else {
+                            super::markdown::reply(ui, &turn.answer);
+                        }
                     });
                 }
             });

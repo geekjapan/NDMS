@@ -386,3 +386,124 @@ fn eq3_profile_applies_named_values_with_raw_edits_in_one_undo_step() {
         assert_eq!(result(&read())["parameters"][5]["value"], 1.0);
     });
 }
+
+#[test]
+fn eq8_band_profile_preserves_unset_fields_and_undo_covers_text_and_raw() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":0},{"builtinKind":16}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"audio"});
+        let read = || {
+            client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            )
+        };
+        let original = read();
+        let before = result(&original);
+        let desc = result(&client.tool("describe_device", json!({"device":device}), None));
+        assert_eq!(desc["identity"]["profile"], "nota-eq-8");
+        let part = &desc["profile"]["parts"][0];
+        assert_eq!(part["name"], "band");
+        assert_eq!(part["count"], 8);
+        assert!(
+            part["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "channel")
+        );
+        assert_eq!(before["readouts"]["bands"][7]["on"], false);
+        let edit = |index, values| json!({"device":device,"part":"Band","partIndex":index,"values":values});
+        for bad in [
+            edit(0, json!({"on":true})),
+            edit(9, json!({"on":true})),
+            edit(8, json!({"label":"bad","on":true,"channel":"Mono"})),
+            edit(8, json!({"on":true,"slope":10})),
+            edit(8, json!({"type":"invalid"})),
+            edit(8, json!({"on":true,"note":"a".repeat(2001)})),
+            edit(8, json!({"on":true,"label":"bad\nlabel"})),
+            edit(8, json!({"gain":4})),
+            json!({"device":device,"values":{"scalePercent":50,"analyzerRangeDb":75}}),
+            json!({"device":device,"part":"band","values":{"on":true}}),
+            json!({"device":device,"partIndex":1,"values":{"on":true}}),
+            json!({"device":device,"part":"band","partIndex":1,"values":{"label":"bad"},"raw":[{"index":75,"value":1}]}),
+            json!({"device":{"track":track,"chain":"audio","index":1},"part":"band","partIndex":1,"values":{"on":true}}),
+        ] {
+            let response = client.tool("set_device_params", bad.clone(), Some(recent(&original)));
+            assert_eq!(response["result"]["isError"], true, "{bad} {response}");
+            assert_eq!(result(&read()), before);
+        }
+        let mut request = edit(
+            8,
+            json!({"type":" bELL ","channel":" sIde ","freqHz":24000,"gainDb":-40,
+            "q":50,"slope":18,"label":"帯域","note":"line 1\nline 2"}),
+        );
+        request["raw"] = json!([{"index":56,"value":50}]);
+        let edited = result(&client.tool("set_device_params", request, Some(recent(&original))));
+        let band = &edited["readouts"]["bands"][7];
+        assert_eq!(
+            band,
+            &json!({"band":8,"on":false,"type":"Bell","freqHz":20000.0,
+            "gainDb":-30.0,"effectiveGainDb":-15.0,"q":40.0,"slopeDbPerOct":18,
+            "channel":"Side","label":"帯域","note":"line 1\nline 2"})
+        );
+        let after = result(&read());
+        assert_eq!(after["readouts"], edited["readouts"]);
+        assert_eq!(after["parameters"][47]["value"], 4.0);
+        assert_eq!(after["parameters"][55]["value"], 2.0);
+        assert_eq!(
+            after["readouts"]["bands"][0],
+            before["readouts"]["bands"][0]
+        );
+        result(&client.tool("undo", json!({}), None));
+        assert_eq!(result(&read()), before);
+        result(&client.tool("redo", json!({}), None));
+        assert_eq!(result(&read()), after);
+        for (i, name) in ["Stereo", "Mid", "Side", "Left", "Right"]
+            .iter()
+            .enumerate()
+        {
+            let edited = result(&client.tool(
+                "set_device_params",
+                edit(8, json!({"channel":name,"brickwall":true,"on":true})),
+                None,
+            ));
+            let band = &edited["readouts"]["bands"][7];
+            assert_eq!(band["channel"], *name);
+            assert_eq!(band["on"], true);
+            assert_eq!(band["note"], "line 1\nline 2");
+            assert_eq!(band["slopeDbPerOct"], 96);
+            let view = result(&read());
+            assert_eq!(view["parameters"][47]["value"], 8.0);
+            assert_eq!(view["parameters"][55]["value"], i as f64);
+        }
+        let edited = result(&client.tool(
+            "set_device_params",
+            edit(8, json!({"label":"","type":"Notch","q":0.001})),
+            None,
+        ));
+        let band = &edited["readouts"]["bands"][7];
+        assert_eq!(band["label"], "");
+        assert_eq!(band["note"], "line 1\nline 2");
+        assert_eq!(band["gainDb"], 0.0);
+        assert_eq!(band["slopeDbPerOct"], 12);
+        let result = result(&client.tool("set_device_params",json!({"device":device,"values":{
+            "scalePercent":300,"outputDb":-40,"phaseMode":"Linear phase","linearQuality":"Max",
+            "analyzer":" Pre ","analyzerRangeDb":120,"analyzerTiltDb":1.5,"analyzerSpeed":"Fast",
+            "autoGain":true,"analyzerPeak":true,"adaptiveQ":true,"soloBand":9,"character":"Warm","collision":false}}),None));
+        let state = &result["readouts"];
+        assert_eq!(state["phaseMode"], "Linear");
+        assert_eq!(state["scalePercent"], 200.0);
+        assert_eq!(state["outputDb"], -24.0);
+        assert_eq!(state["soloBand"], 8);
+        assert_eq!(state["character"], "Warm");
+        assert_eq!(state["analyzerRangeDb"], 120);
+        assert_eq!(state["spectrumValid"], false);
+    });
+}

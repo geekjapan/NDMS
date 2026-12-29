@@ -7,8 +7,9 @@ use crate::{AssistantError, Cancellation};
 const MAX_COMMANDS: usize = 16;
 const MAX_TRACK_NAME_BYTES: usize = 96;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
+    #[default]
     Ask,
     Act,
 }

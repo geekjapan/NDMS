@@ -239,10 +239,7 @@ fn first_save_keeps_opted_in_chat_but_save_as_and_same_uid_copy_are_isolated() {
     let mut history = History::new(Some(scratch.path()));
     history.open_project(&draft);
     history
-        .record(Turn {
-            question: QUESTION.into(),
-            answer: ANSWER.into(),
-        })
+        .record(Turn::message(QUESTION.into(), ANSWER.into()))
         .unwrap();
     history.save_chat();
     let file = history.file_for(&original).unwrap();
@@ -271,18 +268,12 @@ fn untrusted_and_stale_chat_snapshots_cannot_replace_saved_history() {
     stale.open_project(&doc);
 
     writer
-        .record(Turn {
-            question: QUESTION.into(),
-            answer: ANSWER.into(),
-        })
+        .record(Turn::message(QUESTION.into(), ANSWER.into()))
         .unwrap();
     writer.save_chat();
     let original = fs::read(&file).unwrap();
     stale
-        .record(Turn {
-            question: SECOND_QUESTION.into(),
-            answer: SECOND_ANSWER.into(),
-        })
+        .record(Turn::message(SECOND_QUESTION.into(), SECOND_ANSWER.into()))
         .unwrap();
     stale.save_chat();
     assert_eq!(fs::read(&file).unwrap(), original);
@@ -296,7 +287,7 @@ fn untrusted_and_stale_chat_snapshots_cannot_replace_saved_history() {
         writer.open_project(&doc);
         assert!(writer.draft.turns.is_empty());
         assert!(writer.unavailable);
-        writer.record(Turn { question: QUESTION.into(), answer: ANSWER.into() }).unwrap();
+        writer.record(Turn::message(QUESTION.into(),ANSWER.into() )).unwrap();
         writer.save_chat();
         assert_eq!(fs::read(&file).unwrap(), contents);
     }
@@ -389,18 +380,12 @@ fn desktop_first_save_and_legacy_uid_upgrade_keep_only_the_opted_in_snapshot() {
     app.replace(crate::project_template::new(), &ctx);
     app.assistant
         .history
-        .record(Turn {
-            question: QUESTION.into(),
-            answer: ANSWER.into(),
-        })
+        .record(Turn::message(QUESTION.into(), ANSWER.into()))
         .unwrap();
     app.assistant.history.save_chat();
     app.assistant
         .history
-        .record(Turn {
-            question: SECOND_QUESTION.into(),
-            answer: SECOND_ANSWER.into(),
-        })
+        .record(Turn::message(SECOND_QUESTION.into(), SECOND_ANSWER.into()))
         .unwrap();
     assert!(app.save_to(&ctx, &root, false));
     let first = ProjectDocument::open(&root).unwrap();
@@ -422,10 +407,7 @@ fn desktop_first_save_and_legacy_uid_upgrade_keep_only_the_opted_in_snapshot() {
     app.replace(legacy.clone(), &ctx);
     app.assistant
         .history
-        .record(Turn {
-            question: QUESTION.into(),
-            answer: ANSWER.into(),
-        })
+        .record(Turn::message(QUESTION.into(), ANSWER.into()))
         .unwrap();
     app.assistant.history.save_chat();
     let old_file = app.assistant.history.file_for(&legacy).unwrap();
@@ -457,10 +439,7 @@ fn redirected_chat_directory_is_rejected_before_loading_or_saving() {
         let mut reader = History::new(Some(&state));
         reader.open_project(&doc);
         reader
-            .record(Turn {
-                question: QUESTION.into(),
-                answer: ANSWER.into(),
-            })
+            .record(Turn::message(QUESTION.into(), ANSWER.into()))
             .unwrap();
         let assistant = state.join("assistant");
         let leaf = if redirect_parent {
@@ -497,10 +476,7 @@ fn oversized_saved_transcript_and_stale_title_do_not_replace_disk_state() {
     let mut writer = History::new(Some(scratch.path()));
     writer.open_project(&doc);
     writer
-        .record(Turn {
-            question: QUESTION.into(),
-            answer: ANSWER.into(),
-        })
+        .record(Turn::message(QUESTION.into(), ANSWER.into()))
         .unwrap();
     writer.save_chat();
 
@@ -521,16 +497,153 @@ fn oversized_saved_transcript_and_stale_title_do_not_replace_disk_state() {
         MAX_CHATS,
         Chat {
             title: None,
-            turns: vec![
-                Turn {
-                    question: QUESTION.into(),
-                    answer: "x".repeat(MAX_ANSWER)
-                };
-                8
-            ],
+            turns: vec![Turn::message(QUESTION.into(), "x".repeat(MAX_ANSWER)); 8],
         },
     );
     assert!(oversized.valid());
     assert!(!writer.change(oversized));
     assert_eq!(fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn tool_history_keeps_details_open_across_completion_and_reopens_inert() {
+    let scratch = tempfile::tempdir().unwrap();
+    let doc = project(scratch.path(), "Calls");
+    let session = ProjectSession::new(doc.clone());
+    let mut panel = AssistantPanel::new(Some(scratch.path()));
+    panel.project_opened(&doc);
+    let mut view = View::new();
+    let mut turn = Turn::tool(
+        QUESTION.into(),
+        "search_skills".into(),
+        json!({"query":"tempo"}),
+        true,
+    );
+    assert!(panel.history.record(turn.clone()).is_err());
+    let frame = |view: &mut View, turn: &Turn, events| {
+        view.output = Some(view.ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| panel.history.show_transcript(ui, Some(turn)));
+            },
+        ));
+    };
+    frame(&mut view, &turn, vec![]);
+    assert!(view.node("Running").is_some());
+    assert!(view.node("Arguments").is_none());
+    let target = view.node("Search skills").unwrap();
+    frame(
+        &mut view,
+        &turn,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            target,
+            action: Action::Click,
+            data: None,
+        })],
+    );
+    frame(&mut view, &turn, vec![]);
+    assert!(view.node("Arguments").is_some());
+    turn.finish_tool(Ok(json!({"count":2})), 42);
+    panel.history.record(turn).unwrap();
+    view.frame(&mut panel, &session);
+    assert!(view.node("Running").is_none());
+    assert!(view.node("42 ms").is_some());
+    assert!(view.node("Result").is_some());
+    let target = view.node("Copy tool call").unwrap();
+    view.events(
+        &mut panel,
+        &session,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            target,
+            action: Action::Click,
+            data: None,
+        })],
+    );
+    assert!(view.output.as_ref().unwrap().platform_output.commands.iter().any(|command|
+        matches!(command,egui::OutputCommand::CopyText(text) if text.contains("search_skills") && text.contains("\"count\": 2") && text.contains("\"query\": \"tempo\""))));
+    view.click(&mut panel, &session, "Search skills");
+    assert!(view.node("Result").is_none());
+    let mut failed = Turn::tool(
+        "Rename".into(),
+        "rename_track".into(),
+        json!({"name":"A"}),
+        false,
+    );
+    failed.finish_tool(Err("Project changed".into()), 11);
+    panel.history.record(failed).unwrap();
+    panel.history.save_chat();
+    panel.project_opened(&doc);
+    view.frame(&mut panel, &session);
+    assert!(view.node("Project changed").is_some());
+    view.click(&mut panel, &session, "Rename track");
+    assert!(view.node("Error").is_some());
+    assert!(view.node("Result").is_none());
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn tool_transcript_fades_in_rotates_and_stops_after_completion() {
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut history = History::default();
+    let mut turn = Turn::tool(
+        "Find EQ".into(),
+        "search_skills".into(),
+        json!({"query":"eq"}),
+        true,
+    );
+    let draw = |history: &History, running: Option<&Turn>, time| {
+        ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| history.show_transcript(ui, running));
+            },
+        )
+    };
+    let title = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Search skills" => {
+                    Some((t.pos.y, t.fallback_color.a()))
+                }
+                _ => None,
+            })
+            .expect("tool title")
+    };
+    let spinner = |frame: &egui::FullOutput| {
+        frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) if !path.closed && path.points.len() > 2 => {
+                Some(path.points.clone())
+            }
+            _ => None,
+        })
+    };
+    draw(&history, Some(&turn), 1.0);
+    let entering = title(&draw(&history, Some(&turn), 1.04));
+    let shown = draw(&history, Some(&turn), 1.25);
+    let visible = title(&shown);
+    assert!(
+        entering.0 > visible.0 && entering.1 < visible.1,
+        "{entering:?} {visible:?}"
+    );
+    let arc = spinner(&shown).expect("running step draws a spinner");
+    let later = draw(&history, Some(&turn), 1.40);
+    assert_ne!(arc, spinner(&later).unwrap());
+    turn.finish_tool(Ok(json!({})), 400);
+    history.record(turn).unwrap();
+    let done = draw(&history, None, 1.45);
+    assert!(spinner(&done).is_none());
+    let settled = draw(&history, None, 1.8);
+    assert!(settled.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.text() == "400 ms"
+    )));
 }
