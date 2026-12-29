@@ -2,7 +2,7 @@
 // Device clipboard semantics follow Nota RackCard.Clipboard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-mod assets;
+pub(super) mod assets;
 
 use std::{collections::BTreeSet, io, sync::Arc};
 

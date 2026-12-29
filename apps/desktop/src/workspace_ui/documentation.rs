@@ -84,6 +84,26 @@ const MIDI_EFFECTS: &[&str] = &[
     "midi-effects/custom",
 ];
 
+fn pages(stage: DeviceKind) -> &'static [&'static str] {
+    match stage {
+        DeviceKind::Instrument => INSTRUMENTS,
+        DeviceKind::Audio => AUDIO_EFFECTS,
+        DeviceKind::Midi => MIDI_EFFECTS,
+    }
+}
+
+pub(crate) fn manual_device(anchor: &str) -> Option<(DeviceKind, i32)> {
+    let (group, slug) = anchor.strip_prefix("ui:device.")?.split_once('.')?;
+    [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi]
+        .into_iter()
+        .find_map(|stage| {
+            let index = pages(stage)
+                .iter()
+                .position(|page| page.split_once('/') == Some((group, slug)))?;
+            Some((stage, index as i32))
+        })
+}
+
 pub(crate) fn label(language: Language) -> &'static str {
     language.text("Documentation")
 }
@@ -144,11 +164,7 @@ impl Page {
             Self::Home => format!("{MANUAL}{folder}"),
             Self::FirstTrack => format!("{MANUAL}{folder}start-here/first-track/"),
             Self::Device(stage, kind) => {
-                let pages = match stage {
-                    DeviceKind::Instrument => INSTRUMENTS,
-                    DeviceKind::Audio => AUDIO_EFFECTS,
-                    DeviceKind::Midi => MIDI_EFFECTS,
-                };
+                let pages = pages(stage);
                 match kind
                     .and_then(|id| usize::try_from(id).ok())
                     .and_then(|id| pages.get(id))

@@ -128,11 +128,13 @@ def verify(out, env, writer, probes, cli, wave):
     rust("save-name", "save-as", original, renamed, "--name", TRACK_NAME)
     require(manifest(renamed)["tracks"][0]["name"] == TRACK_NAME, "NDMS did not persist the explicit rename")
     native("copy-pinned", 39, "render", renamed, rendered["copy-pinned"], "0.5")
-    rust("copy-rust", "render", renamed, rendered["copy-rust"], "--rate", str(RATE), "--frames", str(FRAMES), "--format", "f32le")
+    rust("copy-rust", "render", renamed, rendered["copy-rust"], "--rate", str(RATE), "--frames", str(FRAMES),
+         "--block-size", "128", "--format", "f32le")
 
     rust("save-gain", "save-as", original, edited, "--volume", "0.75")
     native("edited-pinned", 39, "render", edited, rendered["edited-pinned"], "0.75")
-    rust("edited-rust", "render", edited, rendered["edited-rust"], "--rate", str(RATE), "--frames", str(FRAMES), "--format", "f32le")
+    rust("edited-rust", "render", edited, rendered["edited-rust"], "--rate", str(RATE), "--frames", str(FRAMES),
+         "--block-size", "128", "--format", "f32le")
 
     copy = assets(renamed, 39, 0.5)
     gain = assets(edited, 39, 0.75)
@@ -182,7 +184,7 @@ def verify_branches(out, env, probe, cli, source, reference_pcm):
     def render(label, bundle, native_pcm):
         rust_pcm = out / f"rust-{label}.f32le"
         rust(f"render-{label}", "render", bundle, rust_pcm, "--rate", str(RATE),
-             "--frames", str(FRAMES), "--format", "f32le")
+             "--frames", str(FRAMES), "--block-size", "128", "--format", "f32le")
         same_pcm(native_pcm, rust_pcm)
         _, baseline = pcm(reference_pcm)
         _, restored = pcm(native_pcm)

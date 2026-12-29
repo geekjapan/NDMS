@@ -124,6 +124,10 @@ fn open(ctx: &Context, editor: &mut DeviceEditor, session: &ProjectSession) -> S
     let (closed, _) = frame(ctx, editor, session, vec![]);
     let (_, edits) = frame(ctx, editor, session, click(&closed, "Physical"));
     assert!(edits.is_empty());
+    let (opened, _) = frame(ctx, editor, session, vec![]);
+    // PhysicalInstrumentCard.cs:50 opens on the Exciter tab.
+    let (_, edits) = frame(ctx, editor, session, click(&opened, "Resonator"));
+    assert!(edits.is_empty());
     frame(ctx, editor, session, vec![]).0
 }
 
@@ -293,26 +297,26 @@ fn physical_scope_uses_log_ratio_strike_amplitude_decay_and_audible_cutoff() {
     scope[21] = 0.5;
     scope[37] = 0.5;
     scope[24] = 1.0;
-    let output = ctx.run(
-        RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(310.0, 450.0))),
-            ..Default::default()
-        },
-        |ctx| {
-            CentralPanel::default().show(ctx, |ui| {
-                let mut commands = Vec::new();
-                show(
-                    ui,
-                    card,
-                    chain,
-                    &params,
-                    &mut commands,
-                    Some((&scope, 48_000.0, &[])),
-                );
-                assert!(commands.is_empty());
-            });
-        },
-    );
+    let draw = |events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(310.0, 700.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut commands = Vec::new();
+                    let live = (&scope[..], 48_000.0);
+                    show(ui, card, chain, &params, &mut commands, live);
+                    assert!(commands.is_empty());
+                });
+            },
+        )
+    };
+    let exciter = draw(vec![]);
+    draw(click(&exciter.shapes, "Resonator"));
+    let output = draw(vec![]);
     let plot = graph(&output.shapes, "Partials · marimba");
     let bars = bars(&output.shapes, plot);
     assert_eq!(bars.len(), 2); // ratio 5 exceeds the 0.49 × rate limit for this note.

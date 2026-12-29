@@ -39,6 +39,16 @@ impl Controls {
         }
     }
 
+    pub(in crate::studio::routing::graph) fn toggle_bypass(
+        &self,
+        device: DeviceId,
+    ) -> Option<Command> {
+        (!self.hosted || !self.bypassed).then_some(Command::SetDeviceBypass {
+            device,
+            bypassed: !self.bypassed,
+        })
+    }
+
     pub(in crate::studio::routing::graph) fn show(
         &self,
         ui: &mut Ui,
@@ -81,9 +91,7 @@ impl Controls {
                 )
             });
             if response.changed() {
-                input
-                    .commands
-                    .push(Command::SetDeviceBypass { device, bypassed });
+                input.commands.extend(self.toggle_bypass(device));
             }
             if self.stage != DeviceKind::Instrument {
                 let button = ui.small_button(order);

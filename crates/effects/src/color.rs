@@ -71,14 +71,18 @@ struct Ramp {
 }
 
 impl Ramp {
+    /// `frames` may outlast this call; the next call then continues the same ramp.
     fn begin(&mut self, target: f32, frames: usize) {
+        if self.left != 0 && target == self.target {
+            return;
+        }
         let current = self.current.unwrap_or(target);
         self.target = target;
         let delta = target - current;
         self.left = if delta.abs() <= 1e-6 * target.abs().max(1.0) {
             0
         } else {
-            frames.min(256)
+            frames.min(crate::RAMP_FRAMES)
         };
         if self.left == 0 {
             self.current = Some(target);

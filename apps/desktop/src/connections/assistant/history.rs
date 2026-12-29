@@ -243,6 +243,16 @@ impl History {
         self.draft.turns.len() >= MAX_TURNS
     }
 
+    pub(super) fn refine_manual_result(&mut self, previous: Turn, answer: Turn) {
+        if answer.valid()
+            && self.has_unsaved_turns()
+            && let Some(last) = self.draft.turns.last_mut()
+            && *last == previous
+        {
+            *last = answer;
+        }
+    }
+
     pub(super) fn record(&mut self, turn: Turn) -> Result<(), String> {
         if self.full() || !turn.valid() {
             return Err(turn.answer);
@@ -410,7 +420,9 @@ impl History {
                     current_text_value: Some(title.clone()),
                     ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Chat history")
                 });
-            if ui.add(theme::quiet_button("New chat")).clicked() {
+            let clear=ui.add(theme::quiet_button("New chat"));
+            super::manual::outline(ui,&clear,"ui:assistant.clear");
+            if clear.clicked() {
                 requested = Some(Destination::New);
             }
             let changed = self.pending_first_write || self.pending_migration.is_some()
