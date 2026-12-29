@@ -13,6 +13,7 @@ use controls::Controls;
 mod sequence;
 #[cfg(test)]
 mod tests;
+pub(super) mod units;
 
 pub(super) const KIND: i32 = 15;
 const JACK_SCALE: f64 = 63.0;

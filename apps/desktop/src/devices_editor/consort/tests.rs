@@ -10,6 +10,102 @@ use serde_json::json;
 use super::*;
 use crate::devices_editor::{DeviceEditor, tests as editor};
 
+#[test]
+fn f1257_parameter_list_names_the_wave_and_uses_the_synced_rate_without_rewriting_it() {
+    use crate::devices_editor::parameters::{parameter_groups, parameters};
+    let mut h = Harness::new(640.);
+    h.seed(&[("lfosync", 1.), ("lforate", 0.701), ("lfopitch", 0.25)]);
+    let native = instrument_values(&h.session);
+    let node = &h.session.document().manifest()["tracks"][0]["instrument"];
+    let params = parameters(DeviceKind::Instrument, node, Some(&Ok(native))).unwrap();
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 2400.))),
+        ..Default::default()
+    };
+    let out = h.ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            for group in params.chunks(12).take(6) {
+                parameter_groups(ui, group, None, |_, _| panic!("display changed a value"));
+            }
+        });
+    });
+    for label in [
+        "Osc 1 wave",
+        "Saw",
+        "8′",
+        "Mixer drive",
+        "LFO rate",
+        "1/8",
+        "−300 c",
+        "−2.9 dB",
+    ] {
+        position(&out, label);
+    }
+}
+
+#[test]
+fn f1257_musical_inputs_preserve_native_scales_and_reject_incompatible_units() {
+    let mut values = instrument_values(&Harness::new(640.).session);
+    let registration = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|reg| reg.kind == KIND)
+        .unwrap();
+    for (index, p) in registration.parameters.iter().enumerate() {
+        if !(67..145).contains(&index) {
+            let (_, scale) = units::display(p.id, &values).unwrap();
+            for raw in [0., 0.25, 0.5, 0.75, 1.] {
+                let shown = scale.format(raw);
+                let typed = scale
+                    .parse(&shown)
+                    .unwrap_or_else(|| panic!("{} {shown}", p.id));
+                assert_eq!(scale.format(typed), shown, "{}", p.id);
+            }
+            for invalid in ["NaN", "inf", "3/0", "300 watts"] {
+                assert_eq!(scale.parse(invalid), None, "{}", p.id);
+            }
+        }
+    }
+    for (id, text, expected) in [
+        ("o4oct", "16'", 0.25),
+        ("o4freq", "−3.5 st", 0.25),
+        ("o3wave", "pulse", 1.),
+        ("mix3", "3.6", 0.36),
+        ("cutoff", "2 kHz", 2. / 3.),
+        ("reso", "2.5", 0.25),
+        ("fenvamt", "+5", 0.75),
+        ("spacing", "−3 oct", 0.),
+        ("lfopitch", "-300 c", 0.25),
+        ("lfopitch", "+300 ¢", 0.75),
+        ("lforate", "30 Hz", 1.),
+        ("glide", "0.5 s", 2. / 3.),
+        ("glide", "off", 0.),
+        ("volume", "0 dB", std::f64::consts::FRAC_1_SQRT_2),
+        ("volume", "−∞ dB", 0.),
+        ("dlytime", "1.5 s", 1.),
+        ("dlyspacing", "−250 ms", 0.25),
+        ("dlyping", "Ping", 1.),
+        ("dlyping", "Stereo", 0.),
+    ] {
+        let (_, scale) = units::display(id, &values).unwrap();
+        assert!(
+            (scale.parse(text).unwrap() - expected).abs() < 1e-7,
+            "{id}: {text}"
+        );
+    }
+    values[parameter_index("lfosync")] = 1.;
+    let (_, rate) = units::display("lforate", &values).unwrap();
+    assert_eq!(rate.parse("0.5 Hz"), None);
+    for (i, name) in [
+        "8 bar", "4 bar", "2 bar", "1 bar", "1/2", "1/4.", "1/4", "1/8.", "1/4T", "1/8", "1/8T",
+        "1/16", "1/16T", "1/32",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(rate.parse(name), Some(i as f64 / 13.));
+    }
+}
+
 struct Harness {
     session: ProjectSession,
     editor: DeviceEditor,
