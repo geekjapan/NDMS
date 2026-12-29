@@ -101,14 +101,14 @@ fn f0909_reverse_keeps_the_take_and_retained_clock_through_history_and_reopen() 
 
 #[test]
 fn f0909_pitch_steps_change_the_speed_of_plain_clips_and_only_the_pitch_of_warped_ones() {
-    for warped in [false, true] {
+    for (warped, reversed) in [(false, false), (true, false), (false, true), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
         // A 480 Hz tone for one second.
         let frames: Vec<_> = (0..48_000)
             .map(|i| [(i as f32 * std::f32::consts::TAU / 100.).sin() * 0.5; 2])
             .collect();
         let mut clip = json!({"sample":SAMPLE,"startBeat":0,"lengthFrames":48_000,
-            "pitchSemitones":11.4});
+            "pitchSemitones":11.4,"reversed":reversed});
         if warped {
             clip["warpEnabled"] = json!(1);
             clip["warpMode"] = json!(3);
