@@ -142,6 +142,7 @@ fn field(ui: &mut Ui, panel: &mut Panel<'_>) {
     let rect = plot.rect.shrink(3.0);
     let mut width = panel.value(2);
     let mut balance = panel.value(1);
+    panel.automation(ui, 2, &plot.response);
     if let Some(g) = plot.gesture {
         width = drag_width(panel, g, plot.rect);
         balance = panel.edit(
@@ -269,6 +270,7 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
     let rect = plot.rect.shrink(3.0);
     let mut cutoff = panel.value(4);
     let mut width = panel.value(2);
+    panel.automation(ui, 4, &plot.response);
     if let Some(g) = plot.gesture {
         let delta = g.at - g.start;
         cutoff = panel.edit(
@@ -429,6 +431,7 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
     };
     let rect = plot.rect.shrink(3.0);
     let mut target = panel.value(13);
+    panel.automation(ui, 13, &plot.response);
     if let Some(g) = plot.gesture {
         target = panel.edit(
             g,

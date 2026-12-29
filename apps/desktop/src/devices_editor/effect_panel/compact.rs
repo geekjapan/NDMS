@@ -144,6 +144,26 @@ impl Controls {
         }
     }
 
+    /// The lane of a parameter.
+    pub(super) fn lane<'a>(
+        &self,
+        panel: &Panel<'a>,
+        index: usize,
+    ) -> Option<control_automation::Control<'a>> {
+        let (track, target) = lane_owner(self.track?, panel.card, index);
+        Some(control_automation::Control {
+            session: panel.session,
+            track,
+            key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
+            target,
+            reset: Command::SetDeviceParameter {
+                device: panel.card.id,
+                index,
+                value: f64::from(panel.info[index].default),
+            },
+        })
+    }
+
     pub(super) fn automation(
         &self,
         ui: &Ui,
@@ -153,19 +173,7 @@ impl Controls {
         entry: Option<egui::Id>,
     ) {
         cv_control(ui, response, index);
-        if let Some(track) = self.track {
-            let (track, target) = lane_owner(track, panel.card, index);
-            let control = control_automation::Control {
-                session: panel.session,
-                track,
-                key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-                target,
-                reset: Command::SetDeviceParameter {
-                    device: panel.card.id,
-                    index,
-                    value: f64::from(panel.info[index].default),
-                },
-            };
+        if let Some(control) = self.lane(panel, index) {
             if let Some(entry) = entry {
                 control.show_with_entry(ui, response, entry);
             } else {
