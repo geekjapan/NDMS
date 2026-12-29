@@ -262,3 +262,118 @@ fn f1022_mouse_release_at_loop_start_replaces_the_hold_without_duplicate_samples
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(manifest(&app), &before);
 }
+
+#[test]
+fn f1022_mcp_stop_and_record_off_both_prevent_further_device_writes_until_resume() {
+    let ctx = Context::default();
+    for mcp_stop in [true, false] {
+        let mut app = Desktop::empty(None, vec![]);
+        let mut data = ProjectDocument::new().manifest().clone();
+        data["tracks"] = json!([{"type":0,"devices":[{"builtinKind":4}]}]);
+        let document = ProjectDocument::new().with_manifest(data).unwrap();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        app.mcp.toolsets = "core,devices".into();
+        app.mcp.port = 0;
+        app.mcp.allow_transport = true;
+        app.dispatch(Action::StartMcp, &ctx);
+        let call = |app: &mut Desktop, name, args| {
+            let reply = crate::mcp_host::test_call(app, &ctx, name, args, |_| {});
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        };
+        let change_gain = |app: &mut Desktop, value| {
+            call(
+                app,
+                "set_device_params",
+                json!({
+                    "device":{"track":track,"chain":"audio","index":0},
+                    "raw":[{"index":0,"value":value}]
+                }),
+            );
+        };
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        change_gain(&mut app, -3.);
+        let written = manifest(&app).clone();
+        assert_eq!(
+            written["tracks"][0]["automation"][0]["points"][1],
+            json!({"beat":2.0,"value":-3.0})
+        );
+        if mcp_stop {
+            call(&mut app, "stop", json!({}));
+            assert!(!app.playback.playing);
+            app.playback.playing = true;
+        } else {
+            app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+            assert!(app.playback.playing);
+        }
+        assert!(!app.record_button_active());
+        assert!(app.tempo_recording.independent_paused());
+        app.playback.beat = 3.0;
+        change_gain(&mut app, -6.);
+        assert_ne!(
+            manifest(&app)["tracks"][0]["devices"],
+            written["tracks"][0]["devices"]
+        );
+        assert_eq!(
+            manifest(&app)["tracks"][0]["automation"],
+            written["tracks"][0]["automation"]
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(manifest(&app), &written);
+        app.dispatch(Action::Recording(RecordingAction::ResumeAutomation), &ctx);
+        change_gain(&mut app, -9.);
+        assert_eq!(
+            manifest(&app)["tracks"][0]["automation"][0]["points"][3],
+            json!({"beat":3.0,"value":-9.0})
+        );
+        app.dispatch(Action::StopMcp, &ctx);
+    }
+}
+
+#[test]
+fn f1022_silent_renderer_loop_records_up_to_the_displayed_stop_beat() {
+    let ctx = Context::default();
+    let mut app = looping(&ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.seek(5.);
+    app.playback.play_recording_test_clock();
+    app.dispatch(
+        Action::ControllerCommands(vec![Command::SetMasterPan { pan: 0.25 }]),
+        &ctx,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let end = loop {
+        let workspace = app.workspace.as_mut().unwrap();
+        app.playback.tick(
+            &ctx,
+            &mut workspace.session,
+            &workspace.song.tempo,
+            16.,
+            Default::default(),
+            |_| {},
+        );
+        app.hold_parameter_latches();
+        let beat = app.playback.beat;
+        if (2.1..4.0).contains(&beat) {
+            break beat;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "loop did not wrap at beat 6, current beat {beat}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    assert!(app.playback.playing);
+    assert_eq!(
+        manifest(&app)["master"]["automation"][0]["points"],
+        json!([
+            {"beat":2.0,"value":0.0},{"beat":2.0,"value":0.25},{"beat":end,"value":0.25},
+            {"beat":5.0,"value":0.0},{"beat":5.0,"value":0.25},{"beat":6.0,"value":0.25}
+        ])
+    );
+}
