@@ -2,7 +2,9 @@
 // Patch board conventions adapted from Nota DAW Team and contributors (2026).
 // Navigation follows Nota DevicePatchView.cs, PatchBoard.cs, and PatchMap.cs at ea4778c2.
 
-use std::collections::{HashMap, VecDeque};
+mod history;
+
+use std::collections::HashMap;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -17,7 +19,6 @@ const MIN_ZOOM: f32 = 0.3;
 const MAX_ZOOM: f32 = 2.0;
 const ZOOM_STEP: f32 = 1.25;
 
-const HISTORY_LIMIT: usize = 32;
 const BOX_WIDTH: f32 = 144.0;
 const PORT_HEIGHT: f32 = 20.0;
 const HEADER_HEIGHT: f32 = 35.0;
@@ -25,8 +26,7 @@ const HEADER_HEIGHT: f32 = 35.0;
 #[derive(Default)]
 pub(super) struct Editor {
     pending: Option<PendingWire>,
-    undo: VecDeque<String>,
-    redo: VecDeque<String>,
+    history: history::History,
     error: Option<String>,
     view: Option<View>,
     query: String,
@@ -69,27 +69,6 @@ enum WireEdit {
 
 impl Editor {
     pub(super) fn edit(&mut self, ui: &mut Ui, source: &mut String) -> bool {
-        let history = ui
-            .horizontal(|ui| {
-                let undo =
-                    ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo wire edit"));
-                let redo =
-                    ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo wire edit"));
-                if project_focus(ui, undo).clicked() {
-                    self.undo.pop_back().map(|before| (before, &mut self.redo))
-                } else if project_focus(ui, redo).clicked() {
-                    self.redo.pop_back().map(|after| (after, &mut self.undo))
-                } else {
-                    None
-                }
-            })
-            .inner;
-        if let Some((revision, opposite)) = history {
-            opposite.push_back(std::mem::replace(source, revision));
-            self.pending = None;
-            self.error = None;
-            return true;
-        }
         let patch = match DevicePatch::parse(source) {
             Ok(patch) => patch,
             Err(error) => {
@@ -151,7 +130,6 @@ impl Editor {
         for (index, name, value) in &values {
             document["blocks"][*index]["params"][*name] = (*value).into();
         }
-        let wiring = wire_edit.is_some();
         if let Some(edit) = wire_edit {
             let mut wires = document["wires"].as_array().cloned().unwrap_or_default();
             match edit {
@@ -180,19 +158,7 @@ impl Editor {
             self.error = Some(error.to_string());
             return false;
         }
-        self.error = None;
-        self.pending = None;
-        self.redo.clear();
-        if wiring && values.is_empty() {
-            if self.undo.len() == HISTORY_LIMIT {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(std::mem::take(source));
-        } else {
-            self.undo.clear();
-        }
-        *source = edited;
-        true
+        self.commit(source, edited, None)
     }
 
     fn find_node(
@@ -744,6 +710,7 @@ fn curve(from: Pos2, to: Pos2, color: Color32, zoom: f32) -> egui::Shape {
 
 #[cfg(test)]
 mod tests {
+    mod authoring;
     use ndms_custom::Kind;
     use ndms_project::ProjectDocument;
     use ndms_session::ProjectSession;
@@ -772,6 +739,7 @@ mod tests {
         selection: Selection,
         app: crate::Desktop,
         width: f32,
+        kind: Kind,
     }
 
     impl Headless {
@@ -795,6 +763,7 @@ mod tests {
                 ctx,
                 app,
                 width: 900.0,
+                kind: Kind::Audio,
                 selection: Selection {
                     stamp,
                     device: Device {
@@ -839,7 +808,7 @@ mod tests {
                     self.app.shortcuts(ctx, &mut actions);
                     assert!(actions.is_empty(), "wiring activated a desktop shortcut");
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        edit_source(ui, &mut self.selection, Kind::Audio, &mut commands);
+                        edit_source(ui, &mut self.selection, self.kind, &mut commands);
                     });
                 },
             );
@@ -992,11 +961,11 @@ mod tests {
         );
         assert_eq!(ui.draft().source, SOURCE);
         assert!(matches!(ui.draft().validation, Some(Ok(()))));
-        assert!(ui.control("Undo wire edit").1.is_disabled());
+        assert!(ui.control("Undo patch edit").1.is_disabled());
         ui.drag("audio.source.out output", "gain.in input");
         assert_eq!(ui.graph()["wires"][1]["to"], "gain.in");
         assert!(ui.draft().validation.is_none());
-        ui.space("Undo wire edit");
+        ui.space("Undo patch edit");
 
         ui.space("Fit patch");
         assert!(
@@ -1062,9 +1031,9 @@ mod tests {
         ui.space("gain.in input");
         let connected = ui.graph();
         assert_eq!(connected["wires"][1]["to"], "gain.in");
-        ui.space("Undo wire edit");
+        ui.space("Undo patch edit");
         assert_eq!(ui.draft().source, SOURCE);
-        ui.space("Redo wire edit");
+        ui.space("Redo patch edit");
         assert_eq!(ui.graph(), connected);
         ui.click("Patch wires");
         ui.space("Remove gain.out → sink.in");
@@ -1101,10 +1070,10 @@ mod tests {
         assert_eq!(ui.graph(), connected);
         assert!(matches!(ui.draft().validation, Some(Ok(()))));
 
-        ui.click("Undo wire edit");
+        ui.click("Undo patch edit");
         assert_eq!(ui.draft().source, SOURCE);
         assert!(ui.draft().validation.is_none());
-        ui.click("Redo wire edit");
+        ui.click("Redo patch edit");
         assert_eq!(ui.graph(), connected);
         ui.click("Patch wires");
         ui.click("Remove gain.out → sink.in");
@@ -1112,7 +1081,7 @@ mod tests {
             ui.graph()["wires"],
             json!([{"from":"audio.source.out","to":"gain.in"}])
         );
-        ui.click("Undo wire edit");
+        ui.click("Undo patch edit");
         assert_eq!(ui.graph(), connected);
     }
 
@@ -1127,9 +1096,9 @@ mod tests {
                 {"from":"level.out", "to":"gain.amount", "future":"preserve"}
             ])
         );
-        ui.click("Undo wire edit");
+        ui.click("Undo patch edit");
         assert_eq!(ui.draft().source, source);
-        ui.click("Redo wire edit");
+        ui.click("Redo patch edit");
         assert_eq!(ui.graph()["wires"][0]["to"], "gain.amount");
     }
 

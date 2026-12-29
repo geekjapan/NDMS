@@ -810,27 +810,28 @@ fn edit_source(
             .color(WARNING),
         );
     }
+    let editor = &mut draft.patch_editor;
+    let mut changed = editor.toolbar(ui, &mut draft.source, kind);
     let patch_source = ndms_session::device_patch::DevicePatch::looks_like(&draft.source);
-    let changed = if patch_source {
+    if patch_source {
         // Keep the JSON disclosure and draft actions reachable below the graph.
         let remaining = ui.clip_rect().bottom() - ui.next_widget_position().y;
-        let mut changed = egui::ScrollArea::vertical()
+        changed |= egui::ScrollArea::vertical()
             .id_salt("custom-patch-board")
             .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
-            .show(ui, |ui| draft.patch_editor.edit(ui, &mut draft.source))
+            .show(ui, |ui| editor.edit(ui, &mut draft.source))
             .inner;
         egui::CollapsingHeader::new("Patch JSON")
             .default_open(true)
             .show(ui, |ui| {
-                if source_text(ui, &mut draft.source) {
-                    draft.patch_editor = patch::Editor::default();
-                    changed = true;
-                }
+                changed |= source_text(ui, editor, &mut draft.source);
             });
-        changed
     } else {
-        source_text(ui, &mut draft.source)
-    };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong("Script");
+            changed |= source_text(ui, editor, &mut draft.source);
+        });
+    }
     if changed {
         draft.validation = None;
         draft.submitted = false;
@@ -887,18 +888,19 @@ fn edit_source(
     review && !close
 }
 
-fn source_text(ui: &mut Ui, source: &mut String) -> bool {
+fn source_text(ui: &mut Ui, editor: &mut patch::Editor, source: &mut String) -> bool {
+    let mut text = source.clone();
     egui::ScrollArea::vertical()
         .id_salt("custom-draft-text")
         .max_height(220.0)
         .show(ui, |ui| {
-            crate::theme::text_edit(
+            let response = crate::theme::text_edit(
                 ui,
-                egui::TextEdit::multiline(source)
+                egui::TextEdit::multiline(&mut text)
                     .code_editor()
                     .desired_width(f32::INFINITY),
-            )
-            .changed()
+            );
+            response.changed() && editor.commit(source, text, Some(response.id))
         })
         .inner
 }

@@ -241,6 +241,12 @@ impl DevicePatch {
         Ok(ports)
     }
 
+    /// The same DSP source that the compiler receives before binding the patch fingerprint.
+    pub fn to_code(&self) -> Result<String, Diagnostic> {
+        let kind = catalog::kind(&self.kind).map_err(error)?;
+        Ok(lower::lower(self, kind)?.text)
+    }
+
     pub fn name(&self) -> &str {
         if self.meta.name.is_empty() {
             "Custom"
