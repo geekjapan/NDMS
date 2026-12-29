@@ -206,6 +206,7 @@ impl Tools {
             line_step: self.line_step,
             shape: Default::default(),
             single_click_adds_point: false,
+            source_start: 0.0,
         }
     }
 

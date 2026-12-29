@@ -19,6 +19,7 @@ mod mpe;
 mod range_move;
 pub(super) mod rows;
 mod segment;
+use controller::gesture::Scope;
 use range_move::{AutomationLane, Interaction, RangeGesture};
 use segment::CurveStyle;
 
@@ -39,7 +40,9 @@ pub(super) struct Lanes {
     pub(super) roll_expression: bool,
     controller_resize: Option<controller::Resize>,
     cc_gesture: Option<controller::gesture::State>,
-    cc_selection: Option<((ndms_session::ClipId, u16, Stamp), usize)>,
+    cc_selection: Option<(Scope, usize)>,
+    /// What the running gesture draws, for the other lanes with the same controller.
+    cc_preview: Option<(Scope, Vec<Point>)>,
     pub(super) cc_focus: Option<eframe::egui::Id>,
     cc_line_shape: controller::gesture::LineShape,
     automation_control: AutomationControl,
@@ -53,7 +56,8 @@ pub(super) struct Lanes {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Graph {
     Expression(NoteId, usize),
-    Controller(u16),
+    /// A controller and the lane that shows it.
+    Controller(u16, usize),
     Automation,
 }
 
@@ -107,6 +111,7 @@ impl Lanes {
         self.controller_resize = None;
         self.cc_gesture = None;
         self.cc_selection = None;
+        self.cc_preview = None;
         self.cc_focus = None;
         self.cancel_range_gesture();
     }
@@ -464,7 +469,7 @@ impl Lanes {
         };
         let response = response.on_hover_text(format!("{label} · {hint}"));
         let controller = match id {
-            Graph::Controller(controller) => Some(controller),
+            Graph::Controller(controller, _) => Some(controller),
             _ => None,
         };
         let rect = area.shrink2(vec2(if controller.is_some() { 0.0 } else { 6.0 }, 4.0));
@@ -555,22 +560,47 @@ impl Lanes {
                 Stroke::new(1.0, themed(GRID)),
             );
         }
-        let preview = match (controller, controller_edit) {
-            (Some(cc), Some((controls, out))) => self.controller_edit(
-                ui, &response, target, cc, &plot, rect, points, controls, out,
-            ),
+        let preview = match (id, controller_edit) {
+            (Graph::Controller(controller, lane), Some((controls, out))) => {
+                let scope = Scope {
+                    clip: target.id,
+                    controller,
+                    lane,
+                    stamp: target.session.stamp(),
+                };
+                let edited = self.controller_edit(
+                    ui, &response, target, scope, &plot, rect, points, controls, out,
+                );
+                if let Some(points) = edited {
+                    self.cc_preview = Some((scope, points));
+                }
+                self.cc_preview
+                    .as_ref()
+                    .filter(|(from, _)| Scope { lane, ..*from } == scope)
+                    .map(|(_, points)| points.clone())
+            }
             _ => None,
         };
         let draw = |painter: &eframe::egui::Painter, points: &[Point], color: Color32| {
             if controller.is_some_and(controller::gesture::pedal) {
-                for [from, to] in
-                    controller::gesture::pedal_spans(points, super::source_length(target))
-                {
+                // Every stretch at its value (PianoRollView.Controllers.cs:357-380): half a pedal
+                // is half as high, and a value below half has a fainter shade.
+                let length = super::source_length(target);
+                for (index, point) in points.iter().enumerate().filter(|(_, p)| p.value > 0.0) {
+                    let end = points
+                        .get(index + 1)
+                        .map_or(length.max(point.time), |next| next.time);
+                    let (from, to) = (screen(*point), x_at(end));
                     painter.rect_filled(
-                        band(from, to).shrink2(vec2(0.0, 4.0)),
-                        2.0,
-                        color.gamma_multiply(0.26),
+                        Rect::from_min_max(from, pos2(to.max(from.x + 1.0), rect.bottom())),
+                        0.0,
+                        color.gamma_multiply(if point.value >= 0.5 { 0.25 } else { 0.11 }),
                     );
+                }
+                for [from, to] in controller::gesture::pedal_spans(points, length) {
+                    for x in [x_at(from) + 0.75, x_at(to) - 0.75] {
+                        painter.vline(x, rect.y_range(), Stroke::new(1.5, color));
+                    }
                 }
                 return;
             }

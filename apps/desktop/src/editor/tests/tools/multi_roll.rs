@@ -741,12 +741,9 @@ fn short_phased_loop_select_all_deletes_only_arranged_source_notes() {
     assert_eq!(roll.notes(1), &[original[0].clone(), original[2].clone()]);
     roll.undo();
 
-    roll.editor.controller_lanes.roll_open = true;
+    // The lanes stay below a repeated loop (PianoRollView.Controllers.cs:211-219).
     assert!(roll.control("Repeat").1.is_empty());
-    let output = roll.frame(Vec::new()).0;
-    assert!(output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Text(text) if text.galley.text().contains("loop’s source controllers"))
-    }));
+    assert!(roll.control("+ lane").1.is_empty());
     let contains_controller = |output: &egui::FullOutput| {
         output
             .platform_output
@@ -760,9 +757,47 @@ fn short_phased_loop_select_all_deletes_only_arranged_source_notes() {
                     .is_some_and(|label| label.contains("controller lane"))
             })
     };
-    assert!(!contains_controller(&output));
+    assert!(contains_controller(&roll.frame(Vec::new()).0));
     assert!(roll.control("MPE & CC").1.is_empty());
     assert!(contains_controller(&roll.frame(Vec::new()).0));
+}
+
+/// The lanes edit the active clip whatever the set is (PianoRollView.Controllers.cs:211-219). They
+/// show the first pass of the loop, under its notes.
+#[test]
+fn f0706_the_controller_lane_of_a_shifted_loop_lines_up_with_the_notes() {
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        manifest["tracks"][0]["midiClips"][0] = json!({
+            "name": "Repeat", "startBeat": 2, "lengthBeats": 4,
+            "loop": {"begin":0,"end":4,"offset":2,"duration":4},
+            "notes": [{"pitch":60,"start":2.5,"length":0.5,"velocity":0.8}],
+            "controllers": [{"ctl":1,"channel":0,"beats":[2.5],"values":[0.5]}]
+        });
+        [(0, 1), (1, 0)]
+    });
+    let other = roll.session.document().manifest()["tracks"][0]["midiClips"][1].clone();
+    assert!(roll.control("+ lane").1.is_empty());
+    let (canvas, shapes) = grid(&mut roll);
+    // The clip starts at beat 2, so source beat 2.5 is at beat 2.5 of the roll.
+    let note = canvas.left() + canvas.width() * 2.5 / 11.0;
+    let point = shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Circle(mark)
+                if mark.center.y > canvas.bottom() && (mark.center.x - note).abs() < 1.0 =>
+            {
+                Some(mark.center)
+            }
+            _ => None,
+        })
+        .expect("the controller point below its note");
+    let edits = roll.stroke(&[point, point + vec2(canvas.width() * 0.5 / 11.0, 0.0)]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let clips = &roll.session.document().manifest()["tracks"][0]["midiClips"];
+    let beat = clips[0]["controllers"][0]["beats"][0].as_f64().unwrap();
+    assert!((beat - 3.0).abs() < 0.01, "{beat}");
+    assert_eq!(clips[1], other);
 }
 
 #[test]
@@ -946,7 +981,6 @@ fn track_mode_edits_the_whole_track_and_external_references_are_read_only() {
     }));
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
-    roll.control("Lanes");
     let with_velocity = roll.frame(Vec::new()).0;
     let marker_count = |output: &egui::FullOutput| {
         output
@@ -1493,7 +1527,7 @@ fn mpe_in_a_scrolled_loop_follows_each_onset_even_when_the_note_is_clipped() {
 
 fn expression_lane(roll: &mut Roll, name: &str) -> Rect {
     grid(roll);
-    for label in ["Lanes", "MPE", name] {
+    for label in ["MPE", name] {
         assert!(roll.control(label).1.is_empty());
     }
     let (canvas, shapes) = grid(roll);

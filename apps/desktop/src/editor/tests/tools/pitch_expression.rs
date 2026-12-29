@@ -589,7 +589,7 @@ fn mpe_lane_drag_previews_in_roll_time_and_commits_once_on_release() {
     roll.click(roll.at(1., 60), Modifiers::SHIFT);
     let selection = roll.editor.selected_notes.clone();
     assert_eq!(selection.len(), 2);
-    for label in ["Lanes", "MPE", "Pressure"] {
+    for label in ["MPE", "Pressure"] {
         assert!(roll.control(label).1.is_empty());
     }
     let frame = roll.frame(vec![]).0;
@@ -686,9 +686,7 @@ fn bend_lane_fits_unselected_notes_and_remembers_the_pick_for_each_clip() {
     let mut roll =
         Roll::with_note_fixture(false, |notes| notes[2]["mpe"] = json!({"bend":[0.,-15.]}));
     roll.click(roll.at(1., 60), Modifiers::NONE);
-    for label in ["Lanes", "MPE"] {
-        assert!(roll.control(label).1.is_empty());
-    }
+    assert!(roll.control("MPE").1.is_empty());
     let text = |frame: &egui::FullOutput, label: &str| {
         frame
             .shapes
@@ -715,9 +713,7 @@ fn draw_bends_on_the_pressed_note_of_a_selection_without_moving_the_chord() {
     roll.click(roll.at(3., 62), Modifiers::SHIFT);
     let selection = roll.editor.selected_notes.clone();
     roll.choose(Key::Num2);
-    for label in ["Lanes", "MPE"] {
-        assert!(roll.control(label).1.is_empty());
-    }
+    assert!(roll.control("MPE").1.is_empty());
     let note = selected_expression_note(&roll.frame(vec![]).0);
     let at = |t: f32, pitch: f32| {
         pos2(
@@ -791,9 +787,7 @@ fn inline_bend_replaces_swept_samples_or_draws_a_straight_line_with_alt() {
         });
         roll.click(roll.at(1., 60), Modifiers::NONE);
         roll.choose(Key::Num2);
-        for label in ["Lanes", "MPE"] {
-            roll.control(label);
-        }
+        roll.control("MPE");
         let note = selected_expression_note(&roll.frame(vec![]).0);
         let a = note.center() - vec2(note.width() / 4., 0.);
         let b = note.center() + vec2(note.width() / 4., PITCH_ROW);

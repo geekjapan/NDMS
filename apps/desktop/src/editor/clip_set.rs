@@ -495,14 +495,14 @@ impl<'a> ClipSet<'a> {
         )
     }
 
-    pub(super) fn inline_lanes_aligned(&self) -> bool {
-        !self.multi()
-            || self.active.region.is_none_or(|region| {
-                let phase = region.offset.rem_euclid(region.end - region.begin);
-                let first = region.begin + phase;
-                first.abs() <= EPS
-                    && self.active.target.clip.end - self.active.target.clip.start
-                        <= region.end - first + EPS
+    /// The source beat at the left edge of the active clip. The lanes show the first pass of a
+    /// loop, under the notes of that pass.
+    pub(super) fn first_source_beat(&self) -> f64 {
+        self.active
+            .region
+            .filter(|_| self.multi())
+            .map_or(0.0, |region| {
+                region.begin + region.offset.rem_euclid(region.end - region.begin)
             })
     }
 

@@ -63,6 +63,8 @@ const MIN_PITCH_ROW: f32 = 6.0;
 const MAX_PITCH_ROW: f32 = 36.0;
 const MIN_FULL_LABEL_ROW: f32 = 10.0;
 const TIME_HEADER: f32 = 18.0;
+/// The height of the note rows that the lanes leave free.
+const NOTES_ROOM: f32 = 64.0;
 const MIN_LENGTH: f64 = 1.0 / 128.0;
 const DUPLICATE_OVERLAP: &str = "The duplicate would overlap a note at the same pitch.";
 const DUPLICATE_OUTSIDE: &str = "The duplicate would extend past the MIDI clip.";
@@ -1026,19 +1028,21 @@ impl Editor {
                     page = Page::Clip;
                 }
                 self.switch_page(page);
+                let mut lanes_shown = !self.controller_lanes.collapsed;
                 if midi
                     && self.page == Page::Clip
                     && ui
-                        .toggle_value(&mut self.controller_lanes.roll_open, "Lanes")
+                        .toggle_value(&mut lanes_shown, "Lanes")
                         .on_hover_text("Show or hide the controller lanes")
                         .changed()
                 {
+                    self.controller_lanes.collapsed = !lanes_shown;
                     self.lanes.cancel_gestures();
                 }
                 if midi
                     && !session_slot
                     && self.page == Page::Clip
-                    && self.controller_lanes.roll_open
+                    && lanes_shown
                     && ui
                         .toggle_value(&mut self.lanes.roll_expression, "MPE")
                         .on_hover_text("Edit expression for one or more notes below the piano roll")
@@ -1151,6 +1155,7 @@ impl Editor {
                         line_step: 0.25,
                         shape: Default::default(),
                         single_click_adds_point: true,
+                        source_start: 0.0,
                     };
                     self.lanes.controllers(
                         ui,
@@ -1327,17 +1332,9 @@ impl Editor {
         let mut requested_fold = folded;
         let mut add_note = false;
         let mut duplicate = false;
-        let aligned_lanes = clips.inline_lanes_aligned();
-        let show_mpe = self.controller_lanes.roll_open && self.lanes.roll_expression;
-        let show_lanes = self.controller_lanes.roll_open && (aligned_lanes || show_mpe);
-        let show_velocity =
-            self.controller_lanes.roll_open && !show_mpe && !self.tools.generate.active();
-        if self.controller_lanes.roll_open && !show_lanes {
-            self.lanes.cancel_gestures();
-            ui.label(secondary(
-                "Open MPE & CC to edit this loop’s source controllers.",
-            ));
-        }
+        let show_lanes = !self.controller_lanes.collapsed;
+        let show_mpe = show_lanes && self.lanes.roll_expression;
+        let show_velocity = show_lanes && !show_mpe && !self.tools.generate.active();
         let short = ui.available_width() < 700.0 && ui.available_height() < 350.0;
         let compact_tools = show_lanes && short;
         let mut toolbar = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
@@ -1519,17 +1516,43 @@ impl Editor {
             0.0
         };
         let available = ui.available_height() - scroll_height;
-        let show_velocity = show_velocity && (!show_lanes || available >= 164.);
-        let height = if show_lanes || show_velocity {
-            // The lanes scroll independently, leaving enough room for the notes in a short dock.
+        let strip = clips.strip_height();
+        let spacing = ui.spacing().item_spacing.y;
+        // The notes keep room for some rows (PianoRollView.ControllerLanes.cs:142-157). In a short
+        // dock the controller lanes take the place of the velocity lane.
+        let room = available - TIME_HEADER - strip - NOTES_ROOM - spacing;
+        let show_velocity = show_velocity
+            && available
+                >= if self.controller_lanes.has_lanes() {
+                    164.0
+                } else {
+                    120.0
+                };
+        let velocity_height = self.lanes.velocity_height(&self.controller_lanes, room);
+        let height = if show_mpe {
             (available * 0.6)
                 .clamp(56.0, 520.0)
                 .min((available - 65.0).max(44.0))
+        } else if show_lanes {
+            let velocity = if show_velocity {
+                lanes::Lanes::velocity_divider_height(&self.controller_lanes)
+                    + velocity_height
+                    + 2.0 * spacing
+            } else {
+                0.0
+            };
+            let line_shapes = self.tools.current(using_secondary) == tools::Tool::Line;
+            // The row that adds a lane always stays in view.
+            let stack = self
+                .controller_lanes
+                .stack_height(ui, line_shapes)
+                .min((room - velocity).max(ui.spacing().interact_size.y + spacing));
+            (available - velocity - stack - spacing).clamp(44.0, 520.0)
         } else {
-            available.clamp(82.0, 520.0)
+            let handle = lanes::Lanes::velocity_divider_height(&self.controller_lanes);
+            (available - handle - spacing).clamp(82.0, 520.0)
         };
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let strip = clips.strip_height();
         let response_area = if strip > 0.0 {
             Rect::from_min_max(area.min + vec2(0.0, TIME_HEADER + strip), area.max)
         } else {
@@ -2027,8 +2050,23 @@ impl Editor {
         } else {
             self.audition = None;
         }
+        if show_velocity || self.controller_lanes.collapsed {
+            self.lanes.velocity_divider(
+                ui,
+                grid_id.with("lane-divider"),
+                &mut self.controller_lanes,
+                velocity_height,
+            );
+        }
         if show_velocity {
-            self.velocity_lane(ui, clips, grid, self.tools.current(using_secondary), out);
+            self.velocity_lane(
+                ui,
+                velocity_height,
+                clips,
+                grid,
+                self.tools.current(using_secondary),
+                out,
+            );
         } else if self.velocity.drag.take().is_some() {
             self.multi_clip
                 .set_preview(target.session.stamp(), Vec::new());
@@ -2063,35 +2101,17 @@ impl Editor {
                 target,
                 &mut self.controller_lanes,
                 Some(lanes::controller::TimeView {
-                    first: grid.first + clips.origin - target.clip.start,
+                    first: grid.first + clips.origin - target.clip.start
+                        + clips.first_source_beat(),
                     zoom: grid.zoom,
                     gutter,
                     scroll_height,
+                    source_start: clips.first_source_beat(),
                 }),
                 controls,
                 position,
                 out,
             );
-        } else if aligned_lanes {
-            let handle = ui
-                .put(
-                    Rect::from_center_size(
-                        pos2(area.center().x, area.bottom() - 6.0),
-                        vec2(56.0, 12.0),
-                    ),
-                    egui::Button::new("▴")
-                        .frame(false)
-                        .sense(Sense::click_and_drag()),
-                )
-                .on_hover_text("Expand controller lanes");
-            handle.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Expand controller lanes")
-            });
-            if handle.clicked()
-                || handle.dragged_by(egui::PointerButton::Primary) && handle.drag_delta().y < -8.0
-            {
-                self.controller_lanes.roll_open = true;
-            }
         }
 
         if !input_taken
