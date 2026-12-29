@@ -7,6 +7,8 @@ use super::*;
 const INCLUDE: &str = "Include earlier messages";
 const TOO_LONG: &str =
     "This chat is too long to send whole. The model first summarizes these messages";
+const TWICE: &str =
+    "Send makes two requests there: a summary of the oldest messages, then this one.";
 const FAILED: &str = "The earlier messages could not be summarized. The oldest were left out.";
 
 /// Ten answered questions of about 860 tokens each. A context of 8192 does not hold them.
@@ -52,7 +54,7 @@ fn questions(messages: &Value) -> Vec<usize> {
 fn f2032_one_approved_send_summarizes_the_oldest_messages_and_then_asks() {
     let (mut f, listener) = long_chat(Mode::Ask);
     // The preview names both requests before anything goes out.
-    assert!(f.shows(TOO_LONG));
+    assert!(f.shows(TOO_LONG) && f.shows(TWICE));
     let kept = 10
         - (0..10)
             .filter(|n| !f.shows(&format!("You: Question {n}")))
@@ -96,7 +98,7 @@ fn f2032_one_approved_send_summarizes_the_oldest_messages_and_then_asks() {
     // The old messages stay on screen, and the next request starts from the summary.
     assert!(f.shows("Question 0") && f.shows("Question 9"));
     f.panel.local.question = "Which format?".into();
-    assert!(!f.shows(TOO_LONG));
+    assert!(!f.shows(TOO_LONG) && !f.shows(TWICE));
     f.click("Send request");
     let (_stream, third) = accept(&listener);
     let messages = &third.body["messages"];
