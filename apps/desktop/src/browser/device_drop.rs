@@ -470,9 +470,13 @@ impl Request {
                 created_track = Some(track);
             }
             Target::AddTrack(add) => {
-                let (track, setup) =
-                    crate::arrangement::add_track::commands(session, add, |_| None)
-                        .map_err(|error| error.to_string())?;
+                let (track, setup) = crate::arrangement::add_track::commands(
+                    session,
+                    add,
+                    Default::default(),
+                    |_| None,
+                )
+                .map_err(|error| error.to_string())?;
                 commands.extend(setup);
                 self.apply_preset(track, 0, &mut commands)?;
                 created_track = Some(track);

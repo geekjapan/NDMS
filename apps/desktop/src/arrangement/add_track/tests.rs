@@ -426,6 +426,7 @@ fn f0366_approved_hosted_entry_authors_a_bypassed_track_without_approval() {
             kind: NewTrack::Instrument(Instrument::Hosted(plugin)),
             after: Some(anchor),
         },
+        StartingInstrument::None,
         |id| (id == plugin).then(|| "Synthetic instrument".into()),
     )
     .unwrap();
@@ -465,4 +466,50 @@ fn f0366_arrangement_reveals_a_new_track_below_the_viewport() {
         "added track is outside the Arrangement: {target:?}"
     );
     assert_eq!(ui.row(selected)["instrument"]["kind"], 6);
+}
+
+// PreferencesWindow.Editing.cs 82-107 and MainWindow.axaml.cs 798-824.
+#[test]
+fn f1160_new_instrument_tracks_start_empty_when_the_setting_says_none() {
+    let mut ui = Ui::new(1440.);
+    ui.app.settings.open_page(crate::settings::Page::Editing);
+    ui.click("None (empty)");
+    ui.click("Apply");
+    assert!(!ui.app.settings.is_open());
+    let mut storage = MemoryStorage::default();
+    eframe::App::save(&mut ui.app, &mut storage);
+    let prefs = crate::settings::Preferences::load(Some(&storage));
+    assert_eq!(prefs.starting_instrument, StartingInstrument::None);
+
+    let before = ui.session().document().manifest().clone();
+    ui.click("+ Instrument");
+    let row = ui.row(ui.selected());
+    assert_eq!(row["type"], 1);
+    assert_eq!(row["name"], "Instrument");
+    assert_eq!(row["instrument"]["kind"], -2);
+    assert_eq!(row["midiClips"].as_array().unwrap().len(), 1);
+    assert_eq!(row["midiClips"][0]["startBeat"], 0.);
+    assert_eq!(row["midiClips"][0]["lengthBeats"], 4.);
+    // An empty slot is no instrument to offer under Recent.
+    assert!(ui.app.settings.current.recent_instruments.is_empty());
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &before);
+    assert!(!ui.session().can_undo());
+
+    // An instrument picked by name still comes with the track.
+    let add = AddTrack {
+        kind: NewTrack::Instrument(Instrument::Builtin(VOLT)),
+        after: None,
+    };
+    let stamp = ui.session().stamp();
+    ui.app.dispatch(Action::AddTrack(stamp, add), &ui.ctx);
+    assert_eq!(ui.row(ui.selected())["instrument"]["kind"], 6);
+
+    ui.app.settings.current.starting_instrument = StartingInstrument::Volt;
+    ui.click("+ Instrument");
+    assert_eq!(ui.row(ui.selected())["instrument"]["kind"], 6);
+    assert_eq!(
+        crate::settings::Preferences::default().starting_instrument,
+        StartingInstrument::Volt
+    );
 }

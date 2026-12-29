@@ -204,6 +204,9 @@ preferences.arrangement	Arrangement
 preferences.assistant.tools_yes	Tools
 preferences.audio_engine_subtitle	Audio playback from disk or memory
 preferences.command_palette	Command palette
+preferences.default_instrument_none	None (empty)
+preferences.default_new_instrument	Default instrument on new track
+preferences.default_new_instrument_hint	What a new instrument track starts with: Nota Volt ready to play, or an empty slot waiting for an instrument.
 preferences.detail_panel	Detail panel
 preferences.devices_settings	Devices
 preferences.double_click	Double click

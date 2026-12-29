@@ -89,6 +89,8 @@ pub(crate) fn remember(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NewTrack {
+    /// An instrument track that starts with what Settings › Editing says.
+    Default,
     Instrument(Instrument),
     Audio,
     Return,
@@ -101,14 +103,28 @@ impl NewTrack {
 }
 
 pub(crate) const KINDS: [(NewTrack, &str, &str); 3] = [
-    (
-        NewTrack::Instrument(Instrument::Builtin(VOLT)),
-        "Instrument",
-        "+ Instrument",
-    ),
+    (NewTrack::Default, "Instrument", "+ Instrument"),
     (NewTrack::Audio, "Audio", "+ Audio"),
     (NewTrack::Return, "Return", "+ Return"),
 ];
+
+/// What a new instrument track starts with (Nota Settings.cs 321).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StartingInstrument {
+    #[default]
+    Volt,
+    None,
+}
+
+impl StartingInstrument {
+    pub(crate) const ALL: [(Self, &str); 2] =
+        [(Self::Volt, "Nota Volt"), (Self::None, "None (empty)")];
+
+    fn instrument(self) -> Option<Instrument> {
+        (self == Self::Volt).then_some(Instrument::Builtin(VOLT))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AddTrack {
@@ -265,6 +281,7 @@ fn inside(tracks: &[Value], mut index: usize, group: usize) -> bool {
 pub(crate) fn commands(
     session: &ProjectSession,
     add: AddTrack,
+    starting: StartingInstrument,
     approved: impl Fn(PluginId) -> Option<String>,
 ) -> Result<(TrackId, Vec<Command>), SessionError> {
     let tracks = array(&session.document().manifest()["tracks"]);
@@ -289,16 +306,23 @@ pub(crate) fn commands(
             kind: TrackKind::Audio,
             name: format!("Audio {}", regular_count + 1),
         }],
-        NewTrack::Instrument(instrument) => {
-            let name = instrument.name(approved).ok_or(SessionError::InvalidEdit(
-                "instrument is no longer available",
-            ))?;
+        NewTrack::Default | NewTrack::Instrument(_) => {
+            let instrument = match add.kind {
+                NewTrack::Instrument(instrument) => Some(instrument),
+                _ => starting.instrument(),
+            };
+            let unavailable = SessionError::InvalidEdit("instrument is no longer available");
+            let name = match instrument {
+                Some(instrument) => instrument.name(approved).ok_or(unavailable)?,
+                None => String::new(),
+            };
             let mut setup = match instrument {
-                Instrument::Builtin(kind) => vec![
+                None => vec![Command::CreateReservedEmptyInstrumentTrack { reservation }],
+                Some(Instrument::Builtin(kind)) => vec![
                     Command::CreateReservedInstrumentTrack { reservation, kind },
                     Command::RenameTrack { track, name },
                 ],
-                Instrument::Hosted(plugin_id) => vec![
+                Some(Instrument::Hosted(plugin_id)) => vec![
                     Command::CreateReservedTrack {
                         reservation,
                         kind: TrackKind::Instrument,

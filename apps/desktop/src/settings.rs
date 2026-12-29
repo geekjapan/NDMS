@@ -27,7 +27,10 @@ pub(crate) use translations::Translation;
 mod user_theme_tests;
 use shortcuts::Slot;
 
-use crate::{editor::EnvelopeCommand, scripting::PaletteTool, theme};
+use crate::{
+    arrangement::add_track::StartingInstrument, editor::EnvelopeCommand, scripting::PaletteTool,
+    theme,
+};
 
 const MAX_PERFORMANCE_MIDI_INPUTS: usize = 16;
 
@@ -1369,6 +1372,14 @@ impl Language {
                 "トラックやクリップを選択したときに詳細パネルを開く"
             }
             "Fade audio clips when splitting" => "音声クリップの分割位置にフェードを追加",
+            "Default instrument on new track" => "新しいトラックの既定の音源",
+            "None (empty)" => "なし（空）",
+            "Empty instrument track. Drop or pick an instrument." => {
+                "空の音源トラックです。音源をドロップするか選んでください。"
+            }
+            "What a new instrument track starts with: Nota Volt ready to play, or an empty slot waiting for an instrument." => {
+                "新しい音源トラックの始め方です。すぐ演奏できる Nota Volt を入れるか、音源を選ぶまで空にしておきます。"
+            }
             "Maximum render workers" => "レンダリングの補助スレッド上限",
             "Off" => "オフ",
             "Auto adds workers when independent effects exceed the audio buffer time." => {
@@ -2605,6 +2616,7 @@ pub struct Preferences {
     pub(crate) piano_roll_velocity_wheel_reversed: bool,
     pub(crate) detached_clip_show_devices: bool,
     pub fade_audio_on_split: bool,
+    pub(crate) starting_instrument: StartingInstrument,
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
@@ -2682,6 +2694,7 @@ impl Default for Preferences {
             piano_roll_velocity_wheel_reversed: false,
             detached_clip_show_devices: true,
             fade_audio_on_split: true,
+            starting_instrument: StartingInstrument::default(),
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
@@ -3540,6 +3553,13 @@ impl Page {
                     &mut draft.fade_audio_on_split,
                     tr("Fade audio clips when splitting"),
                 );
+                ui.horizontal(|ui| {
+                    ui.label(tr("Default instrument on new track"));
+                    for (choice, label) in StartingInstrument::ALL {
+                        ui.selectable_value(&mut draft.starting_instrument, choice, tr(label));
+                    }
+                });
+                ui.small(tr("What a new instrument track starts with: Nota Volt ready to play, or an empty slot waiting for an instrument."));
                 settings_switch(
                     ui,
                     &mut draft.open_detail_on_select,

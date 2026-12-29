@@ -1538,6 +1538,7 @@ impl Snapshot {
         let mut reserved = std::collections::HashSet::new();
         for command in commands {
             if let Command::CreateReservedTrack { reservation, .. }
+            | Command::CreateReservedEmptyInstrumentTrack { reservation }
             | Command::CreateReservedInstrumentTrack { reservation, .. }
             | Command::CreateReservedHostedInstrumentTrack { reservation, .. }
             | Command::CreateReservedFactoryKitTrack { reservation, .. }

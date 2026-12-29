@@ -382,6 +382,14 @@ impl<'a> Candidate<'a> {
                 kind,
                 name,
             } => self.create_track_with_id(*kind, name, Some(reservation.id()))?,
+            CreateReservedEmptyInstrumentTrack { reservation } => {
+                let id = reservation.id();
+                let name = TrackKind::DEFAULT_INSTRUMENT_NAME;
+                self.create_track_with_id(TrackKind::Instrument, name, Some(id))?;
+                let track = self.track_index(id)?;
+                self.tracks_mut()?[track]["instrument"] = json!({ "kind": -2 });
+                self.ids.0[track].instrument = None;
+            }
             CreateReservedInstrumentTrack { reservation, kind } => {
                 if !DeviceKind::supports_builtin_instrument(*kind) {
                     return Err(SessionError::InvalidEdit("instrument kind is unavailable"));

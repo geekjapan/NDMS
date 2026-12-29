@@ -635,6 +635,11 @@ pub enum Command {
         kind: TrackKind,
         name: String,
     },
+    /// An instrument track whose slot waits for an instrument.
+    #[serde(skip)]
+    CreateReservedEmptyInstrumentTrack {
+        reservation: TrackReservation,
+    },
     #[serde(skip)]
     CreateReservedInstrumentTrack {
         reservation: TrackReservation,

@@ -4260,7 +4260,8 @@ impl Desktop {
                     self.status("The project changed before the track could be added.");
                     return;
                 }
-                if add.kind == arrangement::add_track::NewTrack::RHYTHM {
+                use arrangement::add_track::{self, NewTrack, StartingInstrument};
+                if add.kind == NewTrack::RHYTHM {
                     use browser::device_drop::{RHYTHM, Source, Target};
                     // The kit is prepared off the UI thread and comes with the track in one edit.
                     Source::Builtin(ndms_session::DeviceKind::Instrument, RHYTHM).queue(
@@ -4270,7 +4271,8 @@ impl Desktop {
                     );
                     return;
                 }
-                let result = arrangement::add_track::commands(&workspace.session, add, |id| {
+                let starting = self.settings.current.starting_instrument;
+                let result = add_track::commands(&workspace.session, add, starting, |id| {
                     self.settings
                         .current
                         .plugin_visibility
@@ -4293,6 +4295,10 @@ impl Desktop {
                     && workspace.session.track_index(track).is_some()
                 {
                     workspace.arrangement.select_added_track(track);
+                    if add.kind == NewTrack::Default && starting == StartingInstrument::None {
+                        let text = "Empty instrument track. Drop or pick an instrument.";
+                        self.status(self.settings.current.ui_language().text(text));
+                    }
                 }
             }
             Action::ToggleTempoRecording => {
