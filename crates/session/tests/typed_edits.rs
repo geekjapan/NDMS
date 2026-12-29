@@ -448,6 +448,37 @@ fn manual_mix_follows_the_track_across_reordering_and_keeps_grouped_commands_und
 }
 
 #[test]
+fn manual_mix_keeps_a_valid_set_of_sends_when_undo_restores_an_output() {
+    let mut song = session(json!([
+        {"type":2,"returnIndex":0,"sends":[0,0.5]},
+        {"type":2,"returnIndex":1,"mainOutput":2},
+        {"type":2,"returnIndex":2}
+    ]));
+    let a = song.track_id(0).unwrap();
+    let b = song.track_id(1).unwrap();
+    let c = song.track_id(2).unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetTrackOutput {
+            track: b,
+            output: TrackOutput::Default,
+        }],
+    )
+    .unwrap();
+    // The current paths A -> B and C -> A are safe while B has no output to C.
+    for (track, bus, value) in [(c, 0, 0.7), (a, 1, 0.)] {
+        song.apply_manual(song.stamp(), &[Command::SetSend { track, bus, value }])
+            .unwrap();
+    }
+    song.undo(song.stamp()).unwrap();
+    let tracks = &song.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["mainOutput"], 2);
+    assert_eq!(tracks[0]["sends"][1], 0.);
+    assert_eq!(tracks[2]["sends"][0], 0.7);
+    ndms_session::validate_audio_routes(song.document().manifest()).unwrap();
+}
+
+#[test]
 fn manual_mix_does_not_redirect_a_send_or_create_feedback_on_undo() {
     let mut song =
         session(json!([{"type":0},{"type":2,"returnIndex":0},{"type":2,"returnIndex":1}]));

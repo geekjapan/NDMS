@@ -98,6 +98,7 @@ impl Snapshot {
             return Ok(self.clone());
         }
         let mut manifest = self.document.manifest().clone();
+        let mut connections = Vec::new();
         for &control in mix {
             let track = control.track();
             let index = self
@@ -123,17 +124,27 @@ impl Snapshot {
                 }
                 LiveMix::Send(_, bus) => {
                     let level = row["sends"][bus as usize].as_f64().unwrap_or(0.);
-                    let saved = target.get("sends").cloned();
-                    routing::set_slot(target, "sends", bus, json!(level), json!(0))?;
-                    // A restored output or sidechain can make a later live send feed back.
-                    if level != 0. && routing::validate_audio(&manifest).is_err() {
-                        let target = crate::edit::object(&mut manifest["tracks"][index], "track")?;
-                        if let Some(value) = saved {
-                            target.insert("sends".into(), value);
-                        } else {
-                            target.remove("sends");
-                        }
+                    let previous = target["sends"][bus as usize].as_f64().unwrap_or(0.);
+                    if previous == 0. && level != 0. {
+                        connections.push((index, bus, level));
+                    } else {
+                        routing::set_slot(target, "sends", bus, json!(level), json!(0))?;
                     }
+                }
+            }
+        }
+        // Disconnect old sends first. A restored output or sidechain can still
+        // make a new send feed back, in which case only that send stays off.
+        for (index, bus, level) in connections {
+            let target = &mut manifest["tracks"][index];
+            let saved = target.get("sends").cloned();
+            routing::set_slot(target, "sends", bus, json!(level), json!(0))?;
+            if routing::validate_audio(&manifest).is_err() {
+                let target = crate::edit::object(&mut manifest["tracks"][index], "track")?;
+                if let Some(value) = saved {
+                    target.insert("sends".into(), value);
+                } else {
+                    target.remove("sends");
                 }
             }
         }
