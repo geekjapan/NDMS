@@ -116,6 +116,7 @@ fn merge(
     let extra = extensions(sources[0].clip)?;
     let mut name = None;
     let mut notes = Vec::new();
+    let mut events = Vec::new();
     let mut controllers = ControllerMerge::default();
     let mut volume = Vec::new();
     let mut cursor = start;
@@ -128,16 +129,6 @@ fn merge(
         if extensions(clip)? != extra {
             return Err(SessionError::InvalidEdit(
                 "MIDI consolidation would lose differing clip metadata",
-            ));
-        }
-        if !rows(clip, "events")?.is_empty() {
-            return Err(SessionError::InvalidEdit(
-                "MIDI consolidation of discrete events is unavailable",
-            ));
-        }
-        if !rows(clip, "velocityEnvelope")?.is_empty() && rows(clip, "notes")?.is_empty() {
-            return Err(SessionError::InvalidEdit(
-                "MIDI consolidation would lose a velocity envelope without notes",
             ));
         }
         if let Some(value) = clip.get("name").filter(|value| !value.is_null()) {
@@ -161,9 +152,16 @@ fn merge(
                 "linked MIDI sources have different notes",
             ));
         }
-        let content = rows(clip, "notes")?;
+        let source_notes = rows(clip, "notes")?;
+        let discrete = rows(clip, "events")?;
+        if !rows(clip, "velocityEnvelope")?.is_empty() && source_notes.is_empty() {
+            return Err(SessionError::InvalidEdit(
+                "MIDI consolidation would lose a velocity envelope without notes",
+            ));
+        }
         if clip["active"].as_bool() != Some(true) {
-            if !content.is_empty()
+            if !source_notes.is_empty()
+                || !discrete.is_empty()
                 || !rows(clip, "controllers")?.is_empty()
                 || !rows(clip, "volumeEnvelope")?.is_empty()
             {
@@ -185,10 +183,9 @@ fn merge(
             envelope.append_volume(&mut volume, source.start, start, volume_start, b);
             cursor = b;
         }
-        if content.is_empty() {
-            continue;
+        if !source_notes.is_empty() || !discrete.is_empty() {
+            append_occurrences(source, start, end, &mut notes, &mut events)?;
         }
-        append_notes(source, content, start, end, &mut notes)?;
     }
 
     let mut result = extra;
@@ -199,6 +196,15 @@ fn merge(
         result.insert("name".to_owned(), json!(name));
     }
     result.insert("notes".to_owned(), Value::Array(notes));
+    if !events.is_empty() {
+        events.sort_by(|a, b| {
+            a["beat"]
+                .as_f64()
+                .unwrap_or(0.)
+                .total_cmp(&b["beat"].as_f64().unwrap_or(0.))
+        });
+        result.insert("events".to_owned(), Value::Array(events));
+    }
     if has_volume {
         if cursor < end {
             volume.extend([unity(cursor), unity(end)]);
@@ -265,31 +271,36 @@ fn remainder(source: &Source<'_>, start: f64, end: f64) -> Result<Value, Session
         slice_controllers(&mut clip, local_start, end - source.start)?;
         let fields = super::object(&mut clip, "MIDI clip")?;
         fields.remove("clipSourceId");
-        if let Some(Value::Array(notes)) = fields.get_mut("notes") {
+        for (field, time) in [("notes", "start"), ("events", "beat")] {
+            let Some(Value::Array(rows)) = fields.get_mut(field) else {
+                continue;
+            };
             let mut retained = Vec::new();
-            for mut note in std::mem::take(notes) {
-                let onset = number(&note, "start", Some(0.))?;
+            for mut row in std::mem::take(rows) {
+                let onset = number(&row, time, Some(0.))?;
                 let beat = source.start + onset;
                 if start == source.start && beat < end {
-                    retained.push(note);
+                    retained.push(row);
                 } else if end == source.end && beat >= start {
-                    set_number(&mut note, "start", (onset - local_start).max(0.), 0.)?;
-                    retained.push(note);
+                    set_number(&mut row, time, (onset - local_start).max(0.), 0.)?;
+                    retained.push(row);
                 }
             }
-            *notes = retained;
+            *rows = retained;
         }
     }
     Ok(clip)
 }
 
-fn append_notes(
+fn append_occurrences(
     source: &Source<'_>,
-    notes: &[Value],
     start: f64,
     end: f64,
     output: &mut Vec<Value>,
+    events: &mut Vec<Value>,
 ) -> Result<(), SessionError> {
+    let notes = rows(source.clip, "notes")?;
+    let discrete = rows(source.clip, "events")?;
     let length = source.end - source.start;
     let range_start = (start - source.start).max(0.);
     let range_end = (end - source.start).min(length);
@@ -307,10 +318,26 @@ fn append_notes(
         });
     let occurrences = ((range_end + phase) / period).ceil();
     let first = (((range_start + phase) / period).floor() as usize).saturating_sub(1);
-    if (occurrences - first as f64) * notes.len() as f64 > MAX_EVENTS as f64 {
+    if (occurrences - first as f64) * (notes.len() + discrete.len()) as f64 > MAX_EVENTS as f64 {
         return Err(SessionError::InvalidEdit(
-            "MIDI consolidation exceeds note limit",
+            "MIDI consolidation exceeds event limit",
         ));
+    }
+    let retained = |onset: f64| {
+        if source.loop_timing.is_some() {
+            has_left || has_right
+        } else {
+            let beat = source.start + onset;
+            (has_left && beat < start) || (has_right && beat >= end)
+        }
+    };
+    let mut timed_events = Vec::with_capacity(discrete.len());
+    for event in discrete {
+        let beat = number(event, "beat", Some(0.))?;
+        if !event.is_object() || !(0.0..=MAX_BEAT).contains(&beat) {
+            return Err(SessionError::MalformedField("MIDI event"));
+        }
+        timed_events.push((event, beat, retained(beat)));
     }
     let velocity = ClipEnvelope::read(source.clip, "velocityEnvelope")?;
     let mut timings = Vec::with_capacity(notes.len());
@@ -336,13 +363,7 @@ fn append_notes(
             })
             .transpose()?;
         timings.push((onset, duration, scaled));
-        let retained = if source.loop_timing.is_some() {
-            has_left || has_right
-        } else {
-            let beat = source.start + onset;
-            (has_left && beat < start) || (has_right && beat >= end)
-        };
-        seen.push(retained);
+        seen.push(retained(onset));
     }
     for occurrence in first..occurrences as usize {
         let (offset, local, available) = if occurrence == 0 {
@@ -359,6 +380,25 @@ fn append_notes(
         }
         let low = begin + offset;
         let high = low + (range_end - local).min(available);
+        for (event, onset, kept) in &mut timed_events {
+            let beat = source.start + local + (*onset - low);
+            if !(low..=high).contains(onset)
+                || beat < start
+                || beat > end
+                || (has_right && beat == end)
+            {
+                continue;
+            }
+            let mut moved = (*event).clone();
+            set_number(&mut moved, "beat", beat - start, 0.)?;
+            if events.len() + output.len() == MAX_EVENTS {
+                return Err(SessionError::InvalidEdit(
+                    "MIDI consolidation exceeds event limit",
+                ));
+            }
+            events.push(moved);
+            *kept = true;
+        }
         for (index, (note, &(onset, duration, scaled))) in notes.iter().zip(&timings).enumerate() {
             let left = onset.max(low);
             let right = (onset + duration).min(high);
@@ -383,18 +423,18 @@ fn append_notes(
             if let Some(value) = scaled {
                 set_number(&mut moved, "velocity", value, 1.)?;
             }
-            if output.len() == MAX_EVENTS {
+            if events.len() + output.len() == MAX_EVENTS {
                 return Err(SessionError::InvalidEdit(
-                    "MIDI consolidation exceeds note limit",
+                    "MIDI consolidation exceeds event limit",
                 ));
             }
             output.push(moved);
             seen[index] = true;
         }
     }
-    if seen.iter().any(|played| !played) {
+    if seen.iter().any(|played| !played) || timed_events.iter().any(|(_, _, kept)| !kept) {
         return Err(SessionError::InvalidEdit(
-            "MIDI consolidation would lose hidden notes",
+            "MIDI consolidation would lose hidden notes or events",
         ));
     }
     Ok(())
