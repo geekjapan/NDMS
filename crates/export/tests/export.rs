@@ -299,15 +299,20 @@ fn modulated_flux_arp_matches_playback_in_export_freeze_and_bounce() {
         assert_pcm(
             &Audio::read(&out).unwrap().frames,
             &main[range.clone()],
-            32,
+            ExportFormat::WavF32,
             "mix",
         );
     }
     let frozen = freeze_track(&doc, 0, range.end as u64, RATE, &cancel).unwrap();
-    assert_pcm(&frozen.audio().frames[..range.end], &tap, 32, "freeze");
+    assert_pcm(
+        &frozen.audio().frames[..range.end],
+        &tap,
+        ExportFormat::WavF32,
+        "freeze",
+    );
     let bounce =
         bounce_range(&doc, 0, range.start as u64..range.end as u64, RATE, &cancel).unwrap();
-    assert_pcm(&bounce.frames, &tap[range], 32, "bounce");
+    assert_pcm(&bounce.frames, &tap[range], ExportFormat::WavF32, "bounce");
 }
 
 #[test]
@@ -364,6 +369,104 @@ fn bounce_renders_streamed_wav_pages_or_reports_a_read_failure() {
 }
 
 #[test]
+fn master_and_stem_pcm_match_nota_at_clipping_and_half_step_boundaries() {
+    // Inject the same signal as the codec probes, bypassing the mixer's ±1 limiter.
+    struct Signal {
+        cursor: usize,
+        half_step: f32,
+    }
+
+    impl ExportRenderer for Signal {
+        fn sample_rate(&self) -> f64 {
+            f64::from(RATE)
+        }
+        fn position(&self) -> u64 {
+            self.cursor as u64
+        }
+        fn duration_frames(&self) -> u64 {
+            8
+        }
+        fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
+            let samples = [-1.25, 1.25, self.half_step, -self.half_step];
+            for frame in output {
+                *frame = [samples.get(self.cursor).copied().unwrap_or(0.0), 0.0];
+                self.cursor += 1;
+            }
+            Ok(())
+        }
+    }
+
+    // WavWriter and PcmDitherConverter use different rounding rules and negative limits.
+    for (format, dither, codes) in [
+        (
+            ExportFormat::Flac16,
+            false,
+            [-32767, 0, 32767, 0, 3, 0, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            ExportFormat::Flac16,
+            true,
+            [-32767, 0, 32767, 0, 2, 0, -2, 0, 0, -1, 1, 0, 0, 0, 1, -1],
+        ),
+        (
+            ExportFormat::Flac24,
+            true,
+            [-8388607, 0, 8388607, 0, 3, 0, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            ExportFormat::Wav16,
+            false,
+            [-32768, 0, 32767, 0, 2, 0, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            ExportFormat::Wav24,
+            false,
+            [-8388607, 0, 8388607, 0, 2, 0, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+    ] {
+        let unit = if matches!(format, ExportFormat::Wav16 | ExportFormat::Flac16) {
+            32768.0
+        } else {
+            8388608.0
+        };
+        let prepare = |_: &ProjectDocument, _: u32| {
+            Ok(Signal {
+                cursor: 0,
+                half_step: 2.5 / (unit - 1.0),
+            })
+        };
+        let root = TempDir::new().unwrap();
+        let doc = impulses(root.path(), 1, 8);
+        let options = ExportOptions {
+            format,
+            dither,
+            block_size: 3,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mix = root.path().join(format!("mix.{}", format.extension()));
+        export_mix_with_renderer(&doc, &mix, &options, &cancel, prepare).unwrap();
+        let set = export_stems_with_renderer(
+            &doc,
+            &root.path().join("stems"),
+            &options,
+            &cancel,
+            prepare,
+        )
+        .unwrap();
+        for file in [&mix, &set.files[0]] {
+            let samples = decode(file).unwrap().0.frames;
+            let actual: Vec<_> = samples
+                .as_flattened()
+                .iter()
+                .map(|x| (x * unit) as i32)
+                .collect();
+            assert_eq!(actual, codes, "{format:?} dither={dither} {file:?}");
+        }
+    }
+}
+
+#[test]
 fn encoders_round_trip_and_dither_only_affects_sixteen_bits() {
     let root = TempDir::new().unwrap();
     let doc = impulses(root.path(), 1, FRAMES);
@@ -403,15 +506,16 @@ fn encoders_round_trip_and_dither_only_affects_sixteen_bits() {
         let flac_pcm = audio.frames;
         assert_eq!(channels, 2);
         assert_eq!(flac_pcm.len(), FRAMES);
-        assert_eq!(decode(&wav_path).unwrap().0.frames, flac_pcm);
-        let unit = (1 << (bits - 1)) as f32;
-        for (actual, original) in flac_pcm.iter().flatten().zip(mix.frames.iter().flatten()) {
-            let expected = (original * (unit - 1.0)).round_ties_even() / unit;
-            assert_eq!(*actual, expected);
+        let wav_pcm = decode(&wav_path).unwrap().0.frames;
+        assert_pcm(&wav_pcm, &mix.frames, wav, "WAV");
+        assert_pcm(&flac_pcm, &mix.frames, flac, "FLAC");
+        for (path, clean) in [(&wav_dither, &wav_pcm), (&flac_dither, &flac_pcm)] {
+            let noisy = decode(path).unwrap().0.frames;
+            assert_eq!(noisy == *clean, bits != 16);
+            for (a, b) in noisy.as_flattened().iter().zip(clean.as_flattened()) {
+                assert!((a - b).abs() <= 1.0 / 32768.0);
+            }
         }
-        let dithered = decode(&flac_dither).unwrap().0.frames;
-        assert_eq!(decode(&wav_dither).unwrap().0.frames, dithered);
-        assert_eq!(dithered == flac_pcm, bits != 16);
         let single_frame = root.path().join(format!("one-frame-{bits}.flac"));
         export_mix(
             &doc,
@@ -494,14 +598,14 @@ fn warp_export_rebuilds_for_each_format_rate_and_keeps_the_play_window() {
         assert!(rms > 0.01, "{rate}: final warped interval RMS {rms}");
         assert!(reference[end..].iter().all(|&f| f == [0.0; 2]));
 
-        for (format, bits) in [
-            (ExportFormat::F32le, 32),
-            (ExportFormat::Wav16, 16),
-            (ExportFormat::Wav24, 24),
-            (ExportFormat::WavF32, 32),
-            (ExportFormat::Flac16, 16),
-            (ExportFormat::Flac24, 24),
-            (ExportFormat::Mp3, 0),
+        for format in [
+            ExportFormat::F32le,
+            ExportFormat::Wav16,
+            ExportFormat::Wav24,
+            ExportFormat::WavF32,
+            ExportFormat::Flac16,
+            ExportFormat::Flac24,
+            ExportFormat::Mp3,
         ] {
             if format == ExportFormat::Mp3 && rate > 48_000 {
                 continue;
@@ -540,7 +644,7 @@ fn warp_export_rebuilds_for_each_format_rate_and_keeps_the_play_window() {
                     assert_eq!(decoded.metadata.sample_rate, rate, "{label}");
                     decoded.audio.frames
                 };
-                assert_pcm(&frames, &reference[..end], bits, &label);
+                assert_pcm(&frames, &reference[..end], format, &label);
                 let encoded = fs::read(&path).unwrap();
                 if let Some(previous) = previous.as_ref() {
                     assert!(
@@ -636,7 +740,7 @@ fn master_encoder_matrix_preserves_container_rate_depth_bitrate_and_range() {
                 }
                 InputFormat::Aiff => unreachable!(),
             }
-            assert_pcm(&decoded.audio.frames, expected, bits, &label);
+            assert_pcm(&decoded.audio.frames, expected, format, &label);
         }
     }
 }
@@ -674,9 +778,25 @@ fn assert_cbr_mp3(path: &Path, rate: u32, kbps: u16, label: &str) {
     assert!(frames > 1, "{label}: no audio frames");
 }
 
-fn assert_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]], bits: u16, label: &str) {
+fn expected_pcm(sample: f32, format: ExportFormat) -> f32 {
+    match format {
+        ExportFormat::Wav16 => {
+            (sample * 32767.0)
+                .round_ties_even()
+                .clamp(-32768.0, 32767.0)
+                / 32768.0
+        }
+        ExportFormat::Wav24 => (sample.clamp(-1.0, 1.0) * 8388607.0).round_ties_even() / 8388608.0,
+        ExportFormat::Flac16 => (sample.clamp(-1.0, 1.0) * 32767.0).round() / 32768.0,
+        ExportFormat::Flac24 => (sample.clamp(-1.0, 1.0) * 8388607.0).round() / 8388608.0,
+        ExportFormat::WavF32 | ExportFormat::F32le => sample,
+        ExportFormat::Mp3 => unreachable!(),
+    }
+}
+
+fn assert_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]], format: ExportFormat, label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}");
-    if bits == 0 {
+    if format == ExportFormat::Mp3 {
         let (error, signal) = actual
             .as_flattened()
             .iter()
@@ -699,17 +819,17 @@ fn assert_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]], bits: u16, label: &str
         .zip(expected.as_flattened())
         .enumerate()
     {
-        match bits {
-            0 => assert!(
+        if format == ExportFormat::Mp3 {
+            assert!(
                 (actual - expected).abs() < 0.08,
                 "{label} sample {offset}: {actual} vs {expected}"
-            ),
-            32 => assert_eq!(actual, expected, "{label} sample {offset}"),
-            _ => {
-                let unit = (1u32 << (bits - 1)) as f32;
-                let expected = (expected.clamp(-1.0, 1.0) * (unit - 1.0)).round_ties_even() / unit;
-                assert_eq!(actual, expected, "{label} sample {offset}");
-            }
+            );
+        } else {
+            assert_eq!(
+                actual,
+                expected_pcm(expected, format),
+                "{label} sample {offset}"
+            );
         }
     }
 }
@@ -746,10 +866,10 @@ fn stems_match_audio_and_instrument_ids_and_pcm_in_every_container() {
     }
     assert_ne!(reference[0], reference[1]);
 
-    for (format, kind, bits) in [
-        (ExportFormat::WavF32, InputFormat::Wav, 32),
-        (ExportFormat::Flac24, InputFormat::Flac, 24),
-        (ExportFormat::Mp3, InputFormat::Mp3, 0),
+    for (format, kind) in [
+        (ExportFormat::WavF32, InputFormat::Wav),
+        (ExportFormat::Flac24, InputFormat::Flac),
+        (ExportFormat::Mp3, InputFormat::Mp3),
     ] {
         let directory = root.path().join(format.extension());
         let report = export_stems(
@@ -779,7 +899,7 @@ fn stems_match_audio_and_instrument_ids_and_pcm_in_every_container() {
             assert_pcm(
                 &stem.audio.frames,
                 expected,
-                bits,
+                format,
                 &path.display().to_string(),
             );
         }
@@ -807,13 +927,13 @@ fn long_streaming_exports_match_unencoded_render() {
     let reference = &reference.frames[START..];
     let cancel = AtomicBool::new(false);
 
-    for (format, input_format, bits) in [
-        (ExportFormat::WavF32, InputFormat::Wav, None),
-        (ExportFormat::Wav16, InputFormat::Wav, Some(16)),
-        (ExportFormat::Wav24, InputFormat::Wav, Some(24)),
-        (ExportFormat::Flac16, InputFormat::Flac, Some(16)),
-        (ExportFormat::Flac24, InputFormat::Flac, Some(24)),
-        (ExportFormat::Mp3, InputFormat::Mp3, None),
+    for (format, input_format) in [
+        (ExportFormat::WavF32, InputFormat::Wav),
+        (ExportFormat::Wav16, InputFormat::Wav),
+        (ExportFormat::Wav24, InputFormat::Wav),
+        (ExportFormat::Flac16, InputFormat::Flac),
+        (ExportFormat::Flac24, InputFormat::Flac),
+        (ExportFormat::Mp3, InputFormat::Mp3),
     ] {
         for block_size in [257, 10_007] {
             let label = format!("{format:?}/{block_size}");
@@ -852,7 +972,6 @@ fn long_streaming_exports_match_unencoded_render() {
                     "{label}"
                 );
             }
-            let unit = bits.map(|bits| (1u32 << (bits - 1)) as f32);
             for (offset, (actual, original)) in
                 decoded.audio.frames.iter().zip(reference).enumerate()
             {
@@ -865,9 +984,7 @@ fn long_streaming_exports_match_unencoded_render() {
                             "{label} at frame {offset}, channel {channel}: {actual} vs {original}"
                         );
                     } else {
-                        let expected = unit.map_or(original, |unit| {
-                            (original * (unit - 1.0)).round_ties_even() / unit
-                        });
+                        let expected = expected_pcm(original, format);
                         assert_eq!(
                             actual, expected,
                             "{label} at frame {offset}, channel {channel}"
