@@ -168,6 +168,44 @@ impl WorkingCopy {
         })
     }
 
+    fn writable_identity(&self, original: &File) -> Result<(u64, u64), HistoryError> {
+        use std::io::{Error, ErrorKind};
+
+        let root = &self.root;
+        ndms_storage::private::verify(original).map_err(|error| io::io_at(root, error))?;
+        let metadata = original
+            .metadata()
+            .map_err(|error| io::io_at(root, error))?;
+        if metadata.permissions().readonly() {
+            return Err(io::io_at(root, Error::from(ErrorKind::PermissionDenied)));
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    /// Remove all reviewed versions from this working copy, retaining a complete backup.
+    /// Renew the working-copy handle from the returned document before further writes.
+    pub fn clear_history(
+        &self,
+        expected: &HistoryIndex,
+    ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
+        self.replace_with(|destination, original| {
+            self.writable_identity(original)?;
+            let root = &self.root;
+            if expected.versions.is_empty() || read_history(root)? != *expected {
+                return Err(HistoryError::Changed(root.join(".history/versions.json")));
+            }
+            ndms_storage::private::create_dir(destination)
+                .map_err(|error| io::io_at(destination, error))?;
+            for name in self.generation.contents.keys() {
+                if name.components().count() == 1 && name != Path::new(".history") {
+                    io::copy_tree(root, name, &destination.join(name))?;
+                }
+            }
+            io::sync_dir(destination)?;
+            Ok(ProjectDocument::open(destination)?)
+        })
+    }
+
     /// Restore a reviewed version in this private working copy and retain the previous tree.
     /// Renew the working-copy handle from the returned document before further writes.
     pub fn switch_version(
@@ -176,23 +214,15 @@ impl WorkingCopy {
         version_id: &str,
     ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
         self.replace_with(|destination, original| {
-            use std::io::{Error, ErrorKind};
-
             let root = &self.root;
-            ndms_storage::private::verify(original).map_err(|error| io::io_at(root, error))?;
-            let metadata = original
-                .metadata()
-                .map_err(|error| io::io_at(root, error))?;
-            if metadata.permissions().readonly() {
-                return Err(io::io_at(root, Error::from(ErrorKind::PermissionDenied)));
-            }
+            let identity = self.writable_identity(original)?;
             let restored = checkout_version_pinned(
                 root,
                 version_id,
                 destination,
                 Some(versions::ReviewedHistory {
                     index: expected,
-                    identity: (metadata.dev(), metadata.ino()),
+                    identity,
                 }),
             )?;
             if restored.manifest()["uid"].as_str() != Some(self.uid.as_str()) {
