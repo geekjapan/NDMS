@@ -3,10 +3,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
-use ndms_session::{Command, Stamp};
+use ndms_session::Stamp;
 
-use super::{Card, Chain, filter_graph, parameters::Parameter};
+mod panel;
 use crate::theme;
+pub(super) use panel::{envelope_target, show};
 
 #[cfg(test)]
 mod tests;
@@ -36,85 +37,6 @@ struct Drag {
     algorithm: usize,
     source: usize,
     frame: u64,
-}
-
-pub(super) fn show(
-    ui: &mut Ui,
-    card: Card<'_>,
-    chain: Chain<'_>,
-    params: &[Parameter],
-    commands: &mut Vec<Command>,
-    live: Option<(&[f32], f64, &[f32])>,
-) {
-    let Some(registration) = ndms_instruments::REGISTRATIONS.iter().find(|r| r.kind == 9) else {
-        return;
-    };
-    let parameter = |id: &str| {
-        let index = registration.parameters.iter().position(|p| p.id == id)?;
-        Some((index, params.get(index)?.value()))
-    };
-    let Some((index, value)) = parameter("algo") else {
-        return;
-    };
-    let maximum = (ALGORITHMS.len() - 1) as f64;
-    let algorithm = (value.clamp(0.0, 1.0) * maximum).round() as usize;
-    let stamp = chain.session.stamp();
-    let edit = |index, value| Command::SetDeviceParameter {
-        device: card.id,
-        index,
-        value,
-    };
-    ui.push_id(("operator", card.id, stamp.generation), |ui| {
-        let key = ui.id().with("filter-tab");
-        let gesture = ui.id().with("routing-drag");
-        let mut filter = ui.data(|data| data.get_temp::<bool>(key).unwrap_or_default());
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut filter, false, "Algorithm");
-            ui.selectable_value(&mut filter, true, "Filter · Amp");
-        });
-        ui.data_mut(|data| data.insert_temp(key, filter));
-        if filter {
-            ui.data_mut(|data| data.remove::<Drag>(gesture));
-            let spectrum = live.map(|(_, rate, audio)| (rate, audio));
-            if spectrum.is_some_and(|(_, audio)| audio.len() >= filter_graph::SPECTRUM_SAMPLES) {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(32));
-            }
-            filter_graph::show(ui, card, chain, params, commands, spectrum);
-            return;
-        }
-
-        let mut picked = None;
-        let tile_width = ui.available_width().clamp(1.0, 34.0);
-        ui.horizontal_wrapped(|ui| {
-            for (choice, &(_, description)) in ALGORITHMS.iter().enumerate() {
-                if algorithm_tile(ui, tile_width, choice, choice == algorithm, description) {
-                    picked = Some(choice);
-                }
-            }
-        });
-        if let Some((feedback_index, feedback)) = parameter("feedback") {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Feedback");
-                if let Some(value) = super::parameters::instrument_number(
-                    ui,
-                    card,
-                    chain,
-                    feedback_index,
-                    feedback,
-                    "Feedback",
-                ) {
-                    commands.push(edit(feedback_index, value));
-                }
-            });
-        }
-        ui.label("Routing")
-            .on_hover_text("Drag an operator onto another operator or out");
-        let rerouted = routing(ui, algorithm, stamp, gesture);
-        if let Some(next) = picked.or(rerouted).filter(|&next| next != algorithm) {
-            commands.push(edit(index, next as f64 / maximum));
-        }
-    });
 }
 
 fn centers(area: Rect, targets: [usize; OUT]) -> [Pos2; OUT] {
@@ -166,7 +88,7 @@ fn algorithm_tile(
     index: usize,
     selected: bool,
     description: &str,
-) -> bool {
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 43.0), Sense::click());
     let label = format!("Algorithm {} · {description}", index + 1);
     response.widget_info(|| {
@@ -223,7 +145,7 @@ fn algorithm_tile(
             StrokeKind::Inside,
         );
     }
-    response.on_hover_text(label).clicked()
+    response.on_hover_text(label)
 }
 
 fn routing(ui: &mut Ui, algorithm: usize, stamp: Stamp, gesture: egui::Id) -> Option<usize> {

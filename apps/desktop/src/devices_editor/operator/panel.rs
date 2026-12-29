@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// OperatorInstrumentCard, Nota ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use super::{ALGORITHMS, Drag, NAMES, OUT, algorithm_tile, routing, units};
+use crate::devices_editor::{
+    Card, Chain, envelope, filter_graph,
+    parameters::{Parameter, instrument_control, numbers::Numbers, record_touch, units::Quantity},
+    volt::wheel,
+};
+use crate::theme;
+use eframe::egui::{self, Rect, Sense, Stroke, Ui};
+use ndms_session::{Command, Stamp};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Operators,
+    Algorithm,
+    Env,
+    Filter,
+}
+
+pub(in crate::devices_editor) fn envelope_target(ui: &Ui) -> usize {
+    ui.data(|data| data.get_temp(ui.id().with("env-op")))
+        .unwrap_or(3)
+}
+
+pub(in crate::devices_editor) fn show(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    params: &[Parameter],
+    commands: &mut Vec<Command>,
+    live: Option<(&[f32], f64, &[f32])>,
+    wheel: Option<wheel::Route<'_>>,
+) {
+    let Some(reg) = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == super::KIND)
+    else {
+        return;
+    };
+    if params.len() != reg.parameters.len() {
+        return;
+    }
+    let scope = live.map_or(&[][..], |(scope, _, _)| scope);
+    if !scope.is_empty() || live.is_some_and(|(_, _, pcm)| !pcm.is_empty()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(32));
+    }
+    let mut panel = Panel {
+        card,
+        chain,
+        params,
+        commands,
+        definitions: reg.parameters,
+        scope,
+        algorithm: units::step(params[0].value(), ALGORITHMS.len() - 1),
+        range: units::bend_range(params[44].value()),
+    };
+    ui.push_id(
+        ("operator", card.id, chain.session.stamp().generation),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4., 3.);
+            ui.spacing_mut().interact_size = egui::vec2(24., 18.);
+            ui.spacing_mut().button_padding.x = 3.;
+            let width = ui.available_width().min(720.);
+            let spectrum = live.map(|(_, rate, audio)| (rate, audio));
+            if width >= 620. {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(116.);
+                        panel.wheels(ui, wheel);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(width - 300.);
+                        panel.tabs(ui, spectrum);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(176.);
+                        panel.global(ui);
+                    });
+                });
+            } else {
+                panel.tabs(ui, spectrum);
+                ui.separator();
+                panel.wheels(ui, wheel);
+                panel.global(ui);
+            }
+        },
+    );
+}
+
+struct Panel<'a> {
+    card: Card<'a>,
+    chain: Chain<'a>,
+    params: &'a [Parameter],
+    definitions: &'a [ndms_instruments::Parameter],
+    commands: &'a mut Vec<Command>,
+    scope: &'a [f32],
+    algorithm: usize,
+    range: f64,
+}
+
+impl Panel<'_> {
+    fn set(&mut self, index: usize, value: f64) {
+        if value as f32 != self.params[index].value() as f32 {
+            self.commands.push(Command::SetDeviceParameter {
+                device: self.card.id,
+                index,
+                value,
+            });
+        }
+    }
+
+    fn field(&mut self, ui: &mut Ui, numbers: &Numbers, index: usize, value: f64) {
+        let (name, scale) = units::definition(index, self.range);
+        let (next, response, touch) = numbers.field(
+            ui,
+            index,
+            &name,
+            Quantity::Operator(scale),
+            value,
+            f64::from(self.definitions[index].default),
+        );
+        instrument_control(ui, &response, self.card, self.chain, index);
+        record_touch(ui, self.card, self.chain, index, touch);
+        if let Some(next) = next {
+            self.set(index, next);
+        }
+    }
+
+    fn fields(&mut self, ui: &mut Ui, fields: &[(usize, &str)]) {
+        let numbers = Numbers::new(
+            ui,
+            Some(self.chain.session.stamp()),
+            fields.iter().map(|(i, _)| *i).collect(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for &(i, label) in fields {
+                ui.vertical(|ui| {
+                    ui.set_width(0.);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.label(theme::secondary(label));
+                    self.field(ui, &numbers, i, self.params[i].value());
+                });
+            }
+        });
+    }
+
+    fn chips(&mut self, ui: &mut Ui, index: usize, labels: &[&str]) {
+        let steps = labels.len() - 1;
+        let selected = units::step(self.params[index].value(), steps);
+        for (i, label) in labels.iter().enumerate() {
+            let response = ui.selectable_label(i == selected, *label);
+            instrument_control(ui, &response, self.card, self.chain, index);
+            if response.clicked() {
+                self.set(index, i as f64 / steps as f64);
+            }
+        }
+    }
+
+    fn tabs(&mut self, ui: &mut Ui, spectrum: Option<(f64, &[f32])>) {
+        let key = ui.id().with("tab");
+        let mut tab = ui.data(|d| d.get_temp::<Tab>(key)).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            for (value, name) in [
+                (Tab::Operators, "Operators"),
+                (Tab::Algorithm, "Algorithm"),
+                (Tab::Env, "Env"),
+                (Tab::Filter, "Filter · Amp"),
+            ] {
+                ui.selectable_value(&mut tab, value, name);
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(key, tab));
+        ui.separator();
+        let gesture = ui.id().with("routing-drag");
+        if tab != Tab::Algorithm {
+            ui.data_mut(|data| data.remove::<Drag>(gesture));
+        }
+        ui.push_id(tab as u8, |ui| match tab {
+            Tab::Operators => self.operators(ui),
+            Tab::Algorithm => self.algorithm(ui, gesture),
+            Tab::Env => self.envelopes(ui),
+            Tab::Filter => self.filter(ui, spectrum),
+        });
+    }
+
+    fn algorithm(&mut self, ui: &mut Ui, gesture: egui::Id) {
+        let mut picked = None;
+        let width = ((ui.available_width() + 4.) / 11. - 4.).clamp(26., 34.);
+        ui.horizontal_wrapped(|ui| {
+            for (choice, &(_, description)) in ALGORITHMS.iter().enumerate() {
+                let response =
+                    algorithm_tile(ui, width, choice, choice == self.algorithm, description);
+                instrument_control(ui, &response, self.card, self.chain, 0);
+                if response.clicked() {
+                    picked = Some(choice);
+                }
+            }
+        });
+        self.fields(ui, &[(1, "Feedback")]);
+        ui.label("Routing")
+            .on_hover_text("Drag an operator onto another operator or out");
+        let rerouted = routing(ui, self.algorithm, self.chain.session.stamp(), gesture);
+        if let Some(next) = picked.or(rerouted).filter(|&next| next != self.algorithm) {
+            self.set(0, next as f64 / (ALGORITHMS.len() - 1) as f64);
+        }
+    }
+
+    fn operators(&mut self, ui: &mut Ui) {
+        let wide = ui.available_width() >= 314.;
+        for (op, &target) in ALGORITHMS[self.algorithm].0.iter().enumerate() {
+            if op != 0 {
+                ui.separator();
+            }
+            let base = 2 + op * 8;
+            let role = if target == OUT {
+                format!("{} out", NAMES[op])
+            } else {
+                format!("{} → {}", NAMES[op], NAMES[target])
+            };
+            let fields = [
+                (base, "CRS"),
+                (60 + op, "Semi"),
+                (base + 1, "Fine"),
+                (base + 2, "Level"),
+            ];
+            ui.push_id(op, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [54., 20.],
+                        egui::Label::new(egui::RichText::new(role).strong().color(theme::color(
+                            if target == OUT {
+                                theme::INK
+                            } else {
+                                theme::MUTED
+                            },
+                        ))),
+                    );
+                    self.waves(ui, base + 3);
+                    if wide {
+                        self.fields(ui, &fields);
+                    } else {
+                        ui.label(units::WAVES[units::step(self.params[base + 3].value(), 3)]);
+                    }
+                });
+                if !wide {
+                    self.fields(ui, &fields);
+                }
+            });
+        }
+    }
+
+    fn waves(&mut self, ui: &mut Ui, index: usize) {
+        let selected = units::step(self.params[index].value(), 3);
+        let (area, _) = ui.allocate_exact_size(egui::vec2(44., 34.), Sense::hover());
+        for (i, name) in units::WAVES.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                area.min + egui::vec2((i % 2) as f32 * 22., (i / 2) as f32 * 17.),
+                egui::vec2(21., 16.),
+            );
+            let response = ui
+                .interact(rect, ui.id().with((index, i)), Sense::click())
+                .on_hover_text(*name);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::RadioButton,
+                    ui.is_enabled(),
+                    selected == i,
+                    *name,
+                )
+            });
+            instrument_control(ui, &response, self.card, self.chain, index);
+            if response.clicked() {
+                self.set(index, i as f64 / 3.);
+            }
+            let active = selected == i;
+            let tint = if active {
+                theme::AMBER
+            } else if response.hovered() {
+                theme::INK
+            } else {
+                theme::MUTED
+            };
+            ui.painter().rect_filled(
+                rect,
+                2,
+                theme::color(if active { theme::SELECTED } else { theme::WELL }),
+            );
+            let points = (0..=24)
+                .map(|n| {
+                    let x = n as f32 / 24.;
+                    let amplitude = match i {
+                        0 => (std::f32::consts::TAU * x).sin(),
+                        1 => 4. * (x - 0.5).abs() - 1.,
+                        2 => 2. * x - 1.,
+                        _ if x < 0.5 => 1.,
+                        _ => -1.,
+                    };
+                    egui::pos2(rect.left() + 3. + 15. * x, rect.center().y - 4. * amplitude)
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(
+                points,
+                Stroke::new(1.25, theme::color(tint)),
+            ));
+        }
+    }
+
+    fn envelopes(&mut self, ui: &mut Ui) {
+        let mut op = envelope_target(ui);
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in NAMES.iter().enumerate() {
+                ui.selectable_value(&mut op, i, *name);
+            }
+            self.chips(ui, 50 + 3 * op, units::SHAPES);
+        });
+        ui.data_mut(|data| data.insert_temp(ui.id().with("env-op"), op));
+        let target = ALGORITHMS[self.algorithm].0[op];
+        ui.label(if target == OUT {
+            "carrier → out".into()
+        } else {
+            format!("mod → {}", NAMES[target])
+        });
+        envelope::show(
+            ui,
+            self.card,
+            self.chain.session.stamp(),
+            self.params,
+            self.commands,
+            self.scope,
+        );
+        let base = 6 + op * 8;
+        self.fields(
+            ui,
+            &[
+                (base, "Attack"),
+                (base + 1, "Decay"),
+                (base + 2, "Sustain"),
+                (base + 3, "Release"),
+            ],
+        );
+        self.fields(
+            ui,
+            &[(48 + op * 3, "Decay curve"), (49 + op * 3, "Release curve")],
+        );
+        self.fields(ui, &[(41, "Key → LVL"), (47, "Vel → LVL")]);
+    }
+
+    fn filter(&mut self, ui: &mut Ui, spectrum: Option<(f64, &[f32])>) {
+        ui.horizontal_wrapped(|ui| {
+            self.chips(ui, 34, units::FILTERS);
+            ui.label(format!(
+                "Q {:.1}",
+                1. / (2. - 1.9 * self.params[36].value())
+            ));
+        });
+        filter_graph::show(
+            ui,
+            self.card,
+            self.chain,
+            self.params,
+            self.commands,
+            spectrum,
+        );
+        if let Some(bars) = self.scope.get(..32) {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.), Sense::hover());
+            response.on_hover_text("Harmonics 1–32 · pre-volume");
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 2, theme::color(theme::WELL));
+            let w = rect.width() / 32.;
+            for (i, &bar) in bars.iter().enumerate() {
+                if bar > 0. {
+                    let x = rect.left() + (i as f32 + 0.5) * w;
+                    painter.vline(
+                        x,
+                        rect.bottom() - bar * rect.height()..=rect.bottom(),
+                        Stroke::new((w - 1.).max(1.), theme::color(theme::SOLO)),
+                    );
+                }
+            }
+        }
+        self.fields(
+            ui,
+            &[(35, "Freq"), (36, "Reso"), (37, "Volume"), (39, "Glide")],
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::secondary("Key trk"));
+            self.chips(ui, 46, &["0", "½", "1"]);
+        });
+        self.fields(ui, &[(46, "Filter key track")]);
+    }
+
+    fn global(&mut self, ui: &mut Ui) {
+        ui.push_id("global", |ui| {
+            ui.label(theme::strong("Global", 12.));
+            self.fields(ui, &[(38, "FM"), (1, "Feedback")]);
+            self.fields(ui, &[(35, "Tone"), (39, "Glide")]);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::secondary("Bend"));
+                for stop in [2, 5, 12] {
+                    let response =
+                        ui.selectable_label(self.range == f64::from(stop), format!("±{stop}"));
+                    instrument_control(ui, &response, self.card, self.chain, 44);
+                    if response.clicked() {
+                        self.set(44, f64::from(stop - 1) / 11.);
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (index, label) in [(42, "Mono"), (40, "Vel → FM")] {
+                    let mut on = self.params[index].value() >= 0.5;
+                    let response = ui.checkbox(&mut on, label);
+                    instrument_control(ui, &response, self.card, self.chain, index);
+                    if response.changed() {
+                        self.set(index, f64::from(on));
+                    }
+                }
+            });
+            self.fields(ui, &[(40, "Vel → FM"), (37, "Volume")]);
+        });
+    }
+
+    fn wheels(&mut self, ui: &mut Ui, route: Option<wheel::Route<'_>>) {
+        let position = |slot: usize, index: usize| {
+            self.scope
+                .get(slot)
+                .map_or(self.params[index].value(), |v| f64::from(*v))
+        };
+        let bend = position(40, 43);
+        let amount = position(41, 45);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(56.);
+                let response = wheel::show(
+                    ui,
+                    self.chain.session,
+                    route,
+                    self.range,
+                    wheel::Pitch::Bass(bend),
+                );
+                instrument_control(ui, &response, self.card, self.chain, 43);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(54.);
+                ui.spacing_mut().slider_width = 54.;
+                let stamp = self.chain.session.stamp();
+                let key = ui.id().with("operator-mod-wheel");
+                let preview = ui
+                    .data(|d| d.get_temp::<(Stamp, f64)>(key))
+                    .filter(|(s, _)| *s == stamp);
+                let mut value = preview.map_or(amount, |(_, v)| v);
+                let response = ui
+                    .add(
+                        egui::Slider::new(&mut value, 0.0..=1.0)
+                            .vertical()
+                            .show_value(false),
+                    )
+                    .on_hover_text("Mod wheel · FM depth");
+                instrument_control(ui, &response, self.card, self.chain, 45);
+                let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
+                if focused && response.dragged() && (response.drag_started() || preview.is_some()) {
+                    ui.data_mut(|data| data.insert_temp(key, (stamp, value)));
+                    record_touch(ui, self.card, self.chain, 45, Some((value, false)));
+                } else {
+                    ui.data_mut(|data| data.remove::<(Stamp, f64)>(key));
+                    let commit = if response.drag_stopped() {
+                        preview.is_some()
+                    } else {
+                        response.changed() && !response.dragged()
+                    };
+                    if focused && commit {
+                        record_touch(ui, self.card, self.chain, 45, Some((value, true)));
+                        self.set(45, value);
+                    }
+                }
+                ui.label(theme::secondary("Mod"));
+                let numbers = Numbers::new(ui, Some(stamp), vec![45]);
+                self.field(ui, &numbers, 45, value);
+            });
+        });
+    }
+}

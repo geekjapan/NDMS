@@ -192,7 +192,7 @@ impl Envelope {
                 14 => lookup("", "releaseon")?.1 <= 0.5,
                 _ => false,
             },
-            sustain_db: matches!(kind, 0 | 1 | 17),
+            sustain_db: matches!(kind, 0 | 1 | 9 | 17),
         };
         for (slot, id) in spec
             .ids
@@ -460,10 +460,13 @@ pub(super) fn show(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(32));
     }
+    let mut selection = if kind == super::operator::KIND {
+        super::operator::envelope_target(ui)
+    } else {
+        0
+    };
     ui.push_id(("instrument-envelope", card.id, stamp.generation), |ui| {
-        let mut selection = 0;
         let options: &[&str] = match kind {
-            9 => &["Operator A", "Operator B", "Operator C", "Operator D"],
             18 => &["Lower A", "Lower B", "Upper A", "Upper B"],
             _ => &[],
         };

@@ -2,11 +2,11 @@
 
 use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Shape};
 use ndms_project::ProjectDocument;
-use ndms_session::{DeviceKind, ProjectSession};
+use ndms_session::{Command, DeviceKind, ProjectSession};
 use serde_json::json;
 
 use super::*;
-use crate::devices_editor::{DeviceEditor, parameters, tests as editor};
+use crate::devices_editor::{Card, Chain, DeviceEditor, filter_graph, parameters, tests as editor};
 
 fn project() -> ProjectSession {
     ProjectSession::new(
@@ -47,6 +47,8 @@ fn routing_drag_commits_once_to_saved_algorithm_and_undo_restores_it() {
     let mut frame = |session: &ProjectSession, events| {
         editor::frame_with_events(&ctx, &mut devices, session, track, events)
     };
+    let (open, _) = frame(&session, vec![]);
+    frame(&session, click(editor::text_position(&open, "Algorithm")));
     let (open, _) = frame(&session, vec![]);
     let a = editor::text_position(&open, "A");
     let c = editor::text_position(&open, "C");
@@ -194,6 +196,7 @@ fn spectrum_frame(
                     &params,
                     &mut commands,
                     Some((&[], 48_000.0, audio)),
+                    None,
                 );
                 assert!(commands.is_empty());
                 assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
@@ -404,4 +407,97 @@ fn operator_physical_units_cover_the_persisted_layout_and_round_like_the_engine(
     assert_eq!(scale("bendrange").parse("±5 st"), Some(4. / 11.));
     assert_eq!(scale("glide").format(0.), "off");
     assert_eq!(scale("glide").parse("1.2 s"), Some(1.));
+}
+
+fn click(pos: Pos2) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        button(pos, true),
+        button(pos, false),
+    ]
+}
+
+#[test]
+fn four_operators_and_global_controls_use_the_patch_and_one_history_entry_per_click() {
+    let mut session = project();
+    let ctx = editor::test_context();
+    let mut devices = DeviceEditor::default();
+    let track = session.track_id(0).unwrap();
+    let mut frame = |session: &ProjectSession, events| {
+        let (output, edits) =
+            editor::frame_with_events_at_height(&ctx, &mut devices, session, track, events, 1500.);
+        (output.shapes, edits)
+    };
+    let closed = frame(&session, vec![]).0;
+    frame(&session, click(editor::text_position(&closed, "Operator")));
+    let initial = frame(&session, vec![]).0;
+    for text in [
+        "Operators",
+        "Algorithm",
+        "Env",
+        "Filter · Amp",
+        "A → B",
+        "B → C",
+        "C → D",
+        "D out",
+        "×1",
+        "−∞ dB",
+        "0 c",
+        "Pitch",
+        "Mod",
+        "±2 st",
+        "Global",
+        "100%",
+        "off",
+        "Mono",
+    ] {
+        editor::text_position(&initial, text);
+    }
+    let original = values(&session);
+    for (text, id, raw) in [
+        ("±5", "bendrange", 4. / 11.),
+        ("±12", "bendrange", 1.),
+        ("±2", "bendrange", 1. / 11.),
+        ("Mono", "mono", 1.),
+        ("Vel → FM", "veltofm", 1.),
+        ("Filter · Amp", "", 0.),
+        ("HP", "filtype", 0.5),
+        ("BP", "filtype", 1.),
+        ("½", "filkeytrk", 0.5),
+        ("Env", "", 0.),
+        ("Exp", "denvexp", 1.),
+        ("A", "", 0.),
+        ("Exp", "aenvexp", 1.),
+        ("B", "", 0.),
+        ("Exp", "benvexp", 1.),
+        ("C", "", 0.),
+        ("Exp", "cenvexp", 1.),
+    ] {
+        let before = values(&session);
+        let panel = frame(&session, vec![]).0;
+        let (_, edits) = frame(&session, click(editor::text_position(&panel, text)));
+        if id.is_empty() {
+            assert!(edits.is_empty());
+            continue;
+        }
+        let index = ndms_session::builtin_instrument_parameter_index(9, id).unwrap();
+        assert!(
+            matches!(edits.as_slice(), [Command::SetDeviceParameter {index: i, value, ..}] if *i == index && (*value-raw).abs()<1e-6),
+            "{text}: {edits:?}"
+        );
+        session.apply_manual(session.stamp(), &edits).unwrap();
+        let mut edited = before.clone();
+        edited[index] = raw as f32;
+        assert_eq!(values(&session), edited);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(values(&session), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(values(&session), edited);
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("operator.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_ne!(values(&reopened), original);
+    assert_eq!(values(&reopened), values(&session));
 }

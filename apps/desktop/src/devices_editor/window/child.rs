@@ -395,7 +395,22 @@ impl Page {
                     filter_graph::show(ui, card, chain, params, &mut edits, None);
                 }
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
-                9 => operator::show(ui, card, chain, params, &mut edits, None),
+                operator::KIND => {
+                    let mut scope = [0.0; 42];
+                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
+                    let wheel = rack
+                        .and_then(|(rack, i)| rack.pitch_wheel(i))
+                        .map(volt::wheel::Route::Rack);
+                    operator::show(
+                        ui,
+                        card,
+                        chain,
+                        params,
+                        &mut edits,
+                        Some((&scope[..n], 0., &[])),
+                        wheel,
+                    );
+                }
                 consort::KIND => {
                     let mut scope = [0.0; 29];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
