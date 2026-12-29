@@ -191,6 +191,62 @@ fn f0661_midi_panel_stacks_and_keeps_clip_edits_in_overflow_at_short_heights() {
     );
 }
 
+/// AudioClipEditorView.cs:144 and 624-633.
+#[test]
+fn f0904_the_clip_gain_slides_to_twice_the_level_and_reads_in_decibels() {
+    let mut view = ClipView::new();
+    view.selection.track = view.session.track_id(1).unwrap();
+    let clip = view
+        .session
+        .clip_id(view.selection.track, ndms_session::ClipKind::Audio, 0)
+        .unwrap();
+    let louder = Command::SetClipGain { clip, gain: 4.0 };
+    view.session.apply(view.session.stamp(), &[louder]).unwrap();
+    view.click("Side panel");
+    if !painted(&view.idle(), "Gain") {
+        view.click("Playback");
+    }
+    let output = view.idle();
+    assert!(painted(&output, "+12.0 dB"));
+    let gain = |output: &FullOutput| {
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let slider = |(_, node): &&(NodeId, egui::accesskit::Node)| {
+            node.role() == egui::accesskit::Role::Slider && node.max_numeric_value() == Some(2.0)
+        };
+        let (id, node) = tree.nodes.iter().find(slider).expect("a gain slider");
+        (*id, node.bounds().unwrap())
+    };
+    let (target, _) = gain(&output);
+    let (_, edits) = view.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        target,
+        action: Action::SetValue,
+        data: Some(egui::accesskit::ActionData::NumericValue(0.5)),
+    })]);
+    assert_eq!(edits, [Command::SetClipGain { clip, gain: 0.5 }]);
+    view.session.apply(view.session.stamp(), &edits).unwrap();
+
+    // A drag is one edit, made on release.
+    let output = view.idle();
+    assert!(painted(&output, "−6.0 dB"));
+    let (_, bounds) = gain(&output);
+    let y = ((bounds.y0 + bounds.y1) / 2.0) as f32;
+    let press = pos2((bounds.x0 * 0.5 + bounds.x1 * 0.5) as f32, y);
+    let silent = pos2(bounds.x0 as f32 - 20.0, y);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let events = vec![Event::PointerMoved(press), button(press, true)];
+    assert!(view.frame(events).1.is_empty());
+    let (output, edits) = view.frame(vec![Event::PointerMoved(silent)]);
+    assert!(edits.is_empty());
+    assert!(painted(&output, "−∞ dB"));
+    let (_, edits) = view.frame(vec![button(silent, false)]);
+    assert_eq!(edits, [Command::SetClipGain { clip, gain: 0.0 }]);
+}
+
 #[test]
 fn f0661_audio_and_midi_share_the_panel_side_but_remember_separate_visibility() {
     let mut view = ClipView::new();

@@ -1161,7 +1161,8 @@ fn a_click_picks_a_warp_marker_and_shows_where_it_plays() {
     };
     let chip = |output: &FullOutput| {
         output.shapes.iter().find_map(|entry| match &entry.shape {
-            Shape::Text(text) => {
+            // The ruler writes its own positions in another colour.
+            Shape::Text(text) if text.fallback_color == color(AMBER) => {
                 let text = text.galley.text();
                 (text.split('.').count() == 3).then(|| text.to_owned())
             }
@@ -1599,6 +1600,39 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
                 assert_eq!(session.document().manifest(), &after);
             }
         }
+    }
+}
+
+/// AudioClipEditorView.cs:2042-2066 and RulerLabels.cs:27.
+#[test]
+fn f0945_the_waveform_ruler_marks_beats_and_16ths_when_they_fit() {
+    use super::{RulerStep::*, ruler_label, ruler_steps};
+    // One digit of the bar number at 6 points a character.
+    let steps = |beat_width| ruler_steps(beat_width, 4.0, 1, 6.0);
+    assert_eq!(steps(200.0), (Beats(0.25), Beats(0.03125)));
+    assert_eq!(steps(100.0), (Beats(0.5), Beats(0.0625)));
+    assert_eq!(steps(40.0), (Beats(1.0), Beats(0.25)));
+    assert_eq!(steps(20.0), (Bars(1), Beats(0.5)));
+    assert_eq!(steps(2.0), (Bars(4), Bars(1)));
+    // Beats of a 3/8 bar are 1.5 long.
+    assert_eq!(ruler_steps(40.0, 1.5, 1, 6.0).0, Beats(1.0));
+    let label = |bar, beat| ruler_label(bar, beat);
+    assert_eq!(label(8, 0.0), "9");
+    assert_eq!(label(8, 1.0), "9.2");
+    assert_eq!(label(8, 1.5), "9.2.3");
+    assert_eq!(label(8, 0.25), "9.1.2");
+
+    let session = session(json!({"sample": SAMPLE, "startBeat": 4, "lengthFrames": 96_000}));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 4.0, vec![]);
+    let texts: Vec<_> = (output.shapes.iter())
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for text in ["2", "2.2", "2.3", "2.4"] {
+        assert!(texts.contains(&text), "{text}: {texts:?}");
     }
 }
 
