@@ -131,6 +131,60 @@ fn rename(session: &mut ProjectSession, track: TrackId) {
 }
 
 #[test]
+fn grain_card_follows_factory_source_replacement_and_undo() {
+    use ndms_session::preset::{PresetTarget, factory_catalog};
+    let mut session = ProjectSession::new(document());
+    let track = session.track_id(0).unwrap();
+    let preset = factory_catalog()
+        .iter()
+        .find(|row| row.id == "grain/Bit Rain")
+        .unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace { track, index: 0 },
+                patch: preset.patch(true).unwrap(),
+                tag: Some((preset.id.clone(), preset.name().into())),
+            }],
+        )
+        .unwrap();
+    let ctx = device_tests::test_context();
+    let mut editor = DeviceEditor::default();
+    select(&ctx, &mut editor, &session, 365.0);
+    let mut check = |session: &ProjectSession, name: &str| {
+        let frame = screen(&ctx, &mut editor, session, 365.0, vec![]).0;
+        device_tests::text_position(&frame.shapes, name);
+    };
+    check(&session, "Digital Bits");
+    let asset = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.1; 2]; 1000],
+        }),
+        1,
+    )
+    .unwrap();
+    session
+        .assign_prepared_sample(
+            session.stamp(),
+            ndms_session::PreparedSampleTarget::Instrument {
+                track,
+                kind: SampleInstrumentKind::Grain,
+            },
+            asset,
+            42,
+            "Sample 2",
+        )
+        .unwrap();
+    check(&session, "Sample 2");
+    session.undo(session.stamp()).unwrap();
+    check(&session, "Digital Bits");
+    session.redo(session.stamp()).unwrap();
+    check(&session, "Sample 2");
+}
+
+#[test]
 fn grain_position_drag_survives_save_and_undo_and_rejects_stale_release() {
     let ctx = device_tests::test_context();
     let mut editor = DeviceEditor::default();

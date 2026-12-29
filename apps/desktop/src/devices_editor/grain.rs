@@ -56,8 +56,9 @@ impl Editor {
         let stamp = chain.session.stamp();
         let sampler = &card.value["sampler"];
         let reference = sampler["sample"].as_str().unwrap_or_default();
-        let name = sampler["ndmsPreparedSample"]["name"]
-            .as_str()
+        let name = ndms_session::preset::GrainSource::from_sampler(sampler)
+            .map(|source| source.name())
+            .or_else(|| sampler["ndmsPreparedSample"]["name"].as_str())
             .or_else(|| {
                 Path::new(reference)
                     .file_name()

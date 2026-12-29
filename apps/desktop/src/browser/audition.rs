@@ -1223,6 +1223,36 @@ mod tests {
     }
 
     #[test]
+    fn grain_bits_audition_uses_the_selected_sample_with_a_single_test_note() {
+        let cancelled = AtomicBool::new(false);
+        let test = |id| {
+            let row = ndms_session::preset::factory_catalog()
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap();
+            let preview = rows::Item::Factory(row).preview(&[]).unwrap();
+            let excerpt =
+                preset_phrase(patch(preview), &[(60, 0.0, 1.0)], 120.0, &cancelled).unwrap();
+            let sampler = &excerpt.document.manifest()["tracks"][0]["instrument"]["sampler"];
+            assert_eq!(
+                ndms_session::preset::GrainSource::from_sampler(sampler),
+                Some(ndms_session::preset::GrainSource::Bits)
+            );
+            let audio = render(excerpt, &cancelled).unwrap();
+            assert!(audio.frames.iter().flatten().any(|v| v.abs() > 0.001));
+            audio.frames
+        };
+        let spray = test("grain/Glitch Spray");
+        let rain = test("grain/Bit Rain");
+        assert!(
+            spray
+                .iter()
+                .zip(rain)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.01)
+        );
+    }
+
+    #[test]
     fn factory_grain_and_mosaic_rows_render_their_source() {
         let render = |id| {
             let preset = ndms_session::preset::factory_catalog()
