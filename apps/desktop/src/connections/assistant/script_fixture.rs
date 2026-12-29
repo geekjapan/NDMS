@@ -47,7 +47,9 @@ pub(crate) fn open_patch(
     patch: &str,
 ) -> String {
     let id = panel.stage_mcp_patch(session, None, patch, "").unwrap();
-    panel.author(Intent::ReviewMcpDraft, session).unwrap();
+    panel
+        .author(Intent::ReviewMcpDraft(panel.first_draft()), session)
+        .unwrap();
     panel.author(Intent::SaveDraft, session).unwrap();
     panel.dispatch(
         ScriptAction {

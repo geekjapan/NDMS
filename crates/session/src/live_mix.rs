@@ -19,6 +19,7 @@ pub(super) enum LiveMix {
     Name(TrackId),
     Color(TrackId),
     Tempo,
+    Meter,
     Loop,
 }
 
@@ -80,6 +81,7 @@ impl LiveMix {
             Self::Name(_) => &["name"],
             Self::Color(_) => &["colorIndex"],
             Self::Tempo => &["bpm"],
+            Self::Meter => &["timeSigNumerator", "timeSigDenominator"],
             Self::Loop => &["loopOn", "loopStart", "loopEnd"],
             Self::Send(..) => &[],
         }
@@ -93,7 +95,7 @@ impl LiveMix {
             | Self::Pan(track)
             | Self::Name(track)
             | Self::Color(track) => track,
-            Self::Tempo | Self::Loop => return Ok(None),
+            Self::Tempo | Self::Meter | Self::Loop => return Ok(None),
         };
         snapshot
             .ids
@@ -176,6 +178,44 @@ impl ProjectSession {
 
     pub fn commit_listener_edit(&mut self, edit: ListenerEdit) -> Result<Stamp, SessionError> {
         self.commit_live_mix(edit.preview, &edit.controls)
+    }
+
+    /// Keep the tempo and signature a launched scene gave the transport. They become the
+    /// project's own values without an undo step, as in Nota's EngineSessionScenes.cpp
+    /// 372-380 and MainWindow.axaml.cs 1018-1023. A leading Tempo lane keeps its tempo.
+    pub fn keep_scene_clock(
+        &mut self,
+        expected: Stamp,
+        bpm: Option<f64>,
+        meter: Option<(u8, u8)>,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        // The tempo field shows two decimals, and the original sends the shown value back.
+        let bpm = bpm
+            .filter(|_| !self.tempo_automated())
+            .map(|bpm| (bpm * 100.).round() / 100.);
+        let preview = self.build_preview(
+            expected,
+            |edit| {
+                if let Some(bpm) = bpm {
+                    crate::edit::validate_number(
+                        bpm,
+                        20.,
+                        999.,
+                        "scene tempo is outside the supported range",
+                    )?;
+                    edit.set_base_tempo(bpm)?;
+                }
+                if let Some((numerator, denominator)) = meter {
+                    crate::properties::set_meter(&mut edit.manifest, numerator, denominator)?;
+                }
+                Ok(())
+            },
+            bpm.is_none() && meter.is_none(),
+        )?;
+        let controls = [bpm.map(|_| LiveMix::Tempo), meter.map(|_| LiveMix::Meter)];
+        let controls: Vec<_> = controls.into_iter().flatten().collect();
+        self.commit_live_mix(preview, &controls)
     }
 
     fn commit_live_mix(

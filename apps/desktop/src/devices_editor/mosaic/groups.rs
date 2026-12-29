@@ -63,6 +63,28 @@ pub(super) fn number(
     .inner
 }
 
+/// A number over one of Mosaic's own parameters. It reports and returns normalized values.
+pub(super) fn knob(
+    ui: &mut Ui,
+    name: &str,
+    value: f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    (target, stamp, param): (Target, Stamp, &Parameter),
+    normalize: impl Fn(f64) -> f64,
+) -> Option<f64> {
+    ui.horizontal(|ui| {
+        let (changed, _, touch) =
+            mixer::number_response_with_touch(ui, value, range, 0.2, decimals, name);
+        if let Some((value, released)) = touch {
+            target.touch(ui, stamp, param.index, (normalize(value), released));
+        }
+        ui.add(egui::Label::new(name).truncate());
+        changed.map(&normalize)
+    })
+    .inner
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     layout: &MosaicLayout,
@@ -201,14 +223,16 @@ pub(super) fn performance(
     if ui.checkbox(&mut enabled, "Release samples").changed() {
         set(on, f64::from(enabled));
     }
-    if let Some(db) = number(
+    if let Some(value) = knob(
         ui,
         "Release volume (dB)",
         volume.value() * 42.0 - 36.0,
         -36.0..=6.0,
         1,
+        (target, stamp, volume),
+        |db| (db + 36.0) / 42.0,
     ) {
-        set(volume, (db + 36.0) / 42.0);
+        set(volume, value);
     }
     let owner = match target {
         Target::Track { device, .. } => Some((device, stamp)),
@@ -223,8 +247,18 @@ pub(super) fn performance(
         reg.parameters[length.index].default,
         |x, v| 0.85 * 10_f64.powf(-24.0 * v * (2.0 * x).min(1.0) / 20.0),
     );
-    if let Some(db) = number(ui, "dB after 2 s", -24.0 * hold, -24.0..=0., 1) {
-        set(length, -db / 24.);
+    let hold_curve = |ui: &Ui, param: &Parameter, (value, edit): (f64, bool)| {
+        if owner.is_none() && !edit && value != param.value() {
+            target.touch(ui, stamp, param.index, (value, false));
+        }
+    };
+    hold_curve(ui, length, (hold, edit));
+    let shown = -24.0 * hold;
+    let source = (target, stamp, length);
+    if let Some(value) = knob(ui, "dB after 2 s", shown, -24.0..=0., 1, source, |db| {
+        -db / 24.
+    }) {
+        set(length, value);
     } else if edit {
         set(length, hold);
     }
@@ -237,14 +271,17 @@ pub(super) fn performance(
         reg.parameters[velocity.index].default,
         |x, v| x.powf(4_f64.powf((v - 0.5) * 2.0)),
     );
-    if let Some(value) = number(
+    hold_curve(ui, velocity, (shape, edit));
+    if let Some(value) = knob(
         ui,
         "Velocity curve",
         (shape - 0.5) * 200.0,
         -100.0..=100.0,
         0,
+        (target, stamp, velocity),
+        |percent| percent / 200. + 0.5,
     ) {
-        set(velocity, value / 200. + 0.5);
+        set(velocity, value);
     } else if edit {
         set(velocity, shape);
     }

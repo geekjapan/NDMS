@@ -2245,6 +2245,8 @@ fn session_readiness_survives_snapshot_publication_and_closing() {
             "tracks":[{"type":1, "instrument":{"kind":0}, "sessionSlots":[
                 {"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"length":0.5}]}
             ]}],
+            // Only a scene that sets a tempo is refused while the song loops.
+            "session":{"scenes":[{"index":0,"tempo":90}]},
             "transport":{"loopOn":true,"loopStart":0,"loopEnd":1}
         }))
         .unwrap();

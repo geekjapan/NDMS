@@ -69,6 +69,12 @@ impl RoutingEdit {
             return !self.document.same_track_sidecars(session.document());
         }
         let fold = |old: &Value, next: &Value| same_except(old, next, &["folded", "preview"]);
+        // The renderer hears live input only as events, so a changed source keeps its graph.
+        let track = [
+            &["instrument", "devices", "midiEffects"][..],
+            &ndms_session::MidiInputRouting::FIELDS,
+        ]
+        .concat();
         same_except(before, after, &["tracks", "master"])
             && same_except(&before["master"], &after["master"], &["devices"])
             && same_rows(
@@ -77,7 +83,7 @@ impl RoutingEdit {
                 fold,
             )
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
-                same_except(old, next, &["instrument", "devices", "midiEffects"])
+                same_except(old, next, &track)
                     && fold(&old["instrument"], &next["instrument"])
                     && same_rows(&old["devices"], &next["devices"], fold)
                     && same_rows(&old["midiEffects"], &next["midiEffects"], midi_presentation)

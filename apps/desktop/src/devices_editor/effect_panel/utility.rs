@@ -521,12 +521,15 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     let live = panel.observer.is_some() && panel.card.value["bypassed"] != true;
     ui.horizontal_wrapped(|ui| {
-        if let Some(gain) = gain_match(
-            ui,
-            if live { panel.scope } else { &[] },
-            mode,
-            target_mode.then(|| panel.value(13) as f32),
-        ) {
+        // The Master chain offers the match above its card, in every tab.
+        if panel.owner() != Some(ndms_session::TrackId::MASTER)
+            && let Some(gain) = gain_match(
+                ui,
+                if live { panel.scope } else { &[] },
+                mode,
+                target_mode.then(|| panel.value(13) as f32),
+            )
+        {
             panel.set(0, f64::from(gain.db()));
         }
         if ui
@@ -1041,6 +1044,9 @@ mod tests {
                 CentralPanel::default().show(ctx, |ui| {
                     let mut commands = Vec::new();
                     let mut panel = Panel {
+                        audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                            &song, card.id,
+                        ),
                         ctx: ui.ctx().clone(),
                         card,
                         stamp: song.stamp(),

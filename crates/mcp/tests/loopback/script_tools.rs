@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_mcp::{ApprovedUserToolSource, HostAction, HostOutcome, ScriptDraft};
+use ndms_mcp::{
+    ApprovedUserToolSource, HostAction, HostOutcome, PendingUserTool, ScriptDraft, UserToolDraft,
+};
 
 use super::*;
 
@@ -22,7 +24,10 @@ fn script_tools_sources_require_separate_current_owner_publication() {
             name: "Synthetic".into(),
             slug: "synthetic".into(),
             patch: false,
-            has_draft: true,
+            draft: Some(UserToolDraft {
+                source: "// proposed".into(),
+                request: "Synthetic".into(),
+            }),
             read_only: true,
             source: SOURCE.into(),
             declaration_json: r#"{"name":"Synthetic","can":"read","schema":{"type":"object"}}"#
@@ -50,7 +55,8 @@ fn script_tools_sources_require_separate_current_owner_publication() {
         let by_id = result(&client.tool("read_user_tool", json!({"id":ID}), None));
         assert_eq!(focused, by_id);
         assert_eq!(focused["source"], SOURCE);
-        assert!(focused["draftSource"].is_null() && focused["draftRequest"].is_null());
+        assert_eq!(focused["draftSource"], "// proposed");
+        assert_eq!(focused["draftRequest"], "Synthetic");
         let invalid = client.tool(
             "read_user_tool",
             json!({"id": "../scripting/secret.js"}),
@@ -76,6 +82,53 @@ fn script_tools_sources_require_separate_current_owner_publication() {
             .to_string()
             .contains("draft_tool_patch")
     );
+}
+
+#[test]
+fn f2331_clients_list_and_read_their_waiting_drafts_without_the_private_source() {
+    const NEW: &str = "0d9a1c1e-7b1f-4e0f-9f43-6c5a4b8f2a10";
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    let draft = |id: &str, new| PendingUserTool {
+        id: id.into(),
+        name: "Proposed".into(),
+        patch: false,
+        new,
+        draft: UserToolDraft {
+            source: format!("// {id}"),
+            request: "Synthetic".into(),
+        },
+    };
+    server
+        .publish_script_drafts(vec![draft(ID, false), draft(NEW, true)])
+        .unwrap();
+    // A proposal outlives unrelated edits.
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 121. }])
+        .unwrap();
+    owner(&mut server, &mut session, |client| {
+        let entries = result(&client.tool("list_user_tools", json!({}), None));
+        assert_eq!(entries[0]["id"], ID);
+        assert_eq!(entries[1]["id"], NEW);
+        assert_eq!(entries[0]["trust"], "untrusted");
+        assert!(entries[0]["can"].is_null() && entries[0]["slug"].is_null());
+        for (id, source) in [(ID, Value::Null), (NEW, json!(""))] {
+            assert_eq!(
+                result(&client.tool("read_user_tool", json!({"id":id}), None)),
+                json!({
+                    "id":id, "name":"Proposed", "source":source,
+                    "draftSource":format!("// {id}"), "draftRequest":"Synthetic",
+                    "declarationJson":null
+                })
+            );
+        }
+        // Without an id the call means the tool that the owner shares.
+        let focused = client.tool("read_user_tool", json!({}), None);
+        assert_eq!(focused["result"]["isError"], true);
+    });
+    server.publish_script_drafts(vec![]).unwrap();
+    let listing = Client(server.local_addr()).request("tools/list", json!({}));
+    assert!(!listing.to_string().contains("read_user_tool"));
 }
 
 #[test]

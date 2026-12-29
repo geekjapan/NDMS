@@ -10,11 +10,12 @@ use ndms_media::Audio;
 mod mosaic_import;
 
 pub use mosaic_import::{
-    MAX_SF2_INPUT_BYTES, PreparedSf2Preset, Sf2ImportError, Sf2ImportReport, Sf2Preset,
-    Sf2PresetSelector, prepare_mosaic_soundfont, soundfont_presets,
+    PreparedSf2Preset, Sf2ImportError, Sf2ImportReport, Sf2Preset, Sf2PresetSelector,
+    label_mosaic_import, prepare_mosaic_soundfont, soundfont_presets,
 };
 
-pub(crate) const MAX_SAMPLE_FRAMES: u64 = 16_777_216;
+// One preset may fill a whole Mosaic program.
+pub(crate) const MAX_SAMPLE_FRAMES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Error {

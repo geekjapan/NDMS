@@ -270,7 +270,7 @@ fn f1009_controller_menu_leaves_active_learning_and_existing_bindings_alone() {
         .unwrap();
     let mapped = crate::midi_monitor::controller::song::bind(
         &m.session,
-        cc(106),
+        cc(106).launch_source().unwrap(),
         LearnTarget::Fixed(track, Parameter::Solo),
     )
     .unwrap();
