@@ -3,7 +3,7 @@
 #[path = "support/journal.rs"]
 mod journal;
 
-use std::sync::Barrier;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -244,7 +244,7 @@ fn interrupted_stalled_writer_keeps_the_overrun_tail_midi_and_parameters() {
         mode: MidiMode::Overdub,
     });
     // Keep the writer at its placement gate until after Drop. No queue can drain yet.
-    let (release, blocked) = std::sync::mpsc::channel();
+    let (release, blocked) = mpsc::channel();
     let (mut stream, recorder) = open_rolling(scratch.path(), plan, None, move || {
         Some(Ok(blocked.recv_timeout(Duration::from_secs(10)).unwrap()))
     })
@@ -452,31 +452,28 @@ fn count_in_stop_and_exact_punch_exclude_early_and_late_input() {
 #[test]
 fn finish_drains_admitted_frames_when_input_races_stop() {
     let scratch = tempfile::tempdir().unwrap();
-    let mut plan = config();
-    plan.audio_queue_frames = 131_072;
-    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
     let count = 131_072;
-    let start = Barrier::new(2);
-    thread::scope(|scope| {
-        let producer = scope.spawn(|| {
-            let frames = vec![[0.25, 0.25]; count];
-            start.wait();
-            stream.audio[0].push(7, 0, &frames)
-        });
-        start.wait();
-        let result = recorder.finish(count as u64).unwrap();
-        let accepted = producer.join().unwrap();
-        let frames = Audio::read(&result.takes()[0].audio[0].path)
-            .unwrap()
-            .frames;
-        assert_eq!(frames.len(), count);
-        assert!(frames[..accepted].iter().all(|sample| *sample == [0.25; 2]));
-        assert!(frames[accepted..].iter().all(|sample| *sample == [0.; 2]));
-        assert_eq!(
-            result.takes()[0].audio[0].missing_frames,
-            (count - accepted) as u64
-        );
+    let mut plan = config();
+    plan.audio_queue_frames = count;
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let (admitted, ready) = mpsc::sync_channel(0);
+    let producer = thread::spawn(move || {
+        stream.audio[0].push_frames(7, 0, count, |index| {
+            if index == 0 {
+                admitted.send(()).unwrap();
+            }
+            [0.25; 2]
+        })
     });
+    ready.recv().unwrap();
+    let result = recorder.finish(count as u64).unwrap();
+    assert_eq!(producer.join().unwrap(), count);
+    let audio = &result.takes()[0].audio[0];
+    assert_eq!(audio.missing_frames, 0);
+    assert_eq!(
+        Audio::read(&audio.path).unwrap().frames,
+        vec![[0.25; 2]; count]
+    );
 }
 
 #[test]
@@ -576,6 +573,27 @@ fn interrupted_take_recovers_complete_audio_without_overwriting_a_bundle() {
             .frames,
         vec![[0.75; 2]; 8]
     );
+}
+
+#[test]
+fn failed_recovery_reports_the_missing_file_and_releases_its_lock() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(scratch.path(), config()).unwrap();
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.5; 2]]), 1);
+    let stopped = recorder.finish(1).unwrap();
+    let directory = stopped.directory();
+    let events = directory.join("events.jsonl");
+    let temporary = scratch.path().join("held-events");
+    std::fs::rename(&events, &temporary).unwrap();
+    assert!(matches!(
+        recover(directory),
+        Err(RecordingError::Io { path, source })
+            if path == events && source.kind() == std::io::ErrorKind::NotFound
+    ));
+    std::fs::rename(temporary, events).unwrap();
+    let recovered = recover(directory).unwrap();
+    let audio = &recovered.takes()[0].audio[0];
+    assert_eq!(Audio::read(&audio.path).unwrap().frames, [[0.5; 2]]);
 }
 
 #[test]
@@ -963,9 +981,12 @@ fn recovery_retains_streamed_gaps_across_multiple_reopens() {
         assert_eq!(take.audio[0].missing_frames, 6);
         assert_eq!(take.audio[1].missing_frames, 6);
         let audio = Audio::read(&take.audio[0].path).unwrap();
-        assert_eq!(audio.frames[2], [0.25; 2]);
-        assert_eq!(&audio.frames[3..9], &[[0.; 2]; 6]);
-        assert_eq!(audio.frames[9], [0.75; 2]);
+        assert_eq!(audio.frames[..3], [[0.25; 2]; 3]);
+        assert_eq!(audio.frames[3..9], [[0.; 2]; 6]);
+        assert_eq!(audio.frames[9..], [[0.75; 2]; 2]);
+        let mono = Audio::read(&take.audio[1].path).unwrap();
+        assert_eq!(mono.frames[..5], [[0.5; 2]; 5]);
+        assert_eq!(mono.frames[5..], [[0.; 2]; 6]);
     }
 }
 
@@ -1202,6 +1223,10 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
         assert_eq!(stream.audio[0].push(7, 9, &[[0.75; 2]; 5]), 3);
         let notes = [midi(3, 1, on(1, 50)), midi(10, 1, off(1, 50))];
         assert_eq!(stream.midi.push(7, 0, &notes), 2);
+        let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+        recorder
+            .checkpoint_parameters(&volume_checkpoint(&source, 1, 0., 0.5))
+            .unwrap();
         assert!(recorder.flush());
         std::process::exit(86);
     }
@@ -1244,9 +1269,11 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
     let (project, _) = recovered
         .prepare_for_adoption(&source, source.stamp())
         .unwrap();
+    let track = &project.manifest()["tracks"][1];
+    assert_eq!(track["midiClips"][0]["notes"][0]["pitch"], 50);
     assert_eq!(
-        project.manifest()["tracks"][1]["midiClips"][0]["notes"][0]["pitch"],
-        50
+        track["automation"][0]["points"],
+        json!([{"beat": 0., "value": 0.5}])
     );
 }
 
