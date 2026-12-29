@@ -62,7 +62,7 @@ impl Cache {
             return live;
         }
         let frames = sample.0.frames.len();
-        if self.entries.len() == MAX_FILES || self.frames + frames > MAX_PCM_FRAMES {
+        if self.entries.len() == MAX_FILES || self.frames + frames > MAX_MOSAIC_PCM_FRAMES {
             self.entries.retain(|_, entry| {
                 if entry.audio.strong_count() == 0 {
                     self.frames -= entry.frames;
@@ -71,7 +71,7 @@ impl Cache {
                 true
             });
         }
-        if self.entries.len() < MAX_FILES && self.frames + frames <= MAX_PCM_FRAMES {
+        if self.entries.len() < MAX_FILES && self.frames + frames <= MAX_MOSAIC_PCM_FRAMES {
             self.frames += frames;
             self.entries.insert(
                 key.clone(),

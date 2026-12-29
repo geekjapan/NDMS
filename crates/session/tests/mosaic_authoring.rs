@@ -336,3 +336,142 @@ fn mosaic_group_exclusion_applies_to_attack_and_release_only_in_the_selected_gro
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.mosaic_layout(track).unwrap(), edited);
 }
+
+// Nota drops a pathless file and a zone without a file when it reads the program
+// (MosaicProgram.cs), so its edits and its zone numbers skip them.
+#[test]
+fn edits_and_scripts_number_only_the_zones_that_are_loaded() {
+    use ndms_instruments::with_mosaic_program;
+    use ndms_session::{MosaicEdit, MosaicZoneEdit};
+
+    let program = "mosaic 2\nfile\nfile samples:a.wav\ngroup name=Main\nzone f=7 root=1\n\
+                   zone f=0kept root=60\nsparkle x=1\nzone root=2\nzone f=0 root=62\n";
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&with_mosaic_program(None, program).unwrap())
+        .unwrap();
+    let document = document
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":17,"state":state}}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let roots = |session: &ProjectSession| {
+        session
+            .mosaic_zone_layout(track)
+            .unwrap()
+            .iter()
+            .map(|zone| (zone.file, zone.root))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(roots(&session), [(0, 60), (0, 62)]);
+
+    let change = MosaicZoneEdit {
+        root: Some(72),
+        ..Default::default()
+    };
+    let mut script = session.script_mosaic_snapshot(track, 128 * 1024).unwrap();
+    let edit = MosaicEdit::Zone {
+        index: 1,
+        changes: Some(change),
+    };
+    edit.stage_script(&mut script).unwrap();
+    let staged = ndms_instruments::mosaic_zone_layout(&script).unwrap();
+    session
+        .edit_mosaic_zone(session.stamp(), track, 1, Some(&change))
+        .unwrap();
+    assert_eq!(roots(&session), [(0, 60), (0, 72)]);
+    assert_eq!(staged, session.mosaic_zone_layout(track).unwrap());
+    session
+        .edit_mosaic_zone(session.stamp(), track, 0, None)
+        .unwrap();
+    assert_eq!(roots(&session), [(0, 72)]);
+    let instrument = &session.document().manifest()["tracks"][0]["instrument"];
+    let state = session
+        .document()
+        .resolve_bundle_file(instrument["state"].as_str().unwrap())
+        .unwrap();
+    let state = std::fs::read(state).unwrap();
+    let text = ndms_instruments::mosaic_program_text(Some(&state)).unwrap();
+    assert!(text.contains("sparkle x=1"), "{text}");
+}
+
+// An SFZ can bring thousands of samples, so its files stay closed and undecoded until playback.
+#[test]
+fn file_backed_samples_play_save_and_leave_with_the_edit() {
+    use ndms_project::{ProjectError, StagedWav, StreamedAudio};
+
+    let staged = |level: f32| -> StagedWav {
+        StreamedAudio::stage_wav_with::<ProjectError>(|out| {
+            let audio = Audio {
+                sample_rate: 48_000,
+                frames: (0..4800)
+                    .map(|i| [((i % 96) as f32 - 48.0) * level; 2])
+                    .collect(),
+            };
+            audio.write_wav_to(out, 1).unwrap();
+            Ok(())
+        })
+        .unwrap()
+        .into()
+    };
+    let samples = vec![staged(0.005), staged(0.002)];
+    let paths: Vec<_> = samples
+        .iter()
+        .map(|asset| asset.path().to_owned())
+        .collect();
+    #[cfg(target_os = "linux")]
+    let open_files = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.unwrap().path()).ok())
+            .filter(|file| paths.contains(file))
+            .count()
+    };
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":17},"midiClips":[{
+                "startBeat":0,"lengthBeats":1,"notes":[
+                    {"pitch":60,"start":0,"length":1,"velocity":0.8},
+                    {"pitch":61,"start":0,"length":1,"velocity":0.8}]
+            }]}]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let program = "mosaic 1\nfile bundleSample:0\nfile bundleSample:1\ngroup\n\
+                   zone f=0 root=60 klo=60 khi=60\nzone f=1 root=61 klo=61 khi=61\n";
+    let (preview, _) = session
+        .preview_mosaic_program(session.stamp(), Some(track), "", program, samples, &[])
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_files(), 0);
+
+    let render = |document: &ProjectDocument| {
+        Renderer::prepare(document, 48_000)
+            .unwrap()
+            .render(2400, 120)
+            .unwrap()
+            .frames
+    };
+    let pcm = render(session.document());
+    assert!(pcm.iter().flatten().any(|sample| sample.abs() > 0.001));
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Files.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    session.undo(session.stamp()).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::RenameTrack {
+                track,
+                name: "Later".into(),
+            }],
+        )
+        .unwrap();
+    drop(session);
+    assert!(paths.iter().all(|path| !path.exists()));
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(render(&reopened), pcm);
+}

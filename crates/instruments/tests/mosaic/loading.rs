@@ -161,7 +161,7 @@ fn saved_program_limits_references_and_rejects_oversized_pcm_before_decoding() {
     sample(&path);
     let mut header = fs::read(&path).unwrap();
     header.truncate(44);
-    let size = (32 * 1024 * 1024 + 1_u32) * 4;
+    let size = (ndms_instruments::MAX_MOSAIC_PCM_FRAMES as u32 + 1) * 4;
     header[4..8].copy_from_slice(&(size + 36).to_le_bytes());
     header[40..44].copy_from_slice(&size.to_le_bytes());
     fs::write(&path, header).unwrap();
@@ -222,10 +222,11 @@ fn shared_pcm_expires_and_an_overwrite_with_the_same_length_is_a_new_source() {
     drop((first, loaded));
     assert!(weak.upgrade().is_none());
     fs::remove_file(path).unwrap();
-    assert!(matches!(
-        Instrument::prepare(&doc, &track, RATE),
-        Err(InstrumentError::Asset(_))
-    ));
+    // MosaicProgram.cpp 193-199 counts the file and plays on.
+    let device = Instrument::prepare(&doc, &track, RATE).unwrap();
+    let assets = device.mosaic_readback().unwrap();
+    assert_eq!(assets.missing, 1);
+    assert!(assets.zone(0).is_none());
 }
 
 #[test]
@@ -242,7 +243,10 @@ fn same_bundle_slot_in_another_project_and_ungranted_absolute_paths_do_not_hit()
     let prepare = |doc| Instrument::prepare_with_state(doc, &instrument, Some(&bytes), RATE);
     let live = prepare(&doc).unwrap();
     let pcm = &live.mosaic_readback().unwrap().zone(0).unwrap().audio;
-    assert!(matches!(prepare(&other), Err(InstrumentError::Asset(_))));
+    let elsewhere = prepare(&other).unwrap();
+    let assets = elsewhere.mosaic_readback().unwrap();
+    assert_eq!(assets.missing, 1);
+    assert!(assets.zone(0).is_none());
     let absolute = format!(
         "file {}\nzone f=0\n",
         path.to_string_lossy().replace(' ', "%20")
