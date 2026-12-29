@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use crate::{Command, History, ProjectSession, SessionError, Snapshot, Stamp, TrackId, routing};
@@ -83,7 +84,49 @@ impl LiveMix {
     }
 }
 
+/// Everything a mixer strip does not own, for comparing two states of a project.
+fn without_mixer(document: &ProjectDocument) -> Value {
+    fn remove(row: &mut Value, keys: &[&str]) {
+        if let Some(row) = row.as_object_mut() {
+            row.retain(|key, _| !keys.contains(&key.as_str()));
+        }
+    }
+    let mut manifest = document.manifest().clone();
+    for track in manifest["tracks"].as_array_mut().into_iter().flatten() {
+        remove(track, &["volume", "pan", "sends", "name", "colorIndex"]);
+        remove(track, &MUTE_SOLO_FIELDS);
+    }
+    if let Some(transport) = manifest.get_mut("transport") {
+        remove(transport, &["masterVolume"]);
+    }
+    if let Some(master) = manifest.get_mut("master") {
+        remove(master, &["pan"]);
+        // Moving the master pan creates this object.
+        if master.as_object().is_some_and(|master| master.is_empty()) {
+            remove(&mut manifest, &["master"]);
+        }
+    }
+    manifest
+}
+
 impl ProjectSession {
+    /// Whether the next undo or redo changes mixer values and nothing else.
+    pub fn history_moves_only_the_mixer(&self, redo: bool) -> Result<bool, SessionError> {
+        let entry = if redo {
+            self.redo.last().filter(|_| self.can_redo())
+        } else {
+            self.undo.back()
+        };
+        let Some(entry) = entry else { return Ok(false) };
+        let next = self.restore_piano_folds(&entry.restore(&self.current)?)?;
+        // Equal rows do not prove equal tracks. Two empty tracks may have traded places.
+        let tracks = |snapshot: &Snapshot| -> Vec<_> {
+            snapshot.ids.0.iter().map(|track| track.id).collect()
+        };
+        Ok(tracks(&next) == tracks(&self.current)
+            && without_mixer(&next.document) == without_mixer(&self.current.document))
+    }
+
     pub(super) fn apply_live_mix(
         &mut self,
         expected: Stamp,

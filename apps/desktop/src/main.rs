@@ -2953,6 +2953,9 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
+        if self.mixer_history_during_take(&action, ctx) {
+            return;
+        }
         if !recording_stop
             && self.recording.capturing()
             && !self.arrangement_parameter_action(&action)

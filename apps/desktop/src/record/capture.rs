@@ -1802,6 +1802,28 @@ impl Capture {
         }
     }
 
+    /// Whether a mixer step in the history leaves this take as it is. A new graph ends a take
+    /// that follows playback, and recorded automation starts from the values before the step.
+    pub(super) fn survives_mixer_history(&self) -> bool {
+        self.arrangement_beat.is_some()
+            && !self.stopping()
+            && self.rolling.is_none()
+            && self.count_in.is_none()
+            && self.bus.is_none()
+            && !self.is_session()
+            && !self.monitoring
+            && self.parameter_writes.is_empty()
+    }
+
+    pub(super) fn belongs_to(&self, stamp: Stamp) -> bool {
+        self.origin.stamp == stamp
+    }
+
+    /// Land this take in the project that a mixer step in the history produced.
+    pub(super) fn follow_history(&mut self, session: &ProjectSession) {
+        self.origin = Origin::from_session(session);
+    }
+
     pub(super) fn keep_parameters(&mut self) {
         self.origin.parameters = std::mem::take(&mut self.parameter_writes);
     }

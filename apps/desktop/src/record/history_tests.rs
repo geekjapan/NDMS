@@ -5,7 +5,7 @@ use ndms_realtime::GraphStamp;
 use ndms_recording::{MidiInput, RecordingSpan};
 use serde_json::{Value, json};
 
-use super::*;
+use super::super::*;
 
 struct Take {
     app: Desktop,

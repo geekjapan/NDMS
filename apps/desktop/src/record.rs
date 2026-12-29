@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod capture;
+mod history;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
 mod mcp;
@@ -37,8 +38,6 @@ use crate::settings::{Language, Preferences, Settings as AppSettings, Shortcut};
 use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
 
-#[cfg(test)]
-mod history_tests;
 #[cfg(test)]
 mod loop_mode_tests;
 #[cfg(test)]

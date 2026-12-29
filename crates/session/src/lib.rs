@@ -368,6 +368,20 @@ impl History {
         }
     }
 
+    /// The project on the other side of this step.
+    fn restore(&self, current: &Snapshot) -> Result<Snapshot, SessionError> {
+        match self {
+            Self::Snapshot(previous, mix) => previous.keep_live_mix(current, mix),
+            Self::NoteStarts(patch) => {
+                let mut snapshot = current.clone();
+                let mut patch = patch.as_ref().clone();
+                Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
+                Ok(snapshot)
+            }
+            Self::Fader(edit) => edit.restore(current),
+        }
+    }
+
     fn map_snapshots<'a>(
         current: &Snapshot,
         entries: impl DoubleEndedIterator<Item = &'a History>,
@@ -376,19 +390,10 @@ impl History {
         let mut snapshot = current.clone();
         let mut out = Vec::new();
         for entry in entries.rev() {
-            match entry {
-                Self::Snapshot(previous, mix) => {
-                    snapshot = previous.keep_live_mix(&snapshot, mix)?
-                }
-                Self::NoteStarts(patch) => {
-                    let mut patch = patch.as_ref().clone();
-                    Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
-                }
-                Self::Fader(edit) => {
-                    snapshot = edit.restore(&snapshot)?;
-                    out.push(Self::Fader(edit.clone()));
-                    continue;
-                }
+            snapshot = entry.restore(&snapshot)?;
+            if let Self::Fader(edit) = entry {
+                out.push(Self::Fader(edit.clone()));
+                continue;
             }
             out.push(map(&snapshot)?);
         }
