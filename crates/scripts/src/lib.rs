@@ -900,6 +900,9 @@ impl ScriptHost {
                     sample_infos,
                     shared_versions: None,
                     can_annotate_versions: false,
+                    patch_diagnostics: review
+                        .as_ref()
+                        .is_some_and(|bundle| bundle.kind() == BundleScriptKind::ToolPatch),
                     can_copy_versions: false,
                     draft_id: None,
                     history_actions: None,

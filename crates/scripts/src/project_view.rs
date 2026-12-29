@@ -45,6 +45,9 @@ pub(crate) struct ProjectView {
     pub(crate) shared_versions: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) can_annotate_versions: bool,
+    /// Only generated patch actions need native rejection lines mapped back to boxes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) patch_diagnostics: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) can_copy_versions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

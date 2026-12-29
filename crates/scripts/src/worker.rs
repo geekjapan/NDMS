@@ -217,6 +217,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     let mut state = state.borrow_mut();
     if let Some(reason) = state.rejected {
         if state.local_run
+            && state.project.patch_diagnostics
             && let Err(Failure::Source(mut diagnostic)) = result
             && diagnostic.message == reason
         {
