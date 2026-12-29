@@ -162,6 +162,7 @@ pub(crate) struct Review {
     pub(crate) validation: Result<ProgramDescription, String>,
     pub(crate) samples: [[u8; 32]; 8],
     pub(crate) sample_labels: Vec<String>,
+    missing_samples: [bool; 8],
     generation: u64,
     master_chain: Option<ProgramDigest>,
     identity: BundleIdentity,
@@ -390,6 +391,23 @@ impl Approvals {
                 return false;
             }
             if grant.source_stamp != session.stamp() {
+                // Repairing a missing WAV can leave the saved fingerprint unchanged.
+                // The old grant still has an empty slot, so rebuild it on approval.
+                if grant
+                    .review
+                    .missing_samples
+                    .iter()
+                    .enumerate()
+                    .any(|(i, missing)| {
+                        *missing
+                            && !matches!(
+                                bundle::sample_info(session.document(), grant.review.samples[i]),
+                                bundle::SampleInfo::Missing
+                            )
+                    })
+                {
+                    return false;
+                }
                 grant.revoke_tail();
                 grant.source_stamp = session.stamp();
                 grant.source_lease = Arc::new(());
@@ -573,7 +591,7 @@ impl Approvals {
             .sum();
         // Two fully loaded instruments can overlap their replacements during graph handoff.
         const BUDGET: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES * 4;
-        let samples = bundle::samples(document, &review.samples, BUDGET.saturating_sub(used))?;
+        let samples = bundle::samples(document, &review, BUDGET.saturating_sub(used))?;
         let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
         let program =
             Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
@@ -889,19 +907,20 @@ impl Review {
             .sample_fingerprints()
             .copied()
             .unwrap_or_default();
+        use bundle::SampleInfo;
+        let mut missing_samples = [false; 8];
         let sample_labels = if expected == Kind::Instrument && validation.is_ok() {
+            let info = samples.map(|fingerprint| bundle::sample_info(document, fingerprint));
+            missing_samples = info.map(|slot| matches!(slot, SampleInfo::Missing));
             ndms_custom::compiler::sample_names(&source)
                 .unwrap_or_default()
                 .into_iter()
-                .zip(samples)
-                .map(|(name, fingerprint)| {
-                    if fingerprint == [0; 32] {
-                        name
-                    } else if let Some(seconds) = bundle::sample_seconds(document, fingerprint) {
-                        format!("{name} · {seconds:.2} s")
-                    } else {
-                        format!("{name} · Missing or invalid WAV")
-                    }
+                .zip(info)
+                .map(|(name, info)| match info {
+                    SampleInfo::Empty => name,
+                    SampleInfo::Missing => format!("{name} · Missing WAV"),
+                    SampleInfo::Invalid => format!("{name} · Invalid WAV"),
+                    SampleInfo::Seconds(seconds) => format!("{name} · {seconds:.2} s"),
                 })
                 .collect()
         } else {
@@ -910,6 +929,7 @@ impl Review {
         Arc::new(Self {
             target,
             sample_labels,
+            missing_samples,
             source,
             validation,
             samples,
