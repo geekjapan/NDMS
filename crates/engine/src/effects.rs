@@ -107,6 +107,14 @@ impl Insert {
         }
     }
 
+    fn control_name(&self, child: Option<(usize, usize)>, index: u32) -> Option<String> {
+        match (self, child) {
+            (Self::Rack(rack), Some((chain, slot))) => rack.chain_control_name(chain, slot, index),
+            (Self::Leaf(leaf), None) => Some(ndms_racks::control_name(leaf, index)),
+            _ => None,
+        }
+    }
+
     fn set_parameter(&mut self, index: u32, value: f32) {
         match self {
             Self::OnWorker { .. } => unreachable!("controls run on the caller"),
@@ -802,6 +810,16 @@ impl Effects {
             (Some(insert), None) => insert.automates_parameter(parameter),
             _ => false,
         }
+    }
+
+    /// The name of a control of an insert or of a device inside its rack.
+    pub(crate) fn control_name(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<String> {
+        self.insert(id)?.control_name(child, parameter)
     }
 
     pub(crate) fn reserve_cv_writes(&mut self, count: usize) {
@@ -1887,13 +1905,7 @@ fn resolve_lanes(
             _ => false,
         };
         if !supported {
-            let control = match (effect, child) {
-                (Insert::Rack(rack), Some((chain, slot))) => {
-                    rack.chain_control_name(chain, slot, index)
-                }
-                (Insert::Leaf(leaf), None) => Some(ndms_racks::control_name(leaf, index)),
-                _ => None,
-            };
+            let control = effect.control_name(child, index);
             skipped.lane(node, row, &location, control.as_deref());
             continue;
         }

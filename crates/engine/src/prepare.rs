@@ -450,7 +450,13 @@ pub(super) fn renderer(
         }
     }
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared, &mut skipped)?;
-    let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared, sample_rate)?;
+    let modulation = Modulation::prepare(
+        routed_doc,
+        &mut effects,
+        &mut prepared,
+        sample_rate,
+        &mut skipped,
+    )?;
     let instrument_mixer_doc =
         crate::instrument_automation::mixer_document(processing_doc, &prepared, &effects.skipped)?;
     let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(processing_doc);
