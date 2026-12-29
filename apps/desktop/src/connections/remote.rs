@@ -278,10 +278,10 @@ impl ListenSettings {
             }
             AddressChoice::Manual => "Enter manually".into(),
         };
+        let previous = choice;
         egui::ComboBox::from_id_salt("remote-private-address")
             .selected_text(&selected)
             .show_ui(ui, |ui| {
-                let previous = choice;
                 ui.selectable_value(&mut choice, AddressChoice::Automatic, automatic);
                 for link in addresses {
                     if let Some(binding) = self
@@ -321,8 +321,10 @@ impl ListenSettings {
                     d.remove::<(u32, String)>(id);
                 }
             });
+            if previous != choice {
+                self.address_changed = false;
+            }
             self.address_choice = choice;
-            self.address_changed = false;
             self.accepted = false;
         }
         if self.address_choice == AddressChoice::Manual
@@ -1133,7 +1135,13 @@ mod tests {
         };
         deliver(&mut listen, vec![usb, changed], false);
         assert_eq!(listen.private_network().unwrap().1.binding, changed);
-        assert!(!listen.accepted);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                listen.address_controls(ui, || panic!("the current snapshot is available"));
+            });
+        });
+        assert!(listen.address_choice == AddressChoice::Listed(changed));
+        assert!(!listen.accepted && listen.address_changed);
         let mut panel = RemotePanel {
             listen,
             ..Default::default()
