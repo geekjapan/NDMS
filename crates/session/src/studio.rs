@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod cv_edit;
+mod endpoints;
 pub(crate) use cv_edit::apply_cv_edit;
 pub use cv_edit::{CvEdit, CvInput, CvRouteRef, CvRouteSource};
+pub use endpoints::CvEndpoints;
 
 use crate::{
-    DeviceId, DeviceKind, ProjectSession, SessionError, TrackId,
-    edit::Candidate,
-    identity::{Identities, items},
+    DeviceId, DeviceKind, ProjectSession, SessionError, TrackId, edit::Candidate,
+    identity::Identities,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -33,6 +34,14 @@ impl CvLinkIdentity {
     pub fn target(self) -> CvParameter {
         self.target
     }
+
+    /// The parameter a cable starts from. A modulator has none.
+    pub fn source(self) -> Option<CvParameter> {
+        match self.source {
+            CvSource::Modulator { .. } => None,
+            CvSource::Parameter(parameter) => Some(parameter),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -51,8 +60,22 @@ pub struct CvParameter {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CvDevice {
-    Track { id: DeviceId },
-    Master { index: usize, kind_id: u32 },
+    Track {
+        id: DeviceId,
+    },
+    Master {
+        index: usize,
+        kind_id: u32,
+    },
+    /// A device in a rack chain. `outer` is the pad that holds a nested Drum Rack.
+    Rack {
+        rack: DeviceId,
+        outer: Option<usize>,
+        chain: usize,
+        stage: DeviceKind,
+        slot: usize,
+        kind_id: i32,
+    },
 }
 
 impl CvOwner {
@@ -68,11 +91,10 @@ impl CvOwner {
 }
 
 impl ProjectSession {
-    /// Resolve a live DSP-compatible top-level link using the current document
+    /// Resolve a live DSP-compatible link using the current document
     /// and stable track and device identifiers.
     pub fn cv_link(&self, owner: CvOwner, index: usize) -> Option<(CvLinkIdentity, ParameterInfo)> {
-        let track = owner.track_index(&self.current.ids).ok()?;
-        read_link(self.document().manifest(), &self.current.ids, track, index)
+        self.cv_endpoints().link(owner, index)
     }
 }
 
@@ -89,9 +111,11 @@ pub(crate) fn set_cv_depth(
         ));
     }
     let track = owner.track_index(&edit.ids)?;
-    let (identity, _) = read_link(&edit.manifest, &edit.ids, track, index).ok_or(
-        SessionError::InvalidEdit("CV link is missing or unsupported"),
-    )?;
+    let (identity, _) = CvEndpoints::new(&edit.document, &edit.manifest, &edit.ids)
+        .read_link(track, index)
+        .ok_or(SessionError::InvalidEdit(
+            "CV link is missing or unsupported",
+        ))?;
     if identity != expected {
         return Err(SessionError::InvalidEdit("CV link endpoints changed"));
     }
@@ -106,59 +130,6 @@ pub(crate) fn set_cv_depth(
     Ok(())
 }
 
-fn read_link(
-    manifest: &Value,
-    ids: &Identities,
-    owner: Option<usize>,
-    index: usize,
-) -> Option<(CvLinkIdentity, ParameterInfo)> {
-    let node = channel(manifest, owner)?;
-    let row = items(&node["cvLinks"]).get(index)?;
-    if !row.is_object()
-        || ["sourceChain", "sourceSlot", "targetChain", "targetSlot"]
-            .into_iter()
-            .any(|key| integer(row, key, -1) != Some(-1))
-        || !number_in_range(row, "depth", -1.0, 1.0)
-    {
-        return None;
-    }
-    let mode = integer(row, "mode", 0)?;
-    let source = match integer(row, "sourceKind", 0)? {
-        0 => {
-            let id = integer(row, "source", 0)?;
-            let modulator = items(&node["modulators"])
-                .iter()
-                .find(|modulator| modulator["id"].as_i64() == Some(id))?;
-            if id < 0 || !(0..=6).contains(&integer(modulator, "kind", 0)?) {
-                return None;
-            }
-            CvSource::Modulator { id }
-        }
-        1 => CvSource::Parameter(parameter(manifest, ids, owner, row, Port::Source)?.0),
-        _ => return None,
-    };
-    let destination = match integer(row, "targetTrack", -1)? {
-        -1 => owner,
-        -2 => None,
-        index => Some(usize::try_from(index).ok()?),
-    };
-    if !(0..=2).contains(&mode) {
-        return None;
-    }
-    let (target, info) = parameter(manifest, ids, destination, row, Port::Target)?;
-    if source == CvSource::Parameter(target) {
-        return None;
-    }
-    Some((
-        CvLinkIdentity {
-            source,
-            target,
-            mode: mode as u8,
-        },
-        info,
-    ))
-}
-
 fn channel(manifest: &Value, index: Option<usize>) -> Option<&Value> {
     match index {
         Some(index) => manifest["tracks"].get(index),
@@ -170,42 +141,6 @@ fn channel(manifest: &Value, index: Option<usize>) -> Option<&Value> {
 enum Port {
     Source,
     Target,
-}
-
-fn parameter(
-    manifest: &Value,
-    ids: &Identities,
-    track: Option<usize>,
-    row: &Value,
-    port: Port,
-) -> Option<(CvParameter, ParameterInfo)> {
-    let (kind, device_key, parameter_key) = match port {
-        Port::Source => (0, "sourceDevice", "sourceParam"),
-        Port::Target => (integer(row, "targetKind", 0)?, "device", "param"),
-    };
-    let slot = integer(row, device_key, -1)?;
-    let (kind, index) = match kind {
-        0 => (DeviceKind::Audio, usize::try_from(slot).ok()?),
-        1 if slot == -1 => (DeviceKind::Instrument, 0),
-        2 => (DeviceKind::Midi, usize::try_from(slot).ok()?),
-        _ => return None,
-    };
-    let parameter = usize::try_from(integer(row, parameter_key, -1)?).ok()?;
-    let device = match track {
-        Some(track) => CvDevice::Track {
-            id: *ids.0.get(track)?.devices(kind).get(index)?,
-        },
-        None if kind == DeviceKind::Audio => CvDevice::Master {
-            index,
-            kind_id: u32::try_from(
-                channel(manifest, None)?["devices"].get(index)?["builtinKind"].as_u64()?,
-            )
-            .ok()?,
-        },
-        None => return None,
-    };
-    let info = cv_edit::locate_device(manifest, ids, device)?.parameter(parameter, port, false)?;
-    Some((CvParameter { device, parameter }, info))
 }
 
 fn integer(value: &Value, key: &str, default: i64) -> Option<i64> {

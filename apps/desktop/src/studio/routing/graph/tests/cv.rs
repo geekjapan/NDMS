@@ -1050,3 +1050,128 @@ fn shutter_map_offers_pattern_out_only_as_a_source_and_changes_the_synth_audio()
             .any(|(_, node)| node.label() == Some("Pattern Out"))
     );
 }
+
+// ModularView.GlobalCv.cs patches the devices inside racks from the global view.
+#[test]
+fn global_cv_reaches_devices_in_racks_and_follows_them_back() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    let child = |kind| Child {
+        kind,
+        ..Default::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 60,
+        instrument: child(6),
+        effects: vec![child(2)],
+        ..Default::default()
+    });
+    let mut keys = RackState::empty(RackKind::Instrument);
+    keys.chains.push(Chain {
+        instrument: child(0),
+        midi: vec![child(4)],
+        effects: vec![child(4)],
+        ..Default::default()
+    });
+    keys.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut bus = RackState::empty(RackKind::Audio);
+    bus.chains.push(Chain {
+        effects: vec![child(19), child(3)],
+        ..Default::default()
+    });
+    let (document, keys) = ndms_project::ProjectDocument::new()
+        .with_plugin_state(&keys.encode().unwrap())
+        .unwrap();
+    let (document, bus) = document.with_plugin_state(&bus.encode().unwrap()).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"name":"Keys","modulators":[{"id":3,"kind":4}],
+        "instrument":{"kind":3,"name":"Split","state":keys}}]);
+    manifest["master"]["devices"] = json!([{"builtinKind":5,"name":"Bus","state":bus}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.click(&session, "Fit");
+
+    let choose = |graph: &mut Surface, session: &ProjectSession, parameter: &str| {
+        graph.frame(session, vec![]);
+        graph.click(session, parameter).commands
+    };
+    let mut index = 0;
+    for (device, parameter, end) in [
+        ("Velocity", "Drive", json!([2, -1, 0, -1000])),
+        ("Synth", "cutoff", json!([1, -1, 0, -1])),
+        ("Utility", "Gain", json!([null, -1, 0, 0])),
+        ("Volt", "Filter 1 Freq", json!([1, -100_001, 0, -1])),
+        ("Reverb", "Size", json!([null, -100_001, 0, 0])),
+        ("Delay", "Feedback", json!([null, 0, 0, 1])),
+    ] {
+        graph.frame(&session, vec![]);
+        graph.click(&session, "Macro 3 · CV out");
+        graph.frame(&session, vec![]);
+        graph.click(&session, &format!("{device} · CV parameter input"));
+        let commands = choose(&mut graph, &session, parameter);
+        assert_eq!(commands.len(), 1, "{device}");
+        session.apply(session.stamp(), &commands).unwrap();
+        let row = &session.document().manifest()["tracks"][0]["cvLinks"][index];
+        assert_eq!(
+            json!([
+                row["targetKind"],
+                row["device"],
+                row["targetChain"],
+                row["targetSlot"]
+            ]),
+            end,
+            "{device}"
+        );
+        index += 1;
+    }
+    ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+
+    // A saved cable is drawn on the device in the rack, and can be cut there.
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Reverb · CV in");
+    graph.frame(&session, vec![]);
+    let commands = graph.click(&session, "Remove CV").commands;
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let left = session.document().manifest()["tracks"][0]["cvLinks"].clone();
+    assert_eq!(left.as_array().unwrap().len(), 5);
+    assert!(
+        left.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["targetSlot"] != 0 || row["device"] != -100_001)
+    );
+
+    // Shutter plays its pattern into the next device of the same chain.
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Shutter · CV out");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Pattern Out");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Delay · CV in");
+    let commands = choose(&mut graph, &session, "Dry/Wet");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let row = &session.document().manifest()["master"]["cvLinks"][0];
+    assert_eq!(
+        json!([
+            row["sourceKind"],
+            row["sourceDevice"],
+            row["sourceChain"],
+            row["sourceSlot"]
+        ]),
+        json!([1, 0, 0, 0])
+    );
+    while session.can_undo() {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest(), &original);
+}

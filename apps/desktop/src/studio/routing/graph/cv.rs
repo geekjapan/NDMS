@@ -91,6 +91,8 @@ enum Pick {
 struct Picker {
     pick: Pick,
     devices: Vec<(CvDevice, Option<String>)>,
+    /// Read when the picker opens. An edit to the song closes it.
+    parameters: Option<Vec<(usize, CvParameter, &'static str)>>,
     title: String,
     query: String,
     selected: usize,
@@ -113,6 +115,7 @@ impl Editor {
         self.picker = Some(Picker {
             pick,
             devices: vec![(device, None)],
+            parameters: None,
             title: title.to_owned(),
             query: String::new(),
             selected: 0,
@@ -134,6 +137,7 @@ impl Editor {
         self.picker = Some(Picker {
             pick: Pick::Target(patch),
             devices,
+            parameters: None,
             title: strip.name.clone(),
             query: String::new(),
             selected: 0,
@@ -403,25 +407,15 @@ impl Editor {
                     picker.selected = 0;
                 }
                 let query = picker.query.trim().to_lowercase();
-                let mut parameters = Vec::new();
-                for (group, (device, _)) in picker.devices.iter().enumerate() {
-                    let append = |(parameter, info): (usize, ndms_effects::ParameterInfo)| {
-                        if query.is_empty() || info.name.to_lowercase().contains(&query) {
-                            parameters.push((
-                                group,
-                                CvParameter {
-                                    device: *device,
-                                    parameter,
-                                },
-                                info.name,
-                            ));
-                        }
-                    };
-                    match picker.pick {
-                        Pick::Source(_) => session.cv_source_parameters(*device).for_each(append),
-                        Pick::Target(_) => session.cv_parameters(*device).for_each(append),
-                    }
-                }
+                let pick = picker.pick;
+                let devices = &picker.devices;
+                let parameters: Vec<_> = picker
+                    .parameters
+                    .get_or_insert_with(|| parameters(session, devices, pick))
+                    .iter()
+                    .copied()
+                    .filter(|(.., name)| query.is_empty() || name.to_lowercase().contains(&query))
+                    .collect();
                 if parameters.is_empty() {
                     ui.label(match language {
                         Language::English => "No matching parameters",
@@ -503,6 +497,27 @@ impl Editor {
             }
         }
     }
+}
+
+fn parameters(
+    session: &ProjectSession,
+    devices: &[(CvDevice, Option<String>)],
+    pick: Pick,
+) -> Vec<(usize, CvParameter, &'static str)> {
+    let endpoints = session.cv_endpoints();
+    let mut parameters = Vec::new();
+    for (group, &(device, _)) in devices.iter().enumerate() {
+        let ports = match pick {
+            Pick::Source(_) => endpoints.sources(device),
+            Pick::Target(_) => endpoints.targets(device),
+        };
+        parameters.extend(
+            ports
+                .into_iter()
+                .map(|(parameter, info)| (group, CvParameter { device, parameter }, info.name)),
+        );
+    }
+    parameters
 }
 
 fn route(link: CvLink) -> CvRouteRef {
