@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "delay/chamber_latency.rs"]
+mod chamber_latency;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -371,6 +374,33 @@ fn chamber_shorter_ir_does_not_truncate_the_old_tail_budget() {
     }
     assert!(tail[14_000 - 1 - elapsed][0] < -0.03);
     assert!(chamber.tail_frames() < 14_000);
+}
+
+#[test]
+fn chamber_reset_during_a_shorter_ir_warmup_matches_fresh_playback() {
+    let state = user_ir();
+    for zero in [0.0, 1.0] {
+        let params = [(3, 0.0), (6, 1.0), (11, 0.0), (44, zero)];
+        let mut live = effect_with_state(20, 48_000, &params, Some(&state));
+        let observer = live.enable_observation().unwrap();
+        chamber_block(&mut live, &observer, &mut [[0.25, -0.5]; 1023]);
+        live.set_parameter(8, 0.5);
+        let mut span = 257;
+        live.prepare_offline_span(&mut span);
+        let scope = chamber_block(&mut live, &observer, &mut [[-0.5, 0.25]; 257]);
+        assert_eq!(scope[18], 2.0);
+        ALLOCATION_EVENTS.set(Some(0));
+        live.reset();
+        assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+        assert!(!live.has_pending_update());
+        let mut fresh_params = params.to_vec();
+        fresh_params.push((8, 0.5));
+        let mut fresh = effect_with_state(20, 48_000, &fresh_params, Some(&state));
+        let expected = render(&mut fresh, 8192, 2);
+        assert!(peak(&expected) > 0.0);
+        assert_eq!(render(&mut live, 8192, 2), expected);
+        assert_eq!(live.save_state().as_ref(), Some(&state));
+    }
 }
 
 #[test]
