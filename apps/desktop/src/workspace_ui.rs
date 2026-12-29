@@ -1192,9 +1192,11 @@ impl Desktop {
                 let session_recording = self.recording.session_clips(&workspace.session);
                 let audio_imports = self.browser.arrangement_audio_imports(&workspace.session);
                 let audio_track_pending = audio_imports.placeholder.is_some();
-                workspace
-                    .arrangement
-                    .prepare_hosted_automation(&workspace.session, &self.playback);
+                workspace.arrangement.prepare_hosted_automation(
+                    &workspace.session,
+                    &self.playback,
+                    &self.device_editor,
+                );
                 let input = workspace.arrangement.show(
                     ui,
                     &workspace.session,

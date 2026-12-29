@@ -9,6 +9,8 @@ const PLUGIN: PluginId = PluginId::Vst2(0x4e444d53);
 struct Panel {
     ui: Harness,
     effects: Vec<ApprovedHostedAutomation>,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    card: Option<card::Fixture>,
 }
 
 impl Panel {
@@ -16,7 +18,8 @@ impl Panel {
         let doc = ProjectDocument::new();
         let mut manifest = doc.manifest().clone();
         let effect = json!({"builtinKind":-1,"pluginId":PLUGIN,"bypassed":false});
-        manifest["tracks"] = json!([{"name":"Channel","type":0,"devices":[effect.clone()]}]);
+        manifest["tracks"] = json!([{"name":"Channel","type":1,"devices":[effect.clone()],
+            "instrument":{"kind":-1,"pluginId":PLUGIN,"bypassed":true}}]);
         manifest["master"] = json!({"devices":[effect]});
         let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
         ui.app
@@ -48,7 +51,12 @@ impl Panel {
                 .unwrap()
             })
             .collect();
-        Self { ui, effects }
+        Self {
+            ui,
+            effects,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            card: None,
+        }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
@@ -64,6 +72,12 @@ impl Panel {
             |ctx| {
                 let ws = self.ui.app.workspace.as_mut().unwrap();
                 ws.arrangement.lanes.approved.clone_from(&self.effects);
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                if let Some(card) = &self.card {
+                    ws.arrangement
+                        .lanes
+                        .prepare_card(&ws.session, card.surface());
+                }
                 egui::CentralPanel::default().show(ctx, |ui| {
                     commands = ws
                         .arrangement
@@ -115,8 +129,12 @@ impl Panel {
     }
 
     fn filter(&mut self, owner: &str, query: &str) -> FullOutput {
+        self.filter_device(owner, "Audio FX 1 · Test effect", query)
+    }
+
+    fn filter_device(&mut self, owner: &str, title: &str, query: &str) -> FullOutput {
         self.select(&format!("{owner} automation destination"));
-        let menu = self.find("Audio FX 1 · Test effect");
+        let menu = self.find(title);
         self.frame(vec![Event::PointerMoved(menu)]);
         self.frame(vec![]);
         self.select("Filter parameters");
@@ -124,6 +142,9 @@ impl Panel {
         self.frame(vec![])
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod card;
 
 fn visible(frame: &FullOutput, label: &str) -> bool {
     frame

@@ -39,12 +39,13 @@ pub(crate) struct ArrangementLanes {
     stamp: Option<Stamp>,
     clipboard: RangeClipboard,
     pub(crate) approved: Vec<ndms_mcp::ApprovedHostedAutomation>,
+    card: Option<hosted::Card>,
 }
 
 #[derive(Default)]
 struct Row {
     parameter: Option<AutomationTarget>,
-    hosted: Option<HostedFocus>,
+    hosted: Option<hosted::View>,
     edit: Lanes,
     drag: Option<Drag>,
     bend_preview: Option<AutomationPreview>,
@@ -77,6 +78,7 @@ struct Owner<'a> {
     track: Option<&'a Track>,
     node: &'a Value,
     approved: &'a [ndms_mcp::ApprovedHostedAutomation],
+    card: Option<&'a hosted::Card>,
 }
 
 impl<'a> Owner<'a> {
@@ -88,6 +90,7 @@ impl<'a> Owner<'a> {
             track,
             node,
             approved: &[],
+            card: None,
         }
     }
 
@@ -126,6 +129,12 @@ impl<'a> Owner<'a> {
             let slot = lane["deviceIndex"].as_i64().unwrap_or(-1);
             if !control_automation::named_slot(lane, slot) {
                 return None;
+            }
+            if let Some(card) = self.card_at(slot) {
+                let parameter = card
+                    .plugin
+                    .automation_parameter_number(lane["pluginParamId"].as_str()?)?;
+                return Some(Address(3, slot, i64::from(parameter)));
             }
             if slot != -1 {
                 let grant = self.grant(usize::try_from(slot).ok()?)?;
@@ -419,8 +428,32 @@ impl<'a> Owner<'a> {
                     && let Some(grant) = self.grant(index)
                 {
                     let title = format!("{} · {}", device_title(kind, index), grant.name());
-                    hosted::menu(ui, title, grant.parameters(), |ui, id, label| {
+                    let parameters = grant
+                        .parameters()
+                        .iter()
+                        .map(|(id, name)| (*id, name.as_str()));
+                    hosted::menu(ui, title, parameters, |ui, id, label| {
                         option(ui, Address(3, index as i64, i64::from(id)), label, false)
+                    });
+                    continue;
+                }
+                let slot = if kind == DeviceKind::Instrument {
+                    -1
+                } else {
+                    index as i64
+                };
+                if kind != DeviceKind::Midi
+                    && let Some(card) = self.card_at(slot)
+                {
+                    let title = format!("{} · {}", device_title(kind, index), card.title);
+                    let parameters = card
+                        .readings
+                        .iter()
+                        .map(|focus| (focus.parameter, focus.name.as_str()));
+                    ui.push_id(("card", card.device), |ui| {
+                        hosted::menu(ui, title, parameters, |ui, id, label| {
+                            option(ui, Address(3, slot, i64::from(id)), label, false)
+                        });
                     });
                     continue;
                 }
@@ -444,7 +477,7 @@ impl<'a> Owner<'a> {
 }
 
 fn matches_hosted(lane: &Value, focus: &HostedFocus, slot: i64) -> bool {
-    Address::from_lane(lane).is_some_and(|Address(target, device, _)| target == 3 && device == slot)
+    control_automation::named_slot(lane, slot)
         && lane["pluginParamId"]
             .as_str()
             .and_then(|id| focus.plugin.automation_parameter_number(id))
@@ -461,6 +494,9 @@ fn device_title(kind: DeviceKind, index: usize) -> String {
 
 impl Row {
     fn parameter(&mut self, owner: &Owner<'_>) -> Option<Address> {
+        if self.hosted.is_some() {
+            return None;
+        }
         if let Some(target) = self.parameter {
             return match target {
                 AutomationTarget::HostedEffect { .. } => owner.address(target),
@@ -492,10 +528,20 @@ impl Row {
         self.edit.automation_range = None;
         self.hosted = None;
         self.parameter = self.resolve(owner, key).map(|control| control.lane.target);
+        if let Address(3, slot, id) = key
+            && self.parameter.is_none()
+            && let Some(card) = owner.card_at(slot)
+            && let Some(focus) = card
+                .readings
+                .iter()
+                .find(|focus| i64::from(focus.parameter) == id)
+        {
+            self.hosted = Some(hosted::View::Picked(focus.clone()));
+        }
     }
 
-    fn hosted(&self, owner: &Owner<'_>) -> Option<(&HostedFocus, i64)> {
-        let focus = self.hosted.as_ref()?;
+    fn hosted<'a>(&'a self, owner: &'a Owner<'_>) -> Option<(&'a HostedFocus, i64)> {
+        let focus = self.hosted.as_ref()?.resolve(owner)?;
         let (slot, _) = owner
             .session
             .hosted_device(owner.id()?, focus.device, focus.plugin)?;
@@ -611,7 +657,7 @@ impl ArrangementLanes {
         let row = self.rows.entry(Some(focus.track)).or_default();
         row.clear_drag();
         row.edit.automation_range = None;
-        row.hosted = Some(focus);
+        row.hosted = Some(hosted::View::Follow(focus));
         true
     }
 
@@ -623,6 +669,7 @@ impl ArrangementLanes {
 
     pub(crate) fn end(&mut self) {
         self.approved.clear();
+        self.card = None;
         for row in self.rows.values_mut().filter(|row| !row.visible) {
             row.clear_drag()
         }
@@ -649,6 +696,7 @@ impl ArrangementLanes {
     ) -> Option<LaneKind> {
         let owner = Owner {
             approved: &self.approved,
+            card: self.card.as_ref(),
             ..Owner::new(session, track)
         };
         let row = self.rows.entry(owner.id()).or_default();
@@ -740,6 +788,7 @@ impl ArrangementLanes {
     ) {
         let owner = Owner {
             approved: &self.approved,
+            card: self.card.as_ref(),
             ..Owner::new(session, track)
         };
         let row = self.rows.entry(owner.id()).or_default();
