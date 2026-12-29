@@ -494,3 +494,88 @@ fn f2138_installed_pack_translates_the_restart_and_download_error_with_literal_n
     assert!(find("Erreur (Français)", &view).is_some());
     assert_eq!(app.settings.current.translation().text("File"), "Fichiers");
 }
+
+fn has_live_status(view: &egui::FullOutput, label: &str) -> bool {
+    view.platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, node)| {
+            node.value().or(node.label()) == Some(label)
+                && node.live() == Some(egui::accesskit::Live::Polite)
+        })
+}
+
+#[test]
+fn f2138_update_switch_explains_language_checks_and_never_uses_a_cancelled_setting() {
+    let mut storage = profile(false);
+    let (ctx, mut app, calls) = launch(&storage);
+    let settings = &mut app.settings;
+    settings.open_updates(&ctx, false);
+    frame(&ctx, settings, vec![]);
+    let view = frame(&ctx, settings, vec![]);
+    assert!(find("Automatic checks also look for translations and download your saved language if it is missing.", &view).is_some());
+    let toggle = "Check automatically at startup and daily";
+    let view = click(&ctx, settings, toggle, &view);
+    click(&ctx, settings, "Language", &view);
+    let view = settle(&ctx, settings);
+    click(&ctx, settings, "Cancel", &view);
+    assert!(!settings.current.automatic_update_checks);
+    assert!(calls.lock().unwrap().is_empty());
+    settings.open_updates(&ctx, true);
+    frame(&ctx, settings, vec![]);
+    settings.updates.finish_check(&ctx, &mut settings.current);
+    let view = frame(&ctx, settings, vec![]);
+    assert!(has_live_status(&view, "Update available"));
+    let view = click(&ctx, settings, toggle, &view);
+    click(&ctx, settings, "Apply", &view);
+    assert!(settings.current.automatic_update_checks);
+    assert!(calls.lock().unwrap().is_empty());
+    eframe::App::save(&mut app, &mut storage);
+    let (ctx, mut app, calls) = launch(&storage);
+    settled(&ctx, &mut app);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [INDEX.to_owned(), format!("{COMMIT}/languages/fr.json")]
+    );
+}
+
+#[test]
+fn f2138_japanese_translation_consent_preserves_the_live_release_status() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.settings.current.language = crate::settings::Language::Japanese;
+    app.settings.updates.mock_release_for_test();
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("app-menu-test-platform"), true));
+    let show = |app: &mut Desktop| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 780.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx, &mut vec![]),
+        )
+    };
+    app.settings.open_updates(&ctx, true);
+    show(&mut app);
+    show(&mut app);
+    app.settings
+        .updates
+        .finish_check(&ctx, &mut app.settings.current);
+    let view = show(&mut app);
+    assert!(
+        find(
+            "自動確認を有効にすると翻訳も確認し、保存した言語が未導入の場合はダウンロードします。",
+            &view
+        )
+        .is_some()
+    );
+    assert!(has_live_status(&view, "新しいバージョン"));
+}
