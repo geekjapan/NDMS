@@ -70,7 +70,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
             controls.number(ui, panel, 27, ("B pos ms", "ms"), span, 3);
         });
     } else {
-        if let Some(track) = controls.track {
+        if let Some(track) = panel.key_owner() {
             let label = ui.label("Key source");
             // Lens draws a whole track. The AUX and carrier menus also offer individual parts.
             if let Some(change) = sidechain::picker(

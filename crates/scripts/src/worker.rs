@@ -513,11 +513,7 @@ fn stage_edit<'js>(
                 state.rejected = Some("invalid built-in device parameter edit");
                 Exception::throw_type(&ctx, &reason)
             })?;
-        state
-            .project
-            .sidechains
-            .device_parameters(*device, raw)
-            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.project.sidechains.device_parameters(*device, raw);
         state.edits.push(edit);
         return ctx.json_parse(serialize(&result)?);
     }

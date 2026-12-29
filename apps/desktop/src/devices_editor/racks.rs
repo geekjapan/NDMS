@@ -345,7 +345,8 @@ struct ChildDetails {
     may_activate: bool,
     custom: bool,
     plugin: Option<ndms_plugins::PluginId>,
-    sidechain_kind: Option<i32>,
+    /// The device kind and whether its key can be one part of a track.
+    sidechain: Option<(i32, bool)>,
     editor_builtin: Option<i32>,
     can_copy: bool,
 }
@@ -507,8 +508,8 @@ impl RackDetails {
                         edit.show_custom(ui, index, address.slot, child.bypassed);
                         return;
                     }
-                    if let Some(kind) = child.sidechain_kind {
-                        edit.sidechain(ui, index, address.slot, kind);
+                    if let Some(key) = child.sidechain {
+                        edit.sidechain(ui, index, address.slot, key);
                     }
                     if let Some(plugin) = child.plugin {
                         let slot = (address.kind == DeviceKind::Audio).then_some(address.slot);
@@ -767,12 +768,15 @@ fn child_device(
     ChildDetails {
         name,
         bypassed: child.bypassed,
-        sidechain_kind: (stage == DeviceKind::Audio
+        sidechain: (stage == DeviceKind::Audio
             && child.plugin_id.is_empty()
-            && DeviceKind::builtin_sidechain_part(child.kind, |index| {
+            && DeviceKind::builtin_sidechain(child.kind))
+        .then(|| {
+            let parts = DeviceKind::builtin_sidechain_part(child.kind, |index| {
                 child.params.get(index).copied()
-            }))
-        .then_some(child.kind),
+            });
+            (child.kind, parts)
+        }),
         may_activate: may_activate || custom,
         custom,
         plugin,

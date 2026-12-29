@@ -81,7 +81,7 @@ fn carrier_choice(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     ui.horizontal_wrapped(|ui| {
         for (i, name) in ["Saw", "Noise", "Track"].iter().enumerate() {
             let response = ui.add_enabled(
-                i != 2 || controls.track.is_some(),
+                i != 2 || panel.key_owner().is_some(),
                 egui::Button::selectable(current == i, *name),
             );
             controls.automation(ui, panel, 8, &response, None);
@@ -94,7 +94,7 @@ fn carrier_choice(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 
 fn carrier(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     carrier_choice(ui, panel, controls);
-    if let Some(track) = controls.track {
+    if let Some(track) = panel.key_owner() {
         carrier_track(ui, panel, track);
     }
     let mode = (panel.value(8) * 2.).round() as usize;
