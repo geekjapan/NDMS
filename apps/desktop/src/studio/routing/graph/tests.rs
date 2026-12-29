@@ -580,3 +580,46 @@ fn global_track_summaries_count_the_chain_and_open_the_selected_track_without_ed
     graph.node("Bypass Gain");
     assert!(!session.can_undo());
 }
+
+#[test]
+fn missing_midi_sources_stay_visible_with_their_wires_and_cannot_start_patches() {
+    use super::{Graph, Jack, NodeId};
+    let mut session = ProjectSession::new(project(json!([
+        {"type":1,"name":"Keys"},
+        {"type":1,"name":"Lead","instrument":{"kind":0,"name":"Voice"},"midiFromTracks":[99,0]}
+    ])));
+    let mut view = Surface::new(&session);
+    view.node("Missing MIDI source · 100");
+    let count = |session: &ProjectSession| {
+        let graph = Graph::read(session, &super::super::strips(session));
+        let target = session
+            .device_id(
+                session.track_id(1).unwrap(),
+                ndms_session::DeviceKind::Instrument,
+                0,
+            )
+            .unwrap();
+        graph
+            .wires
+            .iter()
+            .filter(|wire| {
+                wire.to == (NodeId::Device(target), Jack::Midi)
+                    && graph.nodes.iter().any(|node| {
+                        node.id == wire.from.0
+                            && node.owner.is_none()
+                            && !graph.can_patch(node, Jack::Midi)
+                    })
+            })
+            .count()
+    };
+    assert_eq!(count(&session), 1);
+    view.click(&session, "Voice · MIDI in");
+    view.frame(&session, vec![]);
+    let edit = view.click(&session, "Disconnect Missing MIDI source");
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    assert_eq!(count(&session), 0);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(count(&session), 1);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(count(&session), 0);
+}

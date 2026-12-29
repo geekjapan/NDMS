@@ -837,14 +837,27 @@ mod tests {
         assert_eq!(read_count.get(), 4);
         assert!(step(start).is_none());
 
+        links.borrow_mut()[1].interface_index = 10;
+        assert!(step(Some("Refresh local addresses")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(Some("Wi-Fi · 192.168.1.10 · Not connected")).is_none());
+        assert!(step(None).is_none());
         assert!(step(Some("Wi-Fi · 192.168.1.10")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(start).is_none());
+        links.borrow_mut()[1].address = Ipv4Addr::new(192, 168, 1, 12);
+        assert!(step(Some("Refresh local addresses")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(start).is_none());
+        assert!(step(Some("Wi-Fi · 192.168.1.12")).is_none());
         assert!(step(None).is_none());
         assert!(step(Some("Automatic · USB · 192.168.42.1")).is_none());
         assert!(step(None).is_none());
         assert!(step(trust).is_none());
         links.borrow_mut().remove(0);
+        let wifi = links.borrow()[0].address;
         assert!(step(start).is_none());
-        assert_eq!(read_count.get(), 5);
+        assert_eq!(read_count.get(), 7);
         assert!(step(start).is_none());
         assert!(step(trust).is_none());
         assert!(matches!(
@@ -859,7 +872,7 @@ mod tests {
         links.borrow_mut().clear();
         assert!(step(start).is_none());
         assert!(step(None).is_none());
-        assert_eq!(read_count.get(), 8);
+        assert_eq!(read_count.get(), 10);
     }
 
     #[test]
