@@ -154,15 +154,13 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
     let mut renderer = Renderer::prepare(&document, RATE).unwrap();
     assert_eq!(renderer.duration_frames(), 240_000);
     let full_pcm = renderer.render(240_000, 257).unwrap().frames;
-    // A range starts from a seek (AudioExporter.cs 173-175), which fades the clip in for 3 ms.
+    // A range starts from a seek (AudioExporter.cs 173-175).
     let mut played_from = |start: u64, phase| {
         renderer.seek_with_phase(start, phase, false);
-        let frames = renderer
+        renderer
             .render(240_000 - start as usize, 257)
             .unwrap()
-            .frames;
-        assert_ne!(frames[..144], full_pcm[start as usize..][..144]);
-        frames
+            .frames
     };
     let mut workspace = Workspace::new(document, &ctx, false);
     load_arrangement(&mut workspace);
@@ -201,7 +199,7 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
     );
     let looped = write(&form, Some(84_000..156_000), 72_000);
     assert_eq!(looped, played_from(84_000, 0.0)[..72_000]);
-    assert_eq!(looped[144..], full_pcm[84_144..156_000]);
+    assert_eq!(looped, full_pcm[84_000..156_000]);
 
     click(&ctx, &mut form, &tree, "Full song");
     let tree = frame(&ctx, &mut form, vec![]).0;

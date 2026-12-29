@@ -8,11 +8,19 @@ pub(super) fn destination_parent<'a>(
     destination: &'a Path,
     cancel: &AtomicBool,
 ) -> Result<&'a Path, ExportError> {
+    let parent = output_parent(destination, cancel)?;
+    require_vacant(destination)?;
+    Ok(parent)
+}
+
+pub(super) fn output_parent<'a>(
+    destination: &'a Path,
+    cancel: &AtomicBool,
+) -> Result<&'a Path, ExportError> {
     check_cancel(cancel)?;
     if destination.file_name().is_none() {
         return Err(ExportError::Invalid("destination must have a file name"));
     }
-    require_vacant(destination)?;
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())

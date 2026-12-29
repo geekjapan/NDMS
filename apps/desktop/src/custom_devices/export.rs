@@ -9,6 +9,8 @@ use eframe::egui;
 use ndms_scripts::LibraryDirectory;
 use tempfile::NamedTempFile;
 
+use crate::settings::Translation;
+
 #[derive(PartialEq)]
 struct ExistingFile {
     length: u64,
@@ -68,14 +70,15 @@ impl<T> Confirmation<T> {
 
     pub(crate) fn show(pending: &mut Option<Self>, ui: &egui::Ui) -> Option<(Destination, T)> {
         let request = pending.as_ref()?;
+        let tr = Translation::shared(ui.ctx());
         let modal = egui::Modal::new(ui.id().with("replace-export")).show(ui.ctx(), |ui| {
             ui.set_max_width(420.0_f32.min(ui.ctx().content_rect().width() - 32.0));
-            ui.heading("Replace existing file?");
+            ui.heading(tr.text("Replace existing file?"));
             ui.label(request.destination.path.display().to_string());
             ui.horizontal(|ui| {
                 (
-                    ui.button("Cancel export").clicked(),
-                    ui.button("Replace").clicked(),
+                    ui.button(tr.text("Cancel export")).clicked(),
+                    ui.button(tr.text("Replace")).clicked(),
                 )
             })
             .inner
@@ -84,21 +87,35 @@ impl<T> Confirmation<T> {
         if cancel || modal.should_close() {
             *pending = None;
         } else if replace {
-            return pending
-                .take()
-                .map(|confirmed| (confirmed.destination, confirmed.item));
+            return pending.take().map(Self::accept);
         }
         None
+    }
+
+    pub(crate) fn accept(self) -> (Destination, T) {
+        (self.destination, self.item)
+    }
+}
+
+/// A file that does not exist yet.
+impl From<PathBuf> for Destination {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            replace: None,
+        }
     }
 }
 
 impl Destination {
     #[cfg(test)]
     pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            replace: None,
-        }
+        path.into().into()
+    }
+
+    /// Whether the user agreed to replace the file at this path.
+    pub(crate) fn replaces(&self) -> bool {
+        self.replace.is_some()
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -109,21 +126,42 @@ impl Destination {
         &self,
         write: impl FnOnce(&mut fs::File) -> Result<(), String>,
     ) -> Result<(), String> {
-        let parent = self.path.parent().ok_or("Choose a destination folder.")?;
+        self.publish(write, |message| message)
+    }
+
+    /// Move what `write` returned successfully to the destination in one step. Until then, and
+    /// after any error, the destination keeps its bytes. `refuse` makes an error of a message.
+    pub(crate) fn publish<T, E>(
+        &self,
+        write: impl FnOnce(&mut fs::File) -> Result<T, E>,
+        refuse: impl Fn(String) -> E,
+    ) -> Result<T, E> {
+        let access = |error| refuse(access(error));
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| refuse("Choose a destination folder.".into()))?;
         let directory = LibraryDirectory::open(parent, false).map_err(access)?;
+        self.require_unchanged().map_err(&refuse)?;
         let mut output = NamedTempFile::new_in(parent).map_err(access)?;
-        write(output.as_file_mut())?;
+        let written = write(output.as_file_mut())?;
         output.as_file().sync_all().map_err(access)?;
         directory.check_current().map_err(access)?;
-        let result = if let Some(expected) = &self.replace {
-            if ExistingFile::read(&self.path).as_ref() != Some(expected) {
-                return Err("The destination changed. Choose the export file again.".into());
-            }
+        self.require_unchanged().map_err(&refuse)?;
+        let result = if self.replaces() {
             output.persist(&self.path)
         } else {
             output.persist_noclobber(&self.path)
         };
-        result.map(|_| ()).map_err(|error| access(error.error))
+        result.map_err(|error| access(error.error))?;
+        Ok(written)
+    }
+
+    fn require_unchanged(&self) -> Result<(), String> {
+        if self.replace.is_some() && ExistingFile::read(&self.path) != self.replace {
+            return Err("The destination changed. Choose the export file again.".into());
+        }
+        Ok(())
     }
 }
 

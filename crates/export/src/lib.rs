@@ -226,28 +226,46 @@ pub fn export_mix_with_progress<R: ExportRenderer>(
     destination: &Path,
     options: &ExportOptions,
     cancel: &AtomicBool,
+    prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    progress: impl FnMut(ExportProgress),
+) -> Result<ExportReport, ExportError> {
+    let parent = publish::destination_parent(destination, cancel)?;
+    let mut stage = NamedTempFile::new_in(parent)?;
+    let file = stage.as_file_mut();
+    let report =
+        write_mix_with_progress(doc, file, destination, options, cancel, prepare, progress)?;
+    stage
+        .into_temp_path()
+        .persist_noclobber(destination)
+        .map_err(|error| publish::destination_error(destination, error.error))?;
+    Ok(report)
+}
+
+/// Write a finished mix for `destination` to `file` and leave the destination alone.
+/// The caller moves the file there, and answers for whatever the move replaces.
+pub fn write_mix_with_progress<R: ExportRenderer>(
+    doc: &ProjectDocument,
+    file: &mut File,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
     mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
     mut progress: impl FnMut(ExportProgress),
 ) -> Result<ExportReport, ExportError> {
-    let parent = publish::destination_parent(destination, cancel)?;
+    let parent = publish::output_parent(destination, cancel)?;
     progress(ExportProgress::Preparing);
     let mut render = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
-    let mut stage = NamedTempFile::new_in(parent)?;
     let gain = if options.normalize {
-        render.normalized(stage.as_file_mut(), parent, &mut progress)?
+        render.normalized(file, parent, &mut progress)?
     } else {
-        render.encode(stage.as_file_mut(), 1.0, |completed, total| {
+        render.encode(file, 1.0, |completed, total| {
             progress(ExportProgress::Rendering { completed, total });
         })?;
         1.0
     };
     progress(ExportProgress::Publishing);
-    stage.as_file().sync_all()?;
+    file.sync_all()?;
     check_cancel(cancel)?;
-    stage
-        .into_temp_path()
-        .persist_noclobber(destination)
-        .map_err(|error| publish::destination_error(destination, error.error))?;
     Ok(ExportReport {
         frames: render.len(),
         gain,

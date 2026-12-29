@@ -2355,40 +2355,59 @@ impl Desktop {
         })
     }
 
+    /// Export to a new destination. An existing file stops the export.
     fn begin_export(
         &mut self,
         draft: &ExportDraft,
         ctx: &Context,
         request: Option<&ndms_mcp::HostRequest>,
     ) -> Result<bool, String> {
-        let Some(workspace) = &self.workspace else {
-            return Ok(false);
-        };
-        if self.operation_modal_active() {
-            return Ok(false);
+        match self.choose_export(draft, request) {
+            Some(destination) => self.start_export(draft, destination.into(), ctx, request),
+            None => Ok(false),
         }
-        let options = draft.options_at(&workspace.song.tempo);
+    }
+
+    fn choose_export(
+        &self,
+        draft: &ExportDraft,
+        request: Option<&ndms_mcp::HostRequest>,
+    ) -> Option<PathBuf> {
+        let workspace = self.workspace.as_ref()?;
+        if self.operation_modal_active() {
+            return None;
+        }
         let language = self.settings.preview().ui_language();
         let parent = request
             .and_then(|r| self.mcp.host.export_parent(r))
             .or_else(|| self.parent());
-        let destination = match draft.mode {
+        match draft.mode {
             files::ExportMode::Mix => files::choose_destination(
                 language.text("Export mix"),
                 &match request.map(ndms_mcp::HostRequest::action) {
                     Some(ndms_mcp::HostAction::Export(spec)) => spec.mix_title().to_owned(),
                     _ => workspace.title(),
                 },
-                options.format.extension(),
+                draft.options.format.extension(),
                 parent,
             ),
             files::ExportMode::Stems => {
                 files::choose_stems_destination(&draft.stems_folder, parent, language)
             }
-        };
-        let Some(destination) = destination else {
+        }
+    }
+
+    fn start_export(
+        &mut self,
+        draft: &ExportDraft,
+        destination: custom_devices::export::Destination,
+        ctx: &Context,
+        request: Option<&ndms_mcp::HostRequest>,
+    ) -> Result<bool, String> {
+        let Some(workspace) = &self.workspace else {
             return Ok(false);
         };
+        let options = draft.options_at(&workspace.song.tempo);
         if request
             .is_some_and(|r| r.is_cancelled() || r.expected_stamp() != workspace.session.stamp())
         {
