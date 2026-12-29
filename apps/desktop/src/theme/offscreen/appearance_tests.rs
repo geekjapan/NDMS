@@ -620,7 +620,6 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let stock = frame(&mut app, Arrangement);
         let stock_clip = clip(&stock, stock_field).expect("selected Arrangement clip");
         let grid = Color32::from_rgb(0x3A, 0x3C, 0x41);
-        let abyss = Color32::from_rgb(0x17, 0x18, 0x1A);
         let well = if classic {
             Color32::from_rgb(0x34, 0x36, 0x3b)
         } else {
@@ -632,7 +631,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(!stock_beats.is_empty());
         assert!(!stock_subbeats.is_empty());
         assert!(!stock_accents.is_empty());
-        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
+        assert!(panel(&frame(&mut app, TopBar), well, 5)); // NotaTheme.axaml:770
 
         let templates = theme::templates();
         let mut draft = if classic {
@@ -656,8 +655,8 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
             let a = if hex.len() == 7 { 255 } else { a };
             Color32::from_rgba_unmultiplied(r, g, b, a)
         };
-        let [own_bar, own_beat, own_subbeat, own_abyss] =
-            ["GridBar", "GridBeat", "GridSubBeat", "SurfaceAbyss"].map(|name| token(&draft, name));
+        let [own_bar, own_beat, own_subbeat, own_well] =
+            ["GridBar", "GridBeat", "GridSubBeat", "Well"].map(|name| token(&draft, name));
         let default = ThemeDraft::parse(&draft.to_string()).unwrap();
         assert!(app.settings.try_mcp_theme(&ctx, &default));
         let default_frame = frame(&mut app, Arrangement);
@@ -665,7 +664,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&default_frame, own_bar, 2.0), stock_accents);
         assert_eq!(lines(&default_frame, own_beat, 1.0), stock_beats);
         assert_eq!(lines(&default_frame, own_subbeat, 1.0), stock_subbeats);
-        assert!(panel(&frame(&mut app, TopBar), own_abyss, 5));
+        assert!(panel(&frame(&mut app, TopBar), own_well, 5));
 
         let bar = Color32::from_rgb(0xff, 0x33, 0x99);
         let mut single = draft.clone();
@@ -680,7 +679,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(!lines(&amended, bar, 1.0).is_empty());
         assert_eq!(lines(&amended, own_subbeat, 1.0), stock_subbeats);
         assert_eq!(clip(&amended, stock_field), Some(stock_clip));
-        assert!(panel(&frame(&mut app, TopBar), own_abyss, 5));
+        assert!(panel(&frame(&mut app, TopBar), own_well, 5));
 
         let mut cross_look = if classic {
             templates.studio.data()
@@ -703,7 +702,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
             "scale": 1.5,
             "steps": {"card": 11, "group": 8, "cell": 12, "valueBar": 9, "switch": 6, "fine": 0}
         });
-        draft["colors"]["SurfaceAbyss"] = json!("#224466");
+        draft["colors"]["Well"] = json!("#224466");
         draft["colors"]["SurfaceCard"] = json!("#223355");
         draft["colors"]["GridBar"] = json!("#FF3399");
         draft["colors"]["GridBeat"] = json!("#32B5B4");
@@ -776,7 +775,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&restored, grid, 2.0), stock_accents);
         assert!(!panel(&restored, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
         assert!(panel(&frame(&mut app, Mixer), well, 2));
-        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
+        assert!(panel(&frame(&mut app, TopBar), well, 5));
         assert!(!panel(
             &frame(&mut app, DeviceRack),
             Color32::from_rgb(0x22, 0x33, 0x55),

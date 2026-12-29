@@ -351,6 +351,7 @@ fn appearance_style(
     visuals.selection.bg_fill = shade(AMBER_WELL);
     visuals.selection.stroke = Stroke::new(1.0, builtin::color(AMBER).unwrap_or(AMBER));
     visuals.text_cursor.stroke = visuals.selection.stroke;
+    visuals.hyperlink_color = shade(AMBER); // MarkdownView.cs:345
     let widgets = &mut visuals.widgets;
     for (widget, fill, outline, ink) in [
         (&mut widgets.noninteractive, PANEL, LINE, MUTED),

@@ -3575,7 +3575,7 @@ impl Page {
 }
 
 pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
-    use theme::{RadiusStep, color, radius, role_color};
+    use theme::{RadiusStep, color, radius, role, role_color};
 
     let track = egui::Id::new("settings-switch-track");
     let mut row = egui::AtomLayout::new((egui::Atom::custom(track, [28.0, 16.0]), label))
@@ -3605,10 +3605,10 @@ pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> 
     let track_fill = match (*on, ui.is_enabled()) {
         (true, true) => role_color("TextSecondary", color(theme::MUTED)),
         (true, false) => role_color("TextDisabled", color(theme::SUBTLE)),
-        (false, _) => role_color("WellTrack", palette.extreme_bg_color),
+        (false, _) => role("WellTrack"),
     };
     let knob_fill = if *on {
-        role_color("SurfaceDeep", palette.panel_fill)
+        role("SurfaceDeep") // SwitchTrack.cs:23,25
     } else {
         color(theme::SUBTLE)
     };

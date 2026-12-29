@@ -2971,9 +2971,11 @@ impl Desktop {
                         if ui
                             .add_sized(
                                 [device_width, 20.0],
-                                Button::new(RichText::new(&end).size(11.0).color(color(MUTED)))
-                                    .frame(false)
-                                    .truncate(),
+                                Button::new(
+                                    RichText::new(&end).size(11.0).color(role("TextSecondary")),
+                                )
+                                .frame(false)
+                                .truncate(),
                             )
                             .on_hover_text(tr("View audio output and MIDI ports"))
                             .clicked()
@@ -2989,56 +2991,57 @@ impl Desktop {
                                 .hosted_plan(&ws.session)
                                 .is_ok_and(|plan| plan.is_active())
                     });
-                    let (status, color) = if let Some(n) = &self.notice
+                    let failed = self.notice.as_ref().is_some_and(|n| n.error)
+                        || self.playback.status_error().is_some();
+                    // MainWindow.axaml:460, NotaTheme.axaml:1248,1252
+                    let mut ink = "TextSecondary";
+                    let status: String = if let Some(n) = &self.notice
                         && n.error
                     {
-                        (n.message.clone(), DANGER)
+                        n.message.clone()
                     } else if let Some(error) = self.playback.status_error() {
-                        (error.to_owned(), DANGER)
+                        error.to_owned()
                     } else if unsupported {
-                        (tr("Playback unavailable for this project").into(), WARNING)
+                        tr("Playback unavailable for this project").into()
                     } else if self.playback.preparing {
-                        (tr("Preparing the audio graph…").into(), MUTED)
+                        tr("Preparing the audio graph…").into()
                     } else if let Some(message) = dropout {
-                        (message, WARNING)
+                        ink = "DangerBright";
+                        message
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {
                             self.playback.hosted_graph_ready(&workspace.session)
                         })
                     {
-                        (tr("Playing with approved plug-ins").into(), GREEN)
+                        tr("Playing with approved plug-ins").into()
                     } else if let Some(n) = &self.notice {
-                        (n.message.clone(), INK)
+                        n.message.clone()
                     } else if let Some(playing) = self.playback.keyboard_status() {
-                        (playing, INK)
+                        playing
                     } else if let Some(ws) = &self.workspace
                         && !self.show_welcome
                     {
                         match &ws.assets.validation {
-                            None => (tr("Checking project media…").into(), MUTED),
-                            Some(Err(_)) => {
-                                (tr("Playback unavailable for this project").into(), WARNING)
-                            }
+                            None => tr("Checking project media…").into(),
+                            Some(Err(_)) => tr("Playback unavailable for this project").into(),
                             Some(Ok(_)) if self.playback.preparing => {
-                                (tr("Updating playback…").into(), MUTED)
+                                tr("Updating playback…").into()
                             }
-                            Some(Ok(_)) if self.dirty() => (tr("Unsaved changes").into(), AMBER),
-                            Some(Ok(_)) if self.playback.playing => (tr("Playing").into(), GREEN),
-                            Some(Ok(_)) => (tr("Ready").into(), MUTED),
+                            Some(Ok(_)) if self.dirty() => tr("Unsaved changes").into(),
+                            Some(Ok(_)) if self.playback.playing => tr("Playing").into(),
+                            Some(Ok(_)) => tr("Ready").into(),
                         }
                     } else {
-                        (tr("No project open").into(), MUTED)
+                        tr("No project open").into()
                     };
                     let width = ui.available_width();
                     if width > 0.0 {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            if color != DANGER && self.show_audio_import_progress(ui, width) {
+                            if !failed && self.show_audio_import_progress(ui, width) {
                                 return;
                             }
                             let text = egui::Label::new(
-                                RichText::new(&status)
-                                    .size(11.0)
-                                    .color(crate::theme::color(color)),
+                                RichText::new(&status).size(11.0).color(role(ink)),
                             )
                             .truncate();
                             ui.add_sized([width, 20.0], text).on_hover_text(&status);
@@ -4591,7 +4594,7 @@ fn allow_transport(ui: &mut Ui, allowed: &mut bool) -> bool {
 
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(role("SurfaceAbyss"))
+        .fill(role("Well")) // NotaTheme.axaml:770
         .stroke(Stroke::new(1.0, role("BorderDefault")))
         .corner_radius(radius(RadiusStep::Group, 5))
         .inner_margin(egui::Margin::symmetric(10, 4))
