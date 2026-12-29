@@ -193,6 +193,11 @@ fn response_layer(
         .collect();
     p.add(Shape::line(curve, stroke));
     if mix > 0.0 {
+        // FlangerViews.cs:152, PhaserViews.cs:193
+        let ink = match response {
+            Response::Comb => role("BorderStrong"),
+            Response::AllPass { .. } => color,
+        };
         for hz in response.notch_frequencies(tap, feedback < 0.0) {
             if (20.0..20_000.0).contains(&hz) {
                 let bottom = if matches!(response, Response::Comb) {
@@ -200,11 +205,7 @@ fn response_layer(
                 } else {
                     rect.top() + 6.0
                 };
-                p.vline(
-                    x(hz),
-                    rect.top()..=bottom,
-                    Stroke::new(1.0, color.gamma_multiply(0.55)),
-                );
+                p.vline(x(hz), rect.top()..=bottom, Stroke::new(1.0, ink));
             }
         }
     }
