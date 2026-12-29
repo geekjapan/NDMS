@@ -78,6 +78,14 @@ impl MenuKey {
 }
 
 impl Desktop {
+    /// Whether the system's own menu bar holds the menus.
+    pub(super) fn in_system_menu_bar(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.mac_menu.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     pub(super) fn collapsed_app_menu(&self, ctx: &Context) -> bool {
         enabled(ctx) && !self.settings.current.show_menu_bar
     }

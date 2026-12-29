@@ -42,6 +42,8 @@ mod project_key;
 #[cfg(test)]
 mod quit_dialog_tests;
 mod recent_projects;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod system_menu;
 pub(crate) use recent_projects::RecentProjects;
 mod right_dock;
 pub(crate) use right_dock::review_custom_source;
@@ -758,7 +760,9 @@ impl Desktop {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
-                    if !self.collapsed_app_menu(ctx) {
+                    if self.in_system_menu_bar() {
+                        // Nota draws no menus in the window there (MainWindow.MenuKeys.cs:47).
+                    } else if !self.collapsed_app_menu(ctx) {
                         self.app_menus(ui, actions, false, None);
                     } else if self.show_welcome || self.workspace.is_none() {
                         self.menu_key(ui, actions);

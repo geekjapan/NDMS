@@ -131,7 +131,7 @@ impl RecentProjects {
 
     /// Call while the list is on screen. Folders are read on a worker, and until it answers the
     /// list shows what the last check found.
-    pub(super) fn poll(&mut self, ctx: &Context) {
+    pub(crate) fn poll(&mut self, ctx: &Context) {
         self.due |= ctx.input(|input| input.events.contains(&Event::WindowFocused(true)));
         if let Some(check) = &self.check {
             match check.try_recv() {

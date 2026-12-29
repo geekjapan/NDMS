@@ -19,6 +19,8 @@ mod file_reveal;
 mod files;
 mod freeze;
 #[cfg(target_os = "macos")]
+mod mac_menu;
+#[cfg(target_os = "macos")]
 mod mac_quit;
 mod mcp_host;
 mod mcp_scripts;
@@ -706,6 +708,8 @@ struct Desktop {
     restart: Rc<RefCell<Option<AfterExit>>>,
     #[cfg(target_os = "macos")]
     mac_quit: Option<mac_quit::QuitMenu>,
+    #[cfg(target_os = "macos")]
+    mac_menu: Option<mac_menu::MenuBar>,
     maximized_before_fullscreen: Option<bool>,
     ime_active: bool,
     ime_input: bool,
@@ -760,6 +764,7 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
+            mac_menu: mac_menu::MenuBar::install(ctx),
             ..app
         };
         Ok(app)
@@ -944,6 +949,8 @@ impl Desktop {
             restart: Default::default(),
             #[cfg(target_os = "macos")]
             mac_quit: None,
+            #[cfg(target_os = "macos")]
+            mac_menu: None,
             maximized_before_fullscreen: None,
             ime_active: false,
             ime_input: false,
@@ -6415,6 +6422,8 @@ impl WindowApp for Desktop {
         {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
+        #[cfg(target_os = "macos")]
+        self.update_menu_bar(ctx);
         if let Some(storage) = storage {
             let changed_preferences = self.settings.take_language_change()
                 || self.settings.current.appearance.scale != interface_scale
