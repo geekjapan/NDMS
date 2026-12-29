@@ -584,3 +584,66 @@ fn tool_history_keeps_details_open_across_completion_and_reopens_inert() {
     assert!(view.node("Result").is_none());
     assert!(!session.can_undo());
 }
+
+#[test]
+fn tool_transcript_fades_in_rotates_and_stops_after_completion() {
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut history = History::default();
+    let mut turn = Turn::tool(
+        "Find EQ".into(),
+        "search_skills".into(),
+        json!({"query":"eq"}),
+        true,
+    );
+    let draw = |history: &History, running: Option<&Turn>, time| {
+        ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| history.show_transcript(ui, running));
+            },
+        )
+    };
+    let title = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Search skills" => {
+                    Some((t.pos.y, t.fallback_color.a()))
+                }
+                _ => None,
+            })
+            .expect("tool title")
+    };
+    let spinner = |frame: &egui::FullOutput| {
+        frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) if !path.closed && path.points.len() > 2 => {
+                Some(path.points.clone())
+            }
+            _ => None,
+        })
+    };
+    draw(&history, Some(&turn), 1.0);
+    let entering = title(&draw(&history, Some(&turn), 1.04));
+    let shown = draw(&history, Some(&turn), 1.25);
+    let visible = title(&shown);
+    assert!(
+        entering.0 > visible.0 && entering.1 < visible.1,
+        "{entering:?} {visible:?}"
+    );
+    let arc = spinner(&shown).expect("running step draws a spinner");
+    let later = draw(&history, Some(&turn), 1.40);
+    assert_ne!(arc, spinner(&later).unwrap());
+    turn.finish_tool(Ok(json!({})), 400);
+    history.record(turn).unwrap();
+    let done = draw(&history, None, 1.45);
+    assert!(spinner(&done).is_none());
+    let settled = draw(&history, None, 1.8);
+    assert!(settled.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.text() == "400 ms"
+    )));
+}
