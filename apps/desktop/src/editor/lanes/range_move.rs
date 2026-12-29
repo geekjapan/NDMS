@@ -49,7 +49,7 @@ enum GestureKind {
 
 struct RangeMove {
     line: RangeShift,
-    press_y: f32,
+    press: Pos2,
     last_y: f32,
     travel: f64,
     dragged: bool,
@@ -60,7 +60,12 @@ pub(super) enum Interaction {
     Inactive,
     Handled,
     Selecting([f64; 2]),
-    Preview { points: Vec<Point>, label: String },
+    /// The range was clicked and is gone.
+    Clicked(Pos2),
+    Preview {
+        points: Vec<Point>,
+        label: String,
+    },
 }
 
 impl Lanes {
@@ -144,7 +149,7 @@ impl Lanes {
                 self.automation_range.map(|range| {
                     GestureKind::Move(Box::new(RangeMove {
                         line: RangeShift::new(points, range, lane),
-                        press_y: press.y,
+                        press,
                         last_y: press.y,
                         travel: 0.0,
                         dragged: false,
@@ -178,7 +183,7 @@ impl Lanes {
             }
             GestureKind::Cancelled => Interaction::Handled,
             GestureKind::Move(drag) => {
-                if drag.dragged || (pointer.y - drag.press_y).abs() >= DRAG_DISTANCE {
+                if drag.dragged || (pointer.y - drag.press.y).abs() >= DRAG_DISTANCE {
                     drag.dragged = true;
                     let scale = if modifiers.shift { FINE } else { 1.0 };
                     drag.travel += f64::from(drag.last_y - pointer.y) * scale;
@@ -192,8 +197,10 @@ impl Lanes {
                     drag.preview = None;
                     if released && !drag.dragged {
                         self.automation_range = None;
+                        Interaction::Clicked(drag.press)
+                    } else {
+                        Interaction::Handled
                     }
-                    Interaction::Handled
                 } else {
                     let shifted = drag.line.shifted(shift);
                     if released {

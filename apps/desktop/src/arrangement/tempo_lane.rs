@@ -368,6 +368,7 @@ impl Arrangement {
                 self.playhead,
                 &mut output.commands,
             );
+            self.seek_from_lane(output);
         }
         if let Some(error) = &mapping.error {
             ui.scope_builder(egui::UiBuilder::new().max_rect(canvas.shrink(8.0)), |ui| {

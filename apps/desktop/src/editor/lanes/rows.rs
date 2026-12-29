@@ -44,6 +44,7 @@ pub(crate) struct ArrangementLanes {
     clipboard: RangeClipboard,
     pub(crate) approved: Vec<crate::playback::HostedAutomation>,
     card: Option<hosted::Card>,
+    seek: Option<f64>,
 }
 
 enum Destination {
@@ -1017,6 +1018,11 @@ impl ArrangementLanes {
         }
     }
 
+    /// Where a press that took hold of nothing puts a stopped playhead.
+    pub(crate) fn take_seek(&mut self) -> Option<f64> {
+        self.seek.take()
+    }
+
     pub(crate) fn preview(&self, stamp: Stamp) -> Option<&AutomationPreview> {
         if self.stamp != Some(stamp) {
             return None;
@@ -1343,7 +1349,7 @@ impl ArrangementLanes {
             }),
             _ => Some(control.lane.current),
         };
-        row.graph(
+        self.seek = row.graph(
             ui,
             response,
             session.stamp(),
@@ -1420,7 +1426,7 @@ impl Row {
         current: Option<f64>,
         overridden: bool,
         out: &mut Vec<Command>,
-    ) {
+    ) -> Option<f64> {
         self.drag_preview = None;
         let area = response.rect;
         let segment::Plot {
@@ -1432,7 +1438,7 @@ impl Row {
             lane.current = value;
         }
         if !rect.is_positive() {
-            return;
+            return None;
         }
         let [lo, hi] = lane.range;
         let pos = |p: Point| plot.pos(p);
@@ -1488,6 +1494,10 @@ impl Row {
             hot,
             out,
         );
+        let mut seek = match gesture {
+            Interaction::Clicked(at) => Some(at),
+            _ => None,
+        };
         let selection = match gesture {
             Interaction::Selecting(span) => Some(span),
             _ => self.edit.automation_range,
@@ -1577,6 +1587,9 @@ impl Row {
                         })
                     })
                 };
+                if drag.is_none() && !double {
+                    seek = Some(press);
+                }
                 self.drag = drag.map(|drag| (drag, ui.ctx().cumulative_frame_nr()));
             } else if response.clicked() && !alt && !matches!(self.drag, Some((Drag::New(_), _))) {
                 self.drag = None;
@@ -1720,6 +1733,7 @@ impl Row {
                 color(INK),
             );
         }
+        seek.map(|p| scale.beat(p.x).max(0.))
     }
 }
 

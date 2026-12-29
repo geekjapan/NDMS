@@ -353,6 +353,15 @@ impl Arrangement {
             self.playhead,
             &mut output.commands,
         );
+        self.seek_from_lane(output);
+    }
+
+    pub(super) fn seek_from_lane(&mut self, output: &mut ArrangementInput) {
+        if let Some(beat) = self.lanes.take_seek()
+            && !self.was_playing
+        {
+            output.seek = Some(beat);
+        }
     }
 }
 
