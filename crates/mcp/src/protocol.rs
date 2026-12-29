@@ -721,9 +721,10 @@ fn transport_command(name: &str, args: &Value) -> Result<TransportCommand, Strin
         "stop" => Ok(TransportCommand::Stop),
         "seek" => args["beat"]
             .as_f64()
-            .filter(|beat| (0.0..=1e8).contains(beat))
+            .map(|beat| beat.max(0.0))
+            .filter(|beat| *beat <= 1e8)
             .map(|beat| TransportCommand::Seek { beat })
-            .ok_or_else(|| "Beat must be between 0 and 100000000".into()),
+            .ok_or_else(|| "Beat must be at most 100000000".into()),
         _ => Err("Unknown transport command".into()),
     }
 }
@@ -1052,7 +1053,8 @@ mod tests {
 
         for denied in [
             call("stop", json!({}), stale),
-            call("seek", json!({"beat":-1}), before),
+            // Only the NDMS upper limit refuses a seek. TransportTools.cs:46 clamps a negative beat.
+            call("seek", json!({"beat":1e9}), before),
             call("undo", json!({}), before),
         ] {
             assert_eq!(denied["result"]["isError"], true, "{denied}");

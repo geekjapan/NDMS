@@ -1530,7 +1530,7 @@ pub(crate) fn edit(
 fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     if name == "set_tempo" {
         return Ok(Command::SetTempo {
-            bpm: number(&args["bpm"], f64::NAN),
+            bpm: number(&args["bpm"], f64::NAN).clamp(20.0, 300.0),
         });
     }
     let track = track_id(args)?;
