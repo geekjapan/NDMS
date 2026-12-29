@@ -267,6 +267,99 @@ fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
 }
 
 #[test]
+fn return_solo_follows_the_saved_main_output_through_export_undo_and_redo() {
+    use crate::{ExportDraft, files};
+    use ndms_media::Audio;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    let render = |doc: &ProjectDocument| {
+        ndms_engine::Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(1024, 53)
+            .unwrap()
+            .frames
+    };
+    for explicit_master in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Pulse.nota");
+        fs::create_dir(&bundle).unwrap();
+        let mut pulse = Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.0; 2]; 1024],
+        };
+        pulse.frames[257] = [0.25, 0.0];
+        pulse.write_wav(&bundle.join("pulse.wav")).unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([
+            {"id":11,"type":0,"name":"Input","pan":-1,"sends":[0.5],
+             "audioClips":[{"sample":"pulse.wav","lengthFrames":1024}]},
+            {"id":12,"type":2,"name":"Room","returnIndex":0,"pan":-1,"mute":true}
+        ]);
+        if explicit_master {
+            manifest["tracks"][0]["mainOutput"] = json!(-2);
+        }
+        let original = manifest.to_string();
+        fs::write(bundle.join("project.json"), &original).unwrap();
+        let mut dock = Dock::new(ProjectDocument::open(&bundle).unwrap(), vec2(1400.0, 850.0));
+        let before = render(dock.session().document());
+        assert_eq!(before[257], [0.25, 0.0]);
+        let frame = dock.frame(vec![]);
+        dock.frame(vec![click(&frame, "Solo Room")]);
+        let stamp = dock.session().stamp();
+        let edited = dock.session().document().manifest().clone();
+        assert_eq!(edited["tracks"][1]["muteBeforeSolo"], true);
+        let playback = render(dock.session().document());
+        assert_eq!(
+            playback[257],
+            [if explicit_master { 0.375 } else { 0.0 }, 0.0]
+        );
+        for (mode, name) in [
+            (files::ExportMode::Mix, "mix.wav"),
+            (files::ExportMode::Stems, "stems"),
+        ] {
+            let draft = ExportDraft {
+                mode,
+                options: Default::default(),
+                beats: None,
+                stems_folder: String::new(),
+            };
+            let target = dir.path().join(name);
+            files::TEST_DESTINATION.set(Some(target.clone()));
+            assert!(dock.app.begin_export(&draft, &dock.ctx, None).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while dock.app.export.is_some() {
+                assert!(Instant::now() < deadline);
+                dock.app.tick_export(&dock.ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let file = match mode {
+                files::ExportMode::Mix => target,
+                files::ExportMode::Stems => target.join("01 Audio 11.wav"),
+            };
+            assert_eq!(Audio::read(&file).unwrap().frames, playback);
+        }
+        assert_eq!(dock.session().stamp(), stamp);
+        assert_eq!(dock.session().document().manifest(), &edited);
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        assert_eq!(render(dock.session().document()), before);
+        dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+        assert_eq!(dock.session().document().manifest(), &edited);
+        let copy = dir.path().join("Solo.nota");
+        files::save_copy(dock.session().document(), &copy, false).unwrap();
+        let reopened = ProjectDocument::open(&copy).unwrap();
+        assert_eq!(render(&reopened), playback);
+        assert_eq!(reopened.manifest()["tracks"][1]["muteBeforeSolo"], true);
+        assert_eq!(
+            fs::read_to_string(bundle.join("project.json")).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
 fn configured_cue_pair_is_shown_without_a_cued_track() {
     let session = ProjectSession::new(ProjectDocument::new());
     let song = Song::read(&session, &crate::song::Assets::empty(false));

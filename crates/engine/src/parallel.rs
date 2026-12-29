@@ -507,7 +507,7 @@ mod tests {
                 0,
                 TrackSource::Frozen {
                     audio: audio.into(),
-                    latency: 0,
+                    latency: Some(0),
                 },
             )],
             cancellation.clone(),

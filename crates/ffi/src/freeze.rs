@@ -22,7 +22,7 @@ use crate::{NotaEngine, NotaResult, access, state::Engine};
 
 pub use paste::nota_track_paste_audio_frames;
 
-type PlaybackSource = (usize, Arc<Audio<f64>>, usize);
+type PlaybackSource = ndms_engine::FrozenPlaybackSource;
 
 #[derive(Default)]
 pub(crate) struct FreezeState {
@@ -186,11 +186,7 @@ impl FreezeState {
             .iter()
             .filter_map(|(&id, frozen)| {
                 let index = track_index(id)?;
-                Some(
-                    frozen
-                        .for_playback(&tempo, rate)
-                        .map(|audio| (index, audio, frozen.routing_latency(rate))),
-                )
+                Some(frozen.playback_source(index, &tempo, rate))
             })
             .collect()
     }
@@ -419,6 +415,74 @@ pub unsafe extern "C" fn nota_track_freeze_set_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn return_solo_distinguishes_legacy_frozen_pcm_from_a_printed_zero_delay() {
+        use crate::{
+            nota_engine_add_audio_track, nota_engine_create, nota_engine_destroy,
+            nota_engine_render_offline, nota_engine_set_offline_render, nota_track_set_pan,
+            nota_track_set_solo, nota_transport_play, nota_transport_set_bpm,
+            tracks::{nota_engine_add_return_track, nota_track_set_send},
+        };
+
+        let render = |latency: Option<usize>, solo: bool| {
+            let engine = nota_engine_create();
+            let source = nota_engine_add_audio_track(engine);
+            let delayed = nota_engine_add_audio_track(engine);
+            let bus = nota_engine_add_return_track(engine);
+            let rate = 48_000.0;
+            assert_eq!(nota_transport_set_bpm(engine, 120.0), NotaResult::Ok);
+            assert_eq!(
+                nota_engine_set_offline_render(engine, 1, rate),
+                NotaResult::Ok
+            );
+            assert_eq!(nota_track_set_pan(engine, source, -1.0), NotaResult::Ok);
+            assert_eq!(nota_track_set_pan(engine, bus, -1.0), NotaResult::Ok);
+            assert_eq!(nota_track_set_send(engine, source, 0, 0.5), NotaResult::Ok);
+            assert_eq!(
+                nota_track_set_solo(engine, bus, solo.into()),
+                NotaResult::Ok
+            );
+            for (track, delay) in [(source, latency), (delayed, Some(16))] {
+                let mut frames = vec![[0.0; 2]; 512];
+                if track == source {
+                    frames[257] = [0.125, 0.0];
+                }
+                let bytes = Frozen {
+                    audio: Arc::new(Audio {
+                        sample_rate: rate,
+                        frames,
+                    }),
+                    samples_per_beat: rate / 2.0,
+                    mapping: None,
+                    routing: delay.map(|d| Routing::new(d, rate)),
+                }
+                .encoded()
+                .unwrap();
+                unsafe {
+                    nota_track_freeze_set_state(engine, track, bytes.as_ptr(), bytes.len() as i32)
+                };
+                assert_eq!(nota_track_is_frozen(engine, track), 1);
+            }
+            assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+            let mut pcm = [[0.0_f32; 2]; 512];
+            assert_eq!(
+                unsafe { nota_engine_render_offline(engine, pcm.as_mut_ptr().cast(), 512) },
+                NotaResult::Ok
+            );
+            nota_engine_destroy(engine);
+            pcm
+        };
+        let mut expected = [[0.0; 2]; 512];
+        expected[273] = [0.1875, 0.0];
+        let unmuted = render(None, false);
+        assert_eq!(unmuted.iter().map(|frame| frame[0]).sum::<f32>(), 0.1875);
+        assert!(render(Some(0), false) == expected);
+        assert!(render(Some(0), true) == expected);
+        let legacy = render(None, true);
+        assert_eq!(legacy[273], [0.0; 2]);
+        assert!(legacy.iter().all(|frame| *frame == [0.0; 2]));
+    }
 
     #[test]
     fn fractional_offline_freeze_captures_and_reloads_stereo() {
