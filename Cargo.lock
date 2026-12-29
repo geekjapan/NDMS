@@ -3415,6 +3415,7 @@ dependencies = [
  "ndms-effects",
  "ndms-engine",
  "ndms-export",
+ "ndms-import",
  "ndms-instruments",
  "ndms-media",
  "ndms-midi-effects",

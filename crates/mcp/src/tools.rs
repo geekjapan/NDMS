@@ -546,7 +546,7 @@ static TOOLS: &[Tool] = &[
         "Stop playback. During a take the owner must approve, then the recording is finished and added to the project before this returns."
     ),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
-    tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved mono, stereo or four-channel true-stereo audio reference as the Chamber impulse response.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
+    tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved audio reference as the Chamber impulse response. Four or more channels load the first four as true stereo, and three channels load the first two.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
     tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
     tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
     tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
