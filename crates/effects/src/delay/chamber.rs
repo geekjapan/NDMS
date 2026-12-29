@@ -6,6 +6,7 @@ mod algo;
 mod ir;
 pub use ir::encode_user as encode_chamber_ir;
 mod kernel;
+mod rebuild;
 
 use std::sync::Arc;
 
@@ -132,12 +133,41 @@ pub(super) fn prepare(
 ) -> Result<Box<dyn Processor>, EffectError> {
     let params = normalized(state, DEFAULTS)?;
     let rate = spec.sample_rate;
-    let user_ir = ir::decode(state.bytes)?;
+    let user_ir = ir::decode(state.bytes)?.map(Arc::new);
+    let convolution = rebuild::Convolution::new(&params, rate, user_ir)?;
+    Ok(Box::new(Chamber {
+        params,
+        preview_generation: 1,
+        meter: None,
+        binary_state: state
+            .bytes
+            .filter(|bytes| !bytes.is_empty())
+            .unwrap_or(EMPTY_STATE)
+            .to_vec(),
+        rate,
+        spb: rate * 0.5,
+        convolution,
+        algo: algo::Algo::new(rate),
+        predelay: std::array::from_fn(|_| Predelay::new(rate)),
+        eq: std::array::from_fn(|_| Biquad::default()),
+        eq_params: None,
+        mix: Mix::default(),
+        algorithm_remaining: 0,
+        algorithm_quiet: 0,
+        sleep: Sleep::default(),
+    }))
+}
+
+fn build(
+    params: &[f32; 46],
+    rate: f64,
+    user_ir: Option<Arc<ir::Source>>,
+) -> Result<Box<rebuild::Prepared>, EffectError> {
     let choice = (params[6] * 16.0).round() as usize;
     let show = if choice < 16 {
         Some(ir::builtin(choice))
     } else {
-        user_ir.as_ref()
+        user_ir.as_deref()
     };
     let absent = ir::Source::silent(rate);
     let impulse = show.unwrap_or(&absent);
@@ -260,31 +290,14 @@ pub(super) fn prepare(
         Some(channel_envelope(&[&response[0], &response[right]]))
     };
     let kernel = kernel::Kernel::new(&response, paths, mono, params[44] >= 0.5, big);
-    Ok(Box::new(Chamber {
-        params,
-        shown: Arc::new(ChamberWaves {
+    Ok(Box::new(rebuild::Prepared {
+        kernel,
+        key: rebuild::signature(params),
+        waves: Arc::new(ChamberWaves {
             choice,
             user_ir,
             result_wave,
         }),
-        preview_generation: 1,
-        meter: None,
-        binary_state: state
-            .bytes
-            .filter(|bytes| !bytes.is_empty())
-            .unwrap_or(EMPTY_STATE)
-            .to_vec(),
-        rate,
-        spb: rate * 0.5,
-        kernel,
-        algo: algo::Algo::new(rate),
-        predelay: std::array::from_fn(|_| Predelay::new(rate)),
-        eq: std::array::from_fn(|_| Biquad::default()),
-        eq_params: None,
-        mix: Mix::default(),
-        algorithm_remaining: 0,
-        algorithm_quiet: 0,
-        sleep: Sleep::default(),
     }))
 }
 
@@ -493,12 +506,11 @@ impl Default for Mix {
 struct Chamber {
     params: [f32; 46],
     binary_state: Vec<u8>,
-    shown: Arc<ChamberWaves>,
     preview_generation: u32,
     meter: Option<[f32; 4]>,
     rate: f64,
     spb: f64,
-    kernel: kernel::Kernel,
+    convolution: rebuild::Convolution,
     algo: algo::Algo,
     predelay: [Predelay; 2],
     eq: [Biquad; 4],
@@ -542,7 +554,7 @@ fn equalize(filters: &mut [Biquad; 4], mut sample: Frame) -> Frame {
 
 struct ChamberWaves {
     choice: usize,
-    user_ir: Option<ir::Source>,
+    user_ir: Option<Arc<ir::Source>>,
     result_wave: Option<[f32; 512]>,
 }
 
@@ -551,7 +563,7 @@ impl ChamberWaves {
         if self.choice < 16 {
             Some(ir::builtin(self.choice))
         } else {
-            self.user_ir.as_ref()
+            self.user_ir.as_deref()
         }
     }
 
@@ -623,11 +635,6 @@ impl Processor for Chamber {
         index(&NAMES, key)
     }
 
-    fn supports_parameter(&self, index: u32) -> bool {
-        // Replacing the convolution kernel belongs to graph preparation.
-        index < self.parameter_count() && !matches!(index, 6..=10 | 13 | 14 | 42 | 44)
-    }
-
     fn set_parameter(&mut self, index: u32, value: f32) {
         if self.supports_parameter(index) && value.is_finite() {
             let value = value.clamp(0.0, 1.0);
@@ -636,6 +643,9 @@ impl Processor for Chamber {
                 self.preview_generation = (self.preview_generation + 1) % 1_000_000;
             }
             self.params[index as usize] = value;
+            if matches!(index, 6..=10 | 13 | 14 | 42 | 44) {
+                self.convolution.request(&self.params);
+            }
             self.sleep = Sleep::default();
         }
     }
@@ -649,14 +659,11 @@ impl Processor for Chamber {
     }
 
     fn observed_layers(&self) -> Option<crate::LayerWaves> {
-        let shown = Arc::clone(&self.shown);
-        Some(crate::LayerWaves::from_static(move |layer, output| {
-            if layer == 3 {
-                0
-            } else {
-                shown.read(layer, output)
-            }
-        }))
+        Some(self.convolution.layers())
+    }
+
+    fn needs_stopped_idle_render(&self) -> bool {
+        self.convolution.pending() || self.convolution.count() > 1
     }
 
     fn scope_cpu_index(&self) -> Option<usize> {
@@ -665,14 +672,19 @@ impl Processor for Chamber {
 
     fn observed_scope(&self, output: &mut [f32]) {
         let [wet, left, right, input] = self.meter.unwrap_or([0.0; 4]);
-        let (seconds, rate, channels) = self.shown.source().map_or((0.0, 0.0, 0.0), |source| {
-            (
-                source.channels[0].len() as f64 / source.rate,
-                source.rate,
-                source.channels.len() as f64,
-            )
-        });
-        let kernel_seconds = self.kernel.length as f64 / self.rate;
+        let (seconds, rate, channels) =
+            self.convolution
+                .current
+                .waves
+                .source()
+                .map_or((0.0, 0.0, 0.0), |source| {
+                    (
+                        source.channels[0].len() as f64 / source.rate,
+                        source.rate,
+                        source.channels.len() as f64,
+                    )
+                });
+        let kernel_seconds = self.convolution.current.kernel.length as f64 / self.rate;
         let block = if self.rate <= 50_000.0 {
             1024.0
         } else if self.rate <= 100_000.0 {
@@ -687,9 +699,9 @@ impl Processor for Chamber {
             right,
             -20.0 * self.mix.duck_gain.max(1e-6).log10(),
             0.0,
-            self.kernel.latency as f32,
+            self.convolution.current.kernel.latency as f32,
             self.rate as f32,
-            0.0,
+            u8::from(self.convolution.pending()) as f32,
             seconds as f32,
             rate as f32,
             channels as f32,
@@ -697,9 +709,9 @@ impl Processor for Chamber {
             (self.rate * 60.0 / self.spb) as f32,
             f32::from(u8::from(self.params[24] >= 0.5)),
             block,
-            f32::from(u8::from(self.shown.user_ir.is_some())),
+            f32::from(u8::from(self.convolution.current.waves.user_ir.is_some())),
             input,
-            f32::from(u8::from(self.kernel.length > 0)),
+            self.convolution.count() as f32,
             kernel_seconds as f32,
             algo::Control::new(&self.params).preview_seconds() as f32,
             self.preview_generation as f32,
@@ -732,14 +744,20 @@ impl Processor for Chamber {
                 let peak = wave.iter().copied().fold(1e-12, f32::max);
                 envelope(output, wave.len(), |frame| wave[frame], peak.recip());
             }
-            _ => return self.shown.read(layer, output),
+            _ => return self.convolution.current.waves.read(layer, output),
         }
         output.len()
     }
 
     fn device_text(&self, id: i32) -> Option<String> {
         let choice = (self.params[6] * 16.0).round() as usize;
-        let user = self.shown.user_ir.as_ref().map(|ir| ir.name.as_str());
+        let user = self
+            .convolution
+            .current
+            .waves
+            .user_ir
+            .as_ref()
+            .map(|ir| ir.name.as_str());
         let item = ir::info(choice);
         match id {
             0 => Some(
@@ -764,7 +782,7 @@ impl Processor for Chamber {
             *meter = [0.0; 4];
         }
         self.spb = self.rate * 0.5;
-        self.kernel.reset();
+        self.convolution.reset();
         self.algo.reset(true);
         self.predelay.iter_mut().for_each(Predelay::reset);
         self.eq
@@ -789,7 +807,9 @@ impl Processor for Chamber {
             }
         };
         let conv = if p[2] >= 0.5 || self.mix.conv > 0.0 {
-            predelay(p[11], p[12]) + (self.kernel.length + self.kernel.latency) as f64
+            predelay(p[11], p[12])
+                + (self.convolution.current.kernel.length + self.convolution.current.kernel.latency)
+                    as f64
         } else {
             0.0
         };
@@ -815,6 +835,12 @@ impl Processor for Chamber {
             self.spb = (rate * 60.0 / context.bpm).max(1.0);
         }
         let p = self.params;
+        if self
+            .convolution
+            .install(self.mix.conv_active && !self.sleep.idle)
+        {
+            self.preview_generation = (self.preview_generation + 1) % 1_000_000;
+        }
         let in_silent = silent(frames);
         let freeze = p[24] >= 0.5;
         if in_silent && !freeze && self.sleep.idle {
@@ -847,7 +873,7 @@ impl Processor for Chamber {
         let smooth = (1.0 - (-1.0 / (0.015 * rate)).exp()) as f32;
         let glide = (1.0 - (-1.0 / (0.03 * rate)).exp()) as f32;
         let conv_pre = (Predelay::target(p[11], p[12] >= 0.5, self.spb, rate)
-            - self.kernel.latency as f32)
+            - self.convolution.current.kernel.latency as f32)
             .max(0.0);
         let algo_pre = Predelay::target(p[20], p[21] >= 0.5, self.spb, rate);
         let control = algo::Control::new(&p);
@@ -857,7 +883,7 @@ impl Processor for Chamber {
         let mix = &mut self.mix;
         if conv_on && !mix.conv_active {
             mix.conv_active = true;
-            self.kernel.reset();
+            self.convolution.reset();
         }
         if algo_on && !mix.algo_active {
             mix.algo_active = true;
@@ -892,7 +918,7 @@ impl Processor for Chamber {
                 }
                 if mix.conv_active {
                     let input = self.predelay[0].tick(feed, conv_pre, glide);
-                    conv[i] = self.kernel.tick(input);
+                    conv[i] = self.convolution.tick(input);
                 }
                 if mix.algo_active {
                     let input = if serial && mix.conv_active {
@@ -979,7 +1005,7 @@ impl Processor for Chamber {
         if !conv_on && mix.conv_active && mix.conv < 1.0e-4 {
             mix.conv_active = false;
             mix.conv = 0.0;
-            self.kernel.reset();
+            self.convolution.reset();
         }
         if !algo_on && mix.algo_active && mix.algo < 1.0e-4 {
             mix.algo_active = false;
@@ -993,8 +1019,9 @@ impl Processor for Chamber {
                 .current
                 .max(self.predelay[1].current)
                 .max(0.0),
-        ) + (self.kernel.latency + algo_flight) as f64;
-        let rings = mix.conv_active && self.kernel.remaining > 0
+        ) + (self.convolution.current.kernel.latency + algo_flight) as f64;
+        let rings = mix.conv_active
+            && (self.convolution.current.kernel.remaining > 0 || self.convolution.count() > 1)
             || mix.algo_active && self.algorithm_remaining > 0;
         self.sleep.observe(
             in_silent && !freeze && !rings,

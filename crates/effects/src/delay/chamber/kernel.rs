@@ -75,6 +75,47 @@ impl Kernel {
         self.stages.iter_mut().for_each(Stage::reset);
     }
 
+    /// Copy only input history into a freshly built kernel. Its output and overlap
+    /// become valid after a partial block and one complete block of the largest stage.
+    pub fn transplant(&mut self, old: &Self) -> Option<usize> {
+        if self.mono != old.mono
+            || self.head.first().map(Vec::len) != old.head.first().map(Vec::len)
+            || !self
+                .stages
+                .iter()
+                .map(|s| s.hop)
+                .eq(old.stages.iter().map(|s| s.hop))
+        {
+            return None;
+        }
+        for (ring, previous) in self.history.iter_mut().zip(&old.history) {
+            ring.data.copy_from_slice(&previous.data);
+            ring.write = previous.write;
+        }
+        for (stage, previous) in self.stages.iter_mut().zip(&old.stages) {
+            stage.fill = previous.fill;
+            stage.input.copy_from_slice(&previous.input);
+            let bins = stage.hop + 1;
+            for age in 0..stage.parts.min(previous.parts) {
+                let src = (previous.position + previous.parts - age) % previous.parts;
+                let dst = stage.position - age;
+                for channel in 0..stage.channels {
+                    if previous.live[channel][src] {
+                        stage.live[channel][dst] = true;
+                        stage.history[channel][dst * bins..(dst + 1) * bins].copy_from_slice(
+                            &previous.history[channel][src * bins..(src + 1) * bins],
+                        );
+                    }
+                }
+            }
+        }
+        let hop = self.stages.last().map_or(0, |stage| stage.hop);
+        if old.remaining > 0 {
+            self.remaining = self.length + self.latency + hop;
+        }
+        Some(2 * hop)
+    }
+
     pub fn tick(&mut self, mut input: Frame) -> Frame {
         if self.mono {
             input = [(input[0] + input[1]) * FRAC_1_SQRT_2, 0.0];
@@ -287,6 +328,47 @@ impl Stage {
                     overlap[channel] = 0.0;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reprocessed_tail_matches_the_new_ir_with_a_partial_block_and_wrapped_history() {
+        let build = |length, tap, zero| {
+            let mut ir = vec![0.0; length];
+            ir[tap] = 1.0;
+            let paths = vec![Path {
+                input: 0,
+                output: 0,
+                impulse: 0,
+            }];
+            Kernel::new(&[ir], paths, false, zero, 1024)
+        };
+        for zero in [true, false] {
+            let mut old = build(6700, 0, zero);
+            let mut next = build(9000, 5071, zero);
+            let mut reference = build(9000, 5071, zero);
+            for i in 0..12_345 {
+                let input = [if i == 10_001 || i == 12_332 { 1.0 } else { 0.0 }, 0.0];
+                old.tick(input);
+                reference.tick(input);
+            }
+            assert!(build(9000, 5071, !zero).transplant(&old).is_none());
+            let warmup = next.transplant(&old).unwrap();
+            let mut peaks = 0;
+            for i in 0..8000 {
+                let actual = next.tick([0.0; 2]);
+                let expected = reference.tick([0.0; 2]);
+                if i >= warmup {
+                    assert_eq!(actual, expected, "sample {i}");
+                    peaks += usize::from(actual[0] > 0.99);
+                }
+            }
+            assert_eq!(peaks, 2);
         }
     }
 }

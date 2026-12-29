@@ -274,6 +274,120 @@ fn user_ir() -> Vec<u8> {
     state
 }
 
+fn chamber_block(
+    effect: &mut Effect,
+    observer: &ndms_effects::EffectObserver,
+    frames: &mut [[f32; 2]],
+) -> [f32; 22] {
+    ALLOCATION_EVENTS.set(Some(0));
+    effect.process(frames, context(0, 120.0));
+    assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+    let mut scope = [0.0; 22];
+    assert_eq!(observer.read_scope(&mut scope), 22);
+    assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+    scope
+}
+
+fn wait_for_ir(effect: &mut Effect, observer: &ndms_effects::EffectObserver) -> ([f32; 22], usize) {
+    for frames in 1..=2000 {
+        let scope = chamber_block(effect, observer, &mut [[0.0; 2]]);
+        if scope[8] == 0.0 {
+            return (scope, frames);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("Chamber did not finish rebuilding its impulse response");
+}
+
+#[test]
+fn chamber_live_ir_preserves_the_tail_and_retires_without_callback_heap_activity() {
+    let state = user_ir();
+    let changes = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
+    for (parameter, value) in [(44, 0.0), (9, 0.1)] {
+        let mut chamber = effect_with_state(20, 48_000, &changes, Some(&state));
+        let observer = chamber.enable_observation().unwrap();
+        let initial = chamber_block(&mut chamber, &observer, &mut [[1.0, 0.0]]);
+        chamber.set_parameter(10, 0.5001);
+        assert!(!chamber.needs_stopped_idle_render());
+        chamber.set_parameter(parameter, value);
+        assert!(chamber.needs_stopped_idle_render());
+        let (scope, elapsed) = wait_for_ir(&mut chamber, &observer);
+        assert_eq!(scope[18], 2.0);
+        assert_eq!(scope[21], initial[21] + 1.0);
+        let mut tail = [[0.0; 2]; 8192];
+        let mut last = scope;
+        for block in tail.chunks_mut(128) {
+            last = chamber_block(&mut chamber, &observer, block);
+        }
+        assert!(tail[3000 - 1 - elapsed][0] < -0.03);
+        assert_eq!(last[18], 1.0);
+        assert!(!chamber.needs_stopped_idle_render());
+        assert_eq!(chamber.save_state(), Some(state.clone()));
+    }
+}
+
+#[test]
+fn chamber_drag_coalesces_and_newest_ir_reaches_the_existing_observer() {
+    let state = user_ir();
+    let mut chamber = effect_with_state(20, 48_000, &[(6, 1.0)], Some(&state));
+    let observer = chamber.enable_observation().unwrap();
+    let mut before = [0.0; 512];
+    assert_eq!(observer.read_layer_wave(2, &mut before), 512);
+    ALLOCATION_EVENTS.set(Some(0));
+    for i in 0..4096 {
+        for parameter in [6, 7, 8, 9, 10, 13, 14, 42, 44] {
+            chamber.set_parameter(parameter, (i % 73) as f32 / 72.0);
+        }
+    }
+    for (index, value) in [
+        (6, 1.0),
+        (7, 0.0),
+        (8, 1.0),
+        (9, 0.0),
+        (10, 0.5),
+        (13, 1.0),
+        (44, 1.0),
+    ] {
+        chamber.set_parameter(index, value);
+    }
+    assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+    let (scope, _) = wait_for_ir(&mut chamber, &observer);
+    assert_eq!(scope[12], 4096.0 / 48000.0);
+    let mut after = [0.0; 512];
+    assert_eq!(observer.read_layer_wave(2, &mut after), 512);
+    assert_ne!(before, after);
+    ALLOCATION_EVENTS.set(Some(0));
+    chamber.reset();
+    assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+    assert_eq!(
+        chamber_block(&mut chamber, &observer, &mut [[0.0; 2]])[18],
+        1.0
+    );
+    chamber.set_parameter(6, 0.0);
+    let (builtin, _) = wait_for_ir(&mut chamber, &observer);
+    assert_ne!(builtin[9], scope[9]);
+    assert_eq!(builtin[16], 1.0);
+    assert_eq!(chamber.save_state(), Some(state));
+}
+
+#[test]
+fn chamber_invalid_user_ir_keeps_previous_audio_and_allows_a_new_selection() {
+    let mut malformed = user_ir();
+    malformed[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    malformed.truncate(32);
+    let mut chamber = effect_with_state(20, 48_000, &[], Some(&malformed));
+    let observer = chamber.enable_observation().unwrap();
+    let before = chamber_block(&mut chamber, &observer, &mut [[0.0; 2]]);
+    chamber.set_parameter(6, 1.0);
+    let (failed, _) = wait_for_ir(&mut chamber, &observer);
+    assert_eq!(failed[21], before[21]);
+    assert_eq!(failed[12], before[12]);
+    chamber.set_parameter(6, 0.125);
+    let (after, _) = wait_for_ir(&mut chamber, &observer);
+    assert_eq!(after[21], before[21] + 1.0);
+    assert_eq!(chamber.save_state(), Some(malformed));
+}
+
 #[test]
 fn restores_user_ir_and_reports_wet_only_kernel_delay() {
     let state = user_ir();
@@ -285,7 +399,7 @@ fn restores_user_ir_and_reports_wet_only_kernel_delay() {
     assert_eq!(zero.save_state().as_deref(), Some(state.as_slice()));
     assert_eq!(zero.latency_frames(), 0);
     assert_eq!(partitioned.latency_frames(), 0);
-    assert!(!partitioned.supports_parameter(6));
+    assert!(partitioned.supports_parameter(6));
     assert!(partitioned.supports_parameter(11));
     let zero = render(&mut zero, 8192, 0);
     let partitioned = render(&mut partitioned, 8192, 0);

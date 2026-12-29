@@ -402,13 +402,12 @@ pub fn builtin_parameter_mappable_with(
         Some("ceiling") => !matches!(parameter, 5 | 7),
         Some("auto-gain") => !matches!(parameter, 4 | 7),
         Some("shutter") => rhythmic::shutter_supports_authored_parameter(parameter, authored),
-        Some("chamber") => !matches!(parameter, 6..=10 | 13 | 14 | 42 | 44),
         Some("color") => !matches!(parameter, 22 | 24 | 28 | 31),
         Some("fusion") => !matches!(parameter, 4 | 5),
         Some(
-            "reverb" | "delay" | "amp" | "auto-filter" | "vintage" | "auto-pan" | "beat-repeat"
-            | "crush" | "strata" | "eq3" | "forge" | "prism" | "lens" | "flanger" | "phaser"
-            | "chorus" | "vocoder" | "shifter",
+            "chamber" | "reverb" | "delay" | "amp" | "auto-filter" | "vintage" | "auto-pan"
+            | "beat-repeat" | "crush" | "strata" | "eq3" | "forge" | "prism" | "lens" | "flanger"
+            | "phaser" | "chorus" | "vocoder" | "shifter",
         ) => true,
         _ => false,
     }
