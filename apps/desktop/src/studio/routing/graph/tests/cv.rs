@@ -1222,15 +1222,15 @@ fn global_cv_reaches_devices_in_racks_and_follows_them_back() {
         graph.frame(session, vec![]);
         graph.click(session, parameter).commands
     };
-    let mut index = 0;
-    for (device, parameter, end) in [
+    let cables = [
         ("Velocity", "Drive", json!([2, -1, 0, -1000])),
         ("Synth", "Cutoff", json!([1, -1, 0, -1])),
         ("Utility", "Gain", json!([null, -1, 0, 0])),
         ("Volt", "Filter 1 Freq", json!([1, -100_001, 0, -1])),
         ("Reverb", "Size", json!([null, -100_001, 0, 0])),
         ("Delay", "Feedback", json!([null, 0, 0, 1])),
-    ] {
+    ];
+    for (index, (device, parameter, end)) in cables.into_iter().enumerate() {
         graph.frame(&session, vec![]);
         graph.click(&session, "Macro 3 · CV out");
         graph.frame(&session, vec![]);
@@ -1249,7 +1249,6 @@ fn global_cv_reaches_devices_in_racks_and_follows_them_back() {
             end,
             "{device}"
         );
-        index += 1;
     }
     ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
 
