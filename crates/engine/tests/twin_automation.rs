@@ -401,3 +401,47 @@ fn all_thousand_audio_ids_reach_the_engine_and_replay_after_seek_without_heap_op
     assert!(first[2400..].iter().flatten().any(|v| v.abs() > 1e-5));
     assert_samples(&first, &second);
 }
+
+#[test]
+fn pattern_lane_is_sampled_on_the_unswung_step_even_between_control_ticks() {
+    use ndms_instruments::twin_authoring::{TwinProgram, TwinStep};
+    let mut patch = TwinProgram::read(Some(STATE)).unwrap();
+    let step = |notes| TwinStep {
+        notes,
+        velocity: 100,
+        gate: 75,
+    };
+    patch.replace_pattern(0, &[step(vec![])], true).unwrap();
+    patch.replace_pattern(1, &[step(vec![69])], false).unwrap();
+    let run = |swing: f32, points: Value, block| {
+        let pattern =
+            json!({"target":3,"deviceIndex":-1,"pluginParamId":"seq.pattern","points":points});
+        let doc = fixture(
+            patch.edited_state().unwrap(),
+            json!([
+                step_lane("seq.rate", 1., 1.),
+                step_lane("seq.swing", swing, swing),
+                pattern
+            ]),
+        );
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["midiClips"] = json!([]);
+        render(&doc.with_manifest(manifest).unwrap(), block)
+    };
+    let change =
+        |beat| json!([{"beat":0.,"value":0.},{"beat":beat,"value":0.},{"beat":beat,"value":1./7.}]);
+    // The first 1/32 step after zero falls on sample 3000, between 32-frame controls.
+    let exact = run(0., change(0.125), 128);
+    let ramp = json!([{"beat":0.,"value":0.},{"beat":0.25,"value":1./7.}]);
+    // First left sample above 1e-6 from the pinned native Twin at 48 kHz.
+    let first = |frames: &[[f32; 2]]| frames.iter().position(|v| v[0].abs() > 1e-6);
+    assert_eq!(first(&exact), Some(3002));
+    assert!(exact[3050..4500].iter().flatten().any(|v| v.abs() > 0.01));
+    assert_samples(&run(0., ramp, 73), &exact);
+    // A gesture after that grid beat must wait until the next step, even
+    // though swing postpones the actual note until sample 4500.
+    let delayed = run(1., change(0.14), 73);
+    assert_eq!(first(&delayed), Some(6002));
+    assert_samples(&delayed, &run(1., change(0.25), 128));
+    assert!(delayed[6050..].iter().flatten().any(|v| v.abs() > 0.01));
+}

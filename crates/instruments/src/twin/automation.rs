@@ -61,6 +61,7 @@ pub fn twin_automation_parameter_supported(index: usize) -> bool {
 pub(super) struct Pending {
     globals: [Option<f32>; GLOBALS],
     dirty: bool,
+    pattern_lane: bool,
 }
 
 impl Twin {
@@ -80,6 +81,9 @@ impl Twin {
                 GSplitKey => self.split = steps(value, 127.) as u8,
                 GBendRange => self.bend_range = BEND_RANGES[steps(value, 3.)],
                 GPadX | GPadY | GPadZ => self.pad[index - GPadX as usize] = value,
+                GSeqPattern => self
+                    .sequence
+                    .select_pattern(value, self.pending.pattern_lane),
                 key => self.sequence.set_parameter(key, value),
             }
         }
@@ -96,7 +100,7 @@ impl Twin {
         }
     }
 
-    pub(super) fn apply_automation(&mut self, index: usize, value: f32) {
+    pub(super) fn apply_control(&mut self, index: usize, value: f32, automated: bool) {
         if !value.is_finite() || !twin_automation_parameter_supported(index) {
             return;
         }
@@ -104,6 +108,9 @@ impl Twin {
         self.quiet_frames = 0;
         match control(index) {
             Some(Control::Global(key)) => {
+                if matches!(key, Global::GSeqPattern) {
+                    self.pending.pattern_lane = automated;
+                }
                 self.pending.globals[key as usize] = Some(value);
                 self.pending.dirty = true;
             }

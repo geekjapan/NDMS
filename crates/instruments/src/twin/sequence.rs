@@ -182,6 +182,7 @@ pub(super) struct Sequence {
     arp_hold: bool,
     transpose: bool,
     selected_pattern: usize,
+    step_pattern: Option<usize>,
     active_pattern: usize,
     pattern_start: i64,
     play_step: Option<usize>,
@@ -224,6 +225,7 @@ impl Sequence {
             arp_hold: read(Global::GArpHold) >= 0.5,
             transpose: read(Global::GSeqTranspose) >= 0.5,
             selected_pattern: steps(read(Global::GSeqPattern), 7.0),
+            step_pattern: None,
             // Nota uses pattern 0 for key transposition until the sequencer first runs.
             active_pattern: 0,
             pattern_start: 0,
@@ -360,6 +362,14 @@ impl Sequence {
         self.running || (self.enabled && (playing || self.free))
     }
 
+    pub(super) fn select_pattern(&mut self, value: f32, automated: bool) {
+        self.selected_pattern = steps(value, 7.);
+        // A manual selection can still change a delayed step before it sounds.
+        if !automated {
+            self.step_pattern = None;
+        }
+    }
+
     pub(super) fn set_parameter(&mut self, key: Global, value: f32) {
         use Global::*;
         let on = value >= 0.5;
@@ -373,7 +383,6 @@ impl Sequence {
                 self.arp = on;
                 self.release_unheld();
             }
-            GSeqPattern => self.selected_pattern = steps(value, 7.),
             GSeqRate => self.requested_step_beats = RATES[steps(value, 5.)],
             GSeqSwing => self.swing = f64::from(value) * 0.5,
             GSeqLatch if self.latch != on => {
@@ -424,6 +433,7 @@ impl Sequence {
         self.arp_down = Held::default();
         self.transpose_down = Held::default();
         self.active_pattern = 0;
+        self.step_pattern = None;
         self.pattern_start = 0;
         self.transposed = 0;
         self.arp_start = 0;
@@ -503,6 +513,7 @@ impl Sequence {
         }
         let now = if playing { now } else { self.free_time };
         if self.resync || !self.running || self.step_beats != self.requested_step_beats {
+            self.step_pattern = None;
             self.step_beats = self.requested_step_beats;
             self.next_step = (now / tempo / self.step_beats - 1e-9).ceil() as i64;
             if self.onset(self.next_step, tempo) < now {
@@ -528,6 +539,13 @@ impl Sequence {
                 *note = None;
             }
         }
+        // Keep the pattern chosen at the grid beat until a swung step fires.
+        if playing
+            && self.step_pattern.is_none()
+            && now >= self.next_step as f64 * self.step_beats * tempo - 1e-6
+        {
+            self.step_pattern = Some(self.selected_pattern);
+        }
         let onset = self.onset(self.next_step, tempo);
         if onset <= now {
             self.fire(onset, tempo, &mut emit);
@@ -539,8 +557,8 @@ impl Sequence {
 
     fn fire(&mut self, onset: f64, tempo: f64, mut emit: impl FnMut(Event)) {
         let duration = self.step_beats * tempo;
-        self.pending_pattern =
-            (self.selected_pattern != self.active_pattern).then_some(self.selected_pattern);
+        let selected = self.step_pattern.take().unwrap_or(self.selected_pattern);
+        self.pending_pattern = (selected != self.active_pattern).then_some(selected);
         let mut step = if self.arp {
             self.play_step = (self.key_count > 0)
                 .then_some((self.next_step - self.arp_start).rem_euclid(64) as usize);
@@ -550,8 +568,8 @@ impl Sequence {
         } else {
             let length = self.patterns.0[self.active_pattern].length as i64;
             let step_index = (self.next_step - self.pattern_start).rem_euclid(length) as usize;
-            if step_index == 0 && self.selected_pattern != self.active_pattern {
-                self.active_pattern = self.selected_pattern;
+            if step_index == 0 && selected != self.active_pattern {
+                self.active_pattern = selected;
                 self.pattern_start = self.next_step;
                 self.pending_pattern = None;
             }

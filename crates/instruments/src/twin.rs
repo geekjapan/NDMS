@@ -1156,8 +1156,12 @@ impl VoiceEngine for Twin {
         }
     }
 
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.apply_control(index, value, false);
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        self.apply_automation(index, value);
+        self.apply_control(index, value, true);
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {

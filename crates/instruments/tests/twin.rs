@@ -1068,3 +1068,30 @@ fn decay_bound_follows_matrix_destinations_and_pattern_motion() {
     ]);
     assert_eq!(motion.tail_frames_with_automation(&enables), routed);
 }
+
+#[test]
+fn live_pattern_selection_before_a_swung_note_is_still_immediate() {
+    use ndms_instruments::twin_authoring::{TwinProgram, TwinStep, twin_parameter_index};
+    let mut patch = TwinProgram::read(Some(INIT)).unwrap();
+    let step = |notes| TwinStep {
+        notes,
+        velocity: 100,
+        gate: 75,
+    };
+    patch.replace_pattern(0, &[step(vec![])], true).unwrap();
+    patch.replace_pattern(1, &[step(vec![69])], false).unwrap();
+    let mut old = new(patch.edited_state(), 48000).unwrap();
+    let mut next = new(patch.edited_state(), 48000).unwrap();
+    let mut pcm = vec![[0.; 2]; 5400];
+    allocator::assert_no_heap(|| {
+        old.set_transport(0., 24000., true);
+        automate(&mut old, "seq.rate", 1.);
+        automate(&mut old, "seq.swing", 1.);
+        old.process(&mut pcm[..3300], &[]);
+        let index = twin_parameter_index("seq.pattern").unwrap();
+        assert!(next.continue_parameter_from(&mut old, index, 1. / 7.));
+        next.process(&mut pcm[3300..], &[]);
+    });
+    assert_eq!(pcm.iter().position(|v| v[0].abs() > 1e-6), Some(4502));
+    assert!(pcm[4500..].iter().flatten().any(|v| v.abs() > 0.01));
+}

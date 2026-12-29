@@ -27,6 +27,7 @@ struct Lane {
     curve: Automation,
     applied: Option<f32>,
     can_restart_release: bool,
+    twin_pattern: bool,
 }
 
 pub(crate) struct InstrumentAutomation {
@@ -189,6 +190,7 @@ impl InstrumentAutomation {
                 curve,
                 applied: None,
                 can_restart_release: false,
+                twin_pattern: target_kind == 18 && id == "seq.pattern",
             });
         }
         if !prepared.lanes.is_empty() {
@@ -378,6 +380,22 @@ impl InstrumentAutomation {
                 |beat| clock.instrument_sample(beat) - (frame - grid_frame) as f64,
                 span,
             );
+            // Twin reads its pattern lane on the nominal step, independently
+            // of swing. Every step rate is a multiple of 1/24 beat. Split at
+            // those beats even when a ramp crosses between control samples.
+            let value = if lane.twin_pattern {
+                let tick = (beat * 24. + 1e-9).floor();
+                let next = clock.instrument_sample((tick + 1.) / 24.) - frame as f64;
+                *span = (*span).min((next - 1e-7).ceil().max(1.) as usize);
+                let at = tick / 24.;
+                if frame as f64 - clock.instrument_sample(at) < 1. - 1e-7 {
+                    lane.curve.value_at(at + 1e-7)
+                } else {
+                    value
+                }
+            } else {
+                value
+            };
             let value = if matches!(lane.address, Address::ChainMidi(..)) {
                 value
             } else {
