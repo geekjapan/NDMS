@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 import test_setup
@@ -86,12 +87,12 @@ class Update(test_setup.WineTest):
         cls.build(stage, installer, version)
         return installer
 
-    def stage(self, setup, *, pin=None, success=True):
+    def stage(self, setup, *args, pin=None, success=True):
         scratch = Path(tempfile.mkdtemp(dir=self.installed.parent, prefix=".ndms-update-"))
         candidate = scratch / "NDMS-Update.exe"
         shutil.copyfile(setup, candidate)
         windows_path = "C:\\" + str(candidate.relative_to(self.prefix / "drive_c")).replace("/", "\\")
-        self.wine(self.desktop, windows_path, pin or digest(setup), success=success)
+        self.wine(self.desktop, windows_path, pin or digest(setup), *args, success=success)
         return scratch
 
     def test_checks_setup_before_running_and_verifies_payload(self):
@@ -105,6 +106,44 @@ class Update(test_setup.WineTest):
             scratch = self.stage(setup, success=False)
             self.assertFalse((scratch / "verified").exists())
         self.assertEqual((self.installed / "licenses/LICENSE").read_text(), "fixture 1.0.0")
+
+    @staticmethod
+    def wait(path):
+        until = time.monotonic() + 40
+        while not path.is_file():
+            if time.monotonic() > until:
+                raise TimeoutError(path)
+            time.sleep(0.05)
+        return path.read_text()
+
+    def test_apply_on_exit_and_relaunch_preserve_the_original_and_arguments(self):
+        link = self.shortcut.read_bytes()
+        for mode in ("later", "restart"):
+            scratch = self.stage(self.setup, mode)
+            self.assertEqual(self.wait(scratch / "finished"), "ok")
+            self.assertEqual((self.installed / "licenses/LICENSE").read_text(), "fixture 2.0.0")
+            original = scratch / "previous"
+            self.assertEqual((original / "licenses/LICENSE").read_text(), "fixture 1.0.0")
+            self.assertEqual(digest(original / self.desktop.name), digest(self.fixture))
+            self.assertEqual(self.shortcut.read_bytes(), link)
+            record = self.installed.parent / "restarted"
+            if mode == "restart":
+                self.assertEqual(self.wait(record).splitlines(), ["--safe-graphics", "--", r"C:\作業 場所\song.ndms"])
+            else:
+                self.assertFalse(record.exists())
+            self.installed.rename(scratch / "tested")
+            original.rename(self.installed)
+
+    def test_failed_launch_restores_old_build_and_rejects_changed_or_occupied_staging(self):
+        for mode in ("deny", "change", "collision"):
+            scratch = self.stage(self.setup, mode)
+            self.assertEqual(self.wait(scratch / "finished"), "failed")
+            if mode == "deny":
+                self.assertEqual((scratch / "launch-attempt").read_text(), "fixture 2.0.0")
+            if mode == "collision":
+                self.assertEqual((scratch / "previous").read_text(), "personal")
+            self.assertEqual((self.installed / "licenses/LICENSE").read_text(), "fixture 1.0.0")
+            self.assertEqual(digest(self.desktop), digest(self.fixture))
 
     def test_unknown_copy_extra_content_and_hardlinks_are_rejected(self):
         self.wine(self.fixture, success=False)

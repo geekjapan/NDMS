@@ -262,7 +262,7 @@ impl Installation {
 
     pub(super) fn stage(&self, installer: &Path, version: &str, pin: &str) -> io::Result<String> {
         let scratch = installer.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        directory(scratch)?;
+        check_scratch(scratch, &self.root)?;
         let setup = locked(installer)?;
         require(digest(&setup)? == pin)?;
         let mut command = Command::new(installer);
@@ -273,4 +273,169 @@ impl Installation {
         verify(&candidate, version, &hash)?;
         Ok(hash)
     }
+}
+
+const HELPER: &str = "ndms-apply.exe";
+const APPLY: &str = "--apply-ndms-update";
+
+#[derive(serde::Serialize, Deserialize)]
+struct Handoff {
+    parent: u32,
+    active: String,
+    version: String,
+    manifest: String,
+    restart: bool,
+}
+
+impl Installation {
+    pub(super) fn schedule(
+        &self,
+        scratch: &Path,
+        version: &str,
+        candidate: &str,
+        restart: Option<Command>,
+    ) -> io::Result<()> {
+        check_scratch(scratch, &self.root)?;
+        let source = self.root.join(DESKTOP);
+        require(std::env::current_exe()? == source)?;
+        let mut original = locked(&source)?;
+        let helper = scratch.join(HELPER);
+        io::copy(&mut original, &mut File::create_new(&helper)?)?;
+        let copy = locked(&helper)?;
+        require(digest(&copy)? == digest(&original)?)?;
+        let job = Handoff {
+            parent: std::process::id(),
+            active: self.active.clone(),
+            version: version.to_owned(),
+            manifest: candidate.to_owned(),
+            restart: restart.is_some(),
+        };
+        let mut command = Command::new(&helper);
+        command
+            .arg(APPLY)
+            .current_dir(scratch)
+            .stdin(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Some(restart) = restart {
+            command.args(restart.get_args());
+            for (key, value) in restart.get_envs() {
+                if let Some(value) = value {
+                    command.env(key, value);
+                } else {
+                    command.env_remove(key);
+                }
+            }
+        }
+        let child = command.spawn()?;
+        serde_json::to_writer(child.stdin.ok_or(io::ErrorKind::BrokenPipe)?, &job)?;
+        Ok(())
+    }
+}
+
+fn check_scratch(scratch: &Path, root: &Path) -> io::Result<()> {
+    require(
+        scratch.parent() == root.parent()
+            && scratch
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".ndms-update-")),
+    )?;
+    directory(scratch)
+}
+
+fn wait_for_exit(pid: u32) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_INVALID_PARAMETER,
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
+    };
+    require(pid != 0 && pid != std::process::id())?;
+    // SAFETY: this process handle is used only for the wait and closed exactly once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        let status = WaitForSingleObject(process, 120_000);
+        CloseHandle(process);
+        require(status == WAIT_OBJECT_0)
+    }
+}
+
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    // SAFETY: both paths are terminated. MoveFileW refuses an existing destination.
+    if unsafe { MoveFileW(wide(from).as_ptr(), wide(to).as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn probe(candidate: &Path, version: &str) -> io::Result<()> {
+    for (exe, label) in [(DESKTOP, "ndms-desktop"), ("ndms.exe", "ndms-cli")] {
+        let mut command = Command::new(candidate.join(exe));
+        command
+            .arg("--version")
+            .env("NDMS_DESKTOP_STATE_DIR", std::env::current_dir()?);
+        let stdout = run(command, 10_000)?;
+        require(String::from_utf8_lossy(&stdout).trim() == format!("{label} {version}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_pending(
+    launch: impl FnOnce(&mut Command) -> io::Result<()>,
+) -> io::Result<bool> {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(APPLY)) {
+        return Ok(false);
+    }
+    let helper = std::env::current_exe()?;
+    let scratch = helper.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    require(helper == scratch.join(HELPER))?;
+    let job: Handoff = serde_json::from_reader(io::stdin().take(4096))?;
+    let version = semver::Version::parse(&job.version).map_err(|_| io::ErrorKind::InvalidData)?;
+    require(
+        version.pre.is_empty()
+            && version.build.is_empty()
+            && version > semver::Version::parse(CURRENT).unwrap(),
+    )?;
+    wait_for_exit(job.parent)?;
+    let root = installed()?;
+    check_scratch(scratch, &root)?;
+    let candidate = scratch.join("NDMS");
+    let previous = scratch.join("previous");
+    verify(&root, CURRENT, &job.active)?;
+    require(digest(&locked(&helper)?)? == digest(&locked(&root.join(DESKTOP))?)?)?;
+    verify(&candidate, &job.version, &job.manifest)?;
+    probe(&candidate, &job.version)?;
+    verify(&candidate, &job.version, &job.manifest)?;
+    move_new(&root, &previous)?;
+    if let Err(error) =
+        verify(&previous, CURRENT, &job.active).and_then(|_| move_new(&candidate, &root))
+    {
+        move_new(&previous, &root)?;
+        return Err(error);
+    }
+    let result = verify(&root, &job.version, &job.manifest).and_then(|_| {
+        if job.restart {
+            launch(Command::new(root.join(DESKTOP)).args(std::env::args_os().skip(2)))?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        move_new(&root, &candidate)?;
+        move_new(&previous, &root)?;
+        return Err(error);
+    }
+    Ok(true)
 }
