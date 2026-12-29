@@ -63,6 +63,15 @@ const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    match settings::updates::apply_pending(|command| command.spawn().map(|_| ())) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Could not apply NDMS update: {error}");
+            std::process::exit(1);
+        }
+    }
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(settings::graphics::PROBE))
     {
@@ -231,6 +240,31 @@ struct AfterExit {
     update: Option<settings::updates::Ready>,
 }
 
+#[cfg(windows)]
+impl AfterExit {
+    fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
+        let restart = if let Some((settings, project)) = self.restart {
+            let project = project.map(std::path::absolute).transpose()?;
+            Some(startup::restart_command(
+                std::env::current_exe()?,
+                project,
+                cli_safe_graphics,
+                settings,
+            ))
+        } else {
+            None
+        };
+        if let Some(update) = self.update {
+            return update.schedule(restart);
+        }
+        if let Some(mut command) = restart {
+            command.spawn()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
 impl AfterExit {
     fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
         self.finish_with(cli_safe_graphics, |command| command.spawn().map(|_| ()))

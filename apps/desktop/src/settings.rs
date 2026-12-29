@@ -438,6 +438,9 @@ impl Language {
             "Open the release page to update this copy of NDMS." => {
                 "この環境ではリリースページから更新できます。"
             }
+            "Enter the Windows installer SHA-256 from an independent trusted source. The verified update applies when you quit." => {
+                "別の信頼できる経路で入手した Windows インストーラーの SHA-256 を入力してください。検証した更新を終了時に適用します。"
+            }
             "Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit." => {
                 "別の信頼できる経路で入手した AppImage の SHA-256 を入力してください。検証した更新を終了時に適用します。"
             }
