@@ -181,6 +181,15 @@ fn host_button(app: &mut Desktop, ctx: &Context, label: &str) {
 }
 
 fn host_control(app: &mut Desktop, ctx: &Context, label: &str, role: egui::accesskit::Role) {
+    click_control(ctx, label, role, |ctx| app.mcp_reviews(ctx));
+}
+
+fn click_control(
+    ctx: &Context,
+    label: &str,
+    role: egui::accesskit::Role,
+    mut paint: impl FnMut(&Context),
+) {
     use egui::accesskit::{ActionRequest, NodeId};
     let mut frame = |click: Option<NodeId>| {
         ctx.run(
@@ -201,7 +210,7 @@ fn host_control(app: &mut Desktop, ctx: &Context, label: &str, role: egui::acces
                     .collect(),
                 ..Default::default()
             },
-            |ctx| app.mcp_reviews(ctx),
+            &mut paint,
         )
     };
     frame(None);
@@ -717,3 +726,6 @@ fn f2315_script_packages_only_apply_the_selected_managed_items() {
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     }
 }
+
+#[cfg(target_os = "linux")]
+mod plugins;

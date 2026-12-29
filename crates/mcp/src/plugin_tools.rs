@@ -131,6 +131,28 @@ impl PluginEditorAction {
     }
 }
 
+impl crate::HostRequest {
+    /// Local and remote editor requests both require the exact published device.
+    pub fn approved_editor_target(&self, session: &ProjectSession) -> Option<PluginId> {
+        let crate::HostAction::PluginEditor(action) = self.action() else {
+            return None;
+        };
+        let state = self.publications.lock().expect("MCP catalog lock");
+        let plugins = state.host.plugins.as_ref()?;
+        if self.stamp != session.stamp()
+            || self.version != state.host.version
+            || plugins.generation != self.stamp.generation
+            || !plugins.permissions.editors
+        {
+            return None;
+        }
+        plugins
+            .target(action.address, session)
+            .ok()
+            .map(|(_, plugin, _)| plugin)
+    }
+}
+
 impl PluginPublication {
     pub(crate) fn new(
         generation: u64,

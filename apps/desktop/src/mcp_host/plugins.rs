@@ -75,7 +75,7 @@ impl Grants {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return false;
         };
-        let Some((_, plugin, _)) = action.address.resolve(session) else {
+        let Some(plugin) = request.approved_editor_target(session) else {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return false;
         };
@@ -108,5 +108,14 @@ impl Grants {
             None => self.editor_request = Some(request),
         }
         true
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl crate::Desktop {
+    pub(crate) fn share_script_plugin_fixture(&mut self, permissions: PluginPermissions) {
+        self.mcp.host.script_catalogs = true;
+        self.mcp.host.plugins.share_catalog = true;
+        self.mcp.host.plugins.permissions = permissions;
     }
 }

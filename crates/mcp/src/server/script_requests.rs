@@ -14,6 +14,8 @@ const SCRIPT_TOOLS: &[&str] = &[
     "remove_downloads",
     "save_preset",
     "scan_sample_packs",
+    "open_plugin_editor",
+    "close_plugin_editor",
 ];
 
 type ScriptReply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
@@ -104,6 +106,11 @@ impl McpServer {
                     .filter(|name| {
                         SCRIPT_TOOLS.contains(name)
                             && host.enabled(name)
+                            && (!matches!(*name, "open_plugin_editor" | "close_plugin_editor")
+                                || host
+                                    .plugins
+                                    .as_ref()
+                                    .is_some_and(|p| p.generation == stamp.generation))
                             && (!matches!(*name, "install_downloads" | "remove_downloads")
                                 || host.catalog.as_ref().is_some_and(|catalog| {
                                     catalog.offers_script_download(name, &self.toolsets)

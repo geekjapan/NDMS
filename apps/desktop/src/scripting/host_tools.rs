@@ -54,6 +54,8 @@ impl Access {
                         "remove_downloads" => "Request removal of managed skills or sample packs",
                         "save_preset" => "Request a new Browser preset",
                         "scan_sample_packs" => "Request Mosaic presets for installed packs",
+                        "open_plugin_editor" => "Request opening an approved plug-in editor",
+                        "close_plugin_editor" => "Request closing an approved plug-in editor",
                         _ => continue,
                     };
                     let mut enabled = self.names.contains(&name);
@@ -85,6 +87,15 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
             "Select each package in the next dialog. Project undo does not cover package changes.",
         );
         return ["Review packages", "Cancel"];
+    }
+    if matches!(name, "open_plugin_editor" | "close_plugin_editor") {
+        ui.strong(if name == "open_plugin_editor" {
+            "Review opening a native plug-in editor?"
+        } else {
+            "Review closing the plug-in editor without saving?"
+        });
+        ui.monospace(args.to_string());
+        return ["Review editor", "Cancel"];
     }
     if name == "save_preset" {
         ui.strong("Review a new Browser preset?");
