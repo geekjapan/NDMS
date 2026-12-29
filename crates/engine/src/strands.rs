@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ndms_instruments::Helpers;
 use ndms_mixer::{
     EffectId, InstrumentKey, Mixer, NodeId, ParameterBlock, Processors, RackKeyBlock, RackKeyPart,
     Sidechain, Wave,
@@ -147,7 +148,7 @@ impl Song<'_> {
         start: u64,
         frames: &mut [Frame],
         (key, rack_keys): (Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
-        offline: Option<&OfflinePool>,
+        aid: Aid<'_>,
     ) {
         if let Some(ahead) = self.ahead.filter(|ahead| ahead.serves(track)) {
             ahead.read(track, start, frames);
@@ -169,12 +170,14 @@ impl Song<'_> {
                     unsafe { InstrumentKeys::new(self.tracks, track, key, rack_keys, start) };
                 keys.stopped = self.preview;
                 keys.offline = self.effects.offline;
-                if keys.direct.is_none()
-                    && rack_keys.is_empty()
-                    && let Some(pool) = offline
-                {
-                    keys.pool = Some(&pool.threads);
-                    keys.prepared = pool.prepared(track, start);
+                match aid {
+                    Aid::None => {}
+                    Aid::Idle(helpers) => keys.helpers = Some(helpers),
+                    Aid::Offline(pool) if keys.direct.is_none() && rack_keys.is_empty() => {
+                        keys.helpers = Some(&pool.threads);
+                        keys.prepared = pool.prepared(track, start);
+                    }
+                    Aid::Offline(_) => {}
                 }
                 // SAFETY: the caller holds this track alone and keeps captured
                 // receivers on one thread.
@@ -234,7 +237,7 @@ impl Song<'_> {
         start: u64,
         frames: &mut [Frame],
         key: Sidechain<'_>,
-        params: ParameterBlock<'_>,
+        (params, aid): (ParameterBlock<'_>, Aid<'_>),
     ) {
         let routes = match id.node {
             NodeId::Track(track) if self.is_ahead(track) => return,
@@ -243,8 +246,14 @@ impl Song<'_> {
         };
         // SAFETY: guaranteed by the caller.
         let fault = unsafe {
-            self.effects
-                .process(id, start, frames, key, params, (self.tracks, routes))
+            self.effects.process(
+                id,
+                start,
+                frames,
+                key,
+                params,
+                (self.tracks, routes, aid.helpers()),
+            )
         };
         Faults::raise(&self.faults.custom, fault);
         if let Some(activity) = self.activity
@@ -263,10 +272,47 @@ impl Song<'_> {
     }
 }
 
+/// Who can take over parts of the device that renders now.
+#[derive(Clone, Copy)]
+pub(crate) enum Aid<'a> {
+    None,
+    Idle(&'a dyn Helpers),
+    Offline(&'a OfflinePool),
+}
+
+impl<'a> Aid<'a> {
+    fn helpers(self) -> Option<&'a dyn Helpers> {
+        match self {
+            Self::None => None,
+            Self::Idle(helpers) => Some(helpers),
+            Self::Offline(pool) => Some(&pool.threads),
+        }
+    }
+}
+
+/// The workers, while no wave has them. RenderGraphWaves.cpp:126, 292, 308, 530 and
+/// 668 give them to a rack or an instrument that renders alone.
+struct Idle<'a>(&'a Waves);
+
+// SAFETY: the pool runs every task once and waits for all of them.
+unsafe impl Helpers for Idle<'_> {
+    fn run(&self, count: usize, task: &(dyn Fn(usize) + Sync)) {
+        let pool = &self.0.pool;
+        let waited = pool.run(count, pool.workers(), &|lane, index| {
+            task(index);
+            if lane < pool.workers() {
+                self.0.stats.parts.fetch_add(1, Relaxed);
+            }
+        });
+        self.0.charge(waited);
+    }
+}
+
 /// Renders one strand on whichever thread took it.
 struct Strand<'a, 's> {
     song: &'s Song<'a>,
     scratch: &'s mut MidiScratch,
+    aid: Aid<'s>,
 }
 
 // SAFETY of both implementations: the mixer runs each strip on one thread and
@@ -282,8 +328,14 @@ impl Processors for Strand<'_, '_> {
     ) {
         // SAFETY: see above.
         unsafe {
-            self.song
-                .source(self.scratch, track, start, frames, (key, rack_keys), None);
+            self.song.source(
+                self.scratch,
+                track,
+                start,
+                frames,
+                (key, rack_keys),
+                self.aid,
+            );
         }
     }
 
@@ -296,7 +348,9 @@ impl Processors for Strand<'_, '_> {
         params: ParameterBlock<'_>,
     ) {
         // SAFETY: see above.
-        unsafe { self.song.effect(id, start, frames, key, params) };
+        unsafe {
+            self.song.effect(id, start, frames, key, (params, self.aid));
+        };
     }
 
     fn boundary(&mut self, node: NodeId, frames: &[Frame]) {
@@ -311,6 +365,19 @@ pub(crate) struct Caller<'a, 'm, 'f> {
     pub monitor: Option<&'m mut MonitorSource<'f>>,
     pub offline: Option<&'a mut OfflinePool>,
     pub waves: Option<&'a mut Waves>,
+}
+
+impl Caller<'_, '_, '_> {
+    /// Call `render` with whoever is free while the calling thread renders one device.
+    fn aided(&mut self, render: impl FnOnce(&Song<'_>, &mut MidiScratch, Aid<'_>)) {
+        let idle = self.waves.as_deref().and_then(Waves::idle);
+        let aid = match (self.offline.as_deref(), &idle) {
+            (Some(pool), _) => Aid::Offline(pool),
+            (None, Some(idle)) => Aid::Idle(idle),
+            (None, None) => Aid::None,
+        };
+        render(&self.song, self.scratch, aid);
+    }
 }
 
 impl Processors for Caller<'_, '_, '_> {
@@ -343,17 +410,10 @@ impl Processors for Caller<'_, '_, '_> {
         {
             return;
         }
-        // SAFETY: see above.
-        unsafe {
-            song.source(
-                self.scratch,
-                track,
-                start,
-                frames,
-                (key, rack_keys),
-                self.offline.as_deref(),
-            );
-        }
+        self.aided(|song, scratch, aid| {
+            // SAFETY: see above.
+            unsafe { song.source(scratch, track, start, frames, (key, rack_keys), aid) };
+        });
     }
 
     fn effect(
@@ -364,8 +424,15 @@ impl Processors for Caller<'_, '_, '_> {
         key: Sidechain<'_>,
         params: ParameterBlock<'_>,
     ) {
-        // SAFETY: see above.
-        unsafe { self.song.effect(id, start, frames, key, params) };
+        self.aided(|song, _, aid| {
+            let aid = if id.node == NodeId::Master {
+                Aid::None
+            } else {
+                aid
+            };
+            // SAFETY: see above.
+            unsafe { song.effect(id, start, frames, key, (params, aid)) };
+        });
     }
 
     fn boundary(&mut self, node: NodeId, frames: &[Frame]) {
@@ -393,6 +460,8 @@ impl Processors for Caller<'_, '_, '_> {
 pub(crate) struct Statistics {
     /// Strands rendered by workers.
     pub completed: AtomicU64,
+    /// Chains and voice groups of a track rendering alone that workers took.
+    pub parts: AtomicU64,
     pub helpers: AtomicU64,
 }
 
@@ -430,10 +499,11 @@ pub(crate) struct Waves {
 impl Waves {
     /// Schedule the strips that can leave the audio thread. A strip with any
     /// hosted processor stays there as a whole, as in canProcessTrackParallel.
+    /// `parts` is how many workers and the caller can share the busiest device.
     pub(crate) fn prepare(
         mixer: &mut Mixer,
         (tracks, effects, midi): (&[TrackSource], &Effects, Option<&MidiRender>),
-        project: &ProjectDocument,
+        (project, parts): (&ProjectDocument, usize),
         pool: impl FnOnce(usize) -> Result<WorkerPool, RenderError>,
     ) -> Result<Option<Self>, RenderError> {
         let parallel: Vec<bool> = tracks
@@ -448,13 +518,14 @@ impl Waves {
         let width = mixer.prepare_waves(
             |track| parallel[track],
             |id| matches!(id.node, NodeId::Track(track) if parallel[track]),
+            if parts > 1 { 1 } else { 2 },
         );
-        if width < 2 {
+        if width == 0 || width.max(parts) < 2 {
             return Ok(None);
         }
-        let pool = pool(width - 1)?;
+        let pool = pool(width.max(parts) - 1)?;
         if pool.workers() == 0 {
-            mixer.prepare_waves(|_| false, |_| false);
+            mixer.prepare_waves(|_| false, |_| false, 2);
             return Ok(None);
         }
         let rows = project.manifest()["tracks"].as_array();
@@ -523,6 +594,27 @@ impl Waves {
         }
     }
 
+    /// The workers, for one device that renders alone, once the caller needs them.
+    fn idle(&self) -> Option<Idle<'_>> {
+        self.schedule.is_assisted().then_some(Idle(self))
+    }
+
+    /// A hosted reply cannot spend the time that the caller waited for a worker.
+    fn charge(&self, waited: Duration) {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(hosted) = &self.hosted {
+            hosted.charge_insert_wait(waited);
+        }
+        #[cfg(not(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        )))]
+        let _ = waited;
+    }
+
     /// Keep the measured load across a graph edit.
     pub(crate) fn continue_from(&mut self, old: &mut Self) {
         std::mem::swap(&mut self.schedule, &mut old.schedule);
@@ -570,12 +662,14 @@ impl Waves {
                 ..
             } = &*self;
             let shared = &wave;
+            let idle = self.idle().filter(|_| tasks.len() == 1);
+            let aid = idle.as_ref().map_or(Aid::None, |idle| Aid::Idle(idle));
             let waited = pool.run(tasks.len(), helpers, &|lane, at| {
                 let began = Instant::now();
                 let Task { strand, filled } = tasks[at];
                 // SAFETY: a lane is one thread.
                 let scratch = unsafe { lanes[lane].write() };
-                let mut strip = Strand { song, scratch };
+                let mut strip = Strand { song, scratch, aid };
                 // SAFETY: the pool runs each task once.
                 unsafe { shared.run_shared(strand, start, filled, &mut strip) };
                 costs[at].store(began.elapsed().as_nanos() as u64, Relaxed);
@@ -587,26 +681,18 @@ impl Waves {
                 self.timing.task(Duration::from_nanos(cost.load(Relaxed)));
             }
             self.timing.phase += phase.elapsed();
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
-            if let Some(hosted) = &self.hosted {
-                hosted.charge_insert_wait(waited);
-            }
-            #[cfg(not(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            )))]
-            let _ = waited;
+            self.charge(waited);
         }
         // RenderGraphWaves.cpp:153-176 renders the rest of the level afterwards.
+        let idle = self.idle();
+        let aid = idle.as_ref().map_or(Aid::None, |idle| Aid::Idle(idle));
         for strand in 0..wave.len() {
             if stays(&self.armed, &wave, strand) {
                 let filled = fill(&mut wave, strand);
                 let mut strip = Strand {
                     song,
                     scratch: &mut *scratch,
+                    aid,
                 };
                 wave.run(strand, start, filled, &mut strip);
             }

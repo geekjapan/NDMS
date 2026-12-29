@@ -2611,7 +2611,7 @@ pub(crate) fn meter_at(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstrumentKeys<'a> {
     pub notes: ndms_racks::NoteTimelines<'a>,
-    pub pool: Option<&'a rayon_core::ThreadPool>,
+    pub helpers: Option<&'a dyn ndms_instruments::Helpers>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
     pub stopped: bool,
     pub offline: bool,

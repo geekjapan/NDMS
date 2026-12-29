@@ -902,6 +902,7 @@ impl Graph {
         &mut self,
         mut source: impl FnMut(usize) -> bool,
         mut effect: impl FnMut(EffectId) -> bool,
+        narrowest: usize,
     ) -> usize {
         let owners: Vec<_> = self
             .stages
@@ -961,7 +962,7 @@ impl Graph {
         waves
             .steps
             .extend(serial.map(|(_, index)| Step::Stage(index)));
-        if width > 1 {
+        if width >= narrowest {
             self.waves = waves;
         }
         width

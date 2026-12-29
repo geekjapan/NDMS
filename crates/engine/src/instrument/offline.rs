@@ -133,7 +133,7 @@ fn render(
             unreachable!()
         };
         let keys = InstrumentKeys {
-            pool: Some(pool),
+            helpers: Some(pool),
             ..Default::default()
         };
         instrument.begin_part_block();

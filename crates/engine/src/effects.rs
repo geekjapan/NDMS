@@ -1294,6 +1294,17 @@ impl Effects {
             })
     }
 
+    /// Prepare the racks to share their chains with idle workers. Returns into how many
+    /// parts the widest one can split.
+    pub(crate) fn reserve_helpers(&mut self) -> usize {
+        let inserts = self.tracks.iter_mut().flatten().flatten();
+        let parts = inserts.map(|insert| match insert {
+            Insert::Rack(rack) => rack.reserve_helpers(),
+            _ => 0,
+        });
+        parts.max().unwrap_or(0)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_leaf_parameter(&mut self, track: usize, parameter: u32, value: f32) {
         let Some(Insert::Leaf(effect)) = &mut self.tracks[track][0] else {
@@ -1360,7 +1371,11 @@ impl EffectBlock<'_> {
         frames: &mut [Frame],
         key: MixerSidechain<'_>,
         automation: ParameterBlock<'_>,
-        (tracks, midi_cc): (crate::Tracks<'_>, &[crate::midi_effects::CcRoute]),
+        (tracks, midi_cc, helpers): (
+            crate::Tracks<'_>,
+            &[crate::midi_effects::CcRoute],
+            Option<&dyn ndms_instruments::Helpers>,
+        ),
     ) -> bool {
         let Some(slot) = id.slot else { return false };
         let segment = self.segment(id.node);
@@ -1559,12 +1574,17 @@ impl EffectBlock<'_> {
             let block = &mut frames[offset..end];
             effect.set_ramp_frames(ramp);
             match effect {
-                Insert::Rack(rack) => rack.process_with_sidechains(block, context, |path| {
-                    let &[child] = path else { return None };
-                    let key = automation.rack_sidechain(child)?;
-                    // SAFETY: the caller guarantees a finished keying track.
-                    unsafe { effect_sidechain(tracks, key, offset, end) }
-                }),
+                Insert::Rack(rack) => rack.process_with_helpers(
+                    block,
+                    context,
+                    |path| {
+                        let &[child] = path else { return None };
+                        let key = automation.rack_sidechain(child)?;
+                        // SAFETY: the caller guarantees a finished keying track.
+                        unsafe { effect_sidechain(tracks, key, offset, end) }
+                    },
+                    helpers,
+                ),
                 _ => effect.process(block, context),
             }
             offset = end;

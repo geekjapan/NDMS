@@ -60,8 +60,13 @@ impl Default for Schedule {
 }
 
 impl Schedule {
+    /// Whether the caller needs the workers to finish in time.
+    pub fn is_assisted(&self) -> bool {
+        matches!(self.mode, Mode::Assisted { .. })
+    }
+
     pub fn helpers(&self, available: usize, jobs: usize) -> usize {
-        if matches!(self.mode, Mode::Solo { .. }) || jobs < 2 || available == 0 {
+        if !self.is_assisted() || jobs < 2 || available == 0 {
             return 0;
         }
         let target = 0.5 * (1.0 - self.serial).max(0.25);

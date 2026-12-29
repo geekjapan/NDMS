@@ -36,7 +36,7 @@ use crate::{
     live_midi::SoundingTrack,
     midi_effects::CcRoute,
     parallel::ParallelRenderError,
-    strands::{Faults, Song, Tracks},
+    strands::{Aid, Faults, Song, Tracks},
     workgroup,
 };
 
@@ -1101,7 +1101,7 @@ impl Worker {
                     let keys = (None, RackKeyBlock::default());
                     // SAFETY: only this thread uses the worker's tracks.
                     unsafe {
-                        song.source(&mut self.scratch, track, start, output, keys, None);
+                        song.source(&mut self.scratch, track, start, output, keys, Aid::None);
                     }
                 }
                 for insert in 0..inserts {
@@ -1112,7 +1112,7 @@ impl Worker {
                     let (key, parameters) =
                         (Sidechain::unconnected(&[]), ParameterBlock::default());
                     // SAFETY: as above, and the source has rendered.
-                    unsafe { song.effect(id, start, output, key, parameters) };
+                    unsafe { song.effect(id, start, output, key, (parameters, Aid::None)) };
                 }
                 offset += span;
                 start += span as u64;

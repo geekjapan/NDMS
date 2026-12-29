@@ -248,6 +248,78 @@ fn song() -> ProjectDocument {
     .unwrap()
 }
 
+/// Songs with one track to render at a time: racks on a track and a return, a drum
+/// rack inside an Instrument Rack, and an Aurora chord.
+fn alone() -> [ProjectDocument; 3] {
+    let child = |kind| Child {
+        kind,
+        ..Child::default()
+    };
+    let chains = |kinds: &[i32], effects: &[i32]| -> Vec<_> {
+        let chain = |(index, &kind): (usize, &i32)| Chain {
+            instrument: child(kind),
+            effects: effects.iter().copied().map(child).collect(),
+            trigger: 48 + index as i32,
+            pan: 0.3 - index as f32 * 0.1,
+            ..Chain::default()
+        };
+        kinds.iter().enumerate().map(chain).collect()
+    };
+    let rack = |kind, chains| RackState {
+        chains,
+        ..RackState::empty(kind)
+    };
+    let save = |doc: ProjectDocument, rack: &RackState| {
+        doc.with_plugin_state(&rack.encode().unwrap()).unwrap()
+    };
+    let track = |instrument: Value, devices: Value| {
+        json!({"type":1, "instrument":instrument, "midiClips":notes(48), "volume":0.3,
+               "devices":devices, "sends":[0.4]})
+    };
+    let song = |doc: ProjectDocument, track: Value, devices: Value| {
+        doc.with_manifest(
+            json!({"formatVersion":39, "transport":{"bpm":120}, "tracks":[
+            track, {"type":2, "returnIndex":0, "devices":devices}]}),
+        )
+        .unwrap()
+    };
+
+    let instruments = rack(RackKind::Instrument, chains(&[6, 0, 6, 0, 6], &[1]));
+    let effects = rack(RackKind::Audio, chains(&[-1; 5], &[1, 3]));
+    let (doc, instruments) = save(ProjectDocument::new(), &instruments);
+    let (doc, effects) = save(doc, &effects);
+    let audio = json!([{"builtinKind":5, "state":effects}]);
+    let racks = song(
+        doc,
+        track(json!({"kind":3, "state":instruments}), audio.clone()),
+        audio,
+    );
+
+    let kit = rack(RackKind::Drum, chains(&[6, 0, 6, 0, 6, 0], &[]));
+    let carrier = Chain {
+        instrument: Child {
+            payload: ndms_racks::Payload::Rack(Box::new(kit)),
+            ..child(4)
+        },
+        ..Chain::default()
+    };
+    let carrier = rack(RackKind::Instrument, vec![carrier]);
+    let (doc, carrier) = save(ProjectDocument::new(), &carrier);
+    let drums = track(json!({"kind":3, "state":carrier}), json!([]));
+    let drums = song(doc, drums, json!([]));
+
+    let chord: Vec<_> = (0..16)
+        .map(|note| json!({"pitch":36 + 3 * note, "velocity":0.6, "start":0, "length":3}))
+        .collect();
+    let mut aurora = track(json!({"kind":5}), json!([]));
+    aurora["midiClips"] = json!([{"startBeat":0, "lengthBeats":4, "notes":chord}]);
+    [
+        racks,
+        drums,
+        song(ProjectDocument::new(), aurora, json!([])),
+    ]
+}
+
 fn parallel_song(doc: &ProjectDocument, threads: &RenderThreads) -> Renderer {
     let mut renderer = Renderer::prepare(doc, RATE).unwrap();
     renderer.use_render_threads(threads);
@@ -337,10 +409,44 @@ fn instruments_racks_routes_and_live_input_match_the_serial_render_bit_for_bit()
 }
 
 #[test]
-fn rendering_on_any_thread_neither_allocates_nor_frees() {
-    let doc = song();
+fn a_track_that_renders_alone_shares_its_chains_and_voices_bit_for_bit() {
+    // RenderGraphWaves.cpp:126 and 668. The reference waits for load as well.
     let threads = RenderThreads::new(Some(3));
-    let mut renderer = parallel_song(&doc, &threads);
+    for (index, doc) in alone().iter().enumerate() {
+        for block in [64, 512, 333] {
+            let mut serial = Renderer::prepare(doc, RATE).unwrap();
+            let mut parallel = parallel_song(doc, &threads);
+            assert!(parallel.waves.as_ref().unwrap().idle().is_none());
+            let blocks = 16_384 / block;
+            let mut taken = 0;
+            for position in [0, 3001] {
+                for renderer in [&mut serial, &mut parallel] {
+                    renderer.seek(position);
+                }
+                let expected = render(&mut serial, blocks, block);
+                let actual = render(&mut parallel, blocks, block);
+                assert!(expected.peak() > 0.01, "song {index}");
+                actual.check(&expected, &format!("song {index}, block {block}"));
+                let parts = parallel.waves.as_ref().unwrap().stats.parts.load(Relaxed);
+                assert!(parts > taken, "song {index}, block {block}");
+                taken = parts;
+            }
+        }
+    }
+    assert_eq!(threads.pool().unwrap().health().failed_workers(), 0);
+}
+
+#[test]
+fn rendering_on_any_thread_neither_allocates_nor_frees() {
+    let [racks, drums, aurora] = alone();
+    for doc in [song(), racks, drums, aurora] {
+        allocates_nowhere(&doc);
+    }
+}
+
+fn allocates_nowhere(doc: &ProjectDocument) {
+    let threads = RenderThreads::new(Some(3));
+    let mut renderer = parallel_song(doc, &threads);
     let mut main = [[0.0; 2]; 256];
     // Every lane takes exactly one task while the others wait for it.
     let on_every_thread = |task: &(dyn Fn() + Sync)| {
@@ -366,7 +472,7 @@ fn rendering_on_any_thread_neither_allocates_nor_frees() {
     });
     assert_eq!(counts.into_inner().unwrap(), [Some(0); 4]);
     let stats = &renderer.waves.as_ref().unwrap().stats;
-    assert!(stats.completed.load(Relaxed) > 0);
+    assert!(stats.completed.load(Relaxed) + stats.parts.load(Relaxed) > 0);
 }
 
 struct Sink {

@@ -764,13 +764,15 @@ impl Mixer {
 
     /// Build the dependency schedule on the control thread from the sources and
     /// inserts that may leave the calling thread. Returns the widest wave.
-    /// Below two, the graph keeps its plain order.
+    /// Below `narrowest`, the graph keeps its plain order. Two spreads tracks. One also
+    /// hands out a track that renders alone.
     pub fn prepare_waves(
         &mut self,
         source: impl FnMut(usize) -> bool,
         effect: impl FnMut(EffectId) -> bool,
+        narrowest: usize,
     ) -> usize {
-        self.graph.prepare_waves(source, effect)
+        self.graph.prepare_waves(source, effect, narrowest)
     }
 
     /// Overwrite Main and the optional Cue output, handing independent strands

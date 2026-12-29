@@ -1026,7 +1026,7 @@ fn waves_resolve_current_keys_before_reducing_routes_and_feedback() {
         let tempo = TempoMap::constant(120.0).unwrap();
         let mut mixer = Mixer::prepare_inserts(&doc, &tempo, 48_000, 7, |_| 0).unwrap();
         if order != Order::Plain {
-            assert!(mixer.prepare_waves(|_| sources, |_| true) >= 2);
+            assert!(mixer.prepare_waves(|_| sources, |_| true, 2) >= 2);
         }
         let mut strips = Strips::new(order);
         let mut pcm = vec![];
@@ -1111,7 +1111,7 @@ impl Processors for Shape {
 fn wave_shapes(tracks: Value, width: usize) -> Vec<Vec<(NodeId, bool, usize)>> {
     let tempo = TempoMap::constant(120.0).unwrap();
     let mut mixer = Mixer::prepare_inserts(&document(tracks), &tempo, 48_000, 16, |_| 0).unwrap();
-    assert_eq!(mixer.prepare_waves(|_| true, |_| true), width);
+    assert_eq!(mixer.prepare_waves(|_| true, |_| true, 2), width);
     let mut shape = Shape::default();
     mixer.process_waves(
         0,

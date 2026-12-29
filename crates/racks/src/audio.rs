@@ -9,7 +9,7 @@ use serde_json::json;
 use crate::{
     Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedTelemetry,
     MacroMapping, RackControl, RackError, RackHosts, RackKind, RackReadback, RackState, hosted,
-    lanes::{self, KEYS, Keys, LANES, Lane},
+    lanes::{self, KEYS, Keys, LANES, Lane, MIN_FRAMES},
     preview::{Level, Write},
 };
 
@@ -662,6 +662,10 @@ impl AudioRack {
         if self.chains.is_empty() {
             return;
         }
+        // Only an offline render may allocate here.
+        if self.lanes.is_empty() && helpers.is_some_and(|helpers| helpers.is_offline()) {
+            self.reserve_helpers();
+        }
         let ramp = std::mem::take(&mut self.ramp_frames);
         let cap = self.buffers[0].len();
         for (i, frames) in frames.chunks_mut(cap).enumerate() {
@@ -744,7 +748,9 @@ impl AudioRack {
             }
             let helpers = helpers.filter(|_| {
                 let sounding = self.chains.iter().filter(|chain| chain.sounds(zone));
-                sounding.clone().count() <= self.lanes.len() && is_worth_splitting(sounding)
+                count >= MIN_FRAMES
+                    && sounding.clone().count() <= self.lanes.len()
+                    && is_worth_splitting(sounding)
             });
             let sounding = self.chains.iter_mut().enumerate();
             let sounding = sounding.filter(|(_, chain)| chain.sounds(zone));

@@ -9,6 +9,9 @@ pub(crate) const LANES: usize = 64;
 /// Most sidechain keys that the chains of one round can use.
 pub(crate) const KEYS: usize = 128;
 
+/// Waking a worker costs more than fewer frames. A tempo curve renders frame by frame.
+pub(crate) const MIN_FRAMES: usize = 16;
+
 /// Nota splits a rack with five chains, or with three that have three effects.
 pub(crate) fn is_worth_splitting(chains: usize, effects: usize) -> bool {
     chains >= 5 || (chains >= 3 && effects >= 3)

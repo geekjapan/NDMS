@@ -264,6 +264,11 @@ fn phrase() -> Vec<(usize, Vec<MidiEvent>)> {
     ]
 }
 
+/// A block below 16 frames is not worth waking a worker.
+fn splittable(blocks: &[(usize, Vec<MidiEvent>)]) -> usize {
+    blocks.iter().filter(|(frames, _)| *frames >= 16).count()
+}
+
 #[test]
 fn a_callback_splits_what_the_reference_splits() {
     // RackInstrument.cpp:637 and DrumRack.cpp:236: five chains, or three with three effects.
@@ -296,7 +301,7 @@ fn a_callback_splits_what_the_reference_splits() {
         assert_eq!(helpers.take(), (0, 0), "split without its buffers");
         assert_eq!(pair[1].reserve_helpers(), tasks);
         assert!(compare(&mut pair, &helpers, &phrase()) > 0.01);
-        let blocks = phrase().len();
+        let blocks = splittable(&phrase());
         let expected = if tasks > 0 {
             (blocks, blocks * tasks)
         } else {
@@ -318,7 +323,7 @@ fn a_nested_drum_rack_keeps_its_keys_and_splits_when_its_carrier_does_not() {
         assert_eq!(pair[1].reserve_helpers(), 6);
         let helpers = Backwards::default();
         assert!(compare(&mut pair, &helpers, &phrase()) > 0.01);
-        let blocks = phrase().len();
+        let blocks = splittable(&phrase());
         assert_eq!(helpers.take(), (blocks, blocks * tasks));
     }
 }
@@ -468,7 +473,7 @@ fn an_audio_rack_splits_its_parallel_chains_and_keeps_its_sound() {
             }
             at += frames;
         }
-        let expected = if tasks > 0 { (5, 5 * tasks) } else { (0, 0) };
+        let expected = if tasks > 0 { (4, 4 * tasks) } else { (0, 0) };
         assert_eq!(helpers.take(), expected);
     }
 }

@@ -112,6 +112,13 @@ impl HybridObserver {
             .map_or(0, |s| s.completed.load(Ordering::Relaxed))
     }
 
+    /// Chains and voice groups rendered by workers for a track that had no other beside it.
+    pub fn callback_worker_parts(&self) -> u64 {
+        self.waves
+            .as_ref()
+            .map_or(0, |s| s.parts.load(Ordering::Relaxed))
+    }
+
     /// Workers the widest wave can use, excluding the caller.
     pub fn track_capacity(&self) -> usize {
         self.capacity
@@ -330,10 +337,18 @@ impl Renderer {
             return Ok(None);
         }
         let threads = self.render_threads.clone();
+        let sources = self.tracks.iter_mut().map(|track| match track {
+            TrackSource::Instrument(source) => source.instrument.reserve_helpers(),
+            _ => 0,
+        });
+        let parts = sources
+            .max()
+            .unwrap_or(0)
+            .max(self.effects.reserve_helpers());
         let waves = Waves::prepare(
             &mut self.mixer,
             (&self.tracks, &self.effects, self.midi.as_ref()),
-            project,
+            (project, parts),
             |width| match threads {
                 Some(threads) => threads.pool(),
                 None => {
@@ -556,7 +571,7 @@ impl Renderer {
         self.ahead = None;
         self.hybrid = None;
         if self.waves.take().is_some() {
-            self.mixer.prepare_waves(|_| false, |_| false);
+            self.mixer.prepare_waves(|_| false, |_| false, 2);
         }
     }
 }

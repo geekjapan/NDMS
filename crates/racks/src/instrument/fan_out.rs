@@ -10,7 +10,7 @@ use super::{
     BlockDsp, BlockRouting, Branch, EVENT_CAPACITY, Frame, InstrumentRack, MidiEvent,
     SidechainResolver, Source,
 };
-use crate::lanes::{KEYS, Keys, LANES, Lane, is_worth_splitting};
+use crate::lanes::{KEYS, Keys, LANES, Lane, MIN_FRAMES, is_worth_splitting};
 
 /// Buffers that let several chains sound at once. Empty until something splits the rack.
 #[derive(Default)]
@@ -118,7 +118,7 @@ impl InstrumentRack {
         if helpers.is_offline() {
             frames >= 128 && self.sounding().count() > 1 && self.branches.iter().all(Branch::splits)
         } else {
-            !self.fan_out.lanes.is_empty() && self.has_enough_chains()
+            frames >= MIN_FRAMES && !self.fan_out.lanes.is_empty() && self.has_enough_chains()
         }
     }
 }
