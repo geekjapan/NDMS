@@ -35,8 +35,8 @@ mod scene_capture;
 mod source_reads;
 mod versions;
 
-pub(crate) use authoring::{DraftOrigin, valid_script_id};
-pub(crate) use midi_runs::midi_tool_label;
+pub(crate) use authoring::DraftOrigin;
+pub(crate) use midi_runs::{midi_tool_label, valid_midi_tool_id};
 pub(crate) use scene_capture::SceneCapture;
 
 const PAGE_BYTES: usize = 4096;
@@ -2677,9 +2677,13 @@ impl ScriptPanel {
                 self.review = Some(review);
             }
             Intent::Revoke => {
-                self.revoke_approval();
-                if let Some(review) = &self.review {
-                    self.remembered.forget(session, &review.bundle)?;
+                if let Some(verification) = &mut self.pending_approval {
+                    verification.cancelled = true;
+                } else {
+                    self.revoke_approval();
+                    if let Some(review) = &self.review {
+                        self.remembered.forget(session, &review.bundle)?;
+                    }
                 }
             }
             Intent::StartWatch => self.start_event_watch(session)?,

@@ -345,3 +345,89 @@ fn f2352_reimported_library_bytes_never_inherit_a_missing_items_approval() {
     assert!(view.send(&mut session, Intent::Run).is_err());
     assert!(!session.can_undo());
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2327_library_mapping_never_falls_back_to_the_project_tool_with_the_same_id() {
+    use crate::midi_monitor::tool_learn::Trigger;
+    use ndms_session::LaunchSource;
+    let (root, _, mut session) = fixture(TOOL.as_bytes());
+    let state = root.path().canonicalize().unwrap().join("state");
+    let id = entries(session.document())[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let directory = legacy(&state, &id, "script", &TOOL.replace("135", "164"));
+    let mut view = View::new(&state);
+    view.click(&mut session, "Review Synthetic");
+    view.click(&mut session, REMEMBER);
+    view.settle(&mut session);
+    let project = view.panel.midi_learn_target(&session).unwrap().id;
+    assert_eq!(project, id);
+    view.click(&mut session, "Open script library");
+    view.click(&mut session, "Review library tool");
+    view.click(&mut session, REMEMBER);
+    view.settle(&mut session);
+    let library = view
+        .panel
+        .midi_learn_target(&session)
+        .expect("library Run is assignable")
+        .id;
+    assert_ne!(library, project);
+
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    let send = |view: &mut View, session: &mut ProjectSession, id: &str| {
+        view.panel.queue_midi_tools(
+            session,
+            &view.ctx,
+            vec![Trigger {
+                stamp: session.stamp(),
+                id: id.into(),
+                source: LaunchSource::Note {
+                    channel: 0,
+                    number: 60,
+                },
+                value: None,
+            }],
+        );
+        view.panel
+            .poll_midi_tools(session, &view.ctx, ScriptTransport::default(), None);
+        view.settle(session);
+    };
+    send(&mut view, &mut session, &library);
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 164.);
+    session.undo(session.stamp()).unwrap();
+    fs::write(directory.join(format!("{id}.js")), TOOL).unwrap();
+    send(&mut view, &mut session, &library);
+    assert!(!session.can_undo());
+    send(&mut view, &mut session, &project);
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 135.);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2352_cancelling_an_approval_for_new_bytes_preserves_the_last_approved_version() {
+    let (root, file, mut session) = fixture(TOOL.as_bytes());
+    let state = root.path().canonicalize().unwrap().join("state");
+    let mut view = View::new(&state);
+    view.click(&mut session, "Review Synthetic");
+    view.click(&mut session, REMEMBER);
+    view.settle(&mut session);
+    fs::write(&file, TOOL.replace("135", "175")).unwrap();
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    view.click(&mut session, "Review Synthetic");
+    view.click(&mut session, REMEMBER);
+    view.click(&mut session, "Cancel approval");
+    view.settle(&mut session);
+    assert!(view.send(&mut session, Intent::Run).is_err());
+    assert!(view.shows(&mut session, "Changes since last approval on this PC"));
+    fs::write(&file, TOOL).unwrap();
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    assert_eq!(view.panel.palette_tools(&session).len(), 1);
+    assert!(!session.can_undo());
+}

@@ -23,8 +23,30 @@ fn item<'a>(session: &'a ProjectSession, id: &str) -> Option<&'a Value> {
     (matches.next().is_none() && Entry(entry).enabled()).then_some(entry)
 }
 
+pub(crate) fn valid_midi_tool_id(id: &str) -> bool {
+    authoring::valid_script_id(id.strip_prefix("library/").unwrap_or(id))
+}
+
 pub(crate) fn midi_tool_label(session: &ProjectSession, id: &str) -> Option<String> {
+    if let Some(local) = id.strip_prefix("library/") {
+        return valid_midi_tool_id(id).then(|| format!("library tool {}", &local[..8]));
+    }
     Some(display_source(Entry(item(session, id)?).label()))
+}
+
+fn midi_id<'a>(session: &'a ProjectSession, bundle: &'a BundleScript) -> Option<&'a str> {
+    if let Some(index) = bundle.project_index() {
+        bundle.unambiguous_id(session)?;
+        let entry = entries(session.document()).get(index)?;
+        entry["id"]
+            .as_str()
+            .filter(|id| authoring::valid_script_id(id) && Entry(entry).enabled())
+    } else {
+        bundle
+            .reference()
+            .strip_suffix(".tool.json")
+            .filter(|id| valid_midi_tool_id(id))
+    }
 }
 
 struct Queued {
@@ -143,13 +165,9 @@ fn arguments(
 }
 
 impl ScriptPanel {
-    fn midi_review<'a>(&self, session: &'a ProjectSession) -> Option<(&'a str, ApprovalLease)> {
+    fn midi_review<'a>(&'a self, session: &'a ProjectSession) -> Option<(&'a str, ApprovalLease)> {
         let review = self.review.as_ref()?;
-        let id = entries(session.document())
-            .get(review.bundle.project_index()?)
-            .filter(|entry| authoring::has_editable_id(entry))?["id"]
-            .as_str()?;
-        item(session, id)?;
+        let id = midi_id(session, &review.bundle)?;
         let fingerprint = review.bundle.fingerprint();
         let inspection = review.inspection.as_ref()?;
         if self.draft.is_some()
@@ -168,23 +186,21 @@ impl ScriptPanel {
         session: &ProjectSession,
         id: &str,
     ) -> Option<(KeptPaletteTool, &ToolDeclaration, ApprovalLease)> {
-        if self.draft.is_some() || !valid_script_id(id) {
+        if self.draft.is_some() || !valid_midi_tool_id(id) {
             return None;
         }
-        item(session, id)?;
-        self.retained_tools(session).find_map(|(key, tool)| {
-            let index = tool.bundle.project_index()?;
-            if entries(session.document())[index]["id"] != id
-                || tool.bundle.unambiguous_id(session).is_none()
-            {
-                return None;
-            }
-            Some((
-                key,
-                tool.declaration,
-                tool.host.approval_lease(tool.bundle.fingerprint())?,
-            ))
-        })
+        self.project_trust
+            .local_tools(session)
+            .find_map(|(key, tool)| {
+                if midi_id(session, &tool.bundle)? != id {
+                    return None;
+                }
+                Some((
+                    key,
+                    tool.declaration,
+                    tool.host.approval_lease(tool.bundle.fingerprint())?,
+                ))
+            })
     }
 
     pub(crate) fn midi_learn_target(&self, session: &ProjectSession) -> Option<Pick> {
@@ -205,29 +221,25 @@ impl ScriptPanel {
         triggers: Vec<Trigger>,
     ) {
         if triggers.is_empty()
-            || self.busy()
-                && !self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|run| run.midi().is_some())
+            || self.busy() && self.pending.as_ref().and_then(Pending::midi).is_none()
         {
             return;
         }
-        let reviewed = self.midi_review(session);
+        let mut approvals = BTreeMap::new();
+        if let Some((id, lease)) = self.midi_review(session) {
+            approvals.insert(id.to_owned(), Some(lease));
+        }
         for trigger in triggers {
             if trigger.stamp != session.stamp() {
                 continue;
             }
-            let approval = reviewed
-                .as_ref()
-                .filter(|(id, _)| *id == trigger.id)
-                .map(|(_, approval)| approval.clone())
-                .or_else(|| {
-                    self.retained_midi(session, &trigger.id)
-                        .map(|(_, _, lease)| lease)
-                });
-            if let Some(approval) = approval {
-                self.midi_runs.push(trigger, approval, Instant::now());
+            let lease = approvals.entry(trigger.id.clone()).or_insert_with(|| {
+                self.retained_midi(session, &trigger.id)
+                    .map(|(_, _, lease)| lease)
+            });
+            if let Some(approval) = lease {
+                self.midi_runs
+                    .push(trigger, approval.clone(), Instant::now());
                 ctx.request_repaint();
             }
         }
