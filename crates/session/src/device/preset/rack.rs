@@ -342,12 +342,7 @@ fn apply_preset(
                 &removed,
             )?;
             edit.sync_track_sidecars()?;
-            crate::rack_transactions::midi_learn::remap_chains(
-                edit.document.to_mut(),
-                track,
-                host,
-                &removed,
-            )?;
+            clear_chain_mappings(edit.document.to_mut(), track, host, rack_kind)?;
             (track, index)
         }
         _ => return Err(UNSUPPORTED),
@@ -368,6 +363,35 @@ fn apply_preset(
         row.remove("mosaicSamples");
     } else {
         row.insert("mosaicSamples".into(), Value::Array(samples));
+    }
+    Ok(())
+}
+
+// MidiLearn.cs stores chain gain/mute/solo by rack address, child parameters
+// by rack address and Sub, and nested pad parameters by outer chain instead.
+// The rack itself survives the edit, so its volume and macro bindings stay.
+fn clear_chain_mappings(
+    document: &mut ProjectDocument,
+    track: usize,
+    host: i32,
+    kind: RackKind,
+) -> Result<(), SessionError> {
+    let removed = |row: &Value| {
+        if crate::launch_mapping::row_index(row, "TrackIndex") != Some(track) {
+            return false;
+        }
+        let address = row["DeviceIndex"].as_i64();
+        match row["Kind"].as_u64() {
+            Some(12..=14) => address == Some(i64::from(host)) && row["ParamIndex"].is_u64(),
+            Some(23 | 24) => address == Some(i64::from(host)) && row["Sub"].is_u64(),
+            Some(27 | 29) => {
+                kind == RackKind::Instrument && row["DeviceIndex"].is_u64() && row["Sub"].is_u64()
+            }
+            _ => false,
+        }
+    };
+    if document.midi_map_rows().iter().any(removed) {
+        crate::launch_mapping::editable(document)?.retain(|row| !removed(row));
     }
     Ok(())
 }

@@ -1553,3 +1553,134 @@ fn f1659_review_retires_approval_even_for_identical_bypassed_state() {
         &[0xff, 0, 0x42]
     );
 }
+
+#[test]
+fn f1659_review_replaces_only_owned_chain_mappings_through_save() {
+    use ndms_session::{PluginId, RackHostedAddress};
+
+    let root = tempfile::tempdir().unwrap();
+    let plugin = PluginId::Vst2(42);
+    for (kind, stage, code, host) in [
+        (RackKind::Audio, DeviceKind::Audio, 5, 0),
+        (RackKind::Instrument, DeviceKind::Instrument, 3, -1),
+        (RackKind::Drum, DeviceKind::Instrument, 4, -1),
+    ] {
+        let mut old = example_rack(kind);
+        let branch = match &mut old.chains[0].instrument.payload {
+            Payload::Rack(pads) => &mut pads.chains[0],
+            _ => &mut old.chains[0],
+        };
+        branch.effects.push(Child {
+            plugin_id: plugin.to_string(),
+            payload: Payload::Bytes(vec![0, 255, 4]),
+            ..Child::default()
+        });
+        let old_bytes = old.encode().unwrap();
+        let mut document = fixture(&old, Value::Null).document().clone();
+        let binding = |target: i32, track: i32, rack: i32| {
+            json!({
+                "Kind":target, "TrackIndex":track,"DeviceIndex":rack,"ParamIndex":0,
+                "Sub":1, "Number":31, "ScopeTrackIndex":0, "Future":"preserved"
+            })
+        };
+        let mut keep = vec![
+            binding(11, 0, host),
+            binding(13, 0, 1),
+            binding(12, 1, host),
+            binding(23, 0, 1),
+            binding(28, 0, 0),
+            binding(100, 0, host),
+        ];
+        let mut discard = vec![
+            binding(12, 0, host),
+            binding(13, 0, host),
+            binding(14, 0, host),
+            binding(23, 0, host),
+        ];
+        if host == -1 {
+            discard.push(binding(24, 0, host));
+        }
+        let nested = [binding(27, 0, 0), binding(29, 0, 0)];
+        if kind == RackKind::Instrument {
+            discard.extend(nested);
+        } else {
+            keep.extend(nested);
+        }
+        let all = [keep.clone(), discard].concat();
+        *document.edit_midi_map().unwrap() = all.clone();
+        let source = root.path().join(format!("old-{kind:?}.nota"));
+        let mut session = ProjectSession::new(ndms_storage::save_as(&document, &source).unwrap());
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, stage, 0).unwrap();
+        let address = RackHostedAddress {
+            drum: (kind == RackKind::Instrument).then_some(0),
+            chain: 0,
+            slot: Some(1),
+        };
+        let edit = RackEdit::ActivateHostedChild {
+            chain: 0,
+            slot: Some(1),
+            plugin_id: plugin,
+        };
+        let activate = if let Some(outer_chain) = address.drum {
+            Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit,
+            }
+        } else {
+            Command::EditRack { rack, edit }
+        };
+        session.apply(session.stamp(), &[activate]).unwrap();
+        let old_id = session.rack_hosted_id(rack, address).unwrap();
+        let mut next = preset::capture_rack(&session, track, stage, 0).unwrap();
+        let stamp = session.stamp();
+        let preview = |preset: &RackPreset| {
+            session.preview_rack_replacement(stamp, rack, stage, code, preset)
+        };
+        let mut broken = next.clone();
+        broken.state.truncate(4);
+        assert!(preview(&broken).is_err());
+        drop(preview(&next).unwrap());
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().midi_map_rows(), all);
+        assert_eq!(session.rack_hosted_id(rack, address), Some(old_id));
+        assert_eq!(session.rack_state(rack).unwrap(), old);
+        let mut incoming = RackState::decode(kind, &next.state).unwrap();
+        incoming.chains[0].name = "New".into();
+        next.state = incoming.encode().unwrap();
+        session.commit_preview(preview(&next).unwrap()).unwrap();
+        assert_eq!(session.document().midi_map_rows(), keep);
+        assert_eq!(session.rack_hosted_id(rack, address), None);
+        let copy = root.path().join(format!("replacement-{kind:?}.nota"));
+        session
+            .mark_saved_as(ndms_storage::save_as(session.document(), &copy).unwrap())
+            .unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&copy).unwrap());
+        let restored = reopened
+            .device_id(reopened.track_id(0).unwrap(), stage, 0)
+            .unwrap();
+        assert_eq!(reopened.document().midi_map_rows(), keep);
+        assert_eq!(reopened.rack_state(restored).unwrap(), incoming);
+        assert_eq!(reopened.rack_hosted_id(restored, address), None);
+        assert!(address.child(&incoming).unwrap().bypassed);
+        session.undo(session.stamp()).unwrap();
+        let owner = &session.document().manifest()["tracks"][0];
+        let previous = if kind == RackKind::Audio {
+            &owner["devices"][0]
+        } else {
+            &owner["instrument"]
+        };
+        assert_eq!(session.document().midi_map_rows(), all);
+        assert_eq!(session.rack_hosted_id(rack, address), Some(old_id));
+        let file = session
+            .document()
+            .resolve_bundle_file(previous["state"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), old_bytes);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().midi_map_rows(), keep);
+        assert_eq!(session.rack_hosted_id(rack, address), None);
+        assert_eq!(session.rack_state(rack).unwrap(), incoming);
+    }
+}
