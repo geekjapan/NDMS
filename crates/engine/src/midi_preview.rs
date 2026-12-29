@@ -39,13 +39,22 @@ enum PreviewEdit {
         target: DeviceTarget,
         curve: Automation,
     },
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    Hosted {
+        insert: EffectId,
+        parameter: u32,
+        curve: crate::hosted::automation::TimedCurve,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceTarget {
     Insert(EffectId, Option<(usize, usize)>, usize),
     Instrument(usize, Address),
-    Midi(usize, usize, usize),
+    Midi(usize, usize, Option<(usize, usize)>, usize),
 }
 
 pub(crate) struct MidiSchedule {
@@ -204,10 +213,7 @@ impl MidiPreview {
         parameter: usize,
     ) -> Result<Self, RenderError> {
         let manifest = document.manifest();
-        let owner = match node {
-            NodeId::Track(track) => &manifest["tracks"][track],
-            NodeId::Master => &manifest["master"],
-        };
+        let owner = owner_row(manifest, node);
         let lane = &owner["automation"][index];
         let invalid = || RenderError::InvalidSetting("Invalid device automation preview".into());
         let slot = lane["deviceIndex"]
@@ -248,18 +254,84 @@ impl MidiPreview {
                 DeviceTarget::Instrument(track, address)
             }
             (NodeId::Track(track), Some(4), Some(slot)) if lane["chain"].is_null() => {
-                DeviceTarget::Midi(track, slot, parameter)
+                DeviceTarget::Midi(track, slot, None, parameter)
+            }
+            (NodeId::Track(track), Some(4), None) => {
+                let midi_slot = |value: &serde_json::Value| {
+                    value
+                        .as_i64()
+                        .and_then(|address| (-1000_i64).checked_sub(address))
+                        .and_then(|slot| usize::try_from(slot).ok())
+                };
+                let chain = lane["chain"]
+                    .as_u64()
+                    .and_then(|chain| usize::try_from(chain).ok())
+                    .ok_or_else(invalid)?;
+                let slot = midi_slot(&lane["slot"]).ok_or_else(invalid)?;
+                if lane["deviceIndex"] == -1 {
+                    DeviceTarget::Instrument(track, Address::ChainMidi(chain, slot, parameter))
+                } else {
+                    let host = midi_slot(&lane["deviceIndex"]).ok_or_else(invalid)?;
+                    DeviceTarget::Midi(track, host, Some((chain, slot)), parameter)
+                }
             }
             _ => return Err(invalid()),
         };
-        let points: Vec<ndms_mixer::Point> =
-            serde_json::from_value(lane["points"].clone()).map_err(|_| invalid())?;
-        if points.is_empty() {
-            return Err(invalid());
-        }
-        let curve = Automation::new(points).map_err(|_| invalid())?;
+        let curve = lane_curve(lane).ok_or_else(invalid)?;
         Ok(Self {
             edit: PreviewEdit::Device { target, curve },
+            sample_rate,
+            tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
+        })
+    }
+
+    /// Stage one edited lane of a hosted plug-in outside a rack.
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn prepare_hosted_automation(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        manual_tempo: Option<f64>,
+        insert: EffectId,
+        index: usize,
+    ) -> Result<Self, RenderError> {
+        let manifest = document.manifest();
+        let owner = owner_row(manifest, insert.node);
+        let device = match insert.slot {
+            Some(slot) => &owner["devices"][slot],
+            None => &owner["instrument"],
+        };
+        let lane = &owner["automation"][index];
+        let invalid = || RenderError::InvalidSetting("Invalid plug-in automation preview".into());
+        if lane["target"].as_i64() != Some(3)
+            || lane["suppressRead"] == true
+            || !lane["chain"].is_null()
+            || lane["deviceIndex"].as_i64().unwrap_or(-1)
+                != insert.slot.map_or(-1, |slot| slot as i64)
+        {
+            return Err(invalid());
+        }
+        let plugin: ndms_plugins::PluginId = device["pluginId"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(invalid)?;
+        let parameter = lane["pluginParamId"]
+            .as_str()
+            .and_then(|id| plugin.automation_parameter_number(id))
+            .ok_or_else(invalid)?;
+        let tempo = match manual_tempo {
+            Some(bpm) => TempoMap::constant(bpm)?,
+            None => TempoMap::from_manifest(manifest)?,
+        };
+        let curve = lane_curve(lane).ok_or_else(invalid)?;
+        Ok(Self {
+            edit: PreviewEdit::Hosted {
+                insert,
+                parameter,
+                curve: crate::hosted::automation::TimedCurve::new(curve, &tempo, sample_rate),
+            },
             sample_rate,
             tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
         })
@@ -353,9 +425,38 @@ impl MidiPreview {
             (PreviewEdit::Device { target, .. }, PreviewEdit::Device { target: old, .. }) => {
                 target == old
             }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (
+                PreviewEdit::Hosted {
+                    insert, parameter, ..
+                },
+                PreviewEdit::Hosted {
+                    insert: old_insert,
+                    parameter: old_parameter,
+                    ..
+                },
+            ) => (insert, parameter) == (old_insert, old_parameter),
             _ => false,
         }
     }
+}
+
+fn owner_row(manifest: &serde_json::Value, node: NodeId) -> &serde_json::Value {
+    match node {
+        NodeId::Track(track) => &manifest["tracks"][track],
+        NodeId::Master => &manifest["master"],
+    }
+}
+
+fn lane_curve(lane: &serde_json::Value) -> Option<Automation> {
+    let points: Vec<ndms_mixer::Point> = serde_json::from_value(lane["points"].clone()).ok()?;
+    if points.is_empty() {
+        return None;
+    }
+    Automation::new(points).ok()
 }
 
 impl Renderer {
@@ -378,6 +479,26 @@ impl Renderer {
         self.set_sample_phase(phase);
         self.continue_session_wires(previous, true);
         true
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn hosted_processor(&mut self, id: EffectId) -> Option<&mut crate::hosted::HostedProcessor> {
+        if id.slot.is_some() {
+            return self.effects.hosted_mut(id);
+        }
+        let NodeId::Track(track) = id.node else {
+            return None;
+        };
+        let TrackSource::Instrument(source) = self.tracks.get_mut(track)? else {
+            return None;
+        };
+        match &mut source.instrument {
+            crate::rack::TrackInstrument::Hosted(hosted) => Some(hosted),
+            _ => None,
+        }
     }
 
     /// Install a staged edit and return the previous data in the same storage.
@@ -447,7 +568,7 @@ impl Renderer {
                     };
                     source.automation.swap_curve(address, curve)
                 }
-                DeviceTarget::Midi(track, slot, parameter) => {
+                DeviceTarget::Midi(track, slot, child, parameter) => {
                     let Some(TrackSource::Instrument(source)) = self.tracks.get_mut(track) else {
                         return false;
                     };
@@ -455,9 +576,20 @@ impl Renderer {
                         .chain
                         .automation
                         .get_mut(slot)
-                        .is_some_and(|lanes| lanes.swap_curve(parameter, curve))
+                        .is_some_and(|lanes| lanes.swap_curve(child, parameter, curve))
                 }
             },
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            PreviewEdit::Hosted {
+                insert,
+                parameter,
+                curve,
+            } => self
+                .hosted_processor(*insert)
+                .is_some_and(|hosted| hosted.swap_curve(*parameter, curve)),
             PreviewEdit::Mixer {
                 target,
                 curve,

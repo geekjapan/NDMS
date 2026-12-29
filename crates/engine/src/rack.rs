@@ -469,7 +469,7 @@ impl TrackInstrument {
                 hosted.process_instrument(frames, start, events, keys.notes.expression)
             }
             Self::Leaf(leaf) => {
-                leaf.set_transport(beat, rate * 60.0 / bpm, !keys.stopped);
+                leaf.set_transport(beat, rate * 60.0 / bpm, keys.parked.is_none());
                 leaf.process_with_key_offline(frames, events, keys.direct, keys.pool);
             }
             Self::Custom(custom) => {
@@ -493,7 +493,7 @@ impl TrackInstrument {
                         start_frame: start,
                         beat,
                         bpm,
-                        playing: !keys.stopped,
+                        playing: keys.parked.is_none(),
                         beats_per_bar: meter.at_beat(beat).marker.beats_per_bar(),
                         sidechain: None,
                     },
@@ -977,7 +977,6 @@ impl TrackMidi {
             // Keep adjacent leaves in one chain so each device sees the
             // duration produced upstream, including an unknown live duration.
             let automation = match stage {
-                _ if matches!(sampling, Sampling::Stopped) => &[][..],
                 MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
                 MidiStage::Rack(slot, _) | MidiStage::Custom(slot, _) => {
                     std::slice::from_ref(&self.automation[*slot])

@@ -269,8 +269,14 @@ impl PlayedInstrument {
             } else {
                 frames.len() - offset
             };
-            self.automation
-                .apply(&mut self.instrument, clock, frame, beat, &mut span);
+            self.automation.apply(
+                &mut self.instrument,
+                clock,
+                keys.parked,
+                frame,
+                beat,
+                &mut span,
+            );
             if keys.offline
                 && let TrackInstrument::Rack(rack, _) = &mut self.instrument
             {
@@ -278,8 +284,14 @@ impl PlayedInstrument {
             }
             let end = offset + span;
             let count = events.partition_point(|event| (event.frame_offset as usize) < end);
-            self.automation
-                .fill_aurora_bends(&mut self.instrument, clock, frame, span, count != 0);
+            self.automation.fill_aurora_bends(
+                &mut self.instrument,
+                clock,
+                keys.parked,
+                frame,
+                span,
+                count != 0,
+            );
             let (current, remaining) = events.split_at_mut(count);
             for event in current.iter_mut() {
                 event.frame_offset -= offset as u32;
@@ -1322,7 +1334,7 @@ impl MidiRender {
     ) -> Option<&mut Vec<MidiEvent>> {
         let mut overflow = false;
         self.input.clear();
-        if !self.live.preview && !self.preview_releases.is_empty() {
+        if self.live.parked.is_none() && !self.preview_releases.is_empty() {
             let first = self
                 .preview_releases
                 .partition_point(|event| event.track < track);
@@ -1333,7 +1345,7 @@ impl MidiRender {
                 overflow |= !push_bounded(&mut self.input, event);
             }
         }
-        if self.live.preview {
+        if self.live.parked.is_some() {
             // The transport is stopped. Only the live input runs through this graph.
         } else if self.uses_player() {
             let first = self
@@ -1395,8 +1407,8 @@ impl MidiRender {
             return Some(&mut self.input);
         }
         self.output.clear();
-        let sampling = if self.live.preview {
-            Sampling::Stopped
+        let sampling = if let Some(frame) = self.live.parked {
+            Sampling::Parked(tempo.frame_to_beat(frame, rate))
         } else if self.active_slot(track).is_some() {
             Sampling::BlockStart
         } else {
@@ -1603,7 +1615,10 @@ impl MidiRender {
             },
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
-            stopped: self.live.preview,
+            parked: self
+                .live
+                .parked
+                .map(|frame| tempo.frame_to_beat(frame, rate)),
             ..keys
         };
         if keys.prepared.is_none() {
@@ -1622,7 +1637,7 @@ impl MidiRender {
                         instrument.bypass_fade = Some(fade);
                     }
                 }
-            } else if !self.live.preview
+            } else if self.live.parked.is_none()
                 && self.mode == Schedule::Session
                 && !instrument.dynamic_clock
             {
@@ -1638,7 +1653,7 @@ impl MidiRender {
                 instrument.render(tempo, rate, start, (frames, keys), events);
             }
         }
-        if playing && !self.live.preview {
+        if playing && self.live.parked.is_none() {
             for volume in &instrument.clip_volume {
                 volume.apply(frames, start, tempo, rate);
             }

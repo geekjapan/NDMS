@@ -888,7 +888,7 @@ impl Renderer {
         }
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
-            midi.begin_live_block(self.position, preview, &self.tracks);
+            midi.begin_live_block(self.position, preview_position, &self.tracks);
         }
         if !preview {
             self.preview_frame = None;
@@ -1161,7 +1161,6 @@ impl Renderer {
                         }
                         let (track, mut keys) =
                             keyed_source(tracks, index, instrument_key, rack_keys, start);
-                        keys.stopped = preview;
                         keys.offline = offline;
                         if keys.direct.is_none()
                             && rack_keys.is_empty()
@@ -2598,7 +2597,8 @@ pub(crate) struct InstrumentKeys<'a> {
     pub notes: ndms_racks::NoteTimelines<'a>,
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
-    pub stopped: bool,
+    /// The beat automation reads while the transport is stopped.
+    pub parked: Option<f64>,
     pub offline: bool,
     pub rack_replays: &'a [LiveMidiEvent],
     pub external_replays: &'a [LiveMidiEvent],
@@ -2704,7 +2704,7 @@ fn keyed_source<'a>(
             notes: ndms_racks::NoteTimelines::default(),
             pool: None,
             prepared: None,
-            stopped: false,
+            parked: None,
             offline: false,
             rack_replays: &[],
             external_replays: &[],
