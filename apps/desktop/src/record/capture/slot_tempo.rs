@@ -34,10 +34,8 @@ impl SlotClock {
 impl Capture {
     /// Whether this slot take can continue through a project tempo edit.
     pub(in crate::record) fn slot_takes_tempo(&self, project: &ProjectSession) -> bool {
-        // The inputs drop what follows a fixed end, so an edit that close waits for the landing.
-        let margin = u64::from(self.rate) / 10;
         self.slot_takes_edits()
-            && (self.span.punch_out).is_none_or(|end| self.now.saturating_add(margin) < end)
+            && self.can_move_end()
             && project.document().manifest()["transport"]["loopOn"] != true
     }
 
@@ -114,7 +112,9 @@ impl Capture {
     /// The exclusive end of a fixed length, wherever the take is in a tempo edit.
     pub(super) fn fixed_end(&self) -> Option<u64> {
         let slot = self.tempo.slot.as_ref();
-        self.span.punch_out.or(slot.and_then(|slot| slot.end))
+        (self.span.punch_out)
+            .or(slot.and_then(|slot| slot.end))
+            .or(self.punch_out())
     }
 
     /// End the take if the callback's events were lost before it reached an edit.

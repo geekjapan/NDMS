@@ -8,7 +8,7 @@ use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ProjectTempo, RecordingConfig, RecordingError, RecordingSpan, SessionSpan, TakeFrame,
+    LeadIn, ProjectTempo, RecordingConfig, RecordingError, RecordingSpan, SessionSpan, TakeFrame,
     passes::Passes, spool::MAX_TAKES,
 };
 
@@ -28,13 +28,28 @@ pub struct LoopRegion {
 impl LoopRegion {
     /// The loop for a playhead that keeps its sample, and the beat it lands on.
     pub fn keep_time(tempo: &TempoMap, beats: [f64; 2], rate: u32, position: u64) -> (f64, Self) {
-        let region = Self::landing(tempo, beats, rate, position as f64, false);
-        // Renderer::wrap_passed_loop tests the same rounded end.
-        if region.start + region.frames <= position {
-            let start = tempo.sample_at(beats[0], rate);
-            (beats[0], Self::landing(tempo, beats, rate, start, true))
+        let region = Self::reaching(tempo, beats, rate, position as f64);
+        let beat = if region.wrapped {
+            beats[0]
         } else {
-            (tempo.frame_to_beat(position, rate), region)
+            tempo.frame_to_beat(position, rate)
+        };
+        (beat, region)
+    }
+
+    /// The loop for a playhead that waits on `beat` until its take starts.
+    pub fn waiting(tempo: &TempoMap, beats: [f64; 2], rate: u32, beat: f64) -> Self {
+        Self::reaching(tempo, beats, rate, tempo.sample_at(beat, rate))
+    }
+
+    /// A playhead past the loop end continues from the loop start.
+    fn reaching(tempo: &TempoMap, beats: [f64; 2], rate: u32, sample: f64) -> Self {
+        let region = Self::landing(tempo, beats, rate, sample, false);
+        // Renderer::wrap_passed_loop tests the same rounded end.
+        if region.start + region.frames <= region.landing {
+            Self::landing(tempo, beats, rate, tempo.sample_at(beats[0], rate), true)
+        } else {
+            region
         }
     }
 
@@ -93,6 +108,8 @@ struct Tempo {
 pub struct LoopClock {
     rate: u32,
     epochs: Vec<Epoch>,
+    /// The edits before the take's first frame.
+    count_in: Vec<ProjectTempo>,
 }
 
 impl LoopClock {
@@ -105,7 +122,17 @@ impl LoopClock {
                 opens: true,
                 edit: None,
             }],
+            count_in: Vec::new(),
         }
+    }
+
+    /// The beats of an edited count-in, after `opening` led it in.
+    pub(crate) fn lead_in(&self, opening: &TempoMap) -> Option<LeadIn> {
+        let mut lead_in = LeadIn::new(opening, self.count_in.first()?.frame, self.rate);
+        for change in &self.count_in {
+            lead_in.edit(change);
+        }
+        Some(lead_in)
     }
 
     /// The transport's laps in a take over the song loop.
@@ -140,6 +167,9 @@ impl LoopClock {
         let last = self.epochs.last().expect("the opening laps");
         if frame < last.passes.begin() {
             return Err(RecordingError::Data("project tempo order"));
+        }
+        if change.count_in.is_some() {
+            self.count_in.push(*change);
         }
         let left = if change.held {
             change.beat

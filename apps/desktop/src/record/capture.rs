@@ -1749,7 +1749,11 @@ impl Capture {
             | SessionEventKind::TakeCarried { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
-                let frame = clock.frame.wrapping_add(offset);
+                if self.count_in.is_some() && self.tempo.played.is_some() {
+                    // A tempo changed in the count-in can put the playhead elsewhere.
+                    session.offset = self.span.start.wrapping_sub(clock.frame);
+                }
+                let frame = clock.frame.wrapping_add(session.offset);
                 if !session.waiting_for_snapshot || (exclusive && frame < self.span.start) {
                     self.report.problem = Some("Unexpected Session recording boundary.".into());
                     return;

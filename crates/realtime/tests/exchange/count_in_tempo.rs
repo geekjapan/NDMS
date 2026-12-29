@@ -264,3 +264,63 @@ fn a_count_in_refuses_every_other_graph_and_a_tempo_past_its_log() {
     audio.process(&mut [[0.; 2]; 16]);
     assert!(control.count_in_pending() && !control.snapshot().faulted);
 }
+
+#[test]
+fn a_take_counted_in_past_the_loop_end_starts_from_the_loop_start() {
+    let song = |bpm: u32, on: bool| {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "sceneCount": 1,
+                "transport": {"bpm": bpm, "loopOn": on, "loopStart": 2, "loopEnd": 6},
+                "tracks": [{"type": 1, "instrument": {"kind": 0}, "midiClips": [
+                    {"startBeat": 0, "lengthBeats": 64, "notes": [
+                        {"pitch": 48, "start": 0, "length": 64}
+                    ]}
+                ]}]
+            }))
+            .unwrap();
+        Renderer::prepare(&document, RATE).unwrap()
+    };
+    // Beat 4 at 120 BPM waits on beat 8 at 240 BPM and on beat 2 at 60 BPM. The loop takes it back
+    // only when the take starts: RenderBlockLoop.cpp 536-555, Transport.h 131-139.
+    for (tempos, on, landing) in [
+        (&[240][..], true, 24_000),
+        (&[240, 60], true, START),
+        (&[60, 240], true, 24_000),
+        (&[240], false, START),
+    ] {
+        let clock = CountInClock::new(4_000);
+        let (mut control, mut audio) = connect(song(120, on), FIRST);
+        let pass = control
+            .arm_arrangement_take(FIRST, START, clock.clone(), click(), true)
+            .unwrap()
+            .unwrap();
+        audio.process(&mut [[0.; 2]; BLOCK]);
+        for (index, &bpm) in tempos.iter().enumerate() {
+            control
+                .publish_take_tempo(revision(1 + index as u64), song(bpm, on))
+                .unwrap();
+            let mut block = [[0.; 2]; BLOCK];
+            assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+            // The playhead waits on its sample, past the loop end or not.
+            assert_eq!(control.snapshot().position, START);
+        }
+        let done = BLOCK * (1 + tempos.len());
+        let mut rest = vec![[0.; 2]; clock.frames() as usize + 1_000 - done];
+        assert_eq!(memory_operations(|| audio.process(&mut rest)), (0, 0));
+        let snapshot = control.snapshot();
+        assert_eq!(snapshot.position, landing + 1_000, "{tempos:?}");
+        assert_eq!(
+            snapshot.session_recording_position,
+            Some((pass.id(), START + 1_000))
+        );
+        let started = std::iter::from_fn(|| control.poll_session_event()).find_map(|event| {
+            match event.kind {
+                SessionEventKind::PassStarted { clock, .. } => Some(clock.frame),
+                SessionEventKind::Wrapped { .. } => panic!("{event:?}"),
+                _ => None,
+            }
+        });
+        assert_eq!(started, Some(landing));
+    }
+}

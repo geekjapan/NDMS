@@ -149,8 +149,13 @@ impl CountInClock {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Start {
-    /// The Session pass that opens with the take, and the frame that the take was armed on.
-    Arrangement(Option<((GraphStamp, SessionRequestId), u64)>),
+    Arrangement {
+        /// The Session pass that opens with the take, and the frame that the take was armed on.
+        pass: Option<((GraphStamp, SessionRequestId), u64)>,
+        /// Whether the playhead was before the loop end at any tempo of the count-in. It then
+        /// wraps there, even if it starts past it.
+        loops: bool,
+    },
     Slot(usize, usize),
 }
 
@@ -357,12 +362,14 @@ impl Audio {
 
     /// Keep the beats that are left, and the start of the take, on a graph with another tempo.
     /// The take goes on counting from the frame that it was armed on.
+    /// `loop_armed` tells whether the old graph would have wrapped at its loop end.
     /// A take whose track is gone stays on the old graph, and does not start.
     pub(crate) fn carry_tempo(
         &mut self,
         ratio: f64,
         (from, to): (GraphStamp, GraphStamp),
         frame: u64,
+        loop_armed: bool,
     ) {
         let Some(request) = &mut self.active else {
             return;
@@ -372,6 +379,9 @@ impl Audio {
         self.remaining = request.clock.frames().saturating_sub(self.elapsed);
         if let Some(boundary) = request.boundary.as_mut().filter(|b| b.stamp == from) {
             (boundary.stamp, boundary.frame) = (to, frame);
+            if let Start::Arrangement { loops, .. } = &mut boundary.start {
+                *loops |= loop_armed;
+            }
         }
     }
 
@@ -407,7 +417,7 @@ impl Audio {
             if !has_tail
                 && matches!(
                     active.boundary.map(|b| b.start),
-                    Some(Start::Arrangement(Some(_)))
+                    Some(Start::Arrangement { pass: Some(_), .. })
                 )
             {
                 active.prefix_done = true;

@@ -745,7 +745,7 @@ impl SessionAudio {
         self.event_loss.fetch_add(1, Ordering::Release);
     }
 
-    /// Open a take's pass on the frame that the take was armed on. A tempo held during its
+    /// Open a take's pass on the frame that the take was armed on. A tempo changed during its
     /// count-in can have moved the playhead from there.
     pub(crate) fn open_take(
         &mut self,

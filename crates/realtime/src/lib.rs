@@ -1583,7 +1583,10 @@ impl Control {
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
                 frame,
-                start: count_in::Start::Arrangement(session.map(|id| ((stamp, id), frame))),
+                start: count_in::Start::Arrangement {
+                    pass: session.map(|id| ((stamp, id), frame)),
+                    loops: false,
+                },
             }),
         )?;
         Ok(session.map(|id| self.session.pass(id)))
@@ -1627,7 +1630,7 @@ impl Control {
         let frames = clock.frames();
         self.count_in.request(version, clock, mixer, boundary)?;
         if let Some(boundary) =
-            boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement(_)))
+            boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement { .. }))
         {
             self.intent.position = SeekPosition::Frame(boundary.frame);
             self.intent.seek_version = self.intent.seek_version.wrapping_add(1);
@@ -2726,6 +2729,7 @@ impl AudioEndpoint {
                         graph.renderer.session_bpm() / current.renderer.session_bpm(),
                         (count_in_stamp, graph.render_stamp),
                         graph.renderer.position(),
+                        current.renderer.loop_armed(),
                     );
                 }
                 self.session.carry_take(
@@ -2833,7 +2837,7 @@ impl AudioEndpoint {
         let arrangement_running = arrangement_running
             || matches!(
                 self.count_in.boundary().map(|b| b.start),
-                Some(count_in::Start::Arrangement(_))
+                Some(count_in::Start::Arrangement { .. })
             );
         for _ in 0..requests {
             let Some(request) = self.session.next(|request| {
@@ -2974,12 +2978,16 @@ impl AudioEndpoint {
                 && let Some(boundary) = boundary
             {
                 match boundary.start {
-                    count_in::Start::Arrangement(Some((pass, armed))) => {
+                    count_in::Start::Arrangement { pass, loops } => {
                         self.run_renderer(|renderer, session, _, _| {
-                            session.open_take(renderer, pass, armed);
+                            if loops {
+                                renderer.enter_loop();
+                            }
+                            if let Some((pass, armed)) = pass {
+                                session.open_take(renderer, pass, armed);
+                            }
                         });
                     }
-                    count_in::Start::Arrangement(None) => {}
                     count_in::Start::Slot(track, scene) => {
                         let mut launched = false;
                         self.run_renderer(|renderer, _, _, _| {

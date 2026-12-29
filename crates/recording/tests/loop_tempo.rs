@@ -13,11 +13,13 @@ use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_recording::{
     AudioRoute, LoopClock, LoopRegion, MidiMode, MidiRoute, ProjectLoop, ProjectTempo, Recorder,
-    Recording, RecordingConfig, RecordingSpan, Source, open_with_manual_tempo,
+    Recording, RecordingConfig, RecordingSpan, Source, open_arrangement_with_midi_previews,
+    open_with_manual_tempo,
 };
 use ndms_session::{Command, ProjectSession};
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 const GENERATION: u64 = 7;
 const RATE: u32 = 48_000;
@@ -59,6 +61,16 @@ fn key(pitch: u8, on: bool) -> MidiEventKind {
             pitch,
             velocity: 0,
         }
+    }
+}
+
+fn midi(kind: MidiEventKind) -> MidiEvent {
+    MidiEvent {
+        frame_offset: 0,
+        track: 1,
+        role: 0,
+        channel: 0,
+        kind,
     }
 }
 
@@ -129,14 +141,7 @@ fn take(
             assert_eq!(stream.audio[0].push(GENERATION, begin, &pcm), pcm.len());
         }
         for &(frame, kind) in events {
-            let event = MidiEvent {
-                frame_offset: 0,
-                track: 1,
-                role: 0,
-                channel: 0,
-                kind,
-            };
-            assert_eq!(stream.midi.push(GENERATION, frame, &[event]), 1);
+            assert_eq!(stream.midi.push(GENERATION, frame, &[midi(kind)]), 1);
         }
         for &change in changes {
             recorder.follow_loop(&change).unwrap();
@@ -681,6 +686,122 @@ fn a_controller_lane_takes_each_lap_up_to_its_moved_end() {
             let next = points.partition_point(|point| number(&point["beat"]) <= beat);
             let actual = number(&points[next - 1]["value"]);
             assert!((actual - expected).abs() < 1e-6, "beat {beat}: {lane}");
+        }
+    }
+}
+
+#[test]
+fn a_loop_take_counted_in_at_another_tempo_opens_its_laps_there() {
+    // Beat 5 at 120 BPM. The count-in's edit comes with one beat left.
+    let begin = 120_000;
+    let left = 24_000;
+    let count_in = |bpm: f64| {
+        let map = TempoMap::constant(bpm).unwrap();
+        let beat = map.frame_to_beat(begin, RATE);
+        ProjectTempo {
+            frame: begin,
+            beat,
+            bpm,
+            previous: Some(120.),
+            held: false,
+            region: Some(LoopRegion::waiting(&map, LOOP, RATE, beat)),
+            count_in: Some(left),
+        }
+    };
+    // Keys before the take as (pitch, on, off) in frames of 120 BPM that were left, then keys in it.
+    let before = [(60, 48_000, 36_000), (61, 12_000, 6_000)];
+    for (bpm, played, expected) in [
+        // The take starts on beat 6.25 at 150 BPM and wraps 33,600 frames later.
+        (
+            150.,
+            vec![(62, 9_600, 19_200), (63, 28_800, 43_200)],
+            vec![
+                (60, 3., 0.5),
+                (61, 5.75, 0.25),
+                (62, 6.75, 0.5),
+                (63, 4., 0.5),
+                (63, 7.75, 0.25),
+            ],
+        ),
+        // Beat 10 at 240 BPM is past the loop end, so the take starts from beat 4.
+        (
+            240.,
+            vec![(62, 0, 12_000), (63, 42_000, 60_000)],
+            vec![
+                (60, 3., 0.5),
+                (61, 9.5, 0.25),
+                (62, 4., 1.),
+                (63, 4., 1.),
+                (63, 7.5, 0.5),
+            ],
+        ),
+    ] {
+        let change = count_in(bpm);
+        assert_eq!(change.region.unwrap().wrapped, bpm == 240.);
+        for finish in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let plan = config(begin, true, MidiMode::Overdub);
+            let (mut stream, mut recorder) =
+                open_arrangement_with_midi_previews(root.path(), plan, None, None).unwrap();
+            let end = begin + 120_000;
+            for (pitch, on, off) in before {
+                for (frames, down) in [(on, true), (off, false)] {
+                    let event = [midi(key(pitch, down))];
+                    assert_eq!(stream.midi.push_pickup(GENERATION, frames, &event), 1);
+                }
+            }
+            recorder.follow_loop(&change).unwrap();
+            assert!(stream.session.project_tempo(GENERATION, change));
+            recorder.complete_count_in().unwrap();
+            for (frame, kind) in notes(&played) {
+                assert_eq!(
+                    stream.midi.push(GENERATION, begin + frame, &[midi(kind)]),
+                    1
+                );
+            }
+            let pcm = (begin..end).map(level).collect::<Vec<_>>();
+            assert_eq!(stream.audio[0].push(GENERATION, begin, &pcm), pcm.len());
+            let directory = recorder.directory().to_owned();
+            assert!(recorder.flush());
+            // The loop plays the same notes back while the take goes on.
+            let mut session = project(json!([]), fixed());
+            session
+                .apply_manual(session.stamp(), &[Command::SetTempo { bpm }])
+                .unwrap();
+            let opening = TempoMap::constant(120.).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let heard = loop {
+                // The writer shares its notes a little after it flushes them.
+                let heard = recorder
+                    .midi_replay(end - 1)
+                    .map(|replay| (replay.prepare(session.document(), &opening, RATE)).unwrap());
+                match heard {
+                    Some(heard) if recorded(&heard).len() == expected.len() => break heard,
+                    heard => assert!(
+                        Instant::now() < deadline,
+                        "{:?}",
+                        heard.map(|h| recorded(&h))
+                    ),
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_notes(&heard, &expected);
+            let take = if finish {
+                recorder.finish(end).unwrap()
+            } else {
+                drop(recorder);
+                journal::recover_after_drop(&directory).unwrap()
+            };
+            let document = place(&take, bpm);
+            assert_notes(&document, &expected);
+
+            // The audio keeps the laps of 120 BPM: EngineRecording.cpp 201-240.
+            let frames = (take.takes().iter()).map(|take| take.frame_count);
+            assert_eq!(frames.collect::<Vec<_>>(), [LAP - 24_000, 48_000]);
+            let track = &document.manifest()["tracks"][0];
+            let beat = |frames: u64| 4. + frames as f64 * bpm / (60. * f64::from(RATE));
+            assert_eq!(number(&track["takes"][0]["originBeat"]), beat(24_000));
+            assert_eq!(number(&track["takes"][1]["originBeat"]), 4.);
         }
     }
 }
