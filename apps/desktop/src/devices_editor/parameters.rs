@@ -665,6 +665,35 @@ pub(super) fn parameters(
     })
 }
 
+/// The small card of an instrument that keeps its size in a "view" control.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(super) fn compact_view(node: &Value, values: &[f32]) -> bool {
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| Some(entry.kind) == super::instrument_control_kind(node))
+        .and_then(|entry| entry.parameters.iter().position(|p| p.id == "view"))
+        .is_some_and(|index| values.get(index).is_some_and(|&view| view >= 0.5))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) fn learnable_parameters(
+    document: &ProjectDocument,
+    stage: DeviceKind,
+    node: &Value,
+) -> impl Iterator<Item = (usize, String, f64, f64, f64)> {
+    let instrument = (stage == DeviceKind::Instrument && node["pluginId"].is_null())
+        .then(|| {
+            let values = ndms_instruments::read_parameter_values(document, node).ok()?;
+            parameters(stage, node, Some(&Ok(values))).ok()
+        })
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.snapshot && p.normalized().is_some())
+        .map(|p| (p.index, p.name.into_owned(), p.value, p.low, p.high));
+    learnable_effect_parameters(stage, node).chain(instrument)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) fn learnable_effect_parameters(
     stage: DeviceKind,

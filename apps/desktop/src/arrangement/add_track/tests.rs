@@ -252,6 +252,41 @@ fn f0366_arrangement_and_session_headers_share_add_after_and_recent() {
 }
 
 #[test]
+fn rhythm_from_recent_instruments_has_its_default_kit_in_one_undo() {
+    let mut ui = Ui::new(1440.);
+    ui.app.settings.current.recent_instruments = vec![Instrument::Builtin(12)];
+    let before = ui.session().document().manifest().clone();
+    let start = ui.session().stamp();
+    ui.right_click("Nested child");
+    ui.click("Add track ⏵");
+    ui.click("Recent");
+    ui.click("Rhythm");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while ui.session().stamp() == start {
+        ui.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "kit did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert_eq!(ui.session().stamp().revision, start.revision + 1);
+    let added = ui.selected();
+    assert_eq!(ui.session().track_index(added), Some(3));
+    assert_eq!(ui.row(added)["groupId"], 1);
+    assert_eq!(ui.row(added)["name"], "Rhythm");
+    assert_eq!(ui.row(added)["midiClips"][0]["lengthBeats"], 4.);
+    assert_eq!(
+        ui.session()
+            .rhythm_state(added)
+            .unwrap()
+            .factory_kit_id
+            .as_deref(),
+        Some(crate::browser::DEFAULT_RHYTHM_KIT)
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &before);
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
 fn f0366_compact_header_and_empty_area_keep_add_controls_reachable() {
     let mut ui = Ui::new(520.);
     ui.app.show_inspector = false;

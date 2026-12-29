@@ -14,9 +14,11 @@ use ndms_session::{
 };
 use serde_json::Value;
 
+use crate::arrangement::add_track::AddTrack;
 use crate::devices_editor::{TrackDrop, pristine_instrument, stage_values};
 
 const REQUEST: &str = "browser-device-drop";
+pub(crate) const RHYTHM: i32 = 12;
 
 type TaggedPatch = (PresetPatch, (String, String));
 
@@ -78,7 +80,7 @@ impl Source {
     fn builtin(&self) -> Option<i32> {
         match self {
             Self::Builtin(_, kind) => Some(*kind),
-            Self::Rhythm(_) => Some(12),
+            Self::Rhythm(_) => Some(RHYTHM),
             Self::Factory(preset) | Self::Mosaic(preset, _) => Some(preset.builtin_kind),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
@@ -186,6 +188,11 @@ pub(crate) enum Placement {
     Insert(usize),
     Replace(usize),
     ActivateInstrument,
+    /// The instrument menu and the palette name the instrument to replace, racks included.
+    /// `ask` is false when the user has already agreed to clear its routing and automation.
+    ReplaceInstrument {
+        ask: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +212,7 @@ pub(crate) enum Target {
         beat: f64,
         after: Option<TrackId>,
     },
+    AddTrack(AddTrack),
 }
 
 #[derive(Clone, Copy)]
@@ -294,8 +302,19 @@ impl Target {
                 source,
                 Source::Builtin(DeviceKind::Audio, _) | Source::Plugin(DeviceKind::Audio, ..)
             ),
-            Self::NewTrack { .. } => stage == DeviceKind::Instrument,
+            Self::NewTrack { .. } | Self::AddTrack(_) => stage == DeviceKind::Instrument,
         }
+    }
+
+    pub(crate) fn is_browser(self) -> bool {
+        !matches!(
+            self,
+            Self::AddTrack(_)
+                | Self::Track {
+                    placement: Placement::ReplaceInstrument { .. },
+                    ..
+                }
+        )
     }
 }
 
@@ -330,8 +349,11 @@ pub(crate) struct Plan {
 
 impl Request {
     fn queue(mut self, ctx: &Context) {
-        if matches!(self.source, Source::Builtin(DeviceKind::Instrument, 12))
-            && matches!(self.target, Target::NewTrack { .. } | Target::Track { .. })
+        if matches!(self.source, Source::Builtin(DeviceKind::Instrument, RHYTHM))
+            && matches!(
+                self.target,
+                Target::NewTrack { .. } | Target::Track { .. } | Target::AddTrack(_)
+            )
         {
             let kit = Arc::new(OnceLock::new());
             let worker = Arc::clone(&kit);
@@ -473,6 +495,14 @@ impl Request {
                 }
                 created_track = Some(track);
             }
+            Target::AddTrack(add) => {
+                let (track, setup) =
+                    crate::arrangement::add_track::commands(session, add, |_| None)
+                        .map_err(|error| error.to_string())?;
+                commands.extend(setup);
+                self.apply_preset(track, 0, &mut commands)?;
+                created_track = Some(track);
+            }
             Target::Master => {
                 let end =
                     stage_values(&session.document().manifest()["master"], DeviceKind::Audio).len();
@@ -504,7 +534,7 @@ impl Request {
                     let values = stage_values(node, stage);
                     let index = match placement {
                         Placement::End => values.len(),
-                        Placement::ActivateInstrument => {
+                        Placement::ActivateInstrument | Placement::ReplaceInstrument { .. } => {
                             return Err("This action requires an instrument.".into());
                         }
                         Placement::Insert(index) => index,
@@ -564,8 +594,12 @@ impl Request {
     ) -> Result<(), String> {
         let current = &node["instrument"];
         let activation = matches!(placement, Placement::ActivateInstrument);
+        let replacement = match placement {
+            Placement::ReplaceInstrument { ask } => Some(ask),
+            _ => None,
+        };
         let special = hosted(current) || current["kind"] == 20;
-        if matches!(current["kind"].as_i64(), Some(3 | 4)) {
+        if replacement.is_none() && matches!(current["kind"].as_i64(), Some(3 | 4)) {
             let device = session
                 .device_id(track, DeviceKind::Instrument, 0)
                 .ok_or("The instrument rack no longer exists.")?;
@@ -588,7 +622,7 @@ impl Request {
         let empty = current.is_null() || current["kind"] == -2;
         let same_preset_kind = self.source.is_preset()
             && current["kind"].as_i64() == self.source.builtin().map(i64::from);
-        if !empty && !pristine_instrument(current) {
+        if replacement.is_none() && !empty && !pristine_instrument(current) {
             *confirmation = Some("Replace the current instrument sound?");
         }
         if !same_preset_kind {
@@ -615,7 +649,10 @@ impl Request {
             }
         }
         self.apply_preset(track, 0, commands)?;
-        if (activation || special) && !empty {
+        let removed = commands
+            .iter()
+            .any(|command| matches!(command, Command::RemoveDevice { .. }));
+        if replacement.map_or(activation || special, |ask| ask && removed) && !empty {
             let preview = session
                 .preview(self.stamp, commands)
                 .map_err(|error| error.to_string())?;
