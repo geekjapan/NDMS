@@ -109,3 +109,188 @@ fn f2076_a_changed_failed_selection_needs_fresh_confirmation() {
     assert!(inspector.inventory_jobs().is_empty());
     assert!(inspector.mcp_catalog(session.stamp().generation).is_empty());
 }
+
+use egui::accesskit::{Action as Input, ActionRequest, TreeUpdate};
+
+const RESCAN: &str = "Search saved folders and rescan approved plug-ins";
+const FIND: &str = "Find plug-in candidates";
+const REVIEW: &str = "Review binary · Synthetic.so";
+
+struct Screen {
+    app: crate::Desktop,
+    ctx: Context,
+}
+
+impl Screen {
+    fn open(root: &Path) -> Self {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
+        let mut app = crate::Desktop::empty(Some(root), Vec::new());
+        app.replace(crate::project_template::new(), &ctx);
+        app.settings.current = serde_json::from_value(serde_json::json!({
+            "plugin_scan_paths": {"vst3": [root.join("vst3")], "vst2": [root.join("vst2")], "au": []}
+        })).unwrap();
+        app.settings.open_plugins();
+        let mut screen = Self { app, ctx };
+        screen.frame(None);
+        screen.click("VST2");
+        screen
+    }
+
+    fn frame(&mut self, event: Option<egui::Event>) -> TreeUpdate {
+        let app = &mut self.app;
+        self.ctx
+            .run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400., 1300.),
+                    )),
+                    events: event.into_iter().collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut actions = Vec::new();
+                    app.poll_plugin_editor(ctx, &mut actions);
+                    app.dispatch_frame_actions(ctx, actions);
+                    let session = &app.workspace.as_ref().unwrap().session;
+                    let catalog = app
+                        .device_editor
+                        .browser_plugin_catalog(session.stamp().generation);
+                    app.settings.show(
+                        ctx,
+                        true,
+                        &catalog,
+                        &[],
+                        Some((&mut app.device_editor, session)),
+                        |_, _, _| {},
+                    );
+                    app.tick_binary_selection(ctx);
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+    }
+
+    fn wait_for(&mut self, label: &str) -> TreeUpdate {
+        let deadline = Instant::now() + WORKER_TIMEOUT * 2;
+        loop {
+            let tree = self.frame(None);
+            let labels: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or(node.value()))
+                .collect();
+            if labels.contains(&label) {
+                return tree;
+            }
+            assert!(Instant::now() < deadline, "missing {label} in {labels:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn click(&mut self, label: &str) {
+        let tree = self.wait_for(label);
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some(label)
+                    && node.supports_action(Input::Click)
+                    && !node.is_disabled()
+            })
+            .unwrap_or_else(|| panic!("cannot click {label}"))
+            .0;
+        self.frame(Some(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Input::Click,
+            target,
+            data: None,
+        })));
+    }
+
+    fn live(&self) -> Vec<PluginDescriptor> {
+        let generation = self
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .stamp()
+            .generation;
+        self.app.device_editor.browser_plugin_catalog(generation)
+    }
+}
+
+fn synthetic(root: &Path) -> PathBuf {
+    let dir = root.join("vst2");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("Synthetic.so");
+    fs::copy(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap(), &file).unwrap();
+    file
+}
+
+#[test]
+#[ignore = "requires a sibling NDMS scanner and the self-built VST2 fixture"]
+fn f2076_settings_retry_first_failure_then_restore_only_history_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let file = synthetic(root.path());
+    let mut screen = Screen::open(root.path());
+    screen.click(RESCAN);
+    screen.wait_for("The approved plug-in scan finished.");
+    screen.click(REVIEW);
+    screen.click("Approve and scan");
+    let session = &screen.app.workspace.as_ref().unwrap().session;
+    screen
+        .app
+        .device_editor
+        .plugins
+        .binaries
+        .poll_with_worker(&screen.ctx, Some(session), || {
+            Ok(root.path().join("unavailable"))
+        });
+    screen
+        .wait_for("Could not scan Synthetic.so. The scanner could not read the selected plug-in.");
+    assert!(screen.live().is_empty());
+    screen.click(FIND);
+    let skipped = screen.wait_for("Previous failures skipped. Rescan to retry. 1");
+    assert!(!skipped.nodes.iter().any(|(_, n)| n.label() == Some(REVIEW)));
+    screen.click(RESCAN);
+    screen.wait_for("NDMS Gain · VST2 · NDMS · Effect");
+    let id = screen.live()[0].id;
+    assert!(!screen.app.workspace.as_ref().unwrap().session.is_dirty());
+    assert!(
+        fs::read_to_string(root.path().join("logs/plugin-scan.log"))
+            .unwrap()
+            .contains("completed=1 refreshed=1")
+    );
+    drop(screen);
+
+    let mut restarted = Screen::open(root.path());
+    restarted.wait_for("NDMS Gain · VST2 · NDMS · Effect · Review required");
+    assert!(restarted.live().is_empty());
+    assert!(
+        restarted
+            .app
+            .device_editor
+            .plugins
+            .binaries
+            .approved(id)
+            .is_none()
+    );
+    restarted.click(RESCAN);
+    restarted.wait_for(REVIEW);
+    assert!(restarted.live().is_empty());
+    assert!(restarted.app.pending_binary.is_none());
+    fs::write(file, b"replacement fixture").unwrap();
+    restarted.click(FIND);
+    let tree = restarted.wait_for(REVIEW);
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label().is_some_and(|v| v.starts_with("NDMS Gain")))
+    );
+    assert!(restarted.live().is_empty());
+}

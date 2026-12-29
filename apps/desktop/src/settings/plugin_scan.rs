@@ -289,7 +289,7 @@ impl Drop for Discovery {
 #[derive(Default)]
 pub(super) struct Editor {
     selected: usize,
-    history: catalog::View,
+    catalog: catalog::View,
     rescan: bool,
     scan: Option<Discovery>,
     results: Option<Results>,
@@ -304,11 +304,26 @@ impl Editor {
         roots: impl FnOnce() -> Roots,
         lang: Language,
     ) {
-        self.history.poll(ui, store, roots, lang, self.rescan);
+        self.catalog.poll(ui, store, roots, lang, self.rescan);
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.catalog.ready()
+    }
+
+    pub(super) fn previous(
+        &self,
+    ) -> impl Iterator<Item = (&ndms_plugins::PluginDescriptor, &Path)> {
+        self.catalog.history.records.values().flat_map(|record| {
+            record
+                .plugins
+                .iter()
+                .map(|plugin| (plugin, record.source.as_path()))
+        })
     }
 
     pub(super) fn search(&mut self, roots: Roots, lang: Language, rescan: bool) {
-        self.history = catalog::View::default();
+        self.catalog = catalog::View::default();
         self.rescan = rescan;
         self.scan = None;
         let (sender, receiver) = mpsc::channel();
@@ -467,13 +482,13 @@ impl Editor {
         } else {
             ui.weak(tr("Review each binary before scanning it."));
         }
-        if !self.history.ready() {
+        if !self.catalog.ready() {
             return None;
         }
         let held = |path: &Path| {
             !self.rescan
                 && self
-                    .history
+                    .catalog
                     .history
                     .records
                     .get(path)

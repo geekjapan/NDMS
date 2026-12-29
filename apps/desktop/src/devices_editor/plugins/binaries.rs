@@ -483,6 +483,7 @@ impl BinaryInspector {
         session: &ProjectSession,
         track: TrackId,
         index: usize,
+        visibility: &crate::settings::plugin_visibility::Visibility,
         commands: &mut Vec<Command>,
     ) {
         ui.collapsing("Native plug-ins", |ui| {
@@ -495,7 +496,11 @@ impl BinaryInspector {
                 self.choose(ui, session, track, format, None);
             }
             self.review(ui, track, None, false);
-            let mut found: Vec<_> = self.approved.values().collect();
+            let mut found: Vec<_> = self
+                .approved
+                .values()
+                .filter(|(plugin, _)| visibility.enabled(plugin.id))
+                .collect();
             found.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
             for (plugin, _) in found {
                 if plugin.instrument {

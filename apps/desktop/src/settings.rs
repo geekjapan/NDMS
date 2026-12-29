@@ -1119,6 +1119,9 @@ impl Language {
             "Hidden plug-ins cannot be added. Saved projects can still use them." => {
                 "非表示のプラグインは新規追加できません。保存済みのプロジェクトでは引き続き使えます。"
             }
+            "Approved this session" => "今回承認済み",
+            "Previous scans" => "以前の検査結果",
+            "Review required" => "使用前に要確認",
             "Detected plug-ins" => "検出されたプラグイン",
             "No plug-ins detected." => "プラグインは検出されていません。",
             "Effect" => "エフェクト",
@@ -3057,6 +3060,7 @@ impl Settings {
                                     ui,
                                     lang,
                                     catalog,
+                                    &self.plugin_scan_editor,
                                     &mut draft.plugin_visibility,
                                 );
                                 ui.separator();

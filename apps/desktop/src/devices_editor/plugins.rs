@@ -925,9 +925,11 @@ impl PluginInspector {
         session: &ProjectSession,
         track: TrackId,
         index: usize,
+        visibility: &crate::settings::plugin_visibility::Visibility,
         commands: &mut Vec<Command>,
     ) {
-        self.binaries.catalog(ui, session, track, index, commands);
+        self.binaries
+            .catalog(ui, session, track, index, visibility, commands);
         #[cfg(target_os = "macos")]
         ui.collapsing("Audio Units", |ui| {
             if ui
@@ -945,6 +947,9 @@ impl PluginInspector {
             }
             match &self.catalog {
                 Some(Ok(items)) => {
+                    if !visibility.enabled(APPROVED) {
+                        return;
+                    }
                     if let Some(plugin) = items.iter().find(|plugin| plugin.id == APPROVED) {
                         if ui.button(format!("Add {}", plugin.name)).clicked() {
                             commands.push(Command::InsertNamedHostedPlugin {
