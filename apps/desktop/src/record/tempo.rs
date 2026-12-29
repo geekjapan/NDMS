@@ -190,13 +190,12 @@ impl Pass {
             });
         }
         points.extend_from_slice(values);
+        // Keep the held interval visible even on a new lane with no later point.
+        let last = *values.last().unwrap();
+        if last.beat < end {
+            points.push(Point { beat: end, ..last });
+        }
         if let Some(right) = old.get(suffix) {
-            if points.last().is_some_and(|last| last.beat < end) {
-                points.push(Point {
-                    beat: end,
-                    ..*values.last().unwrap()
-                });
-            }
             if let Some(left) = suffix.checked_sub(1).and_then(|index| old.get(index)) {
                 points.last_mut().unwrap().curve =
                     left.curve * (right.beat - end) / (right.beat - left.beat);
