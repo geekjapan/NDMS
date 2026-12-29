@@ -793,6 +793,114 @@ fn wait_for_analysis(h: &mut Harness) -> Vec<Command> {
 }
 
 #[test]
+fn sampler_opens_damaged_legacy_state_and_recovers_through_the_card() {
+    let sample = Harness::with_audio(analysis_signal());
+    let (doc, reference) = sample
+        .session
+        .document()
+        .with_plugin_state(b"SLC1")
+        .unwrap();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["state"] = json!(reference);
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("legacy.nota");
+    ndms_storage::save_as(&doc.with_manifest(raw).unwrap(), &bundle).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let mut h = Harness {
+        ctx: card_test::test_context(),
+        editor: DeviceEditor::default(),
+        track: session.track_id(0).unwrap(),
+        session,
+    };
+    let (closed, _) = h.frame(vec![]);
+    h.click(card_test::text_position(&closed, "Sampler"));
+    let (_, shapes) = h.waveform();
+    assert_eq!(h.program(), SamplerProgram::default());
+    assert!(h.render().iter().flatten().any(|&v| v != 0.));
+    assert!(
+        h.click(card_test::text_position(&shapes, "Slice"))
+            .is_empty()
+    );
+    let edits = wait_for_analysis(&mut h);
+    h.apply(&edits);
+    let repaired = h.program();
+    assert_eq!(repaired.cuts(), &[-12000, -36000, -60000, -84000]);
+    h.session.undo(h.session.stamp()).unwrap();
+    let doc = h.session.document();
+    let state = doc.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(doc.resolve_bundle_file(state).unwrap()).unwrap(),
+        b"SLC1"
+    );
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), repaired);
+}
+
+#[test]
+fn sampler_grid_drag_commits_only_on_release_and_can_regenerate() {
+    let mut h = Harness::with_audio(vec![[0.25, -0.25]; 24_000]);
+    let mut program = h.program();
+    program.sliced = true;
+    program.source_bpm = 120.;
+    program.set_cuts(vec![1200]);
+    h.set_program(program);
+    for (method, field) in [("Beat cuts", " BPM"), ("Equal regions", "8")] {
+        let (_, shapes) = h.waveform();
+        let edits = h.click(card_test::text_position(&shapes, method));
+        h.apply(&edits);
+        let previous = h.program();
+        let (_, shapes) = h.waveform();
+        let start = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text)
+                    if (field == "8" && text.galley.text() == "8")
+                        || (field == " BPM"
+                            && text.galley.text().starts_with("120")
+                            && text.galley.text().ends_with(field)) =>
+                {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("editable grid setting");
+        let end = start + egui::vec2(80., 0.);
+        for events in [
+            vec![Event::PointerMoved(start), button(start, true)],
+            vec![Event::PointerMoved(start.lerp(end, 0.5))],
+            vec![Event::PointerMoved(end)],
+        ] {
+            assert!(
+                h.frame(events).1.is_empty(),
+                "{method} changed before release"
+            );
+        }
+        let edits = h.frame(vec![button(end, false)]).1;
+        assert_eq!(edits.len(), 1);
+        h.apply(&edits);
+        let next = h.program();
+        assert_ne!(next.cuts(), previous.cuts());
+        assert!(next.cuts().contains(&1200));
+        h.session.undo(h.session.stamp()).unwrap();
+        assert_eq!(h.program(), previous);
+        h.session.redo(h.session.stamp()).unwrap();
+        assert_eq!(h.program(), next);
+    }
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Clear cuts"));
+    h.apply(&edits);
+    assert!(h.program().cuts().is_empty());
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Generate"));
+    h.apply(&edits);
+    assert!(h.program().cuts().len() > 7);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert!(h.program().cuts().is_empty());
+}
+
+#[test]
 fn sampler_analyzes_selected_pcm_and_commits_slice_edits_once() {
     let mut h = Harness::with_audio(analysis_signal());
     let (wave, shapes) = h.waveform();
