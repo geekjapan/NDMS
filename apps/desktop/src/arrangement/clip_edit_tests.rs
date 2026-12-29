@@ -889,7 +889,8 @@ fn f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolat
 fn f0357_linked_track_marker_remains_visible_at_compact_height() {
     let mut ui = Harness::with_tracks(json!([
         {"type":3,"name":"Bus","editLink":true},
-        {"type":1,"name":"Part","groupId":0}
+        {"type":1,"name":"Part","groupId":0},
+        {"type":1,"name":"Double","groupId":0}
     ]));
     let w = ui.app.workspace.as_mut().unwrap();
     w.arrangement
