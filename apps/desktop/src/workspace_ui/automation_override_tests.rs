@@ -160,8 +160,10 @@ fn automation_override_indicators_and_release_from_arrangement() {
     let open = harness.frame(wide, click(lane)).0;
     assert!(node(&open, "Bass automation · Volume").is_some());
     let amber = color(AMBER);
-    assert!(marker(&open, 3., amber.gamma_multiply(0.4)));
-    assert!(!marker(&open, 3., amber));
+    // ArrangementView.AutoEditor.cs:466
+    let line = crate::theme::role("VizInk");
+    assert!(marker(&open, 3., line.gamma_multiply(0.4)));
+    assert!(!marker(&open, 3., line));
     assert!(before.shapes.iter().any(|shape| {
         matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == "A" && text.fallback_color == amber)
     }));

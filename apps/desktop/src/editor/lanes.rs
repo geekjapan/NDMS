@@ -404,7 +404,7 @@ impl Lanes {
             time,
             range: value_range,
             height: ui.available_height().clamp(48.0, 250.0),
-            tone: themed(AMBER),
+            tone: role("VizInk"), // ArrangementView.AutoEditor.cs:466
             cursor: None,
         };
         if let Some(edit) = self.graph(
@@ -542,18 +542,24 @@ impl Lanes {
                 _ => self.automation_range,
             };
             if let Some([from, to]) = visible {
-                painter.rect_filled(band(from, to), 0.0, themed(AMBER_WELL));
+                // ArrangementView.AutoRangeMove.cs:30-33
+                let lit = matches!(interaction, Interaction::Preview { .. })
+                    || response.hover_pos().is_some_and(hot) && !ui.input(|i| i.modifiers.shift);
+                let wash = ink(0x4CC2B0).gamma_multiply_u8(if lit { 0x45 } else { 0x30 });
+                painter.rect_filled(band(from, to), 0.0, wash);
             }
             interaction
         } else {
             Interaction::Inactive
         };
         if !controller.is_some_and(controller::gesture::pedal) {
-            painter.hline(
-                rect.x_range(),
-                rect.center().y,
-                Stroke::new(1.0, themed(GRID)),
-            );
+            // PianoRollView.Expression.cs:49-53, PianoRollView.Controllers.cs:327
+            let rest = match id {
+                Graph::Controller(128) | Graph::Expression(_, 0 | 2) => role("BorderStrong"),
+                Graph::Controller(_) => role("VizInk").gamma_multiply_u8(0x70),
+                _ => themed(GRID),
+            };
+            painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, rest));
         }
         let preview = match (controller, controller_edit) {
             (Some(cc), Some((controls, out))) => self.controller_edit(
@@ -585,7 +591,7 @@ impl Lanes {
             draw(&painter, shifted, plot.tone);
             if let Some([from, to]) = selection {
                 let band = band(from, to);
-                draw(&painter.with_clip_rect(band), points, themed(MUTED));
+                draw(&painter.with_clip_rect(band), points, role("TextDisabled"));
                 painter.text(
                     band.center_top() + vec2(0.0, 6.0),
                     Align2::CENTER_TOP,
@@ -599,7 +605,7 @@ impl Lanes {
             if let Some(preview) = &preview
                 && let Some(point) = preview.iter().find(|p| !points.contains(p))
             {
-                painter.circle_filled(screen(*point), 4.0, themed(INK));
+                painter.circle_filled(screen(*point), 4.0, role("Accent"));
             }
         }
         let caption = painter.text(
@@ -664,7 +670,7 @@ impl Lanes {
         {
             let new = location(pointer, old.curve);
             painter.line_segment([screen(old), screen(new)], Stroke::new(1.0, themed(INK)));
-            painter.circle_filled(screen(new), 4.0, themed(INK));
+            painter.circle_filled(screen(new), 4.0, role("Accent"));
             if response.drag_stopped_by(primary) {
                 self.graph_drag = None;
                 if !points
@@ -702,6 +708,12 @@ fn draw_curve(
     color: Color32,
 ) {
     if let Some(current) = current {
+        // ArrangementView.cs:3692,3696
+        let color = if points.is_empty() {
+            role("TextTertiary")
+        } else {
+            color
+        };
         let at = |time, value| {
             screen(Point {
                 time,
@@ -737,7 +749,7 @@ fn draw_curve(
             continue;
         }
         let stroke = if style.highlighted == Some(index) {
-            Stroke::new(2.5, themed(INK))
+            Stroke::new(2.5, role("Accent"))
         } else {
             Stroke::new(1.5, color)
         };
