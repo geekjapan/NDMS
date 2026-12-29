@@ -58,6 +58,15 @@ impl ManualTarget {
                 index,
                 ..
             } => Some(Self::RackMidi(rack, chain, slot, index)),
+            Command::EditRack {
+                rack,
+                edit:
+                    crate::RackEdit::SetMacro {
+                        index,
+                        value: Some(_),
+                        ..
+                    },
+            } => Some(Self::Parameter(rack, index)),
             Command::SetTempo { .. } => Some(Self::Tempo),
             _ => None,
         }
@@ -139,21 +148,20 @@ impl ManualTarget {
                 });
             }
             Self::Parameter(device, parameter) => {
-                let pos = ids.device_position(device)?;
-                let (target, device) = match pos.kind {
-                    DeviceKind::Audio => (2, pos.index as i64),
-                    DeviceKind::Midi => (4, pos.index as i64),
-                    DeviceKind::Instrument => {
-                        let node = crate::device::node(manifest, pos);
-                        parameter_id = ndms_instruments::named_automation_parameter(
-                            crate::device::code(node, pos.kind).ok()?,
-                            parameter,
-                        )
-                        .map(ParameterId::Builtin);
-                        (if parameter_id.is_some() { 3 } else { 2 }, -1)
-                    }
+                let location = crate::device::Location::resolve(ids, device).ok()?;
+                let kind = location.kind();
+                parameter_id = crate::device::code(location.node(manifest), kind)
+                    .ok()
+                    .and_then(|code| crate::device::automation_id(kind, code, parameter))
+                    .map(ParameterId::Builtin);
+                let named = if parameter_id.is_some() { 3 } else { 2 };
+                let (target, device) = match kind {
+                    DeviceKind::Audio => (named, location.index() as i64),
+                    DeviceKind::Midi => (4, location.index() as i64),
+                    DeviceKind::Instrument => (named, -1),
                 };
-                (Some(pos.track), target, device, parameter as i64)
+                let track = location.track().ok().map(|pos| pos.track);
+                (track, target, device, parameter as i64)
             }
         };
         locate_lane(manifest, track, |lane| {

@@ -13,7 +13,8 @@ use crate::{
 
 const MAX_BLOCK: usize = 16_384;
 const MAX_COMPENSATION: usize = 65_535;
-const MACRO_IDS: [&str; 8] = [
+/// RackCore.h:396 names a macro by its place, whatever the user calls it.
+pub const MACRO_IDS: [&str; 8] = [
     "macro1", "macro2", "macro3", "macro4", "macro5", "macro6", "macro7", "macro8",
 ];
 
