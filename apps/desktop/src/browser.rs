@@ -2467,14 +2467,21 @@ impl BrowserState {
             })
             .map(|path| audition::SampleInput::new(path.clone()).name());
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.spacing_mut().button_padding.x = 4.;
+            let action = if playing { "Stop" } else { "Play" };
+            let label = format!("{action} preview");
             let button = ui.add_enabled(
                 !blocked && (playing || current.is_some()),
-                theme::quiet_button(if playing {
-                    "Stop preview"
+                theme::quiet_button(if ui.available_width() < 180. {
+                    action
                 } else {
-                    "Play preview"
+                    &label
                 }),
             );
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), &label)
+            });
             if crate::workspace_ui::project_focus(ui, button).clicked() || space {
                 if playing {
                     self.requests.push(Request::StopAudition);
@@ -2483,18 +2490,11 @@ impl BrowserState {
                         .push(Request::DeviceAudition(generation, plan.clone(), 0.0));
                 }
             }
-            let auto = ui
-                .checkbox(&mut preferences.auto, "Auto")
-                .on_hover_text("Play when selecting a preset");
-            auto.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::Checkbox,
-                    auto.enabled(),
-                    preferences.auto,
-                    "Auto preview",
-                )
-            });
-            self.dirty |= crate::workspace_ui::project_focus(ui, auto).changed();
+            self.dirty |= sample_player::auto_button(
+                ui,
+                &mut preferences.auto,
+                "Play when selecting a preset",
+            );
             self.dirty |= self.preferences.sample_player.controls(
                 ui,
                 self.audition.as_ref().and_then(Audition::voice),
