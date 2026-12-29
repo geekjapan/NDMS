@@ -13,7 +13,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 
-from inventory import collect, collect_notices, release_version, sha256, source
+from inventory import collect, collect_notices, release_documents, release_version, sha256, source
 from native import glibc_symbols, text
 from package import (
     BUNDLE_ID, LINUX_LAUNCH_ASSETS, MANIFEST, TARGETS, artifact_name, file_inventory, file_names, layout,
@@ -107,7 +107,9 @@ def check_local(report, stage, tag, documents):
             issues.extend(name for name, data in documents.items()
                           if not data or not data.strip() or payload.find(data) < 0)
     return {"status": "FAIL" if issues else "PASS", "issues": issues, "tag": tag,
-            "expected_desktop_strings": markers, "release_documents": sorted(documents)}
+            "expected_desktop_strings": markers, "release_documents": sorted(documents),
+            "release_documents_sha256": {name: hashlib.sha256(data).hexdigest()
+                                         for name, data in documents.items() if data}}
 
 
 def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None, local_tag=None, all_targets=False):
@@ -136,7 +138,7 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None, loc
     archived.update(dict.fromkeys(launch_assets.values()))
     documents = []
     if local_tag is not None:
-        documents = ["CHANGELOG.md", *(f"docs/release-notes/{document['version']}.{lang}.md" for lang in ("en", "ja"))]
+        documents = release_documents(document["version"])
         archived.update(dict.fromkeys(documents))
     fonts = {}
     inferred_rust_sources = set()
@@ -220,7 +222,7 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None, loc
         cargo_inventory.append({
             "name": dep["name"], "version": dep["version"],
             "origin": {key: dep[key] for key in ("source", "repository", "local_manifest", "upstream_notice_source",
-                                             "declared_license_source")
+                                              "declared_license_source")
                        if dep.get(key)},
             "review_status": "REQUIRED" if has_notice else "MISSING",
             "notices_sha256": {name: notices[name] for name in dep["notices"]},

@@ -40,6 +40,10 @@ def release_version(repo):
     return version
 
 
+def release_documents(version):
+    return ["CHANGELOG.md", *(f"docs/release-notes/{version}.{lang}.md" for lang in ("en", "ja"))]
+
+
 def source(repo):
     paths = ("apps", "crates", "packaging", "tools/package", "AUTHORS", "LICENSE", "Cargo.toml", "Cargo.lock",
              "CHANGELOG.md", "docs/release-notes", "flake.nix", "flake.lock")
