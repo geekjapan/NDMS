@@ -870,3 +870,76 @@ fn f1022_count_in_cancel_releases_record_before_the_take_finishes() {
     ui.app.dispatch(Action::Stop, &ui.ctx);
     assert!(ui.session().document().manifest()["master"]["automation"].is_null());
 }
+
+#[test]
+fn f1022_tempo_drag_survives_loop_wrap_and_saves_its_release_or_stop() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "transport":{"bpm":120,"loopOn":true,"loopStart":2,"loopEnd":6},
+            "master":{"automation":[{"target":6,"points":[
+                {"beat":0,"value":120},{"beat":4,"value":120},{"beat":6,"value":120},{"beat":8,"value":90}
+            ]}]}
+        }))
+        .unwrap();
+    for stop in [false, true] {
+        let mut ui = Harness::new(document.clone());
+        let original = ui.session().document().manifest().clone();
+        let initial = ui.frame(vec![]);
+        ui.click(bounds(node(&initial, "Record").1).center());
+        ui.app.playback.playing = true;
+        ui.app.playback.beat = 5.;
+        let field = bounds(node(&ui.frame(vec![]), BPM).1).center();
+        ui.frame(vec![Event::PointerMoved(field), pointer(field, true)]);
+        let first = field + vec2(0., -40.);
+        let second = field + vec2(0., -80.);
+        ui.frame(vec![Event::PointerMoved(first)]);
+        ui.app.playback.beat = 5.75;
+        ui.frame(vec![]);
+        ui.app.playback.beat = 2.;
+        ui.frame(vec![]);
+        ui.app.playback.beat = 2.5;
+        ui.frame(vec![Event::PointerMoved(second)]);
+        assert_eq!(ui.session().document().manifest(), &original);
+        ui.app.playback.beat = 3.;
+        if stop {
+            ui.app.dispatch(Action::Stop, &ui.ctx);
+        }
+        ui.frame(vec![pointer(second, false)]);
+        let after = ui.session().document().manifest().clone();
+        let map = ui.session().playback_tempo().unwrap();
+        for (beat, bpm) in [
+            (1., 120.),
+            (2., 140.),
+            (2.5, 160.),
+            (3., 160.),
+            (4., 120.),
+            (5., 140.),
+            (6., 140.),
+            (8., 90.),
+        ] {
+            assert_eq!(map.bpm_at(beat), bpm, "beat {beat}, stop {stop}");
+        }
+        let points = after["master"]["automation"][0]["points"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            points.iter().filter(|point| point["beat"] == 6.0).count(),
+            1
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop-tempo.nota");
+        crate::files::save_copy(ui.session().document(), &path, false).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(TempoMap::from_manifest(reopened.manifest()).unwrap(), map);
+        assert_eq!(
+            reopened.manifest()["master"]["automation"],
+            after["master"]["automation"]
+        );
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(ui.session().document().manifest(), &original);
+        assert!(!ui.session().can_undo());
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(ui.session().document().manifest(), &after);
+    }
+}
