@@ -97,8 +97,6 @@ struct Burst {
 }
 
 struct RepeatFilter {
-    hz: f64,
-    octaves: f64,
     mode: usize,
     g: f64,
     k: f64,
@@ -115,6 +113,7 @@ struct RepeatMeter {
     wave_column: usize,
     started: usize,
     skipped: usize,
+    passes: f32,
     slice_beats: f32,
     pitch: f32,
     filter: [f32; 2],
@@ -132,9 +131,10 @@ impl Default for RepeatMeter {
             wave_column: usize::MAX,
             started: 0,
             skipped: 0,
+            passes: 0.,
             slice_beats: 0.25,
             pitch: 0.0,
-            filter: [0.0; 2],
+            filter: [949., 2.],
         }
     }
 }
@@ -161,18 +161,23 @@ impl BeatRepeat {
             beats = (beats * 2.0_f64.powi(-displacement)).clamp(1.0 / 16.0, 2.0);
         }
         let slice = (beats * spb).clamp(16.0, (self.ring.len() - 5) as f64);
-        let gate = (steps(self.params[5], 16) as f64 / 16.0 * interval * spb).max(slice) as usize;
+        let gate = (steps(self.params[5], 16) as f64 / 16.0 * interval * spb).max(slice);
         if let Some(meter) = &mut self.meter {
             meter.started = meter.started.saturating_add(1);
-            meter.slice_beats = (slice / spb) as f32;
-            meter.pitch = 0.0;
-            meter.filter = [0.0; 2];
+            // The display rounds the full gate before truncating to whole samples.
+            meter.passes = (gate / slice).round() as f32;
+            meter.slice_beats = beats as f32;
+            meter.pitch = (self.params[6] - 0.5) * 24.;
+            meter.filter = [
+                exp_map(self.params[11], 50., 18000.) as f32,
+                0.5 + self.params[12] * 3.,
+            ];
         }
         self.burst = Some(Burst {
             forced,
             base: self.write,
             slice,
-            gate,
+            gate: gate as usize,
             elapsed: 0,
             pass: 1,
             phase: 0.0,
@@ -184,29 +189,33 @@ impl BeatRepeat {
 }
 
 impl Burst {
-    fn advance_pass(&mut self, params: &[f32; 21], rate: f64) {
+    fn advance_pass(&mut self, params: &[f32; 21], rate: f64, meter: Option<&mut RepeatMeter>) {
         self.pass += 1;
         let repeats = (self.pass - 2) as f64;
         let base = (f64::from(params[6]) - 0.5) * 24.0;
         let pitch = base - f64::from(params[7]) * 6.0 * repeats;
         self.speed = 2.0_f64.powf(pitch / 12.0);
         self.gain = (1.0 - f64::from(params[9]) * 0.55).powf((self.pass - 1) as f64);
+        let mut octaves = 0.5 + f64::from(params[12]) * 3.0;
+        let mut hz = exp_map(params[11], 50.0, 18000.0);
+        if params[19] >= 0.5 {
+            octaves *= 0.75_f64.powf(repeats);
+            hz *= 2.0_f64.powf((pitch - base) / 12.0);
+        }
+        let hz = hz.clamp(20., 20000.);
+        let octaves = octaves.max(0.2);
+        if let Some(meter) = meter {
+            meter.pitch = pitch as f32;
+            meter.filter = [hz as f32, octaves as f32];
+        }
         self.filter = (params[10] >= 0.5).then(|| {
-            let mut octaves = 0.5 + f64::from(params[12]) * 3.0;
-            let mut hz = exp_map(params[11], 50.0, 18000.0);
-            if params[19] >= 0.5 {
-                octaves *= 0.75_f64.powf(repeats);
-                hz *= 2.0_f64.powf((pitch - base) / 12.0);
-            }
-            let width = 2.0_f64.powf(octaves.max(0.2));
+            let width = 2.0_f64.powf(octaves);
             let mode = steps(params[18], 2);
             let q = width.sqrt() / (width - 1.0);
             let q = if mode == 1 { q } else { q.max(0.5) };
-            let g = (PI * hz.clamp(20.0, 20000.0).min(rate * 0.45) / rate).tan();
+            let g = (PI * hz.min(rate * 0.45) / rate).tan();
             let k = 1.0 / q;
             RepeatFilter {
-                hz,
-                octaves: octaves.max(0.2),
                 mode,
                 g,
                 k,
@@ -400,7 +409,7 @@ impl Processor for BeatRepeat {
             if let Some(burst) = &mut self.burst {
                 if burst.pass == 1 {
                     if burst.elapsed + 1 >= burst.slice as usize {
-                        burst.advance_pass(&self.params, self.rate);
+                        burst.advance_pass(&self.params, self.rate, self.meter.as_deref_mut());
                     }
                 } else {
                     repeating = true;
@@ -423,7 +432,7 @@ impl Processor for BeatRepeat {
                     burst.phase += burst.speed;
                     if burst.phase >= burst.slice {
                         burst.phase -= burst.slice;
-                        burst.advance_pass(&self.params, self.rate);
+                        burst.advance_pass(&self.params, self.rate, self.meter.as_deref_mut());
                     }
                 }
                 if !burst.forced {
@@ -462,13 +471,6 @@ impl Processor for BeatRepeat {
                     } else {
                         value + meter_release * (*previous - value)
                     };
-                }
-                if let Some(burst) = &self.burst {
-                    meter.pitch = (12.0 * burst.speed.log2()) as f32;
-                    meter.filter = burst
-                        .filter
-                        .as_ref()
-                        .map_or([0.0; 2], |filter| [filter.hz as f32, filter.octaves as f32]);
                 }
                 if meter.timelining && beat >= 0.0 {
                     let phase = (beat / (2.0 * interval)).fract();
@@ -522,26 +524,19 @@ impl Processor for BeatRepeat {
     fn observed_scope(&self, output: &mut [f32]) {
         let Some(meter) = &self.meter else { return };
         let [phase, window, interval, bpm, bar, beat, beats_per_bar, _] = meter.clock;
-        let (state, pass, passes, forced, gain) =
-            self.burst
-                .as_ref()
-                .map_or((0.0, 0.0, 0.0, 0.0, 0.0), |burst| {
-                    (
-                        if burst.pass == 1 { 1.0 } else { 2.0 },
-                        burst.pass as f32,
-                        if burst.forced {
-                            0.0
-                        } else {
-                            (burst.gate as f64 / burst.slice).ceil() as f32
-                        },
-                        f32::from(u8::from(burst.forced)),
-                        if burst.pass == 1 {
-                            0.0
-                        } else {
-                            burst.gain as f32 * 10.0_f32.powf((self.params[8] - 0.5) * 24.0 / 20.0)
-                        },
-                    )
-                });
+        let (state, pass, forced, gain) =
+            self.burst.as_ref().map_or((0.0, 0.0, 0.0, 0.0), |burst| {
+                (
+                    if burst.pass == 1 { 1.0 } else { 2.0 },
+                    burst.pass as f32,
+                    f32::from(u8::from(burst.forced)),
+                    if burst.pass == 1 {
+                        0.0
+                    } else {
+                        burst.gain as f32 * 10.0_f32.powf((self.params[8] - 0.5) * 24.0 / 20.0)
+                    },
+                )
+            });
         let [input, repeat, out] = meter.levels.map(repeat_db);
         output[..30].copy_from_slice(&[
             input,
@@ -549,7 +544,7 @@ impl Processor for BeatRepeat {
             out,
             state,
             pass,
-            passes,
+            if forced > 0.5 { 0. } else { meter.passes },
             self.meter_phase,
             phase,
             window,

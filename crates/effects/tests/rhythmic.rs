@@ -524,3 +524,54 @@ fn beat_repeat_stops_scheduled_bursts_but_holds_the_manual_slice_until_release()
     assert_eq!((scope[3], scope[18], scope[24]), (0., 0., 1.));
     assert_eq!(scope[23], 2.);
 }
+
+#[test]
+fn beat_repeat_reports_pitch_filter_and_rounded_burst_length_during_capture_and_after_release() {
+    let rate = 8000;
+    // 5/16 of one beat is 1.25 slices. The burst length counts the capture.
+    let mut effect = prepare(
+        11,
+        &[
+            0.2,
+            0.,
+            0.4,
+            0.,
+            0.,
+            5. / 16.,
+            0.75,
+            0.5,
+            0.5,
+            0.,
+            0.,
+            0.5,
+            0.5,
+        ],
+        rate,
+    );
+    let observer = effect.enable_observation().unwrap();
+    let mut scope = [0.; 352];
+    assert!(effect.device_action(1, 0, 0.));
+    process(&mut effect, &mut [[0.2, -0.3]; 128], context(0, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!(&scope[3..6], &[1., 1., 1.]);
+    assert_eq!(scope[20], 6.);
+    assert!((scope[21] - 948.6833).abs() < 0.01);
+    assert_eq!(scope[22], 2.);
+    effect.set_parameter(15, 1.);
+    effect.set_parameter(19, 1.);
+    process(
+        &mut effect,
+        &mut [[0.2, -0.3]; 1600],
+        context(128, rate, None),
+    );
+    observer.read_scope(&mut scope);
+    assert_eq!(&scope[3..6], &[2., 3., 0.]);
+    assert_eq!(scope[20], 3.);
+    assert!((scope[21] - 948.6833 * 2f32.powf(-0.25)).abs() < 0.01);
+    assert_eq!(scope[22], 1.5);
+    effect.set_parameter(15, 0.);
+    process(&mut effect, &mut [[0.; 2]; 128], context(1728, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!(&scope[3..6], &[0., 0., 1.]);
+    assert_eq!(scope[20], 3.);
+}
