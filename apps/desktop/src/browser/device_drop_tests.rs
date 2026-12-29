@@ -1129,10 +1129,58 @@ fn f1706_dragging_a_reopened_plugin_preset_appends_to_the_target_without_enablin
     assert_eq!(session(&app).document().manifest(), &after);
 }
 
+fn rack_drop_target(
+    ctx: &Context,
+    app: &mut Desktop,
+    output: &mut egui::FullOutput,
+    label: &str,
+) -> Pos2 {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let target = loop {
+        if let Some(id) = control(output, label, accesskit::Action::Click) {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "rack did not load {label}");
+        std::thread::sleep(Duration::from_millis(5));
+        *output = desktop_draw(ctx, app, Vec::new());
+    };
+    // The short Devices dock may still be scrolling to the newly selected card.
+    desktop_draw(
+        ctx,
+        app,
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            target,
+            action: accesskit::Action::ScrollIntoView,
+            data: None,
+        })],
+    );
+    let mut previous = None;
+    loop {
+        *output = desktop_draw(ctx, app, Vec::new());
+        let position = text_position(output, label);
+        if let Some(at) = position
+            && previous == position
+        {
+            return at;
+        }
+        assert!(Instant::now() < deadline, "unsettled rack target {label}");
+        previous = position;
+    }
+}
+
 #[test]
 fn f1613_external_instrument_drag_layers_over_empty_and_populated_racks_without_approval() {
     use ndms_session::{RackEdit, RackHostedAddress};
-    for (kind, initial, note) in [(3, None, -1), (3, Some(6), -1), (4, Some(6), 37)] {
+    for (kind, initial, target, note) in [
+        (3, None, None, -1),
+        (3, Some(6), None, -1),
+        (4, Some(6), None, 37),
+        (3, None, Some("Add chain"), -1),
+        (3, Some(-1), Some("Chain 1"), -1),
+        (3, Some(6), Some("Chain 1"), -1),
+    ] {
         let ctx = context();
         let mut app = desktop(
             &ctx,
@@ -1171,11 +1219,27 @@ fn f1613_external_instrument_drag_layers_over_empty_and_populated_racks_without_
         }
         let before = session(&app).rack_state(rack).unwrap();
         let revision = session(&app).stamp().revision;
-        let output = search(&ctx, &mut app, "Layer fixt");
+        if target.is_some() {
+            app.dispatch(Action::SelectTrack(track), &ctx);
+            app.settings.current.dock_placement.detail =
+                crate::workspace_ui::dock::DetailPlacement::Center;
+            app.show_devices_detail();
+            let stamp = session(&app).stamp();
+            app.device_editor.select_palette_device(stamp, track, rack);
+        }
+        let mut output = search(&ctx, &mut app, "Layer fixt");
+        let to = if let Some(label) = target {
+            rack_drop_target(&ctx, &mut app, &mut output, label)
+        } else {
+            bounds(&output, "Layers arrangement lane").center()
+        };
         let source = text_position(&output, "Layer fixture").expect("plug-in browser row");
-        let to = bounds(&output, "Layers arrangement lane").center();
         drop(&ctx, &mut app, source, to);
-        assert_eq!(session(&app).stamp().revision, revision + 1);
+        assert_eq!(
+            session(&app).stamp().revision,
+            revision + 1,
+            "{target:?} over {initial:?}"
+        );
         let after = session(&app).rack_state(rack).unwrap();
         let chain = before.chains.len();
         assert_eq!(after.chains.len(), chain + 1);
