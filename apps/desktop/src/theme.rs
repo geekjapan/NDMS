@@ -8,11 +8,15 @@ use eframe::egui::{
 mod builtin;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
+pub(crate) mod menu;
+pub(crate) mod palette;
 mod preview;
 pub(crate) mod track_palette;
 mod typography;
 #[cfg(test)]
 pub(crate) use typography::mock_fonts;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use typography::use_installed_fonts;
 pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
@@ -74,7 +78,9 @@ pub fn strong(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub fn secondary(text: impl Into<String>) -> RichText {
-    RichText::new(text).font(readable(12.0)).color(color(MUTED))
+    RichText::new(text)
+        .font(readable(12.0))
+        .color(role_color("TextSecondary", color(MUTED)))
 }
 
 pub fn digits(text: impl Into<String>, size: f32) -> RichText {
@@ -307,6 +313,7 @@ fn appearance_style(
     visuals.faint_bg_color = shade(CANVAS);
     visuals.selection.bg_fill = shade(AMBER_WELL);
     visuals.selection.stroke = Stroke::new(1.0, builtin::color(AMBER).unwrap_or(AMBER));
+    visuals.text_cursor.stroke = visuals.selection.stroke;
     let widgets = &mut visuals.widgets;
     for (widget, fill, outline, ink) in [
         (&mut widgets.noninteractive, PANEL, LINE, MUTED),
@@ -382,5 +389,43 @@ mod accessibility_tests {
         assert!(ctx.memory(|m| m.has_focus(id)));
         frame(vec![Event::Text("検索".into())], true);
         assert_eq!(value, "検索");
+    }
+
+    #[test]
+    fn f1916_focused_combo_uses_the_live_skin_border_and_reverts() {
+        let ctx = egui::Context::default();
+        install_offscreen(&ctx, false);
+        let normal = ctx.style().visuals.selection.stroke;
+        let mut draft = templates().studio.data().clone();
+        draft["colors"]["Accent"] = serde_json::json!("#52DDB2");
+        let file = ndms_mcp::ThemeDraft::parse(&draft.to_string()).unwrap();
+        let combo = |focus| {
+            let mut rect = egui::Rect::NOTHING;
+            let output = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = egui::ComboBox::from_id_salt("input")
+                        .selected_text("Track")
+                        .show_ui(ui, |ui| ui.label("Track"))
+                        .response;
+                    if focus {
+                        response.request_focus();
+                    }
+                    rect = response.rect;
+                });
+            });
+            output
+                .shapes
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::Rect(button) if button.rect == rect => Some(button.stroke),
+                    _ => None,
+                })
+        };
+        let preview = SkinPreview::apply(&ctx, ndms_mcp::AppearanceLook::New, &file, true).unwrap();
+        let accent = Stroke::new(1.0, Color32::from_rgb(0x52, 0xdd, 0xb2));
+        assert_ne!(combo(true), Some(accent));
+        assert_eq!(combo(false), Some(accent));
+        drop(preview);
+        assert_eq!(combo(false), Some(normal));
     }
 }

@@ -16,11 +16,14 @@ use crate::settings::Shortcut;
 use crate::{Action, Desktop, View, Workspace, theme};
 
 mod devices;
+mod search;
 mod semantic;
 pub(crate) use devices::{Insert, UndoNotice};
 
 pub(crate) struct Palette {
     generation: u64,
+    settings_only: bool,
+    suggest_effects: bool,
     target: Option<(Stamp, ClipId)>,
     envelope_target: Option<EnvelopeTarget>,
     query: String,
@@ -201,8 +204,15 @@ pub(crate) struct ModularTarget {
 
 enum PaletteOrigin {
     Current,
-    Detached(devices::Target),
+    Detached(devices::Target, DetachedOrigin),
     Modular(ModularTarget),
+}
+
+pub(crate) enum DetachedOrigin {
+    Clip,
+    Chain,
+    Mixer,
+    Device,
 }
 
 pub(crate) const MODULAR_NODES: [(&str, &str); 7] = [
@@ -230,14 +240,12 @@ pub(crate) enum PaletteCommand {
     EditSelectedClips,
     FadeAtSplits,
     ShowScripts,
-    GraphicsSettings,
-    UpdateSettings,
     ImportCustomDevice,
     Envelope(EnvelopeCommand),
     Standard(StandardCommand),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsPage {
     Audio,
     Graphics,
@@ -255,6 +263,8 @@ pub(crate) enum StandardCommand {
     ShowView(View),
     AudioSettings,
     ShortcutSettings,
+    GraphicsSettings,
+    UpdateSettings,
 }
 
 type StandardItem = (
@@ -266,7 +276,17 @@ type StandardItem = (
 );
 
 impl StandardCommand {
-    const ALL: [StandardItem; 9] = [
+    fn opens_settings(self) -> bool {
+        matches!(
+            self,
+            Self::AudioSettings
+                | Self::ShortcutSettings
+                | Self::GraphicsSettings
+                | Self::UpdateSettings
+        )
+    }
+
+    const ALL: [StandardItem; 11] = [
         (
             Self::Undo,
             "Undo",
@@ -324,6 +344,20 @@ impl StandardCommand {
             "preferences hotkeys keys keyboard",
             None,
         ),
+        (
+            Self::GraphicsSettings,
+            "Settings: Graphics",
+            "Settings",
+            "graphics rendering opengl frame presentation vsync fps",
+            None,
+        ),
+        (
+            Self::UpdateSettings,
+            "Settings: Updates",
+            "Settings",
+            "release version github updates",
+            None,
+        ),
     ];
 
     fn action(
@@ -355,10 +389,23 @@ impl StandardCommand {
             Self::ShowView(view) => Action::ShowWorkspaceView(view),
             Self::AudioSettings => Action::OpenPaletteSettings(SettingsPage::Audio, host),
             Self::ShortcutSettings => Action::OpenPaletteSettings(SettingsPage::Shortcuts, host),
+            Self::GraphicsSettings => Action::OpenPaletteSettings(SettingsPage::Graphics, host),
+            Self::UpdateSettings => Action::OpenPaletteSettings(SettingsPage::Updates, host),
         })
     }
 }
 
+pub(crate) struct Contents<'a> {
+    heading: &'a str,
+    can_edit: bool,
+    can_insert: bool,
+    plugins: Vec<devices::Entry>,
+    user_presets: Vec<devices::Entry>,
+    tools: Vec<PaletteTool>,
+    commands: Vec<ResultItem<'a>>,
+}
+
+#[derive(Clone)]
 enum ResultItem<'a> {
     Command {
         command: PaletteCommand,
@@ -554,13 +601,18 @@ pub(crate) fn shortcut_label(ctx: &Context) -> String {
 
 impl Desktop {
     pub(crate) fn palette_available(&self) -> bool {
+        !self.settings.is_open() && self.palette_host_available(egui::ViewportId::ROOT)
+    }
+
+    pub(crate) fn palette_host_available(&self, host: egui::ViewportId) -> bool {
         self.workspace.is_some()
             && !self.show_welcome
             && !self.strata_busy()
             && self.modal.is_none()
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()
-            && !self.settings.is_open()
+            && (!self.settings.is_open()
+                || host == egui::ViewportId::ROOT && !self.settings.editing_shortcut())
             && (!self.recording.busy() || self.recording.can_retry_take())
             && !self.exit_approved
     }
@@ -572,12 +624,13 @@ impl Desktop {
         host: egui::ViewportId,
         ctx: &Context,
     ) {
-        if host != self.palette_host
+        if self.settings.is_open() && !command.opens_settings()
+            || host != self.palette_host
             || self.palette.is_some()
             || !ctx.input_for(host, |input| {
                 input_focused(input) && !input.viewport().close_requested()
             })
-            || !self.palette_available()
+            || !self.palette_host_available(host)
             || host == egui::ViewportId::ROOT && (self.ime_active || self.ime_input)
         {
             return;
@@ -603,7 +656,7 @@ impl Desktop {
         if self.palette.is_some()
             || host != self.palette_host
             || !ctx.input_for(host, input_focused)
-            || !self.palette_available()
+            || !self.palette_host_available(host)
         {
             return;
         }
@@ -623,7 +676,7 @@ impl Desktop {
     }
 
     pub(crate) fn review_assistant_tool(&mut self, ctx: &Context, tool: PaletteTool) {
-        if self.palette.is_none() && !self.recording.busy() {
+        if self.palette.is_none() && self.palette_available() && !self.recording.busy() {
             self.toggle_palette(ctx);
             if let Some(palette) = &mut self.palette {
                 palette.form = Some(Form::new(tool));
@@ -639,17 +692,21 @@ impl Desktop {
         &mut self,
         ctx: &Context,
         track: Option<TrackId>,
-        from_chain: bool,
+        origin: DetachedOrigin,
     ) {
+        let from_chain = matches!(origin, DetachedOrigin::Chain);
         self.toggle_palette_from(
             ctx,
-            PaletteOrigin::Detached(devices::Target {
-                track,
-                anchor: track.filter(|_| from_chain).and_then(|track| {
-                    let workspace = self.workspace.as_ref()?;
-                    self.device_editor.palette_anchor(&workspace.session, track)
-                }),
-            }),
+            PaletteOrigin::Detached(
+                devices::Target {
+                    track,
+                    anchor: track.filter(|_| from_chain).and_then(|track| {
+                        let workspace = self.workspace.as_ref()?;
+                        self.device_editor.palette_anchor(&workspace.session, track)
+                    }),
+                },
+                origin,
+            ),
         );
     }
 
@@ -662,18 +719,52 @@ impl Desktop {
     }
 
     fn toggle_palette_from(&mut self, ctx: &Context, origin: PaletteOrigin) {
+        self.toggle_palette_at(
+            ctx,
+            origin,
+            ctx.viewport_id(),
+            ctx.memory(|memory| memory.focused()),
+        );
+    }
+
+    pub(crate) fn toggle_device_palette(
+        &mut self,
+        ctx: &Context,
+        host: egui::ViewportId,
+        track: TrackId,
+        focus: Option<Id>,
+    ) {
+        let target = devices::Target {
+            track: Some(track),
+            anchor: None,
+        };
+        self.toggle_palette_at(
+            ctx,
+            PaletteOrigin::Detached(target, DetachedOrigin::Device),
+            host,
+            focus,
+        );
+    }
+
+    fn toggle_palette_at(
+        &mut self,
+        ctx: &Context,
+        origin: PaletteOrigin,
+        host: egui::ViewportId,
+        focus: Option<Id>,
+    ) {
         if self.palette.take().is_some() {
             if self.palette_host == ctx.viewport_id()
                 && let Some(id) = self.palette_return_focus
             {
                 ctx.memory_mut(|memory| memory.request_focus(id));
             }
-        } else if self.palette_available()
+        } else if self.palette_host_available(host)
             && let Some(workspace) = &self.workspace
         {
-            self.palette_host = ctx.viewport_id();
-            self.palette_return_focus = ctx.memory(|memory| memory.focused());
-            let (target, modular) = match origin {
+            self.palette_host = host;
+            self.palette_return_focus = focus;
+            let (target, modular, suggest_effects) = match origin {
                 PaletteOrigin::Current => {
                     let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
                     let modular =
@@ -685,22 +776,45 @@ impl Desktop {
                                 workspace.selected_track(),
                             ),
                         });
-                    (target, modular)
+                    (target, modular, from_chain)
                 }
-                PaletteOrigin::Detached(target) => (target, None),
+                PaletteOrigin::Detached(target, origin) => {
+                    (target, None, !matches!(origin, DetachedOrigin::Clip))
+                }
                 PaletteOrigin::Modular(target) => (
                     devices::Target {
                         track: target.track,
                         anchor: None,
                     },
                     Some(target),
+                    false,
                 ),
             };
             let envelope = self.envelope_context().map(|context| context.target);
-            self.palette = Some(Palette::new(workspace, target, modular, envelope));
+            self.palette = Some(Palette::new(
+                workspace,
+                target,
+                modular,
+                envelope,
+                self.settings.is_open(),
+                suggest_effects,
+            ));
         }
         ctx.request_repaint_of(self.palette_host);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    pub(crate) fn forget_palette_host(&mut self) {
+        self.palette = None;
+        self.palette_return_focus = None;
+        if self
+            .palette_undo
+            .as_ref()
+            .is_some_and(|notice| notice.viewport == self.palette_host)
+        {
+            self.palette_undo = None;
+        }
+        self.palette_host = egui::ViewportId::ROOT;
     }
 
     pub(crate) fn show_palette(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -717,29 +831,62 @@ impl Desktop {
             return;
         }
         if self.palette.is_none() {
-            // The previous modal layer can still reject widget focus during this frame's layout.
-            if let Some(id) = self.palette_return_focus.take()
-                && self.palette_available()
-                && ctx
-                    .read_response(id)
-                    .is_some_and(|response| response.enabled())
-            {
-                ctx.memory_mut(|memory| memory.request_focus(id));
-            }
+            restore_focus(
+                ctx,
+                self.palette_return_focus.take(),
+                self.palette_host_available(self.palette_host),
+            );
             return;
         }
-        if !self.palette_available() {
+        if !self.palette_host_available(self.palette_host)
+            || self
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.settings_only != self.settings.is_open())
+        {
             self.toggle_palette(ctx);
             return;
         }
-        let can_edit = !self.recording.busy();
-        let can_insert = can_edit && !self.device_editing_blocked() && !ime;
+        let translation = self.settings.preview().translation();
+        let contents = self.palette_contents(ctx, &translation);
+        let palette = self.palette.as_mut().unwrap();
+        let workspace = self.workspace.as_ref().unwrap();
+        if let Some(action) = contents.show(ctx, workspace, palette, &mut self.palette_usage, ime) {
+            self.finish_palette_action(ctx, action, actions);
+        }
+    }
+
+    pub(crate) fn finish_palette_action(
+        &mut self,
+        ctx: &Context,
+        action: Action,
+        actions: &mut Vec<Action>,
+    ) {
+        if !matches!(
+            action,
+            Action::InsertPaletteItem(_) | Action::AddPaletteModulator(..)
+        ) {
+            self.toggle_palette(ctx);
+        }
+        if !matches!(action, Action::TogglePalette) {
+            actions.push(action);
+        }
+    }
+
+    // Collect the catalog before the device editor borrows the window for its controls.
+    pub(crate) fn palette_contents<'a>(
+        &self,
+        ctx: &Context,
+        translation: &'a crate::settings::Translation,
+    ) -> Contents<'a> {
+        let settings_only = self.settings.is_open();
+        let can_edit = !settings_only && !self.recording.busy();
+        let can_insert = can_edit && !self.device_editing_blocked();
         let user_presets = if can_insert {
             devices::user_presets(&self.browser)
         } else {
             Vec::new()
         };
-        let translation = self.settings.preview().translation();
         let tr = |label: &'static str| translation.text(label);
         let workspace = self.workspace.as_ref().expect("palette requires a project");
         let plugins: Vec<_> = if can_insert {
@@ -774,7 +921,7 @@ impl Desktop {
                 category: tr("Transport"),
                 name: tr("Discard and retry take"),
                 aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
-                enabled: self.recording.can_retry_take() && !ime,
+                enabled: self.recording.can_retry_take(),
                 disabled_reason: None,
                 shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
             },
@@ -834,24 +981,6 @@ impl Desktop {
                 shortcut: String::new(),
             },
             ResultItem::Command {
-                command: PaletteCommand::UpdateSettings,
-                category: tr("Settings"),
-                name: tr("Settings: Updates"),
-                aliases: "release version github updates",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::GraphicsSettings,
-                category: tr("Settings"),
-                name: tr("Settings: Graphics"),
-                aliases: "graphics rendering opengl frame presentation vsync fps",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
                 command: PaletteCommand::ShowScripts,
                 category: tr("View"),
                 name: tr("Show scripts"),
@@ -869,7 +998,7 @@ impl Desktop {
         });
         let standard_item = |(command, name, category, aliases, shortcut): StandardItem| {
             let disabled_reason = command
-                .action(self, workspace, ctx.viewport_id())
+                .action(self, workspace, self.palette_host)
                 .err()
                 .map(tr);
             ResultItem::Command {
@@ -908,70 +1037,34 @@ impl Desktop {
                     .current
                     .label(ctx, Shortcut::envelope(command)),
             });
-        let palette = self.palette.as_mut().expect("checked open palette");
-        if workspace.session.stamp().generation != palette.generation {
-            self.toggle_palette(ctx);
-            return;
-        }
         let tools = if can_edit {
             self.scripts.palette_tools(&workspace.session)
         } else {
             Vec::new()
         };
-        if !can_edit && palette.form.take().is_some() {
-            palette.focus_search = true;
-        }
-        let modal = egui::Modal::new(Id::new("command-palette")).show(ctx, |ui| {
-            let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
-            ui.set_width(width);
-            ui.set_max_width(width);
-            ui.heading(tr("Command palette"));
-            if let Some(form) = &mut palette.form {
-                let current = tools.iter().find(|tool| **tool == form.tool);
-                let outcome = form.show(ui, current, workspace);
-                if matches!(outcome, FormOutcome::Cancel) {
-                    palette.form = None;
-                    palette.focus_search = true;
-                }
-                if let FormOutcome::Run(action) = outcome {
-                    return Some(Action::RunPaletteTool(*action));
-                }
-                None
-            } else {
-                palette.search(
-                    ui,
-                    &tools,
-                    can_edit.then_some(workspace),
-                    can_insert.then_some((plugins.as_slice(), user_presets.as_slice())),
-                    commands
-                        .into_iter()
-                        .chain(standard_commands)
-                        .chain(arrangement_commands)
-                        .chain(envelope_commands),
-                    &mut self.palette_usage,
-                )
-            }
-        });
-        if ime || !ctx.input(input_focused) {
-            return;
-        }
-        if let Some(action) = modal.inner {
-            if !matches!(
-                action,
-                Action::InsertPaletteItem(_) | Action::AddPaletteModulator(..)
-            ) {
-                self.toggle_palette(ctx);
-            }
-            actions.push(action);
-        } else if modal.backdrop_response.clicked() {
-            self.toggle_palette(ctx);
-        } else if modal.should_close() {
-            if palette.form.take().is_some() {
-                palette.focus_search = true;
-                ctx.request_repaint();
-            } else {
-                self.toggle_palette(ctx);
-            }
+        Contents {
+            heading: tr("Command palette"),
+            can_edit,
+            can_insert,
+            plugins,
+            user_presets,
+            tools,
+            commands: commands
+                .into_iter()
+                .chain(standard_commands)
+                .chain(arrangement_commands)
+                .chain(envelope_commands)
+                .filter(|item| {
+                    !settings_only
+                        || matches!(
+                            item,
+                            ResultItem::Command {
+                                command: PaletteCommand::Standard(command),
+                                ..
+                            } if command.opens_settings()
+                        )
+                })
+                .collect(),
         }
     }
 
@@ -1128,6 +1221,91 @@ impl Desktop {
     }
 }
 
+pub(crate) fn restore_focus(ctx: &Context, id: Option<Id>, available: bool) {
+    // The previous modal layer can still reject widget focus during the closing frame.
+    if let Some(id) = id
+        && available
+        && ctx
+            .read_response(id)
+            .is_some_and(|response| response.enabled())
+    {
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+}
+
+impl Contents<'_> {
+    pub(crate) fn show(
+        &self,
+        ctx: &Context,
+        workspace: &Workspace,
+        palette: &mut Palette,
+        usage: &mut Usage,
+        ime: bool,
+    ) -> Option<Action> {
+        if workspace.session.stamp().generation != palette.generation {
+            return Some(Action::TogglePalette);
+        }
+        if !self.can_edit && palette.form.take().is_some() {
+            palette.focus_search = true;
+        }
+        let modal = theme::palette::modal(ctx).show(ctx, |ui| {
+            let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.label(theme::strong(self.heading, 14.0));
+            if let Some(form) = &mut palette.form {
+                let current = self.tools.iter().find(|tool| **tool == form.tool);
+                let outcome = form.show(ui, current, workspace);
+                if matches!(outcome, FormOutcome::Cancel) {
+                    palette.form = None;
+                    palette.focus_search = true;
+                }
+                if let FormOutcome::Run(action) = outcome {
+                    return Some(Action::RunPaletteTool(*action));
+                }
+                None
+            } else {
+                palette.search(ui, self, workspace, usage, ime)
+            }
+        });
+        if ime {
+            // Immediate viewports filter IME keys after egui's focus pass.
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.set_focus_lock_filter(
+                        id,
+                        egui::EventFilter {
+                            escape: true,
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                        },
+                    );
+                }
+            });
+        }
+        if ime || !ctx.input(input_focused) {
+            return None;
+        }
+        if modal.inner.is_some() {
+            return modal.inner;
+        }
+        if modal.backdrop_response.clicked() {
+            return Some(Action::TogglePalette);
+        }
+        if modal.should_close() {
+            if palette.form.take().is_some() {
+                palette.focus_search = true;
+                ctx.request_repaint();
+            } else {
+                return Some(Action::TogglePalette);
+            }
+        }
+        None
+    }
+}
+
 fn palette_target(workspace: &Workspace) -> Option<(Stamp, ClipId)> {
     Editor::palette_target(
         &workspace.session,
@@ -1143,8 +1321,12 @@ impl Palette {
         device_target: devices::Target,
         modular: Option<ModularTarget>,
         envelope_target: Option<EnvelopeTarget>,
+        settings_only: bool,
+        suggest_effects: bool,
     ) -> Self {
         Self {
+            settings_only,
+            suggest_effects,
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
             envelope_target,
@@ -1161,16 +1343,25 @@ impl Palette {
         }
     }
 
-    fn search<'a>(
+    fn search(
         &mut self,
         ui: &mut Ui,
-        tools: &'a [PaletteTool],
-        workspace: Option<&'a Workspace>,
-        device_entries: Option<(&'a [devices::Entry], &'a [devices::Entry])>,
-        commands: impl Iterator<Item = ResultItem<'a>>,
+        contents: &Contents<'_>,
+        project: &Workspace,
         usage: &mut Usage,
+        ime: bool,
     ) -> Option<Action> {
-        let (up, down, enter, enter_press, apply_mode, mode, tab) = ui.input_mut(|input| {
+        let workspace = contents.can_edit.then_some(project);
+        let device_entries = contents.can_insert.then_some((
+            contents.plugins.as_slice(),
+            contents.user_presets.as_slice(),
+        ));
+        let commands = contents.commands.iter().cloned();
+        let tools = &contents.tools;
+        let (movement, enter, enter_press, apply_mode, mode, tab) = ui.input_mut(|input| {
+            if ime {
+                return (0, false, false, None, devices::Mode::default(), None);
+            }
             let enter_modifiers = input.events.iter().find_map(|event| match event {
                 egui::Event::Key {
                     key: Key::Enter,
@@ -1185,8 +1376,7 @@ impl Palette {
                 input.consume_key(modifiers, Key::Enter);
             }
             (
-                input.consume_key(Modifiers::NONE, Key::ArrowUp),
-                input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                search::movement(input),
                 input.consume_key(Modifiers::NONE, Key::Enter),
                 enter_modifiers == Some(Modifiers::NONE),
                 enter_modifiers.map(devices::Mode::from),
@@ -1200,39 +1390,7 @@ impl Palette {
                 },
             )
         });
-        if let Some(step) = tab {
-            let filters = [None, Some('>'), Some('@'), Some('+'), Some('#'), Some('~')];
-            let filters = if self.modular.is_some() {
-                &filters[..]
-            } else {
-                &filters[..5]
-            };
-            let (prefix, query) = split_prefix(&self.query);
-            let index = filters.iter().position(|item| *item == prefix).unwrap_or(0);
-            let index = (index as isize + step).rem_euclid(filters.len() as isize) as usize;
-            self.query = filters[index].into_iter().chain(query.chars()).collect();
-            self.focus_search = true;
-        }
-        let search = theme::text_edit(
-            ui,
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search commands, tracks, devices and presets")
-                .desired_width(f32::INFINITY)
-                .char_limit(256),
-        );
-        if std::mem::take(&mut self.focus_search) {
-            search.request_focus();
-        }
-        if tab.is_some()
-            && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), search.id)
-        {
-            let end = egui::text::CCursor::new(self.query.chars().count());
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ui.ctx(), search.id);
-        }
-        let query_changed = search.changed() || tab.is_some();
+        let query_changed = self.search_field(ui, tab, ime);
         if query_changed {
             self.index = 0;
             self.selected_tool = None;
@@ -1246,13 +1404,6 @@ impl Palette {
         let query = self.query.to_lowercase();
         let (prefix, query) = split_prefix(&query);
         let empty = query.is_empty() && prefix.is_none();
-        if empty {
-            ui.label(if self.modular.is_some() {
-                "> Commands · @ Tracks · + Devices · # Presets · ~ Modular"
-            } else {
-                "> Commands · @ Tracks · + Devices · # Presets"
-            });
-        }
         let corrected = semantic::alternate_terms(query).unwrap_or_else(|| alternate_layout(query));
         let meaning = semantic::Query::new(query);
         let alternate_meaning = (corrected != query).then(|| semantic::Query::new(&corrected));
@@ -1316,20 +1467,11 @@ impl Palette {
                     return None;
                 }
                 let key = item.usage_key(self.generation);
-                let recent = empty
-                    .then(|| {
-                        usage
-                            .recent
-                            .iter()
-                            .position(|recent| Some(recent) == key.as_ref())
-                    })
-                    .flatten();
-                if empty
-                    && recent.is_none()
-                    && matches!(item, ResultItem::Track { .. } | ResultItem::Device(_))
-                {
-                    return None;
-                }
+                let group = if empty {
+                    self.initial_group(&item, key.as_ref(), usage)?
+                } else {
+                    search::Group::Results
+                };
                 let direct = item.score(query, &meaning);
                 let alternate = alternate_meaning.as_ref().and_then(|meaning| {
                     let mut hit = item.score(&corrected, meaning)?;
@@ -1339,12 +1481,11 @@ impl Palette {
                 let layout_won =
                     alternate.is_some_and(|alt| direct.is_none_or(|hit| alt.rank < hit.rank));
                 let hit = if layout_won { alternate? } else { direct? };
-                Some((recent, hit, usage.score(key.as_ref()), layout_won, item))
+                Some((group, hit, usage.score(key.as_ref()), layout_won, item))
             })
             .collect();
         hits.sort_by(|a, b| {
-            a.0.unwrap_or(usize::MAX)
-                .cmp(&b.0.unwrap_or(usize::MAX))
+            a.0.cmp(&b.0)
                 .then_with(|| a.1.rank.cmp(&b.1.rank))
                 .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| match (&a.4, &b.4) {
@@ -1359,7 +1500,10 @@ impl Palette {
         if hits.first().is_some_and(|hit| hit.3) {
             ui.label(format!("Keyboard layout · {corrected}"));
         }
-        let recent_count = hits.iter().take_while(|hit| hit.0.is_some()).count();
+        let recent_count = hits
+            .iter()
+            .take_while(|hit| matches!(hit.0, search::Group::Recent(_)))
+            .count();
         hits.truncate(60);
         let results = hits.iter().map(|hit| &hit.4);
 
@@ -1399,8 +1543,7 @@ impl Palette {
         }
         self.index = self
             .index
-            .saturating_sub(usize::from(up))
-            .saturating_add(usize::from(down))
+            .saturating_add_signed(movement)
             .min(hits.len() - 1);
         let selected = &hits[self.index].4;
         let selected_tool = match *selected {
@@ -1420,11 +1563,11 @@ impl Palette {
             _ => None,
         };
         let mut picked = if self.selected_device.is_some() || self.selected_navigation.is_some() {
-            (apply_mode.is_some() && (!device_disappeared || up || down)).then_some(self.index)
+            (apply_mode.is_some() && (!device_disappeared || movement != 0)).then_some(self.index)
         } else {
             (enter
-                && (!device_disappeared || up || down)
-                && (!changed || search.changed() || up || down)
+                && (!device_disappeared || movement != 0)
+                && (!changed || query_changed || movement != 0)
                 && (enter_press || !matches!(selected, ResultItem::Command { .. })))
             .then_some(self.index)
         };
@@ -1433,7 +1576,10 @@ impl Palette {
             ..
         } = selected
         {
-            ui.label(*reason);
+            ui.label(theme::secondary(*reason).color(theme::role_color(
+                "DangerBright",
+                theme::color(theme::DANGER),
+            )));
         }
         if let (ResultItem::Device(entry), Some(workspace)) = (selected, workspace) {
             let target = self
@@ -1441,15 +1587,20 @@ impl Palette {
                 .destination(entry, mode, workspace)
                 .map(|destination| destination.label(entry, workspace))
                 .unwrap_or_else(str::to_owned);
-            ui.label(target);
+            ui.label(
+                theme::digits(target, 11.0)
+                    .color(theme::role_color("TextStrong", theme::color(theme::INK))),
+            );
             let new_track = ui
                 .ctx()
                 .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter));
-            ui.label(if entry.stage == ndms_session::DeviceKind::Instrument {
-                format!("{new_track} New track · Shift+Enter Keep open")
-            } else {
-                "Alt+Enter Replace · Shift+Enter Keep open".into()
-            });
+            ui.label(theme::secondary(
+                if entry.stage == ndms_session::DeviceKind::Instrument {
+                    format!("{new_track} New track · Shift+Enter Keep open")
+                } else {
+                    "Alt+Enter Replace · Shift+Enter Keep open".into()
+                },
+            ));
         }
         if let ResultItem::Node { .. } = selected
             && let Some(target) = modular
@@ -1465,72 +1616,83 @@ impl Palette {
             };
             ui.label(text);
         }
-        egui::ScrollArea::vertical()
-            .max_height((ui.ctx().content_rect().height() - 170.0).clamp(48.0, 260.0))
-            .show(ui, |ui| {
-                for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
-                    if recent_count > 0 && index == 0 {
-                        ui.strong("Recent");
-                    } else if recent_count > 0 && index == recent_count {
-                        ui.separator();
-                    }
-                    let (name, description, category) = item.text();
-                    let query = if *layout {
-                        alternate_meaning.as_ref().unwrap()
-                    } else {
-                        &meaning
-                    };
-                    let reason = query.reason(*hit);
-                    let mut label = format!("{name}   ·   {category}");
-                    if !reason.is_empty() {
-                        label.push_str("   ·   ");
-                        label.push_str(&reason);
-                    }
-                    let mut button =
-                        egui::Button::selectable(index == self.index, label).truncate();
-                    if let ResultItem::Command { shortcut, .. } = item
-                        && !shortcut.is_empty()
-                    {
-                        button = button.shortcut_text(shortcut.as_str());
-                    }
-                    let destination = match (item, workspace) {
-                        (ResultItem::Device(entry), Some(workspace)) => {
-                            Some(self.device_target.destination(entry, mode, workspace))
-                        }
-                        _ => None,
-                    };
-                    let mut row = ui.add_enabled(
-                        item.enabled() && !matches!(destination, Some(Err(_))),
-                        button,
-                    );
-                    if let Some(Err(reason)) = destination {
-                        row = row.on_disabled_hover_text(reason);
-                    }
-                    if let ResultItem::Command {
-                        disabled_reason: Some(reason),
-                        ..
-                    } = item
-                    {
-                        row = row.on_disabled_hover_text(*reason);
-                    }
-                    if !reason.is_empty() {
-                        row = row.on_hover_text(reason);
-                    }
-                    if matches!(item, ResultItem::Transform { .. }) {
-                        row = row
-                            .on_hover_text(description)
-                            .on_disabled_hover_text("Select a MIDI clip");
-                    }
-                    if (query_changed || up || down) && index == self.index {
-                        row.scroll_to_me(None);
-                    }
-                    if row.clicked() {
-                        picked = Some(index);
-                    }
+        theme::palette::results(ui).show(ui, |ui| {
+            for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
+                if recent_count > 0 && index == 0 {
+                    ui.strong("Recent");
+                } else if recent_count > 0 && index == recent_count {
+                    ui.separator();
                 }
-            });
+                let (name, description, category) = item.text();
+                let query = if *layout {
+                    alternate_meaning.as_ref().unwrap()
+                } else {
+                    &meaning
+                };
+                let reason = query.reason(*hit);
+                let mut label = format!("{name}   ·   {category}");
+                if !reason.is_empty() {
+                    label.push_str("   ·   ");
+                    label.push_str(&reason);
+                }
+                let destination = match (item, workspace) {
+                    (ResultItem::Device(entry), Some(workspace)) => {
+                        Some(self.device_target.destination(entry, mode, workspace))
+                    }
+                    _ => None,
+                };
+                let enabled = item.enabled() && !matches!(destination, Some(Err(_)));
+                let mut label = egui::RichText::new(label).font(theme::readable(12.0));
+                if !enabled {
+                    label = label.color(theme::role_color(
+                        "TextDisabled",
+                        theme::color(theme::SUBTLE),
+                    ));
+                }
+                let mut button = egui::Button::selectable(index == self.index, label)
+                    .min_size(egui::vec2(ui.available_width(), 32.0))
+                    .stroke(egui::Stroke::NONE)
+                    .truncate();
+                if let ResultItem::Command { shortcut, .. } = item
+                    && !shortcut.is_empty()
+                {
+                    button = button.shortcut_text(
+                        theme::digits(shortcut, 10.0).color(theme::color(theme::MUTED)),
+                    );
+                }
+                let mut row = ui.add_enabled(enabled, button);
+                if index == self.index {
+                    theme::palette::selection_edge(ui, row.rect);
+                }
+                if let Some(Err(reason)) = destination {
+                    row = row.on_disabled_hover_text(reason);
+                }
+                if let ResultItem::Command {
+                    disabled_reason: Some(reason),
+                    ..
+                } = item
+                {
+                    row = row.on_disabled_hover_text(*reason);
+                }
+                if !reason.is_empty() {
+                    row = row.on_hover_text(reason);
+                }
+                if matches!(item, ResultItem::Transform { .. }) {
+                    row = row
+                        .on_hover_text(description)
+                        .on_disabled_hover_text("Select a MIDI clip");
+                }
+                if (query_changed || movement != 0) && index == self.index {
+                    row.scroll_to_me(None);
+                }
+                if row.clicked() {
+                    picked = Some(index);
+                }
+            }
+        });
         let item = &hits.get(picked?)?.4;
-        if !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx()) {
+        if ime || !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx())
+        {
             return None;
         }
         match item {
@@ -1539,7 +1701,7 @@ impl Palette {
                 ..
             } => Some(Action::RunPaletteCommand(
                 *command,
-                workspace?.session.stamp(),
+                project.session.stamp(),
                 ui.ctx().viewport_id(),
             )),
             ResultItem::Command { command, .. } => {
@@ -1554,12 +1716,6 @@ impl Palette {
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
                     PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
                     PaletteCommand::ShowScripts => Action::OpenScripts,
-                    PaletteCommand::GraphicsSettings => {
-                        Action::OpenPaletteSettings(SettingsPage::Graphics, ui.ctx().viewport_id())
-                    }
-                    PaletteCommand::UpdateSettings => {
-                        Action::OpenPaletteSettings(SettingsPage::Updates, ui.ctx().viewport_id())
-                    }
                     PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
                     PaletteCommand::FadeAtSplits => {
                         let workspace = workspace?;

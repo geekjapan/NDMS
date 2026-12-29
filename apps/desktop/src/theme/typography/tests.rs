@@ -315,3 +315,26 @@ fn f1916_font_swaps_preserve_the_shared_atlas_between_root_and_detached_frames()
         assert_eq!(previous, expected);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires system DejaVu Serif and DejaVu Sans Mono"]
+fn f1916_installed_fonts_match_across_viewports_and_revert() {
+    let ctx = egui::Context::default();
+    use_installed_fonts(&ctx);
+    theme::install_offscreen(&ctx, false);
+    let root = ViewportId::ROOT;
+    let detached = ViewportId::from_hash_of("device");
+    let builtin = widths(&ctx, root);
+    let custom = skin(json!({"family":"DejaVu Serif", "values":"DejaVu Sans Mono"}));
+    let preview = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &custom, true).unwrap();
+    let active = widths(&ctx, root);
+    assert_eq!(widths(&ctx, detached), active);
+    for i in 0..3 {
+        assert_ne!(active[i], builtin[i]);
+    }
+    assert_eq!(active[3], builtin[3]);
+    drop(preview);
+    assert_eq!(widths(&ctx, root), builtin);
+    assert_eq!(widths(&ctx, detached), builtin);
+}

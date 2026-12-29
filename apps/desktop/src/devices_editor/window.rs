@@ -29,6 +29,10 @@ pub(super) struct Target {
 }
 
 impl Target {
+    fn viewport(self) -> ViewportId {
+        ViewportId::from_hash_of(("detached-device-editor", self))
+    }
+
     fn new(parent: Card<'_>, chain: Chain<'_>, child: Option<ChildAddress>) -> Self {
         Self {
             generation: chain.session.stamp().generation,
@@ -101,9 +105,9 @@ impl DockControls {
 }
 
 impl DeviceEditor {
-    pub(crate) fn detached_track(&self) -> Option<TrackId> {
+    pub(crate) fn detached_target(&self) -> Option<(ViewportId, TrackId)> {
         match self.location {
-            EditorLocation::Detached { target, .. } => Some(target.track),
+            EditorLocation::Detached { target, .. } => Some((target.viewport(), target.track)),
             _ => None,
         }
     }
@@ -410,7 +414,7 @@ impl DeviceEditor {
         let mut open = true;
         let mut restore = false;
         let mut dock = false;
-        let id = ViewportId::from_hash_of(("detached-device-editor", target));
+        let id = target.viewport();
         ctx.show_viewport_immediate(
             id,
             ViewportBuilder::default()

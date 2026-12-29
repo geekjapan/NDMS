@@ -1248,29 +1248,28 @@ impl DeviceEditor {
                     && rack_kind(card).is_none()
                     && unsupported(card).is_none();
 
-                let docs = |ui: &mut Ui| {
+                let details = |editor: &mut Self, ui: &mut Ui| {
                     if ui.button(documentation::label(chain.language)).clicked() {
                         let builtin = (!is_plugin(card)).then(|| kind(card)).flatten();
                         documentation::Page::Device(card.stage, builtin).open(ui.ctx());
                         ui.close();
                     }
+                    if can_compare {
+                        let instrument = editor
+                            .instrument_values
+                            .as_ref()
+                            .filter(|cached| {
+                                cached.stamp == chain.session.stamp()
+                                    && cached.track == Some(chain.track)
+                            })
+                            .and_then(|cached| cached.values.as_ref());
+                        editor
+                            .compare
+                            .menu(ui, card, chain.session.stamp(), instrument);
+                    }
                 };
                 if in_window {
-                    title.context_menu(|ui| {
-                        docs(ui);
-                        if can_compare {
-                            let instrument = self
-                                .instrument_values
-                                .as_ref()
-                                .filter(|cached| {
-                                    cached.stamp == chain.session.stamp()
-                                        && cached.track == Some(chain.track)
-                                })
-                                .and_then(|cached| cached.values.as_ref());
-                            self.compare
-                                .menu(ui, card, chain.session.stamp(), instrument);
-                        }
-                    });
+                    title.context_menu(|ui| details(self, ui));
                 } else {
                     if title.secondary_clicked() && !self.is_selected(card.id) {
                         self.select_one(Some(card.id));
@@ -1316,22 +1315,12 @@ impl DeviceEditor {
                     }
                     self.header_keys(ui, &title, chain, commands);
                     title.context_menu(|ui| {
-                        if !self.selection_menu(ui, card, chain, commands) || folded {
-                            return;
-                        }
-                        docs(ui);
-                        if can_compare {
-                            let instrument = self
-                                .instrument_values
-                                .as_ref()
-                                .filter(|cached| {
-                                    cached.stamp == chain.session.stamp()
-                                        && cached.track == Some(chain.track)
-                                })
-                                .and_then(|cached| cached.values.as_ref());
-                            self.compare
-                                .menu(ui, card, chain.session.stamp(), instrument);
-                        }
+                        self.selection_menu(ui, card, chain, commands, |editor, ui| {
+                            if !folded {
+                                details(editor, ui);
+                                ui.separator();
+                            }
+                        });
                     });
                 }
                 if folded {

@@ -1525,3 +1525,23 @@ fn audio_envelope_palette_and_remapped_shortcut_obey_editor_context_and_undo() {
         reverse
     ));
 }
+
+#[test]
+fn f1880_palette_pages_through_results_and_stops_at_the_list_ends() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    frame(&mut app, &ctx, vec![egui::Event::Text("+".into())]);
+    let mut step = |key_code| {
+        let (_, actions) = frame(&mut app, &ctx, vec![key(key_code, Modifiers::NONE)]);
+        assert!(actions.is_empty());
+        app.palette.as_ref().unwrap().index
+    };
+    assert_eq!(step(Key::PageDown), 10);
+    assert_eq!(step(Key::PageUp), 0);
+    let last = step(Key::End);
+    assert!(last > 10);
+    assert_eq!(step(Key::PageDown), last);
+    assert_eq!(step(Key::Home), 0);
+    assert_eq!(step(Key::PageUp), 0);
+}

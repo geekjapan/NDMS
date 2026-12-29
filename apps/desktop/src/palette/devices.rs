@@ -507,8 +507,16 @@ impl Destination {
     pub(super) fn label(self, entry: &Entry, workspace: &Workspace) -> String {
         let (track, detail) = match self {
             Self::New => return "→ New instrument track".into(),
-            Self::Apply { track } => (track, "apply to instrument".into()),
-            Self::ReplaceInstrument { track } => (track, "replace instrument".into()),
+            Self::Apply { track } | Self::ReplaceInstrument { track } => {
+                let name = card_label(workspace, track, DeviceKind::Instrument, 0)
+                    .unwrap_or_else(|| "instrument".into());
+                let verb = if matches!(self, Self::Apply { .. }) {
+                    "apply to"
+                } else {
+                    "replace"
+                };
+                (track, format!("{verb} {name}"))
+            }
             Self::Rack { track, drum, .. } => (
                 track,
                 if drum {
@@ -824,20 +832,33 @@ impl Desktop {
         if self.palette.is_some() || !self.palette_available() || self.device_editing_blocked() {
             return;
         }
-        let Some(notice) = &self.palette_undo else {
+        UndoNotice::show(
+            &mut self.palette_undo,
+            ctx,
+            actions,
+            self.workspace.as_ref().unwrap().session.stamp(),
+            self.settings.preview().ui_language(),
+        );
+    }
+}
+
+impl UndoNotice {
+    pub(crate) fn show(
+        slot: &mut Option<Self>,
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+        stamp: Stamp,
+        language: crate::settings::Language,
+    ) {
+        let Some(notice) = slot
+            .as_ref()
+            .filter(|notice| notice.viewport == ctx.viewport_id())
+        else {
             return;
         };
-        if notice.viewport != ctx.viewport_id() {
-            return;
-        }
         let remaining = notice.expires - ctx.input(|input| input.time);
-        if remaining <= 0.0
-            || self
-                .workspace
-                .as_ref()
-                .is_none_or(|ws| ws.session.stamp() != notice.stamp)
-        {
-            self.palette_undo = None;
+        if remaining <= 0.0 || stamp != notice.stamp {
+            *slot = None;
             return;
         }
         ctx.request_repaint_after_secs(remaining as f32);
@@ -848,7 +869,6 @@ impl Desktop {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(&notice.message).truncate());
-                        let language = self.settings.preview().ui_language();
                         let undo = ui.button(language.text("Undo"));
                         undo.widget_info(|| {
                             egui::WidgetInfo::labeled(

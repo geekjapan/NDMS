@@ -1377,6 +1377,16 @@ fn f0120_detached_track_follow_suspends_and_reveals_in_both_viewports() {
     assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
 }
 
+fn enter_released() -> Event {
+    Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
 fn palette_chord() -> Vec<Event> {
     let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
     vec![
@@ -1824,7 +1834,7 @@ fn f1880_show_modular_focuses_the_detached_canvas_when_it_returns() {
 }
 
 #[test]
-fn f1880_device_popout_palette_uses_main_host_and_original_track() {
+fn f1880_device_popout_hosts_palette_and_undo_on_the_original_track() {
     let mut ui = DesktopWindows::new();
     ui.app.dispatch(
         Action::Commands(vec![Command::CreateTrack {
@@ -1844,37 +1854,40 @@ fn f1880_device_popout_palette_uses_main_host_and_original_track() {
 
     ui.app.dispatch(Action::SelectTrack(other), &ui.ctx);
     ui.idle(ROOT);
-    ui.control(ROOT, "Devices", AccessAction::Focus, None);
+    ui.control(device, "Dock device editor", AccessAction::Focus, None);
     let focus = |ui: &DesktopWindows| {
-        ui.root
-            .platform_output
-            .accesskit_update
-            .as_ref()
-            .unwrap()
-            .focus
+        ui.inspect(device, |output| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .focus
+        })
     };
     let previous_focus = focus(&ui);
 
     let mut composing = vec![Event::Ime(egui::ImeEvent::Preedit("あ".into()))];
     composing.extend(palette_chord());
     ui.frame(raw(device, true, composing));
-    assert!(!palette_drawn(&ui, ROOT));
+    assert!(!palette_drawn(&ui, device));
     let mut committing = vec![Event::Ime(egui::ImeEvent::Commit("あ".into()))];
     committing.extend(palette_chord());
     ui.frame(raw(device, true, committing));
-    assert!(!palette_drawn(&ui, ROOT));
+    assert!(!palette_drawn(&ui, device));
 
     ui.frame(raw(device, true, palette_chord()));
     assert!(
-        ui.root.viewport_output[&ROOT]
+        !ui.root.viewport_output[&ROOT]
             .commands
             .contains(&egui::ViewportCommand::Focus)
     );
-    ui.idle(ROOT);
-    assert!(palette_drawn(&ui, ROOT));
-    assert!(!palette_drawn(&ui, device));
-    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    ui.idle(device); // The new viewport measures the modal before painting it.
+    ui.idle(device);
     assert!(!palette_drawn(&ui, ROOT));
+    assert!(palette_drawn(&ui, device));
+    ui.shortcut(device, Key::Escape, Modifiers::NONE);
+    assert!(!palette_drawn(&ui, device));
     assert_eq!(focus(&ui), previous_focus);
 
     ui.app.view = View::Modular;
@@ -1883,9 +1896,9 @@ fn f1880_device_popout_palette_uses_main_host_and_original_track() {
     ui.idle(ROOT);
     assert!(!text_is_painted(&ui.root, "Close dock"));
     ui.frame(raw(device, true, palette_chord()));
-    ui.idle(ROOT);
-    ui.frame(raw(ROOT, true, vec![Event::Text("+compressor".into())]));
-    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    ui.idle(device);
+    ui.frame(raw(device, true, vec![Event::Text("+compressor".into())]));
+    ui.shortcut(device, Key::Enter, Modifiers::NONE);
     let devices = |ui: &DesktopWindows| {
         let workspace = ui.app.workspace.as_ref().unwrap();
         let tracks = &workspace.session.document().manifest()["tracks"];
@@ -1899,21 +1912,31 @@ fn f1880_device_popout_palette_uses_main_host_and_original_track() {
         })
     };
     assert_eq!(devices(&ui), [vec![0, 1], vec![]]);
-    assert!(!palette_drawn(&ui, ROOT));
+    assert!(!palette_drawn(&ui, device));
     assert!(text_is_painted(&ui.root, "Close dock"));
-    ui.click(ROOT, "Undo palette insertion");
+    ui.idle(device);
+    ui.click(device, "Undo palette insertion");
+    assert_eq!(devices(&ui), [vec![0], vec![]]);
+    ui.shortcut(device, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(devices(&ui), [vec![0, 1], vec![]]);
+    ui.shortcut(device, Key::Z, Modifiers::COMMAND);
     assert_eq!(devices(&ui), [vec![0], vec![]]);
 
     ui.frame(raw(device, true, palette_chord()));
-    ui.idle(ROOT);
+    ui.idle(device);
+    assert!(palette_drawn(&ui, device));
     ui.app.dispatch(
         Action::Commands(vec![Command::DeleteTrack { track }]),
         &ui.ctx,
     );
     ui.frame(raw(ROOT, true, vec![Event::Text("+compressor".into())]));
     ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
-    assert!(palette_drawn(&ui, ROOT));
+    assert!(!palette_drawn(&ui, ROOT));
     assert!(!ui.root.viewport_output.contains_key(&device));
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
     let workspace = ui.app.workspace.as_ref().unwrap();
     assert!(workspace.session.track_index(track).is_none());
     let remaining = workspace.session.track_index(other).unwrap();
@@ -1922,4 +1945,353 @@ fn f1880_device_popout_palette_uses_main_host_and_original_track() {
             .as_array()
             .is_none_or(Vec::is_empty)
     );
+}
+
+#[test]
+fn f1880_device_palette_closes_with_its_host_and_never_processes_the_close_key() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    ui.frame(raw(device, true, vec![Event::Text("+compressor".into())]));
+    assert!(palette_drawn(&ui, device));
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    let mut close = raw(device, true, vec![key(Key::Enter, Modifiers::NONE)]);
+    close
+        .viewports
+        .get_mut(&device)
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    ui.frame(close);
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&device));
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
+}
+
+#[test]
+fn f1880_settings_palette_preserves_the_draft_and_only_navigates_settings() {
+    let mut ui = DesktopWindows::new();
+    ui.app.settings.open_audio();
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let stream = "Stream arrangement WAVs from disk";
+    let saved = ui.app.settings.current.stream_wav;
+    ui.click(ROOT, stream);
+    assert_eq!(ui.app.settings.preview().stream_wav, !saved);
+    ui.control(ROOT, stream, AccessAction::Focus, None);
+    let previous = control(&ui.root, stream).0;
+    let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
+    ui.frame(raw(ROOT, true, vec![Event::Text("+compressor".into())]));
+    assert!(text_is_painted(&ui.root, "No matching results"));
+    ui.frame(raw(
+        ROOT,
+        true,
+        vec![key(Key::Enter, Modifiers::NONE), enter_released()],
+    ));
+    assert!(palette_drawn(&ui, ROOT));
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    ui.idle(ROOT);
+    assert!(!palette_drawn(&ui, ROOT));
+    assert!(ui.app.settings.is_open());
+    assert_eq!(
+        ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        previous
+    );
+
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, vec![Event::Text(">hotkeys".into())]));
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    assert!(ui.app.settings.showing_shortcuts());
+    assert_eq!(ui.app.settings.preview().stream_wav, !saved);
+    assert_eq!(ui.app.settings.current.stream_wav, saved);
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    assert!(!ui.app.settings.is_open());
+    assert_eq!(ui.app.settings.preview().stream_wav, saved);
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+fn f1880_settings_chord_respects_shortcut_capture_and_restores_text_focus() {
+    let mut ui = DesktopWindows::new();
+    ui.app.settings.open_shortcuts();
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let chord = ui
+        .ctx
+        .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::O));
+    ui.click(ROOT, &format!("Open project… · Primary shortcut · {chord}"));
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(!palette_drawn(&ui, ROOT));
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    assert!(ui.app.settings.showing_shortcuts());
+
+    let filter = "Filter names or keys";
+    ui.control(ROOT, filter, AccessAction::Focus, None);
+    let previous = control(&ui.root, filter).0;
+    ui.frame(raw(ROOT, true, vec![Event::Text("open".into())]));
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(!palette_drawn(&ui, ROOT));
+    assert_eq!(
+        ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        previous
+    );
+    ui.frame(raw(ROOT, true, vec![Event::Text(" project".into())]));
+    assert_eq!(control(&ui.root, filter).1.value(), Some("open project"));
+}
+
+#[test]
+fn f1880_device_ime_commit_never_applies_or_dismisses_the_pending_result() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    ui.idle(device);
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    ui.frame(raw(
+        device,
+        true,
+        vec![
+            Event::Ime(egui::ImeEvent::Enabled),
+            Event::Ime(egui::ImeEvent::Preedit("+comp".into())),
+        ],
+    ));
+    ui.shortcut(device, Key::Escape, Modifiers::NONE);
+    assert!(palette_drawn(&ui, device));
+    ui.frame(raw(
+        device,
+        true,
+        vec![
+            Event::Ime(egui::ImeEvent::Commit("+compressor".into())),
+            key(Key::Enter, Modifiers::NONE),
+            enter_released(),
+        ],
+    ));
+    ui.idle(device);
+    assert!(palette_drawn(&ui, device));
+    assert!(ui.inspect(device, |output| text_is_painted(output, "+compressor")));
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+    ui.shortcut(device, Key::Enter, Modifiers::NONE);
+    assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+    assert!(!palette_drawn(&ui, device));
+}
+
+#[test]
+fn f1916_palette_paints_the_skin_in_the_device_window_and_reverts_live() {
+    use egui::Color32;
+    let mut ui = DesktopWindows::new();
+    ui.ctx.style_mut(|style| style.animation_time = 0.0);
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    let mut draft = templates().studio.data().clone();
+    for (name, value) in [
+        ("Seam", "#82335A"),
+        ("GraphBorder", "#009DAD"),
+        ("TextSecondary", "#E5EAE0"),
+        ("TextFaint", "#96949D"),
+        ("TextStrong", "#DBEADA"),
+        ("TextDisabled", "#848589"),
+        ("DangerBright", "#FFA199"),
+        ("Rule", "#575A63"),
+        ("Accent", "#52DDB2"),
+        ("SurfaceHover", "#364050"),
+    ] {
+        draft["colors"][name] = serde_json::json!(value);
+    }
+    let trial = ndms_mcp::ThemeDraft::parse(&draft.to_string()).unwrap();
+    assert!(ui.app.settings.try_mcp_theme(&ui.ctx, &trial));
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    ui.idle(device);
+    fn has_color(shape: &Shape, color: Color32) -> bool {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().any(|part| has_color(part, color)),
+            Shape::Rect(rect) => rect.fill == color || rect.stroke.color == color,
+            Shape::LineSegment { stroke, .. } => stroke.color == color,
+            _ => false,
+        }
+    }
+    let painted = |ui: &DesktopWindows, color| {
+        ui.inspect(device, |output| {
+            output.shapes.iter().any(|s| has_color(&s.shape, color))
+        })
+    };
+    let accent = Color32::from_rgb(0x52, 0xDD, 0xB2);
+    assert_eq!(
+        ui.ctx.style().visuals.text_cursor.stroke,
+        Stroke::new(1.0, accent)
+    );
+    let colors = [
+        accent,
+        Color32::from_rgb(0x82, 0x33, 0x5A),
+        Color32::from_rgb(0x00, 0x9D, 0xAD),
+        Color32::from_rgb(0x57, 0x5A, 0x63),
+        Color32::from_rgb(0x36, 0x40, 0x50),
+    ];
+    for color in colors {
+        assert!(painted(&ui, color), "missing {color:?}");
+    }
+    ui.app.settings.revert_mcp_theme();
+    ui.idle(device);
+    assert!(palette_drawn(&ui, device));
+    for color in colors {
+        assert!(!painted(&ui, color), "retained {color:?}");
+    }
+}
+
+#[test]
+fn f1880_device_search_filters_retain_text_and_cancel_on_the_backdrop() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    let snapshot = ui.app.workspace.as_ref().unwrap().session.stamp();
+    ui.frame(raw(device, true, palette_chord()));
+    ui.frame(raw(device, true, vec![Event::Text("Vo".into())]));
+    ui.idle(device);
+    ui.click(device, "+ Devices");
+    ui.frame(raw(device, true, vec![Event::Text("lt".into())]));
+    let sees =
+        |ui: &DesktopWindows, label| ui.inspect(device, |output| text_is_painted(output, label));
+    assert!(sees(&ui, "+Volt"));
+    assert!(sees(&ui, "→ Keys · replace Synth"));
+    ui.shortcut(device, Key::Tab, Modifiers::SHIFT);
+    assert!(sees(&ui, "@Volt"));
+    ui.click(device, "All");
+    assert!(sees(&ui, "Volt"));
+    let pos = egui::pos2(4.0, 4.0);
+    for pressed in [true, false] {
+        ui.frame(raw(
+            device,
+            true,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    ui.idle(device);
+    assert!(!palette_drawn(&ui, device));
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), snapshot);
+}
+
+#[test]
+fn f1880_empty_device_palette_suggests_chain_effects_after_recent_items() {
+    use crate::palette::UsageKey;
+    use ndms_session::DeviceKind;
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    let effects = |ui: &DesktopWindows| {
+        ui.inspect(device, |output| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(text) => text
+                        .galley
+                        .text()
+                        .strip_suffix("   ·   Audio effect")
+                        .map(str::to_owned),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    ui.idle(device);
+    let initial = effects(&ui);
+    assert_eq!(initial.len(), 5, "{initial:?}");
+    assert_eq!(&initial[..2], ["Compressor", "EQ-8"]);
+    ui.shortcut(device, Key::Escape, Modifiers::NONE);
+    ui.app
+        .palette_usage
+        .record(UsageKey::Builtin(DeviceKind::Audio, 0), true);
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    assert!(ui.inspect(device, |output| text_is_painted(output, "Recent")));
+    let recent = effects(&ui);
+    assert_eq!(recent.len(), 5);
+    assert_eq!(&recent[..2], ["EQ-8", "Compressor"]);
+    // Closing a child from the workspace must not leave an unreachable palette.
+    ui.app.device_editor.close_window();
+    ui.idle(ROOT);
+    assert!(ui.app.palette.is_none());
+    assert!(ui.app.palette_return_focus.is_none());
+}
+
+#[test]
+fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrolling() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, vec![Event::Text(">settings audio".into())]));
+    ui.idle(ROOT);
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    assert!(ui.app.settings.is_open());
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let pages = ui
+        .root
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(text)
+                if text.galley.text().starts_with("Settings: ")
+                    && text.galley.text().ends_with("   ·   Settings")
+                    && s.clip_rect.contains_rect(text.visual_bounding_rect()) =>
+            {
+                Some(text.galley.text())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), 4, "{pages:?}");
 }

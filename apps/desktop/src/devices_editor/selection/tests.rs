@@ -1438,3 +1438,48 @@ fn f0463_cut_and_paste_mixed_racks_and_pending_cards_are_two_undoable_edits() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &pasted);
 }
+
+#[test]
+fn f1933_device_menu_groups_clipboard_actions_and_leaves_remove_last() {
+    let mut session = fixture();
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let mut ui = Inspector::new();
+    assert!(
+        ui.click(
+            &session,
+            track,
+            "Utility",
+            PointerButton::Secondary,
+            Modifiers::NONE
+        )
+        .is_empty()
+    );
+    let (mut shapes, _) = ui.frame(&session, track, None);
+    shapes.reverse(); // The device card behind the menu also has a Remove button.
+    let rows = [
+        "Documentation",
+        "Copy",
+        "Cut",
+        "Paste",
+        "Duplicate",
+        "Move to track",
+        "Remove",
+    ]
+    .map(|label| text_position(&shapes, label).y);
+    assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+    let commands = ui.click(
+        &session,
+        track,
+        "Duplicate",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let after = session.document().manifest().clone();
+    assert_eq!(after["tracks"][0]["devices"].as_array().unwrap().len(), 3);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
