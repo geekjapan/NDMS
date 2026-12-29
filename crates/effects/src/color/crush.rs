@@ -92,6 +92,10 @@ fn shape(value: f32, mode: u8) -> f32 {
 }
 
 impl Processor for Crush {
+    fn is_idle(&self) -> bool {
+        self.quiet_frames > 16_384 + 4096
+    }
+
     fn reset(&mut self) {
         let meter = self.meter.take();
         *self = Self::from_params(self.params, self.rate);
@@ -245,7 +249,7 @@ impl Processor for Crush {
         ] = self.params;
         let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
         let idle_rng = dither == 0.0 && jitter == 0.0 && noise == 0.0;
-        if silent && idle_rng && self.quiet_frames > 16_384 + 4096 {
+        if silent && idle_rng && self.is_idle() {
             return;
         }
         let scale = 2.0_f32.powf(1.0 + bit_knob * 23.0) - 1.0;

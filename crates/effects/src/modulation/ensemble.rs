@@ -65,6 +65,10 @@ struct Smoothed {
 }
 
 impl Processor for Chorus {
+    fn is_idle(&self) -> bool {
+        self.sleep.idle
+    }
+
     fn device_text(&self, id: i32) -> Option<String> {
         use std::fmt::Write;
         if id != 0 {

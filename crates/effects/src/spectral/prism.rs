@@ -447,6 +447,10 @@ impl Prism {
 }
 
 impl Processor for Prism {
+    fn is_idle(&self) -> bool {
+        self.quiet > 16_384
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = [0.0; 3];
         let p = self.params;
@@ -468,7 +472,7 @@ impl Processor for Prism {
                 .all(|value| value.abs() <= 1.0e-5)
         });
         let delay_len = self.delay.len();
-        if in_silent && key_silent && self.quiet > 16_384 {
+        if in_silent && key_silent && self.is_idle() {
             for _ in frames {
                 self.delay[self.write] = [[0.0; 2]; 3];
                 self.write = (self.write + 1) % delay_len;

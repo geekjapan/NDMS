@@ -343,6 +343,33 @@ fn reverse_sample_and_pad_insert_match_native() {
 }
 
 #[test]
+fn switching_between_a_sample_with_utility_and_a_snare_sleeps_without_heap_traffic() {
+    let state = include_bytes!("rhythm/sample.bin");
+    let dto = json!([{"voice":0,"sample":"samples/synthetic.wav"}]);
+    let mut rhythm = new(Some(state), dto, 48_000).unwrap();
+    let actions = rhythm.enable_actions().unwrap();
+    let mut audio = [[0.0; 2]; 128];
+    allocator::assert_no_heap(|| {
+        for pad in [0, 1, 0] {
+            assert!(!rhythm.audition_active());
+            assert!(actions.enqueue(8, pad, 0.9));
+            let mut audible = false;
+            let mut frames = 0;
+            while rhythm.audition_active() && frames < 6 * 48_000 {
+                rhythm.set_transport(0.0, 24_000.0, false);
+                rhythm.process(&mut audio, &[]);
+                audible |= audio.iter().flatten().any(|s| s.abs() > 1e-5);
+                frames += audio.len();
+            }
+            assert!(audible);
+            assert_eq!(rhythm.active_voices(), Some(0));
+            assert!(!rhythm.audition_active());
+            assert_eq!(frames > 4 * 48_000, pad == 0);
+        }
+    });
+}
+
+#[test]
 fn color_delays_only_its_own_rhythm_pad_and_bypass_restores_the_dry_timing() {
     let base = STATE.windows(4).position(|bytes| bytes == b"RFX1").unwrap();
     let mut state = STATE[..base].to_vec();

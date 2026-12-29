@@ -1022,6 +1022,7 @@ impl VoiceEngine for Rhythm {
             self.effect_pads[index] || self.part_buffers[index].is_some()
         });
         let tapping = self.part_buffers.iter().any(Option::is_some);
+        let mut bus_peak = 0.0_f32;
         for output in output.chunks_mut(CHUNK) {
             let mut pad_buffers = [[[0.0; 2]; CHUNK]; PADS];
             let mut mix = [[0.0; 2]; CHUNK];
@@ -1093,6 +1094,9 @@ impl VoiceEngine for Rhythm {
                     mixed = self.compress(mixed);
                     self.glue_peak = self.glue_peak.max(self.glue_reduction);
                 }
+                if self.audition_quiet.is_some() {
+                    bus_peak = bus_peak.max(mixed[0].abs()).max(mixed[1].abs());
+                }
                 frame[0] += mixed[0] * self.volume;
                 frame[1] += mixed[1] * self.volume;
             }
@@ -1113,7 +1117,7 @@ impl VoiceEngine for Rhythm {
                     .iter()
                     .flatten()
                     .any(|fx| !fx.bypassed && !fx.effect.is_idle())
-                || output.iter().flatten().any(|sample| sample.abs() > 1e-5)
+                || bus_peak > 1e-5
             {
                 *quiet = 0;
             } else {

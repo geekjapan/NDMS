@@ -262,6 +262,10 @@ impl Shutter {
 }
 
 impl Processor for Shutter {
+    fn is_idle(&self) -> bool {
+        self.quiet > 16_384 + self.delay.len()
+    }
+
     fn device_text(&self, id: i32) -> Option<String> {
         use std::fmt::Write;
         if id != 0 {
@@ -530,10 +534,9 @@ impl Processor for Shutter {
             meter.pattern_beats = if synced { beats as f32 } else { 0.0 };
         }
 
-        let quiet_limit = 16_384 + self.delay.len();
         let silent =
             is_silent(frames) && sidechain.is_none_or(|key| is_silent(&key.frames[..frames.len()]));
-        if silent && self.quiet > quiet_limit {
+        if silent && self.is_idle() {
             if let Some(meter) = &mut self.meter {
                 meter.update_openings(
                     context.start_frame.saturating_add(frames.len() as u64),
@@ -706,7 +709,7 @@ impl Processor for Shutter {
             && self.gate.envelope <= 1.0e-4
             && self.gate.detector <= hysteresis
         {
-            self.quiet = self.quiet.saturating_add(frames.len()).min(quiet_limit + 1);
+            self.quiet = self.quiet.saturating_add(frames.len());
         } else {
             self.quiet = 0;
         }

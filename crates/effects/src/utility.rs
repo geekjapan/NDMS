@@ -50,7 +50,7 @@ pub(crate) fn prepare(
         crossover: Crossover::default(),
         meter: Meter::new(rate),
         limiter,
-        quiet_frames: 0,
+        quiet_seconds: 0.0,
         scope: None,
     }))
 }
@@ -79,11 +79,15 @@ struct Utility {
     crossover: Crossover,
     meter: Meter,
     limiter: Option<Limiter>,
-    quiet_frames: u64,
+    quiet_seconds: f64,
     scope: Option<Box<Scope>>,
 }
 
 impl Processor for Utility {
+    fn is_idle(&self) -> bool {
+        self.quiet_seconds > 4.0
+    }
+
     fn latency_frames(&self) -> usize {
         self.limiter.as_ref().map_or(0, |_| LOOKAHEAD)
     }
@@ -98,7 +102,7 @@ impl Processor for Utility {
         if let Some(limiter) = &mut self.limiter {
             limiter.reset();
         }
-        self.quiet_frames = 0;
+        self.quiet_seconds = 0.0;
     }
 
     fn parameter_count(&self) -> u32 {
@@ -223,7 +227,7 @@ impl Processor for Utility {
             if let Some(scope) = &self.scope {
                 scope.set_parameter(index, value);
             }
-            self.quiet_frames = 0;
+            self.quiet_seconds = 0.0;
         }
     }
 
@@ -249,7 +253,7 @@ impl Processor for Utility {
             }
             _ => return false,
         }
-        self.quiet_frames = 0;
+        self.quiet_seconds = 0.0;
         true
     }
 
@@ -279,7 +283,6 @@ impl Processor for Utility {
             mid_gain,
             side_gain,
         ];
-        let gains = self.gains.get_or_insert(target);
         let mode = p[CHANNEL_MODE].round() as u8;
         let mono = p[MONO_BELOW] >= 0.5;
         self.crossover
@@ -288,15 +291,15 @@ impl Processor for Utility {
             [p[INVERT_L], p[INVERT_R]].map(|value| if value >= 0.5 { -1.0 } else { 1.0 });
         let ceiling = db_gain(p[TP_CEILING]);
         let silent = frames.iter().flatten().all(|value| value.abs() <= 1.0e-5);
-        let idle_frames = (4.0 * self.rate) as u64;
-        if silent && self.quiet_frames > idle_frames {
-            *gains = target;
+        if silent && self.is_idle() {
+            self.gains = Some(target);
             self.meter.smoothed_gain = Some(auto_target);
             if let Some(limiter) = &mut self.limiter {
                 limiter.reset();
             }
             return;
         }
+        let gains = self.gains.get_or_insert(target);
         // An update can turn negative zero into positive zero even when the targets compare equal.
         let smooth_gains = gains.iter().zip(target).any(|(&gain, target)| {
             gain.to_bits() != target.to_bits() || gain.to_bits() == (-0.0_f32).to_bits()
@@ -352,10 +355,10 @@ impl Processor for Utility {
         if let Some(scope) = &mut self.scope {
             scope.end(frames.len(), &self.meter, &p);
         }
-        self.quiet_frames = if silent && peak <= 1.0e-5 {
-            self.quiet_frames.saturating_add(frames.len() as u64)
+        self.quiet_seconds = if silent && peak <= 1.0e-5 {
+            self.quiet_seconds + frames.len() as f64 / self.rate
         } else {
-            0
+            0.0
         };
     }
 }

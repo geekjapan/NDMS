@@ -434,6 +434,10 @@ impl DynamicEq {
 }
 
 impl Processor for DynamicEq {
+    fn is_idle(&self) -> bool {
+        self.quiet > 16_384
+    }
+
     fn device_text(&self, id: i32) -> Option<String> {
         use crate::device_text::{EQ_BAND_CHANNELS, EQ_BAND_TYPES};
         use std::fmt::Write;
@@ -572,7 +576,7 @@ impl Processor for DynamicEq {
             .filter(|key| key.frames.len() >= frames.len());
         let silent = |frames: &[Frame]| frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
         let silent_input = silent(frames);
-        if self.quiet > 16384
+        if self.is_idle()
             && silent_input
             && external.is_none_or(|e| silent(&e.frames[..frames.len()]))
         {

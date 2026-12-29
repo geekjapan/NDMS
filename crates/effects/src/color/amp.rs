@@ -268,6 +268,10 @@ impl Amp {
 }
 
 impl Processor for Amp {
+    fn is_idle(&self) -> bool {
+        self.quiet_frames > 16_384 + 512
+    }
+
     fn reset(&mut self) {
         let meter = self.meter.take();
         *self = Self::from_params(self.params, self.rate);
@@ -423,7 +427,7 @@ impl Processor for Amp {
 
     fn process(&mut self, frames: &mut [Frame], _: ProcessContext<'_>) {
         let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
-        if silent && self.quiet_frames > 16_384 + 512 {
+        if silent && self.is_idle() {
             return;
         }
         let p = self.params;
