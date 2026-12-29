@@ -31,6 +31,9 @@ pub(super) fn transport(
         if prefs.consume(input, Shortcut::RetryTake) {
             actions.push(Action::Recording(RecordingAction::RetryTake));
         }
+        if piano_roll && prefs.consume(input, Shortcut::PopOutDetail) {
+            actions.push(Action::WindowCommand(Shortcut::PopOutDetail));
+        }
         if piano_roll && prefs.consume(input, Shortcut::ShowPlayhead) {
             actions.push(Action::ShowPlayhead);
         }

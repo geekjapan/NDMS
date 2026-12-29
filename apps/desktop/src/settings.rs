@@ -2388,6 +2388,7 @@ impl Preferences {
                         | OpenMenu
                         | AutomationMode
                         | MaximizeClip
+                        | PopOutDetail
                         | ToggleAssistant
                         | Consolidate
                         | GroupTracks

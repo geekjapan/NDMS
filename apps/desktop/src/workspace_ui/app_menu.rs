@@ -359,6 +359,7 @@ impl Desktop {
             if self.workspace.is_some() && !self.show_welcome {
                 self.command_menu(ui, ToggleDetail, Some(self.detail_docked()), actions);
                 self.command_menu(ui, ShowDevices, None, actions);
+                self.command_menu(ui, PopOutDetail, None, actions);
                 self.command_menu(
                     ui,
                     ToggleOverview,
@@ -668,16 +669,20 @@ impl Desktop {
             }
             PopOutDetail => {
                 if let Some(ws) = &mut self.workspace {
-                    if !ws.editor.is_floating()
-                        && (self.devices_detail_visible
-                            || ws.arrangement.selection.is_none_or(|s| s.clip.is_none()))
-                    {
-                        prefs.detached_clip_show_devices = true;
+                    if !ws.editor.is_floating() {
+                        let has_clip = if self.view == View::Session {
+                            self.studio.selected_clip_slot(&ws.session).is_some()
+                        } else {
+                            ws.arrangement.selection.is_some_and(|s| s.clip.is_some())
+                        };
+                        if self.devices_detail_visible || !has_clip {
+                            prefs.detached_clip_show_devices = true;
+                        }
+                        self.devices_detail_visible |= !has_clip;
+                        self.editor_visible = !self.devices_detail_visible;
                     }
                     ws.editor.toggle_floating(ctx);
-                    self.editor_visible = true;
                     self.clip_maximized = false;
-                    self.devices_detail_visible = false;
                 }
             }
             ShowScripts => self.toggle_scripts_dock(ctx),

@@ -232,9 +232,6 @@ impl Desktop {
                     Action::RollCommand(stamp, clip, id)
                 }
             }
-            PopOutDetail if !workspace.editor.is_floating() && self.view != View::Arrangement => {
-                return Err("Open Arrangement first.");
-            }
             PopOutDetail | MidiLearn => Action::WindowCommand(id),
             EditCopyAcross if self.view == View::Session => {
                 let (track, scene) = self

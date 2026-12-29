@@ -82,6 +82,13 @@ impl From<f64> for EditorTransport<'_> {
     }
 }
 
+pub(crate) type SessionSlot<'a> = (TrackId, usize, &'a Clip, &'a Value);
+
+pub(crate) enum DetachedClip<'a> {
+    Arrangement(Option<Selection>),
+    Session(Option<SessionSlot<'a>>),
+}
+
 pub(crate) struct DetachedDevices<'a> {
     pub(crate) shown: &'a mut bool,
     pub(crate) label: &'a str,
@@ -472,7 +479,7 @@ impl Editor {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
+        (track, scene, clip, row): SessionSlot<'_>,
     ) -> Vec<Command> {
         let Some(id) = session.session_clip_id(track, scene) else {
             return Vec::new();
@@ -541,7 +548,7 @@ impl Editor {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        selection: Option<Selection>,
+        selection: DetachedClip<'_>,
         transport: impl Into<EditorTransport<'a>>,
         devices: DetachedDevices<'_>,
         mut show_chain: impl FnMut(&mut Ui, Option<TrackId>, &mut Vec<Command>),
@@ -588,14 +595,27 @@ impl Editor {
             let clip = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
             let mut clip_ui = ui.new_child(egui::UiBuilder::new().id_salt("clip").max_rect(clip));
             clip_ui.set_clip_rect(clip.intersect(ui.clip_rect()));
-            let (edits, track) = self.content(
-                &mut clip_ui,
-                session,
-                song,
-                assets,
-                DetailSelection::Arrangement(selection),
-                &mut transport,
-            );
+            let (edits, track) = match selection {
+                DetachedClip::Arrangement(selection) => self.content(
+                    &mut clip_ui,
+                    session,
+                    song,
+                    assets,
+                    DetailSelection::Arrangement(selection),
+                    &mut transport,
+                ),
+                DetachedClip::Session(Some(slot)) => (
+                    self.show_session_slot(&mut clip_ui, session, song, assets, slot),
+                    Some(slot.0),
+                ),
+                DetachedClip::Session(None) => {
+                    self.cancel_gestures();
+                    self.grid_available = false;
+                    self.audio_tools.context = None;
+                    clip_ui.label(secondary("Select a Session clip."));
+                    (Vec::new(), None)
+                }
+            };
             displayed_track = track;
             commands.extend(edits);
             if chain_height > 8.0 {
@@ -5508,7 +5528,7 @@ mod tests {
                                 &session,
                                 &changed,
                                 &assets,
-                                arrangement.selection,
+                                DetachedClip::Arrangement(arrangement.selection),
                                 0.0,
                                 DetachedDevices {
                                     shown: &mut false,

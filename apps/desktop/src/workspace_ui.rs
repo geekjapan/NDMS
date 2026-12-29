@@ -129,21 +129,28 @@ impl Desktop {
     }
 
     pub(crate) fn can_maximize_clip(&self) -> bool {
-        self.view == View::Arrangement
-            && self.editor_visible
-            && !self.devices_detail_visible
-            && !self.show_welcome
-            && self.workspace.as_ref().is_some_and(|workspace| {
-                !workspace.editor.is_floating()
-                    && workspace.arrangement.selection.is_some_and(|selection| {
-                        workspace.song.track(selection.track).is_some_and(|track| {
-                            selection.clip.is_some_and(|index| {
-                                crate::arrangement::clip_id(&workspace.session, track, index)
-                                    .is_some()
-                            })
-                        })
-                    })
-            })
+        let Some(ws) = &self.workspace else {
+            return false;
+        };
+        if !self.editor_visible
+            || self.devices_detail_visible
+            || self.show_welcome
+            || ws.editor.is_floating()
+        {
+            return false;
+        }
+        match self.view {
+            View::Session => self.studio.selected_clip_slot(&ws.session).is_some(),
+            View::Modular => false,
+            View::Arrangement => ws
+                .arrangement
+                .selection
+                .and_then(|selection| {
+                    let track = ws.song.track(selection.track)?;
+                    crate::arrangement::clip_id(&ws.session, track, selection.clip?)
+                })
+                .is_some(),
+        }
     }
 
     pub(super) fn can_toggle_clip_maximized(&self, ctx: &Context) -> bool {
@@ -1073,7 +1080,6 @@ impl Desktop {
                             || self.settings.current.open_detail_on_select
                                 && !self.editor_visible
                                 && !self.devices_detail_visible)
-                        && !workspace.editor.is_floating()
                     {
                         self.editor_visible = true;
                         self.devices_detail_visible = false;
@@ -1494,7 +1500,7 @@ impl Desktop {
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
-        let track = if self.view == View::Session && !workspace.editor.is_floating() {
+        let track = if self.view == View::Session {
             self.studio
                 .selected_clip_slot(&workspace.session)
                 .map(|(track, _)| track)
@@ -1668,6 +1674,20 @@ impl Desktop {
                             )
                         });
                         close = button.clicked();
+                        let label = tr("Open detail in its own window");
+                        let pop = ui
+                            .add_enabled(!blocked && !live_midi, Button::new("⧉").small())
+                            .on_hover_text(label);
+                        pop.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                pop.enabled(),
+                                label,
+                            )
+                        });
+                        if pop.clicked() {
+                            actions.push(Action::WindowCommand(Shortcut::PopOutDetail));
+                        }
                         if show_toggle {
                             let label = tr(if maximized {
                                 "Restore split view"
@@ -1783,7 +1803,9 @@ impl Desktop {
                             actions
                                 .push(Action::PanelCommands(workspace.session.stamp(), commands));
                         }
-                        edge.show(panel, area, height, tr("Reset clip editor height"));
+                        if !maximized {
+                            edge.show(panel, area, height, tr("Reset clip editor height"));
+                        }
                         return;
                     }
                 }
@@ -1944,24 +1966,39 @@ impl Desktop {
         );
         let selected_track = workspace.selected_track();
         let mut chain = None;
+        let recording = MidiTake::editor_target(
+            &self.live_midi_takes,
+            (self.view == View::Session)
+                .then(|| self.studio.session_selection(&workspace.session))
+                .flatten(),
+            (self.view == View::Arrangement)
+                .then_some(workspace.arrangement.selection)
+                .flatten(),
+        );
+        let selection = if self.view == View::Session && recording.is_none() {
+            let slot =
+                self.studio
+                    .selected_clip_slot(&workspace.session)
+                    .and_then(|(track, scene)| {
+                        let (clip, row) =
+                            self.studio
+                                .clip_detail_data(&workspace.session, track, scene)?;
+                        Some((track, scene, clip, row))
+                    });
+            crate::editor::DetachedClip::Session(slot)
+        } else {
+            crate::editor::DetachedClip::Arrangement(workspace.arrangement.selection)
+        };
         let (commands, displayed_track) = workspace.editor.detached(
             ctx,
             class,
             &workspace.session,
             &workspace.song,
             &workspace.assets,
-            workspace.arrangement.selection,
+            selection,
             crate::editor::EditorTransport {
                 beat: self.playback.beat,
-                recording: MidiTake::editor_target(
-                    &self.live_midi_takes,
-                    (self.view == View::Session)
-                        .then(|| self.studio.session_selection(&workspace.session))
-                        .flatten(),
-                    (self.view == View::Arrangement)
-                        .then_some(workspace.arrangement.selection)
-                        .flatten(),
-                ),
+                recording,
                 arrangement: Some(&mut workspace.arrangement),
             },
             crate::editor::DetachedDevices {

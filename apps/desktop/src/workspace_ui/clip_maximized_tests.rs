@@ -249,3 +249,108 @@ fn maximized_view_keeps_modal_and_floating_mixer_and_refuses_floating_clip() {
     assert!(node(&rejected, "Arrangement").is_some());
     assert!(node(&rejected, RESTORE).is_none());
 }
+
+impl Harness {
+    fn session_clip() -> Self {
+        let mut h = Self::new();
+        let mut data = manifest("Arrangement only");
+        data["sceneCount"] = json!(2);
+        data["tracks"][0]["sessionSlots"] = json!([{
+            "scene":0, "name":"Session only", "lengthBeats":4, "notes":[]
+        }]);
+        h.app
+            .replace(ProjectDocument::new().with_manifest(data).unwrap(), &h.ctx);
+        h.app.view = View::Session;
+        h.app.editor_visible = true;
+        h.app.devices_detail_visible = false;
+        let ws = h.app.workspace.as_mut().unwrap();
+        let track = ws.session.track_id(0).unwrap();
+        ws.arrangement.selection = Some(crate::arrangement::Selection {
+            track,
+            clip: Some(0),
+        });
+        h.app
+            .studio
+            .select_slot_for_test(ws.session.stamp(), track, 0);
+        h
+    }
+}
+
+#[test]
+fn f2008_session_clip_and_pattern_restore_the_split_from_menu_header_and_keyboard() {
+    let mut h = Harness::session_clip();
+    let tree = h.frame(vec![]);
+    assert!(node(&tree, "Keys / Session only").is_some());
+    let mut menu = h.view_menu(&tree);
+    menu.nodes.retain(|(_, n)| n.toggled().is_some());
+    let full = h.click(&menu, EXPAND);
+    assert!(node(&full, RESTORE).is_some());
+    assert!(node(&full, "Reset browser width").is_none());
+    let split = h.shortcut();
+    assert!(node(&split, "Reset browser width").is_some());
+    let pattern = h.click(&split, "Pattern");
+    let full = h.shortcut();
+    for tree in [&pattern, &full, &h.click(&full, RESTORE)] {
+        assert_eq!(
+            node(tree, "Pattern").unwrap().1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        assert!(node(tree, "Keys / Session only").is_some());
+    }
+    h.shortcut();
+    let ws = h.app.workspace.as_ref().unwrap();
+    h.app
+        .studio
+        .select_slot_for_test(ws.session.stamp(), ws.session.track_id(0).unwrap(), 1);
+    let empty = h.frame(vec![]);
+    assert!(node(&empty, RESTORE).is_none() && node(&empty, EXPAND).is_none());
+    assert!(node(&empty, "Reset browser width").is_some());
+}
+
+#[test]
+fn f2003_session_detaches_from_devices_without_editing_the_arrangement() {
+    let mut h = Harness::session_clip();
+    let first = h.frame(vec![]);
+    let devices = h.click(&first, "Devices");
+    let floating = h.click(&devices, "Open detail in its own window");
+    assert!(node(&floating, "Dock clip editor").is_some());
+    assert!(node(&floating, "Keys / Session only").is_some());
+    assert!(node(&floating, "Open clips").is_none());
+    let docked = h.click(&floating, "Dock clip editor");
+    assert_eq!(
+        node(&docked, "Devices").unwrap().1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert!(!h.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2003_session_menu_and_alternate_key_round_trip_the_clip() {
+    let mut h = Harness::session_clip();
+    let mut prefs = serde_json::to_value(&h.app.settings.current).unwrap();
+    prefs["alternate_shortcuts"]["view.popOutDetail"] =
+        json!(egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::F9));
+    h.app.settings.current = serde_json::from_value(prefs).unwrap();
+    let clip = h.frame(vec![]);
+    let menu = h.view_menu(&clip);
+    let label = menu
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().or(n.value()))
+        .find(|label| label.starts_with("Open detail in its own window ") && label.contains("F9"))
+        .unwrap();
+    let floating = h.click(&menu, label);
+    assert!(node(&floating, "Dock clip editor").is_some());
+    assert!(node(&floating, "Keys / Session only").is_some());
+    h.frame(vec![Event::Key {
+        key: Key::F9,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    let docked = h.frame(vec![]);
+    assert!(node(&docked, "Dock clip editor").is_none());
+    assert!(node(&docked, "Keys / Session only").is_some());
+    assert!(!h.app.workspace.as_ref().unwrap().session.can_undo());
+}
