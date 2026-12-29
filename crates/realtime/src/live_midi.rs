@@ -123,7 +123,10 @@ impl LiveAudio {
                 && message.seek == seek
                 && message.stamp.generation == desired.generation
                 && message.stamp <= desired;
-            if message.size > count || awaiting_graph {
+            if message.size > count
+                || awaiting_graph
+                || message.size > renderer.live_midi_available()
+            {
                 break;
             }
             let received = self
