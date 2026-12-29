@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Sample and model wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Arc,
+};
 
 use ndms_analysis::{
     Cancellation, Candidate, Job, Model, ONNX_ENABLED, RuntimePin, rank_similar, runtime_pin,
@@ -106,6 +110,28 @@ impl ApprovedSampleCatalog {
             .and_then(|reference| reference.strip_prefix(SAMPLE_PREFIX))
             .and_then(|id| self.samples.get(id))
             .ok_or_else(|| "Unknown approved sample reference".into())
+    }
+
+    pub(crate) fn has_folders(&self) -> bool {
+        self.folders.is_some()
+    }
+
+    /// Resolve a client's reference, or the path of a file in a shared folder, to the reference
+    /// and the name of a sample whose file did not change since it was indexed.
+    pub(crate) fn folder_sample(&self, path: &str) -> Option<(String, String)> {
+        self.folders.as_ref()?.sample(path, true)
+    }
+
+    /// The shared name of a sample that was loaded earlier.
+    pub(crate) fn folder_sample_name(&self, reference: &str) -> Option<String> {
+        Some(self.folders.as_ref()?.sample(reference, false)?.1)
+    }
+
+    pub(crate) fn folder_members(&self, path: &str) -> Result<Vec<String>, String> {
+        self.folders
+            .as_ref()
+            .ok_or("No sample folder is shared")?
+            .folder(path)
     }
 
     /// Query this in-memory catalog without starting an MCP server or resolving a file path.

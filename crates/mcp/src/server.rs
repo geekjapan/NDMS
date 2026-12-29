@@ -337,7 +337,8 @@ impl McpServer {
                 !grants.is_empty()
             });
             let revoked_preview = host.file_preview.take().is_some();
-            !std::mem::take(&mut host.sample_loads).is_empty() || revoked_preview
+            let revoked_folders = host.sample_folders.take().is_some();
+            !std::mem::take(&mut host.sample_loads).is_empty() || revoked_preview || revoked_folders
         });
         Ok(())
     }
@@ -349,8 +350,28 @@ impl McpServer {
         allow_info: bool,
         references: &[String],
     ) -> io::Result<()> {
+        self.publish_sample_loads(stamp, allow_info, references, false)
+    }
+
+    /// Publish every sample of the shared folders as loadable. The owner resolves a requested
+    /// reference and reviews the load. It has no effect while no folder is shared.
+    pub fn set_sample_folder_load_publication(
+        &mut self,
+        stamp: Stamp,
+        allow_info: bool,
+    ) -> io::Result<()> {
+        self.publish_sample_loads(stamp, allow_info, &[], true)
+    }
+
+    fn publish_sample_loads(
+        &mut self,
+        stamp: Stamp,
+        allow_info: bool,
+        references: &[String],
+        shared_folders: bool,
+    ) -> io::Result<()> {
         if (allow_info && !self.toolsets.includes("instruments"))
-            || (!references.is_empty()
+            || ((!references.is_empty() || shared_folders)
                 && !self.toolsets.includes("instruments")
                 && !self.toolsets.includes("session")
                 && !self.toolsets.includes("devices"))
@@ -383,10 +404,17 @@ impl McpServer {
                 .clone();
             approved.insert(reference.clone(), name);
         }
+        let folders = catalogs
+            .samples
+            .clone()
+            .filter(|catalog| shared_folders && catalog.has_folders());
         catalogs.host.update(|host| {
-            let generation = (allow_info || !approved.is_empty()).then_some(stamp.generation);
-            let loads_changed =
-                (host.sample_generation, &host.sample_loads) != (generation, &approved);
+            let generation = (allow_info || !approved.is_empty() || folders.is_some())
+                .then_some(stamp.generation);
+            let loads_changed = (host.sample_generation, &host.sample_loads)
+                != (generation, &approved)
+                || host.sample_folders.as_ref().map(Arc::as_ptr)
+                    != folders.as_ref().map(Arc::as_ptr);
             let changed = loads_changed || host.sample_info != allow_info;
             if loads_changed {
                 host.sample_loads_revision = host.sample_loads_revision.wrapping_add(1);
@@ -396,7 +424,12 @@ impl McpServer {
             } else {
                 Arc::make_mut(&mut host.sample_receipts).retain(|_, grants| {
                     grants.retain(|grant| match &grant.catalog_reference {
-                        Some(reference) => approved.contains_key(reference),
+                        Some(reference) => {
+                            approved.contains_key(reference)
+                                || folders.as_ref().is_some_and(|folders| {
+                                    folders.folder_sample_name(reference).is_some()
+                                })
+                        }
                         None => allow_info,
                     });
                     !grants.is_empty()
@@ -405,6 +438,7 @@ impl McpServer {
             host.sample_generation = generation;
             host.sample_info = allow_info;
             host.sample_loads = approved;
+            host.sample_folders = folders;
             changed
         });
         Ok(())
@@ -1508,6 +1542,7 @@ impl McpServer {
                 host.sample_generation = None;
                 host.sample_info = false;
                 host.sample_loads.clear();
+                host.sample_folders = None;
                 host.sample_receipts = Arc::default();
                 true
             });

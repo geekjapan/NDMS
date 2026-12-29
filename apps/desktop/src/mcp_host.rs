@@ -15,7 +15,7 @@ use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
 pub(crate) mod appearance;
 #[cfg(test)]
-pub(crate) use appearance::http_tests::call as test_call;
+pub(crate) use appearance::http_tests::{call as test_call, click_review as test_click_review};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod controllers;
 #[cfg(all(
@@ -527,7 +527,10 @@ impl Desktop {
                 .map(|workspace| workspace.session.stamp());
             if let Some(stamp) = stamp
                 && self.scripts.has_multisample_selection()
-                && self.analysis.sync_sample_loads(server, stamp).is_err()
+                && self
+                    .analysis
+                    .sync_sample_loads(server, stamp, self.browser.shares_sample_folders())
+                    .is_err()
             {
                 let _ = server.set_sample_load_publication(stamp, false, &[]);
             }
@@ -608,7 +611,11 @@ impl Desktop {
         self.analysis.sync_mcp(server)?;
         self.analysis
             .sync_analysis_requests(server, session.stamp());
-        self.analysis.sync_sample_loads(server, session.stamp())?;
+        self.analysis.sync_sample_loads(
+            server,
+            session.stamp(),
+            self.browser.shares_sample_folders(),
+        )?;
         self.mosaic_import.sync(server, session.stamp())?;
         self.downloads.sync_mcp(server, session.stamp())?;
         self.mcp.host.sync(
@@ -720,12 +727,11 @@ impl Desktop {
             HostAction::Analysis(_) => self
                 .analysis
                 .submit_mcp_analysis(request, &workspace.session),
-            HostAction::SampleLoad(_) => {
-                self.mcp
-                    .host
-                    .samples
-                    .submit(request, &self.analysis, &workspace.session)
-            }
+            HostAction::SampleLoad(_) => self.mcp.host.samples.submit(
+                request,
+                samples::Shared::new(&self.analysis, &self.browser),
+                &workspace.session,
+            ),
             HostAction::FilePreview(_) | HostAction::RhythmAudition(_) => self
                 .mcp
                 .host
@@ -908,7 +914,7 @@ impl Desktop {
         }
         let (showed, changed) = self.mcp.host.samples.show(
             ctx,
-            &self.analysis,
+            samples::Shared::new(&self.analysis, &self.browser),
             &mut workspace.session,
             self.recording.busy(),
             self.playback.beat,
@@ -930,7 +936,7 @@ impl Desktop {
         }
         let (showed, changed) = self.mcp.host.multisample.show(
             ctx,
-            &self.analysis,
+            samples::Shared::new(&self.analysis, &self.browser),
             &mut workspace.session,
             self.recording.busy(),
             #[cfg(unix)]

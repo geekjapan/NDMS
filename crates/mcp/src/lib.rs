@@ -27,7 +27,7 @@ pub use rhythm_audition::RhythmAudition;
 mod multisample;
 pub use multisample::{
     GeneratedMultisamplePreset, MAX_MULTISAMPLE_SOURCES, MAX_SCRIPT_MULTISAMPLE_SOURCES,
-    MultisampleRequest, MultisampleSource, MultisampleWork, PreparedMultisample,
+    MultisampleFile, MultisampleRequest, MultisampleSource, MultisampleWork, PreparedMultisample,
     ScriptMultisampleCatalog, generated_preset_reference,
 };
 mod factory_kit;

@@ -509,6 +509,8 @@ pub(crate) struct HostPublications {
     pub sample_loads_revision: u64,
     pub sample_info: bool,
     pub sample_loads: std::collections::BTreeMap<String, String>,
+    /// Shared folders whose samples a client may ask to load. The owner reviews every load.
+    pub sample_folders: Option<Arc<crate::ApprovedSampleCatalog>>,
     pub sample_receipts:
         Arc<std::collections::BTreeMap<TrackId, Vec<crate::sample_load::SampleMetadataGrant>>>,
     pub download_install: bool,
@@ -521,6 +523,35 @@ pub(crate) struct HostPublications {
 }
 
 impl HostPublications {
+    /// The reference and the shared name of a sample that a client may ask to load.
+    pub(crate) fn loadable_sample(&self, path: &str) -> Option<(String, String)> {
+        match self.sample_loads.get(path) {
+            Some(name) => Some((path.to_owned(), name.clone())),
+            None => self.sample_folders.as_ref()?.folder_sample(path),
+        }
+    }
+
+    /// The shared name behind a reference that was loaded under the current grant.
+    pub(crate) fn loaded_sample_name(&self, reference: &str) -> Option<String> {
+        match self.sample_loads.get(reference) {
+            Some(name) => Some(name.clone()),
+            None => self.sample_folders.as_ref()?.folder_sample_name(reference),
+        }
+    }
+
+    fn multisample_references(&self, folder: &str) -> Result<Vec<String>, String> {
+        if let Some(folders) = &self.sample_folders {
+            return folders.folder_members(folder);
+        }
+        if folder != "published-samples" || self.sample_loads.is_empty() {
+            return Err(
+                "Use the published-samples collection explicitly shared by the project owner"
+                    .into(),
+            );
+        }
+        Ok(self.sample_loads.keys().cloned().collect())
+    }
+
     pub(crate) fn set_script_catalogs(&mut self, generation: Option<u64>) {
         if self.script_catalogs != generation {
             self.catalog_changed();
@@ -604,7 +635,7 @@ impl HostPublications {
             return self.mosaic_imports.contains_key(&format);
         }
         if name == "create_multisample" || crate::sample_load::load_tool(name) {
-            return !self.sample_loads.is_empty();
+            return !self.sample_loads.is_empty() || self.sample_folders.is_some();
         }
         if crate::project_history::is_history_tool(name) {
             return self
@@ -825,7 +856,7 @@ pub(crate) fn parse(
     if name == "create_multisample" {
         return crate::multisample::parse(
             args,
-            &published.sample_loads,
+            |folder| published.multisample_references(folder),
             published
                 .mosaic_presets
                 .as_ref()
@@ -844,7 +875,7 @@ pub(crate) fn parse(
         return crate::factory_kit::parse(name, args).map(HostAction::FactoryKit);
     }
     if crate::sample_load::load_tool(name) {
-        return crate::sample_load::parse(name, args, &published.sample_loads)
+        return crate::sample_load::parse(name, args, |path| published.loadable_sample(path))
             .map(HostAction::SampleLoad);
     }
     if crate::project_history::is_history_tool(name) {

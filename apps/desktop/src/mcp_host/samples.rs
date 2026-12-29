@@ -1,12 +1,100 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, PreparedSampleLoad, SampleDestination};
+use ndms_project::PreparedAudio;
 use ndms_session::{ProjectSession, SampleInstrumentKind};
 
-use crate::analysis::AnalysisPanel;
+use crate::{
+    analysis::{AnalysisPanel, SampleCandidate, detect_root},
+    browser::{BrowserState, SharedFile},
+};
+
+/// The samples that a client may ask to load: the reviewed candidates, or the shared folders.
+#[derive(Clone, Copy)]
+pub(super) struct Shared<'a> {
+    analysis: &'a AnalysisPanel,
+    browser: &'a BrowserState,
+}
+
+impl<'a> Shared<'a> {
+    pub(super) fn new(analysis: &'a AnalysisPanel, browser: &'a BrowserState) -> Self {
+        Self { analysis, browser }
+    }
+
+    pub(super) fn find(self, reference: &str) -> Option<Sample> {
+        if self.analysis.mcp_folder_requests() {
+            return self
+                .browser
+                .shared_file(reference)
+                .cloned()
+                .map(Sample::File);
+        }
+        self.analysis
+            .mcp_sample_candidate(reference)
+            .map(Sample::Decoded)
+    }
+
+    pub(super) fn has(self, reference: &str) -> bool {
+        self.find(reference).is_some()
+    }
+}
+
+pub(super) enum Sample {
+    Decoded(Arc<SampleCandidate>),
+    /// Read on a worker after the owner approved it.
+    File(SharedFile),
+}
+
+impl Sample {
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::Decoded(sample) => &sample.name,
+            Self::File(file) => file.name(),
+        }
+    }
+
+    fn seconds(&self) -> f64 {
+        match self {
+            Self::Decoded(sample) => {
+                sample.audio.frames.len() as f64 / f64::from(sample.audio.sample_rate)
+            }
+            Self::File(file) => file.duration,
+        }
+    }
+
+    fn detected_root(&self) -> Option<u8> {
+        match self {
+            Self::Decoded(sample) => sample.detected_root,
+            Self::File(file) => detect_root(file.name()),
+        }
+    }
+
+    fn prepare(self, chamber: bool, cancelled: impl Fn() -> bool) -> Option<PreparedAudio> {
+        const MAX_FRAMES: usize = PreparedAudio::MAX_VERIFIED_FRAMES;
+        match self {
+            Self::Decoded(sample) => sample.prepare(),
+            Self::File(file) if chamber => {
+                let input =
+                    ndms_import::decode_chamber_ir(file.open().ok()?, MAX_FRAMES, cancelled)
+                        .ok()?;
+                PreparedAudio::stage_chamber_ir(
+                    Arc::new(input.audio),
+                    input.metadata.channels,
+                    input.right_input.map(Arc::new),
+                )
+            }
+            Self::File(file) => {
+                let (audio, channels) =
+                    ndms_import::decode_import(file.open().ok()?, MAX_FRAMES).ok()?;
+                PreparedAudio::stage(Arc::new(audio), channels)
+            }
+        }
+        .ok()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Reviews {
@@ -114,7 +202,7 @@ impl Reviews {
     pub(super) fn submit(
         &mut self,
         request: HostRequest,
-        analysis: &AnalysisPanel,
+        shared: Shared<'_>,
         session: &ProjectSession,
     ) {
         let HostAction::SampleLoad(action) = request.action() else {
@@ -123,12 +211,10 @@ impl Reviews {
         };
         if self.pending.is_some()
             || self.staging.is_some()
-            || analysis
-                .mcp_sample_candidate(&action.reference)
-                .is_none_or(|sample| {
-                    sample.channels > 2
-                        && !matches!(action.destination, SampleDestination::Chamber { .. })
-                })
+            || shared.find(&action.reference).is_none_or(|sample| {
+                matches!(sample, Sample::Decoded(sample) if sample.channels > 2)
+                    && !matches!(action.destination, SampleDestination::Chamber { .. })
+            })
         {
             request.finish(Err(HostRequestError::Unavailable), session.stamp());
         } else {
@@ -139,15 +225,14 @@ impl Reviews {
     pub(super) fn show(
         &mut self,
         ctx: &Context,
-        analysis: &AnalysisPanel,
+        shared: Shared<'_>,
         session: &mut ProjectSession,
         recording_busy: bool,
         beat: f64,
     ) -> (bool, bool) {
         let stamp = session.stamp();
         if let Some(staging) = self.staging.take() {
-            let authorized =
-                !recording_busy && analysis.mcp_sample_candidate(&staging.reference).is_some();
+            let authorized = !recording_busy && shared.has(&staging.reference);
             return match staging.result.try_recv() {
                 Ok(edit) if authorized => {
                     let changed = edit
@@ -177,11 +262,11 @@ impl Reviews {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (true, false);
         };
-        let Some(candidate) = analysis.mcp_sample_candidate(&action.reference) else {
+        let Some(candidate) = shared.find(&action.reference) else {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (true, false);
         };
-        let detected_root = candidate.detected_root;
+        let detected_root = candidate.detected_root();
         let root = detected_root
             .filter(|_| action.detect_root)
             .unwrap_or(action.root);
@@ -189,14 +274,16 @@ impl Reviews {
         let response = egui::Modal::new("mcp-sample-approval".into()).show(ctx, |ui| {
             ui.set_width(390.);
             ui.heading("Load a sample for the local MCP client?");
-            ui.label(&candidate.name);
+            ui.label(candidate.name());
             if matches!(
                 action.destination,
                 SampleDestination::SessionAudioSlot { .. }
             ) {
-                let seconds =
-                    candidate.audio.frames.len() as f64 / f64::from(candidate.audio.sample_rate);
-                ui.label(format!("{} · {:.3} s", action.display_name, seconds));
+                ui.label(format!(
+                    "{} · {:.3} s",
+                    action.display_name,
+                    candidate.seconds()
+                ));
                 ui.label(target);
                 ui.small("If the slot already contains audio, this replaces its source.");
             } else if matches!(action.destination, SampleDestination::Chamber { .. }) {
@@ -219,6 +306,7 @@ impl Reviews {
         match response.inner {
             Some(true) => {
                 let reference = action.reference.clone();
+                let chamber = matches!(action.destination, SampleDestination::Chamber { .. });
                 let Ok(work) = request.prepare_sample_load_at(session, detected_root, beat) else {
                     return (true, false);
                 };
@@ -228,7 +316,9 @@ impl Reviews {
                     .spawn(move || {
                         if work.is_cancelled() {
                             work.reject(HostRequestError::Disconnected);
-                        } else if let Ok(asset) = candidate.prepare() {
+                        } else if let Some(asset) =
+                            candidate.prepare(chamber, || work.is_cancelled())
+                        {
                             if let Ok(edit) = work.prepare(asset) {
                                 let _ = sender.send(edit);
                             }

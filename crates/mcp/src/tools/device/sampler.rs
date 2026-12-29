@@ -290,7 +290,7 @@ pub(super) fn changes(
     raw: &Value,
     sample: Option<SharedSample<'_>>,
 ) -> Result<Vec<Command>, String> {
-    let asset = sample.map(|sample| sample.asset);
+    let asset = sample.as_ref().map(|sample| sample.asset);
     let mut edits = Vec::new();
     let mut root = None;
     if !input.is_null() {
@@ -506,8 +506,9 @@ pub(super) fn state(
     sample: Option<SharedSample<'_>>,
 ) {
     let scope = target.read_instrument_scope::<LIVE_VALUES>();
-    let asset = sample.map(|sample| sample.asset);
+    let asset = sample.as_ref().map(|sample| sample.asset);
     let detected = sample
+        .as_ref()
         .and_then(|sample| sample.detected_root)
         .map(note_name);
     let duration = asset.map_or(0., duration);
@@ -563,7 +564,7 @@ pub(super) fn state(
         .unwrap_or((0., 1.));
     view["summary"] = json!(summary);
     view["readouts"] = json!({
-        "summary":summary,"guide":GUIDE,"hasSample":asset.is_some(),"sampleName":sample.map_or("",|sample| sample.name),
+        "summary":summary,"guide":GUIDE,"hasSample":asset.is_some(),"sampleName":sample.as_ref().map_or("",|sample| &sample.name),
         "durationSec":rounded(duration,3),"channels":asset.map_or(0,PreparedAudio::channels),
         "sampleRate":asset.map_or(0,|asset| asset.audio().sample_rate),"detectedRoot":detected.as_deref().unwrap_or("—"),
         "soundStartSec":rounded(sound_start*duration,3),"soundEndSec":rounded(sound_end*duration,3),

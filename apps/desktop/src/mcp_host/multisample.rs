@@ -3,10 +3,13 @@
 use std::sync::mpsc;
 
 use eframe::egui::{self, Context};
-use ndms_mcp::{HostAction, HostRequest, HostRequestError, MultisampleSource, PreparedMultisample};
+use ndms_mcp::{
+    HostAction, HostRequest, HostRequestError, MultisampleFile, MultisampleSource,
+    PreparedMultisample,
+};
 use ndms_session::ProjectSession;
 
-use crate::analysis::AnalysisPanel;
+use super::samples::{Sample, Shared};
 
 #[cfg(unix)]
 use super::mosaic_packs::{
@@ -45,17 +48,14 @@ impl Reviews {
     pub(super) fn show(
         &mut self,
         ctx: &Context,
-        analysis: &AnalysisPanel,
+        shared: Shared<'_>,
         session: &mut ProjectSession,
         recording_busy: bool,
         #[cfg(unix)] library: &mut mosaic_packs::Reviews,
     ) -> (bool, bool) {
         let stamp = session.stamp();
         let authorized = |references: &[String]| {
-            !recording_busy
-                && references
-                    .iter()
-                    .all(|reference| analysis.mcp_sample_candidate(reference).is_some())
+            !recording_busy && references.iter().all(|reference| shared.has(reference))
         };
         if let Some(job) = self.staging.take() {
             let allowed = authorized(&job.references);
@@ -118,23 +118,28 @@ impl Reviews {
         } else {
             None
         };
-        let sources = spec
-            .references
-            .iter()
-            .map(|reference| {
-                let source = analysis.mcp_sample_candidate(reference)?;
-                Some(MultisampleSource {
+        // Either every reference is a decoded candidate, or every one is a file of a folder.
+        let mut sources = Vec::new();
+        let mut files = Vec::new();
+        for reference in &spec.references {
+            match shared.find(reference) {
+                Some(Sample::Decoded(source)) => sources.push(MultisampleSource {
                     reference: reference.clone(),
                     name: source.name.clone(),
                     audio: source.audio.clone(),
                     channels: source.channels,
-                })
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(sources) = sources else {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-            return (true, false);
-        };
+                }),
+                Some(Sample::File(file)) => files.push(MultisampleFile {
+                    reference: reference.clone(),
+                    name: file.name().to_owned(),
+                    open: Box::new(move || file.open()),
+                }),
+                None => {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                    return (true, false);
+                }
+            }
+        }
         let response = egui::Modal::new("mcp-multisample-approval".into()).show(ctx, |ui| {
             ui.set_width(420.);
             ui.heading("Share a multisample mapping with the local MCP client?");
@@ -168,8 +173,9 @@ impl Reviews {
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .show(ui, |ui| {
-                    for source in &sources {
-                        ui.label(&source.name);
+                    let names = sources.iter().map(|source| &source.name);
+                    for name in names.chain(files.iter().map(|file| &file.name)) {
+                        ui.label(name);
                     }
                 });
             ui.horizontal(|ui| {
@@ -199,7 +205,12 @@ impl Reviews {
                     if std::thread::Builder::new()
                         .name("ndms-mcp-multisample".into())
                         .spawn(move || {
-                            if let Ok(edit) = work.prepare(sources) {
+                            let edit = if files.is_empty() {
+                                work.prepare(sources)
+                            } else {
+                                work.prepare_files(files)
+                            };
+                            if let Ok(edit) = edit {
                                 #[cfg(unix)]
                                 let files = approved_destination
                                     .map(|destination| {

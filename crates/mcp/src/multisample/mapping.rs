@@ -569,7 +569,7 @@ pub(crate) fn note_name(note: i16) -> String {
     format!("{}{}", NAMES[note as usize % 12], note / 12 - 1)
 }
 
-fn detect_pitch(audio: &Audio) -> Option<f64> {
+pub(super) fn detect_pitch(audio: &Audio) -> Option<f64> {
     if !(8000..=192_000).contains(&audio.sample_rate) || audio.frames.len() < 8192 {
         return None;
     }

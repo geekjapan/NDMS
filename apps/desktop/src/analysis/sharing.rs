@@ -261,8 +261,8 @@ impl AnalysisPanel {
             );
         }
         if (instruments || server.has_toolset("session") || server.has_toolset("devices"))
-            && self.sharing.samples == Grant::Published
-            && !self.sharing.candidates.is_empty()
+            && (sharing_folders
+                || self.sharing.samples == Grant::Published && !self.sharing.candidates.is_empty())
         {
             ui.checkbox(
                 &mut self.sharing.sample_requests,
@@ -322,10 +322,19 @@ impl AnalysisPanel {
     }
 
     pub(crate) fn sync_sample_loads(
-        &self,
+        &mut self,
         server: &mut McpServer,
         stamp: ndms_session::Stamp,
+        folders: bool,
     ) -> io::Result<()> {
+        if self.sharing.samples == Grant::Off {
+            // The grant ends with the last shared folder. Sharing one again does not renew it.
+            self.sharing.sample_requests &= folders;
+            if self.sharing.sample_requests {
+                return server
+                    .set_sample_folder_load_publication(stamp, self.sharing.sample_metadata);
+            }
+        }
         let references = if self.sharing.sample_requests && self.sharing.samples == Grant::Published
         {
             self.sharing.candidates.keys().cloned().collect::<Vec<_>>()
@@ -399,6 +408,11 @@ impl AnalysisPanel {
             return None;
         }
         self.mcp_audition_candidate(reference)
+    }
+
+    /// Whether a client may ask to load samples of the shared folders.
+    pub(crate) fn mcp_folder_requests(&self) -> bool {
+        self.sharing.samples == Grant::Off && self.sharing.sample_requests
     }
 
     pub(crate) fn mcp_audition_references(&self) -> Vec<String> {

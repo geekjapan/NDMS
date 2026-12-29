@@ -71,7 +71,7 @@ pub(crate) fn load_tool(name: &str) -> bool {
 pub(crate) fn parse(
     name: &str,
     args: &Value,
-    approved: &std::collections::BTreeMap<String, String>,
+    approved: impl FnOnce(&str) -> Option<(String, String)>,
 ) -> Result<SampleLoadRequest, String> {
     let source = if name == "set_mosaic_zone" {
         "sampleFile"
@@ -81,9 +81,8 @@ pub(crate) fn parse(
     let reference = args[source]
         .as_str()
         .ok_or("Specify an approved sample reference")?;
-    let display_name = approved
-        .get(reference)
-        .ok_or("Unknown approved sample reference")?;
+    let (reference, display_name) =
+        approved(reference).ok_or("Unknown approved sample reference")?;
     let kind = if matches!(name, "add_grain_track" | "load_grain_sample") {
         SampleInstrumentKind::Grain
     } else {
@@ -141,8 +140,8 @@ pub(crate) fn parse(
         _ => (root, args["detectRoot"].as_bool().unwrap_or(false)),
     };
     Ok(SampleLoadRequest {
-        reference: reference.to_owned(),
-        display_name: display_name.clone(),
+        reference,
+        display_name,
         destination,
         root,
         detect_root,
@@ -551,12 +550,12 @@ pub(crate) fn info(
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SharedSample<'a> {
     pub(crate) asset: &'a PreparedAudio,
     pub(crate) detected_root: Option<u8>,
     /// The catalog name that the owner shared. Empty for a sample shared without one.
-    pub(crate) name: &'a str,
+    pub(crate) name: String,
 }
 
 struct SampleTarget<'a, 'host> {
@@ -671,14 +670,12 @@ pub(crate) fn approved_sample<'a>(
     target.asset.check_backing().ok()?;
     let mut sample = session.sample_instrument_info(track, kind).ok()??;
     let name = if let Some(reference) = &grant.catalog_reference {
-        let name = published.sample_loads.get(reference)?;
-        if name != &sample.name {
-            return None;
-        }
-        name
+        published
+            .loaded_sample_name(reference)
+            .filter(|name| name == &sample.name)?
     } else {
         sample.name.clear();
-        ""
+        String::new()
     };
     Some((
         SharedSample {
@@ -706,10 +703,12 @@ fn master_chamber_host_request_requires_current_approval_and_backing() {
     let stamp = session.stamp();
     let tool = "load_device_file";
     let reference = "ndms-sample:fixture";
-    let approved = std::collections::BTreeMap::from([(reference.into(), "Sample 1".into())]);
+    let approved: std::collections::BTreeMap<String, String> =
+        [(reference.into(), "Sample 1".into())].into();
     let args = |index, path| json!({"trackId":0,"deviceIndex":index,"path":path});
-    assert!(parse(tool, &args(0, "/synthetic-private.wav"), &approved).is_err());
-    assert!(parse(tool, &args(0, reference), &Default::default()).is_err());
+    let lookup = |path: &str| Some((path.to_owned(), approved.get(path)?.clone()));
+    assert!(parse(tool, &args(0, "/synthetic-private.wav"), lookup).is_err());
+    assert!(parse(tool, &args(0, reference), |_| None).is_err());
     let asset = || {
         PreparedAudio::stage(
             Arc::new(Audio {
@@ -737,7 +736,7 @@ fn master_chamber_host_request_requires_current_approval_and_backing() {
                 rpc_id: json!(1),
                 tool,
                 action: HostAction::SampleLoad(
-                    parse(tool, &args(index, reference), &approved).unwrap(),
+                    parse(tool, &args(index, reference), lookup).unwrap(),
                 ),
                 stamp,
                 version,
