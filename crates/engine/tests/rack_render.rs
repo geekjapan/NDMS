@@ -1031,6 +1031,12 @@ fn nested_midi_cv_transposes_only_the_addressed_scale_before_synthesis() {
         for block in [37, 128] {
             assert_eq!(tap(&wet, 0, 512, block), raised);
         }
+        // RenderRoutingPlan.cpp 112-207 leaves only the cable without an end silent, so
+        // the lane underneath it plays.
+        let mut unlinked = linked.clone();
+        unlinked["tracks"][0]["cvLinks"] = json!([]);
+        let lane = tap(&doc.with_manifest(unlinked).unwrap(), 0, 512, 128);
+        assert_ne!(lane, raised);
         for (field, value) in [
             ("targetSlot", -1),
             ("targetSlot", -1002),
@@ -1039,7 +1045,7 @@ fn nested_midi_cv_transposes_only_the_addressed_scale_before_synthesis() {
         ] {
             let mut invalid = linked.clone();
             invalid["tracks"][0]["cvLinks"][0][field] = json!(value);
-            assert!(Renderer::prepare(&doc.with_manifest(invalid).unwrap(), RATE).is_err());
+            assert_eq!(tap(&doc.with_manifest(invalid).unwrap(), 0, 512, 128), lane);
         }
     }
 }
@@ -1371,6 +1377,80 @@ fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
         .map(|(a, b)| (a - b).abs())
         .fold(0_f32, f32::max);
     assert!(peak < 2e-6, "error after lane removal: {peak}");
+}
+
+#[test]
+fn instrument_and_nested_drum_effect_previews_take_priority_over_cv_until_release() {
+    use ndms_engine::{EffectId, EffectTarget, NodeId};
+    use ndms_racks::HostedEffectAddress;
+    let folder = tempfile::tempdir().unwrap();
+    for nested in [false, true] {
+        let voice = Chain {
+            trigger: if nested { 36 } else { -1 },
+            instrument: Child {
+                kind: 0,
+                ..Child::default()
+            },
+            effects: vec![Child {
+                kind: 4,
+                ..Child::default()
+            }],
+            ..Default::default()
+        };
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains.push(if nested {
+            let mut drum = RackState::empty(RackKind::Drum);
+            drum.chains.push(voice);
+            Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                },
+                ..Default::default()
+            }
+        } else {
+            voice
+        });
+        let bytes = rack.encode().unwrap();
+        let mut track = instrument(3, "rack.bin", json!([note(36, 91, 17, 4800)]));
+        track["modulators"] = json!([{"id":0,"kind":4,"depth":1.0}]);
+        track["cvLinks"] = json!([{"source":0,"device":if nested {-100000} else {-1},"targetChain":0,"targetSlot":0,"param":7}]);
+        let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut reference = Renderer::prepare(&doc, RATE).unwrap();
+        let target = EffectTarget::Rack {
+            host: EffectId {
+                node: NodeId::Track(0),
+                slot: None,
+            },
+            child: HostedEffectAddress {
+                drum: nested.then_some(0),
+                chain: 0,
+                slot: 0,
+            },
+        };
+        let index = renderer
+            .effect_parameter_previews()
+            .position(|(id, param, _)| id == target && param == 7)
+            .unwrap();
+        for preview in [None, Some(0.), None] {
+            let mut actual = [[0.; 2]; 256];
+            let mut expected = actual;
+            reference.process(&mut expected);
+            assert!(expected.iter().any(|frame| frame[0].abs() > 0.001));
+            HEAP_OPS.set(Some(0));
+            renderer.set_effect_parameter_preview(index, preview);
+            renderer.process(&mut actual);
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            if preview.is_some() {
+                for frame in &mut expected {
+                    frame[0] = -frame[0];
+                }
+            }
+            assert_eq!(actual, expected, "nested {nested}, preview {preview:?}");
+        }
+    }
 }
 
 #[test]

@@ -678,7 +678,7 @@ pub unsafe extern "C" fn nota_click_sound_prepare(path: *const c_char) -> *mut N
         let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
             return ptr::null_mut();
         };
-        let Ok(mut preview) = ndms_import::Preview::open(Path::new(path)) else {
+        let Ok(mut preview) = ndms_import::Preview::open_import(Path::new(path)) else {
             return ptr::null_mut();
         };
         let metadata = preview.metadata();

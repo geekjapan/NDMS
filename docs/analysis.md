@@ -1,21 +1,39 @@
 # 音声解析とマニュアル検索のローカルモデル
 
-NDMS はローカルで音声を解析する。解析画面とコマンドからは新しい `.nota` に保存できる。アレンジのクリップから実行すると、開いている曲に結果を追加する。クリップの MIDI 変換と音色による候補の並べ替えはモデルなしでも使える。解析画面、CLI、MCP での採譜には Basic Pitch、4 トラックへの分離には HTDemucs が必要になる。
+NDMS は音声をこのパソコンの中で解析し、曲や音声を外部に送らない。通信するのは、「AI models」で確認してからモデルとランタイムをダウンロードするときだけになる。解析画面とコマンドの結果は新しい `.nota` に保存でき、アレンジのクリップから実行した結果は開いている曲に加わる。
+
+| 処理 | 必要なモデル |
+|---|---|
+| クリップの「Convert」の Melody と Harmony、解析画面・CLI・MCP での採譜 | Basic Pitch |
+| 4 トラックへの分離 | HTDemucs |
+| ドラム変換とスライス、「Estimate MIDI (local DSP)」、音色による候補の並べ替え | 不要 |
 
 ## 開いている曲のクリップを MIDI に変換する
 
-アレンジでオーディオクリップを右クリックし、「Convert」から変換方法を選ぶ。
+アレンジでオーディオクリップを右クリックする。「Convert」は固定版と同じ範囲と時刻で変換する。「Estimate MIDI (local DSP)」は、クリップが実際に鳴る時刻に合わせてモデルなしで変換する。
 
-| メニュー | 変換結果 |
-|---|---|
-| Melody to new MIDI track | 独唱や単音の演奏を重なりのないノートにする。モデルがない場合は YIN で音高を推定し、約 60 ms 未満の短い音を除く。 |
-| Harmony to new MIDI track | 和音の各音を別のノートにする。モデルがない場合は録音のチューニングに合わせ、同時に最大 6 音を検出する。長く伸ばした和音に向き、最短の音はクリップの半拍を目安とする。 |
-| Convert Drums | 打音の立ち上がりを検出し、キック、スネア、ハイハットに分類してドラムラックに配置する。 |
-| Slice to New MIDI Track | 切り分けた音をドラムラックの各パッドに割り当て、順に再生するクリップを作る。 |
+| メニュー | 項目 | 変換結果 |
+|---|---|---|
+| Convert | Melody to new MIDI track | Basic Pitch で採譜し、重なる音は振幅と長さの積が大きいほうを残して単音にする。 |
+| Convert | Harmony to new MIDI track | Basic Pitch で採譜し、和音の各音を別のノートにする。 |
+| Convert | Convert Drums | 打音の立ち上がりをキック、スネア、ハイハットに分類し、最も強い音をドラムラックのパッドに置く。 |
+| Convert | Slice to New MIDI Track | 立ち上がりで切り分けた最大 64 個の音をパッドに割り当て、順に再生する。立ち上がりが足りない場合は 16 等分する。 |
+| Estimate MIDI (local DSP) | Estimate melody (YIN) | 単音の音高を推定する。約 60 ms 未満の音は除く。 |
+| Estimate MIDI (local DSP) | Estimate harmony (spectral) | 録音のチューニングに合わせて同時に最大 6 音を検出する。長く伸ばした和音に向く。最短の音はクリップの半拍を目安とする。 |
+| Estimate MIDI (local DSP) | Drums at playback timing、Slice at playback timing | ドラム変換とスライスを再生時刻に合わせて行う。 |
 
-Melody と Harmony は検査済みの Basic Pitch とランタイムがある場合にその組み合わせを優先する。選択済みのファイルが後から失われた場合はエラーになる。処理が成功すると新しい Volt トラックが加わり、元の音声クリップはそのまま残る。結果は 1 回の取り消しで削除できる。
+2 つのメニューは、素材の読み方が異なる。
 
-変換する素材範囲は最長 30 秒。クリップのトリム、逆再生、ワープ位置、テンポの変化をノートの時刻に反映する。ループなど独自の時刻情報を持たないクリップは対象外。処理の中止、ノートの未検出、処理中のプロジェクト変更があった場合は新しいトラックを追加しない。
+| | Convert | Estimate MIDI (local DSP) |
+|---|---|---|
+| 読み取る範囲 | トリムした範囲。先頭から最大 3,000 万フレーム（48 kHz で 625 秒） | 実際に再生される範囲。最長 30 秒 |
+| 逆再生とワープ | 元の素材を順方向に読み、逆再生とワープ位置は反映しない | 反映する |
+| ノートの時刻 | 読み取った範囲をクリップの表示上の長さに均等に割り当てる | ワープ位置、移調、テンポの変化に従う |
+| ループするクリップ | 変換できる | 対象外 |
+
+Basic Pitch がない場合、「Convert」には Melody と Harmony の代わりに「Set up Basic Pitch…」が表示される。固定版はモデルがないと自動で推定に切り替えるが、NDMS は精度の違う結果を取り違えないように別の項目に分けている。選択済みのモデルが後から失われた場合は、推定に切り替えずエラーになる。
+
+Melody と Harmony の結果は Volt、ドラム変換とスライスの結果はドラムラックの新しいトラックになる。元の音声クリップはそのまま残り、1 回の取り消しで結果を削除できる。処理の中止、ノートの未検出、処理中のプロジェクト変更があった場合はトラックを追加しない。
 
 ## モデルを用意する
 
@@ -28,7 +46,7 @@ Melody と Harmony は検査済みの Basic Pitch とランタイムがある場
 3. 取得先と容量を確認し、「Download and install」を選ぶ。ファイルは GitHub または Hugging Face から取得する。この操作でプロジェクトや音声を送信することはない。
 4. 「Installed · Verified」が表示されたら利用できる。確認中や取得中は「Cancel operation」で中止できる。ファイルが不足している場合や検査に失敗した場合、その組み合わせは導入されない。
 
-削除するには対象の「Remove」を選び、「Confirm removal」で確定する。最後のモデルを削除すると共有ランタイムも削除される。LILT のデコーダーは手元にあるファイルを使う。
+削除するには対象の「Remove」を選び、「Confirm removal」で確定する。最後のモデルを削除すると共有ランタイムも削除される。LILT のデコーダーだけはダウンロードできず、手元のファイルを導入する。
 
 ### 手元のファイルを使う
 
@@ -74,22 +92,26 @@ Melody と Harmony は検査済みの Basic Pitch とランタイムがある場
 
 「Share audio analysis with local MCP clients」で共有する内容を確認する。サンプルを直接指定するには「Choose samples for MCP…」を選ぶ。WAV、AIFF、FLAC、MP3 を最大 128 ファイル、合計 1,600 万フレームまで選べる。選んだ内容を確認してから共有する。
 
-`separate_stems` はアレンジのメニューからの分離と同じ範囲を使う。`convert_audio_to_midi` はトリム後の素材の先頭から最大 3,000 万フレームを順方向に読み、ノートの位置をクリップの拍数に合わせる。48 kHz で 625 秒を超える場合も、先頭の 625 秒を解析できる。
+`separate_stems` はアレンジのメニューからの分離と同じ範囲を使う。`convert_audio_to_midi` は「Convert」の Melody と Harmony と同じ範囲と時刻で採譜する。
 
 ## MIDI ノートのピッチ表現を作る
 
 ピアノロールの Notes で対象を選び、「Pitch expression」から「LILT」を開く。「Generate LILT」は選択音のピッチ変化を作る。「Retake」はビブラート、立ち上がり、リリース、ドリフトのうち選んだ部分を作り直す。既存のテイクを一時的に無効にするには「Bypass LILT」、再び使うには「Restore LILT」を選ぶ。生成中に曲や選択が変わった場合は結果を破棄する。
 
-通常ビルドでは新規生成とモデルを使う再生成は無効。既存のテイクのドリフトだけはモデルなしで作り直せる。[固定版の配布条件](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/LICENSES/third-party.md#locally-supplied-lilt-models)には重みの再配布許諾が記載されていない。NDMS に重みは含まれない。
+モデルを導入していない場合、新規生成とモデルを使う再生成は無効になる。既存のテイクのドリフトだけはモデルなしで作り直せる。[固定版の配布条件](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/LICENSES/third-party.md#locally-supplied-lilt-models)には重みの再配布許諾が記載されていない。NDMS に重みは含まれず、ダウンロードもできない。
 
-利用できるモデルを自分で用意した場合は、全テンソルをファイル内に含む単体の ONNX グラフ 2 点を使う。信頼できる配布元で確認したバイト数と SHA-256（16 進数 64 桁）を次の環境変数に設定してから、`cargo build --locked -p ndms-desktop` を実行する。
+利用できるモデルを自分で用意した場合は、全テンソルをファイル内に含む単体の ONNX グラフ `LILT_Vibrato_v1.onnx` と `LILT_Expression_v2.onnx` を使う。導入方法は 2 つある。
+
+**アプリで照合値を入力する。** 「AI models」の LILT で「Provider verification for LILT」を開き、信頼できる配布元で確認した各ファイルのバイト数と SHA-256（16 進数 64 桁）を入力する。確認欄にチェックを入れてから「Install LILT…」で 2 点のあるフォルダーを選ぶ。最初に導入するモデルであれば、ONNX Runtime とその文書 2 点も同じフォルダーに置く。
+
+**ビルドに照合値を含める。** 次の環境変数に値を設定してから `cargo build --locked -p ndms-desktop` を実行する。ビルド後に変数を設定しても有効にならない。両ファイルと ONNX Runtime を同じフォルダーに置き、「Audio analysis…」でそのフォルダーを指定する。
 
 | ファイル | バイト数 | SHA-256 |
 |---|---|---|
 | `LILT_Vibrato_v1.onnx` | `NDMS_LILT_VIBRATO_BYTES` | `NDMS_LILT_VIBRATO_SHA256` |
 | `LILT_Expression_v2.onnx` | `NDMS_LILT_EXPRESSION_BYTES` | `NDMS_LILT_EXPRESSION_SHA256` |
 
-ビルド後に変数を設定しても有効にならない。両ファイルと上表の該当 OS 用 ONNX Runtime を同じフォルダーに置き、「Audio analysis…」でそのフォルダーを指定する。モデルはフォルダーを確認するときと、生成を始めるときに照合する。
+どちらの方法でも、モデルはフォルダーを確認するときと生成を始めるときに照合する。
 
 ## コマンドで操作する
 

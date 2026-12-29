@@ -816,6 +816,77 @@ mod capture {
     }
 
     #[test]
+    fn a_running_master_card_records_its_loop_and_resets_its_gain() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"instrument":{"kind":0},"midiClips":[
+                    {"startBeat":0,"lengthBeats":64,"notes":[
+                        {"pitch":60,"start":0,"length":32,"velocity":0.8}]}]}],
+                "master":{"devices":[
+                    {"builtinKind":15,"params":[100,0,1,0,0,0,0,0]},
+                    {"builtinKind":4,"params":[6,0,100,0,120,0,0]}]}
+            }))
+            .unwrap();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        wait(&mut app, &ctx, |a| {
+            ready(a) && a.playback.playing && a.playback.beat > 0.0
+        });
+        let request = |app: &Desktop, slot, id, value| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            EffectTarget {
+                stamp: session.stamp(),
+                track: ndms_session::TrackId::MASTER,
+                device: session.master_audio_device_id(slot).unwrap(),
+                slot,
+                request: EffectRequest::DeviceAction(ndms_effects::DeviceAction {
+                    id,
+                    index: 0,
+                    value,
+                }),
+            }
+        };
+        let status = |app: &Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let meters = app.playback.device_meters(session)?;
+            let master = ndms_session::TrackId::MASTER;
+            meters.effect(session, master, 0)?.1.strata_status()
+        };
+        let record = request(&app, 0, 0, 0.0);
+        app.card_request(&ctx, record).unwrap();
+        wait(&mut app, &ctx, |app| {
+            status(app).is_some_and(|s| s.recording)
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let close = request(&app, 0, 2, 0.0);
+        app.card_request(&ctx, close).unwrap();
+        wait(&mut app, &ctx, ready);
+        let gain = request(&app, 0, 7, -6.0);
+        app.card_request(&ctx, gain).unwrap();
+        wait(&mut app, &ctx, ready);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let strata = session.master_audio_device_id(0).unwrap();
+        let state = session.strata_state(strata).unwrap().unwrap();
+        let info =
+            ndms_session::StrataStateInfo::read(&mut state.as_slice(), state.len() as u64).unwrap();
+        assert_eq!(info.layers.len(), 1);
+        assert_eq!(info.layers[0].gain_db, -6.0);
+
+        let reset = request(&app, 1, 1, 0.0);
+        app.card_request(&ctx, reset).unwrap();
+        wait(&mut app, &ctx, ready);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let master = &session.document().manifest()["master"]["devices"];
+        assert_eq!(master[1]["params"][0], 0.0);
+    }
+
+    #[test]
     fn output_replaced_during_copy_reloads_the_committed_strata_loop() {
         let (mut app, ctx) = running();
         let record = strata_request(&app, 0, 0, 0.0);
@@ -881,8 +952,10 @@ mod capture {
     }
 }
 
+// Chamber::loadFile takes any channel count (Chamber.cpp:564-608 at ea4778c2). Three channels
+// become the first two, and more than four become the first four.
 #[test]
-fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
+fn chamber_three_channel_wav_loads_its_first_pair_and_a_short_one_keeps_the_previous_ir() {
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pulse.wav");
@@ -894,24 +967,22 @@ fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
     };
     load(&mut app);
     finish(&mut app, &ctx, false);
+    let mut samples = [0.0; 24];
+    samples[0] = 0.5;
+    std::fs::write(&source, float_wav(3, 48_000, &samples)).unwrap();
+    load(&mut app);
+    finish(&mut app, &ctx, false);
     let session = &app.workspace.as_ref().unwrap().session;
     let previous = session.document().manifest().clone();
     let stamp = session.stamp();
-    let mut wav = b"RIFF".to_vec();
-    wav.extend(132_u32.to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16_u32.to_le_bytes());
-    wav.extend(3_u16.to_le_bytes());
-    wav.extend(3_u16.to_le_bytes());
-    wav.extend(48_000_u32.to_le_bytes());
-    wav.extend((48_000_u32 * 12).to_le_bytes());
-    wav.extend(12_u16.to_le_bytes());
-    wav.extend(32_u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend(96_u32.to_le_bytes());
-    wav.extend(0.5_f32.to_le_bytes());
-    wav.resize(44 + 96, 0);
-    std::fs::write(&source, wav).unwrap();
+    let state = chamber_state(session.document());
+    assert_eq!(u32::from_le_bytes(state[28..32].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(state[32..36].try_into().unwrap()), 8);
+    let mut stored = [0.0; 16];
+    stored[0] = 0.5;
+    assert_eq!(stored_samples(&state), stored);
+
+    std::fs::write(&source, float_wav(3, 48_000, &samples[..21])).unwrap();
     load(&mut app);
     finish(&mut app, &ctx, true);
     assert!(
@@ -919,9 +990,62 @@ fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
             .as_ref()
             .unwrap()
             .message
-            .contains("mono, stereo, or four-channel")
+            .contains("shorter than eight frames")
     );
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &previous);
+}
+
+fn chamber_state(document: &ndms_project::ProjectDocument) -> Vec<u8> {
+    let row = &document.manifest()["tracks"][0]["devices"][0];
+    let path = document.resolve_bundle_file(row["state"].as_str().unwrap());
+    std::fs::read(path.unwrap()).unwrap()
+}
+
+fn stored_samples(state: &[u8]) -> Vec<f32> {
+    let words = state[36..].as_chunks::<4>().0;
+    words.iter().map(|word| f32::from_le_bytes(*word)).collect()
+}
+
+#[test]
+fn chamber_multichannel_import_survives_save_undo_redo_and_reopen() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    for (channels, kept) in [(3_u16, 2_u32), (5, 4), (6, 4)] {
+        let count = usize::from(channels);
+        // The last channel sounds first and loudest. It is not stored, but the response still
+        // starts eight frames before it.
+        let mut samples = vec![0.0; 400 * count];
+        samples[101 * count - 1] = 1.0;
+        for channel in 0..count - 1 {
+            samples[(200 + channel) * count + channel] = 0.25;
+        }
+        let expected = samples[92 * count..]
+            .chunks_exact(count)
+            .flat_map(|frame| &frame[..kept as usize])
+            .copied()
+            .collect::<Vec<_>>();
+        let source = dir.path().join("surround.wav");
+        std::fs::write(&source, float_wav(channels, 48_000, &samples)).unwrap();
+        let mut app = desk(&ctx, 20);
+        let request = target(&app, EffectRequest::LoadIr(Some(source)));
+        app.card_request(&ctx, request).unwrap();
+        finish(&mut app, &ctx, false);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let check = |document: &ndms_project::ProjectDocument| {
+            let state = chamber_state(document);
+            assert_eq!(u32::from_le_bytes(state[28..32].try_into().unwrap()), kept);
+            assert_eq!(stored_samples(&state), expected, "{channels} channels");
+        };
+        check(session.document());
+        let bundle = dir.path().join(format!("saved-{channels}.nota"));
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        check(&ndms_project::ProjectDocument::open(&bundle).unwrap());
+        session.undo(session.stamp()).unwrap();
+        assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+        assert!(!session.can_undo());
+        session.redo(session.stamp()).unwrap();
+        check(session.document());
+    }
 }

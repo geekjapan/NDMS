@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::net::SocketAddr;
-
-use ndms_assistant::{Cancellation, Decision, LocalModel, act_prompt, preview_model_act};
+use ndms_assistant::{
+    Cancellation, Decision, ModelAddress, ModelProtocol, ModelServer, act_prompt, preview_model_act,
+};
 use ndms_project::ProjectDocument;
 use ndms_session::ProjectSession;
 use serde_json::json;
 
 fn main() -> Result<(), &'static str> {
-    let address: SocketAddr = std::env::args()
-        .nth(1)
-        .ok_or("address")?
-        .parse()
-        .map_err(|_| "address")?;
-    let endpoint =
-        LocalModel::openai_compatible(address, "p27-verified-model").map_err(|_| "adapter")?;
+    let address = std::env::args().nth(1).ok_or("address")?;
+    let address = ModelAddress::parse(&address, ModelProtocol::OpenAi).map_err(|_| "address")?;
+    let endpoint = ModelServer::new(ModelProtocol::OpenAi, address, None, false)
+        .and_then(|server| server.model("p27-verified-model"))
+        .map_err(|_| "adapter")?;
     let document = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39,

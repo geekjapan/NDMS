@@ -273,6 +273,28 @@ fn mosaic_saves_its_program_with_samples_that_nota_can_open() {
         session.redo(session.stamp()).unwrap();
         assert_eq!(loaded(&session).as_ref(), Some(&expected));
     }
+    // Nota plays the zones it can and counts the files it cannot read (MosaicProgram.cpp 163-233).
+    let mut partial = file.clone();
+    let program = format!(
+        "mosaic 1\nfile {}/absent.wav\nfile {reference}\ngroup\nzone f=0 root=48\nzone root=60 f=1\n",
+        reference.rsplit_once('/').unwrap().0
+    );
+    partial["MosaicProgram"] = program.into();
+    #[cfg(unix)]
+    {
+        let mut device = file.clone();
+        device["MosaicProgram"] = "mosaic 1\nfile /dev/zero\ngroup\nzone f=0 root=60\n".into();
+        let error = import(&device, temp.path()).err().unwrap();
+        assert!(error.contains("not a file"), "{error}");
+    }
+    let mut session = instrument(17);
+    let partial = import(&partial, temp.path()).unwrap();
+    apply(&mut session, DeviceKind::Instrument, &partial);
+    let layout = session.mosaic_layout(session.track_id(0).unwrap()).unwrap();
+    assert_eq!(layout.missing_on_import, 1);
+    assert_eq!(layout.zones.len(), 1);
+    assert_eq!([layout.zones[0].file, layout.zones[0].root.into()], [0, 60]);
+
     std::fs::remove_file(&sample).unwrap();
     let error = import(&file, temp.path()).err().unwrap();
     assert!(error.contains("sample"), "{error}");
@@ -395,4 +417,60 @@ fn importing_a_file_stores_one_preset_and_a_damaged_file_changes_nothing() {
     let patch = browser.preferences.presets[1].load_patch().unwrap();
     let label = "あ".repeat(23);
     assert_eq!(patch.effect_state(), band_text(&[(0, &label, "")]));
+}
+
+// Nota BrowserView.cs, lines 836 and 896: every row below a top folder is quieter.
+#[test]
+fn saved_presets_and_their_device_folders_use_secondary_ink() {
+    let (_temp, path) = settings();
+    let mut session = effect(0, Some(&band_text(&[(0, "Low", "")])));
+    let (preset, _) = save(&mut session, DeviceKind::Audio, &path);
+    let device = preset.device_label();
+    let presets = [preset];
+    let ctx = egui::Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut panel = PresetState::default();
+    let mut draw = || {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut rows = crate::browser::audition::rows::Rows::new(None);
+                let target = crate::browser::BrowserTarget {
+                    session: &session,
+                    selected_track: session.track_id(0),
+                    plugins: &[],
+                    plugin_visibility: &Default::default(),
+                    master_selected: false,
+                    blocked: false,
+                };
+                panel.show(ui, &target, (&presets, &[]), false, &mut rows, |_| {});
+            });
+        })
+    };
+    draw();
+    let output = draw();
+    let secondary = theme::role_color("TextSecondary", egui::Color32::PLACEHOLDER);
+    let quiet: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|paint| match &paint.shape {
+            egui::Shape::Text(text) => Some(text),
+            _ => None,
+        })
+        .map(|text| {
+            let color = text.galley.job.sections[0].format.color;
+            (
+                text.galley.text(),
+                text.override_text_color.unwrap_or(color) == secondary,
+            )
+        })
+        .filter(|(text, _)| ["Audio Effects", &*device, "合成 Preset"].contains(text))
+        .collect();
+    for (name, expected) in [
+        ("Audio Effects", false),
+        (&*device, true),
+        ("合成 Preset", true),
+    ] {
+        assert!(quiet.contains(&(name, expected)), "{name}: {quiet:?}");
+        assert!(!quiet.contains(&(name, !expected)), "{name}: {quiet:?}");
+    }
 }

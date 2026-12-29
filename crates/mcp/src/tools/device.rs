@@ -2,8 +2,8 @@
 // Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_instruments::{
-    PENDULUM_SCOPE_VALUES, PHYSICAL_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS,
-    TWIN_SCOPE_VALUES,
+    MOSAIC_SCOPE_VALUES, MosaicActivity, PENDULUM_SCOPE_VALUES, PHYSICAL_SCOPE_VALUES,
+    PendulumSnapshot, REGISTRATIONS, TWIN_SCOPE_VALUES,
 };
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
@@ -23,6 +23,7 @@ mod actions;
 mod eq3;
 mod eq8;
 mod eq_meters;
+mod forge;
 mod hosted;
 mod instrument;
 mod keys;
@@ -151,6 +152,7 @@ struct Resolved<'a> {
     midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
     /// The running instrument and the output rate it is tuned for.
     instrument_scope: Option<(ndms_instruments::InstrumentScope, u32)>,
+    mosaic_loading: Option<[usize; 2]>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -246,6 +248,7 @@ fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>,
     Ok(Resolved {
         midi_observer: None,
         instrument_scope: None,
+        mosaic_loading: None,
         address,
         id,
         node,
@@ -272,11 +275,16 @@ impl Resolved<'_> {
         mut self,
         session: &ProjectSession,
         transport: crate::TransportView,
-        view: Option<&crate::host_request::InstrumentView>,
+        host: &HostPublications,
     ) -> Self {
-        if self.address.chain == DeviceKind::Instrument
-            && self.address.rack.is_none()
-            && let Some(view) = view
+        if self.address.chain != DeviceKind::Instrument || self.address.rack.is_some() {
+            return self;
+        }
+        self.mosaic_loading = host
+            .mosaic_loading
+            .filter(|&(stamp, track, _)| stamp == session.stamp() && track == self.address.track)
+            .map(|(_, _, files)| files);
+        if let Some(view) = &host.instruments
             && view.stamp == session.stamp()
             && view.playing == transport.playing
         {
@@ -290,7 +298,8 @@ impl Resolved<'_> {
     fn read_instrument_scope<const N: usize>(&self) -> Option<[f32; N]> {
         let mut values = [0.; N];
         let (scope, _) = self.instrument_scope.as_ref()?;
-        (scope.read(&mut values) == N).then_some(values)
+        // The open device card owns the held peak, so an MCP reading must not clear it.
+        (scope.peek(&mut values) == N).then_some(values)
     }
 
     /// Slots 4 and 5 count the sounding voices of the lower and upper parts.
@@ -299,12 +308,28 @@ impl Resolved<'_> {
         Some((scope[4] + scope[5]) as usize)
     }
 
+    fn mosaic_state(
+        &self,
+        session: &ProjectSession,
+        document: &ProjectDocument,
+        raw: bool,
+        live: bool,
+        include_zones: bool,
+    ) -> Result<Value, String> {
+        let scope = self.read_instrument_scope::<MOSAIC_SCOPE_VALUES>();
+        let activity = scope.as_ref().and_then(|scope| MosaicActivity::read(scope));
+        mosaic::state(self, session, document, raw, live, include_zones, activity)
+    }
+
     fn identity(&self) -> Value {
         let mut identity = identity(self.address.chain, self.kind, self.node["name"].as_str());
         if self.has_eq3_profile() {
             eq3::identify(&mut identity);
         } else if eq8::supports(self) {
             identity["profile"] = json!(eq8::SLUG);
+            identity["profileVersion"] = json!(1);
+        } else if forge::supports(self) {
+            identity["profile"] = json!(forge::SLUG);
             identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
@@ -375,6 +400,7 @@ impl Resolved<'_> {
         let document = preview.unwrap_or_else(|| session.document());
         let profiled = self.has_eq3_profile()
             || eq8::supports(self)
+            || forge::supports(self)
             || sampler::supports(self)
             || self.instrument_profile().is_some();
         let parameters = (raw || profiled)
@@ -399,6 +425,8 @@ impl Resolved<'_> {
                 eq3::state(&mut view, parameters);
             } else if eq8::supports(self) {
                 eq8::state(&mut view, parameters, self.node, document, session)?;
+            } else if forge::supports(self) {
+                forge::state(&mut view, parameters, self.node, document, observed);
             } else if sampler::supports(self) {
                 sampler::state(
                     &mut view,
@@ -986,6 +1014,8 @@ pub(super) fn query(
                     eq3::profile()
                 } else if eq8::supports(&resolved) {
                     eq8::profile()
+                } else if forge::supports(&resolved) {
+                    forge::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
                 } else if let Some(profile) = resolved.instrument_profile() {
@@ -1014,11 +1044,7 @@ pub(super) fn query(
         }
         "get_device_state" => {
             let raw = args["raw"] == true;
-            let resolved = resolve_arg(args, session)?.observe_instrument(
-                session,
-                transport,
-                host.instruments.as_ref(),
-            );
+            let resolved = resolve_arg(args, session)?.observe_instrument(session, transport, host);
             let text_ids = text::parse(&args["text"])?;
             if !text_ids.is_empty()
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
@@ -1026,15 +1052,9 @@ pub(super) fn query(
                 return Err("text: text ids exist only on top-level built-in audio effects".into());
             }
             if mosaic::supports(&resolved) {
-                return mosaic::state(
-                    &resolved,
-                    session,
-                    session.document(),
-                    raw,
-                    transport.playing,
-                    mosaic::include_zones(&args["options"])?,
-                    None,
-                );
+                let zones = mosaic::include_zones(&args["options"])?;
+                let live = transport.playing;
+                return resolved.mosaic_state(session, session.document(), raw, live, zones);
             }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
                 if resolved.kind == 18 {
@@ -1203,8 +1223,9 @@ pub(crate) fn edit_parameters(
 ) -> Result<Value, String> {
     let target = resolve_arg(args, session)?
         .observe_midi(session, host.midi_effects.as_ref())
-        .observe_instrument(session, transport, host.instruments.as_ref());
+        .observe_instrument(session, transport, host);
     if !eq8::supports(&target)
+        && !forge::supports(&target)
         && midi::profile(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
     {
@@ -1228,6 +1249,8 @@ pub(crate) fn edit_parameters(
         profile.changes(&target, &parameters, args, transport)?
     } else if eq8::supports(&target) {
         eq8::changes(&target, &parameters, args)?
+    } else if forge::supports(&target) {
+        forge::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else if mosaic::supports(&target) {
@@ -1305,21 +1328,13 @@ pub(crate) fn edit_parameters(
     };
     let raw = !staged.has_eq3_profile()
         && (!mosaic::supports(&staged) || args["values"].is_null())
-        && (!eq8::supports(&staged) || args["values"].is_null())
+        && (!(eq8::supports(&staged) || forge::supports(&staged)) || args["values"].is_null())
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
         && (staged.instrument_profile().is_none() || args["values"].is_null());
     let state = if mosaic::supports(&staged) {
-        mosaic::state(
-            &staged,
-            session,
-            document,
-            raw,
-            transport.playing,
-            false,
-            None,
-        )?
+        staged.mosaic_state(session, document, raw, transport.playing, false)?
     } else {
         staged.state(
             raw,
@@ -1381,12 +1396,15 @@ pub(super) fn edit(
             .ok_or("Unknown device index")?;
         if track == TrackId::MASTER {
             let insert = &node["devices"][index];
-            if !insert["pluginId"].is_null()
-                || !builtin_kind(insert, kind)
+            let known = if insert["pluginId"].is_null() {
+                builtin_kind(insert, kind)
                     .and_then(|kind| u32::try_from(kind).ok())
                     .is_some_and(is_supported_audio_insert)
-            {
-                return Err("Use the desktop to edit hosted or custom Master inserts");
+            } else {
+                matches!(session.plugin_id(id), Ok(Some(_)))
+            };
+            if !known {
+                return Err("Use the desktop to edit custom or unknown Master inserts");
             }
         }
         Ok(id)
@@ -1580,9 +1598,14 @@ pub(crate) fn transfer_device(
             },
         )
         .map_err(session_error)?;
+    // As in Nota, sourceTrackRemoved stands for every link that went with the track.
+    let links_dropped = [result.device, result.replaced]
+        .iter()
+        .any(|cut| cut.cv + cut.cc > 0);
     Ok(
-        json!({"index":insert,"sidechainCleared":result.sidechain_cleared,
-        "linksDropped":result.links_dropped,"sourceTrackRemoved":result.source_track_removed}),
+        json!({"index":insert,"sidechainCleared":result.device.sidechains > 0,
+        "linksDropped":links_dropped,
+        "sourceTrackRemoved":result.source_track_removed}),
     )
 }
 
@@ -1902,7 +1925,9 @@ fn arp_transfer_reports_only_actual_cc_detachments() {
             None,
         )
     };
-    assert!(call(&mut session, 1, true).is_err());
+    // EngineDeviceTransfer.cpp 181 to 191 looks only at the target device, not at the parameter.
+    assert_eq!(call(&mut session, 1, true).unwrap()["linksDropped"], true);
+    session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
     for copy in [true, false] {
         assert_eq!(

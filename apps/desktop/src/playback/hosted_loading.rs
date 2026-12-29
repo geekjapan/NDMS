@@ -5,6 +5,7 @@ use std::time::Instant;
 use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
 
 use super::*;
+use crate::studio::{CvPort, CvPorts};
 
 mod journal;
 #[cfg(all(test, target_os = "linux"))]
@@ -31,6 +32,27 @@ impl From<&PluginInfo> for CardFacts {
             },
         }
     }
+}
+
+/// EngineCvTopology.cpp:72 offers every control of a plug-in instrument.
+pub(super) fn cv_ports(
+    parameters: &[ndms_plugins::ParameterInfo],
+    values: &[f32],
+) -> Arc<[CvPort]> {
+    parameters
+        .iter()
+        .zip(values)
+        .enumerate()
+        .filter_map(|(index, (parameter, &value))| {
+            let (min, max) = (f64::from(parameter.min), f64::from(parameter.max));
+            let value = (f64::from(value) - min) / (max - min);
+            value.is_finite().then(|| CvPort {
+                index,
+                name: parameter.name.clone(),
+                value: value.clamp(0.0, 1.0),
+            })
+        })
+        .collect()
 }
 
 pub(crate) enum Status {
@@ -704,6 +726,26 @@ impl Playback {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     ))]
+    pub(crate) fn master_hosted_approvals(
+        &self,
+        session: &ProjectSession,
+    ) -> impl Iterator<Item = (DeviceId, PluginId, Option<ApprovedBinary>)> {
+        self.hosted_permissions.iter().filter_map(|consent| {
+            let HostedOwner::Master(device) = consent.owner else {
+                return None;
+            };
+            resolve_consent(session, consent)?;
+            Some((device, consent.id, consent.binary.clone()))
+        })
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     pub(crate) fn rack_hosted_approvals(
         &self,
         session: &ProjectSession,
@@ -766,25 +808,39 @@ impl Playback {
         if !self.installed_hosted_workers_ready(session) {
             return HashMap::new();
         }
-        self.hosted_workers
-            .iter()
-            .filter_map(|worker| {
-                let binding = &worker.binding;
-                let HostedOwner::Track { track, device } = binding.owner else {
-                    return None;
-                };
-                let (_, node) = session.hosted_device(track, device, binding.id)?;
-                (node["bypassed"] != true
-                    && node["state"].as_str() == binding.state.as_deref()
-                    && self.hosted_permissions.iter().any(|permission| {
-                        permission.owner == binding.owner
-                            && permission.id == binding.id
-                            && permission.generation == session.stamp().generation
-                            && same_binary(permission.binary.as_ref(), binding.binary.as_ref())
-                    }))
-                .then_some((device, worker.facts))
-            })
+        self.current_track_workers(session)
+            .map(|(device, worker)| (device, worker.facts))
             .collect()
+    }
+
+    /// The controls that the graph can offer for each approved, running instrument.
+    pub(crate) fn instrument_cv_ports(&self, session: &ProjectSession) -> CvPorts {
+        self.current_track_workers(session)
+            .filter(|(_, worker)| worker.binding.slot.is_none())
+            .map(|(device, worker)| (device, worker.cv_ports.clone()))
+            .collect()
+    }
+
+    fn current_track_workers<'a>(
+        &'a self,
+        session: &'a ProjectSession,
+    ) -> impl Iterator<Item = (DeviceId, &'a HostedWorker)> {
+        self.hosted_workers.iter().filter_map(|worker| {
+            let binding = &worker.binding;
+            let HostedOwner::Track { track, device } = binding.owner else {
+                return None;
+            };
+            let (_, node) = session.hosted_device(track, device, binding.id)?;
+            (node["bypassed"] != true
+                && node["state"].as_str() == binding.state.as_deref()
+                && self.hosted_permissions.iter().any(|permission| {
+                    permission.owner == binding.owner
+                        && permission.id == binding.id
+                        && permission.generation == session.stamp().generation
+                        && same_binary(permission.binary.as_ref(), binding.binary.as_ref())
+                }))
+            .then_some((device, worker))
+        })
     }
 
     pub(crate) fn hosted_load_status(

@@ -284,6 +284,8 @@ fn f2076_settings_retry_first_failure_then_restore_only_history_after_restart() 
     assert!(!skipped.nodes.iter().any(|(_, n)| n.label() == Some(REVIEW)));
     screen.click(RESCAN);
     screen.wait_for("NDMS Gain · VST2 · NDMS · Effect");
+    // Results appear one by one. The log is written once, before the scan reports its end.
+    screen.wait_for("The approved plug-in scan finished.");
     let id = screen.live()[0].id;
     assert!(!screen.app.workspace.as_ref().unwrap().session.is_dirty());
     assert!(

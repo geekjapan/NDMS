@@ -74,7 +74,13 @@ pub(super) fn show(
     let index = view_index(kind);
     let mini = modular_small.unwrap_or(values[index] >= 0.5);
     if chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id)
-        && crate::midi_monitor::card_learn::header(ui, chain.track, card.id, card.value, mini)
+        && crate::midi_monitor::card_learn::header(
+            ui,
+            chain.session.document(),
+            chain.track,
+            (card.id, card.stage, card.value),
+            mini,
+        )
     {
         return;
     }
@@ -475,12 +481,14 @@ impl Panel<'_> {
                         .copied()
                         .unwrap_or("");
                     let label = ui.label(format!("Shift {} ({interval})", slot + 1));
-                    let mut shift = shift;
-                    if ui
-                        .add(egui::Slider::new(&mut shift, -12..=12).suffix(" st"))
-                        .labelled_by(label.id)
-                        .changed()
-                    {
+                    let stamp = self.chain.session.stamp();
+                    let (changed, _, touch) =
+                        super::parameters::held_slider(ui, stamp, shift.into(), |ui, shift| {
+                            let slider = egui::Slider::new(shift, -12.0..=12.0);
+                            ui.add(slider.integer().suffix(" st")).labelled_by(label.id)
+                        });
+                    super::parameters::record_touch(ui, self.card, self.chain, slot, touch);
+                    if let Some(shift) = changed {
                         self.set(slot, shift as f32);
                     }
                     self.number(
