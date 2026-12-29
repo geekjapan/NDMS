@@ -3,7 +3,7 @@
 // Zone map interaction follows MosaicViews.cs and MosaicInstrumentCard.cs at ea4778c2.
 
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
-use ndms_instruments::{MosaicActivity, MosaicZoneLayout};
+use ndms_instruments::{MosaicActivity, MosaicLayout, MosaicZoneLayout};
 use ndms_session::{
     Command, DeviceId, DeviceKind, MosaicEdit, MosaicZoneEdit, ProjectSession, RackEdit, Stamp,
     TrackId,
@@ -12,6 +12,8 @@ use ndms_session::{
 use super::parameters::Parameter;
 use crate::{editor::note_name, mixer, settings::Language, theme};
 
+mod groups;
+mod import;
 mod map;
 #[cfg(test)]
 mod tests;
@@ -33,14 +35,14 @@ pub(super) enum Target {
 }
 
 impl Target {
-    fn zones(self, session: &ProjectSession) -> Result<Vec<MosaicZoneLayout>, String> {
+    fn layout(self, session: &ProjectSession) -> Result<MosaicLayout, String> {
         match self {
-            Self::Track { track, .. } => session.mosaic_zone_layout(track),
+            Self::Track { track, .. } => session.mosaic_layout(track),
             Self::Rack {
                 rack,
                 outer_chain,
                 chain,
-            } => session.rack_mosaic_zone_layout_at(rack, outer_chain, chain),
+            } => session.rack_mosaic_layout_at(rack, outer_chain, chain),
         }
         .map_err(|error| error.to_string())
     }
@@ -78,16 +80,19 @@ pub(super) fn init_button(ui: &mut Ui, language: Language) -> bool {
     ui.button("Init").on_hover_text(help).clicked()
 }
 
-type ZoneCache = ((Stamp, Target), Result<Vec<MosaicZoneLayout>, String>);
+type ZoneCache = ((Stamp, Target), Result<MosaicLayout, String>);
 
 #[derive(Default)]
 pub(super) struct Editor {
     cached: Option<ZoneCache>,
+    import: Option<import::Import>,
     waveform: waveform::Editor,
 }
 
 #[derive(Clone, Default)]
 struct Selection {
+    group: usize,
+    groups: bool,
     release: bool,
     zone: Option<usize>,
 }
@@ -109,14 +114,15 @@ impl Editor {
             .as_ref()
             .is_some_and(|(cached, _)| *cached == key)
         {
-            self.cached = Some((key, target.zones(session)));
+            self.cached = Some((key, target.layout(session)));
         }
-        let Some((_, Ok(zones))) = &self.cached else {
+        let Some((_, Ok(layout))) = &self.cached else {
             if let Some((_, Err(error))) = &self.cached {
                 ui.colored_label(theme::color(theme::WARNING), error);
             }
             return;
         };
+        let zones = &layout.zones;
         let mini = ndms_instruments::REGISTRATIONS
             .iter()
             .find(|registration| registration.kind == KIND)
@@ -132,12 +138,24 @@ impl Editor {
             let mut selection = ui
                 .data(|data| data.get_temp::<Selection>(id))
                 .unwrap_or_default();
+            import::show(ui, &mut self.import, key, commands);
             if !mini {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Zones");
-                    ui.selectable_value(&mut selection.release, false, "Attack");
-                    ui.selectable_value(&mut selection.release, true, "Release");
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.selectable_value(&mut selection.groups, false, "Zones");
+                    ui.selectable_value(&mut selection.groups, true, "Groups");
+                    if !selection.groups {
+                        ui.selectable_value(&mut selection.release, false, "Attack");
+                        ui.selectable_value(&mut selection.release, true, "Release");
+                    }
                 });
+                if selection.groups {
+                    ui.push_id(stamp.revision, |ui| {
+                        groups::show(ui, layout, &mut selection.group, target, commands)
+                    });
+                    ui.data_mut(|data| data.insert_temp(id, selection));
+                    return;
+                }
             }
             if !selection.zone.is_some_and(|index| {
                 zones
@@ -198,6 +216,7 @@ impl Editor {
                 });
                 let selected = selection.zone.unwrap_or(index);
                 let zone = zones[selected];
+                selection.group = zone.group;
                 let preview = gesture
                     .filter(|gesture| gesture.index == selected)
                     .map_or(zone, |gesture| gesture.preview);
@@ -216,7 +235,7 @@ impl Editor {
                             number(name, value.into(), lo.into()..=hi.into(), 0.25, 0)
                                 .map(|value| value.round() as u8)
                         };
-                        let changes = MosaicZoneEdit {
+                        let mut changes = MosaicZoneEdit {
                             key_lo: midi_number("Key low", preview.keys[0], 0, preview.keys[1]),
                             key_hi: midi_number("Key high", preview.keys[1], preview.keys[0], 127),
                             velocity_lo: midi_number(
@@ -249,6 +268,10 @@ impl Editor {
                             pan: number("Zone pan", zone.pan.into(), -1.0..=1.0, 0.01, 2),
                             ..Default::default()
                         };
+                        groups::layer(ui, layout, selected, &mut changes);
+                        if let Some(release) = changes.release {
+                            selection.release = release;
+                        }
                         if changes != MosaicZoneEdit::default() {
                             commands.push(target.command(MosaicEdit::Zone {
                                 index: selected,

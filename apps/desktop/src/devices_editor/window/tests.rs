@@ -2871,6 +2871,7 @@ fn rack_children_show_live_consort_notes_and_both_volt_envelopes() {
         let out = draw(vec![]);
         if chain == 0 {
             text_position(&out.shapes, &crate::editor::note_name(61));
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
         } else {
             let at = text_position(&out.shapes, "Env");
             let click = |pressed| Event::PointerButton {

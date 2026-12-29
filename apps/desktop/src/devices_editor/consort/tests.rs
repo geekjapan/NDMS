@@ -530,3 +530,133 @@ fn sequencer_highlight_follows_reverse_playback_and_stops_at_note_off() {
     renderer.process_live_preview(&mut [[0.0; 2]; 128], None);
     assert_eq!(highlighted(&mut h), None);
 }
+
+#[test]
+fn pitch_drag_keeps_the_pressed_step_and_preserves_ties_and_other_parameters() {
+    let mut h = Harness::new(248.0);
+    h.seed(&[
+        ("st2", 2.0 / 3.0),
+        ("sp2", 0.125),
+        ("sp16", 0.71),
+        ("dlytime", 0.723),
+    ]);
+    let before = instrument_values(&h.session);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Sequencer");
+    let (seq, _) = h.frame(vec![]);
+    position(&seq, "Pitch · ±24 st");
+    let first = position(&seq, "1");
+    let tie = position(&seq, "~");
+    let origin = seq
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.rect.center().y > first.y
+                    && r.fill == theme::color(theme::SOLO)
+                    && (r.rect.center().x - first.x).abs() < 2.0 =>
+            {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .expect("zero pitch on step 1");
+    let edits = h.drag(origin, Pos2::new(tie.x, first.y));
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    let mut expected = before.clone();
+    expected[parameter_index("sp1")] = 1.0;
+    assert_eq!(instrument_values(&h.session), expected);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
+    h.session.redo(h.session.stamp()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("pitch.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(instrument_values(&reopened), expected);
+    let at = Pos2::new(tie.x, origin.y + 12.0);
+    for value in [0.375, 0.5] {
+        let (_, edits) = h.frame(vec![
+            Event::PointerMoved(at),
+            pointer(at, true),
+            pointer(at, false),
+        ]);
+        h.apply(&edits);
+        expected[parameter_index("sp2")] = value;
+        assert_eq!(instrument_values(&h.session), expected);
+    }
+    h.frame(vec![Event::PointerMoved(origin), pointer(origin, true)]);
+    h.seed(&[("sp1", 0.75)]);
+    assert!(h.frame(vec![pointer(origin, false)]).1.is_empty());
+    assert_eq!(instrument_values(&h.session)[parameter_index("sp1")], 0.75);
+}
+
+#[test]
+fn voicing_and_arp_helpers_drive_playback_and_undo_without_rewriting_the_pattern() {
+    let mut h = Harness::new(248.0);
+    h.seed(&[("sp1", 0.0), ("st2", 2.0 / 3.0)]);
+    let mut expected = instrument_values(&h.session);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Voice / Output");
+    let (voices, _) = h.frame(vec![]);
+    h.click(&voices, "Sequencer");
+    for (label, id, value) in [
+        ("Duo", "voicemode", 0.5),
+        ("Multi trig", "multitrig", 0.0),
+        ("Gated", "glidegated", 1.0),
+        ("LCT", "glidetype", 0.5),
+        ("Velocity → VCA", "velvca", 1.0),
+        ("True poly · 16", "truepoly", 1.0),
+        ("Arp", "seqmode", 1.0),
+        ("3 oct", "arpoct", 1.0),
+        ("Back", "seqorder", 0.5),
+        ("1/32", "seqrate", 1.0),
+        ("Latch", "seqlatch", 1.0),
+    ] {
+        let (panel, _) = h.frame(vec![]);
+        let (_, edits) = h.click(&panel, label);
+        assert_eq!(edits.len(), 1, "{label}");
+        h.apply(&edits);
+        expected[parameter_index(id)] = value;
+        assert_eq!(instrument_values(&h.session), expected, "{label}");
+    }
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(
+        instrument_values(&h.session)[parameter_index("seqlatch")],
+        0.0
+    );
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), expected);
+    let mut renderer = h.renderer();
+    let notes = [
+        MidiEventKind::NoteOn {
+            note_id: 2,
+            pitch: 60,
+            velocity: 0.7,
+        },
+        MidiEventKind::NoteOff {
+            note_id: 2,
+            pitch: 60,
+            velocity: 0,
+        },
+    ];
+    for kind in notes {
+        renderer
+            .queue_live_midi(&[LiveMidiEvent::new(MidiEvent {
+                frame_offset: 0,
+                track: 0,
+                role: 0,
+                channel: 0,
+                kind,
+            })])
+            .unwrap();
+        renderer.process_live_preview(&mut [[0.0; 2]; 1024], None);
+    }
+    renderer.process_live_preview(&mut [[0.0; 2]; 1024], None);
+    let (panel, commands) = h.frame(vec![]);
+    assert!(commands.is_empty());
+    position(&panel, "Playing C6");
+    position(&panel, "Poly 1/16");
+    position(&panel, "Pitch · Arp uses held notes");
+}

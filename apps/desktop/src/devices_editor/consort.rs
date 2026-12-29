@@ -8,6 +8,8 @@ use ndms_session::{Command, DeviceId, Stamp};
 use super::{Card, Chain, parameters::Parameter};
 use crate::theme;
 
+mod controls;
+use controls::Controls;
 mod sequence;
 #[cfg(test)]
 mod tests;
@@ -344,11 +346,13 @@ struct Interaction {
     depth_drag: Option<DepthDrag>,
     entry: Option<Entry>,
     paint: Option<[Option<sequence::Step>; 16]>,
+    pitch: Option<sequence::PitchDrag>,
 }
 
 #[derive(Clone)]
 struct State {
     view: View,
+    voicing: bool,
     sequencer: bool,
     brush: sequence::Step,
     rows: [usize; 5],
@@ -361,6 +365,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             view: View::Summary,
+            voicing: false,
             sequencer: false,
             brush: sequence::Step::Note,
             rows: [1, 2, 10, 6, 15],
@@ -463,19 +468,23 @@ pub(super) fn show(
             state.view = View::Summary;
         }
         voices(ui, scope);
-        ui.toggle_value(&mut state.sequencer, "Sequencer");
+        ui.horizontal_wrapped(|ui| {
+            ui.toggle_value(&mut state.voicing, "Voice / Output");
+            ui.toggle_value(&mut state.sequencer, "Sequencer");
+        });
+        let mut controls = Controls {
+            card,
+            chain,
+            commands,
+        };
+        if state.voicing {
+            ui.push_id(stamp.revision, |ui| controls.voicing(ui, params, scope));
+        }
         if state.sequencer {
-            sequence::show(
-                ui,
-                card,
-                chain,
-                params,
-                &mut state,
-                scope.get(7).copied(),
-                commands,
-            );
+            sequence::show(ui, &mut controls, params, &mut state, scope);
         } else {
             state.interaction.paint = None;
+            state.interaction.pitch = None;
         }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {

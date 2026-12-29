@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Progress and cancellation follow Nota's MosaicInstrumentCard.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering::Relaxed},
+    mpsc,
+};
+use std::task::{Context, Poll, Wake, Waker};
+
+use ndms_mcp::{
+    MAX_SCRIPT_MULTISAMPLE_SOURCES, MosaicImportOptions, MultisampleSource,
+    ScriptMultisampleCatalog, prepare_script_mosaic_import,
+};
+use ndms_session::PreparedFactoryMosaicPreset;
+use serde_json::json;
+
+use super::*;
+
+type Prepared = (PreparedFactoryMosaicPreset, String);
+
+enum Update {
+    Read(usize, u64),
+    Finished(Result<Prepared, String>),
+}
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    updates: mpsc::Receiver<Update>,
+    total: usize,
+    done: usize,
+    bytes: u64,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+struct Repaint(egui::Context);
+
+impl Wake for Repaint {
+    fn wake(self: Arc<Self>) {
+        self.0.request_repaint();
+    }
+}
+
+async fn choose() -> Option<Vec<PathBuf>> {
+    let files = crate::chooser::AsyncFileDialog::new()
+        .set_title("Choose samples, SF2, or SFZ with its WAV files")
+        .add_filter(
+            "Mosaic",
+            &["wav", "aif", "aiff", "flac", "mp3", "sf2", "sfz", "inc"],
+        )
+        .pick_files()
+        .await?;
+    Some(files.iter().map(|file| file.path().to_owned()).collect())
+}
+
+enum Phase {
+    Choosing(Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>> + Send>>),
+    Reading(Job),
+    Ready(Prepared),
+    Failed(String),
+}
+
+pub(super) struct Import {
+    key: (Stamp, Target),
+    phase: Phase,
+}
+
+impl Import {
+    pub(super) fn choosing(
+        key: (Stamp, Target),
+        dialog: impl Future<Output = Option<Vec<PathBuf>>> + Send + 'static,
+    ) -> Self {
+        Self {
+            key,
+            phase: Phase::Choosing(Box::pin(dialog)),
+        }
+    }
+
+    fn start(ctx: &egui::Context, paths: Vec<PathBuf>) -> Phase {
+        let total = paths.len();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let ctx = ctx.clone();
+        let (sender, updates) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("ndms-mosaic-import".into())
+            .spawn(move || {
+                let result = prepare(
+                    &paths,
+                    || cancelled.load(Relaxed),
+                    |done, bytes| {
+                        let _ = sender.send(Update::Read(done, bytes));
+                        ctx.request_repaint();
+                    },
+                );
+                let _ = sender.send(Update::Finished(result));
+                ctx.request_repaint();
+            });
+        match started {
+            Ok(_) => Phase::Reading(Job {
+                cancel,
+                updates,
+                total,
+                done: 0,
+                bytes: 0,
+            }),
+            Err(error) => Phase::Failed(error.to_string()),
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) -> bool {
+        if let Phase::Choosing(dialog) = &mut self.phase {
+            let waker = Waker::from(Arc::new(Repaint(ctx.clone())));
+            if let Poll::Ready(paths) = dialog.as_mut().poll(&mut Context::from_waker(&waker)) {
+                let Some(paths) = paths.filter(|p| !p.is_empty()) else {
+                    return false;
+                };
+                self.phase = Self::start(ctx, paths);
+            }
+        }
+        if let Phase::Reading(job) = &mut self.phase {
+            loop {
+                match job.updates.try_recv() {
+                    Ok(Update::Read(done, bytes)) => {
+                        job.done = done;
+                        job.bytes = bytes;
+                    }
+                    Ok(Update::Finished(result)) => {
+                        self.phase = match result {
+                            Ok(prepared) => Phase::Ready(prepared),
+                            Err(error) => Phase::Failed(error),
+                        };
+                        return true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return true,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.phase = Phase::Failed("Mosaic import stopped".into());
+                        return true;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn replace(target: Target, preset: PreparedFactoryMosaicPreset) -> Command {
+    match target {
+        Target::Track { track, .. } => Command::LoadFactoryMosaicPreset {
+            track,
+            chain: None,
+            preset,
+        },
+        Target::Rack {
+            rack,
+            chain,
+            outer_chain,
+            ..
+        } => {
+            let edit = RackEdit::LoadMosaicPreset { chain, preset };
+            if let Some(outer_chain) = outer_chain {
+                Command::EditNestedDrumRack {
+                    rack,
+                    outer_chain,
+                    edit,
+                }
+            } else {
+                Command::EditRack { rack, edit }
+            }
+        }
+    }
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    active: &mut Option<Import>,
+    key: (Stamp, Target),
+    commands: &mut Vec<Command>,
+) {
+    if active.as_ref().is_some_and(|import| import.key.0 != key.0) {
+        *active = None;
+    }
+    let Some(import) = active.as_mut().filter(|i| i.key == key) else {
+        if ui
+            .button("Load files…")
+            .on_hover_text("Choose samples, an SF2, or an SFZ together with its WAV files.")
+            .clicked()
+        {
+            *active = Some(Import::choosing(key, choose()));
+            ui.ctx().request_repaint();
+        }
+        return;
+    };
+    if !import.poll(ui.ctx()) {
+        *active = None;
+        ui.ctx().request_repaint();
+        return;
+    }
+    let close = match &import.phase {
+        Phase::Choosing(_) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label("Choosing files…");
+                ui.button("Cancel").clicked()
+            })
+            .inner
+        }
+        Phase::Reading(job) => {
+            let fraction = job.done as f32 / job.total.max(1) as f32;
+            ui.add(egui::ProgressBar::new(fraction).show_percentage());
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(if job.done == job.total {
+                    "Mapping samples…".to_owned()
+                } else {
+                    format!(
+                        "Reading {} / {} files · {:.1} MiB",
+                        job.done,
+                        job.total,
+                        job.bytes as f64 / 1048576.0
+                    )
+                });
+                ui.button("Cancel").clicked()
+            })
+            .inner
+        }
+        Phase::Ready((preset, summary)) => {
+            ui.add(egui::ProgressBar::new(1.0).show_percentage());
+            ui.label(summary);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Replace program").clicked() {
+                    commands.push(replace(key.1, preset.clone()));
+                    true
+                } else {
+                    ui.button("Cancel").clicked()
+                }
+            })
+            .inner
+        }
+        Phase::Failed(error) => {
+            ui.colored_label(theme::color(theme::WARNING), error);
+            ui.button("Dismiss").clicked()
+        }
+    };
+    if close {
+        *active = None;
+    }
+}
+
+fn prepare(
+    paths: &[PathBuf],
+    cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(usize, u64),
+) -> Result<Prepared, String> {
+    let extension = |path: &Path, ext: &str| {
+        path.extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+    };
+    if let Some(source) = paths
+        .iter()
+        .find(|p| extension(p, "sfz") || extension(p, "sf2"))
+    {
+        if paths
+            .iter()
+            .filter(|p| extension(p, "sfz") || extension(p, "sf2"))
+            .count()
+            > 1
+        {
+            return Err("Choose one SFZ or SoundFont at a time.".into());
+        }
+        let sf2 = extension(source, "sf2");
+        if sf2 && paths.len() != 1 {
+            return Err("Select one SoundFont at a time.".into());
+        }
+        let options = if sf2 {
+            MosaicImportOptions::Sf2(String::new())
+        } else {
+            MosaicImportOptions::Sfz(String::new())
+        };
+        let file = open(source).map_err(|e| e.to_string())?;
+        let root = source.parent().ok_or("Invalid instrument path")?;
+        // Only files explicitly selected alongside the SFZ may satisfy references.
+        let mut dependencies = std::collections::BTreeMap::new();
+        for path in paths.iter().filter(|p| *p != source) {
+            let name = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .ok_or("Choose the SFZ and its dependencies from the same folder.")?;
+            dependencies.insert(name.replace(std::path::MAIN_SEPARATOR, "/"), path);
+        }
+        let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        let mut opened = std::collections::BTreeSet::new();
+        let (preset, report) = prepare_script_mosaic_import(
+            &options,
+            file,
+            |name| {
+                let Some(path) = dependencies.get(name) else {
+                    return Ok(None);
+                };
+                let file = open(path)?;
+                if opened.insert(*path) {
+                    progress(opened.len(), bytes);
+                    bytes = bytes.saturating_add(file.metadata()?.len());
+                }
+                Ok(Some(file))
+            },
+            cancelled,
+        )?;
+        return Ok((
+            preset,
+            format!(
+                "Ready · {} zones · {} skipped",
+                report["imported"],
+                report.get("skipped").unwrap_or(&report["missing"])
+            ),
+        ));
+    }
+    if paths.is_empty() || paths.len() > MAX_SCRIPT_MULTISAMPLE_SOURCES {
+        return Err(format!(
+            "Choose up to {MAX_SCRIPT_MULTISAMPLE_SOURCES} samples."
+        ));
+    }
+    let mut sources = Vec::with_capacity(paths.len());
+    let mut bytes = 0;
+    let mut remaining = 32 * 1024 * 1024;
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid sample name")?;
+        let decoded = ndms_import::decode_preview(path, remaining, &cancelled)
+            .map_err(|e| format!("{name} · {e}"))?;
+        remaining = remaining
+            .checked_sub(decoded.audio.frames.len())
+            .ok_or("Too many sample frames")?;
+        sources.push(MultisampleSource {
+            name: name.into(),
+            reference: format!("sample-{}", sources.len()),
+            audio: Arc::new(decoded.audio),
+            channels: decoded.metadata.channels,
+        });
+        bytes += path.metadata().map_err(|e| e.to_string())?.len();
+        progress(sources.len(), bytes);
+    }
+    let catalog = ScriptMultisampleCatalog::capture(&sources, None, &cancelled)?;
+    let (preset, report, _) = catalog.prepare(
+        json!({"folder":"published-samples", "dryRun":false}),
+        &sources,
+        cancelled,
+    )?;
+    let instruments = report["instruments"]
+        .as_array()
+        .ok_or("No mapped samples")?;
+    let first = instruments.first().ok_or("No mapped samples")?;
+    let name = first["name"].as_str().unwrap_or("Mosaic");
+    let mut summary = format!("Ready · {name} · {} roots", first["roots"]);
+    if instruments.len() > 1 {
+        summary.push_str(" · Only the first instrument will be loaded");
+    }
+    Ok((preset, summary))
+}
+
+fn open(path: &Path) -> std::io::Result<File> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    File::open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices_editor::tests::{test_context, text_position};
+    use egui::{Event, Modifiers, RawInput};
+
+    #[test]
+    fn pending_file_dialog_and_in_flight_read_can_be_cancelled_without_an_edit() {
+        let session = ProjectSession::new(
+            ndms_project::ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":17}}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let key = (session.stamp(), Target::Track { track, device });
+        let ctx = test_context();
+        let draw = |active: &mut Option<Import>, events| {
+            let mut commands = Vec::new();
+            let panel = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(228.);
+                        show(ui, active, key, &mut commands);
+                    });
+                },
+            );
+            assert!(commands.is_empty());
+            panel
+        };
+        let mut active = Some(Import::choosing(key, async { None }));
+        draw(&mut active, vec![]);
+        assert!(active.is_none());
+
+        let (tx, updates) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        active = Some(Import {
+            key,
+            phase: Phase::Reading(Job {
+                cancel: cancel.clone(),
+                updates,
+                total: 2,
+                done: 0,
+                bytes: 0,
+            }),
+        });
+        tx.send(Update::Read(1, 1048576)).unwrap();
+        let panel = draw(&mut active, vec![]);
+        text_position(&panel.shapes, "Reading 1 / 2 files · 1.0 MiB");
+        text_position(&panel.shapes, "50%");
+        let pos = text_position(&panel.shapes, "Cancel");
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&mut active, vec![Event::PointerMoved(pos), button(true)]);
+        draw(&mut active, vec![button(false)]);
+        assert!(active.is_none());
+        assert!(cancel.load(Relaxed));
+        assert!(tx.send(Update::Read(2, 2097152)).is_err());
+    }
+}

@@ -243,3 +243,96 @@ fn mosaic_batch_keeps_only_referenced_candidate_states_and_preserves_undo() {
         );
     }
 }
+
+#[test]
+fn mosaic_group_exclusion_applies_to_attack_and_release_only_in_the_selected_group() {
+    use ndms_session::{Command, MosaicEdit};
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "tracks": [{"type":1,"instrument":{"kind":17}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let sample = PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 4800],
+        }),
+        1,
+    )
+    .unwrap();
+    let program = "mosaic 1\nfile bundleSample:0\ngroup name=Test%20layer seq=2 gain=-6\ngroup\ngroup\n\
+        zone f=0 root=60 seq=2 off=7\nzone f=0 g=1 root=61 excl=5 off=3\nzone f=0 trig=1 root=62 off=8\n";
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(track),
+            "Test",
+            program,
+            vec![sample],
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let before = session.mosaic_layout(track).unwrap();
+    assert_eq!(before.groups[0].name, "Test layer");
+    assert_eq!(before.zones[0].step, 2);
+    let command = |index, exclusive, off_by| Command::EditMosaic {
+        track,
+        edit: MosaicEdit::GroupExclusive {
+            index,
+            exclusive,
+            off_by,
+        },
+    };
+    let initial = session.stamp();
+    for invalid in [
+        command(0, Some(65), None),
+        command(0, None, Some(65)),
+        command(0, None, None),
+        command(2, Some(1), None),
+        command(3, None, Some(1)),
+    ] {
+        assert!(session.apply(initial, &[invalid]).is_err());
+        assert_eq!(session.stamp(), initial);
+    }
+    session
+        .apply(initial, &[command(0, Some(64), None)])
+        .unwrap();
+    let edited = session.mosaic_layout(track).unwrap();
+    assert_eq!(edited.groups, before.groups);
+    assert_eq!(edited.zones[1], before.zones[1]);
+    for i in [0, 2] {
+        assert_eq!(edited.zones[i].exclusive_group, 64);
+        assert_eq!(edited.zones[i].off_by, before.zones[i].off_by);
+    }
+    session
+        .apply(session.stamp(), &[command(0, Some(0), Some(13))])
+        .unwrap();
+    let changed = session.mosaic_layout(track).unwrap();
+    for i in [0, 2] {
+        assert_eq!(
+            (changed.zones[i].exclusive_group, changed.zones[i].off_by),
+            (0, 13)
+        );
+    }
+    assert_eq!(changed.zones[1], before.zones[1]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("groups.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        reopened
+            .mosaic_layout(reopened.track_id(0).unwrap())
+            .unwrap(),
+        changed
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.mosaic_layout(track).unwrap(), edited);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.mosaic_layout(track).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.mosaic_layout(track).unwrap(), edited);
+}

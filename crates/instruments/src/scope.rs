@@ -31,7 +31,7 @@ pub(crate) enum SynthScope {
     Bass([f32; 6]),
     Twin([f32; TWIN_SCOPE_VALUES]),
     Consort {
-        values: [f32; 20],
+        values: [f32; 29],
         rate: f64,
     },
     Pentad {

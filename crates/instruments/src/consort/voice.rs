@@ -56,6 +56,10 @@ impl Contour {
 
     fn tick(&self, env: &mut Envelope) {
         let s = self.linear.sustain;
+        if self.native || self.linear.bends == [0.0; 3] {
+            // Keep the stage origin for RC and linear contours, including retriggers.
+            env.trace(s);
+        }
         if self.native {
             match env.stage {
                 Stage::Attack => {
@@ -79,7 +83,7 @@ impl Contour {
                 env.level = s;
                 env.stage = Stage::Sustain;
             }
-            env.tick(&self.linear);
+            env.tick_tracked(&self.linear);
         }
     }
 
@@ -336,6 +340,32 @@ impl Voice {
 
     pub(super) fn clear_envelopes(&mut self) {
         self.envelopes.fill(Envelope::default());
+    }
+
+    pub(super) fn cutoff_hz(&self) -> [f32; 2] {
+        self.previous.cut.map(exp2_fast)
+    }
+
+    pub(super) fn contour_positions(&self, cfg: &Circuit) -> [f32; 4] {
+        let mut positions = crate::scope::IDLE_ENVELOPE_PAIR;
+        if self.active {
+            for ((mut env, contour), pair) in self
+                .envelopes
+                .into_iter()
+                .zip(&cfg.contours)
+                .zip(positions.chunks_exact_mut(2))
+            {
+                let sustain = contour.linear.sustain;
+                let mut trace = env.trace(sustain);
+                if env.stage == Stage::Decay && (env.level - sustain).abs() < 1e-3 {
+                    trace[0] = 2.0;
+                } else if env.stage == Stage::Sustain {
+                    trace[1] = 1.0;
+                }
+                pair.copy_from_slice(&trace);
+            }
+        }
+        positions
     }
 
     pub(super) fn poly_level(&self) -> f32 {

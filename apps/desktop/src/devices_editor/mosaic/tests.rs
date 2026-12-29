@@ -768,3 +768,339 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
         .markers;
     assert_eq!(markers, [0.0, end, -1.0, -1.0]);
 }
+
+impl Harness {
+    fn edit_number(&mut self, label: &str, value: f64) {
+        use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
+        let tree = self.render().platform_output.accesskit_update.unwrap();
+        let (target, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(Action::SetValue))
+            .unwrap_or_else(|| panic!("missing control {label}"));
+        let (_, commands) = self.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target: *target,
+            action: Action::SetValue,
+            data: Some(ActionData::NumericValue(value)),
+        })]);
+        assert_eq!(commands.len(), 1, "{label}");
+        self.session
+            .apply_manual(self.session.stamp(), &commands)
+            .unwrap();
+    }
+
+    fn click_edit(&mut self, label: &str) {
+        let pos = text_position(&self.render().shapes, label);
+        let (_, commands) = self.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+        assert_eq!(commands.len(), 1, "{label}");
+        self.session
+            .apply_manual(self.session.stamp(), &commands)
+            .unwrap();
+    }
+}
+
+#[test]
+fn mosaic_layers_edit_round_robin_and_group_exclusions_as_single_gestures() {
+    let mut h = Harness::new();
+    let before = h.session.mosaic_layout(h.track).unwrap();
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "Groups"));
+    h.edit_number("Group gain (dB)", -6.5);
+    h.edit_number("Group tune (cents)", 14.);
+    h.edit_number("Seq len", 3.);
+    h.click_edit("No repeat");
+    h.edit_number("Exclusive group", 24.);
+    h.edit_number("Off by", 12.);
+    let layout = h.session.mosaic_layout(h.track).unwrap();
+    let group = &layout.groups[0];
+    assert_eq!(
+        (
+            group.gain_db,
+            group.tune_cents,
+            group.steps,
+            group.round_robin
+        ),
+        (-6.5, 14., 3, 2)
+    );
+    assert_eq!(layout.groups[1], before.groups[1]);
+    for i in [0, 1, 3] {
+        assert_eq!(
+            (layout.zones[i].exclusive_group, layout.zones[i].off_by),
+            (24, 12)
+        );
+    }
+    assert_eq!(layout.zones[2], before.zones[2]);
+    h.click_edit("Clear exclusions");
+    assert_eq!(h.zones(), before.zones);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), layout.zones);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), before.zones);
+    h.click_edit("+ Group");
+    let panel = h.render();
+    text_position(&panel.shapes, "3 · Group 3");
+    h.click(text_position(&panel.shapes, "Zones"));
+    h.edit_number("RR step", 3.);
+    assert_eq!(h.zones()[0].step, 3);
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "1 · Group 1"));
+    h.render();
+    h.click_edit("3 · Group 3");
+    h.click_edit("Release trigger");
+    assert_eq!(h.zones()[0].group, 2);
+    assert!(h.zones()[0].release);
+    assert_eq!(h.zones()[1..], before.zones[1..]);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert!(!h.zones()[0].release);
+}
+
+impl Harness {
+    fn import(&mut self, paths: Vec<std::path::PathBuf>) {
+        let device = self
+            .session
+            .device_id(self.track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let key = (
+            self.session.stamp(),
+            Target::Track {
+                track: self.track,
+                device,
+            },
+        );
+        self.editor.mosaic.import = Some(import::Import::choosing(key, async move { Some(paths) }));
+    }
+
+    fn wait_for(&mut self, label: &str) -> FullOutput {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let panel = self.render();
+            if crate::devices_editor::tests::find_text_position(&panel.shapes, label).is_some() {
+                return panel;
+            }
+            if std::time::Instant::now() > deadline {
+                let labels: Vec<_> = panel
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => Some(t.galley.text()),
+                        _ => None,
+                    })
+                    .collect();
+                panic!("waiting for {label} in {labels:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+fn synthetic_wav(path: &std::path::Path) {
+    Audio {
+        sample_rate: 48_000,
+        frames: (0..8192)
+            .map(|i| [0.2 * (i as f32 * 0.03425).sin(); 2])
+            .collect(),
+    }
+    .write_wav(path)
+    .unwrap();
+}
+
+#[test]
+fn mosaic_file_import_replaces_only_after_confirmation_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["Pulse_C4.wav", "Pulse_F4.wav"].map(|name| dir.path().join(name));
+    for file in &files {
+        synthetic_wav(file);
+    }
+    let mut h = Harness::new();
+    let original = h.zones();
+    let stamp = h.session.stamp();
+    text_position(&h.render().shapes, "Load files…");
+    h.import(files.to_vec());
+    let ready = h.wait_for("Replace program");
+    assert_eq!(h.session.stamp(), stamp);
+    h.click(text_position(&ready.shapes, "Cancel"));
+    assert_eq!(h.zones(), original);
+    h.import(files.to_vec());
+    h.wait_for("Replace program");
+    h.click_edit("Replace program");
+    let updated = h.zones();
+    assert_eq!(updated.iter().map(|z| z.root).collect::<Vec<_>>(), [60, 65]);
+    let pcm = rendered_pcm(h.session.document());
+    assert!(pcm.iter().flatten().any(|v| v.abs() > 0.001));
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), original);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), updated);
+    let save_dir = tempfile::tempdir().unwrap();
+    let path = save_dir.path().join("import.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    drop(dir);
+    assert_eq!(rendered_pcm(&ProjectDocument::open(&path).unwrap()), pcm);
+}
+
+#[test]
+fn mosaic_sfz_requires_selected_samples_and_drops_stale_completions() {
+    let dir = tempfile::tempdir().unwrap();
+    let sfz = dir.path().join("synthetic.sfz");
+    std::fs::write(&sfz, "<region> sample=pulse.wav key=58").unwrap();
+    let wave = dir.path().join("pulse.wav");
+    synthetic_wav(&wave);
+    let mut h = Harness::new();
+    let stamp = h.session.stamp();
+    let original = h.zones();
+    h.import(vec![sfz.clone()]);
+    let failed = h.wait_for("Dismiss");
+    h.click(text_position(&failed.shapes, "Dismiss"));
+    assert_eq!(h.session.stamp(), stamp);
+    assert_eq!(h.zones(), original);
+    h.import(vec![sfz.clone(), wave.clone()]);
+    h.wait_for("Replace program");
+    h.edit_number("Zone root", 72.);
+    let fresh = h.render();
+    text_position(&fresh.shapes, "Load files…");
+    assert!(
+        crate::devices_editor::tests::find_text_position(&fresh.shapes, "Replace program")
+            .is_none()
+    );
+    assert_eq!(h.zones()[0].root, 72);
+    h.import(vec![sfz, wave]);
+    h.wait_for("Replace program");
+    h.click_edit("Replace program");
+    assert_eq!(h.zones().len(), 1);
+    assert_eq!(h.zones()[0].root, 58);
+}
+
+#[test]
+fn mosaic_rack_import_only_replaces_the_confirmed_chain() {
+    use ndms_racks::RackKind;
+    for (kind, outer_chain) in [
+        (RackKind::Instrument, None),
+        (RackKind::Drum, None),
+        (RackKind::Drum, Some(1)),
+    ] {
+        check_rack_import(kind, outer_chain);
+    }
+}
+
+fn check_rack_import(kind: ndms_racks::RackKind, outer_chain: Option<usize>) {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    let mut state = RackState::empty(kind);
+    for index in 0..2 {
+        state.chains.push(Chain {
+            trigger: if kind == RackKind::Drum {
+                36 + index
+            } else {
+                -1
+            },
+            instrument: Child {
+                kind: KIND,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    if let Some(outer) = outer_chain {
+        let mut root = RackState::empty(RackKind::Instrument);
+        root.chains.resize_with(outer, Chain::default);
+        root.chains.push(Chain {
+            instrument: Child {
+                kind: 4,
+                payload: ndms_racks::Payload::Rack(Box::new(state)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        state = root;
+    }
+    let code = if state.kind == RackKind::Drum { 4 } else { 3 };
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":code,"state":reference}}]
+        }))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let target = Target::Rack {
+        rack,
+        outer_chain,
+        chain: 1,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Pulse_C4.wav");
+    synthetic_wav(&file);
+    let mut editor = Editor::default();
+    let ctx = test_context();
+    let mut commands = Vec::new();
+    let mut draw = |editor: &mut Editor, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    editor.show(ui, &session, target, &[], &mut commands, &[]);
+                });
+            },
+        )
+    };
+    text_position(&draw(&mut editor, vec![]).shapes, "Load files…");
+    editor.import = Some(import::Import::choosing(
+        (session.stamp(), target),
+        async move { Some(vec![file]) },
+    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pos = loop {
+        let panel = draw(&mut editor, vec![]);
+        if let Some(pos) =
+            crate::devices_editor::tests::find_text_position(&panel.shapes, "Replace program")
+        {
+            break pos;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    draw(
+        &mut editor,
+        vec![Event::PointerMoved(pos), button(pos, true)],
+    );
+    draw(&mut editor, vec![button(pos, false)]);
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert!(
+        session
+            .rack_mosaic_zone_layout_at(rack, outer_chain, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        session
+            .rack_mosaic_zone_layout_at(rack, outer_chain, 1)
+            .unwrap()[0]
+            .root,
+        60
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session
+            .rack_mosaic_zone_layout_at(rack, outer_chain, 1)
+            .unwrap()
+            .is_empty()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session
+            .rack_mosaic_zone_layout_at(rack, outer_chain, 1)
+            .unwrap()[0]
+            .root,
+        60
+    );
+}
