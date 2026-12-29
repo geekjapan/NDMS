@@ -597,3 +597,43 @@ fn instrument_rack_gate_shortens_clip_notes_and_extends_upstream_releases() {
             .all(|frame| frame[0].abs() < 1e-5)
     );
 }
+
+#[test]
+fn release_trigger_in_an_instrument_branch_ignores_notes_outside_its_zone() {
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 0,
+            ..Child::default()
+        },
+        key: [60, 90],
+        velocity: [95, 127],
+        midi: vec![Child {
+            kind: 3,
+            params: vec![1., 1., 1., 25.],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut lane = constant_lane(5, 1.);
+    lane["deviceIndex"] = json!(-1);
+    lane["chain"] = json!(0);
+    lane["slot"] = json!(-1000);
+    let mut manifest = fixture(&doc, json!([]), json!([lane]), 64)
+        .manifest()
+        .clone();
+    let track = &mut manifest["tracks"][0];
+    track["instrument"] = json!({"kind":3,"state":state});
+    // Both 57 (out of key range) and 64 at velocity 89 must be silent.
+    let excluded = doc.with_manifest(manifest.clone()).unwrap();
+    assert!(render(&excluded, 43).iter().all(|f| *f == [0.; 2]));
+    manifest["tracks"][0]["midiClips"][0]["notes"][1]["velocity"] = json!(1.);
+    let admitted = doc.with_manifest(manifest).unwrap();
+    let pcm = render(&admitted, 43);
+    assert!(pcm[..720].iter().all(|f| *f == [0.; 2]));
+    assert!(pcm[720..1200].iter().any(|f| f[0].abs() > 0.01));
+    match_pcm(&pcm, &render(&admitted, 256));
+}
