@@ -505,6 +505,85 @@ fn mosaic_map_resizes_each_edge_and_drops_a_stale_drag() {
 }
 
 #[test]
+fn saved_mosaic_card_shows_file_progress_and_forgets_the_previous_revision() {
+    use crate::devices_editor::tests::find_text_position;
+    use ndms_instruments::{MosaicAddress, MosaicLoader};
+
+    let mut h = Harness::new();
+    let sample = |level| {
+        PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: 48000,
+                frames: vec![[level; 2]; 4096],
+            }),
+            1,
+        )
+        .unwrap()
+    };
+    let text = "mosaic 1\nfile bundleSample:0\nfile bundleSample:1\ngroup\nzone f=0 root=60\nzone f=1 root=64\n";
+    let (preview, _) = h
+        .session
+        .preview_mosaic_program(
+            h.session.stamp(),
+            Some(h.track),
+            "Pair",
+            text,
+            vec![sample(0.25), sample(-0.25)],
+            &[],
+        )
+        .unwrap();
+    h.session.commit_preview(preview).unwrap();
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones().len(), 4);
+    h.session.redo(h.session.stamp()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Pair.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    drop(h);
+    let mut h = Harness::with_session(ProjectSession::new(ProjectDocument::open(&path).unwrap()));
+    assert_eq!(h.zones().len(), 2);
+    let (send, receive) = std::sync::mpsc::channel();
+    let loader = MosaicLoader::new(Arc::default(), move |address, progress| {
+        send.send((address, progress)).unwrap();
+    });
+    let _renderer = Renderer::prepare_with_mosaic_loading(
+        h.session.document(),
+        48000,
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        Vec::new(),
+        &Default::default(),
+        ndms_engine::StreamingPolicy::Memory,
+        Some(&loader),
+    )
+    .unwrap();
+    let (target, progress) = receive.try_iter().find(|(_, p)| p.files_done == 1).unwrap();
+    let label = "1 / 2 files · 16.0 / 32.0 KiB";
+    assert_eq!(progress.fraction(), 0.5);
+    assert_eq!(target, MosaicAddress::Track(0));
+    h.editor
+        .set_mosaic_progress(&h.session, Some((MosaicAddress::Track(1), progress)));
+    assert!(find_text_position(&h.render().shapes, label).is_none());
+    h.editor
+        .set_mosaic_progress(&h.session, Some((target, progress)));
+    let output = h.render();
+    text_position(&output.shapes, "Loading 50%");
+    text_position(&output.shapes, label);
+    h.session
+        .apply(
+            h.session.stamp(),
+            &[Command::SetPan {
+                track: h.track,
+                value: 0.1,
+            }],
+        )
+        .unwrap();
+    assert!(find_text_position(&h.render().shapes, label).is_none());
+}
+
+#[test]
 fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
     use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
     use ndms_realtime::GraphStamp;

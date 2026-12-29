@@ -99,6 +99,111 @@ fn compare(samples: &[[f32; 2]], native: &[u8]) {
 }
 
 #[test]
+fn saved_mosaic_graph_reports_only_missing_pcm_and_shares_with_a_nested_drum() {
+    use ndms_instruments::{MosaicAddress, MosaicLoader, with_mosaic_program};
+    use std::sync::{Arc, Mutex};
+
+    let folder = tempfile::tempdir().unwrap();
+    let sample = |name: &str, amplitude| {
+        ndms_media::Audio {
+            sample_rate: RATE,
+            frames: vec![[amplitude; 2]; 1024],
+        }
+        .write_wav(&folder.path().join(name))
+        .unwrap();
+    };
+    sample("a.wav", 0.25);
+    sample("b.wav", -0.25);
+    let direct = with_mosaic_program(None, "file a.wav\nzone f=0\n").unwrap();
+    let nested = with_mosaic_program(None, "file a.wav\nfile b.wav\nzone f=0\nzone f=1\n").unwrap();
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 36,
+        instrument: Child {
+            kind: 17,
+            payload: Payload::Bytes(nested),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let doc = project(
+        folder.path(),
+        json!([
+            instrument(17, "direct.bin", json!([note(60, 90, 0, 200)])),
+            instrument(3, "nested.bin", json!([])),
+        ]),
+        &[
+            ("direct.bin", &direct),
+            ("nested.bin", &rack.encode().unwrap()),
+        ],
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let output = events.clone();
+    let loader = MosaicLoader::new(Arc::default(), move |address, progress| {
+        output
+            .lock()
+            .unwrap()
+            .push((address, progress.files_done, progress.files_total));
+    });
+    let mut renderer = Renderer::prepare_with_mosaic_loading(
+        &doc,
+        RATE,
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        Vec::new(),
+        &Default::default(),
+        ndms_engine::StreamingPolicy::Memory,
+        Some(&loader),
+    )
+    .unwrap();
+    let pad = MosaicAddress::Rack {
+        track: 1,
+        drum: Some(0),
+        chain: 0,
+    };
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            (MosaicAddress::Track(0), 0, 1),
+            (MosaicAddress::Track(0), 1, 1),
+            (pad, 1, 2),
+            (pad, 2, 2),
+        ]
+    );
+    let instruments = renderer.observe_instruments().unwrap().unwrap();
+    let racks = renderer.observe_instrument_racks();
+    let drum = racks
+        .iter()
+        .find(|rack| rack.address == ndms_engine::RackAddress::Drum(0))
+        .unwrap();
+    let a = &instruments.mosaic(0).unwrap().zone(0).unwrap().audio;
+    let child = drum.readback.mosaic(0).unwrap();
+    assert!(Arc::ptr_eq(a, &child.zone(0).unwrap().audio));
+    assert_ne!(a.frames[0], child.zone(1).unwrap().audio.frames[0]);
+    fs::remove_file(folder.path().join("a.wav")).unwrap();
+    fs::remove_file(folder.path().join("b.wav")).unwrap();
+    let mut main = [[0.0; 2]; 128];
+    let mut signal = main;
+    HEAP_OPS.set(Some(0));
+    renderer
+        .process_track_tap(&mut main, 0, &mut signal)
+        .unwrap();
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(signal.iter().flatten().any(|v| v.abs() > 1e-4));
+}
+
+#[test]
 fn instrument_and_nested_drum_racks_reach_the_engine_from_native_states() {
     let folder = tempfile::tempdir().unwrap();
     let instrument_bytes = include_bytes!("../../racks/tests/instrument/instrument-v11.bin");

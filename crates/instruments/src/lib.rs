@@ -39,10 +39,11 @@ pub use aurora::{aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
-    MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicGroupLayout, MosaicLayout, MosaicReadback,
-    MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
-    mosaic_bundle_sample_index, mosaic_program_summary, mosaic_program_text, mosaic_zone_layout,
-    read_mosaic_program, read_mosaic_zone_sample, with_mosaic_program,
+    MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout, MosaicLayout,
+    MosaicLoader, MosaicProgress, MosaicReadback, MosaicSourceKey, MosaicWaveformSource,
+    MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample, mosaic_bundle_sample_index,
+    mosaic_program_summary, mosaic_program_text, mosaic_zone_layout, read_mosaic_program,
+    read_mosaic_zone_sample, with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
@@ -355,7 +356,13 @@ impl Instrument {
         sample_rate: impl Into<f64>,
     ) -> Result<Self, InstrumentError> {
         let instrument = track.get("instrument").unwrap_or(&Value::Null);
-        Self::prepare_device(doc, instrument, StateSource::Bundle, sample_rate.into())
+        Self::prepare_device(
+            doc,
+            instrument,
+            StateSource::Bundle,
+            sample_rate.into(),
+            None,
+        )
     }
 
     /// Prepares an instrument from state bytes carried inside a rack state.
@@ -371,6 +378,7 @@ impl Instrument {
             instrument,
             StateSource::Inline(state),
             sample_rate.into(),
+            None,
         )
     }
 
@@ -423,6 +431,7 @@ impl Instrument {
         instrument: &Value,
         state_source: StateSource<'_>,
         sample_rate: f64,
+        loading: Option<(&MosaicLoader, MosaicAddress)>,
     ) -> Result<Self, InstrumentError> {
         validate_processing_rate(sample_rate)?;
         let kind = read_kind(instrument)?;
@@ -450,7 +459,19 @@ impl Instrument {
             }
             StateSource::Inline(state) => state,
         };
-        let device = PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?;
+        let device: Box<dyn VoiceEngine> = if let Some(loading) = loading
+            && registration.kind == mosaic::REGISTRATION.kind
+        {
+            Box::new(mosaic::Mosaic::prepare_loading(
+                doc,
+                instrument,
+                state,
+                sample_rate,
+                Some(loading),
+            )?)
+        } else {
+            PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?
+        };
         Ok(Self::with_device(Some(device)))
     }
 

@@ -2,6 +2,7 @@
 
 mod mosaic {
     pub mod fixtures;
+    mod loading;
     mod sf2_import;
     mod sfz;
 }

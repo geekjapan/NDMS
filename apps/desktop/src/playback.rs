@@ -167,6 +167,7 @@ struct GraphBindings {
 
 struct GraphRequest {
     result: mpsc::Receiver<GraphResult>,
+    mosaic: crate::song::MosaicPreparation,
     target: GraphStamp,
     destination: GraphDestination,
     hosted_attach: Option<ndms_realtime::HostedAttachRequest>,
@@ -1003,7 +1004,7 @@ impl HostedPlan {
             rate,
             frames,
             previous,
-            cancelled,
+            (cancelled, None),
             (Vec::new(), false),
         )
     }
@@ -1018,17 +1019,18 @@ impl HostedPlan {
         rate: u32,
         frames: Option<u32>,
         previous: Vec<HostedWorker>,
-        cancelled: &AtomicBool,
+        (cancelled, mosaic): (&AtomicBool, Option<&ndms_instruments::MosaicLoader>),
         (mut ready, attach): (Vec<hosted_loading::Ready>, bool),
     ) -> Result<PreparedGraph, String> {
         let document = &self.custom.prepare_document(document)?;
         if !self.is_active() {
-            return Renderer::prepare_with_loading_hosted_sources(
+            return Renderer::prepare_with_mosaic_loading(
                 document,
                 rate,
                 Vec::new(),
                 self.custom.programs(),
                 self.policy,
+                mosaic,
             )
             .map(|renderer| PreparedGraph {
                 renderer,
@@ -1137,12 +1139,13 @@ impl HostedPlan {
             });
             inserts.push(insert);
         }
-        Renderer::prepare_with_loading_hosted_sources(
+        Renderer::prepare_with_mosaic_loading(
             document,
             rate,
             inserts,
             self.custom.programs(),
             self.policy,
+            mosaic,
         )
         .map(|renderer| PreparedGraph { renderer, workers })
         .map_err(|error| error.to_string())
@@ -1158,19 +1161,18 @@ impl HostedPlan {
         rate: u32,
         _: Option<u32>,
         _: Vec<HostedWorker>,
-        _: &AtomicBool,
+        mosaic: &ndms_instruments::MosaicLoader,
     ) -> Result<PreparedGraph, String> {
         if self.is_active() {
             return Err("Audio Unit playback is available on macOS.".into());
         }
         let document = self.custom.prepare_document(document)?;
-        Renderer::prepare_with_sources(
+        Renderer::prepare_with_mosaic_loading(
             &document,
             rate,
-            [],
             self.custom.programs(),
             self.policy,
-            &BTreeMap::new(),
+            Some(mosaic),
         )
         .map(|renderer| PreparedGraph {
             renderer,
@@ -1855,6 +1857,15 @@ impl Playback {
             || plan.has_custom()
             || plan.streams_wav()
             || plan.lookahead.is_some()
+            || crate::song::array(&session.document().manifest()["tracks"])
+                .iter()
+                .any(|track| {
+                    let instrument = &track["instrument"];
+                    matches!(instrument["kind"].as_i64(), Some(3 | 4 | 17))
+                        && instrument["state"].as_str().is_some_and(|s| !s.is_empty())
+                        && instrument["bypassed"] != true
+                        && track["frozenState"].is_null()
+                })
         {
             let negotiation = negotiation.map_err(|error| error.to_string())?;
             self.prepare_open(ctx, session, plan, negotiation, route, start_at)?;
@@ -3503,6 +3514,20 @@ impl Playback {
             .active(session, self.snapshot?, tempo.bpm_at(self.beat))
     }
 
+    pub(crate) fn mosaic_progress(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<(
+        ndms_instruments::MosaicAddress,
+        ndms_instruments::MosaicProgress,
+    )> {
+        self.pending
+            .as_ref()
+            .filter(|job| job.target == stamp(session))?
+            .mosaic
+            .active()
+    }
+
     pub(crate) fn device_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
         if self.studio_ready(session) && !self.output.as_ref()?.status().needs_reconnect {
             self.device_meters.clone()
@@ -4028,6 +4053,8 @@ fn prepare_graph_document(
     let (sender, incoming) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
+    let mosaic = crate::song::MosaicPreparation::default();
+    let loader = mosaic.loader(&ctx, &cancel);
     std::thread::Builder::new()
         .name("ndms-prepare-graph".into())
         .spawn(move || {
@@ -4042,7 +4069,7 @@ fn prepare_graph_document(
                 rate,
                 callback_frames,
                 previous,
-                &worker_cancel,
+                (&worker_cancel, Some(&loader)),
                 (plan.ready, plan.attach),
             );
             #[cfg(not(any(
@@ -4051,7 +4078,7 @@ fn prepare_graph_document(
             )))]
             let prepared =
                 plan.plan
-                    .prepare_live(&document, rate, callback_frames, previous, &worker_cancel);
+                    .prepare_live(&document, rate, callback_frames, previous, &loader);
             let result = prepared.and_then(|mut graph| {
                 graph.renderer.silence_master_monitor_inputs(silent_inputs);
                 graph.renderer.set_hardware_monitor_routes(hardware_routes);
@@ -4084,6 +4111,7 @@ fn prepare_graph_document(
         .map_err(|error| error.to_string())?;
     Ok(GraphRequest {
         result: incoming,
+        mosaic,
         target,
         destination,
         hosted_attach: None,

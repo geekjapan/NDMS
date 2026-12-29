@@ -234,6 +234,12 @@ impl Desktop {
         if let Some(workspace) = &mut self.workspace
             && !self.show_welcome
         {
+            let progress = self
+                .playback
+                .mosaic_progress(&workspace.session)
+                .or_else(|| workspace.assets.mosaic.active());
+            self.device_editor
+                .set_mosaic_progress(&workspace.session, progress);
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());

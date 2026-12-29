@@ -79,7 +79,14 @@ impl SoundFont {
         })
     }
 
-    pub fn sample(&mut self, index: u64, pre: u64, post: u64) -> Result<Audio, InstrumentError> {
+    pub fn sample(
+        &mut self,
+        index: u64,
+        pre: u64,
+        post: u64,
+        reserve: impl FnOnce(usize) -> Result<(), InstrumentError>,
+        check: impl Fn() -> Result<(), InstrumentError>,
+    ) -> Result<Audio, InstrumentError> {
         let count = (self.headers.end - self.headers.start) / HEADER_SIZE;
         if index.saturating_add(1) >= count {
             return Err(INVALID);
@@ -113,13 +120,27 @@ impl SoundFont {
                 "Mosaic SoundFont sample exceeds frame limit",
             ));
         }
-        Ok(decode_sample(
-            &mut self.file,
-            self.samples.start + first * 2,
-            self.low_bytes.as_ref().map(|bytes| bytes.start + first),
-            count as usize,
-            rate,
-        )?)
+        reserve(count as usize)?;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(count as usize)
+            .map_err(|_| ndms_media::MediaError::TooLarge)?;
+        while frames.len() < count as usize {
+            check()?;
+            let offset = first + frames.len() as u64;
+            let chunk = decode_sample(
+                &mut self.file,
+                self.samples.start + offset * 2,
+                self.low_bytes.as_ref().map(|bytes| bytes.start + offset),
+                (last - offset).min(65536) as usize,
+                rate,
+            )?;
+            frames.extend(chunk.frames);
+        }
+        Ok(Audio {
+            sample_rate: rate,
+            frames,
+        })
     }
 }
 

@@ -1349,6 +1349,15 @@ fn prepare_source(
         {
             instrument["mosaicSamples"] =
                 doc.manifest()["tracks"][address.track]["instrument"]["mosaicSamples"].clone();
+            if let Some(loader) = &hosts.mosaic {
+                return Ok(Some(Source::Instrument(loader.prepare_chain(
+                    doc,
+                    &instrument,
+                    state,
+                    address,
+                    spec.sample_rate,
+                )?)));
+            }
         }
         return Ok(Some(Source::Instrument(Instrument::prepare_with_state(
             doc,

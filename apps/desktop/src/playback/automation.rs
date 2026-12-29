@@ -541,6 +541,7 @@ mod tests {
                     .unwrap();
                 app.playback.pending = Some(GraphRequest {
                     result,
+                    mosaic: Default::default(),
                     target,
                     destination: GraphDestination::Open {
                         negotiation: Box::new(negotiation),

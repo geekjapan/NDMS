@@ -114,6 +114,7 @@ pub type HostedInstruments = BTreeMap<HostedInstrumentAddress, Box<dyn HostedIns
 #[derive(Default)]
 pub struct RackHosts {
     pub allow_unavailable: bool,
+    pub mosaic: Option<ndms_instruments::MosaicLoader>,
     pub effects: HostedEffects,
     pub instruments: HostedInstruments,
 }

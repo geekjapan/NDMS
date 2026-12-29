@@ -10,6 +10,42 @@ use super::fixtures::{RATE, note_on, open, sample};
 use crate::state;
 
 #[test]
+fn sfz_requires_complete_numbers_and_valid_note_names() {
+    let result = convert_sfz(
+        "main.sfz",
+        "<region> sample=tone.wav key=d+4 lovel=+2.5e1 hivel=n/a tune=12c volume=-3dB pan=NaN",
+        &BTreeMap::new(),
+        |_| None,
+        |name| Some(name.into()),
+    )
+    .unwrap();
+    let zone = ndms_instruments::mosaic_zone_layout(&result.program).unwrap()[0];
+    assert_eq!(zone.keys, [0, 127]);
+    assert_eq!(zone.root, 60);
+    assert_eq!(zone.velocities, [25, 127]);
+    assert_eq!([zone.tune_cents, zone.gain_db, zone.pan], [0.0; 3]);
+}
+
+#[test]
+fn saved_mosaic_reads_numeric_prefixes_and_defaults_without_relaxing_limits() {
+    let text = "mosaic 1\nfile tone.wav\ngroup gain=bad seq=3steps\n\
+        zone f=0 root=unset klo=+62.9x khi=-. vlo=3,5 vhi= seq=2x gain=-.25E+1dB tune=4.5e-1c pan=.5.6\n";
+    let layout = ndms_instruments::MosaicLayout::read(text).unwrap();
+    assert_eq!(layout.groups[0].steps, 3);
+    assert_eq!(layout.groups[0].gain_db, 0.0);
+    let zone = layout.zones[0];
+    assert_eq!(zone.keys, [62, 127]);
+    assert_eq!(zone.velocities, [3, 127]);
+    assert_eq!(zone.root, 60);
+    assert_eq!(zone.step, 2);
+    assert_eq!([zone.gain_db, zone.tune_cents, zone.pan], [-2.5, 0.45, 0.5]);
+    for field in ["gain=100dB", "tune=1e999", "pan=1e80"] {
+        let text = format!("mosaic 1\nfile tone.wav\nzone f=0 {field}\n");
+        assert!(ndms_instruments::MosaicLayout::read(&text).is_err());
+    }
+}
+
+#[test]
 fn sfz_import_maps_inherited_regions_and_reports_articulations() {
     let entry = r#"
 <control> default_path=..\Samples\ set_cc110=0 set_hdcc20=0.5 label_cc110=Brush or sticks

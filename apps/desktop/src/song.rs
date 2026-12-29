@@ -11,6 +11,7 @@ use std::sync::{
 
 use eframe::egui::Context;
 use ndms_engine::{Renderer, StreamingPolicy};
+use ndms_instruments::{MosaicAddress, MosaicLoader, MosaicProgress};
 use ndms_media::{Audio, WavReader};
 use ndms_plugins::PluginId;
 use ndms_project::ProjectDocument;
@@ -514,6 +515,30 @@ fn required_export_rack_hosts(document: &ProjectDocument) -> Option<Vec<ExportRa
     Some(hosts)
 }
 
+// One slot per validation or playback request. Replacing a request detaches the old producer.
+#[derive(Default)]
+pub(crate) struct MosaicPreparation {
+    latest: Arc<std::sync::Mutex<Option<(MosaicAddress, MosaicProgress)>>>,
+}
+
+impl MosaicPreparation {
+    pub(crate) fn loader(&self, ctx: &Context, cancelled: &Arc<AtomicBool>) -> MosaicLoader {
+        let latest = self.latest.clone();
+        let ctx = ctx.clone();
+        MosaicLoader::new(cancelled.clone(), move |address, progress| {
+            *latest.lock().unwrap() = Some((address, progress));
+            ctx.request_repaint();
+        })
+    }
+
+    pub(crate) fn active(&self) -> Option<(MosaicAddress, MosaicProgress)> {
+        self.latest
+            .lock()
+            .unwrap()
+            .filter(|(_, p)| p.files_done < p.files_total)
+    }
+}
+
 pub struct Assets {
     pub(crate) waveform_revision: u64,
     pub waveforms: HashMap<String, Result<Arc<Waveform>, String>>,
@@ -521,6 +546,7 @@ pub struct Assets {
     pub(crate) export_rack_hosts: Option<Vec<ExportRackHost>>,
     incoming: mpsc::Receiver<AssetResult>,
     cancelled: Arc<AtomicBool>,
+    pub(crate) mosaic: MosaicPreparation,
     streaming: bool,
 }
 
@@ -554,6 +580,7 @@ impl Assets {
             export_rack_hosts: None,
             incoming,
             cancelled: Arc::new(AtomicBool::new(false)),
+            mosaic: MosaicPreparation::default(),
             streaming,
         }
     }
@@ -602,6 +629,8 @@ impl Assets {
         self.cancelled.store(true, Ordering::Relaxed);
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled = Arc::clone(&cancelled);
+        self.mosaic = MosaicPreparation::default();
+        let mosaic = self.mosaic.loader(ctx, &cancelled);
         self.validation = None;
         self.export_rack_hosts = None;
         self.incoming = incoming;
@@ -646,22 +675,18 @@ impl Assets {
                     } else {
                         StreamingPolicy::Memory
                     };
-                    #[cfg(any(
-                        unix,
-                        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-                    ))]
-                    let renderer = Renderer::prepare_with_loading_hosted_sources(
+                    let renderer = Renderer::prepare_with_mosaic_loading(
                         &document,
                         EXPORT_RATE,
+                        #[cfg(any(
+                            unix,
+                            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                        ))]
                         Vec::new(),
                         &Default::default(),
                         policy,
+                        Some(&mosaic),
                     );
-                    #[cfg(not(any(
-                        unix,
-                        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-                    )))]
-                    let renderer = Renderer::prepare_with_streaming(&document, EXPORT_RATE, policy);
                     renderer.map_err(|error| error.to_string())
                 })
                 .map(|renderer| renderer.duration_frames());
@@ -685,6 +710,7 @@ impl Assets {
                     self.waveform_revision = self.waveform_revision.wrapping_add(1);
                 }
                 AssetResult::Validation(result, export_rack_hosts) => {
+                    self.mosaic = MosaicPreparation::default();
                     self.validation = Some(result);
                     self.export_rack_hosts = export_rack_hosts;
                 }

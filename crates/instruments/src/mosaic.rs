@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Adapted from Mosaic.cpp and Mosaic.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
+mod loading;
 mod program;
 pub mod sfz;
 mod soundfont;
@@ -25,12 +26,13 @@ pub use self::program::{
     MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
     mosaic_bundle_sample_index,
 };
+pub use loading::{MosaicAddress, MosaicLoader, MosaicProgress};
 
 pub fn read_mosaic_program(
     document: &ProjectDocument,
     text: &str,
 ) -> Result<MosaicReadback, InstrumentError> {
-    Ok(Program::read(document, text, &Value::Null)?.readback)
+    Ok(Program::read(document, text, &Value::Null, None)?.readback)
 }
 
 pub fn mosaic_program_summary(text: &str) -> Result<String, InstrumentError> {
@@ -490,11 +492,21 @@ impl Mosaic {
         state: Option<&[u8]>,
         sample_rate: f64,
     ) -> Result<Self, InstrumentError> {
+        Self::prepare_loading(doc, instrument, state, sample_rate, None)
+    }
+
+    pub(crate) fn prepare_loading(
+        doc: &ProjectDocument,
+        instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: f64,
+        loading: Option<(&MosaicLoader, MosaicAddress)>,
+    ) -> Result<Self, InstrumentError> {
         let mut params = PARAMETERS.map(|parameter| parameter.default);
         let program = if let Some(state) = state {
             let (parameters, text) = read_state(state)?;
             decode_params(parameters, &mut params, true)?;
-            Program::read(doc, text, &instrument["mosaicSamples"])?
+            Program::read(doc, text, &instrument["mosaicSamples"], loading)?
         } else {
             Program::default()
         };

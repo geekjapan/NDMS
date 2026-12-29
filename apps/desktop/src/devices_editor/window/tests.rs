@@ -1403,7 +1403,7 @@ fn mosaic_card_init_resets_program_in_place_and_catalog_init_keeps_it() {
     let (document, direct_ref) = session.document().with_plugin_state(&direct_state).unwrap();
     let mut manifest = document.manifest().clone();
     manifest["tracks"].as_array_mut().unwrap().push(json!({
-        "type": 1,
+        "type": 1, "name": "Direct sample",
         "instrument": {"kind": 17, "state": direct_ref}
     }));
     manifest["tracks"][2]["instrument"]["mosaicSamples"]
