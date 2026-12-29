@@ -477,6 +477,8 @@ impl VoiceEngine for Operator {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         let offsets = self.expression_offsets();
+        let straight = self.operators.each_ref().map(|op| op.env.bends == [0.; 3]);
+        let mixed = straight.contains(&false) && straight.contains(&true);
         let wheel = self.pitch_preview.unwrap_or(self.manual_bend);
         let semitones = (f64::from(wheel) - 0.5) * 2. * f64::from(self.bend_range);
         let manual_bend = (semitones / 12.0).exp2();
@@ -530,6 +532,10 @@ impl VoiceEngine for Operator {
                 let mut phase_mod = [self.feedback * voice.previous_a, 0.0, 0.0, 0.0];
                 let mut carrier = 0.0;
                 for (op, oscillator) in self.operators.iter().enumerate() {
+                    if mixed && straight[op] {
+                        // Nota's shaped path records the stage origin before advancing even straight siblings.
+                        voice.env[op].trace(oscillator.env.sustain);
+                    }
                     voice.env[op].tick_tracked(&oscillator.env);
                     let sample = waveform(oscillator.wave, voice.phase[op] + phase_mod[op])
                         * oscillator.level

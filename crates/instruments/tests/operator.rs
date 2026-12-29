@@ -256,3 +256,29 @@ fn wheel_targets_the_current_graph_and_scope_follows_live_edits() {
     scope.read(&mut readout);
     assert_eq!(readout[40..], [0.5, 1.]);
 }
+
+#[test]
+fn one_curved_operator_starts_tracking_every_envelope_at_the_stage_boundary() {
+    // OperatorSynth ea4778c2 publishes the all-straight path only at block end.
+    for (curve, expected) in [
+        (0.5, [1., 0., 1., 0., 1., 0., 0., 0.]),
+        (
+            0.2,
+            [1., 0.825869, 1., 0.725966, 1., 0.253183, 0., 0.510657],
+        ),
+    ] {
+        let mut synth = prepare(9, &fm_patch(0), 39, RATE).unwrap();
+        for i in (48..60).step_by(3) {
+            synth.set_automated_parameter(i, if i == 48 { curve } else { 0.5 });
+            synth.set_automated_parameter(i + 1, 0.5);
+            synth.set_automated_parameter(i + 2, 0.);
+        }
+        let scope = synth.observe_synth_scope().unwrap();
+        synth.process(&mut [[0.; 2]; 1024], &[note(0, 69, 127)]);
+        let mut values = [0.; 40];
+        assert_eq!(scope.read(&mut values), 40);
+        for (actual, expected) in values[32..].iter().zip(expected) {
+            assert!((actual - expected).abs() < 2e-5, "{values:?}");
+        }
+    }
+}
