@@ -143,9 +143,9 @@ struct Partial {
 }
 
 impl Partial {
-    fn strength(&self, bins: &[f64]) -> f64 {
+    fn strength(&self, bins: &[f64]) -> Option<f64> {
         if self.expected == 0.0 {
-            return peak(&bins[self.bins.clone()]);
+            return Some(peak(&bins[self.bins.clone()]));
         }
         // Neighboring low notes share FFT bins. Penalize peaks whose
         // interpolated frequency lies away from the expected partial.
@@ -156,10 +156,16 @@ impl Partial {
             }
         }
         if bins[best] <= 0.0 {
-            return 0.0;
+            return Some(0.0);
         }
-        let cents = (1200.0 * (interpolated_bin(bins, best) / self.expected).log2()).abs();
-        bins[best] * (1.0 - cents / 50.0).max(0.0)
+        let position = interpolated_bin(bins, best);
+        // A maximum on a search boundary can put the fitted peak below DC.
+        // Its log-frequency is undefined, invalidating the whole candidate.
+        if position < 0.0 {
+            return None;
+        }
+        let cents = (1200.0 * (position / self.expected).log2()).abs();
+        Some(bins[best] * (1.0 - cents / 50.0).max(0.0))
     }
 }
 
@@ -268,11 +274,13 @@ fn extract(bins: &mut [f64], grid: &[Tone], rate: f64, n: usize) -> Frame {
             if taken[tone.pitch] {
                 continue;
             }
-            let strength = tone
+            let Some(strength) = tone
                 .partials
                 .iter()
-                .map(|p| p.weight * p.strength(bins))
-                .sum::<f64>();
+                .try_fold(0.0, |sum, p| Some(sum + p.weight * p.strength(bins)?))
+            else {
+                continue;
+            };
             if strength > score {
                 score = strength;
                 best = Some(tone);

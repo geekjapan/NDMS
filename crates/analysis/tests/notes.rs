@@ -179,6 +179,36 @@ fn harmony_suppresses_overtones_and_splits_a_repeated_attack() {
 }
 
 #[test]
+fn interrupted_low_tones_do_not_add_a_spurious_frame_after_release() {
+    // A gap can leave the maximum at the edge of a partial search band.
+    // Nota ea4778c2 excludes candidates whose fitted peak falls below DC.
+    let audio = Audio {
+        sample_rate: 48_000,
+        frames: (0..74_400)
+            .map(|i| {
+                let t = f64::from(i) / 48_000.0;
+                let x = if t < 0.45 || (t > 0.54 && t < 1.001) || t > 1.25 {
+                    0.21 * (t * TAU * 77.3).sin()
+                } else {
+                    0.0
+                };
+                [x as f32; 2]
+            })
+            .collect(),
+    };
+    let notes = harmony(&audio, 0.25).unwrap();
+    assert_eq!(notes.len(), 3);
+    for (note, (start, end)) in notes
+        .iter()
+        .zip([(0, 25200), (25200, 50688), (59280, 70144)])
+    {
+        assert_eq!(note.midi, 39);
+        assert_eq!(note.start_seconds, f64::from(start) / 48_000.0);
+        assert_eq!(note.end_seconds, f64::from(end) / 48_000.0);
+    }
+}
+
+#[test]
 fn harmony_handles_sparse_audio_invalid_settings_and_cancellation() {
     let mut audio = signal(8000, |_| 0.0);
     assert!(harmony(&audio, 0.25).unwrap().is_empty());
