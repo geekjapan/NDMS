@@ -11,6 +11,7 @@ use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
 mod cv;
+mod racks;
 mod scope;
 mod search;
 mod track;
