@@ -329,6 +329,47 @@ fn consort_overlay_displays_all_points_reports_capacity_and_clears_in_one_undo()
 }
 
 #[test]
+fn the_open_patch_bay_covers_the_card_until_it_is_closed() {
+    // ConsortInstrumentCard.cs:923 and 1034-1040.
+    let mut harness = Harness::new(940.0);
+    let shown = |output: &egui::FullOutput, label: &str| {
+        editor::find_text_position(&output.shapes, label).is_some()
+    };
+    let (card, _) = harness.frame(vec![]);
+    let top = position(&card, "Osc · Mix").y;
+    for close in ["Close", "Escape"] {
+        harness.click(&card, "Expand");
+        let (open, _) = harness.frame(vec![]);
+        for behind in ["Osc · Mix", "Voice / Output", "Sequencer", "Expand"] {
+            assert!(!shown(&open, behind), "{behind}");
+        }
+        let field = position(&open, "○ VCA in");
+        assert!((0.0..940.0).contains(&field.x), "{field:?}");
+        assert!(position(&open, "Patch bay").y <= top + 20.0);
+        if close == "Escape" {
+            harness.frame(vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        } else {
+            harness.click(&open, close);
+        }
+        let (card, _) = harness.frame(vec![]);
+        assert!(shown(&card, "Osc · Mix"), "{close}");
+        assert!(!shown(&card, "○ VCA in"), "{close}");
+    }
+    harness.click(&card, "Expand");
+    let (open, _) = harness.frame(vec![]);
+    harness.click(&open, "Matrix");
+    let (matrix, _) = harness.frame(vec![]);
+    position(&matrix, "Src → dst");
+    assert!(shown(&matrix, "Osc · Mix"));
+}
+
+#[test]
 fn consort_keyboard_and_accesskit_can_wire_jacks_and_keep_automation_addressable() {
     use egui::accesskit::{Action, ActionRequest};
     use ndms_session::{AutomationLaneKey, BuiltinAutomationEdit};
