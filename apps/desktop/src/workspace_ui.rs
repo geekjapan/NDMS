@@ -754,7 +754,7 @@ impl Desktop {
                 ui.horizontal_centered(|ui| {
                     let compact_title = ui.available_width() < 1000.0;
                     mark(ui, 29.0);
-                    ui.label(strong("NDMS", 17.0));
+                    ui.label(strong(crate::settings::loc("NDMS"), 17.0));
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
@@ -4537,7 +4537,7 @@ impl crate::McpSettings {
                         if ui.small_button("core").clicked() {
                             self.toolsets = "core".into();
                         }
-                        if ui.small_button("all").clicked() {
+                        if ui.small_button(crate::settings::loc("all")).clicked() {
                             self.toolsets = "all".into();
                         }
                     });

@@ -858,7 +858,7 @@ impl AutomationEditor {
             return;
         };
         let lanes = &chain.node["automation"];
-        ui.collapsing("Automation", |ui| {
+        ui.collapsing(crate::settings::loc("Automation"), |ui| {
             let selected = self
                 .selection
                 .filter(|(device, _)| *device == card.id)

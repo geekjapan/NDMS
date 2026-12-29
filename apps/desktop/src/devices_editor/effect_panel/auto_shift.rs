@@ -463,7 +463,7 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
     }
     if let Some(track) = panel.owner() {
-        let label = ui.label("MIDI from");
+        let label = ui.label(loc("MIDI from"));
         if let Some(command) = super::super::sidechain::effect(
             ui,
             panel.session,

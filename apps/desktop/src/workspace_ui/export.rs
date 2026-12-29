@@ -227,7 +227,7 @@ impl ExportForm {
                             ui.selectable_value(
                                 &mut options.stem_routing,
                                 StemRouting::Nota,
-                                "Nota 0.64.1",
+                                loc("Nota 0.64.1"),
                             );
                             ui.selectable_value(
                                 &mut options.stem_routing,

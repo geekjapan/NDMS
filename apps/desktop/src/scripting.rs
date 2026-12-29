@@ -2441,7 +2441,9 @@ impl ScriptPanel {
                 };
                 if ui
                     .add_enabled(mcp_scripting_available, theme::quiet_button(source_action))
-                    .on_hover_text("Clients can read this source and the draft that waits for it.")
+                    .on_hover_text(loc(
+                        "Clients can read this source and the draft that waits for it.",
+                    ))
                     .clicked()
                 {
                     intent = Some(Intent::ToggleSourceShare);

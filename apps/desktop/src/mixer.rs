@@ -1042,7 +1042,10 @@ fn sends(
                             ))]
                             crate::midi_monitor::marks::send(ui, &field, track.id, bus);
                             let mut tap = routing["sendPre"][bus].as_bool().unwrap_or(false);
-                            if ui.checkbox(&mut tap, "Pre-fader").changed() {
+                            if ui
+                                .checkbox(&mut tap, crate::settings::loc("Pre-fader"))
+                                .changed()
+                            {
                                 input.commands.push(Command::SetSendPre {
                                     track: track.id,
                                     bus: bus as u8,

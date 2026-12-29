@@ -1,3 +1,4 @@
+open	+ Command…
 open	+ Group
 open	+ Row
 open	+ lane
@@ -5,6 +6,9 @@ open	0 follows the note\'s channel. 1–16 explicitly select a MIDI channel.
 open	A new MIDI input is unavailable. Reconnect it or clear its channels.
 open	A shared MIDI port disconnected or changed. Check the port list.
 open	ADSR
+open	AGPL-3.0-only
+open	API key, if the server needs one
+open	ASIO
 open	ASIO control panel
 open	ASIO input pair
 open	ASIO round trip
@@ -40,6 +44,7 @@ open	Allow reloading profile JSON files chosen in Audio and MIDI devices
 open	Allow removal of learned mappings
 open	Allow removal of unused MIDI output roles
 open	Allow resuming overridden automation
+open	Allow this song’s transport buttons this session
 open	Allow virtual controller tests
 open	Allowed client IPv4 addresses (comma-separated)
 open	Appearance permissions
@@ -62,6 +67,7 @@ open	Articulation map
 open	Articulation name
 open	Assign matching copies before saving to all tracks.
 open	Assign to track
+open	Assistant model
 open	At least three points are needed.
 open	At most 128 assigned controls can be saved.
 open	Audio analysis
@@ -87,7 +93,10 @@ open	Calibrated input frames
 open	Cancel LILT generation
 open	Cancel analysis
 open	Cancel approval
+open	Cancel command
+open	Cancel editing
 open	Cancel learning
+open	Cancel model discovery
 open	Cancel recording
 open	Cancel recording request
 open	Cancel removal
@@ -100,6 +109,7 @@ open	Capture this track after its fader.
 open	Captures Session launches activated by playback and places them in the Arrangement.
 open	Category
 open	Center pan
+open	Change model
 open	Changes between library and editor
 open	Chat history
 open	Chat name
@@ -111,6 +121,7 @@ open	Choose a bundle for review. Nothing will run until you approve the scan.
 open	Choose a continuous controller.
 open	Choose a local or public catalog, or a loopback test server.
 open	Choose a new destination in the next dialog. Export stops playback. The script receives only a receipt or file count.
+open	Choose a target for the model or prepare a manual edit.
 open	Choose another bundle…
 open	Choose candidate samples…
 open	Choose destination… opens a new copy and continues editing there.
@@ -139,10 +150,12 @@ open	Clear selected files
 open	Clear value
 open	Click level
 open	Click or drag across notes.
+open	Clients can read this source and the draft that waits for it.
 open	Clip scope
 open	Close custom device review
 open	Close library
 open	Close pairing
+open	Close the review and keep the draft with your edits.
 open	Closing the old Remote connections…
 open	Closing the panel ends access and temporary try-ons.
 open	Combine with envelope
@@ -155,6 +168,7 @@ open	Confirm to apply the entire run in one undo step.
 open	Connect MIDI input
 open	Connect a MIDI controller or enable a gamepad, and wait for the parameter value.
 open	Connect a controller or enable a gamepad to use MIDI Learn.
+open	Connect a generic controller profile to pin one of its controls.
 open	Connect an output and select an enabled audio input.
 open	Connect an output to see the negotiated stream settings.
 open	Connect audio and select an instrument track to play notes.
@@ -196,6 +210,7 @@ open	Discard the unsaved messages in this chat?
 open	Discard unsaved messages
 open	Disconnect input
 open	Dismiss preview
+open	Do not allow
 open	Dock clip editor
 open	Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.
 open	Drag to adjust, or press Enter to confirm an entered value
@@ -218,6 +233,7 @@ open	Enter a comma-separated list of toolsets.
 open	Enter manually
 open	Enter the remaining delay in frames at the current sample rate. Zero turns off manual correction.
 open	Error shortened to 8 KiB.
+open	Every function has a control.
 open	Every note under the cut
 open	Exclude latest take
 open	Expand controller lanes
@@ -226,9 +242,11 @@ open	Export .notatool…
 open	Export device…
 open	Fetch an index from nota-daw.github.io
 open	File name
+open	Filter models
 open	Finalizing recorded takes…
 open	Find a block
 open	Find scripts
+open	Finish editing before opening this draft.
 open	Finish recording and verify this MIDI input to start setup.
 open	Finish recording before setting up a controller.
 open	Finishing background work…
@@ -239,12 +257,15 @@ open	Folder name
 open	Folder not selected
 open	Follow actions
 open	For MIDI Learn, connect a uniquely named controller and turn sharing off and on.
+open	Forget API key
 open	Forget all remembered Custom DSP approvals
 open	Forget instrument
 open	Forget saved approval
 open	Four stereo stems are ready to save as tracks.
 open	Gain ×
 open	Generators
+open	Get model details
+open	GitHub
 open	Go
 open	Grant an SF2 or SFZ instrument…
 open	Groups keep balance with unity gain at center.
@@ -265,6 +286,7 @@ open	Import map…
 open	Import the selected instrument into a new Mosaic track?
 open	Importing…
 open	In browser
+open	Include earlier messages
 open	Include racks, samples, scripts, band notes and plug-ins
 open	Includes approved project tools invoked through local MCP. Withdraw to end access.
 open	Includes the desktop\'s loaded themes and their color, font, and radius settings.
@@ -273,6 +295,7 @@ open	Input devices
 open	Input monitoring is active.
 open	Inspect tool
 open	Install in the NDMS catalog.
+open	Instructions and manual sections
 open	Instrument name
 open	Invalid MIDI action
 open	Invalid articulation
@@ -282,13 +305,16 @@ open	Keep assignment
 open	Keep candidate audio for reviewed MCP loading
 open	Keep drawn notes in the scale
 open	Keep existing
+open	Keep for later
 open	Keep journal and close review
 open	Keep original assignment
 open	Keep published and close review
 open	Keep script
 open	Keep the entire Ask and Act chat, including tool arguments and results, on this device. Review them for private text before saving.
+open	Keep the key in this system\'s password store. It goes only to this server.
 open	Keep this tool callable until withdrawn, edited, or MCP stops. Stop sharing its source.
 open	Kept on local MCP until withdrawn, edited, or MCP stops
+open	LILT
 open	LILT controls
 open	Label all notes
 open	Latching sends the switch when the technique changes. Momentary holds the switch with each note.
@@ -304,8 +330,11 @@ open	Let approved local scripts read this project\'s shared MIDI input, recent a
 open	Let approved local scripts request changes to this MIDI input
 open	Let approved local scripts request reloading the selected MIDI profiles for all connected controllers
 open	Let approved local scripts request removing one or all learned mappings
+open	Let the model read this chat, as far as it fits. The preview shows what goes along.
 open	Link tracks for arming and Arrangement clip edits.
 open	Linked track
+open	List models
+open	List the functions without a control. Learning one moves on to the next.
 open	Load a Drum Rack pad to add Pattern steps.
 open	Load a Mosaic preset for MCP?
 open	Load a factory kit for the local MCP client?
@@ -343,7 +372,6 @@ open	MIDI ports
 open	MPE & CC
 open	MPE members
 open	Macros
-open	Main
 open	Main output
 open	Main · 440 Hz · −14 dBFS
 open	Map bend to CC
@@ -368,6 +396,7 @@ open	Missing VST3 plug-ins
 open	Model status shared
 open	Models share the pinned names, features, installed status, and required download sizes.
 open	Modulator
+open	Mosaic · SF2 / SFZ
 open	Move a control on the selected MIDI input.
 open	Move a control or press a button on this MIDI input.
 open	Move a control or press a button.
@@ -377,6 +406,7 @@ open	Move playback earlier or later without moving notes in the clip.
 open	Move the saved clip and clear the original slot.
 open	Move to return
 open	Multisample collection · next run only
+open	NDMS
 open	New chat
 open	New folder
 open	New script or tool
@@ -398,6 +428,7 @@ open	No matching packages.
 open	No matching parameters.
 open	No matching project scripts.
 open	No matching results
+open	No model matches this filter.
 open	No new matching packages in this catalog.
 open	No notes were detected.
 open	No port
@@ -406,11 +437,14 @@ open	No scripts or patches in the library.
 open	No take to save
 open	No top-level sidechain-capable effects on this track.
 open	No visible rows. Add a row or turn off Scale.
+open	Nota 0.64.1
 open	Note properties
 open	Note starts · Q snaps fully
 open	Note velocity steps per wheel notch
 open	Now
 open	Octave −
+open	Offer tools
+open	On another computer
 open	One channel per note (2–16)
 open	Only checked ports share a name and ID with MCP. Reconnects require sharing again.
 open	Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access.
@@ -424,6 +458,8 @@ open	Open or create a project first.
 open	Open or create a project to connect an output.
 open	Open saved project…
 open	Open script library
+open	OpenGL
+open	OpenGL (WGL)
 open	Opening the system file dialog…
 open	Opening this version discards unsaved edits in the current project.
 open	Optional access for this connection
@@ -507,6 +543,7 @@ open	Rename chat
 open	Rendering theme preview…
 open	Repeat a tool result with the same seed
 open	Replace existing file?
+open	Request model names and available details from this server. No chat or project data is sent.
 open	Reset all envelopes
 open	Reset colour
 open	Reset volume to 0 dB
@@ -561,8 +598,10 @@ open	Run with reviewed sources
 open	Run with selected plug-in state
 open	Run with version review
 open	Running approved audio analysis
+open	SHA-256
 open	Sample
 open	Sample assignment · next run only
+open	Save API key
 open	Save Session settings
 open	Save a version of the open project.
 open	Save and close the editor
@@ -621,6 +660,7 @@ open	Send MIDI controller 119 to the selected port
 open	Send test CC
 open	Separate Cue playback is unavailable on the current output.
 open	Separating stems
+open	Server address
 open	Session transitions were lost. This take contains the recorded inputs.
 open	Set Scale
 open	Set the ASIO buffer size in the driver control panel.
@@ -651,16 +691,17 @@ open	Share this output with approved local scripts
 open	Share version labels and notes for this run. Review one annotation, save or switch. Copies always require a new project destination.
 open	Shares the catalog listing and verified reference text from the Nota skill registry.
 open	Short name
+open	Shorten your request to send this message.
 open	Show 72 px mixer strips
 open	Show as script
 open	Show automation
+open	Show built-in tools and choose which published tools to include. Review each call before it runs.
 open	Show or hide the clip editor side panel
 open	Show or hide the controller lanes
 open	Show recording in piano roll
 open	Show scale pitches or drum pads and keep every pitch used in the clip
 open	Show stop button
 open	Showing part of this folder. Enter an exact path to find other items.
-open	Sidechain
 open	Skip group
 open	Skip step
 open	Skipped for this take
@@ -668,13 +709,16 @@ open	Song controller assignments
 open	Song mappings take priority over local mappings to the same fixed control.
 open	Source audio is missing or unreadable.
 open	Source audio required for warp.
+open	Source is unchanged.
 open	Split at the marked waveform position or playhead
 open	Start a new chat to send another request.
 open	Start event watch
 open	Start playback, then record before launching slots.
 open	Start the local MCP server with the scripting toolset.
 open	Stop Remote
+open	Stop allowing this server
 open	Stop event watch
+open	Stop here
 open	Stop local server
 open	Stop script preview
 open	Stop tool
@@ -703,9 +747,11 @@ open	The project changed. Reload the map before saving.
 open	The report includes the file names shown below and the estimated notes.
 open	The sample will play through the active audio output.
 open	The saved MIDI inputs changed or cannot be edited safely. Reopen the input settings.
+open	The saved model connection could not be read. Changes last until NDMS closes.
 open	The script runs again on its original snapshot with each confirmed result. It may ask for another operation. Stopping leaves completed requests in place.
 open	The script used earlier results. Cancelling stops here and keeps completed operations.
 open	The selected address changed or is unavailable. Check it and confirm again.
+open	The server may still be loading the model. This can take a few minutes.
 open	The voice will play through the active audio output.
 open	Theme preview
 open	This MIDI address is already assigned to another function.
@@ -716,6 +762,7 @@ open	This block is unavailable in the tool patch compiler.
 open	This build or platform does not support the pinned ONNX Runtime.
 open	This can change an edit made outside this script.
 open	This clip has retained timing or a take reference.
+open	This model cannot use tools. Choose another model to work with the project.
 open	This project has no VST3 plug-ins.
 open	This project has no embedded scripts.
 open	This project uses VST3 plug-ins that need review. Saved states are kept.
@@ -723,6 +770,7 @@ open	This project was saved before stereo pan was available.
 open	This run can read the reviewed script and selected approved Custom audio effect. Draft text stays private.
 open	This script declares no tool.
 open	This selects the sample as the Chamber impulse response.
+open	This will discard your unsaved changes from the editing session.
 open	To substitute samples for this load, choose a folder with matching WAV files.
 open	Tool declaration
 open	Tool definitions shared with this request
@@ -742,6 +790,7 @@ open	Use control
 open	Use headphones to avoid feedback. Even when stopped, monitored tracks play enabled inputs and armed tracks show input levels.
 open	Use installed search model
 open	Use the copied reference as the MCP path. Each import needs your confirmation.
+open	Use this model. Nothing is sent until you send a request.
 open	VST3 bundles contain executable code. Use a trusted catalog. Installation stores them in NDMS only. Scanning or loading requires a separate approval.
 open	VST3 scanning is unavailable on this platform.
 open	Verified
@@ -751,6 +800,8 @@ open	WAV, FLAC or MP3, from 0.1 seconds to 10 minutes.
 open	Wait until an absolute control reaches the current value.
 open	Waiting for MIDI input.
 open	Waiting for input permission. Uncheck to cancel.
+open	Waiting for model discovery to finish.
+open	Waiting for the cancelled model request to end.
 open	Waiting for the local host…
 open	Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep changes stay in the project without an Undo step.
 open	Wave
@@ -771,7 +822,6 @@ raw	 beats
 raw	 beats per take
 raw	 · Stopped
 raw	 · off
-raw	+ Command…
 raw	0 dB/oct
 raw	0 to −{scale:.0} dB · Mean {}
 raw	1 to 64. Leave blank for 8.
@@ -791,13 +841,10 @@ raw	8 kHz · Your tail
 raw	A MIDI Effect Rack needs at least one chain.
 raw	A Script box runs alone. Select it to edit its code.
 raw	A new “{}” folder will be created.
-raw	AGPL-3.0-only
 raw	AI models
 raw	API key in the system\'s password store
 raw	API key {} · In the system\'s password store
 raw	API key {} · Until NDMS closes
-raw	API key, if the server needs one
-raw	ASIO
 raw	ASIO declined the sample rate. Using {}.
 raw	AUX source
 raw	Above / below threshold ratios
@@ -864,7 +911,6 @@ raw	Allow these exact Custom DSP and sample contents when adding a saved device 
 raw	Allow this plug-in to access your X11 display for this editor session.
 raw	Allow this plug-in to process audio
 raw	Allow this run to stage generated Mosaic presets
-raw	Allow this song’s transport buttons this session
 raw	Allow {}?
 raw	Also enabled in MCP
 raw	Alt+Enter Replace · Shift+Enter Keep open
@@ -910,7 +956,6 @@ raw	Ask
 raw	Asset: {asset}
 raw	Asset: {}
 raw	Assistant
-raw	Assistant model
 raw	Asymmetry {:.0}%
 raw	Audible inputs {} · Meter only {}
 raw	Audio
@@ -973,11 +1018,8 @@ raw	Call nota.create_multisample with folder \'published-samples\'.
 raw	Can delete project content. Destructive edits require confirmation.
 raw	Cancel
 raw	Cancel Learn
-raw	Cancel command
 raw	Cancel download
-raw	Cancel editing
 raw	Cancel launch
-raw	Cancel model discovery
 raw	Cancel rename
 raw	Cancel wiring
 raw	Capture {} · slice {:.0} ms
@@ -990,7 +1032,6 @@ raw	Chain
 raw	Chain settings
 raw	Chance A
 raw	Chance B
-raw	Change model
 raw	Change send destination from {}
 raw	Changes the project
 raw	Channel
@@ -1004,7 +1045,6 @@ raw	Choose a destination input.
 raw	Choose a folder with model_quantized.onnx, tokenizer.json and {}. Runs offline.
 raw	Choose a local folder
 raw	Choose a preset to replace this sound.
-raw	Choose a target for the model or prepare a manual edit.
 raw	Choose a target track, or offer tools to create one.
 raw	Choose an empty instrument track first.
 raw	Choose controller profile files
@@ -1041,13 +1081,11 @@ raw	Click to add a note. Drag either edge to resize.
 raw	Click to add or drag onto the card
 raw	Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.
 raw	Click to clear peak hold
-raw	Clients can read this source and the draft that waits for it.
 raw	Clients reconnect without a code until you revoke access or they stay away for {} days.
 raw	Clip edit
 raw	Close
 raw	Close XL
 raw	Close the native editor for {plugin} without saving?
-raw	Close the review and keep the draft with your edits.
 raw	Close without saving
 raw	Closing editor…
 raw	Collapse folder
@@ -1064,7 +1102,6 @@ raw	Confirm each request separately, up to {} per run. Closing Scripts ends acce
 raw	Confirm install or update
 raw	Confirm removal
 raw	Confirm {}
-raw	Connect a generic controller profile to pin one of its controls.
 raw	Connect an output to an input. Pick up a connected input to move its wire.
 raw	Connect the output and stop playback and recording to enable it.
 raw	Connect {origin}.{port} to an input
@@ -1152,13 +1189,11 @@ raw	Discard selection
 raw	Discard update
 raw	Discard {by} draft
 raw	Discard {label} draft
-raw	Disconnect
 raw	Disconnect sidechain
 raw	Disconnect {}
 raw	Disconnected
 raw	Disk WAV · {} clips · {} KiB cache · {} underruns · {} read errors
 raw	Dismiss editor and discard its unsaved settings
-raw	Do not allow
 raw	Documentation
 raw	Done editing card
 raw	Double-click to add a note. Drag either edge to resize.
@@ -1246,7 +1281,6 @@ raw	Enter the artifact.json SHA-256 from an independent trusted source. The veri
 raw	Envelope
 raw	Envelope · Transients · Tilt · {per_bar}/bar
 raw	Erase step
-raw	Every function has a control.
 raw	Every {interval} → {} repeat{}
 raw	Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk.
 raw	Expand folder
@@ -1278,7 +1312,6 @@ raw	Files stay on disk.
 raw	Filter 1
 raw	Filter 2
 raw	Filter cuts the images
-raw	Filter models
 raw	Filter off
 raw	Filter targets
 raw	Find a box to add
@@ -1286,7 +1319,6 @@ raw	Find controls or parameters
 raw	Find patch nodes
 raw	Find similar samples
 raw	Finding sounds similar to {}…
-raw	Finish editing before opening this draft.
 raw	Finish reviewing the current preview first.
 raw	Finishing sandbox verification…
 raw	First
@@ -1309,7 +1341,6 @@ raw	Follow after (beats)
 raw	Follow paused
 raw	Follow selector
 raw	For a local installation, include {}, license.txt and third-party-notices.txt with the first model.
-raw	Forget API key
 raw	Format
 raw	Format priority
 raw	Formats  WAV, AIFF, FLAC, MP3
@@ -1334,8 +1365,6 @@ raw	Gate preview
 raw	Gate shut
 raw	Gate · input / output
 raw	Generated notes · Bar {}
-raw	Get model details
-raw	GitHub
 raw	GitHub · @{}
 raw	Glide
 raw	Global shape
@@ -1391,7 +1420,6 @@ raw	In {} · Out {}
 raw	In {} · Out {} · TP {}
 raw	Inactive until approved
 raw	Include a picture of this plug-in window with its settings in the project and its history.
-raw	Include earlier messages
 raw	Include members
 raw	Incomplete chord discarded
 raw	Init
@@ -1414,7 +1442,6 @@ raw	Installed · Verified
 raw	Installed · {status}
 raw	Installed: {} · {}
 raw	Installs the instrument in the empty destination slot.
-raw	Instructions and manual sections
 raw	Instrument
 raw	Instrument automation moves with the instrument.
 raw	Instrument is silent until it loads.
@@ -1431,9 +1458,7 @@ raw	Its clips, Session slots, and unselected effects are removed.
 raw	Jump to scene
 raw	Keep all cuts when the playable range changes.
 raw	Keep candidate audio for reviewed MCP loading before comparing samples.
-raw	Keep for later
 raw	Keep model
-raw	Keep the key in this system\'s password store. It goes only to this server.
 raw	Keep the zone map. Choose one SF2 or select several to match by name.
 raw	Keep zones and save the SF2 path and WAV copies in this project.
 raw	Key
@@ -1457,7 +1482,6 @@ raw	LFO 1
 raw	LFO 2
 raw	LFO off
 raw	LFO · Delay
-raw	LILT
 raw	LP
 raw	LP · BP · HP · Notch
 raw	LRA {} · PLR {plr}
@@ -1483,7 +1507,6 @@ raw	Learn {label}
 raw	Left
 raw	Legacy file ·
 raw	Length  ·  {length} beats
-raw	Let the model read this chat, as far as it fits. The preview shows what goes along.
 raw	Level
 raw	Level match {:+.1} dB
 raw	Level {level:.1} dB
@@ -1496,8 +1519,6 @@ raw	Line step
 raw	Linked settings may be removed. You can undo this edit.
 raw	Linked track {name}
 raw	Linked · {}
-raw	List models
-raw	List the functions without a control. Learning one moves on to the next.
 raw	Listen for a key and scale
 raw	Listen while recording, or allow live input monitoring to listen at any time.
 raw	Listener changes kept without an Undo step.
@@ -1600,7 +1621,6 @@ raw	Mixed values · showing the first zone
 raw	Mixer · {}
 raw	Mod wheel
 raw	Mode · {}
-raw	Model name
 raw	Modular nodes
 raw	Modular · NDMS
 raw	Momentary
@@ -1617,7 +1637,6 @@ raw	Mono off · {cutoff:.0} Hz
 raw	More tag filters
 raw	Morph {:.0}%
 raw	Mosaic Packs · {}
-raw	Mosaic · SF2 / SFZ
 raw	Mosaic · {}
 raw	Most recent sounding voices · {}
 raw	Motion
@@ -1643,7 +1662,6 @@ raw	Multiply
 raw	Multisample proposal · {count} files
 raw	Mute notes
 raw	Mute {}
-raw	NDMS
 raw	NDMS Clip Editor
 raw	NDMS v{VERSION}
 raw	NDMS v{}
@@ -1691,7 +1709,6 @@ raw	No matches
 raw	No matching boxes.
 raw	No matching patch nodes.
 raw	No matching presets
-raw	No model matches this filter.
 raw	No output assigned
 raw	No pads in this bank.
 raw	No presets for this plug-in yet.
@@ -1710,7 +1727,6 @@ raw	Noise
 raw	Noise gate
 raw	None
 raw	Not available for this computer ({count})
-raw	Nota 0.64.1
 raw	Nota mutes groups and members in separate passes. Both can be silent.
 raw	Nota はグループとメンバーを交互にミュートするため、両方とも無音になることがあります。
 raw	Note map
@@ -1721,16 +1737,13 @@ raw	Nyquist {nyquist:.0} Hz · filter above
 raw	OVERSAMPLE
 raw	Octave +
 raw	Off
-raw	Offer tools
 raw	Offer {}
 raw	Offset pan
 raw	Offset {:.0}/16 · Gate {:.0}/16
 raw	Offset · 3 × 120°
 raw	Old fade (ms)
-raw	On another computer
 raw	On stop: Keep
 raw	On stop: Restore
-raw	On this computer
 raw	One opening {:.1} ms
 raw	Open
 raw	Open Library Trash…
@@ -1741,8 +1754,6 @@ raw	Open the plug-in\'s own editor.
 raw	Open the release page to update this copy of NDMS.
 raw	Open version {version_id} in a new project copy?
 raw	Open version {version_id}. Undo history will start fresh.
-raw	OpenGL
-raw	OpenGL (WGL)
 raw	Opening isolated editor…
 raw	Option-click a stage to type · Tab to move · Double-click a handle to reset
 raw	Original assignment: {}
@@ -1841,7 +1852,6 @@ raw	Post
 raw	Post filter {filter:.0} Hz
 raw	Pre
 raw	Pre {} · RT60 {}
-raw	Pre-fader
 raw	Preamp harmonic and folding estimate · 2.5 kHz alias probe
 raw	Predelay
 raw	Preparing Rhythm preview…
@@ -2007,7 +2017,6 @@ raw	Request closing an approved plug-in editor
 raw	Request local audio to MIDI conversion
 raw	Request local skill or sample pack installation
 raw	Request local stem separation
-raw	Request model names and available details from this server. No chat or project data is sent.
 raw	Request opening an approved plug-in editor
 raw	Request removal of managed skills or sample packs
 raw	Request the LM Studio model list from this server.
@@ -2096,7 +2105,6 @@ raw	Sample · Embedded sample
 raw	Sample · {caption}
 raw	Sampler preview queue is busy
 raw	Samples · {}
-raw	Save API key
 raw	Save copy
 raw	Save fixed mixer, Cue, transport and built-in or Custom device controls with the song. Use a MIDI CC or note or a gamepad control, or grant a phone Control access in Remote.
 raw	Save label
@@ -2151,7 +2159,6 @@ raw	Sends for {}
 raw	Separate stems
 raw	Sequencer
 raw	Series
-raw	Server address
 raw	Server running
 raw	Server stopped
 raw	Set
@@ -2172,10 +2179,8 @@ raw	Share version IDs and dates with this local script
 raw	Shift + wheel
 raw	Shift {} ({interval})
 raw	Short-term · 3 s
-raw	Shorten your request to send this message.
 raw	Show XL editor above
 raw	Show alternate formats
-raw	Show built-in tools and choose which published tools to include. Review each call before it runs.
 raw	Show in {}
 raw	Show or hide · {label}
 raw	Show problem in {id}
@@ -2204,7 +2209,6 @@ raw	Slice {:.0} ms · {:+.1} st
 raw	Slow
 raw	Small Synth editor
 raw	Small Twin editor
-raw	Snap
 raw	Solo {}
 raw	Some saved channels are unavailable. Main · {main}    Cue · {cue}
 raw	Someone who can observe or interfere with this network can read pairing codes, session tokens, project data and control messages. Start only on a network you trust. Control approval permits transport and editing actions.
@@ -2213,7 +2217,6 @@ raw	Sound
 raw	Sounding voices
 raw	Source BPM is unknown. Set a starting tempo to edit.
 raw	Source digest: {}
-raw	Source is unchanged.
 raw	Source: {}
 raw	Speed
 raw	Split key
@@ -2237,9 +2240,7 @@ raw	Steps and velocity
 raw	Stereo width {:.0}%
 raw	Stiffness sets the contact time; noise and color set the strike\'s grain
 raw	Stop Session playback on the affected tracks without launching the recorded slots or their landing scenes.
-raw	Stop allowing this server
 raw	Stop capture
-raw	Stop here
 raw	Stop playback and recording to rebind a role.
 raw	Stop {}
 raw	Stopped
@@ -2282,8 +2283,6 @@ raw	The library folder is scripting/devices/library under the NDMS data folder.
 raw	The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
-raw	The saved model connection could not be read. Changes last until NDMS closes.
-raw	The server may still be loading the model. This can take a few minutes.
 raw	This address uses HTTP without encryption. Others on the network can read your messages and the API key.
 raw	This also removes the shared ONNX Runtime.
 raw	This approval applies only to the open project.
@@ -2291,11 +2290,9 @@ raw	This box is already on the board.
 raw	This build or platform does not support the pinned ONNX Runtime.
 raw	This computer’s private IPv4 address
 raw	This device cannot be activated from the rack inspector.
-raw	This model cannot use tools. Choose another model to work with the project.
 raw	This plug-in does not match the selected device type.
 raw	This preset needs a matching approved plug-in in the browser.
 raw	This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack.
-raw	This will discard your unsaved changes from the editing session.
 raw	Tie
 raw	Tilt
 raw	To clip
@@ -2354,7 +2351,6 @@ raw	Use notes from the selected sidechain track
 raw	Use the folder name
 raw	Use the saved version
 raw	Use this collection for the next script run
-raw	Use this model. Nothing is sent until you send a request.
 raw	Use {} and create it if needed.
 raw	Use {} as instrument
 raw	Used by {}
@@ -2387,12 +2383,10 @@ raw	Volumes
 raw	WAV, FLAC or MP3, up to {MAX_SECONDS} seconds.
 raw	WAVE
 raw	Waiting for Strata
-raw	Waiting for model discovery to finish.
 raw	Waiting for playback
 raw	Waiting for punch in
 raw	Waiting for sidechain
 raw	Waiting for the audio graph to respond…
-raw	Waiting for the cancelled model request to end.
 raw	Waiting for the plug-in to receive the MIDI changes.
 raw	Waiting for the recorder…
 raw	Waiting for the selected binary…
@@ -2430,7 +2424,6 @@ raw	Zero
 raw	Zero every modulation route
 raw	Zone
 raw	aarch64
-raw	all
 raw	all matching Custom DSP in the open project.
 raw	bar
 raw	bars

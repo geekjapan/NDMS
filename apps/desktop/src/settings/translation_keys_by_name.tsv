@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Keys of Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors, whose name spells
-# an NDMS label, or that Nota gives to the same action. The first key of a label wins.
+# an NDMS label, or that Nota gives to the same action or place. The first key of a label wins.
 common.1_bar	1 Bar
 common.audio	Audio
 common.clear_all	Clear all
@@ -61,6 +61,7 @@ arrangement.meter.add	Add
 arrangement.meter.bar	Bar
 arrangement.meter.denominator	Denominator
 arrangement.meter.numerator	Numerator
+arrangement.midi_from	MIDI from
 arrangement.overview.overview	Overview
 arrangement.processing	Processing…
 arrangement.remove_from_group	Remove from group
@@ -163,6 +164,7 @@ clip_tools.repeat	Repeat
 clip_tools.split	Split
 clip_tools.step	Step
 clip_tools.velocity	Velocity
+command_palette.all	all
 command_palette.filter	Filter
 command_palette.replace	Replace
 commands.activate_deactivate_clip	Activate or deactivate clips
@@ -266,6 +268,7 @@ controllers.mode.device	Device
 controllers.mode.volume	Volume
 controllers.pages.add	Add
 controllers.pages.empty	Empty
+controllers.pages.page_name	Page name
 controllers.pages.remove	Remove
 controllers.pages.reset	Reset
 controllers.setup.back	Back
@@ -282,7 +285,9 @@ controllers.setup.stop	Stop
 controllers.setup.stop_all	Stop All
 controllers.setup.tap	Tap
 controllers.setup.undo	Undo
+controllers.show_device	Show device
 device_chain.clipboard.device	Device
+device_chain.clipboard.edit_controller_pages	Edit controller pages…
 device_chain.clipboard.ungroup_rack	Ungroup rack
 device_chain.move.move_to_track	Move to track
 device_chain.move.replace	Replace
@@ -381,6 +386,7 @@ main.commands.open_the_session_view_first	Open the Session view first.
 main.commands.snap_off	Snap off
 main.connect_phone	Connect phone…
 main.detail.audio	Audio
+main.detail.midi_from	MIDI from
 main.detail_window.select_a_clip_in_the	Select a clip in the arrangement.
 main.done	Done
 main.downloads.dismiss	Dismiss
@@ -492,6 +498,13 @@ modular.audio_in	Audio in
 modular.delete	Delete
 modular.env	Env
 modular.global	Global
+modular.global_dry	Dry
+modular.global_main_port	Main
+modular.global_midi_key	MIDI key
+modular.global_missing_source	Missing source
+modular.global_pass_through	Thru
+modular.global_send_port	Send
+modular.global_sidechain	Sidechain
 modular.invert	Invert
 modular.mode	Mode
 modular.parameter	Parameter
@@ -531,12 +544,15 @@ piano_roll.split_at_playhead	Split at playhead
 piano_roll.split_note	Split note
 preferences.accent	Accent
 preferences.add_folder	Add folder…
+preferences.all	all
 preferences.alt_click_a_queued_launch	Alt+click a queued launch
 preferences.alt_while_dragging	Alt while dragging
 preferences.any_button	Any button
 preferences.apply_and_keep_the_palette	Apply and keep the palette open
 preferences.assistant.filter	Filter
 preferences.assistant.key	Key
+preferences.assistant.model_name	Model name
+preferences.assistant.on_this_computer	On this computer
 preferences.assistant.refresh	Refresh
 preferences.assistant.source	Source
 preferences.audio_clip_editor	Audio clip editor
@@ -679,6 +695,7 @@ scripts.yes	Yes
 session.captured	Captured
 session.grid.add_stop_button	Add stop button
 session.grid.add_track	Add track
+session.grid.all	all
 session.grid.bypass_follow_actions	Bypass follow actions
 session.grid.cancel_launch	Cancel launch
 session.grid.capture_playing_clips_below	Capture playing clips below
@@ -722,6 +739,7 @@ session.toolbar.hide_mixer	Hide mixer
 session.toolbar.more_session_controls	More Session controls
 session.toolbar.show_mixer	Show mixer
 session.toolbar.stop_all	Stop All
+snap_chip.dotted	Dotted
 snap_chip.snap_to_grid	Snap to grid
 snap_chip.triplets	Triplets
 soundfont.search_presets	Search presets
@@ -834,6 +852,7 @@ device.rack.drum.off	Off
 device.rack.drum.open_chain	Open chain
 device.rack.drum.pad	Pad
 device.rack.drum.remove_pad	Remove pad
+device.rack.macros.all	all
 device.rack.remove_device	Remove device
 device.random.preview	Preview
 device.reverb.mod	Mod
@@ -881,6 +900,7 @@ patch.card.show_value	Show value
 patch.card.size	Size
 patch.card.tap	Tap
 patch.card.text	Text
+patch.chip.all	all
 patch.device.audio	Audio
 patch.device.back	Back
 patch.device.start	Start

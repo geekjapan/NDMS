@@ -139,7 +139,7 @@ impl Lilt {
         let models_ready = unavailable.is_none();
         let working = self.pending.is_some();
         let mut action = None;
-        ui.menu_button("LILT", |ui| {
+        ui.menu_button(loc("LILT"), |ui| {
             if let Some(reason) = unavailable {
                 ui.label(reason);
             }

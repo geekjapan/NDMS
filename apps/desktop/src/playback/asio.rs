@@ -320,7 +320,7 @@ impl Devices {
         capture_active: bool,
         requested_rate: Option<u32>,
     ) -> Option<Action> {
-        ui.label(strong("ASIO", 16.0));
+        ui.label(strong(crate::settings::loc("ASIO"), 16.0));
         let drivers = self
             .inventory
             .as_ref()

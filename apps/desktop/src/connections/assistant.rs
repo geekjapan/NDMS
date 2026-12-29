@@ -348,9 +348,9 @@ impl AssistantPanel {
             ui.label(loc("Open a project to preview an edit."));
             return None;
         };
-        ui.label(theme::secondary(
+        ui.label(theme::secondary(crate::settings::loc(
             "Choose a target for the model or prepare a manual edit.",
-        ));
+        )));
         if let Some(proposal) = &self.proposal {
             theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
                 ui.set_width(ui.available_width());

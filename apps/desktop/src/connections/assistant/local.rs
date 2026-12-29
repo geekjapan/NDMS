@@ -2,6 +2,7 @@
 // Connection flow, waiting and fallback adapted from Nota ModelConnection and ModelResponder,
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -275,7 +276,7 @@ impl LocalPanel {
             self.resume(target);
             ui.ctx().request_repaint();
         }
-        egui::CollapsingHeader::new("Assistant model")
+        egui::CollapsingHeader::new(loc("Assistant model"))
             .default_open(false)
             .show(ui, |ui| {
                 if !self.enabled {
@@ -356,9 +357,9 @@ impl LocalPanel {
             })
             .inner;
         if partial.is_empty() && waited >= 10 {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "The server may still be loading the model. This can take a few minutes.",
-            ));
+            )));
         }
         if stop {
             self.stop();
@@ -403,7 +404,7 @@ impl LocalPanel {
         {
             self.resume(target);
             ui.ctx().request_repaint();
-        } else if ui.add(theme::quiet_button("Stop here")).clicked() {
+        } else if ui.add(theme::quiet_button(loc("Stop here"))).clicked() {
             self.continuation = None;
             self.status = Some("Stopped. The result stays in this chat.");
         }
@@ -440,8 +441,8 @@ impl LocalPanel {
         let info = self.info();
         let offer = self.offer(ui, mode, target, &access, &request, info.tools);
         if access.previous.is_some() && (mode == Mode::Ask || offer.is_some()) {
-            ui.checkbox(&mut self.include_earlier, "Include earlier messages")
-                .on_hover_text("Let the model read this chat, as far as it fits. The preview shows what goes along.");
+            ui.checkbox(&mut self.include_earlier, loc("Include earlier messages"))
+                .on_hover_text(loc("Let the model read this chat, as far as it fits. The preview shows what goes along."));
         }
         let Some(model) = self.model.clone() else {
             return;
@@ -469,9 +470,9 @@ impl LocalPanel {
                 true
             }
             None if !request.is_empty() && (mode == Mode::Ask || target.is_some()) => {
-                ui.label(theme::secondary(
+                ui.label(theme::secondary(loc(
                     "Shorten your request to send this message.",
-                ));
+                )));
                 false
             }
             None => false,
@@ -485,9 +486,9 @@ impl LocalPanel {
         }
         let busy = model.is_busy();
         if busy {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Waiting for the cancelled model request to end.",
-            ));
+            )));
         }
         if ui
             .add_enabled(!busy && ready, theme::primary_button("Send request"))
@@ -522,12 +523,12 @@ impl LocalPanel {
         })?;
         if support == ToolSupport::No {
             self.offer_tools = false;
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "This model cannot use tools. Choose another model to work with the project.",
-            ));
+            )));
         } else {
-            ui.checkbox(&mut self.offer_tools, "Offer tools")
-                .on_hover_text("Show built-in tools and choose which published tools to include. Review each call before it runs.");
+            ui.checkbox(&mut self.offer_tools, loc("Offer tools"))
+                .on_hover_text(loc("Show built-in tools and choose which published tools to include. Review each call before it runs."));
         }
         if !self.offer_tools {
             self.sharing = Sharing::default();
@@ -797,7 +798,7 @@ fn preview(ui: &mut Ui, outgoing: &Outgoing, offer: Option<&Offer>) {
                 if let Some(request) = messages.last() {
                     ui.monospace(text(request));
                 }
-                ui.label(theme::secondary("Instructions and manual sections"));
+                ui.label(theme::secondary(loc("Instructions and manual sections")));
                 if let Some(instructions) = messages.first() {
                     ui.monospace(text(instructions));
                 }

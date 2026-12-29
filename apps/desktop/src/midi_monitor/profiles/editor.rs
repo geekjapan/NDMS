@@ -688,7 +688,7 @@ impl Editor {
                 }
                 self.capture = Some(Capture::new(ndms_io::midi_host_time()));
                 self.picker = None;
-            } else if ui.button("Cancel command").clicked()
+            } else if ui.button(loc("Cancel command")).clicked()
                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
                 self.picker = None;
@@ -701,7 +701,7 @@ impl Editor {
                     self.controls().count() < MAX_CONTROLS
                         && !self.learning()
                         && self.conflict.is_none(),
-                    egui::Button::new("+ Command…"),
+                    egui::Button::new(loc("+ Command…")),
                 )
                 .clicked()
             {
@@ -711,9 +711,9 @@ impl Editor {
             }
             if ui
                 .checkbox(&mut self.unassigned_only, "Unassigned only")
-                .on_hover_text(
+                .on_hover_text(loc(
                     "List the functions without a control. Learning one moves on to the next.",
-                )
+                ))
                 .changed()
             {
                 self.capture = None;
@@ -763,7 +763,7 @@ impl Editor {
                     }
                 }
                 if empty {
-                    ui.label("Every function has a control.");
+                    ui.label(loc("Every function has a control."));
                 }
             });
         ui.horizontal_wrapped(|ui| {
@@ -885,7 +885,7 @@ impl Editor {
                         Err(error) => self.error = Some(error),
                     }
                 }
-                if ui.button("Cancel editing").clicked() {
+                if ui.button(loc("Cancel editing")).clicked() {
                     return Some(false);
                 }
                 let restore = if self.key.location.starts_with("shipped:") {

@@ -684,12 +684,12 @@ impl Controller {
                     });
                 })
                 .response
-                .on_hover_text("Connect a generic controller profile to pin one of its controls.");
+                .on_hover_text(crate::settings::loc("Connect a generic controller profile to pin one of its controls."));
             });
             if self.song.has_transport() {
                 ui.checkbox(
                     &mut self.song.allow_transport,
-                    "Allow this song’s transport buttons this session",
+                    crate::settings::loc("Allow this song’s transport buttons this session"),
                 );
             }
             if self

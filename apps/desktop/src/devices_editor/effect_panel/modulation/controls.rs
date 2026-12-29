@@ -188,7 +188,7 @@ pub(super) fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, compact: O
             } else {
                 let feedback = (panel.value(3) - 0.5) * 1.9;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Snap");
+                    ui.label(loc("Snap"));
                     for (label, fb) in [("−", -0.7), ("0", 0.), ("+", 0.7)] {
                         let response = ui
                             .selectable_label((feedback - fb).abs() < 0.005, label)

@@ -902,7 +902,10 @@ fn voice_fx(
                 }
                 ui.horizontal_wrapped(|ui| {
                     let mut bypassed = fx.bypassed;
-                    if ui.checkbox(&mut bypassed, "Bypass").changed() {
+                    if ui
+                        .checkbox(&mut bypassed, crate::settings::loc("Bypass"))
+                        .changed()
+                    {
                         edit(RhythmEdit::SetVoiceFx {
                             voice,
                             index,

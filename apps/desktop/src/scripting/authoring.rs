@@ -418,13 +418,13 @@ impl Draft {
                 intent = Some(Intent::SaveAndRemember(Box::new(asset.clone())));
             }
             if mcp_review.is_some_and(|review| !matches!(review.state, ReviewState::Withdrawn))
-                && ui.add(theme::quiet_button("Keep for later"))
-                    .on_hover_text("Close the review and keep the draft with your edits.")
+                && ui.add(theme::quiet_button(loc("Keep for later")))
+                    .on_hover_text(loc("Close the review and keep the draft with your edits."))
                     .clicked()
             {
                 intent = Some(Intent::HoldMcpDraft);
             }
-            if ui.add(theme::quiet_button("Cancel")).clicked() {
+            if ui.add(theme::quiet_button(loc("Cancel"))).clicked() {
                 intent = Some(Intent::DiscardDraft);
             }
             if is_existing
@@ -954,7 +954,7 @@ impl ScriptPanel {
                     ));
                     if ui
                         .add_enabled(!self.busy() && !active_editor, theme::quiet_button(label))
-                        .on_disabled_hover_text("Finish editing before opening this draft.")
+                        .on_disabled_hover_text(loc("Finish editing before opening this draft."))
                         .clicked()
                     {
                         *intent = Some(Intent::ReviewMcpDraft(draft.item.id.clone()));

@@ -315,9 +315,9 @@ impl Desktop {
                         "Open version {version_id}. Undo history will start fresh."
                     ));
                     if workspace.session.is_dirty() || self.scripts.unsaved_drafts() {
-                        ui.label(
+                        ui.label(loc(
                             "This will discard your unsaved changes from the editing session.",
-                        );
+                        ));
                     }
                 }
                 ProjectHistoryAction::Annotate {
