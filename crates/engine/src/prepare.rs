@@ -569,6 +569,7 @@ pub(super) fn renderer(
             });
         }
     }
+    let tempo = crate::instrument_automation::prepare_tempo(tempo, &prepared);
     let renderer = Renderer {
         external_midi_clock: None,
         sample_rate,

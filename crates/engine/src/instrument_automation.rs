@@ -34,6 +34,17 @@ pub(crate) struct InstrumentAutomation {
     aurora_bends: Vec<Lane>,
 }
 
+pub(crate) fn prepare_tempo(mut tempo: TempoMap, tracks: &[TrackSource]) -> TempoMap {
+    if tempo.has_tempo_lane()
+        && tracks.iter().any(
+            |track| matches!(track, TrackSource::Instrument(source) if source.automation.active()),
+        )
+    {
+        tempo.prepare_playback();
+    }
+    tempo
+}
+
 impl InstrumentAutomation {
     pub(crate) fn prepare(
         document: &ProjectDocument,
@@ -258,7 +269,7 @@ impl InstrumentAutomation {
             let block = match (lane.address, &mut *instrument) {
                 (Address::Instrument(_), TrackInstrument::Leaf(leaf)) => {
                     if !has_events && span > 1 && leaf.active_voices() == Some(0) {
-                        let end = clock.beat(frame.saturating_add(span as u64 - 1));
+                        let end = clock.instrument_beat(frame.saturating_add(span as u64 - 1));
                         lane.applied = Some(lane.curve.value_at(end).clamp(0.0, 1.0));
                         continue;
                     }
@@ -272,11 +283,11 @@ impl InstrumentAutomation {
             let Some(block) = block else { continue };
             let points = lane.curve.points();
             let last = points.last().unwrap();
-            if points.len() == 1 || clock.beat(frame) >= last.beat {
+            if points.len() == 1 || clock.instrument_beat(frame) >= last.beat {
                 block.fill(last.value.clamp(0.0, 1.0));
             } else {
                 for (offset, value) in block.iter_mut().enumerate() {
-                    let beat = clock.beat(frame.saturating_add(offset as u64));
+                    let beat = clock.instrument_beat(frame.saturating_add(offset as u64));
                     *value = lane.curve.value_at(beat).clamp(0.0, 1.0);
                 }
             }
@@ -292,12 +303,22 @@ impl InstrumentAutomation {
         beat: f64,
         span: &mut usize,
     ) {
+        if self.lanes.is_empty() {
+            return;
+        }
+        let beat = match clock {
+            AutomationClock::Song { tempo, .. } if tempo.has_playback_table() => {
+                clock.instrument_beat(frame)
+            }
+            _ => beat,
+        };
+        let mut grid_beat = None;
         for lane in &mut self.lanes {
             let value = lane.curve.sample_piece(
                 frame,
                 beat,
-                |grid| clock.beat(grid),
-                |beat| clock.sample(beat),
+                |grid| *grid_beat.get_or_insert_with(|| clock.instrument_beat(grid)),
+                |beat| clock.instrument_sample(beat),
                 span,
             );
             let value = if matches!(lane.address, Address::ChainMidi(..)) {
@@ -393,6 +414,20 @@ pub(crate) enum AutomationClock<'a> {
 }
 
 impl AutomationClock<'_> {
+    fn instrument_beat(self, frame: u64) -> f64 {
+        match self {
+            Self::Song { tempo, rate } => tempo.playback_beat_at_sample(frame as f64, rate),
+            Self::Session { .. } => self.beat(frame),
+        }
+    }
+
+    fn instrument_sample(self, beat: f64) -> f64 {
+        match self {
+            Self::Song { tempo, rate } => tempo.playback_sample_at(beat, rate),
+            Self::Session { .. } => self.sample(beat),
+        }
+    }
+
     pub(crate) fn beat(self, frame: u64) -> f64 {
         match self {
             Self::Song { tempo, rate } => tempo.frame_to_beat(frame, rate),
