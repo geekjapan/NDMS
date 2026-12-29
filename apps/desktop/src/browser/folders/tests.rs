@@ -655,7 +655,10 @@ fn f2085_first_start_creates_the_music_and_documents_folders_and_uses_them() {
     fs::remove_dir(samples).unwrap();
     let mut reopened = library.open(Tab::Settings);
     reopened.wait_for_scans();
-    assert_eq!(reopened.state.preferences.roots, [samples.clone()]);
+    assert_eq!(
+        reopened.state.preferences.roots,
+        std::slice::from_ref(samples)
+    );
     assert!(samples.is_dir());
     assert!(!has_label(
         &reopened.frame(Vec::new()),
@@ -707,7 +710,10 @@ fn f2085_chosen_folders_replace_the_defaults_and_one_sample_folder_always_stays(
     assert_eq!(remove(&frame), [true], "the last folder stays");
     let last = Action::Remove(chosen_samples.clone());
     browser.state.folder_action(&browser.ctx, last).unwrap();
-    assert_eq!(browser.state.preferences.roots, [chosen_samples.clone()]);
+    assert_eq!(
+        browser.state.preferences.roots,
+        std::slice::from_ref(&chosen_samples)
+    );
 
     let second = folder(&library.root, "Second");
     browser.drop_folders(&[&second]);
@@ -735,7 +741,7 @@ fn f2085_a_default_folder_that_cannot_be_made_stays_an_offer_that_explains_why()
     );
     assert!(browser.state.preferences.roots.is_empty());
     assert!(!library.root.join("state/browser/settings.json").exists());
-    let mut offers = |browser: &mut Browser, frame: &FullOutput| {
+    let offers = |browser: &mut Browser, frame: &FullOutput| {
         let event = Browser::click_event(frame, "Use default folder", 0);
         browser.render(RawInput {
             events: vec![event],
