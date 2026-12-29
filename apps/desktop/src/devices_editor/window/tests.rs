@@ -2626,7 +2626,8 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect)
-                    if rect.fill == crate::theme::WELL && rect.rect.height() == 116.0 =>
+                    if rect.fill == crate::theme::role("BgSunken")
+                        && rect.rect.height() == 116.0 =>
                 {
                     Some(rect.rect)
                 }
