@@ -102,7 +102,15 @@ fn remap_sidechain(
     positions: &[Option<usize>],
 ) -> Result<(), SessionError> {
     let node = object(node, source)?;
-    if remap_key(node, source, 0, -1, positions)? && node.contains_key(part) {
+    // A key that has lost its track stays lost when another track takes the old place.
+    let lost = node
+        .get(source)
+        .and_then(Value::as_u64)
+        .is_some_and(|index| index >= positions.len() as u64);
+    if lost {
+        node.insert(source.into(), json!(-1));
+    }
+    if (lost || remap_key(node, source, 0, -1, positions)?) && node.contains_key(part) {
         node.insert(part.into(), json!(-1));
     }
     Ok(())
@@ -519,29 +527,9 @@ pub fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
         }
         main.push(edges);
     }
-    // Keys may close a loop. The mixer then feeds the detector the previous
-    // block, as Nota does (EngineRouting.cpp:147-174 at ea4778c2).
-    for node in tracks {
-        let instrument = &node["instrument"];
-        let flux = (node["type"].as_u64() == Some(1)
-            && instrument["kind"].as_i64() == Some(11)
-            && instrument["bypassed"].as_bool() != Some(true))
-        .then_some(instrument);
-        let direct = items(&node["devices"])
-            .iter()
-            .chain(flux)
-            .map(|device| &device["sidechainSource"]);
-        let nested = items(&node["nestedSidechains"])
-            .iter()
-            .map(|key| &key["source"]);
-        if direct
-            .chain(nested)
-            .filter_map(Value::as_u64)
-            .any(|source| source as usize >= tracks.len())
-        {
-            return Err(SessionError::InvalidEdit("missing sidechain track"));
-        }
-    }
+    // Keys take no part in this check. One may close a loop, and the mixer then feeds the
+    // detector the previous block (Nota EngineRouting.cpp:147-174). One may also name a track
+    // that is gone, which counts as no key (EngineRouting.cpp:140).
     validate_dag(&groups, "group membership has a cycle or missing track")?;
     validate_dag(&main, "audio routing has a cycle or missing track")
 }
