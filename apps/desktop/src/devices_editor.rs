@@ -32,7 +32,7 @@ mod grain;
 mod parameters;
 pub(crate) use parameters::automation_parameters;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use parameters::learnable_effect_parameters;
+pub(crate) use parameters::{learnable_effect_parameters, learnable_parameters};
 mod consort;
 mod keys;
 mod midi_panel;
@@ -1887,6 +1887,21 @@ impl DeviceEditor {
                 cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
             })
             .and_then(|cached| cached.values.as_ref());
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if card.stage == DeviceKind::Instrument
+            && let Some(0 | keys::KIND | mosaic::KIND) = kind(card)
+            && chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id)
+            && let Some(Ok(values)) = instrument
+            && crate::midi_monitor::card_learn::header(
+                ui,
+                chain.session.document(),
+                chain.track,
+                (card.id, card.stage, card.value),
+                parameters::compact_view(card.value, values),
+            )
+        {
+            return;
+        }
         match parameters(card.stage, card.value, instrument) {
             Ok(mut params) if !params.is_empty() => {
                 ui.separator();
