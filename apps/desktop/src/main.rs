@@ -469,7 +469,7 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
-    Grid(edit_grid::GridTarget, settings::Shortcut),
+    Grid(settings::Shortcut, egui::ViewportId),
     WindowCommand(settings::Shortcut),
     RollCommand(
         ndms_session::Stamp,
@@ -3685,7 +3685,7 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
-            Action::Grid(target, id) => self.settings.current.grid_mut(target).apply(id),
+            Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
                 if self.recording.busy() || self.view != View::Arrangement {
@@ -5575,7 +5575,6 @@ impl Desktop {
         self.app_menu_shortcut(ctx);
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
-        let grid_target = self.grid_target(ctx);
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let can_toggle_clip = self.can_toggle_clip_maximized(ctx);
@@ -5879,20 +5878,8 @@ impl Desktop {
                 actions.push(action);
             }
         }
-        if !popup_open
-            && !self.show_welcome
-            && text_active.is_none()
-            && let Some(target) = grid_target
-        {
-            ctx.input_mut(|input| {
-                if input.focused {
-                    for id in edit_grid::GRID_KEYS {
-                        if self.settings.current.consume(input, id) {
-                            self.settings.current.grid_mut(target).apply(id);
-                        }
-                    }
-                }
-            });
+        if !popup_open && !self.show_welcome && text_active.is_none() && self.workspace.is_some() {
+            edit_grid::shortcuts(ctx, shortcuts, actions);
         }
         if clip_focused {
             ctx.input_mut(|input| self.settings.current.discard_replaced_clip_keys(input));

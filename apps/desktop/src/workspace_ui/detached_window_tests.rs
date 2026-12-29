@@ -11,6 +11,7 @@ use super::*;
 
 mod clip_scope;
 mod device_chain;
+mod grid;
 mod modular;
 mod worn_paint;
 
@@ -1072,17 +1073,22 @@ fn f0661_layout_moves_the_panel_live_in_the_detached_editor_and_persists_after_d
     assert!(notes_x(&ui.root) > left_in_dock + 400.0);
 }
 
-#[test]
-fn f0661_detached_audio_uses_the_same_side_and_reversal_undo_as_the_dock() {
+fn audio_window(warped: bool) -> DesktopWindows {
     const SAMPLE: &str = "samples/synthetic-panel.wav";
     let mut ui = DesktopWindows::new();
+    let mut clip = serde_json::json!({"sample": SAMPLE, "startBeat": 0, "lengthFrames": 48000});
+    if warped {
+        clip["warpEnabled"] = serde_json::json!(1);
+        clip["warpBeats"] = serde_json::json!(2);
+        clip["warpMarkers"] = serde_json::json!([{"src":0,"beat":0},{"src":48000,"beat":2}]);
+    }
     let document = ndms_project::ProjectDocument::new()
         .with_manifest(serde_json::json!({
             "formatVersion": 39,
             "bpm": 120.0,
             "tracks": [{
                 "type": 0, "name": "Sample",
-                "audioClips": [{"sample": SAMPLE, "startBeat": 0, "lengthFrames": 48000}]
+                "audioClips": [clip]
             }]
         }))
         .unwrap();
@@ -1106,6 +1112,12 @@ fn f0661_detached_audio_uses_the_same_side_and_reversal_undo_as_the_dock() {
     ui.app.editor_visible = true;
     ui.app.settings.current.dock_placement.clip_panel = crate::editor::ClipPanelSide::Right;
     ui.idle(ROOT);
+    ui
+}
+
+#[test]
+fn f0661_detached_audio_uses_the_same_side_and_reversal_undo_as_the_dock() {
+    let mut ui = audio_window(false);
     ui.click(ROOT, "Float");
     ui.inspect(clip_id(), |out| {
         let playback = control(out, "Playback").1.bounds().unwrap();
