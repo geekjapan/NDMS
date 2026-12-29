@@ -279,6 +279,128 @@ fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
 }
 
 #[test]
+fn midi_card_learn_selects_one_device_cancels_and_shows_only_its_own_assignments() {
+    use egui::accesskit::{Action, ActionRequest};
+    let session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "tracks": [{
+                    "type": 1, "name": "Keys",
+                    "midiEffects": [{"kind": 2}, {"kind": 1}]
+                }]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let scale = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let chord = session.device_id(track, DeviceKind::Midi, 1).unwrap();
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut editor = crate::devices_editor::DeviceEditor::default();
+    let mut monitor = crate::midi_monitor::Monitor::default();
+    monitor.controller.test = Some(TestPort::default());
+    monitor.controller.preferences.source = Some(source());
+    let mut frame = |monitor: &mut crate::midi_monitor::Monitor, events| {
+        monitor.prepare_hosted_card(&ctx, Some(&session));
+        editor.refresh(&session, Some(track));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(248., 1800.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut edits = Vec::new();
+                    editor.show(ui, &session, Some(track), &mut edits);
+                    assert!(edits.is_empty(), "Learning should not edit the sound");
+                });
+            },
+        );
+        assert!(
+            monitor
+                .controller
+                .poll(
+                    &ctx,
+                    Some(&session),
+                    Some(track),
+                    true,
+                    &mut |_, _, _, _| {}
+                )
+                .is_empty()
+        );
+        output.platform_output.accesskit_update.unwrap()
+    };
+    let mut click = |monitor: &mut crate::midi_monitor::Monitor, label: &str| {
+        let tree = frame(monitor, vec![]);
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(Action::Click))
+            .unwrap_or_else(|| panic!("Missing button {label}"))
+            .0;
+        frame(
+            monitor,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target,
+                data: None,
+            })],
+        );
+        frame(monitor, vec![])
+    };
+    let send = |monitor: &mut crate::midi_monitor::Monitor, cc, value| {
+        poll(
+            &mut monitor.controller,
+            &session,
+            Some(track),
+            &[[0xb0, cc, value]],
+            true,
+        )
+    };
+    let visible = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.label().or(n.value()) == Some(label))
+    };
+
+    click(&mut monitor, "Scale");
+    click(&mut monitor, "MIDI Learn");
+    let pending = click(&mut monitor, "Transpose");
+    assert!(visible(&pending, "Move a control or press a button."));
+    let other = click(&mut monitor, "Chord");
+    assert!(!visible(&other, "Move a control or press a button."));
+    click(&mut monitor, "Strum");
+    assert!(send(&mut monitor, 32, 0).is_empty());
+    assert!(matches!(&send(&mut monitor, 32, 127)[..],
+        [Command::SetDeviceParameter {device, index: 6, value: 100.0}] if *device == chord));
+    let scale_card = click(&mut monitor, "Scale");
+    assert!(!visible(&scale_card, "CC 32 · Ch 1"));
+    click(&mut monitor, "Transpose");
+    click(&mut monitor, "Cancel");
+    assert!(send(&mut monitor, 33, 0).is_empty());
+    assert!(send(&mut monitor, 33, 127).is_empty());
+    let other = click(&mut monitor, "Chord");
+    assert!(visible(&other, "CC 32 · Ch 1"));
+    click(&mut monitor, "Scale");
+    click(&mut monitor, "Transpose");
+    assert!(send(&mut monitor, 34, 0).is_empty());
+    click(&mut monitor, "Transpose");
+    assert!(send(&mut monitor, 35, 0).is_empty());
+    click(&mut monitor, "MIDI Learn");
+    assert!(send(&mut monitor, 34, 127).is_empty());
+    assert!(matches!(&send(&mut monitor, 35, 127)[..],
+        [Command::SetDeviceParameter {device, index: 2, value: 24.0}] if *device == scale));
+    assert!(matches!(&send(&mut monitor, 32, 0)[..],
+        [Command::SetDeviceParameter {device, index: 6, value: 0.0}] if *device == chord));
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn learned_builtin_effects_dispatch_native_ranges_and_report_feedback() {
     let temp = tempfile::tempdir().unwrap();
     let mut session = project(&temp.path().join("device.nota"), &[0.0], UID);
