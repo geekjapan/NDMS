@@ -12,7 +12,7 @@ use super::compact::{
     Controls, LFO_DIVISIONS, PERCENT, Scale, WIDE, card_columns, cell, number_row, selector_row,
 };
 use crate::devices_editor::parameters::units::FORGE_FEEDBACK;
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
+use crate::theme;
 
 const AMOUNT: usize = 0;
 const ROUTING: usize = 6;
@@ -225,7 +225,7 @@ fn oversample(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             .enumerate()
             .any(|(stage, on)| on && choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5) >= 4)
     {
-        ui.label(RichText::new("Aliasing risk · Digital / Fold").color(AMBER));
+        ui.label(RichText::new("Aliasing risk · Digital / Fold").color(theme::role("Warning")));
     }
 }
 
@@ -418,9 +418,11 @@ fn transfer(ui: &Ui, rect: Rect, scope: &[f32], view: usize, active: [bool; 3], 
             rect.center().y - (output / 2.8).clamp(-0.5, 0.5) * rect.height(),
         )
     };
-    p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, GRID));
-    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
-    p.line_segment([point(-1.0, -1.0), point(1.0, 1.0)], Stroke::new(1.0, LINE));
+    // ForgeViews.cs:97-138
+    let axis = Stroke::new(1.0, theme::role("BorderDefault"));
+    p.vline(rect.center().x, rect.y_range(), axis);
+    p.hline(rect.x_range(), rect.center().y, axis);
+    p.line_segment([point(-1.0, -1.0), point(1.0, 1.0)], axis);
     let curve = |view: usize, modulated: bool| {
         let start = CURVES + (view * 2 + usize::from(modulated)) * POINTS;
         &scope[start..start + POINTS]
@@ -434,25 +436,30 @@ fn transfer(ui: &Ui, rect: Rect, scope: &[f32], view: usize, active: [bool; 3], 
     };
     for (stage, on) in active.into_iter().enumerate() {
         if stage + 1 != view {
+            let (ink, alpha) = if on {
+                ("TextTertiary", 0.48)
+            } else {
+                ("TextDisabled", 0.24)
+            };
             p.add(Shape::line(
                 path(curve(stage + 1, false)),
-                Stroke::new(1.0, MUTED.gamma_multiply(if on { 0.48 } else { 0.24 })),
+                Stroke::new(1.0, theme::role(ink).gamma_multiply(alpha)),
             ));
         }
     }
     if modulation {
         p.extend(Shape::dashed_line(
             &path(curve(view, true)),
-            Stroke::new(1.1, AMBER),
+            Stroke::new(1.1, theme::role("TextSecondary")),
             4.0,
             3.0,
         ));
     }
     let selected = curve(view, false);
     let ink = if view == 0 || active[view - 1] {
-        SOLO
+        theme::role("VizInk")
     } else {
-        MUTED
+        theme::role("TextDisabled")
     };
     p.add(Shape::line(path(selected), Stroke::new(1.8, ink)));
     if scope[21] > 0.5 && scope[12].is_finite() {
@@ -460,7 +467,7 @@ fn transfer(ui: &Ui, rect: Rect, scope: &[f32], view: usize, active: [bool; 3], 
         let at = (input + 1.0) * 64.0;
         let before = (at as usize).min(POINTS - 2);
         let output = egui::lerp(selected[before]..=selected[before + 1], at - before as f32);
-        p.circle_filled(point(input, output), 3.0, AMBER);
+        p.circle_filled(point(input, output), 3.0, theme::role("VizInk"));
     }
 }
 
@@ -475,14 +482,21 @@ fn harmonics(ui: &mut Ui, scope: &[f32], view: usize) {
         return;
     }
     let p = ui.painter().with_clip_rect(rect);
-    p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    // ForgeViews.cs:176-194
+    p.rect(
+        rect,
+        3,
+        theme::role("BgSunken"),
+        Stroke::new(1.0, theme::role("GraphBorder")),
+        StrokeKind::Inside,
+    );
     let bars = rect.shrink(4.0);
     let floor = bars.bottom() - 13.0;
     let width = bars.width() / HARMONICS as f32;
     p.hline(
         bars.x_range(),
         bars.top() + (floor - bars.top()) * 0.5,
-        Stroke::new(1.0, GRID),
+        Stroke::new(1.0, theme::role("VizGrid")),
     );
     for (i, &db) in scope[HEADER + view * HARMONICS..HEADER + (view + 1) * HARMONICS]
         .iter()
@@ -497,7 +511,11 @@ fn harmonics(ui: &mut Ui, scope: &[f32], view: usize) {
                 egui::pos2(center + thickness * 0.5, floor),
             ),
             1,
-            if i.is_multiple_of(2) { AMBER } else { SOLO },
+            if i.is_multiple_of(2) {
+                theme::role("TextTertiary")
+            } else {
+                theme::role("VizInk")
+            },
         );
         if width >= 11.0 {
             p.text(
@@ -505,7 +523,7 @@ fn harmonics(ui: &mut Ui, scope: &[f32], view: usize) {
                 Align2::CENTER_BOTTOM,
                 (i + 2).to_string(),
                 FontId::monospace(9.0),
-                MUTED,
+                theme::role("TextDisabled"),
             );
         }
     }
