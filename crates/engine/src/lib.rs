@@ -26,7 +26,7 @@ mod live_midi;
 pub use instrument::{RoutedMidiCapture, RoutedMidiEvent};
 pub use live_midi::{
     ControllerReceipts, InstrumentReadback, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent,
-    LiveMidiKind, MidiWireEvent,
+    LiveMidiKind, MidiWireEvent, TwinInput,
 };
 mod midi_automation;
 mod midi_effects;

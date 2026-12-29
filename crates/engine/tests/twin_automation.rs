@@ -445,3 +445,47 @@ fn pattern_lane_is_sampled_on_the_unswung_step_even_between_control_ticks() {
     assert_samples(&delayed, &run(1., change(0.25), 128));
     assert!(delayed[6050..].iter().flatten().any(|v| v.abs() > 0.01));
 }
+
+#[test]
+fn step_input_keeps_short_live_presses_but_ignores_scheduled_notes_and_detects_overrun() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+    let doc = fixture(b"TWN1\0\0\0\0", json!([]));
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let observer = renderer.observe_instruments().unwrap().unwrap();
+    let reader = observer.twin_input(0).unwrap();
+    let mut cursor = reader.cursor();
+    renderer.process(&mut [[0.; 2]; 128]);
+    renderer.process(&mut [[0.; 2]; 128]);
+    assert!(reader.read(&mut cursor).unwrap().is_empty());
+    let note = |velocity| {
+        LiveMidiEvent::new(MidiWireEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind: LiveMidiKind::NoteOn {
+                pitch: 127,
+                note_id: 8,
+                velocity,
+            },
+        })
+    };
+    let events = [note(0.75), note(0.)];
+    HEAP_OPS.set(Some(0));
+    renderer.queue_live_midi(&events).unwrap();
+    renderer.process(&mut [[0.; 2]; 128]);
+    renderer.process(&mut [[0.; 2]; 128]);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert_eq!(reader.read(&mut cursor).unwrap(), [(127, 95), (127, 0)]);
+    assert!(reader.read(&mut cursor).unwrap().is_empty());
+    for _ in 0..129 {
+        renderer.queue_live_midi(&events).unwrap();
+        renderer.process(&mut [[0.; 2]; 64]);
+        renderer.process(&mut [[0.; 2]; 64]);
+    }
+    assert!(reader.read(&mut cursor).is_none());
+    renderer.queue_live_midi(&events).unwrap();
+    renderer.process(&mut [[0.; 2]; 128]);
+    renderer.process(&mut [[0.; 2]; 128]);
+    assert_eq!(reader.read(&mut cursor).unwrap(), [(127, 95), (127, 0)]);
+}
