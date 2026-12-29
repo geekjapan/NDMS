@@ -80,11 +80,6 @@ impl Links {
         })
     }
 
-    /// Every link to a device in the instrument rack goes with the rack.
-    pub(crate) fn remove_instrument(&mut self, track: u32) -> bool {
-        self.cut(|link| link.ends().contains(&(track, LinkEnd::RackChild)))
-    }
-
     /// The arriving instrument keeps the CC links inside its rack. The replaced rack loses
     /// every link to its children. Links to an instrument itself stay with their track.
     pub(crate) fn transfer_instrument(
@@ -95,7 +90,7 @@ impl Links {
     ) -> Result<bool, &'static str> {
         self.current()?;
         let child = |track| (track, LinkEnd::RackChild);
-        let mut dropped = self.remove_instrument(target);
+        let mut dropped = self.cut(|link| link.ends().contains(&child(target)));
         let mut inside = Vec::new();
         for link in self.current()?.iter().filter(|link| link.cc) {
             if link.from == child(source) {
