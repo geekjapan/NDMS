@@ -609,6 +609,14 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "The device changed before saving the preset." => {
             "プリセットを保存する前に機器が変わりました。"
         }
+        "Replace the saved preset?" => "保存したプリセットを置き換えますか？",
+        "A preset with this name exists. It moves to Preset Trash, and you can restore it from there." => {
+            "同じ名前のプリセットがあります。プリセットのごみ箱へ移動し、そこから元に戻せます。"
+        }
+        "Replace preset" => "プリセットを置き換え",
+        "Preset replaced. The previous one is in Preset Trash." => {
+            "プリセットを置き換えました。前のプリセットはプリセットのごみ箱にあります。"
+        }
         "Saved preset restored." => "プリセットを元に戻しました。",
         "Saved preset moved to Preset Trash." => "プリセットをプリセットのごみ箱へ移動しました。",
         "The saved preset changed. Select it again." => {

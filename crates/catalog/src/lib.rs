@@ -6,6 +6,7 @@ mod payload;
 mod saved;
 mod source;
 mod store;
+pub use store::space::readable_size;
 
 use std::{
     io,
@@ -37,8 +38,8 @@ pub enum Error {
     Unavailable,
     #[error(
         "{name} needs {} of free space in your Samples folder, which has {}.",
-        store::space::readable(*.needed),
-        store::space::readable(*.free)
+        readable_size(*.needed),
+        readable_size(*.free)
     )]
     Space {
         name: String,

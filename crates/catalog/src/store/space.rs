@@ -23,7 +23,7 @@ pub(super) fn check(package: &Package, folder: &Path) -> Result<(), Error> {
 }
 
 /// As Nota writes a size: whole megabytes, and gigabytes with one digit.
-pub(crate) fn readable(bytes: u64) -> String {
+pub fn readable_size(bytes: u64) -> String {
     const MEGABYTE: f64 = (1u64 << 20) as f64;
     let megabytes = bytes as f64 / MEGABYTE;
     if bytes >= 1 << 30 {
@@ -163,7 +163,7 @@ mod tests {
         FREE.set(None);
         assert!(available(&samples).is_some_and(|free| free > 0));
         assert!(available(&samples.join("missing")).is_none());
-        assert_eq!(readable(1536 << 20), "1.5 GB");
-        assert_eq!(readable(700 << 20), "700 MB");
+        assert_eq!(readable_size(1536 << 20), "1.5 GB");
+        assert_eq!(readable_size(700 << 20), "700 MB");
     }
 }

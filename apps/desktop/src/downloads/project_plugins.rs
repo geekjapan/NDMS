@@ -76,7 +76,7 @@ impl Desktop {
             && self.downloads_visible
             && let Err(message) = self.finish_plugin_review(ctx, ready)
         {
-            self.downloads.notice = Some(Err(message.into()));
+            self.downloads.notice = Some(Err(Error::Invalid(message)));
         }
         models
     }

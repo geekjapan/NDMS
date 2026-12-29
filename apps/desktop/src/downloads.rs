@@ -127,7 +127,7 @@ pub(crate) struct Downloads {
     confirmation: Option<Plan>,
     typed: String,
     active: Option<Worker>,
-    notice: Option<Result<String, String>>,
+    notice: Option<Result<String, Error>>,
     preview: Option<Preview>,
     mcp: mcp::Sharing,
 }
@@ -262,9 +262,9 @@ impl Downloads {
         if self.confirmation.as_ref().is_some_and(includes_sample_pack) {
             self.confirmation = None;
             self.typed.clear();
-            self.notice = Some(Err(
-                "Samples location changed. Review the selection again.".into()
-            ));
+            self.notice = Some(Err(Error::Invalid(
+                "Samples location changed. Review the selection again.",
+            )));
         }
     }
 
@@ -323,8 +323,8 @@ impl Downloads {
                         Ok(text) => {
                             ui.label(text);
                         }
-                        Err(text) => {
-                            ui.colored_label(crate::theme::DANGER, text);
+                        Err(error) => {
+                            ui.colored_label(crate::theme::DANGER, explain(error, language));
                         }
                     }
                 }
@@ -610,7 +610,7 @@ impl Downloads {
                     }
                     Err(error) => {
                         self.preview = None;
-                        self.notice = Some(Err(error.to_string()));
+                        self.notice = Some(Err(error));
                     }
                 }
             }
@@ -1039,7 +1039,7 @@ impl Downloads {
                     progress,
                 })
             }
-            Err(error) => self.notice = Some(Err(error.to_string())),
+            Err(error) => self.notice = Some(Err(error.into())),
         }
     }
 
@@ -1109,12 +1109,12 @@ impl Downloads {
     fn poll(&mut self) {
         let Some(worker) = &self.active else { return };
         let result = match worker.result.try_recv() {
-            Ok(Ok(Outcome::Review(_))) if worker.cancel.check().is_err() => {
-                Err(Error::Cancelled.to_string())
-            }
-            Ok(result) => result.map_err(|error| error.to_string()),
+            Ok(Ok(Outcome::Review(_))) if worker.cancel.check().is_err() => Err(Error::Cancelled),
+            Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("Downloads worker stopped.".into()),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(Error::Invalid("Downloads worker stopped."))
+            }
         };
         self.active = None;
         match result {
@@ -1153,6 +1153,17 @@ impl Downloads {
             Err(error) => self.notice = Some(Err(error)),
         }
     }
+}
+
+fn explain(error: &Error, language: Language) -> String {
+    let Error::Space { name, needed, free } = error else {
+        return language.text(&error.to_string()).to_owned();
+    };
+    language
+        .text("{name} needs {needed} of free space in your Samples folder, which has {free}.")
+        .replace("{needed}", &ndms_catalog::readable_size(*needed))
+        .replace("{free}", &ndms_catalog::readable_size(*free))
+        .replace("{name}", name)
 }
 
 impl Drop for Downloads {
@@ -1468,6 +1479,29 @@ mod tests {
         }
         frame(vec![]);
         frame(vec![])
+    }
+
+    #[test]
+    fn f2080_a_full_disk_is_explained_in_the_chosen_language() {
+        let error = Error::Space {
+            name: "Kit".into(),
+            needed: 1536 << 20,
+            free: 700 << 20,
+        };
+        assert_eq!(explain(&error, Language::English), error.to_string());
+        assert_eq!(
+            explain(&error, Language::Japanese),
+            "「Kit」にはサンプルのフォルダーに 1.5 GB の空き容量が必要です。空きは 700 MB です。"
+        );
+        for error in [
+            Error::Cancelled,
+            Error::Busy,
+            Error::Changed,
+            Error::Unavailable,
+        ] {
+            assert_eq!(explain(&error, Language::English), error.to_string());
+            assert_ne!(explain(&error, Language::Japanese), error.to_string());
+        }
     }
 
     #[test]
