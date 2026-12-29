@@ -313,8 +313,12 @@ fn f1006_group_keys_stay_apart_in_pinned_order_at_every_header_size() {
                     let strip = [key("M"), key("S"), key("Cue Bus"), key(LINK)];
                     let mut keys = vec![fold, automation];
                     keys.extend(strip);
-                    if contains(&frame, "Bus automation destination") {
-                        keys.push(key("Bus automation destination"));
+                    if lanes {
+                        // The lane's target is at its top left (ArrangementView.AutoEditor.cs:96).
+                        let target = bounds(control(&frame, "Bus automation destination").1);
+                        let lane = bounds(control(&frame, "Bus automation · Pan").1);
+                        assert_eq!(target.min, lane.min + vec2(4., 3.), "{at}");
+                        assert!(!covered(target, row), "{at}: {target:?} in {row:?}");
                     }
                     for (i, &a) in keys.iter().enumerate() {
                         assert!(

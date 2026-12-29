@@ -472,8 +472,12 @@ impl Desktop {
         let surface_meters = self.midi_monitor.hardware_surface_meters();
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let surface_meters = false;
-        self.playback
-            .show_mixer_meters(mixer_visible || surface_meters || self.view != View::Modular);
+        self.playback.show_mixer_meters(
+            mixer_visible
+                || surface_meters
+                || self.view != View::Modular
+                || self.studio.shows_track_headers(),
+        );
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -1239,6 +1243,11 @@ impl Desktop {
                                         .browser
                                         .arrangement_audio_imports(&workspace.session)
                                         .processing_tracks,
+                                    mixer: mixer::compact::Readout::of(
+                                        &self.playback,
+                                        &workspace.session,
+                                    ),
+                                    playing: self.playback.playing,
                                 }),
                                 shortcuts: modular_shortcuts.then_some(&self.settings.current),
                                 activity: self.playback.routing_activity(&workspace.session),

@@ -354,6 +354,13 @@ impl Arrangement {
             self.playhead,
             &mut output.commands,
         );
+        self.lanes.target_label(
+            ui,
+            session,
+            Some(track),
+            rect,
+            crate::editor::LaneKind::Parameter,
+        );
     }
 }
 

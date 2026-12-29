@@ -10,14 +10,20 @@ pub(crate) struct ModularHeaders<'a> {
     pub(crate) menu: TrackMenu<'a>,
     pub(crate) show_cue: bool,
     pub(crate) processing: Vec<TrackId>,
+    pub(crate) mixer: crate::mixer::compact::Readout<'a>,
+    pub(crate) playing: bool,
 }
 
+/// The caption band is as high as the canvas's toolbar beside it (HeadersOnly.cs:23).
+const CAPTION: f32 = 34.;
+
 impl ModularHeaders<'_> {
+    /// The Arrangement's header column with the timeline put away: the tracks scroll, and the
+    /// Returns and Master stay below them (ArrangementView.HeadersOnly.cs).
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
-        peaks: &[[f32; 2]],
         input: &mut crate::studio::StudioInput,
     ) -> Option<(TrackId, Rect)> {
         let arrangement = &mut *self.arrangement;
@@ -35,81 +41,135 @@ impl ModularHeaders<'_> {
             .exact_width(columns.split(bounds).0.width())
             .frame(egui::Frame::NONE.fill(themed(PANEL)))
             .show_inside(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                let (caption, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), CAPTION), Sense::hover());
+                ui.put(
+                    caption.shrink2(vec2(12., 0.)),
+                    egui::Label::new(secondary(self.menu.language.text("Tracks")))
+                        .halign(egui::Align::LEFT),
+                );
+                ui.painter().hline(
+                    caption.x_range(),
+                    caption.bottom() - 0.5,
+                    Stroke::new(1.0, themed(LINE)),
+                );
+                let body = ui.available_rect_before_wrap();
+
                 arrangement.sync_selection(session, song);
                 let open = arrangement.selection.map(|selection| selection.track);
                 arrangement.sizing.slim_groups(ui, song, open);
+                arrangement.lanes.begin(session);
                 let outline = Outline::new(session, song);
                 let links = GroupLinks::read(session);
-                let rows = Rows::new(&arrangement.sizing, &outline.rows, song, |_| 0.);
+                let (regular, returned) = outline.rows.split_at(outline.regular_count);
+                let rows = Rows::new(&arrangement.sizing, regular, song, |_| 0.);
+                let return_rows = Rows::new(&arrangement.sizing, returned, song, |_| 0.);
+                let footer = arrangement.sizing.footer(body, return_rows.bottom());
                 let mix = header_mix::HeaderMix::read(
                     ui,
                     session,
                     song,
                     arrangement.playhead,
-                    None,
-                    false,
+                    self.mixer.tracks,
+                    self.playing,
                 );
-                ui.spacing_mut().item_spacing.y = 0.;
+                let mut cards = |ui: &mut Ui, pinned: bool, range: std::ops::Range<usize>, top| {
+                    let (tracks, rows) = if pinned {
+                        (returned, &return_rows)
+                    } else {
+                        (regular, &rows)
+                    };
+                    arrangement.sizing.scroll_resize(ui, pinned);
+                    for index in range {
+                        let track = &song.tracks[tracks[index]];
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), rows.height(index)),
+                            Sense::hover(),
+                        );
+                        arrangement.track_header(
+                            ui,
+                            rect,
+                            track,
+                            session,
+                            song,
+                            &outline,
+                            &links,
+                            &mix,
+                            self.menu,
+                            self.show_cue,
+                            self.processing.contains(&track.id),
+                            &mut result,
+                        );
+                        let visible = rect.intersect(ui.clip_rect());
+                        if ui.input(|i| {
+                            i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| visible.contains(p))
+                        }) {
+                            hovered = Some((track.id, visible));
+                        }
+                        let edge = Rect::from_min_size(rect.right_bottom(), egui::Vec2::ZERO);
+                        arrangement.row_resize_handles(
+                            ui,
+                            (rect, edge),
+                            track,
+                            song,
+                            &outline,
+                            (top, pinned),
+                        );
+                    }
+                    if !pinned {
+                        return;
+                    }
+                    let row = footer.master;
+                    let builder = egui::UiBuilder::new().id(ui.id().with("master-row"));
+                    ui.scope_builder(builder, |ui| {
+                        arrangement.master_card(
+                            ui,
+                            session,
+                            song,
+                            row,
+                            self.mixer,
+                            self.playing,
+                            self.menu.language,
+                            &mut result,
+                        );
+                        ui.painter().hline(
+                            row.x_range(),
+                            row.top(),
+                            Stroke::new(1.0, themed(LINE)),
+                        );
+                        let edge = Rect::from_min_size(row.right_bottom(), egui::Vec2::ZERO);
+                        arrangement.sizing.master_handles(ui, row, edge);
+                    });
+                };
                 let scroll = rows.show(
                     egui::ScrollArea::vertical()
                         .id_salt("modular-header-scroll")
+                        .max_height((footer.view.top() - body.top()).max(0.))
                         .auto_shrink([false, false]),
                     ui,
                     0.,
-                    |ui, range, top| {
-                        arrangement.sizing.scroll_resize(ui, false);
-                        for index in range {
-                            let track = &song.tracks[outline.rows[index]];
-                            let (rect, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), rows.height(index)),
-                                Sense::hover(),
-                            );
-                            arrangement.track_header(
-                                ui,
-                                rect,
-                                track,
-                                session,
-                                song,
-                                &outline,
-                                &links,
-                                &mix,
-                                self.menu,
-                                self.show_cue,
-                                self.processing.contains(&track.id),
-                                &mut result,
-                            );
-                            let visible = rect.intersect(ui.clip_rect());
-                            if ui.input(|i| {
-                                i.pointer
-                                    .interact_pos()
-                                    .is_some_and(|p| visible.contains(p))
-                            }) {
-                                hovered = Some((track.id, visible));
-                            }
-                            if let Some(levels) = peaks.get(track.number - 1) {
-                                for (channel, &peak) in levels.iter().enumerate() {
-                                    let width = (rect.width() - 8.)
-                                        * ((20. * peak.max(1e-5).log10() + 60.) / 60.)
-                                            .clamp(0., 1.);
-                                    let start =
-                                        rect.left_bottom() + vec2(4., -5. + 2. * channel as f32);
-                                    ui.painter().line_segment(
-                                        [start, start + vec2(width, 0.)],
-                                        Stroke::new(1.5, if peak > 1. { DANGER } else { GREEN }),
-                                    );
-                                }
-                            }
-                            let edge = Rect::from_min_size(rect.right_bottom(), egui::Vec2::ZERO);
-                            arrangement.row_resize_handles(
-                                ui,
-                                (rect, edge),
-                                track,
-                                song,
-                                &outline,
-                                (top, false),
-                            );
-                        }
-                    },
+                    |ui, range, top| cards(ui, false, range, top),
+                );
+                let mut pane = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("modular-returns")
+                        .max_rect(footer.view),
+                );
+                pane.set_clip_rect(ui.clip_rect().intersect(footer.view));
+                let shown = return_rows.show(
+                    footer.scroll("modular-return-rows"),
+                    &mut pane,
+                    footer.master.height(),
+                    |ui, range, top| cards(ui, true, range, top),
+                );
+                arrangement.sizing.footer_offset = shown.state.offset.y;
+                ui.painter().hline(
+                    body.x_range(),
+                    footer.view.top(),
+                    Stroke::new(1.0, themed(LINE)),
                 );
                 arrangement.finish_header_drag(
                     ui,
@@ -122,6 +182,7 @@ impl ModularHeaders<'_> {
                     &rows,
                     &mut result.commands,
                 );
+                arrangement.lanes.end();
                 arrangement.sizing.advance(ui, scroll.inner);
             });
         arrangement.sizing.column_handle(ui, bounds, columns);

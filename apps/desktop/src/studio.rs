@@ -767,6 +767,11 @@ impl StudioState {
         self.routing.focus_detached = true;
     }
 
+    /// The Track diagram in the main window has the track headers beside it.
+    pub(crate) fn shows_track_headers(&self) -> bool {
+        self.routing.shows_track_headers()
+    }
+
     pub(crate) fn show_modular(
         &mut self,
         ui: &mut egui::Ui,
