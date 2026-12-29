@@ -4,18 +4,164 @@
 
 use super::*;
 
-impl RollGeometry<'_> {
-    pub(super) fn velocity_zone(self, rect: Rect, anchor: Pos2, modifiers: Modifiers) -> bool {
-        self.row_height >= 10.
-            && rect.width() >= 12.
-            && anchor.y - (rect.top() - 1.) < self.row_height / 3.
-            && anchor.x > rect.left() + 6_f32.min(rect.width() / 3.)
-            && !modifiers.command
-            && !modifiers.ctrl
-            && !modifiers.mac_cmd
-    }
+#[derive(Clone, Copy)]
+enum Action {
+    Start(f64),
+    End(f64),
+    Velocity,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Handle {
+    note: NoteId,
+    action: Action,
+}
+
+impl Handle {
+    pub(super) fn hit(
+        grid: RollGeometry<'_>,
+        member: clip_set::RollNote<'_>,
+        offset: f64,
+        visible: Rect,
+        anchor: Pos2,
+        modifiers: Modifiers,
+    ) -> Option<Self> {
+        let original = member.note;
+        let start = original.start + offset;
+        let end = original.end + offset;
+        let rect = grid.note_rect(start, end, original.pitch as u8);
+        let edge = (rect.width() / 3.).min(6.);
+        // A clipped repetition has no editable handle at the cut.
+        let action = if anchor.x >= rect.right() - edge && visible.right() >= rect.right() {
+            Action::End(end)
+        } else if anchor.x <= rect.left() + edge && visible.left() <= rect.left() {
+            Action::Start(start)
+        } else if grid.row_height >= 10.
+            && rect.width() >= 12.
+            && anchor.y - grid.y(original.pitch as u8) < grid.row_height / 3.
+            && !(modifiers.command || modifiers.ctrl || modifiers.mac_cmd)
+        {
+            Action::Velocity
+        } else {
+            return None;
+        };
+        Some(Self {
+            note: member.id,
+            action,
+        })
+    }
+
+    pub(super) fn preview(
+        self,
+        editor: &Editor,
+        ui: &Ui,
+        clips: &ClipSet<'_>,
+        grid: RollGeometry<'_>,
+        anchor: Pos2,
+        pointer: Pos2,
+    ) -> Vec<Command> {
+        let (time, left) = match self.action {
+            Action::Velocity => return editor.drag_velocity(ui, clips, self.note, anchor, pointer),
+            Action::Start(time) => (time, true),
+            Action::End(time) => (time, false),
+        };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let movement = f64::from(pointer.x - anchor.x) / grid.zoom;
+        let free = ui.input(|input| input.modifiers.alt);
+        let mut delta = clip_set::snap_delta(editor, clips, time, movement, free);
+        let selected = editor.selected_roll_notes(clips, Some(self.note));
+        let step = editor
+            .edit_grid(clips.active.target)
+            .step(clips.origin + time);
+        let min_length = if editor.grid_settings.snap && !free {
+            step
+        } else {
+            step.min(0.125)
+        }
+        .max(MIN_LENGTH);
+        if left {
+            // Keep every release beat fixed. The first member reaching a boundary stops the group.
+            for member in &selected {
+                let note = member.note;
+                let first = if clips.multi() {
+                    member.clip.source_bounds().start
+                } else {
+                    0.
+                };
+                delta = delta.clamp(
+                    (first - note.start).min(0.),
+                    (note.end - note.start - min_length).max(0.),
+                );
+            }
+        }
+        let mut edits = Vec::new();
+        if delta.abs() < 1e-9 {
+            return edits;
+        }
+        let painter = ui.painter().with_clip_rect(grid.canvas);
+        let mut retimed = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for member in selected {
+            let note = member.note;
+            let length = note.end - note.start;
+            let (start, next) = if left {
+                let start = (note.start + delta).max(0.);
+                (start, note.end - start)
+            } else {
+                let change = delta.max((min_length - length).min(0.));
+                let Some(next) = clip_set::resized_length(member, change) else {
+                    continue;
+                };
+                (note.start, next)
+            };
+            // Shortening a note can strand expression points beyond its end. The
+            // session transform scales their times and preserves linked notes' extra fields.
+            let data = member.data();
+            if next < length && data["mpe"].is_object() {
+                let update = ndms_session::SessionNote {
+                    pitch: note.pitch as u8,
+                    start,
+                    length: next,
+                    velocity: number(&data["velocity"], 1.),
+                    articulation: data["articulation"].as_u64().unwrap_or(0) as u32,
+                };
+                retimed
+                    .entry(member.clip.target.id)
+                    .or_default()
+                    .push((member.id, Some(update)));
+            } else {
+                if left {
+                    edits.push(Command::MoveNote {
+                        note: member.id,
+                        start,
+                    });
+                }
+                edits.push(Command::SetNoteLength {
+                    note: member.id,
+                    length: next,
+                });
+            }
+            clip_set::paint_pitch(
+                &painter,
+                clips,
+                grid,
+                member.clip,
+                start,
+                start + next,
+                note.pitch as u8,
+            );
+        }
+        edits.extend(
+            retimed
+                .into_iter()
+                .map(|(clip, changes)| Command::TransformMidiNotes {
+                    clip,
+                    changes,
+                    additions: Vec::new(),
+                }),
+        );
+        edits
+    }
+}
 impl Editor {
     pub(super) fn capture_note_press(
         &mut self,
@@ -41,7 +187,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn drag_velocity(
+    fn drag_velocity(
         &self,
         ui: &Ui,
         clips: &ClipSet<'_>,

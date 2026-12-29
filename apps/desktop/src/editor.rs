@@ -197,13 +197,12 @@ struct NoteDrag {
 }
 
 enum NoteDragKind {
-    Velocity(NoteId),
-    Edit {
+    Handle(note_handles::Handle),
+    Move {
         note: NoteId,
         start: f64,
         length: f64,
         pitch: u8,
-        resize: bool,
     },
     MoveGroup {
         start: f64,
@@ -2002,21 +2001,28 @@ impl Editor {
                 } else {
                     self.note.map(|note| {
                         let original = &notes[index];
-                        let resize = anchor.x >= (rect.right() - 5.0).max(rect.center().x);
-                        if !resize && grid.velocity_zone(rect, anchor, modifiers) {
-                            NoteDragKind::Velocity(note)
-                        } else if self.selected_notes.len() > 1 && !resize {
+                        if let Some(member) = clips.active.note(index)
+                            && let Some(handle) = note_handles::Handle::hit(
+                                grid,
+                                member,
+                                0.,
+                                rect.intersect(canvas),
+                                anchor,
+                                modifiers,
+                            )
+                        {
+                            NoteDragKind::Handle(handle)
+                        } else if self.selected_notes.len() > 1 {
                             NoteDragKind::MoveGroup {
                                 start: original.start,
                                 notes: self.selected_note_indices(ids),
                             }
                         } else {
-                            NoteDragKind::Edit {
+                            NoteDragKind::Move {
                                 note,
                                 start: original.start,
                                 length: original.end - original.start,
                                 pitch: original.pitch as u8,
-                                resize,
                             }
                         }
                     })
@@ -2039,44 +2045,36 @@ impl Editor {
             let free = ui.input(|input| input.modifiers.alt);
             let snap = |beat| if free { beat } else { self.snap(target, beat) };
             match &drag.kind {
-                NoteDragKind::Velocity(note) => {
-                    let edits = self.drag_velocity(ui, clips, *note, drag.anchor, pointer);
+                NoteDragKind::Handle(handle) => {
+                    let edits = handle.preview(self, ui, clips, grid, drag.anchor, pointer);
                     if drag_stopped {
                         out.extend(edits);
                     } else {
                         self.multi_clip.set_preview(drag.stamp, edits);
                     }
                 }
-                NoteDragKind::Edit {
+                NoteDragKind::Move {
                     note,
                     start,
                     length: note_length,
                     pitch,
-                    resize,
                 } => {
                     let (start, note_length, pitch) = (*start, *note_length, *pitch);
                     let mut next_start = start;
-                    let mut next_length = note_length;
-                    let mut next_pitch = pitch;
-                    if *resize {
-                        next_length = (snap(start + note_length + delta) - start)
-                            .clamp(MIN_LENGTH, (length - start).max(MIN_LENGTH));
-                    } else {
-                        if delta.abs() > 1e-9 {
-                            next_start += bounded_note_delta(
-                                start,
-                                start + note_length,
-                                length,
-                                snap(start + delta) - start,
-                            );
-                        }
-                        next_pitch =
-                            pitches.step(pitch, (pixel.y / grid.row_height).round() as isize);
+                    if delta.abs() > 1e-9 {
+                        next_start += bounded_note_delta(
+                            start,
+                            start + note_length,
+                            length,
+                            snap(start + delta) - start,
+                        );
                     }
+                    let next_pitch =
+                        pitches.step(pitch, (pixel.y / grid.row_height).round() as isize);
                     if grid.visible_pitch(next_pitch) {
                         paint_note_preview(
                             &body,
-                            grid.note_rect(next_start, next_start + next_length, next_pitch),
+                            grid.note_rect(next_start, next_start + note_length, next_pitch),
                         );
                     }
                     if drag_stopped {
@@ -2084,12 +2082,6 @@ impl Editor {
                             out.push(Command::MoveNote {
                                 note: *note,
                                 start: next_start,
-                            });
-                        }
-                        if (next_length - note_length).abs() > 1e-9 {
-                            out.push(Command::SetNoteLength {
-                                note: *note,
-                                length: next_length,
                             });
                         }
                         if next_pitch != pitch {

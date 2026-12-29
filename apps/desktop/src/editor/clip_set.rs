@@ -44,7 +44,7 @@ impl<'a> OpenClip<'a> {
         })
     }
 
-    fn source_bounds(self) -> Range<f64> {
+    pub(super) fn source_bounds(self) -> Range<f64> {
         self.region.map_or(
             0.0..(self.target.clip.end - self.target.clip.start),
             |region| region.begin..region.end,
@@ -93,7 +93,6 @@ pub(super) struct VisibleNote<'a> {
     pub(super) note: RollNote<'a>,
     pub(super) offset: f64,
     pub(super) rect: Rect,
-    pub(super) right_edge: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -297,8 +296,6 @@ impl<'a> ClipSet<'a> {
                         note: clip.note(index)?,
                         offset,
                         rect,
-                        right_edge: note.end <= bounds.end + EPS
-                            && grid.x(note.end + offset) <= grid.canvas.right(),
                     })
                 }));
             }
@@ -729,15 +726,9 @@ struct Drag {
 }
 
 enum DragKind {
-    Velocity(NoteId),
-    Marquee {
-        extend: bool,
-    },
-    Move {
-        note: NoteId,
-        time: f64,
-        resize: bool,
-    },
+    Handle(note_handles::Handle),
+    Marquee { extend: bool },
+    Move { note: NoteId, time: f64 },
 }
 
 impl MultiClip {
@@ -1289,17 +1280,16 @@ impl Editor {
             let kind = if let Some(hit) = ClipSet::hit(visible, anchor) {
                 let note = hit.note;
                 self.pick_roll_note(clips, note, extend);
-                let resize =
-                    hit.right_edge && anchor.x >= (hit.rect.right() - 5.0).max(hit.rect.center().x);
                 if extend {
                     None
-                } else if !resize && grid.velocity_zone(hit.rect, anchor, modifiers) {
-                    Some(DragKind::Velocity(note.id))
+                } else if let Some(handle) =
+                    note_handles::Handle::hit(grid, note, hit.offset, hit.rect, anchor, modifiers)
+                {
+                    Some(DragKind::Handle(handle))
                 } else {
                     Some(DragKind::Move {
                         note: note.id,
                         time: note.note.start + hit.offset,
-                        resize,
                     })
                 }
             } else {
@@ -1317,8 +1307,8 @@ impl Editor {
         {
             let mut edits = Vec::new();
             match drag.kind {
-                DragKind::Velocity(note) => {
-                    edits = self.drag_velocity(ui, clips, note, drag.anchor, pointer);
+                DragKind::Handle(handle) => {
+                    edits = handle.preview(self, ui, clips, grid, drag.anchor, pointer);
                 }
                 DragKind::Marquee { extend } => {
                     let rect = Rect::from_two_pos(drag.anchor, pointer).intersect(grid.canvas);
@@ -1336,48 +1326,27 @@ impl Editor {
                         self.update_note_index(clips.active.target);
                     }
                 }
-                DragKind::Move { note, time, resize } => {
+                DragKind::Move { note, time } => {
                     let movement = pointer - drag.anchor;
                     let beat_delta = f64::from(movement.x) / grid.zoom;
                     let free = ui.input(|input| input.modifiers.alt);
-                    if resize {
-                        if let Some(member) = clips.note(note) {
-                            let original = member.note;
-                            let length = original.end - original.start;
-                            let end = time + length;
-                            let delta = snap_delta(self, clips, end, beat_delta, free);
-                            if let Some(next) = resized_length(member, delta) {
-                                edits.push(Command::SetNoteLength { note, length: next });
-                                paint_pitch(
-                                    painter,
-                                    clips,
-                                    grid,
-                                    member.clip,
-                                    original.start,
-                                    original.start + next,
-                                    original.pitch as u8,
-                                );
-                            }
-                        }
-                    } else {
-                        let notes = self.selected_roll_notes(clips, Some(note));
-                        let delta = clips.bounded_move_delta(
-                            &notes,
-                            snap_delta(self, clips, time, beat_delta, free),
-                        );
-                        let shift = (movement.y / grid.row_height).round() as isize;
-                        self.move_roll_notes(
-                            clips,
-                            &notes,
-                            grid.pitches,
-                            delta,
-                            shift,
-                            |clip, start, end, pitch| {
-                                paint_pitch(painter, clips, grid, clip, start, end, pitch);
-                            },
-                            &mut edits,
-                        );
-                    }
+                    let notes = self.selected_roll_notes(clips, Some(note));
+                    let delta = clips.bounded_move_delta(
+                        &notes,
+                        snap_delta(self, clips, time, beat_delta, free),
+                    );
+                    let shift = (movement.y / grid.row_height).round() as isize;
+                    self.move_roll_notes(
+                        clips,
+                        &notes,
+                        grid.pitches,
+                        delta,
+                        shift,
+                        |clip, start, end, pitch| {
+                            paint_pitch(painter, clips, grid, clip, start, end, pitch);
+                        },
+                        &mut edits,
+                    );
                 }
             }
             if stopped {
@@ -1710,7 +1679,13 @@ impl Editor {
     }
 }
 
-fn snap_delta(editor: &Editor, clips: &ClipSet<'_>, time: f64, delta: f64, free: bool) -> f64 {
+pub(super) fn snap_delta(
+    editor: &Editor,
+    clips: &ClipSet<'_>,
+    time: f64,
+    delta: f64,
+    free: bool,
+) -> f64 {
     if delta.abs() > EPS && !free && editor.grid_settings.snap {
         let time = clips.origin + time;
         editor.edit_grid(clips.active.target).snap(time + delta) - time
@@ -1719,7 +1694,7 @@ fn snap_delta(editor: &Editor, clips: &ClipSet<'_>, time: f64, delta: f64, free:
     }
 }
 
-fn resized_length(member: RollNote<'_>, delta: f64) -> Option<f64> {
+pub(super) fn resized_length(member: RollNote<'_>, delta: f64) -> Option<f64> {
     let note = member.note;
     let before = note.end - note.start;
     let max = member.clip.source_bounds().end - note.start;
