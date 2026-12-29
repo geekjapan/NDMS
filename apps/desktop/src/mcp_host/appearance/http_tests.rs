@@ -475,6 +475,18 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
             .unwrap()
             .starts_with("iVBORw0KGgo")
     );
+    let rendered = read(
+        &mut app,
+        "preview_theme",
+        json!({"theme":theme.to_string(),"surfaces":["mixer"]}),
+    );
+    assert_eq!(result(&rendered)["rendered"], json!(["mixer"]));
+    let image = rendered["result"]["content"][2]["data"].as_str().unwrap();
+    let image = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, image).unwrap();
+    // The PNG header holds the width and height after the IHDR tag.
+    assert_eq!(&image[12..16], b"IHDR");
+    let side = |at: usize| u32::from_be_bytes(image[at..at + 4].try_into().unwrap());
+    assert_eq!([side(16), side(20)], [1200, 520]);
     assert_eq!(appearance(&mut app)["worn"], "ndms-studio");
     assert_disabled(&read(&mut app, "stop_preview", json!({})));
     let session = &app.workspace.as_ref().unwrap().session;

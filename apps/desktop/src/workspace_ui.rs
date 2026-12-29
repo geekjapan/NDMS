@@ -2161,11 +2161,11 @@ impl Desktop {
             dock::MAIN_HEIGHT
         };
         let edge = dock::Edge::Mixer(fitted);
-        let height = edge.size(
-            ctx,
-            &mut self.settings.current.dock_sizes.mixer,
-            available - main_height,
-        );
+        let mut cap = available - main_height;
+        if !detail_docked {
+            cap = cap.max(fitted.minimum.min(available - dock::LEAST_MAIN_HEIGHT));
+        }
+        let height = edge.size(ctx, &mut self.settings.current.dock_sizes.mixer, cap);
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
             .exact_height(height + grip as f32)
@@ -2227,27 +2227,24 @@ impl Desktop {
                 if !self.show_mixer || self.detached {
                     return;
                 }
-                let strips = |ui: &mut Ui| {
-                    let selected = mixer_selection(workspace);
-                    let result = mixer::show_with_stereo(
-                        ui,
-                        &workspace.song,
-                        &workspace.session,
-                        selected,
-                        self.playback.mixer_meters(&workspace.session),
-                        self.playback.playing,
-                        self.playback.mixer_stereo(&workspace.session),
-                        Some(mixer::Readback {
-                            folded_groups: &workspace.arrangement.folded_groups,
-                            beat: self.playback.beat,
-                            master: self.playback.mixer_master_controls(&workspace.session),
-                            cue: self.playback.cue_monitor(&workspace.session),
-                        }),
-                        mixer::CueOutput::read(&self.playback),
-                    );
-                    take_mixer(result, workspace, actions);
-                };
-                scroll_short_mixer(ui, height < heights.minimum, strips);
+                let selected = mixer_selection(workspace);
+                let result = mixer::show_with_stereo(
+                    ui,
+                    &workspace.song,
+                    &workspace.session,
+                    selected,
+                    self.playback.mixer_meters(&workspace.session),
+                    self.playback.playing,
+                    self.playback.mixer_stereo(&workspace.session),
+                    Some(mixer::Readback {
+                        folded_groups: &workspace.arrangement.folded_groups,
+                        beat: self.playback.beat,
+                        master: self.playback.mixer_master_controls(&workspace.session),
+                        cue: self.playback.cue_monitor(&workspace.session),
+                    }),
+                    mixer::CueOutput::read(&self.playback),
+                );
+                take_mixer(result, workspace, actions);
                 if heights != dock::mixer_heights(ctx)
                     && ctx.current_pass_index() == 0
                     && ctx.input(|input| input.events.is_empty())
@@ -2325,31 +2322,26 @@ impl Desktop {
                     if dock.get() {
                         return;
                     }
-                    // A window manager can give less than the requested minimum.
-                    let minimum = mixer::heights(ctx, ctx.viewport_id()).minimum;
-                    let short = ui.available_height() + 1. < minimum;
-                    scroll_short_mixer(ui, short, |ui| {
-                        take_mixer(
-                            mixer::show_with_stereo(
-                                ui,
-                                &workspace.song,
-                                &workspace.session,
-                                selected,
-                                self.playback.mixer_meters(&workspace.session),
-                                self.playback.playing,
-                                self.playback.mixer_stereo(&workspace.session),
-                                Some(mixer::Readback {
-                                    folded_groups: &workspace.arrangement.folded_groups,
-                                    beat: self.playback.beat,
-                                    master: self.playback.mixer_master_controls(&workspace.session),
-                                    cue: self.playback.cue_monitor(&workspace.session),
-                                }),
-                                mixer::CueOutput::read(&self.playback),
-                            ),
-                            workspace,
-                            actions,
-                        );
-                    });
+                    take_mixer(
+                        mixer::show_with_stereo(
+                            ui,
+                            &workspace.song,
+                            &workspace.session,
+                            selected,
+                            self.playback.mixer_meters(&workspace.session),
+                            self.playback.playing,
+                            self.playback.mixer_stereo(&workspace.session),
+                            Some(mixer::Readback {
+                                folded_groups: &workspace.arrangement.folded_groups,
+                                beat: self.playback.beat,
+                                master: self.playback.mixer_master_controls(&workspace.session),
+                                cue: self.playback.cue_monitor(&workspace.session),
+                            }),
+                            mixer::CueOutput::read(&self.playback),
+                        ),
+                        workspace,
+                        actions,
+                    );
                 };
                 if class == ViewportClass::Embedded {
                     // Embedded windows are measured on the parent viewport.
@@ -3906,19 +3898,6 @@ fn peek_session_tab(response: &egui::Response, stamp: ndms_session::Stamp) -> bo
     }
     ctx.data_mut(|data| data.remove::<(ClipSample, f64)>(key));
     true
-}
-
-fn scroll_short_mixer(ui: &mut Ui, short: bool, strips: impl FnOnce(&mut Ui)) {
-    if !short {
-        return strips(ui);
-    }
-    egui::ScrollArea::vertical()
-        .id_salt("short-mixer")
-        .min_scrolled_height(0.)
-        .show(ui, |ui| {
-            ui.set_max_height(mixer::heights(ui.ctx(), ui.ctx().viewport_id()).minimum);
-            strips(ui);
-        });
 }
 
 fn mixer_toolbar(
