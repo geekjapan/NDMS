@@ -9,6 +9,7 @@ pub(crate) mod audio_view;
 mod clip_set;
 mod fold;
 mod lanes;
+mod note_handles;
 mod pattern;
 mod pitch_expression;
 mod playhead;
@@ -94,7 +95,7 @@ pub(crate) struct Editor {
     note_index: usize,
     note_copy: Option<PendingNoteCopy>,
     duplicate_feedback: Option<&'static str>,
-    note_press: Option<(Stamp, bool)>,
+    note_press: Option<(Stamp, Modifiers)>,
     drag: Option<NoteDrag>,
     multi_clip: MultiClip,
     first: f64,
@@ -196,6 +197,7 @@ struct NoteDrag {
 }
 
 enum NoteDragKind {
+    Velocity(NoteId),
     Edit {
         note: NoteId,
         start: f64,
@@ -791,6 +793,7 @@ impl Editor {
         {
             self.note_press = None;
             self.drag = None;
+            self.multi_clip.cancel_drag();
         }
         if let Some((stamp, clip, name)) = self.palette_transform.take()
             && stamp == session.stamp()
@@ -1985,25 +1988,13 @@ impl Editor {
         {
             return;
         }
-        if !cancelled
-            && (response.is_pointer_button_down_on() || clicked)
-            && let Some(shift) = ui.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: pressed,
-                        pressed: true,
-                        modifiers,
-                    } if *pressed == button && canvas.contains(*pos) => Some(modifiers.shift),
-                    _ => None,
-                })
-            })
-        {
-            self.note_press = Some((target.session.stamp(), shift));
+        if !cancelled {
+            self.capture_note_press(&response, canvas, target.session.stamp());
         }
         if drag_started
-            && let (Some((stamp, shift)), Some(anchor)) = (self.note_press.take(), press)
+            && let (Some((stamp, modifiers)), Some(anchor)) = (self.note_press.take(), press)
         {
+            let shift = modifiers.shift;
             let kind = if let Some((index, rect)) = hit {
                 self.pick_note(target, index, shift);
                 if shift {
@@ -2012,7 +2003,9 @@ impl Editor {
                     self.note.map(|note| {
                         let original = &notes[index];
                         let resize = anchor.x >= (rect.right() - 5.0).max(rect.center().x);
-                        if self.selected_notes.len() > 1 && !resize {
+                        if !resize && grid.velocity_zone(rect, anchor, modifiers) {
+                            NoteDragKind::Velocity(note)
+                        } else if self.selected_notes.len() > 1 && !resize {
                             NoteDragKind::MoveGroup {
                                 start: original.start,
                                 notes: self.selected_note_indices(ids),
@@ -2046,6 +2039,14 @@ impl Editor {
             let free = ui.input(|input| input.modifiers.alt);
             let snap = |beat| if free { beat } else { self.snap(target, beat) };
             match &drag.kind {
+                NoteDragKind::Velocity(note) => {
+                    let edits = self.drag_velocity(ui, clips, *note, drag.anchor, pointer);
+                    if drag_stopped {
+                        out.extend(edits);
+                    } else {
+                        self.multi_clip.set_preview(drag.stamp, edits);
+                    }
+                }
                 NoteDragKind::Edit {
                     note,
                     start,
@@ -2148,12 +2149,14 @@ impl Editor {
             }
         }
         if drag_stopped {
+            self.multi_clip.cancel_drag();
             self.drag = None;
         }
         if clicked
             && let Some(pointer) = click_pos
-            && let Some((_, shift)) = self.note_press.take()
+            && let Some((_, modifiers)) = self.note_press.take()
         {
+            let shift = modifiers.shift;
             let beat = grid.beat(pointer.x);
             if (0.0..length).contains(&beat) {
                 self.anchor = beat;

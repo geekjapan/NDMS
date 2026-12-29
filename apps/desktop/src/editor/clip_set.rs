@@ -729,6 +729,7 @@ struct Drag {
 }
 
 enum DragKind {
+    Velocity(NoteId),
     Marquee {
         extend: bool,
     },
@@ -1207,7 +1208,7 @@ impl Editor {
         self.update_note_index(clips.active.target);
     }
 
-    fn selected_roll_notes<'a>(
+    pub(super) fn selected_roll_notes<'a>(
         &self,
         clips: &ClipSet<'a>,
         focus: Option<NoteId>,
@@ -1274,38 +1275,33 @@ impl Editor {
         let started = !cancelled && response.drag_started_by(button);
         let stopped = !cancelled && response.drag_stopped_by(button);
         let pointer = response.interact_pointer_pos();
-        if !cancelled
-            && (response.is_pointer_button_down_on() || clicked)
-            && let Some(shift) = ui.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers,
-                    } if grid.canvas.contains(*pos) => Some(modifiers.shift),
-                    _ => None,
-                })
-            })
-        {
-            self.note_press = Some((stamp, shift));
+        if !cancelled {
+            self.capture_note_press(response, grid.canvas, stamp);
         }
         if started
-            && let (Some((stamp, extend)), Some(anchor)) = (
+            && let (Some((stamp, modifiers)), Some(anchor)) = (
                 self.note_press.take(),
                 ui.input(|input| input.pointer.press_origin())
                     .filter(|p| grid.canvas.contains(*p)),
             )
         {
+            let extend = modifiers.shift;
             let kind = if let Some(hit) = ClipSet::hit(visible, anchor) {
                 let note = hit.note;
                 self.pick_roll_note(clips, note, extend);
-                (!extend).then_some(DragKind::Move {
-                    note: note.id,
-                    time: note.note.start + hit.offset,
-                    resize: hit.right_edge
-                        && anchor.x >= (hit.rect.right() - 5.0).max(hit.rect.center().x),
-                })
+                let resize =
+                    hit.right_edge && anchor.x >= (hit.rect.right() - 5.0).max(hit.rect.center().x);
+                if extend {
+                    None
+                } else if !resize && grid.velocity_zone(hit.rect, anchor, modifiers) {
+                    Some(DragKind::Velocity(note.id))
+                } else {
+                    Some(DragKind::Move {
+                        note: note.id,
+                        time: note.note.start + hit.offset,
+                        resize,
+                    })
+                }
             } else {
                 Some(DragKind::Marquee { extend })
             };
@@ -1321,6 +1317,9 @@ impl Editor {
         {
             let mut edits = Vec::new();
             match drag.kind {
+                DragKind::Velocity(note) => {
+                    edits = self.drag_velocity(ui, clips, note, drag.anchor, pointer);
+                }
                 DragKind::Marquee { extend } => {
                     let rect = Rect::from_two_pos(drag.anchor, pointer).intersect(grid.canvas);
                     paint_note_preview(painter, rect);
@@ -1391,11 +1390,12 @@ impl Editor {
             self.multi_clip.cancel_drag();
         }
         if clicked
-            && let (Some(pointer), Some((_, shift))) = (
+            && let (Some(pointer), Some((_, modifiers))) = (
                 pointer.filter(|pos| grid.canvas.contains(*pos)),
                 self.note_press.take(),
             )
         {
+            let shift = modifiers.shift;
             self.anchor = grid.beat(pointer.x);
             if let Some(hit) = ClipSet::hit(visible, pointer) {
                 self.pick_roll_note(clips, hit.note, shift);

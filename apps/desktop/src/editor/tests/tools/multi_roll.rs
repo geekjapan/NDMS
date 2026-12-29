@@ -1244,3 +1244,76 @@ fn roll_scrollbar_tracks_dock_width_and_the_strip_preserves_the_zoom_anchor() {
     assert_eq!(thumb.left(), bar.left());
     assert!(!roll.session.can_undo());
 }
+
+#[test]
+fn velocity_drag_preserves_fractional_levels_and_cancels_without_an_undo_entry() {
+    let mut roll = Roll::new();
+    let original = roll.session.document().manifest().clone();
+    let start = roll.at(1., 60) - vec2(0., 4.);
+    let up = start - vec2(0., 20.);
+    let stamp = roll.session.stamp();
+    assert!(
+        roll.button(start, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    let (output, edits) = roll.frame(vec![Event::PointerMoved(up)]);
+    assert!(edits.is_empty());
+    assert!(
+        output.shapes.iter().any(
+            |shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == "Velocity 112")
+        )
+    );
+    let (_, live) = roll.editor.piano_preview(stamp).unwrap();
+    assert!(
+        matches!(live, [Command::SetNoteVelocity{velocity, ..}] if (*velocity-(0.8+10./127.)).abs()<1e-8)
+    );
+    roll.choose(Key::Escape);
+    assert!(roll.editor.piano_preview(stamp).is_none());
+    assert!(
+        roll.button(up, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.stroke(&[start, up, start]).is_empty());
+    assert!(roll.editor.piano_preview(stamp).is_none());
+    assert!(!roll.session.can_undo());
+    let edits = roll.stroke(&[start, up]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let expected = roll.session.document().manifest().clone();
+    for clip in [0, 1] {
+        assert_eq!(roll.notes(clip)[0]["velocity"], json!(0.8 + 10. / 127.));
+        assert_eq!(roll.notes(clip)[0]["pitch"], 60);
+        assert_eq!(roll.notes(clip)[0]["extension"], json!({"tag":5+clip}));
+    }
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &original);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &expected);
+}
+
+#[test]
+fn velocity_drag_limits_the_whole_selection_across_tracks_and_leaves_no_change_at_the_limit() {
+    let mut roll = selected_roll(false, false);
+    let original = roll.session.document().manifest().clone();
+    let (canvas, _) = grid(&mut roll);
+    let a = at(canvas, 2.75, 60);
+    let b = at(canvas, 8.5, 63);
+    assert!(roll.click(a, Modifiers::NONE).is_empty());
+    assert!(roll.click(b, Modifiers::SHIFT).is_empty());
+    let anchor = b - vec2(0., 4.);
+    let up = anchor - vec2(0., 80.);
+    let edits = roll.stroke(&[anchor, up]);
+    assert_eq!(edits.len(), 2);
+    roll.apply(&edits);
+    let result = roll.session.document().manifest().clone();
+    let note = |track: usize| &result["tracks"][track]["midiClips"][0]["notes"][0];
+    assert_eq!(note(0)["velocity"], 1.);
+    assert!((note(1)["velocity"].as_f64().unwrap() - 0.9).abs() < 1e-8);
+    assert_eq!(note(1)["start"], 0.25);
+    assert!(roll.stroke(&[anchor, up]).is_empty());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &original);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &result);
+}
