@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{CString, c_char},
     path::Path,
     ptr,
@@ -427,6 +427,86 @@ pub(crate) fn read_param(
     read_params(document, track_index, track_id)?
         .get(parameter)
         .copied()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Receiver {
+    Parameter(usize),
+    Insert { id: u64, parameter: i32 },
+}
+
+// A gesture can change only the receivers. Store their actual values, since
+// a manual edit may have moved them independently of the macro position.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MacroSnapshot {
+    position: f32,
+    receivers: BTreeMap<Receiver, f32>,
+}
+
+impl MacroSnapshot {
+    pub(crate) fn read(
+        document: &ProjectDocument,
+        track: usize,
+        id: i32,
+        parameter: usize,
+    ) -> Option<Self> {
+        if !(MACRO..BANK).contains(&parameter) {
+            return None;
+        }
+        let state = RhythmState::read(document, track, id).ok()?;
+        let mut receivers = BTreeMap::new();
+        for mapping in &state.mappings {
+            if mapping.mac != (parameter - MACRO) as i32 {
+                continue;
+            }
+            if mapping.device < 0 {
+                let index = mapping.parameter as usize;
+                receivers.insert(
+                    Receiver::Parameter(index),
+                    *state.params[..MACRO].get(index)?,
+                );
+            } else {
+                let effect = state
+                    .devices
+                    .get(mapping.voice as usize)?
+                    .get(mapping.device as usize)?;
+                receivers.insert(
+                    Receiver::Insert {
+                        id: effect.id,
+                        parameter: mapping.parameter,
+                    },
+                    effect.parameter(mapping.parameter)?.1,
+                );
+            }
+        }
+        Some(Self {
+            position: state.params[parameter],
+            receivers,
+        })
+    }
+
+    pub(crate) fn restore(
+        self,
+        document: &ProjectDocument,
+        track: usize,
+        id: i32,
+        parameter: usize,
+    ) -> Result<ProjectDocument, NotaResult> {
+        let mut state = RhythmState::read(document, track, id)?;
+        *state.params.get_mut(parameter).ok_or(INVALID)? = self.position;
+        for (receiver, value) in self.receivers {
+            match receiver {
+                Receiver::Parameter(index) => state.params[index] = value,
+                Receiver::Insert { id, parameter } => {
+                    if let Some(effect) = state.devices.iter_mut().flatten().find(|fx| fx.id == id)
+                    {
+                        effect.set(parameter, value)?;
+                    }
+                }
+            }
+        }
+        put_state(document, track, &state.encode(), |_| {})
+    }
 }
 
 pub(crate) fn write_param(
