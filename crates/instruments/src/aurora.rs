@@ -435,12 +435,16 @@ impl BendBlock {
         self.pending.start = (self.cursor + frames).min(self.pending.end);
     }
 
-    fn next(&mut self, patch: &Patch) -> f64 {
-        if self.cursor == self.pending.start {
+    /// The held rack wheel stands in for the patch and for its automation.
+    fn next(&mut self, patch: &Patch, held: Option<f32>) -> f64 {
+        let value = if let Some(value) = held {
+            value
+        } else if self.cursor == self.pending.start {
             return patch.bend;
-        }
-        let value = self.values[self.cursor].clamp(0.0, 1.0);
-        self.cursor += 1;
+        } else {
+            self.cursor += 1;
+            self.values[self.cursor - 1].clamp(0.0, 1.0)
+        };
         if !value.is_finite() {
             return patch.bend;
         }
@@ -454,6 +458,7 @@ impl BendBlock {
 
 pub(crate) struct Aurora {
     bend_block: BendBlock,
+    pitch_preview: Option<f32>,
     patch: Patch,
     tables: &'static [f32],
     voices: [Voice; VOICES],
@@ -672,6 +677,7 @@ impl Aurora {
             global: [0.0; 3],
             mod_wheel: p[ModWheel],
             midi_bend: 0.,
+            pitch_preview: None,
             bend_block: BendBlock {
                 values: [0.5; AURORA_BEND_FRAMES],
                 pending: 0..0,
@@ -834,7 +840,7 @@ impl Aurora {
 
     fn tick_modulation(&mut self, increment: [f64; 2]) -> Modulation {
         Modulation {
-            bend: self.bend_block.next(&self.patch),
+            bend: self.bend_block.next(&self.patch, self.pitch_preview),
             filters: self.smoothing.tick(),
             lfo: [
                 self.lfo[0].tick(increment[0]),
@@ -1047,6 +1053,10 @@ impl VoiceEngine for Aurora {
             RCurve as usize,
             [self.params[RCurve], self.params[EnvExp]],
         )
+    }
+
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
     }
 
     fn aurora_bend_block(&mut self, frames: usize) -> Option<&mut [f32]> {
