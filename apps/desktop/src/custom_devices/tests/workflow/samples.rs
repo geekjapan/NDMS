@@ -38,6 +38,50 @@ fn pick(editor: &mut Editor, path: &Path) {
 }
 
 #[test]
+fn f2392_reinspection_distinguishes_an_empty_slot_from_a_returned_wav() {
+    use super::super::{Action, Approvals, inspect};
+    use std::fs;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("source.nota");
+    let (session, _) = project(&root);
+    let wav = mono_wav();
+    let file = root.join(format!("custom/samples/{}.wav", ProgramDigest::of(&wav)));
+    let stamp = session.stamp();
+    let stage = DeviceKind::Instrument;
+    let mut approvals = Approvals::default();
+    let approve = |a: &mut Approvals, review| a.apply(&session, Action::Approve { stamp, review });
+
+    fs::remove_file(&file).unwrap();
+    let partial = inspect(&mut approvals, &session, stage);
+    fs::write(&file, &wav).unwrap();
+    assert!(approve(&mut approvals, partial.clone()).is_err());
+    assert!(approvals.telemetry(&partial, stamp).is_none());
+    fs::remove_file(&file).unwrap();
+    approve(&mut approvals, partial.clone()).unwrap();
+    let old = approvals.telemetry(&partial, stamp).unwrap().clone();
+
+    // Files may return without a project edit or a change in the saved state.
+    fs::write(&file, &wav).unwrap();
+    let restored = inspect(&mut approvals, &session, stage);
+    assert_eq!(partial.state.to_bytes(), restored.state.to_bytes());
+    assert!(approvals.telemetry(&restored, stamp).is_none());
+    fs::write(&file, b"invalid").unwrap();
+    assert!(approve(&mut approvals, restored.clone()).is_err());
+    assert!(Arc::ptr_eq(
+        approvals.telemetry(&partial, stamp).unwrap(),
+        &old
+    ));
+    fs::write(&file, wav).unwrap();
+    approve(&mut approvals, restored.clone()).unwrap();
+    assert!(!Arc::ptr_eq(
+        approvals.telemetry(&restored, stamp).unwrap(),
+        &old
+    ));
+}
+
+#[test]
 fn f2392_missing_wav_keeps_the_other_slot_audible_and_can_be_repaired() {
     use crate::custom_devices::Review;
     use ndms_session::Command;
@@ -104,6 +148,10 @@ fn f2392_missing_wav_keeps_the_other_slot_audible_and_can_be_repaired() {
     );
     assert_eq!(editor.render(), [[pan, 0.0]; 128]);
     assert_eq!(read(&editor).state.to_bytes(), saved);
+    let incomplete = root.join("incomplete.nota");
+    assert!(crate::files::save_copy(editor.session().document(), &incomplete, false).is_err());
+    assert!(!incomplete.exists());
+    assert_eq!(fs::read(path.join("project.json")).unwrap(), manifest);
     let target = device(editor.session(), stage);
     editor.app.dispatch(
         crate::Action::Commands(vec![restore(target.id)]),
