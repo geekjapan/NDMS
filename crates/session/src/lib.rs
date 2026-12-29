@@ -84,7 +84,9 @@ mod session_slots;
 pub use ndms_clip::{on_project_clock, warp_play_window};
 pub use session_slots::{SessionAudioDuration, warped_audio_length};
 mod strata;
-pub use strata::{STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo};
+pub use strata::{
+    STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo, StrataTarget,
+};
 mod studio;
 mod track_authoring;
 pub use track_authoring::TrackSnapshot;
@@ -115,7 +117,7 @@ pub use device::{
     preset, pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
-    read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
+    NotaPlugin, read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;

@@ -217,7 +217,7 @@ impl Receipt {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), SessionError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), SessionError> {
     if name
         .strip_prefix("Sample ")
         .filter(|ordinal| ordinal.bytes().all(|byte| byte.is_ascii_digit()))
@@ -371,20 +371,8 @@ pub(crate) fn assign(
                     "existing rack state cannot be safely rewritten",
                 ));
             }
-            let destination = match outer_chain {
-                Some(outer) => crate::rack_transactions::nested_drum(&mut state, outer)?,
-                None => &mut state,
-            };
-            let child = destination
-                .chains
-                .get_mut(chain)
-                .and_then(|chain| chain.effects.get_mut(slot))
-                .filter(|fx| {
-                    fx.kind == 20 && fx.plugin_id.is_empty() && fx.payload.bytes().is_some()
-                })
-                .ok_or(SessionError::InvalidEdit(
-                    "target is not a built-in Chamber effect",
-                ))?;
+            let child =
+                crate::rack_transactions::builtin_effect(&mut state, outer_chain, chain, slot, 20)?;
             let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
             child
                 .params
