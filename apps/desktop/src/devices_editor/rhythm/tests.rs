@@ -309,6 +309,48 @@ fn fx_tab_adds_bypasses_and_removes_per_voice_with_history() {
 }
 
 #[test]
+fn rhythm_kit_controls_match_the_eight_pads_and_kit_effects() {
+    for kit in ndms_instruments::factory_kits::factory_kits() {
+        let controls = ndms_session::FactoryKitRecipe::find(&kit.id)
+            .unwrap()
+            .rhythm_controls(None)
+            .unwrap();
+        let values = controls.parameters();
+        assert_eq!(values[56..58], [kit.swing, kit.humanize], "{}", kit.id);
+        // RhythmVoicePads prefers percussion over the extra clap or snare at 47.
+        let percussion = match kit.id.as_str() {
+            "kompakt" => 50,
+            "velvet" => 48,
+            _ => 47,
+        };
+        for (voice, note) in [36, 38, 39, 37, 42, 46, 45, percussion]
+            .into_iter()
+            .enumerate()
+        {
+            let pad = kit.pads.iter().find(|pad| pad.note == note).unwrap();
+            let base = voice * 7;
+            let region = 60 + voice * 3;
+            assert!(controls.is_sample(voice as u8), "{} {voice}", kit.id);
+            assert_eq!(values[base..base + 2], [0.5, 1.0]);
+            assert_eq!(values[base + 3..base + 5], [1.0, 0.0]);
+            assert_eq!(values[base + 5], (0.8 * pad.gain).clamp(0.0, 1.0));
+            assert_eq!(values[base + 6], 0.5 + 0.5 * pad.pan);
+            assert_eq!(values[region..region + 3], [0.0, 1.0, 0.0]);
+        }
+        assert_eq!(controls.fx_kind(0, 0), Some(17), "{}", kit.id);
+        assert_eq!(controls.fx_kind(7, 0), Some(3), "{}", kit.id);
+        let macros = controls.macros();
+        assert_eq!(macros[3].name, if kit.fx_tape { "Tape" } else { "Drive" });
+        assert_eq!(
+            macros[5].name,
+            if kit.id == "yard" { "Dub" } else { "Echo" }
+        );
+        assert!(macros[3].targets.iter().any(|target| target.voice == 0));
+        assert!(macros[5].targets.iter().any(|target| target.voice == 7));
+    }
+}
+
+#[test]
 fn factory_kits_update_rhythm_sound_and_keep_the_narrow_cards_pattern() {
     use crate::devices_editor::factory_kits::{Jobs, pump_until_changed};
 
@@ -316,6 +358,14 @@ fn factory_kits_update_rhythm_sound_and_keep_the_narrow_cards_pattern() {
     panel.edit(RhythmEdit::SelectBank { bank: 2 });
     panel.edit(RhythmEdit::SelectVoice { voice: 1 });
     let track = panel.session.track_id(0).unwrap();
+    let sound = |session: &ProjectSession| {
+        let track = session.track_id(0).unwrap();
+        let fx = (0..8)
+            .map(|voice| session.rhythm_voice_fx(track, voice).unwrap())
+            .collect::<Vec<_>>();
+        (fx, session.rhythm_macros(track).unwrap())
+    };
+    let old_sound = sound(&panel.session);
     let before = panel.session.rhythm_state(track).unwrap();
     let stamp = panel.session.stamp();
     assert!(panel.click("Factory kit", Modifiers::NONE).is_empty());
@@ -329,6 +379,9 @@ fn factory_kits_update_rhythm_sound_and_keep_the_narrow_cards_pattern() {
     assert_eq!(after.selected_voice, 1);
     assert_eq!(after.sample_sources, [true; 8]);
     assert!(tests::find_text_position(&panel.frame(vec![]).0, "Kit: Kompakt").is_some());
+    let kit_sound = sound(&panel.session);
+    assert_eq!(kit_sound.0[0][0].kind, 17);
+    assert_eq!(kit_sound.1[3].name, "Drive");
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("Rhythm kit.nota");
     ndms_storage::save_as(panel.session.document(), &file).unwrap();
@@ -339,8 +392,13 @@ fn factory_kits_update_rhythm_sound_and_keep_the_narrow_cards_pattern() {
             .unwrap(),
         after
     );
+    assert_eq!(sound(&reopened), kit_sound);
     panel.session.undo(panel.session.stamp()).unwrap();
     assert_eq!(panel.session.rhythm_state(track).unwrap(), before);
+    assert_eq!(sound(&panel.session), old_sound);
+    panel.session.redo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_state(track).unwrap(), after);
+    assert_eq!(sound(&panel.session), kit_sound);
 }
 
 #[test]
