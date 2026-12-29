@@ -3,7 +3,9 @@
 use ndms_engine::Renderer;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, ProjectSession};
+use ndms_session::{
+    AutomationBreakpoint, AutomationPoint, AutomationTarget, Command, ProjectSession,
+};
 use serde_json::{Value, json};
 
 const RATE: u32 = 24_000;
@@ -193,4 +195,95 @@ fn overflowing_a_clip_time_cancels_the_whole_tempo_edit() {
     );
     assert_eq!(session.document().manifest(), &manifest);
     assert_eq!(session.stamp(), stamp);
+}
+
+#[test]
+fn editing_a_tempo_point_and_removing_its_lane_keep_audio_on_the_same_sample() {
+    let (_dir, mut session) = project();
+    let point = |value| AutomationPoint { value, curve: 0. };
+    let target = AutomationTarget::Tempo;
+    for (command, beat) in [
+        (
+            Command::SetAutomationPoint {
+                target,
+                beat: 0.,
+                point: Some(point(60.)),
+            },
+            4.,
+        ),
+        (
+            Command::EditAutomationPointAt {
+                target,
+                beat: 0.,
+                occurrence: 0,
+                point: Some((0., point(90.))),
+            },
+            6.,
+        ),
+        (
+            Command::RemoveAutomationLane {
+                track: None,
+                index: 0,
+            },
+            8.,
+        ),
+    ] {
+        let before = session.document().manifest().clone();
+        session.apply(session.stamp(), &[command]).unwrap();
+        assert_eq!(onset(&samples(session.document(), 0, false)), START + 1);
+        assert_eq!(clips(&session)[0]["startBeat"].as_f64(), Some(beat));
+        assert_eq!(clips(&session)[0]["volumeEnvelope"][1]["beat"], 0.75);
+        assert_eq!(
+            session.document().manifest()["tracks"][1],
+            before["tracks"][1]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(clips(&session)[0]["startBeat"].as_f64(), Some(beat));
+    }
+}
+
+#[test]
+fn retained_seconds_drive_the_displayed_beat_even_for_warped_audio_and_manual_override() {
+    let (_dir, session) = project();
+    let mut manifest = session.document().manifest().clone();
+    let timing = json!({"originalStartBeat":8,"flatBpm":120,"startSeconds":4,"endSeconds":4.5});
+    manifest["tracks"][1]["audioClips"][0]["retainedTiming"] = timing.clone();
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    session
+        .apply_recorded_tempo(
+            session.stamp(),
+            vec![
+                AutomationBreakpoint {
+                    beat: 0.,
+                    value: 120.,
+                    curve: 0.,
+                },
+                AutomationBreakpoint {
+                    beat: 2.,
+                    value: 120.,
+                    curve: 0.,
+                },
+                AutomationBreakpoint {
+                    beat: 2.,
+                    value: 60.,
+                    curve: 0.,
+                },
+            ],
+        )
+        .unwrap();
+    let check = |doc: &ProjectDocument, expected: f64| {
+        let clip = &doc.manifest()["tracks"][1]["audioClips"][0];
+        assert_eq!(clip["startBeat"].as_f64(), Some(expected));
+        assert_eq!(clip["retainedTiming"], timing);
+        assert_eq!(onset(&samples(doc, 1, true)), START);
+    };
+    check(session.document(), 5.);
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+        .unwrap();
+    check(&session.playback_document().unwrap(), 6.);
+    session.reenable_all_automation(session.stamp()).unwrap();
+    check(session.document(), 5.);
 }
