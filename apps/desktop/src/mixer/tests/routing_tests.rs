@@ -440,3 +440,65 @@ fn master_gain_edits_the_project_fader_and_undo_restores_the_default() {
     );
     assert!(!dock.session().can_undo());
 }
+
+#[test]
+fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "tracks":[{"type":1, "name":"Lead"}]
+        }))
+        .unwrap();
+    let mut dock = Dock::new(project, vec2(960.0, 680.0));
+    for id in 1..=17 {
+        dock.app
+            .settings
+            .current
+            .set_performance_midi_input(id, true);
+    }
+    let live = &[(1, "Keys"), (17, "Spare")];
+    let stamp = dock.session().stamp();
+    let frame = dock.open_ports(live);
+    assert!(
+        control(&frame, "Spare · Input limit reached · Ch 1")
+            .1
+            .is_disabled()
+    );
+    dock.midi_frame(live, vec![click(&frame, "Keys · Ch 1")]);
+    let frame = dock.midi_frame(&[(2, "Keys")], vec![]);
+    assert!(control(&frame, "Apply MIDI inputs").1.is_disabled());
+    let missing = format!(
+        "{} · Not connected · Ch 1",
+        crate::record::midi_source_uid(1)
+    );
+    assert_eq!(
+        control(&frame, &missing).1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert_eq!(
+        control(&frame, "Keys · Ch 1").1.toggled(),
+        Some(accesskit::Toggled::False)
+    );
+    let frame = dock.midi_frame(&[(1, "A"), (1, "B")], vec![]);
+    assert!(control(&frame, "Apply MIDI inputs").1.is_disabled());
+    let frame = dock.midi_frame(live, vec![]);
+    assert!(!control(&frame, "Apply MIDI inputs").1.is_disabled());
+    assert_eq!(dock.session().stamp(), stamp);
+    let frame = dock.midi_frame(live, vec![click(&frame, "Keys · Ch 1")]);
+    dock.midi_frame(live, vec![click(&frame, "Apply MIDI inputs")]);
+    let routes = |dock: &Dock| {
+        ndms_session::MidiInputRouting::from_track(
+            &dock.session().document().manifest()["tracks"][0],
+        )
+    };
+    let none = ndms_session::MidiInputRouting::Ports(vec![]);
+    let all = ndms_session::MidiInputRouting::All(u16::MAX);
+    assert_eq!(routes(&reopen(&dock)), none);
+    let frame = dock.open_ports(live);
+    let frame = dock.midi_frame(live, vec![click(&frame, "All inputs")]);
+    dock.midi_frame(live, vec![click(&frame, "Apply MIDI inputs")]);
+    assert_eq!(routes(&reopen(&dock)), all);
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(routes(&dock), none);
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    assert_eq!(routes(&dock), all);
+}

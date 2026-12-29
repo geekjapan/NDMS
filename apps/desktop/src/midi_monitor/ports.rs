@@ -60,7 +60,7 @@ impl Ports {
                 },
             );
         }
-        if let Some(inventory) = inventory {
+        if let Some(inventory) = inventory.filter(|_| known) {
             for port in &inventory.inputs {
                 let uid = midi_source_uid(port.id);
                 let Some(endpoint) = ports.inputs.get_mut(&uid) else {
@@ -152,10 +152,14 @@ impl Ports {
 }
 
 pub(crate) fn overview(ctx: &Context) -> Arc<Ports> {
-    ctx.data_mut(|data| {
+    let snapshot = ctx.data_mut(|data| {
         let id = Id::new(PORTS);
         data.insert_temp(id, true);
-        data.get_temp(id).unwrap_or_default()
+        data.get_temp(id)
+    });
+    snapshot.unwrap_or_else(|| {
+        ctx.request_repaint();
+        Arc::default()
     })
 }
 
@@ -227,17 +231,17 @@ pub(crate) fn prepare(
             ui.label(error);
         }
         let current = MidiInputRouting::from_track(saved);
-        let valid = current == draft.original && match &current {
-            MidiInputRouting::Ports(list) if !saved["midiInputs"].is_null() =>
-                saved["midiInputs"].as_array().is_some_and(|rows| rows.len() == list.len())
-                    && list.iter().enumerate().all(|(i, port)| port.channels != 0 && !list[..i].iter().any(|p| p.uid == port.uid)),
-            _ => true,
-        };
-        if valid {
+        let valid = if current == draft.original && draft.editable(saved) {
             draft.controls(ui, &ports, saved);
+            let ready = draft.ready(&ports);
+            if !ready {
+                ui.label("A new MIDI input is unavailable. Reconnect it or clear its channels.");
+            }
+            ready
         } else {
             ui.label("The saved MIDI inputs changed or cannot be edited safely. Reopen the input settings.");
-        }
+            false
+        };
         ui.separator();
         ui.horizontal(|ui| {
             if ui.add_enabled(valid && draft.input != draft.original, egui::Button::new("Apply MIDI inputs")).clicked() {
@@ -283,6 +287,39 @@ pub(crate) fn prepare(
 }
 
 impl Draft {
+    fn editable(&self, saved: &Value) -> bool {
+        match &self.original {
+            MidiInputRouting::All(mask) => *mask != 0,
+            MidiInputRouting::Ports(list) => {
+                (saved["midiInputs"].is_null()
+                    || saved["midiInputs"]
+                        .as_array()
+                        .is_some_and(|rows| rows.len() == list.len()))
+                    && list.iter().enumerate().all(|(i, port)| {
+                        port.channels != 0 && !list[..i].iter().any(|p| p.uid == port.uid)
+                    })
+            }
+        }
+    }
+
+    fn saved_port(&self, uid: &str) -> bool {
+        matches!(&self.original, MidiInputRouting::Ports(_))
+            && self.original.channels_for(Some(uid)) != 0
+    }
+
+    fn ready(&self, ports: &Ports) -> bool {
+        match &self.input {
+            MidiInputRouting::Ports(list) => list.iter().all(|p| {
+                self.saved_port(&p.uid)
+                    || ports
+                        .inputs
+                        .get(&p.uid)
+                        .is_some_and(|port| port.state == Availability::Available)
+            }),
+            MidiInputRouting::All(_) => true,
+        }
+    }
+
     fn controls(&mut self, ui: &mut Ui, ports: &Ports, saved: &Value) {
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -311,12 +348,14 @@ impl Draft {
                     Availability::Available | Availability::OverLimit | Availability::Ambiguous
                 )
             })
-            .map(|(uid, _)| uid.as_str())
+            .map(|(uid, _)| uid.clone())
             .collect();
-        if let MidiInputRouting::Ports(list) = &self.original {
-            for port in list {
-                if !uids.contains(&port.uid.as_str()) {
-                    uids.push(&port.uid);
+        for input in [&self.original, &self.input] {
+            if let MidiInputRouting::Ports(list) = input {
+                for port in list {
+                    if !uids.contains(&port.uid) {
+                        uids.push(port.uid.clone());
+                    }
                 }
             }
         }
@@ -335,7 +374,7 @@ impl Draft {
                         MidiInputRouting::All(all)
                     };
                 }
-                for uid in uids {
+                for uid in uids.iter().map(String::as_str) {
                     let label = ports.input(saved, uid, "");
                     let mut mask = match &self.input {
                         MidiInputRouting::Ports(_) => self.input.channels_for(Some(uid)),
@@ -343,9 +382,8 @@ impl Draft {
                     };
                     let full =
                         matches!(&self.input, MidiInputRouting::Ports(list) if list.len() == 16);
-                    let saved_port = matches!(&self.original, MidiInputRouting::Ports(_))
-                        && self.original.channels_for(Some(uid)) != 0;
-                    let enabled = saved_port
+                    let enabled = mask != 0
+                        || self.saved_port(uid)
                         || ports
                             .inputs
                             .get(uid)
