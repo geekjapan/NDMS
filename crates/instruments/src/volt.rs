@@ -963,7 +963,13 @@ impl VoiceEngine for Volt {
                 && lfo.sync_beats > 0.0
                 && self.macro_patch[index + 4] == 0.0;
             if locked {
-                state.set(self.beat / lfo.sync_beats);
+                // Re-anchoring on roundoff alone can move a square or hold
+                // transition by a frame. Keep the running phase within 1 µsample.
+                let cycles = self.beat / lfo.sync_beats;
+                let drift = cycles - (state.cycle as f64 + state.angle);
+                if self.restart || drift.abs() > lfo_steps[index] * 1e-6 {
+                    state.set(cycles);
+                }
             } else if self.restart {
                 state.set(song_samples * lfo_steps[index]);
             }

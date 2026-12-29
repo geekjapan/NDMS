@@ -405,3 +405,35 @@ fn volt_advances_unused_sources_before_a_route_is_automated() {
         assert!(a == b, "{control}");
     }
 }
+
+#[test]
+fn synced_volt_steps_do_not_move_when_the_host_splits_a_block() {
+    for (shape, route) in [(1., "mtx2_5"), (2. / 3., "mtx2_4")] {
+        let render = |block: usize, transport_per_block: bool| {
+            let mut volt = synth(6);
+            set(
+                &mut volt,
+                6,
+                &[("lfo1shape", shape), ("lfo1sync", 1.), (route, 0.89)],
+            );
+            let mut pcm = vec![[0.; 2]; 17_253];
+            volt.set_transport(0., 24_000., true);
+            let start = [note(0, 57, 127)];
+            no_allocations(|| {
+                for (index, frames) in pcm.chunks_mut(block).enumerate() {
+                    if transport_per_block {
+                        volt.set_transport((index * block) as f64 / 24_000., 24_000., true);
+                    }
+                    volt.process(frames, if index == 0 { &start } else { &[] });
+                }
+            });
+            pcm
+        };
+        let expected = render(17_253, false);
+        for (block, transport) in [(1, false), (73, false), (97, true), (128, true)] {
+            for (frame, (a, b)) in render(block, transport).iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "shape {shape}, block {block}, frame {frame}");
+            }
+        }
+    }
+}
