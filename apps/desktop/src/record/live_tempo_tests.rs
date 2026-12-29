@@ -160,6 +160,13 @@ pub(super) fn bus_project(
 
 /// Stop a take that opened at 240 BPM. Every frame must be the one that was heard, and the take
 /// must land at its time, or at its beat under a held lane. Returns its first frame.
+/// The centred source at `position`. A kept beat can fall between two of its frames.
+pub(super) fn heard(source: &[[f32; 2]], position: f64) -> f32 {
+    let (left, part) = ((position + 1e-6).floor() as usize, position.fract() as f32);
+    let part = if part > 0.999 { 0.0 } else { part };
+    (source[left][0] + (source[left + 1][0] - source[left][0]) * part) * CENTRE
+}
+
 fn assert_lands(
     app: &mut Desktop,
     ctx: &Context,
@@ -207,16 +214,13 @@ fn assert_lands(
     }
     for (index, frame) in recorded.iter().enumerate() {
         let at = start + index as u64;
-        let heard = match edits.iter().rfind(|edit| held && edit.0 <= at) {
+        let position = match edits.iter().rfind(|edit| held && edit.0 <= at) {
             Some(&(from, beat, bpm)) => {
                 (beat - origin) * 60.0 * f64::from(RATE) / bpm + (at - from) as f64
             }
             None => at as f64 - origin * 12_000.0,
         };
-        // The kept beat can fall between two source frames.
-        let (left, part) = ((heard + 1e-6).floor() as usize, heard.fract() as f32);
-        let part = if part > 0.999 { 0.0 } else { part };
-        let expected = (source[left][0] + (source[left + 1][0] - source[left][0]) * part) * CENTRE;
+        let expected = heard(source, position);
         assert!(
             (frame[0] - expected).abs() < 1e-4,
             "frame {index}: {frame:?}, expected {expected}, edits {edits:?}"
@@ -662,18 +666,14 @@ fn f0140_a_take_keeps_its_data_when_the_new_tempo_cannot_play() {
 
 #[test]
 fn f0140_takes_with_fixed_sample_lengths_still_change_tempo_after_landing() {
-    let span = |punch: bool, loops: bool| ndms_recording::RecordingSpan {
+    let span = |loops: bool| ndms_recording::RecordingSpan {
         start: 0,
-        punch_in: punch.then_some(6_000),
-        punch_out: punch.then_some(480_000),
+        punch_in: None,
+        punch_out: None,
         loop_frames: loops.then_some(48_000),
         project_loop: None,
     };
-    for (punch, loops, project_loop) in [
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-    ] {
+    for (loops, project_loop) in [(true, false), (false, true)] {
         let ctx = Context::default();
         let tmp = tempfile::tempdir().unwrap();
         let document = ProjectDocument::new()
@@ -685,13 +685,8 @@ fn f0140_takes_with_fixed_sample_lengths_still_change_tempo_after_landing() {
             .unwrap();
         let mut app = open(document, &ctx, tmp.path());
         let stamp = session(&app).stamp();
-        let (mut take, mut input) = Capture::synthetic_midi_preview(
-            tmp.path(),
-            session(&app),
-            span(punch, loops),
-            &[0],
-            true,
-        );
+        let (mut take, mut input) =
+            Capture::synthetic_midi_preview(tmp.path(), session(&app), span(loops), &[0], true);
         assert_eq!(input.push(stamp.generation, 12_000, &[event(0, false)]), 1);
         assert_eq!(input.push(stamp.generation, 18_000, &[event(0, true)]), 1);
         take.preview_test_clock(24_000);

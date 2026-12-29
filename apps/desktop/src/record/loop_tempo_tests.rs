@@ -181,6 +181,117 @@ fn number(value: &Value) -> f64 {
     value.as_f64().unwrap()
 }
 
+#[test]
+fn f0148_a_loop_take_counted_in_at_another_tempo_starts_and_wraps_there() {
+    // The beat where Record is pressed at 240 BPM, the tapped tempos, and where the take starts.
+    for (beat, tempos, landing) in [
+        // Beat 4.5 is beat 2.8125 at 150 BPM. The take plays into the loop.
+        (4.5, &[150.0][..], frames(4.5, 240.0)),
+        // Beat 7 is beat 8.75 at 300 BPM, past the loop end, so the take starts from the loop
+        // start: reference RenderBlockLoop.cpp 536-555. At 200 BPM it's in the loop again.
+        (7.0, &[300.0], frames(4.0, 300.0)),
+        (7.0, &[300.0, 200.0], frames(7.0, 240.0)),
+    ] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let source = noise(tmp.path());
+        let document = bus_project(tmp.path(), source.len(), 240.0, json!([]));
+        let mut project = document.manifest().clone();
+        project["transport"] =
+            json!({"bpm":240.0,"loopOn":true,"loopStart":LOOP[0],"loopEnd":LOOP[1]});
+        let tracks = project["tracks"].as_array_mut().unwrap();
+        tracks.push(json!({"type":1,"instrument":{"kind":0}}));
+        let mut app = open(document.with_manifest(project).unwrap(), &ctx, tmp.path());
+        let original = manifest(&app).clone();
+        let mut clock = SteppedClock::connect(&mut app);
+        app.recording.settings.count_in_bars = 1;
+        app.playback.seek(beat);
+        clock.step(&mut app);
+        app.recording_action(RecordingAction::Start, &ctx);
+        let directory = capture(&app).directory().to_owned();
+        for &tempo in tempos {
+            clock.run_until(&mut app, "the count-in", |app| {
+                tick(app, &ctx);
+                capture(app).takes_tempo(session(app))
+            });
+            tap(&mut app, &ctx, tempo);
+            assert_eq!(bpm(&app), tempo, "the tap waited for the take to start");
+            clock.run_until(&mut app, "the new tempo", |app| {
+                tick(app, &ctx);
+                app.playback.recording_test_snapshot().session_bpm == tempo
+            });
+            assert!(capture(&app).count_in_waiting());
+        }
+        clock.run_until(&mut app, "the take", |app| {
+            tick(app, &ctx);
+            !capture(app).count_in_waiting()
+        });
+        let mut blocks = 0;
+        clock.run_until(&mut app, "two laps", |app| {
+            tick(app, &ctx);
+            capture(app).wait_for_journal();
+            blocks += 1;
+            blocks > 300
+        });
+        stop_take(&mut app, &ctx);
+
+        let taken = review(&app);
+        assert!(taken.report.problem.is_none(), "{:?}", taken.report.problem);
+        assert_eq!(taken.report.bus_dropped, 0);
+        let takes = taken.recording.takes();
+        let first = frames(beat, 240.0);
+        assert_eq!(takes[0].start_frame, first);
+        assert_eq!(takes[0].frame_count, 96_000 - first);
+        let last = *tempos.last().unwrap();
+        let edits = journal(&directory);
+        assert_eq!(edits.len(), tempos.len());
+        for (edit, &tempo) in edits.iter().zip(tempos) {
+            assert_eq!((edit.0, edit.2), (first, tempo));
+            close(edit.1, first as f64 * tempo / 60.0 / f64::from(RATE));
+        }
+        let recorded = (takes.iter())
+            .flat_map(|take| {
+                assert_eq!(take.audio[0].missing_frames, 0);
+                Audio::read(&take.audio[0].path).unwrap().frames
+            })
+            .collect::<Vec<_>>();
+        let [start, end] = LOOP.map(|beat| frames(beat, last));
+        let (mut position, mut seam) = (landing, if landing == start { 0 } else { 1_000 });
+        let mut wraps = 0;
+        for (index, heard) in recorded.iter().enumerate() {
+            if position == end {
+                (position, seam, wraps) = (start, 0, wraps + 1);
+            }
+            let expected = source[position as usize][0] * CENTRE;
+            // The engine fades over 72 frames on each side of a seam.
+            assert!(
+                seam < 72 || end - position <= 72 || (heard[0] - expected).abs() < 1e-4,
+                "frame {index} at {position}: {heard:?}, expected {expected}"
+            );
+            position += 1;
+            seam += 1;
+        }
+        assert!(wraps > 0, "the take never reached the loop end");
+
+        let landed = manifest(&app).clone();
+        let origin = &landed["tracks"][1]["takes"][0]["originBeat"];
+        close(
+            number(origin),
+            LOOP[0] + (first - 48_000) as f64 * last / 60.0 / f64::from(RATE),
+        );
+        for tempo in tempos.iter().rev().chain(&[240.0]) {
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(bpm(&app), *tempo);
+            assert!(manifest(&app)["tracks"][1]["audioClips"].is_null());
+        }
+        assert_eq!(manifest(&app), &original);
+        for _ in 0..=tempos.len() {
+            app.dispatch(Action::Redo, &ctx);
+        }
+        assert_eq!(manifest(&app), &landed);
+    }
+}
+
 /// The recorded volume steps of the first track.
 fn assert_volume(app: &Desktop, expected: &[(f64, f64)]) {
     let points = manifest(app)["tracks"][0]["automation"][0]["points"]
