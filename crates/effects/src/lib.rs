@@ -1008,6 +1008,7 @@ impl Effect {
             }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
+        std::mem::swap(&mut self.meters_fall, &mut previous.meters_fall);
     }
 
     /// Continue DSP while keeping the replacement's pre-published observation when possible.
@@ -1030,6 +1031,7 @@ impl Effect {
             });
         }
         std::mem::swap(next, old);
+        std::mem::swap(&mut self.meters_fall, &mut previous.meters_fall);
     }
 
     /// Attach an observer on the control thread before this effect runs.
