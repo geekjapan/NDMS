@@ -903,7 +903,13 @@ impl<'a> Candidate<'a> {
                 target,
                 beat,
                 point,
-            } => crate::curves::automation(self, *target, *beat, *point)?,
+            } => crate::curves::automation(self, *target, *beat, None, point.map(|p| (*beat, p)))?,
+            EditAutomationPointAt {
+                target,
+                beat,
+                occurrence,
+                point,
+            } => crate::curves::automation(self, *target, *beat, Some(*occurrence), *point)?,
             ClearMasterVolumeAutomation => {
                 if !self.manifest["masterVolumeAutomation"].is_null() {
                     list(&mut self.manifest, "masterVolumeAutomation")?.clear();

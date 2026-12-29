@@ -1237,6 +1237,15 @@ pub enum Command {
         beat: f64,
         point: Option<AutomationPoint>,
     },
+    /// Zero-based position within a run of points on one beat. The position
+    /// just past the run appends a point there, preserving equal-beat order.
+    #[serde(skip)]
+    EditAutomationPointAt {
+        target: AutomationTarget,
+        beat: f64,
+        occurrence: usize,
+        point: Option<(f64, AutomationPoint)>,
+    },
     ClearMasterVolumeAutomation,
     AddAutomationLane {
         target: AutomationTarget,

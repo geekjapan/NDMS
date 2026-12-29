@@ -227,17 +227,28 @@ pub(crate) fn automation(
     edit: &mut Candidate<'_>,
     target: AutomationTarget,
     beat: f64,
-    value: Option<AutomationPoint>,
+    occurrence: Option<usize>,
+    point: Option<(f64, AutomationPoint)>,
 ) -> Result<(), SessionError> {
     validate_position(beat)?;
+    if let Some((next, _)) = point {
+        validate_position(next)?;
+    }
+    let value = point.map(|(_, value)| value);
     if target == AutomationTarget::MasterVolume {
         validate_point(value, 0.0, ndms_engine::MAX_MASTER_VOLUME)?;
-        return update_points(&mut edit.manifest, "masterVolumeAutomation", beat, value);
+        return update_points(
+            &mut edit.manifest,
+            "masterVolumeAutomation",
+            beat,
+            occurrence,
+            point,
+        );
     }
     let address = LaneAddress::read(edit, target)?;
     validate_point(value, address.range.0, address.range.1)?;
     let index = address.matching(automation_owner(&edit.manifest, address.track))?;
-    if index.is_none() && value.is_none() {
+    if index.is_none() && value.is_none() && occurrence.is_none() {
         return Ok(());
     }
     if matches!(target, AutomationTarget::Send { .. }) {
@@ -249,7 +260,7 @@ pub(crate) fn automation(
     } else {
         insert_lane(owner, address.new_row())?
     };
-    update_points(lane, "points", beat, value)
+    update_points(lane, "points", beat, occurrence, point)
 }
 
 pub(crate) fn replace_instrument_automation_span(
@@ -384,9 +395,10 @@ fn update_points(
     lane: &mut Value,
     key: &'static str,
     beat: f64,
-    point: Option<AutomationPoint>,
+    occurrence: Option<usize>,
+    point: Option<(f64, AutomationPoint)>,
 ) -> Result<(), SessionError> {
-    if point.is_none() && lane[key].is_null() {
+    if occurrence.is_none() && point.is_none() && lane[key].is_null() {
         return Ok(());
     }
     let points = list(lane, key)?;
@@ -403,13 +415,37 @@ fn update_points(
             return Err(SessionError::MalformedField("automation point curve"));
         }
     }
-    let (index, present) = locate(points.iter().map(|point| &point["beat"]), beat, true)?;
-    match (present, point) {
-        (true, Some(point)) => {
+    let (first, count) = locate(points.iter().map(|point| &point["beat"]), beat, true)?;
+    if count > 1 && occurrence.is_none() {
+        return Err(SessionError::InvalidEdit(
+            "more than one automation point at this beat",
+        ));
+    }
+    let offset = occurrence.unwrap_or(0);
+    if offset > count
+        || (offset == count && occurrence.is_some() && point.is_none_or(|(next, _)| next != beat))
+    {
+        return Err(SessionError::InvalidEdit(
+            "automation point occurrence no longer exists",
+        ));
+    }
+    let index = first + offset;
+    match (offset < count, point) {
+        (true, Some((next, point))) => {
             set_number(&mut points[index], "value", point.value, 0.)?;
             set_number(&mut points[index], "curve", point.curve, 0.)?;
+            if next != beat {
+                let mut row = points.remove(index);
+                row["beat"] = json!(next);
+                // Stable order on arrival, including a move onto another jump.
+                let destination = points.partition_point(|p| {
+                    let time = p["beat"].as_f64().expect("validated beat");
+                    time < next || (time == next && next < beat)
+                });
+                points.insert(destination, row);
+            }
         }
-        (false, Some(point)) => points.insert(
+        (false, Some((_, point))) => points.insert(
             index,
             json!({"beat":beat,"value":point.value,"curve":point.curve}),
         ),
@@ -425,8 +461,8 @@ fn locate<'a>(
     beats: impl Iterator<Item = &'a Value>,
     requested: f64,
     allow_jumps: bool,
-) -> Result<(usize, bool), SessionError> {
-    let mut position = (0, false);
+) -> Result<(usize, usize), SessionError> {
+    let mut position = (0, 0);
     let mut previous = None;
     for beat in beats {
         let beat = beat
@@ -444,10 +480,8 @@ fn locate<'a>(
         if beat < requested {
             position.0 += 1;
         }
-        if beat == requested && std::mem::replace(&mut position.1, true) {
-            return Err(SessionError::InvalidEdit(
-                "more than one automation point at this beat",
-            ));
+        if beat == requested {
+            position.1 += 1;
         }
     }
     Ok(position)
@@ -582,7 +616,8 @@ pub(crate) fn controller(
             "controller arrays have different lengths",
         ));
     }
-    let (index, present) = locate(beats.iter(), beat, false)?;
+    let (index, count) = locate(beats.iter(), beat, false)?;
+    let present = count != 0;
     let has_shapes = shapes.is_some();
     if let Some(value) = value {
         if present {
