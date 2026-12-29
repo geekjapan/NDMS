@@ -466,7 +466,7 @@ mod tests {
         let mut grounding = Grounding::new(&[TEMPO]);
         let hint = "call search_skills";
         assert!(grounding.instructions(Some(Mode::Act)).contains(hint));
-        grounding.attach(skill_text(&[skill.clone()], 6000));
+        grounding.attach(skill_text(std::slice::from_ref(&skill), 6000));
         for tools in [None, Some(Mode::Ask), Some(Mode::Act)] {
             let text = grounding.instructions(tools);
             assert!(!text.contains(hint));
