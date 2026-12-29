@@ -641,3 +641,94 @@ fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
     poll(&mut monitor, &empty, &[]);
     cycle(&mut monitor, &empty, "Device");
 }
+
+#[test]
+fn f1055_transport_lamps_follow_the_local_port_during_recording_and_loop_undo() {
+    use crate::midi_monitor::profiles::ProfileFiles;
+    use serde_json::json;
+    let mut storage = Storage::default();
+    let profile = json!({
+        "format":1,"id":"test.lamps","name":"Test lamps",
+        "match":{"portNames":[],"exactPortName":"Lamp input","portId":1},
+        "controls":[
+            {"role":"play","message":"cc","channel":1,"number":40,
+                "feedback":{"on":"B3 10 7f","off":"B3 10 02"}},
+            {"role":"stop","message":"cc","channel":1,"number":41,
+                "feedback":{"on":"B3 11 50","off":"B3 11 00"}},
+            {"role":"record","message":"cc","channel":1,"number":42,
+                "feedback":{"on":"90 30 7F","off":"90 30 00"}},
+            {"role":"loop","message":"cc","channel":1,"number":43,
+                "feedback":{"on":"90 31 1A","off":"90 31 00"}},
+            {"role":"master-fader","message":"cc","channel":1,"number":44,
+                "feedback":{"value":"E1 ll hh"}}
+        ]
+    });
+    eframe::set_value(
+        &mut storage,
+        "midi-controller-learned-profiles",
+        &vec![profile.to_string()],
+    );
+    let catalog = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
+    assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+    let mut c = controller("Lamp input", "Explicit output", None);
+    c.rematch_profile(&catalog);
+    assert!(c.profile.active.is_none());
+    c.verify_profile_port(&[MidiPortInfo {
+        id: 1,
+        name: "Lamp input".into(),
+    }]);
+    c.rematch_profile(&catalog);
+    assert!(c.profile.active.is_some());
+    c.profile_actions_enabled = true;
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.midi_monitor.controller = c;
+    let mut project = session();
+    let poll = |app: &mut crate::Desktop, project: &ProjectSession, editing: bool| {
+        app.sync_hardware_surface_tracks();
+        let c = &mut app.midi_monitor.controller;
+        assert!(
+            c.poll(&ctx, Some(project), None, editing, &mut |_, _, _, _| {})
+                .is_empty()
+        );
+        std::mem::take(&mut output(c).packets)
+    };
+    assert_eq!(
+        poll(&mut app, &project, true),
+        [
+            [0xB3, 16, 2],
+            [0xB3, 17, 80],
+            [0x90, 48, 0],
+            [0x90, 49, 0],
+            [0xE1, 42, 85]
+        ]
+    );
+    assert!(poll(&mut app, &project, true).is_empty());
+    app.playback.playing = true;
+    app.tempo_recording.transport_armed = true;
+    assert_eq!(
+        poll(&mut app, &project, false),
+        [[0xB3, 16, 127], [0xB3, 17, 0], [0x90, 48, 127]]
+    );
+    assert!(poll(&mut app, &project, false).is_empty());
+    app.tempo_recording.transport_armed = false;
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 48, 0]]);
+    project
+        .apply(
+            project.stamp(),
+            &[Command::SetLoop {
+                enabled: true,
+                start_beat: 0.,
+                end_beat: 4.,
+            }],
+        )
+        .unwrap();
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 49, 26]]);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 49, 0]]);
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut app, &project, true), [[0x90, 49, 26]]);
+    app.midi_monitor.controller.listening_paused = true;
+    app.playback.playing = false;
+    assert!(poll(&mut app, &project, true).is_empty());
+}

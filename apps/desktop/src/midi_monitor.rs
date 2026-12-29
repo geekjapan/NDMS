@@ -805,10 +805,15 @@ impl crate::Desktop {
     }
 
     pub(crate) fn sync_hardware_surface_tracks(&mut self) {
+        let transport = profiles::Transport {
+            playing: self.playback.playing,
+            recording: self.surface_recording(),
+        };
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
         ] {
+            controller.transport = transport;
             if controller.profile.protocol().is_some() && controller.input_connected() {
                 controller.surface_track_order =
                     self.workspace.as_ref().map_or_else(Vec::new, |workspace| {

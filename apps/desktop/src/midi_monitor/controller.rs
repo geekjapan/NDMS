@@ -80,6 +80,7 @@ pub(super) struct Controller {
     pub(super) profile_action: Option<(ProfileAction, u64)>,
     pub(super) applying_profile_at: Option<u64>,
     pub(super) profile_actions_enabled: bool,
+    pub(super) transport: super::profiles::Transport,
     pub(super) test: Option<TestPort>,
     pub(super) listening_paused: bool,
     pub(super) learn_armed: Option<LearnOrigin>,
@@ -2096,46 +2097,50 @@ impl Controller {
                     .is_some_and(|source| rack_learn::claims(&self.rack_mappings, source))
                 && self.preferences.binding(port, control, session).is_none()
         };
+        let lamps = profile_actions && self.profile.has_lamps();
         let feedback_error = if idle
             && protocol.is_none()
             && !minilab_display
             && !capturing_profile
-            && enabled
+            && (enabled || lamps)
             && (self.feedback.is_some() || self.test.is_some())
             && let Some(source) = &self.preferences.source
         {
             let values = session.map_or_else(BTreeMap::new, |session| {
-                let mut values = self
-                    .preferences
-                    .feedback(source, session, selected, auto_mixer, surface);
-                values.retain(|&control, _| !claims_default_feedback(session, source, control));
-                if let Some(routing) = launch_routing {
-                    values.retain(|control, _| {
-                        !routing
-                            .mappings
-                            .iter()
-                            .any(|(_, mapping)| Some(mapping.source) == control.launch_source())
-                    });
+                let reserved = |control: Control| {
+                    claims_default_feedback(session, source, control)
+                        || launch_routing.is_some_and(|routing| {
+                            routing
+                                .mappings
+                                .iter()
+                                .any(|(_, entry)| Some(entry.source) == control.launch_source())
+                        })
+                };
+                let claimed = |control| {
+                    self.preferences.binding(source, control, session).is_some()
+                        || reserved(control)
+                };
+                let mut values = BTreeMap::new();
+                if enabled {
+                    values = self
+                        .preferences
+                        .feedback(source, session, selected, auto_mixer, surface);
+                    values.retain(|&control, _| !reserved(control));
+                    self.profile.value_feedback(
+                        session,
+                        &page,
+                        claimed,
+                        |track, parameter| {
+                            self.preferences
+                                .has_target(source, session, selected, track, parameter)
+                        },
+                        &mut values,
+                    );
                 }
-                self.profile.value_feedback(
-                    session,
-                    &page,
-                    |control| {
-                        self.preferences.binding(source, control, session).is_some()
-                            || claims_default_feedback(session, source, control)
-                            || launch_routing.is_some_and(|routing| {
-                                routing
-                                    .mappings
-                                    .iter()
-                                    .any(|(_, entry)| Some(entry.source) == control.launch_source())
-                            })
-                    },
-                    |track, parameter| {
-                        self.preferences
-                            .has_target(source, session, selected, track, parameter)
-                    },
-                    &mut values,
-                );
+                if lamps {
+                    self.profile
+                        .transport_feedback(session, self.transport, claimed, &mut values);
+                }
                 values
             });
             if let Some(test) = &mut self.test {
@@ -2148,10 +2153,14 @@ impl Controller {
                     .err()
             } else {
                 self.feedback.as_mut().and_then(|feedback| {
-                    feedback
-                        .sent
-                        .send(values, |packet| feedback.output.send(packet))
-                        .err()
+                    let send = |packet| feedback.output.send(packet);
+                    if enabled {
+                        feedback.sent.send(values, send).err()
+                    } else {
+                        // Recording can suspend editing. Only change transport lamps,
+                        // without clearing learned LEDs or moving a motor.
+                        feedback.sent.send_changes(&values, send).err()
+                    }
                 })
             }
         } else {
@@ -2329,14 +2338,27 @@ impl SentFeedback {
     fn send(
         &mut self,
         mut values: BTreeMap<Control, u16>,
-        mut send: impl FnMut(MidiEvent) -> Result<(), ndms_io::IoError>,
+        send: impl FnMut(MidiEvent) -> Result<(), ndms_io::IoError>,
     ) -> Result<(), ndms_io::IoError> {
         for (control, (value, _)) in &self.0 {
             if control.kind == Kind::Note && *value != 0 {
                 values.entry(*control).or_insert(0);
             }
         }
-        for (control, &value) in &values {
+        self.send_changes(&values, send)?;
+        let now = midi_host_time();
+        self.0.retain(|control, (_, sent)| {
+            values.contains_key(control) || in_echo_window(*sent, now)
+        });
+        Ok(())
+    }
+
+    fn send_changes(
+        &mut self,
+        values: &BTreeMap<Control, u16>,
+        mut send: impl FnMut(MidiEvent) -> Result<(), ndms_io::IoError>,
+    ) -> Result<(), ndms_io::IoError> {
+        for (control, &value) in values {
             if self.0.get(control).is_some_and(|(old, _)| value == *old) {
                 continue;
             }
@@ -2356,10 +2378,6 @@ impl SentFeedback {
                 self.0.insert(*control, (value, now));
             }
         }
-        let now = midi_host_time();
-        self.0.retain(|control, (_, sent)| {
-            values.contains_key(control) || in_echo_window(*sent, now)
-        });
         Ok(())
     }
 }

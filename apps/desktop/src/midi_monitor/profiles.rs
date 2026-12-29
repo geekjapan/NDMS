@@ -27,6 +27,7 @@ mod runtime;
 mod wizard;
 pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
 pub(super) use editor::{Editor, Overrides};
+pub(super) use feedback::Transport;
 pub(super) use runtime::{Pickup, Runtime, Target};
 pub(super) use wizard::Wizard;
 
