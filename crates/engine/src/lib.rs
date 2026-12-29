@@ -981,12 +981,18 @@ impl Renderer {
                 );
                 control = control.min(modulation.interval_left().unwrap_or(usize::MAX));
             }
+            self.begin_segment(segment, control);
             if !preview
                 && !self.faulted()
                 && let Some(midi) = &mut self.midi
             {
                 midi.update_articulation_gates(&self.mixer);
-                self.faulted |= !midi.schedule(self.position, frames as u32, &mut emit);
+                self.faulted |= !midi.schedule(
+                    (self.position, frames as u32),
+                    &self.tempo,
+                    self.sample_rate,
+                    &mut emit,
+                );
                 if offline
                     && let (Some(streams), Some(slots)) = (&self.streams, &self.session_audio)
                 {
@@ -994,7 +1000,6 @@ impl Renderer {
                 }
             }
             let end = cursor + frames;
-            self.begin_segment(segment, control);
             self.render_span(
                 &mut output[cursor..end],
                 cue.as_deref_mut().map(|cue| &mut cue[cursor..end]),

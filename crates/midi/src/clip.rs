@@ -8,7 +8,7 @@ use ndms_transport::TempoMap;
 
 use crate::{
     ArticulationAction, Destination, ExpressionDimension, MAX_EVENTS, MidiError, MidiEvent,
-    MidiEventKind, Scheduled, articulation,
+    MidiEventKind, Scheduled, articulation, moves::Moving,
 };
 
 // Beat conversion can place a recorded grid edge a few ULPs before its sample.
@@ -138,14 +138,46 @@ pub(crate) struct Sink<'a> {
     output: &'a mut Vec<Scheduled>,
     limit: usize,
     pub window: Range<u64>,
+    moves: Moves<'a>,
+}
+
+/// What becomes of the expression that moves after a note's attack. It is read where the render
+/// calls begin, which only playback knows.
+enum Moves<'a> {
+    /// The calls of the frames in the window.
+    Played(&'a [u64]),
+    /// List the notes, to be played later.
+    Listed(&'a mut Vec<Moving>),
 }
 
 impl<'a> Sink<'a> {
-    pub fn new(output: &'a mut Vec<Scheduled>, limit: usize, window: Range<u64>) -> Self {
+    /// Collect the events of frames that are played now. `calls` lists where their render calls
+    /// begin, from the one under way at the first frame.
+    pub fn play(
+        output: &'a mut Vec<Scheduled>,
+        limit: usize,
+        window: Range<u64>,
+        calls: &'a [u64],
+    ) -> Self {
         Self {
             output,
             limit,
             window,
+            moves: Moves::Played(calls),
+        }
+    }
+
+    /// Collect the events of a whole song, and apart from them the notes with moving expression.
+    pub fn prepare(
+        output: &'a mut Vec<Scheduled>,
+        limit: usize,
+        moving: &'a mut Vec<Moving>,
+    ) -> Self {
+        Self {
+            output,
+            limit,
+            window: 0..u64::MAX,
+            moves: Moves::Listed(moving),
         }
     }
 
@@ -259,6 +291,15 @@ pub(crate) struct Note {
     pub probability: f64,
     pub expressions: [Vec<Point>; 3],
     pub articulation: Option<Arc<Articulation>>,
+}
+
+impl Note {
+    /// The expression curves with more than one point.
+    pub fn moving(&self) -> impl Iterator<Item = (ExpressionDimension, &[Point])> {
+        (ExpressionDimension::ALL.into_iter())
+            .zip(self.expressions.iter().map(Vec::as_slice))
+            .filter(|(_, points)| points.len() > 1)
+    }
 }
 
 pub(crate) struct Controller {
@@ -475,6 +516,17 @@ impl Clip {
         Some((on, off))
     }
 
+    pub fn note_clock<'a>(
+        &self,
+        note: &Note,
+        occurrence: u32,
+        clock: &'a Clock<'a>,
+    ) -> Option<NoteClock<'a>> {
+        let pass = self.arrangement_occurrence(occurrence)?;
+        let shift = self.shift_ms + note.articulation.as_ref().map_or(0.0, |art| art.shift);
+        Some(NoteClock::new(clock, &pass, note, shift))
+    }
+
     pub fn expression_at(
         &self,
         note: &Note,
@@ -593,7 +645,6 @@ impl Clip {
                 }
                 let art = note.articulation.as_deref();
                 let shift = self.shift_ms + art.map_or(0.0, |entry| entry.shift);
-                let note_beat = occurrence.origin + note.start;
                 let on_beat = occurrence.origin + note.start.max(occurrence.begin);
                 let [on_sample, off_sample] = if session {
                     let end = note.start + note.length;
@@ -680,38 +731,48 @@ impl Clip {
                 if off <= sink.window.start || on >= sink.window.end {
                     continue;
                 }
-                for (dimension, points) in [
-                    ExpressionDimension::Pitch,
-                    ExpressionDimension::Pressure,
-                    ExpressionDimension::Timbre,
-                ]
-                .into_iter()
-                .zip(&note.expressions)
-                {
-                    if points.is_empty() {
+                let event = |dimension, value| {
+                    dest.event(
+                        note.channel,
+                        MidiEventKind::Expression {
+                            note_id,
+                            pitch: note.pitch,
+                            dimension,
+                            value,
+                        },
+                    )
+                };
+                let at = NoteClock::new(clock, &occurrence, note, shift);
+                let attack = on.max(sink.window.start);
+                if attack == on || chased {
+                    let sample = on_event.max(0.0);
+                    for (dimension, points) in ExpressionDimension::ALL
+                        .into_iter()
+                        .zip(&note.expressions)
+                        .filter(|(_, points)| !points.is_empty())
+                    {
+                        let value = at.value(points, attack, attack);
+                        sink.put_at_sample(sample, event(dimension, value))?;
+                    }
+                }
+                if note.moving().next().is_none() {
+                    continue;
+                }
+                let calls = match &mut sink.moves {
+                    Moves::Played(calls) => *calls,
+                    Moves::Listed(moving) => {
+                        moving.push(Moving::new(note_id, [on_sample, off_sample]));
                         continue;
                     }
-                    let mut curve = CurveWindow {
-                        clock,
-                        sink,
-                        origin: note_beat,
-                        shift,
-                        start: on,
-                        end: off,
-                        chase: chased,
-                    };
-                    curve.emit_expression(points, on_event, |value| {
-                        dest.event(
-                            note.channel,
-                            MidiEventKind::Expression {
-                                note_id,
-                                pitch: note.pitch,
-                                dimension,
-                                value,
-                            },
-                        )
-                    })?;
-                }
+                };
+                let window = sink.window.clone();
+                let mut result = Ok(());
+                at.moves(note, [on, off], calls, window, |frame, dimension, value| {
+                    if result.is_ok() && (frame != attack || !chased) {
+                        result = sink.put(frame, event(dimension, value));
+                    }
+                });
+                result?;
             }
             let curve = ControllerClock::new(clock, &occurrence);
             for controller in controllers {
@@ -854,57 +915,56 @@ pub(crate) enum CurveSource {
     OtherClip,
 }
 
-struct CurveWindow<'a, 'window, 'events> {
+/// Frames from one reading of a moving expression to the next.
+pub(crate) const EXPRESSION_STEP: u64 = 64;
+
+/// Time within a clip note, counted from its own start, as `EngineRuntime::noteExprEvents`.
+pub(crate) struct NoteClock<'a> {
     clock: &'a Clock<'a>,
-    sink: &'window mut Sink<'events>,
+    /// Song beat of the note's start.
     origin: f64,
     shift: f64,
-    start: u64,
-    end: u64,
-    chase: bool,
+    /// Song sample of the note's start and the samples per beat, at a fixed tempo.
+    fixed: Option<(f64, f64)>,
 }
 
-impl CurveWindow<'_, '_, '_> {
-    fn emit_expression(
-        &mut self,
-        points: &[Point],
-        entry_sample: f64,
-        event: impl Fn(f32) -> MidiEvent,
-    ) -> Result<(), MidiError> {
-        const STEP: u64 = 64;
-        let start = self.start.max(self.sink.window.start);
-        let end = self.end.min(self.sink.window.end);
-        if start >= end {
-            return Ok(());
+impl<'a> NoteClock<'a> {
+    fn new(clock: &'a Clock<'a>, pass: &Occurrence, note: &Note, shift: f64) -> Self {
+        let fixed = clock.fixed.map(|spb| {
+            let start = (note.start - pass.begin).mul_add(spb, pass.song[0] * spb);
+            (start + clock.sample_offset(shift), spb)
+        });
+        Self {
+            clock,
+            origin: pass.origin + note.start,
+            shift,
+            fixed,
         }
-        let sample = |frame| {
-            let beat = self
-                .clock
-                .beat(frame as f64 - self.clock.sample_offset(self.shift));
-            event(value_at(points, beat - self.origin, false))
-        };
-        let entry = start == self.start || self.chase;
-        if entry {
-            self.sink
-                .put_at_sample(entry_sample.max(0.0), sample(start))?;
-        }
-        if points.len() > 1 {
-            // Sample the curve on the render grid so its authored point density does not affect playback.
-            let first = self.clock.frame(self.origin + points[0].beat, self.shift);
-            let last = self
-                .clock
-                .frame(self.origin + points[points.len() - 1].beat, self.shift);
-            let first_sample = start.max(first.saturating_sub(STEP));
-            let end = end.min(last.saturating_add(STEP + 1));
-            for frame in
-                (first_sample.div_ceil(STEP).saturating_mul(STEP)..end).step_by(STEP as usize)
-            {
-                if !entry || frame != start {
-                    self.sink.put(frame, sample(frame))?;
-                }
+    }
+
+    /// The value of a curve at `frame` of the call that begins at `call`.
+    pub fn value(&self, points: &[Point], call: u64, frame: u64) -> f32 {
+        let beat = match self.fixed {
+            Some((start, spb)) => {
+                let start = start - (call as f64 + self.clock.sample_phase);
+                ((frame - call) as f64 - start) / spb
             }
+            None => {
+                let sample = frame as f64 - self.clock.sample_offset(self.shift);
+                self.clock.beat(sample) - self.origin
+            }
+        };
+        value_at(points, beat, false)
+    }
+
+    /// Frames from the call that begins at `call` to a beat of the note.
+    pub fn frame(&self, call: u64, beat: f64) -> f64 {
+        match self.fixed {
+            Some((start, spb)) => {
+                beat.mul_add(spb, start - (call as f64 + self.clock.sample_phase))
+            }
+            None => self.clock.sample(self.origin + beat, self.shift) - call as f64,
         }
-        Ok(())
     }
 }
 

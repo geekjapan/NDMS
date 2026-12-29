@@ -108,17 +108,7 @@ impl MidiTimeline {
         if lanes == 0 {
             return 0;
         }
-        let frame = |beat| self.tempo.playback_frame_at(beat, self.sample_rate);
-        let changes: Vec<_> = self.tempo.change_beats().map(frame).collect();
-        let mut first = 0;
-        let mut most = 0;
-        for (last, &change) in changes.iter().enumerate() {
-            while change - changes[first] > u64::from(frames) {
-                first += 1;
-            }
-            most = most.max(last + 1 - first);
-        }
-        lanes * (most + 2)
+        lanes * self.calls_within(frames)
     }
 }
 

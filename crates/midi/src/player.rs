@@ -211,6 +211,9 @@ struct Repetition {
     gain: f32,
 }
 
+/// Room for a render call at each frame of an engine block.
+const MAX_CALLS: usize = 257;
+
 /// Owns the playhead, queued requests and fixed-capacity event scratch.
 /// Create a fresh player whenever a different prepared timeline is installed.
 pub struct MidiPlayer {
@@ -229,6 +232,8 @@ pub struct MidiPlayer {
     chase: Vec<bool>,
     edited_channels: Vec<u16>,
     scratch: Vec<Scheduled>,
+    /// Where the render calls of the next frames begin, or none if one begins with them.
+    calls: Vec<u64>,
     held: Vec<reconcile::Held>,
     changes_at_edit: Vec<(usize, MidiEvent)>,
     pending_edit: Option<u64>,
@@ -275,6 +280,7 @@ impl MidiPlayer {
             chase: vec![false; count],
             edited_channels: vec![0; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
+            calls: Vec::with_capacity(MAX_CALLS),
             held: Vec::with_capacity(MAX_BLOCK_EVENTS),
             changes_at_edit: Vec::with_capacity(MAX_BLOCK_EVENTS),
             pending_edit: None,
@@ -1497,6 +1503,13 @@ impl MidiPlayer {
         )
     }
 
+    /// Say where the render calls of the next frames to process begin, from the one under way at
+    /// the first of them. Otherwise a call begins with every process call.
+    pub fn set_calls(&mut self, calls: &[u64]) {
+        self.calls.clear();
+        self.calls.extend(calls.iter().take(MAX_CALLS));
+    }
+
     /// Render the exact Session clock and audio gain for each scheduled segment.
     pub fn process_session(
         &mut self,
@@ -1530,6 +1543,9 @@ impl MidiPlayer {
         self.ensure_timeline(timeline)?;
         let start = self.position;
         let end = start.saturating_add(u64::from(frames));
+        if self.calls.is_empty() {
+            self.calls.push(start);
+        }
         let result = self.render(
             timeline,
             start..end,
@@ -1540,6 +1556,7 @@ impl MidiPlayer {
                 audio: &mut audio,
             },
         );
+        self.calls.clear();
         if result.is_err() {
             let offset = (self.position - start) as u32;
             timeline.release_events(|event| {
@@ -1834,7 +1851,8 @@ impl MidiPlayer {
             } else {
                 &clock
             };
-            let mut sink = Sink::new(&mut self.scratch, MAX_BLOCK_EVENTS, self.position..next);
+            let window = self.position..next;
+            let mut sink = Sink::play(&mut self.scratch, MAX_BLOCK_EVENTS, window, &self.calls);
             if let Some(seam) = self.indexed_seam.take() {
                 for release in timeline.articulation_chase.seam(seam) {
                     sink.put(self.position, release)?;
@@ -2143,7 +2161,12 @@ fn flush_channels(
     frame: u64,
     output: &mut Vec<Scheduled>,
 ) -> Result<(), MidiError> {
-    let mut sink = Sink::new(output, MAX_BLOCK_EVENTS, frame..frame.saturating_add(1));
+    let mut sink = Sink::play(
+        output,
+        MAX_BLOCK_EVENTS,
+        frame..frame.saturating_add(1),
+        &[],
+    );
     let mut result = Ok(());
     track.release_events(channels, |event| {
         if result.is_ok() {

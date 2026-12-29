@@ -9,6 +9,8 @@ use crate::{
     MidiTimeline, SessionMeter, SlotChange,
 };
 
+mod moves;
+
 fn timeline(tracks: Value, session: Value) -> MidiTimeline {
     prepare_fixture(tracks, session, 1000)
 }
@@ -25,8 +27,14 @@ fn prepare_fixture(tracks: Value, session: Value, sample_rate: impl Into<f64>) -
 }
 
 /// Play the arrangement in host calls of `block` frames. As in Nota, a call ends early at a tempo
-/// change (RenderBlockLoop.cpp:578-590) and reads the controller lanes where it begins.
+/// change (RenderBlockLoop.cpp:578-590) and reads controller lanes and moving expression where it
+/// begins.
 fn arrangement(timeline: &MidiTimeline, block: u32) -> Vec<(u64, MidiEvent)> {
+    arrangement_in_pieces(timeline, block, block)
+}
+
+/// Prepare each host call in pieces of at most `piece` frames.
+fn arrangement_in_pieces(timeline: &MidiTimeline, block: u32, piece: u32) -> Vec<(u64, MidiEvent)> {
     let mut lanes = LaneOutput::new(timeline.tracks.len());
     let changes = timeline.tempo.change_beats();
     let changes: Vec<_> = changes
@@ -34,19 +42,28 @@ fn arrangement(timeline: &MidiTimeline, block: u32) -> Vec<(u64, MidiEvent)> {
         .collect();
     let mut out = Vec::new();
     let mut start = 0;
+    let mut call = 0;
     let mut call_end = 0;
     while start < timeline.duration_frames() {
         if start == call_end {
             call_end += u64::from(block);
+            call = start;
+        }
+        if changes.contains(&start) {
+            call = start;
         }
         let change = changes.iter().copied().find(|&frame| frame > start);
         let end = change.map_or(call_end, |frame| frame.min(call_end));
+        let end = end.min(start + u64::from(piece));
         let beat = timeline.tempo.frame_to_beat(start, timeline.sample_rate);
         for track in 0..timeline.tracks.len() {
             let mut events = Vec::with_capacity(MAX_BLOCK_EVENTS);
             let frames = (end - start) as u32;
             timeline.arrangement_track_events(track, start, frames, |event| events.push(event));
-            assert!(lanes.send(timeline, track, (0, beat), &mut events));
+            timeline.arrangement_moves(track, &[call], start..end, 0.0, |event| {
+                assert!(crate::insert_in_order(&mut events, event));
+            });
+            assert!(start != call || lanes.send(timeline, track, (0, beat), &mut events));
             lanes.observe(timeline, track, &events);
             for mut event in events {
                 let frame = start + u64::from(event.frame_offset);
@@ -438,7 +455,8 @@ fn note_expression_is_independent_of_point_density_and_chases_at_seek() {
     let sparse = prepare(1);
     let dense = prepare(1024);
     let events = arrangement(&sparse, 373);
-    let dense_events = arrangement(&dense, 256);
+    // Both are read on the grid of the same calls (RenderLiveMidi.cpp:83-111).
+    let dense_events = arrangement_in_pieces(&dense, 373, 256);
     assert_eq!(events.len(), dense_events.len());
     for (sparse_event, dense_event) in events.iter().zip(dense_events) {
         assert_eq!(*sparse_event, dense_event);
@@ -490,7 +508,8 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
         Value::Null,
     );
     let events = arrangement(&midi, 127);
-    assert_eq!(events, arrangement(&midi, 64));
+    // The host calls set the grid of moving expression (RenderLiveMidi.cpp:83-111).
+    assert_eq!(events, arrangement_in_pieces(&midi, 127, 64));
     assert!(
         events
             .iter()
@@ -623,6 +642,8 @@ fn scene_replacement_cancellation_and_arrangement_chase() {
 
 type Timed<T> = Vec<(u64, T)>;
 
+/// Play in pieces of `block` frames of host calls of 1000. Moving expression is read where the
+/// host calls begin (RenderLiveMidi.cpp:83-111).
 fn session(timeline: &MidiTimeline, block: u32) -> (Timed<MidiEvent>, Timed<SlotChange>) {
     let mut player = timeline.new_player();
     player.queue_scene(timeline, 0).unwrap();
@@ -631,6 +652,8 @@ fn session(timeline: &MidiTimeline, block: u32) -> (Timed<MidiEvent>, Timed<Slot
     while player.position() < 2500 {
         let frame = player.position();
         let count = block.min((2500 - frame) as u32);
+        let calls = frame / 1000..(frame + u64::from(count)).div_ceil(1000);
+        player.set_calls(&calls.map(|call| call * 1000).collect::<Vec<_>>());
         player
             .process_with_changes(
                 timeline,

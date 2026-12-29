@@ -7,7 +7,7 @@ use std::{num::NonZeroUsize, ops::Range};
 use ndms_clip::Clip;
 use ndms_midi::{
     LaneOutput, MAX_SEGMENT_FRAMES, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline,
-    SessionAudioSegment, SessionAudioSource, SessionClock, SessionMeter,
+    SessionAudioSegment, SessionAudioSource, SessionClock, SessionMeter, insert_in_order,
 };
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiCall};
 use ndms_mixer::Automation;
@@ -552,11 +552,16 @@ pub(crate) struct MidiRender {
     pub(crate) routed_capture: RoutedMidiCapture,
     lanes: LaneOutput,
     segments: Segments,
+    /// Where the calls around the frames being prepared begin.
+    calls: Vec<u64>,
 }
 
-/// Where the calls Nota renders in one piece begin. It reads controller lanes there.
+/// Where the calls Nota renders in one piece begin. It reads controller lanes and moving note
+/// expression there.
 #[derive(Default)]
 struct Segments {
+    /// The beginning of the call that the last rendered frame lies in.
+    current: u64,
     /// The next beginning, or none if the next rendered frame is one.
     next: Option<u64>,
     end: u64,
@@ -570,6 +575,22 @@ impl Segments {
             end: self.end.min(longest),
         };
         call.around(Some((tempo, rate)), frame, 1).end
+    }
+
+    /// List the call under way at `start` and those that begin before `end`.
+    fn list(&self, start: u64, end: u64, tempo: &TempoMap, rate: f64, calls: &mut Vec<u64>) {
+        calls.clear();
+        calls.push(self.current);
+        let mut next = self.next;
+        while let Some(frame) = next.filter(|&frame| frame < end) {
+            if frame <= start {
+                calls.clear();
+            }
+            if !push_bounded(calls, frame) {
+                break;
+            }
+            next = Some(self.after(frame, tempo, rate));
+        }
     }
 }
 
@@ -592,7 +613,8 @@ pub(crate) fn input_capacity(
             2 * LIVE_MIDI_CAPACITY
                 + MAX_LOADING_REPLAY_EVENTS
                 + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK)
-                + timeline.max_lane_events(MIX_FRAMES as u32),
+                + timeline.max_lane_events(MIX_FRAMES as u32)
+                + timeline.max_moves(MIX_FRAMES as u32),
         )
         .ok_or(RenderError::MidiCapacity)
 }
@@ -658,6 +680,7 @@ impl MidiRender {
             routed_capture: RoutedMidiCapture::default(),
             lanes: LaneOutput::new(tracks.len()),
             segments: Segments::default(),
+            calls: allocated(MIX_FRAMES + 1)?,
         })
     }
 
@@ -670,6 +693,7 @@ impl MidiRender {
     /// Pass the call beginnings before `end`, once every track has rendered up to it.
     pub(crate) fn finish_segments(&mut self, end: u64, tempo: &TempoMap, rate: f64) {
         while let Some(frame) = self.segments.next.filter(|&frame| frame < end) {
+            self.segments.current = frame;
             self.segments.next = Some(self.segments.after(frame, tempo, rate));
         }
     }
@@ -695,17 +719,9 @@ impl MidiRender {
     }
 
     /// Add the values of the track's controller lanes at each call that begins in these frames.
-    fn send_lanes(
-        &mut self,
-        track: usize,
-        start: u64,
-        frames: usize,
-        tempo: &TempoMap,
-        rate: f64,
-    ) -> bool {
-        let end = start.saturating_add(frames as u64);
-        let mut next = self.segments.next;
-        while let Some(frame) = next.filter(|&frame| frame < end) {
+    fn send_lanes(&mut self, track: usize, start: u64, tempo: &TempoMap, rate: f64) -> bool {
+        for index in 0..self.calls.len() {
+            let frame = self.calls[index];
             if frame >= start {
                 let at = (
                     (frame - start) as u32,
@@ -715,7 +731,6 @@ impl MidiRender {
                     return false;
                 }
             }
-            next = Some(self.segments.after(frame, tempo, rate));
         }
         true
     }
@@ -1165,13 +1180,17 @@ impl MidiRender {
 
     pub fn schedule(
         &mut self,
-        start: u64,
-        frames: u32,
+        (start, frames): (u64, u32),
+        tempo: &TempoMap,
+        rate: f64,
         emit: &mut impl crate::SessionObserver,
     ) -> bool {
         if !self.uses_player() {
             return true;
         }
+        let end = start.saturating_add(u64::from(frames));
+        self.segments.list(start, end, tempo, rate, &mut self.calls);
+        self.player.set_calls(&self.calls);
         let Self {
             timeline,
             player,
@@ -1542,6 +1561,8 @@ impl MidiRender {
         let mut overflow = false;
         self.input.clear();
         instrument.next_event = u64::MAX;
+        let end = start.saturating_add(frames as u64);
+        self.segments.list(start, end, tempo, rate, &mut self.calls);
         if !self.live.preview && !self.preview_releases.is_empty() {
             let first = self
                 .preview_releases
@@ -1601,10 +1622,19 @@ impl MidiRender {
                     }
                 },
             );
+            let moves = self.timeline.has_moves(track);
+            let phase = tempo.sample_phase();
+            if moves {
+                let window = start..end;
+                self.timeline
+                    .arrangement_moves(track, &self.calls, window, phase, |event| {
+                        let event = self.timeline.playback_event(event);
+                        overflow |= !insert_in_order(&mut self.input, event);
+                    });
+            }
             if matches!(instrument.instrument, TrackInstrument::Rack(..))
                 && instrument.chain.is_empty()
             {
-                let end = start.saturating_add(frames as u64);
                 self.timeline.arrangement_track_events_with_phase(
                     track,
                     end,
@@ -1617,11 +1647,23 @@ impl MidiRender {
                         }
                     },
                 );
+                let ahead = end.saturating_add(ndms_effects::RAMP_FRAMES as u64);
+                let ahead = end..ahead.min(self.segments.end);
+                if moves && !ahead.is_empty() {
+                    self.segments
+                        .list(end, ahead.end, tempo, rate, &mut self.calls);
+                    self.timeline
+                        .arrangement_moves(track, &self.calls, ahead, phase, |event| {
+                            let frame = end + u64::from(event.frame_offset);
+                            instrument.next_event = instrument.next_event.min(frame);
+                        });
+                    self.segments.list(start, end, tempo, rate, &mut self.calls);
+                }
             }
         }
         let has_lanes = !self.live.preview && self.timeline.has_lanes(track);
         if has_lanes {
-            overflow |= !self.send_lanes(track, start, frames, tempo, rate);
+            overflow |= !self.send_lanes(track, start, tempo, rate);
         }
         if overflow || !self.live.merge(&mut self.input, track, start) {
             return None;

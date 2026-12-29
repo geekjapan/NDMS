@@ -378,11 +378,11 @@ impl Renderer {
                     && (matches!(source, TrackSource::Clips(clips) if !clips.is_empty()
                         && clips.iter().all(ndms_clip::Clip::supports_lookahead))
                         // Keep MIDI route sources live so the receiver follows current events.
+                        // Moving expression is read where the host's calls begin.
                         || (fixed_instrument_clock && instrument_eligible(source, track)
-                            && !self
-                                .midi
-                                .as_ref()
-                                .is_some_and(|midi| midi.feeds(index, |_| true))))
+                            && !self.midi.as_ref().is_some_and(|midi| {
+                                midi.timeline.has_moves(index) || midi.feeds(index, |_| true)
+                            })))
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
@@ -561,8 +561,9 @@ impl Renderer {
             unreachable!("prepared worker instrument");
         };
         let midi = self.midi.as_mut().expect("instrument MIDI renderer");
+        let block = (frame, output.len() as u32);
         assert!(
-            midi.schedule(frame, output.len() as u32, &mut |_| {}),
+            midi.schedule(block, &self.tempo, self.sample_rate, &mut |_| {}),
             "prepared instrument worker schedule"
         );
         let events = midi.process(
@@ -701,6 +702,49 @@ mod tests {
         renderer.finish_device_hybrid_callback(64, began);
         assert_eq!(observer.stats(true).cache_hits, 2);
         assert_eq!(observer.stats(true).cache_misses, 0);
+    }
+
+    /// `EngineRuntime::noteExprEvents` reads a moving curve where the host's call begins
+    /// (RenderLiveMidi.cpp:83-111), which a worker cannot know in advance.
+    #[test]
+    fn a_volt_whose_notes_move_is_rendered_in_the_host_s_calls() {
+        let volt = |bend: serde_json::Value| {
+            serde_json::json!({"type":1, "instrument":{"kind":6}, "midiClips":[{
+                "startBeat":0, "lengthBeats":4,
+                "notes":[{"pitch":57, "start":0, "length":4, "mpe":{"bend":bend}}]
+            }]})
+        };
+        let still = volt(serde_json::json!([0, 7]));
+        let moving = volt(serde_json::json!([0, 0, 1, 12]));
+        for (tracks, ahead) in [(vec![still.clone(), moving.clone()], 1), (vec![moving], 0)] {
+            let mut manifest = ProjectDocument::new().manifest().clone();
+            manifest["tracks"] = tracks.into();
+            let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+            let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+            let observer = renderer
+                .enable_device_hybrid(&doc, 0, Default::default())
+                .unwrap();
+            let count = observer.map_or(0, |observer| observer.stats(true).anticipative_tracks);
+            assert_eq!(count, ahead);
+            let mut plain = Renderer::prepare(&doc, 48_000).unwrap();
+            for call in 0..20 {
+                let mut expected = [[0.; 2]; 480];
+                plain.process(&mut expected);
+                if let Some(hybrid) = &renderer.hybrid {
+                    let request = hybrid.begin_span(&renderer, 480, false);
+                    (hybrid.control)
+                        .wait_until_ready(call * 480, 480, Duration::from_secs(2))
+                        .unwrap();
+                    drop(request);
+                }
+                let mut pcm = [[0.; 2]; 480];
+                renderer
+                    .process_device_observed(&mut pcm, None, |_, _, _| {}, |_| {})
+                    .unwrap();
+                assert!(expected.iter().any(|frame| frame[0].abs() > 1e-4));
+                assert_eq!(pcm, expected, "call {call}");
+            }
+        }
     }
 
     #[test]
