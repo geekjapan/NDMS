@@ -7,6 +7,7 @@ mod fft;
 use crate::Frame;
 use fft::RealFft;
 use num_complex::Complex32 as Bin;
+use std::collections::VecDeque;
 use std::f32::consts::FRAC_1_SQRT_2;
 
 use super::super::Ring;
@@ -95,28 +96,11 @@ impl Kernel {
         }
         for (stage, previous) in self.stages.iter_mut().zip(&mut old.stages) {
             stage.fill = previous.fill;
-            if self.length == old.length {
-                // Both kernels consume the same input until the morph ends.
-                // Move the ring once and let the old kernel read the new spectra.
-                stage.position = previous.position;
-                std::mem::swap(&mut stage.input, &mut previous.input);
+            std::mem::swap(&mut stage.input, &mut previous.input);
+            if stage.parts <= previous.parts {
                 std::mem::swap(&mut stage.history, &mut previous.history);
-                std::mem::swap(&mut stage.live, &mut previous.live);
-                continue;
-            }
-            stage.input.copy_from_slice(&previous.input);
-            let bins = stage.hop;
-            for age in 0..stage.parts.min(previous.parts) {
-                let src = (previous.position + previous.parts - age) % previous.parts;
-                let dst = stage.position - age;
-                for channel in 0..stage.channels {
-                    if previous.live[channel][src] {
-                        stage.live[channel][dst] = true;
-                        stage.history[channel][dst * bins..(dst + 1) * bins].copy_from_slice(
-                            &previous.history[channel][src * bins..(src + 1) * bins],
-                        );
-                    }
-                }
+            } else {
+                stage.take_recent(previous);
             }
         }
         let hop = self.stages.last().map_or(0, |stage| stage.hop);
@@ -128,22 +112,39 @@ impl Kernel {
         Some(2 * hop)
     }
 
+    pub fn finish_morph(&mut self, old: &mut Self) {
+        for (stage, previous) in self.stages.iter_mut().zip(&mut old.stages) {
+            if stage.parts < previous.parts {
+                std::mem::swap(&mut stage.history, &mut previous.history);
+                stage.take_recent(previous);
+            }
+        }
+    }
+
+    fn input(&self, input: Frame) -> Frame {
+        if self.mono {
+            [(input[0] + input[1]) * FRAC_1_SQRT_2, 0.0]
+        } else {
+            input
+        }
+    }
+
     pub fn tick(&mut self, input: Frame) -> Frame {
+        let input = self.input(input);
+        if self.remaining == 0 && input == [0.0; 2] {
+            return [0.0; 2];
+        }
         self.tick_from(input, None)
     }
 
-    pub fn tick_morph(&mut self, input: Frame, current: &Self) -> Frame {
-        self.tick_from(input, (self.length == current.length).then_some(current))
+    pub fn tick_morph(&mut self, input: Frame, old: &mut Self) -> (Frame, Frame) {
+        let input = self.input(input);
+        let current = self.tick_from(input, None);
+        let previous = old.tick_from(input, Some(self));
+        (current, previous)
     }
 
-    fn tick_from(&mut self, mut input: Frame, shared: Option<&Self>) -> Frame {
-        if self.mono {
-            input = [(input[0] + input[1]) * FRAC_1_SQRT_2, 0.0];
-        }
-        let active = self.remaining > 0 || input != [0.0; 2];
-        if !active {
-            return [0.0; 2];
-        }
+    fn tick_from(&mut self, input: Frame, shared: Option<&Self>) -> Frame {
         if input != [0.0; 2] {
             self.remaining =
                 self.length + self.latency + self.stages.last().map_or(0, |stage| stage.hop);
@@ -170,16 +171,19 @@ impl Kernel {
     }
 }
 
+struct InputSpectrum {
+    channels: [Vec<Bin>; 2],
+    live: [bool; 2],
+}
+
 struct Stage {
     hop: usize,
     parts: usize,
     channels: usize,
     fill: usize,
-    position: usize,
     fft: RealFft,
     kernel: Vec<Vec<Bin>>,
-    history: [Vec<Bin>; 2],
-    live: [Vec<bool>; 2],
+    history: VecDeque<InputSpectrum>,
     input: Vec<Frame>,
     output: Vec<Frame>,
     overlap: Vec<Frame>,
@@ -217,11 +221,14 @@ impl Stage {
             parts,
             channels: if mono { 1 } else { 2 },
             fill: 0,
-            position: parts - 1,
             fft,
             kernel,
-            history: std::array::from_fn(|_| vec![Bin::default(); parts * bins]),
-            live: std::array::from_fn(|_| vec![false; parts]),
+            history: (0..parts)
+                .map(|_| InputSpectrum {
+                    channels: std::array::from_fn(|_| vec![Bin::default(); bins]),
+                    live: [false; 2],
+                })
+                .collect(),
             input: vec![[0.0; 2]; hop],
             output: vec![[0.0; 2]; hop],
             overlap: vec![[0.0; 2]; hop],
@@ -232,15 +239,24 @@ impl Stage {
 
     fn reset(&mut self) {
         self.fill = 0;
-        self.position = self.parts - 1;
-        self.live.iter_mut().for_each(|channel| channel.fill(false));
+        for slot in &mut self.history {
+            slot.live = [false; 2];
+        }
         self.output.fill([0.0; 2]);
         self.overlap.fill([0.0; 2]);
     }
 
+    fn take_recent(&mut self, previous: &mut Self) {
+        for (slot, old) in self.history.iter_mut().zip(&mut previous.history) {
+            std::mem::swap(slot, old);
+        }
+    }
+
     fn tick(&mut self, input: Frame, paths: &[Path], shared: Option<&Self>) -> Frame {
         let output = self.output[self.fill];
-        self.input[self.fill] = input;
+        if shared.is_none() {
+            self.input[self.fill] = input;
+        }
         self.fill += 1;
         if self.fill == self.hop {
             self.fill = 0;
@@ -250,48 +266,41 @@ impl Stage {
     }
 
     fn push_spectrum(&mut self) {
-        let bins = self.hop;
-        self.position = (self.position + 1) % self.parts;
-        let range = self.position * bins..(self.position + 1) * bins;
+        self.history.rotate_right(1);
+        let slot = &mut self.history[0];
         for channel in 0..self.channels {
             let active = self.input.iter().any(|sample| sample[channel] != 0.0);
-            self.live[channel][self.position] = active;
+            slot.live[channel] = active;
             if active {
                 for (value, sample) in self.time.iter_mut().zip(&self.input) {
                     *value = sample[channel];
                 }
                 self.time[self.hop..].fill(0.0);
-                self.fft
-                    .forward(&self.time, &mut self.history[channel][range.clone()]);
+                self.fft.forward(&self.time, &mut slot.channels[channel]);
             }
         }
     }
 
     fn compute(&mut self, paths: &[Path], shared: Option<&Self>) {
-        let bins = self.hop;
-        let (position, live, spectra) = if let Some(stage) = shared {
+        let history = if let Some(stage) = shared {
             debug_assert_eq!(stage.fill, 0);
-            (stage.position, &stage.live, &stage.history)
+            &stage.history
         } else {
             self.push_spectrum();
-            (self.position, &self.live, &self.history)
+            &self.history
         };
         for channel in 0..2 {
             let mut active = false;
             self.sum.fill(Bin::default());
             for path in paths.iter().filter(|path| path.output == channel) {
-                let mut index = position;
-                for kernel in self.kernel[path.impulse].chunks_exact(bins) {
-                    if live[path.input][index] {
+                for (kernel, slot) in self.kernel[path.impulse]
+                    .chunks_exact(self.hop)
+                    .zip(history)
+                {
+                    if slot.live[path.input] {
                         active = true;
-                        let history = &spectra[path.input][index * bins..(index + 1) * bins];
-                        fft::accumulate(&mut self.sum, history, kernel);
+                        fft::accumulate(&mut self.sum, &slot.channels[path.input], kernel);
                     }
-                    index = if index == 0 {
-                        self.parts - 1
-                    } else {
-                        index - 1
-                    };
                 }
             }
             if active {

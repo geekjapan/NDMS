@@ -291,9 +291,17 @@ impl Convolution {
         true
     }
 
+    fn retire_morph(&mut self) {
+        if let Some(mut old) = self.morph.take() {
+            self.current.kernel.finish_morph(&mut old.kernel);
+            self.shared.retire(old);
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.retire_morph();
         self.current.kernel.reset();
-        for tail in [&mut self.morph, &mut self.fade, &mut self.ramp] {
+        for tail in [&mut self.fade, &mut self.ramp] {
             if let Some(old) = tail.take() {
                 self.shared.retire(old);
             }
@@ -324,17 +332,18 @@ impl Convolution {
     }
 
     pub fn tick(&mut self, input: Frame) -> Frame {
-        let mut out = self.current.kernel.tick(input);
-        if let Some(old) = &mut self.morph {
-            let previous = old.kernel.tick_morph(input, &self.current.kernel);
+        let mut out = if let Some(old) = &mut self.morph {
+            let (current, previous) = self.current.kernel.tick_morph(input, &mut old.kernel);
             let phase = self.morph_pos.max(0) as f32 / CROSSFADE as f32;
             let (new_gain, old_gain) = (phase * std::f32::consts::FRAC_PI_2).sin_cos();
-            out = std::array::from_fn(|i| out[i] * new_gain + previous[i] * old_gain);
             self.morph_pos += 1;
             if self.morph_pos >= CROSSFADE as isize {
-                self.shared.retire(self.morph.take().unwrap());
+                self.retire_morph();
             }
-        }
+            std::array::from_fn(|i| current[i] * new_gain + previous[i] * old_gain)
+        } else {
+            self.current.kernel.tick(input)
+        };
         if let Some(old) = &mut self.fade {
             let previous = old.kernel.tick([0.0; 2]);
             out = std::array::from_fn(|i| out[i] + previous[i]);
