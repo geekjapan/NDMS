@@ -151,6 +151,12 @@ pub(crate) trait VoiceEngine: Send {
         None
     }
 
+    fn sync_pitch_preview(&mut self, graph_wheel: Option<&PitchWheel>) {
+        if let Some(preview) = self.pitch_preview() {
+            *preview = graph_wheel.and_then(PitchWheel::read);
+        }
+    }
+
     fn sampler_mut(&mut self) -> Option<&mut sampler::Sampler> {
         None
     }
@@ -486,11 +492,7 @@ impl Instrument {
         if let Some(actions) = &mut self.actions {
             actions.drain(|action| device.apply_action(action));
         }
-        // Voices can move between graphs. Always use this graph's current
-        // preview, even if the previous graph had a wheel and this one does not.
-        if let Some(preview) = device.pitch_preview() {
-            *preview = self.pitch_wheel.as_ref().and_then(PitchWheel::read);
-        }
+        device.sync_pitch_preview(self.pitch_wheel.as_ref());
         let mut cursor = 0;
         for event in events {
             if matches!(event.kind, MidiEventKind::ArticulationAction(_)) {

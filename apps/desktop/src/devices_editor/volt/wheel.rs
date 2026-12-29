@@ -36,6 +36,25 @@ enum Destination {
     Rack(PitchWheel),
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::devices_editor) enum Route<'a> {
+    Track(TrackId, DeviceId),
+    Rack(&'a PitchWheel),
+}
+
+impl Route<'_> {
+    fn destination(self, generation: u64) -> Destination {
+        match self {
+            Self::Track(track, device) => Destination::Track(Target {
+                generation,
+                track,
+                device,
+            }),
+            Self::Rack(wheel) => Destination::Rack(wheel.clone()),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Request {
     stamp: Stamp,
@@ -53,11 +72,9 @@ pub(in crate::devices_editor) enum Pitch {
 pub(in crate::devices_editor) fn show(
     ui: &mut Ui,
     session: &ProjectSession,
-    track: TrackId,
-    device: DeviceId,
+    route: Option<Route<'_>>,
     range: f64,
     pitch: Pitch,
-    rack: Option<&PitchWheel>,
 ) -> egui::Response {
     let (inline, resting) = match pitch {
         Pitch::Volt { inline } => (inline, CENTER),
@@ -65,14 +82,6 @@ pub(in crate::devices_editor) fn show(
     };
     let key = ui.id().with("volt-pitch-wheel");
     let stamp = session.stamp();
-    let target = Target {
-        generation: stamp.generation,
-        track,
-        device,
-    };
-    // Rack slots have no track device ID. Without a live per-chain control
-    // they must not fall back to sending MIDI to the whole track.
-    let enabled = rack.is_some() || target.index(session).is_some();
     let active = ui
         .data(|data| data.get_temp::<(Stamp, u16)>(key))
         .filter(|(started, _)| *started == stamp);
@@ -80,7 +89,7 @@ pub(in crate::devices_editor) fn show(
     ui.spacing_mut().slider_width = if inline { 54.0 } else { 98.0 };
     let response = ui
         .add_enabled(
-            enabled,
+            route.is_some(),
             egui::Slider::new(&mut value, 0..=16_383)
                 .vertical()
                 .show_value(false),
@@ -113,12 +122,15 @@ pub(in crate::devices_editor) fn show(
             pointer || keyboard,
         )
     });
-    if response.enabled() && focused && held && (started || active.is_some()) {
+    if let Some(route) = route
+        && response.enabled()
+        && focused
+        && held
+        && (started || active.is_some())
+    {
         let request = Request {
             stamp,
-            destination: rack
-                .cloned()
-                .map_or(Destination::Track(target), Destination::Rack),
+            destination: route.destination(stamp.generation),
             frame: ui.ctx().cumulative_frame_nr_for(ViewportId::ROOT),
             value,
         };
@@ -284,7 +296,7 @@ mod tests {
             button: PointerButton::Primary,
             modifiers: Modifiers::NONE,
         };
-        let mut frame = |focused, events| {
+        let mut draw = |route, focused, events| {
             let mut bounds = Rect::NOTHING;
             let _ = ctx.run(
                 RawInput {
@@ -295,16 +307,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        bounds = show(
-                            ui,
-                            &session,
-                            track,
-                            device,
-                            2.0,
-                            Pitch::Volt { inline: false },
-                            None,
-                        )
-                        .rect;
+                        bounds = show(ui, &session, route, 2.0, Pitch::Volt { inline: false }).rect;
                     });
                     preview.update(ctx, Some(&mut control), Some(&session), true);
                 },
@@ -313,9 +316,21 @@ mod tests {
             (bounds, control.delivered_controller(0, 128))
         };
 
-        let (bounds, idle) = frame(true, vec![]);
+        let (bounds, idle) = draw(None, true, vec![]);
         assert!(idle.is_none());
         let top = egui::pos2(bounds.center().x, bounds.top() + 8.0);
+        assert_eq!(
+            draw(
+                None,
+                true,
+                vec![Event::PointerMoved(top), button(top, true)]
+            )
+            .1,
+            None
+        );
+        let mut frame = |focused, events| draw(Some(Route::Track(track, device)), focused, events);
+        assert_eq!(frame(true, vec![Event::PointerMoved(top)]).1, None);
+        assert_eq!(frame(true, vec![button(top, false)]).1, None);
         let (_, bent) = frame(true, vec![Event::PointerMoved(top), button(top, true)]);
         assert!(bent.is_some_and(|value| value > 0.5), "{bent:?}");
         assert_eq!(frame(false, vec![Event::WindowFocused(false)]).1, Some(0.0));

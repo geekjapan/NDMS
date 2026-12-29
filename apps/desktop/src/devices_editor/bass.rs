@@ -21,7 +21,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     scope: &[f32],
-    rack: Option<&ndms_instruments::PitchWheel>,
+    route: Option<wheel::Route<'_>>,
 ) {
     // BassSynth.h appends Bend, BendRange and ModWheel after Mono.
     let Some([bend, range, modulation]) = params.get(34..37) else {
@@ -52,11 +52,9 @@ pub(super) fn show(
                 let response = wheel::show(
                     ui,
                     chain.session,
-                    chain.track,
-                    card.id,
+                    route,
                     f64::from(semitones),
                     wheel::Pitch::Bass(pitch),
-                    rack,
                 );
                 instrument_control(ui, &response, card, chain, bend.index);
             });

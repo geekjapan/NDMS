@@ -111,7 +111,7 @@ enum Tab {
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
     pub spectrum: Option<(f64, &'a [f32])>,
-    pub pitch_wheel: Option<&'a ndms_instruments::PitchWheel>,
+    pub pitch_wheel: Option<wheel::Route<'a>>,
 }
 
 pub(super) fn show(
@@ -649,18 +649,16 @@ impl Controls<'_> {
         }
     }
 
-    fn wheels(&mut self, ui: &mut Ui, inline: bool, rack: Option<&ndms_instruments::PitchWheel>) {
+    fn wheels(&mut self, ui: &mut Ui, inline: bool, route: Option<wheel::Route<'_>>) {
         let mut inputs = |ui: &mut Ui| {
             let range = (1.0 + 11.0 * self.value("bendrange")).round();
             ui.vertical(|ui| {
                 wheel::show(
                     ui,
                     self.chain.session,
-                    self.chain.track,
-                    self.card.id,
+                    route,
                     range,
                     wheel::Pitch::Volt { inline },
-                    rack,
                 );
             });
             self.field(ui, "modwheel", "Mod wheel", "Mod wheel", PERCENT);
