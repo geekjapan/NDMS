@@ -166,3 +166,121 @@ fn twin_factory_split_recalls_both_parts_preserves_pattern_and_reopens_audibly()
     session.redo(session.stamp()).unwrap();
     assert_eq!(snapshot(&session), recalled);
 }
+
+#[test]
+fn user_twin_bank_is_params_free_validated_and_recalled_in_a_single_undo() {
+    use ndms_instruments::twin_authoring::{PresetPatterns, TwinProgram};
+    use ndms_session::{
+        preset::{PresetPatch, capture},
+        twin::TwinSequenceEdit as Edit,
+    };
+    let make = || {
+        ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":TWIN}}]
+                }))
+                .unwrap(),
+        )
+    };
+    let mut donor = make();
+    let track = donor.track_id(0).unwrap();
+    let change = |change| Command::EditTwin {
+        track,
+        edit: TwinEdit::Sequence { pattern: 3, change },
+    };
+    donor
+        .apply(
+            donor.stamp(),
+            &[
+                Command::EditTwin {
+                    track,
+                    edit: TwinEdit::ReplacePattern {
+                        pattern: 3,
+                        steps: vec![TwinStep {
+                            notes: vec![4],
+                            velocity: 22,
+                            gate: 72,
+                        }],
+                        play: true,
+                    },
+                },
+                change(Edit::MotionTarget {
+                    lane: 3,
+                    target: Some(control("padz")),
+                }),
+                change(Edit::MotionValue {
+                    lane: 3,
+                    step: 0,
+                    value: Some(0.25),
+                }),
+                Command::SetDeviceParameter {
+                    device: donor.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+                    index: control("up.b.mmcut"),
+                    value: 0.8,
+                },
+            ],
+        )
+        .unwrap();
+    let (kind, values) = capture(&donor, track, DeviceKind::Instrument, 0).unwrap();
+    let values = values.into_iter().map(f64::from).collect::<Vec<_>>();
+    let doc = donor.document();
+    let program =
+        TwinProgram::from_instrument(doc, &doc.manifest()["tracks"][0]["instrument"]).unwrap();
+    let bank = program.preset_patterns().unwrap();
+    assert_eq!(&bank.bytes()[..8], b"TWN1\0\0\0\0");
+    assert_eq!(&bank.bytes()[12..16], b"TWP1");
+    for index in [0, 4, 8, 12] {
+        let mut invalid = bank.bytes().to_vec();
+        invalid[index] ^= 1;
+        assert!(PresetPatterns::from_bytes(invalid).is_err());
+    }
+    assert!(PresetPatterns::from_bytes(bank.bytes()[1..].to_vec()).is_err());
+    let patch = PresetPatch::from_values(DeviceKind::Instrument, kind, &values)
+        .unwrap()
+        .with_twin_patterns(bank.clone())
+        .unwrap();
+    assert!(patch.rack_parameters().is_none());
+    assert!(
+        PresetPatch::factory(DeviceKind::Instrument, 0, &Default::default(), true)
+            .unwrap()
+            .with_twin_patterns(bank)
+            .is_none()
+    );
+    let mut dest = make();
+    let track = dest.track_id(0).unwrap();
+    dest.apply(
+        dest.stamp(),
+        &[Command::SetDeviceParameter {
+            device: dest.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+            index: control("view"),
+            value: 1.,
+        }],
+    )
+    .unwrap();
+    let before = snapshot(&dest);
+    dest.apply(
+        dest.stamp(),
+        &[Command::ApplyDevicePreset {
+            target: PresetTarget::InPlace { track, index: 0 },
+            patch,
+            tag: None,
+        }],
+    )
+    .unwrap();
+    let mut expected = snapshot(&donor);
+    expected.0[control("view")] = 1.;
+    assert_eq!(snapshot(&dest), expected);
+    let mirror = |s: &ProjectSession| s.twin_motion_lanes(s.track_id(0).unwrap(), 3).unwrap();
+    assert_eq!(mirror(&dest), mirror(&donor));
+    dest.undo(dest.stamp()).unwrap();
+    assert_eq!(snapshot(&dest), before);
+    dest.redo(dest.stamp()).unwrap();
+    assert_eq!(snapshot(&dest), expected);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("recall.nota");
+    ndms_storage::save_as(dest.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(snapshot(&reopened), expected);
+    assert_eq!(mirror(&reopened), mirror(&donor));
+}
