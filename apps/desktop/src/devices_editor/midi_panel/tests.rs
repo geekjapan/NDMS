@@ -519,3 +519,95 @@ fn midi_picker_lists_the_sound_parameters_including_learn_and_both_end_steps() {
         assert_eq!(offered, indices.collect::<Vec<_>>(), "{kind:?}");
     }
 }
+
+/// LengthMidiBody.cs 178-180, RandomMidiBody.cs 382, ArpMidiBody.cs 233-337,
+/// ScaleMidiBody.cs 420 and ValueText.cs 157.
+#[test]
+fn f2014_midi_effect_values_take_their_units_and_note_names() {
+    use MidiEffectKind::*;
+    let type_over = |session: &ProjectSession, effect, shown: &str, typed: &str| {
+        let ctx = test_context();
+        for _ in 0..2 {
+            frame(&ctx, session, effect, None, vec![]);
+        }
+        let (shapes, _) = frame(&ctx, session, effect, None, vec![]);
+        let at = text_position(&shapes, shown) + egui::vec2(3.0, 5.0);
+        let (_, clicked) = frame(&ctx, session, effect, None, click(at));
+        assert!(clicked.is_empty(), "{shown}: {clicked:?}");
+        frame(&ctx, session, effect, None, vec![]);
+        let key = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, mut edits) = frame(&ctx, session, effect, None, vec![Event::Text(typed.into())]);
+        edits.extend(frame(&ctx, session, effect, None, vec![key]).1);
+        edits.extend(frame(&ctx, session, effect, None, vec![]).1);
+        edits
+            .into_iter()
+            .map(|command| match command {
+                Command::SetDeviceParameter { index, value, .. } => (index, value),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let with = |effect, values: &[(usize, f64)]| {
+        let mut session = project(effect);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+        let commands: Vec<_> = values
+            .iter()
+            .map(|&(index, value)| Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            })
+            .collect();
+        session.apply(session.stamp(), &commands).unwrap();
+        session
+    };
+    let length = with(NoteLength, &[(2, 1.0), (3, 333.0)]);
+    for (typed, value) in [("250 ms", 250.0), ("0.5 s", 500.0), ("120", 120.0)] {
+        assert_eq!(
+            type_over(&length, NoteLength, "333", typed),
+            [(3, value)],
+            "{typed}"
+        );
+    }
+    for typed in ["abc", "20 st", "333 ms"] {
+        assert!(
+            type_over(&length, NoteLength, "333", typed).is_empty(),
+            "{typed}"
+        );
+    }
+    let random = with(Random, &[(0, 0.37)]);
+    let roll = type_over(&random, Random, "37", "±40 %");
+    assert!(
+        matches!(roll[..], [(0, value)] if (value - 0.4).abs() < 1e-6),
+        "{roll:?}"
+    );
+    let arp = with(Arpeggiator, &[(1, 0.0), (2, 5.0), (7, 0.5)]);
+    assert_eq!(
+        type_over(&arp, Arpeggiator, "200", "0.5 s"),
+        [(2, 2.0)],
+        "2 Hz is a step of 500 ms"
+    );
+    // Half of the range reads 25 %.
+    assert_eq!(type_over(&arp, Arpeggiator, "25", "50 %"), [(7, 1.0)]);
+    let scale = with(Scale, &[(17, 36.0), (18, 84.0)]);
+    for (shown, typed, edit) in [
+        ("C2", "f#3", (17, 54.0)),
+        ("C2", "Bb2", (17, 46.0)),
+        ("C6", "C4", (18, 60.0)),
+        ("C6", "72", (18, 72.0)),
+    ] {
+        assert_eq!(
+            type_over(&scale, Scale, shown, typed),
+            [edit],
+            "{shown} {typed}"
+        );
+    }
+    assert!(type_over(&scale, Scale, "C2", "H2").is_empty());
+}

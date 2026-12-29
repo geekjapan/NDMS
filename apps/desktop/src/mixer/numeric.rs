@@ -13,6 +13,8 @@ pub(crate) enum Scale {
     /// A pad's decay: 20 ms to 2 s, and no decay at the top.
     PadDecay,
     Send,
+    /// A MIDI note by name, where C4 is 60.
+    Note,
 }
 
 impl Scale {
@@ -50,6 +52,19 @@ impl Scale {
                 }
             }
             Self::Send => format!("{:.0}%", value * 100.0),
+            Self::Note => {
+                let note = value.round() as i32;
+                let name = NOTES[note.rem_euclid(12) as usize];
+                format!("{name}{}", note.div_euclid(12) - 1)
+            }
+        }
+    }
+
+    /// How far a drag moves the value for each point, and the digits it keeps.
+    pub(super) fn step(self) -> (f64, usize) {
+        match self {
+            Self::Note => (0.25, 0),
+            _ => (0.01, 3),
         }
     }
 
@@ -77,13 +92,39 @@ impl Scale {
                 let amount = text.strip_suffix('%').unwrap_or(text);
                 Some(quantity(amount)? / 100.0)
             }
+            Self::Note => parse_note(text),
         }
     }
+}
+
+pub(crate) const NOTES: [&str; 12] = [
+    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+];
+
+/// A name with its octave, such as F#3 or Bb-1, or the number of the note.
+fn parse_note(text: &str) -> Option<f64> {
+    let text = clean(text);
+    let Some(letter) = text.chars().next().filter(char::is_ascii_alphabetic) else {
+        return quantity(&text);
+    };
+    let natural = [0, 2, 4, 5, 7, 9, 11]["cdefgab".find(letter)?];
+    let rest = &text[1..];
+    let (shift, octave) = if let Some(octave) = rest.strip_prefix(['#', '♯']) {
+        (1, octave)
+    } else if let Some(octave) = rest.strip_prefix(['b', '♭']) {
+        (-1, octave)
+    } else {
+        (0, rest)
+    };
+    let octave: i32 = octave.trim().parse().ok()?;
+    let note = octave.checked_add(1)?.checked_mul(12)? + natural + shift;
+    Some(f64::from(note))
 }
 
 fn clean(text: &str) -> String {
     text.trim()
         .replace('−', "-")
+        .replace('±', "")
         .replace(',', ".")
         .to_ascii_lowercase()
 }

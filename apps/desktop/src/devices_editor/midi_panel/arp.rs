@@ -7,7 +7,7 @@ use ndms_engine::MidiEffectObserver;
 use ndms_session::Stamp;
 
 use super::{Panel, graphs, pitch};
-use crate::devices_editor::parameters::child_touch;
+use crate::devices_editor::parameters::{child_touch, record_touch};
 
 const LANES: &[&str] = &["Velocity", "Length", "Chance", "Ratchet", "Transpose"];
 const RATES: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"];
@@ -73,26 +73,29 @@ pub(super) fn show(
     if panel.on(1) {
         panel.choice(ui, 0, "Rate", RATES);
     } else {
-        let mut ms = 1000.0 / panel.p(2).clamp(0.1, 50.0);
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Rate");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut ms)
-                        .range(20.0..=10_000.0)
-                        .suffix(" ms")
-                        .speed(2.0)
-                        .fixed_decimals(0),
-                )
-                .labelled_by(label.id)
-                .changed()
-            {
-                panel.set(2, 1000.0 / ms);
+        let ms = f64::from(1000.0 / panel.p(2).clamp(0.1, 50.0));
+        ui.horizontal(|ui| {
+            let (changed, response, touch) = crate::mixer::number_response_with_unit(
+                ui,
+                ms,
+                20.0..=10_000.0,
+                2.0,
+                0,
+                "Rate",
+                Some("ms"),
+            );
+            panel.automation(ui, &response, 2);
+            let touch = touch.map(|(ms, released)| (1000.0 / ms, released));
+            record_touch(ui, panel.card, panel.chain, 2, touch);
+            ui.label("Rate · ms");
+            if let Some(ms) = changed {
+                panel.set(2, (1000.0 / ms) as f32);
             }
         });
     }
     panel.number(ui, 3, "Gate", 100.0, "%", 0);
-    panel.number(ui, 7, "Swing", 100.0, "%", 0);
+    // At its end, the off-beat is late by half a step (ArpMidiBody.cs 289 and 337).
+    panel.number(ui, 7, "Swing", 50.0, "%", 0);
     panel.number(ui, 4, "Octaves", 1.0, "", 0);
     panel.toggle(ui, 8, "Hold");
     if ui

@@ -14,9 +14,7 @@ use ndms_session::Command;
 
 use super::{Card, Chain, kind, midi_kind, window::controls};
 
-const NOTES: &[&str] = &[
-    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
-];
+const NOTES: &[&str] = &crate::mixer::NOTES;
 const SCALES: &[&str] = &[
     "Major",
     "Minor",
@@ -231,18 +229,23 @@ impl Panel<'_> {
         let high = parameter.max * scale;
         ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
-                let (changed, response, touch) = crate::mixer::number_response_with_touch(
-                    ui,
-                    f64::from(original),
-                    f64::from(low)..=f64::from(high),
-                    if decimals == 0 {
+                let original = f64::from(original);
+                let range = f64::from(low)..=f64::from(high);
+                let note = self.kind == MidiEffectKind::Scale && matches!(index, 17 | 18);
+                let (changed, response, touch) = if note {
+                    let scale = crate::mixer::Scale::Note;
+                    crate::mixer::scaled_response_with_touch(ui, original, range, scale, label)
+                } else {
+                    let speed = if decimals == 0 {
                         1.0
                     } else {
                         f64::from(high - low) / 200.0
-                    },
-                    decimals,
-                    label,
-                );
+                    };
+                    let unit = Some(suffix.trim());
+                    crate::mixer::number_response_with_unit(
+                        ui, original, range, speed, decimals, label, unit,
+                    )
+                };
                 self.automation(ui, &response, index);
                 let normalize = |value: f64| {
                     let value = if decimals == 0 { value.round() } else { value };

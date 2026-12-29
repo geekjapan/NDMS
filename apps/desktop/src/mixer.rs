@@ -30,7 +30,7 @@ mod midi_routes;
 mod mini_fader;
 pub(crate) use mini_fader::master_fader;
 mod numeric;
-pub(crate) use numeric::Scale;
+pub(crate) use numeric::{NOTES, Scale};
 mod sections;
 pub(crate) use numeric::parse_parameter_quantity;
 mod stereo_map;
@@ -1197,7 +1197,8 @@ pub(crate) fn scaled_response_with_touch(
     name: &str,
 ) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
     let reading = Some(Reading::Scale(scale));
-    number_response_as(ui, original, range, 0.01, 3, name, reading)
+    let (speed, decimals) = scale.step();
+    number_response_as(ui, original, range, speed, decimals, name, reading)
 }
 
 #[derive(Clone, Copy)]
