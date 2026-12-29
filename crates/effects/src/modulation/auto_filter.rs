@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::fast_math::{db_to_linear, tanh};
 use crate::idle::{SleepGate, replay};
 
 const KEYS: [&str; 27] = [
@@ -388,10 +389,10 @@ impl AutoFilter {
             ..
         } = settings;
         let sc = ctx.sidechain.filter(|sc| sc.frames.len() >= frames.len());
-        let sc_gain = sc.map_or(1., |sc| gain_db(sc.gain_db));
+        let sc_gain = sc.map_or(1., |sc| db_to_linear(sc.gain_db));
         let kind = selector(kind, 3);
         let morph_glide = glide(self.sr, 0.02);
-        let output_gain = f64::from(gain_db((gain - 0.5) * 48.));
+        let output_gain = f64::from(db_to_linear((gain - 0.5) * 48.));
         let drive_gain = f64::from(1. + drive * drive * 24.);
         let drive_comp = 1. / (1. + drive * 1.5);
         let State { voice, meter, .. } = &mut self.state;
@@ -427,7 +428,7 @@ impl AutoFilter {
                 let morph_now = f64::from(*morph_now as f32);
                 for (sample, stages) in frame.iter_mut().zip(&mut voice.filters) {
                     let x = if drive > 0.0001 {
-                        tanh_precise((f64::from(*sample) * drive_gain) as f32) * drive_comp
+                        tanh((f64::from(*sample) * drive_gain) as f32) * drive_comp
                     } else {
                         *sample
                     };
@@ -438,7 +439,7 @@ impl AutoFilter {
                     let mut y = f64::from(taps[kind]) * (1. - morph_now)
                         + f64::from(taps[(kind + 1) & 3]) * morph_now;
                     if circuit >= 0.5 {
-                        y = f64::from(tanh_precise((y * 1.3) as f32) / 0.86172);
+                        y = f64::from(tanh((y * 1.3) as f32) / 0.86172);
                     }
                     *sample = ((f64::from(*sample * (1. - mix)) + y * f64::from(mix)) * output_gain)
                         as f32;
@@ -753,24 +754,4 @@ pub fn held_value(cycle: i64, epoch: u64) -> f32 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
     z ^= z >> 31;
     ((z >> 40) as f64 / 8388608. - 1.) as f32
-}
-
-fn gain_db(db: f32) -> f32 {
-    let x = (db * (0.166096404744_f64 as f32)).clamp(-60., 60.);
-    let floor = x.floor();
-    let f = x - floor;
-    let p = 1.
-        + f * (std::f32::consts::LN_2
-            + f * (0.240_226_5
-                + f * (0.05550411 + f * (0.00961813 + f * (0.00133336 + f * 0.00015404)))));
-    p * f32::from_bits(((floor as i32 + 127) as u32) << 23)
-}
-
-fn tanh_precise(x: f32) -> f32 {
-    if x.abs() >= 4.2 {
-        return x.signum();
-    }
-    let x2 = x * x;
-    x * (135135. + x2 * (17325. + x2 * (378. + x2)))
-        / (135135. + x2 * (62370. + x2 * (3150. + 28. * x2)))
 }

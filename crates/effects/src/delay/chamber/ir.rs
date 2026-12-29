@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 
 use super::{cubic, flush, one_pole};
-use crate::EffectError;
+use crate::{EffectError, Fused};
 
 const RATE: f64 = 48_000.0;
 
@@ -533,8 +533,8 @@ fn synthesize(spec: &Spec) -> Source {
             };
             let (mut a, mut b) = (0.0_f32, 0.0_f32);
             for value in &mut ir {
-                a = cut.mul_add(*value - a, a);
-                b = cut.mul_add(a - b, b);
+                a = cut.fma(*value - a, a);
+                b = cut.fma(a - b, b);
                 *value = b * gain;
             }
             ir
@@ -572,14 +572,14 @@ fn room(ir: &mut [f32], spec: &Spec, rng: &mut Rng) {
         if time >= start {
             let local = time - start;
             let growth = local / buildup;
-            let probability = density.min(0.004 + growth * growth);
+            let probability = density.min(growth.fma(growth, 0.004));
             if f64::from(rng.unit()) < probability {
                 input = rng.bipolar() * 1.7320508 / probability.sqrt() as f32;
             }
             input *= (1.0 - (-local / (buildup * 0.5 + 1.0e-4)).exp()) as f32;
         }
         if !flutter.is_empty() {
-            let echo = 0.55_f32.mul_add(flutter[write], input);
+            let echo = 0.55_f32.fma(flutter[write], input);
             flutter[write] = echo;
             write = (write + 1) % flutter.len();
             input = echo * 0.6;
@@ -593,12 +593,11 @@ fn room(ir: &mut [f32], spec: &Spec, rng: &mut Rng) {
             input * envelope as f32
         } else {
             for (lp, cutoff) in lp.iter_mut().zip(cutoff) {
-                *lp = cutoff.mul_add(input - *lp, *lp);
+                *lp = cutoff.fma(input - *lp, *lp);
             }
-            let sum = (input - lp[2]).mul_add(
-                gain[3],
-                (lp[2] - lp[1]).mul_add(gain[2], (lp[1] - lp[0]).mul_add(gain[1], lp[0] * gain[0])),
-            );
+            let sum = lp[0].fma(gain[0], (lp[1] - lp[0]) * gain[1]);
+            let sum = (lp[2] - lp[1]).fma(gain[2], sum);
+            let sum = (input - lp[2]).fma(gain[3], sum);
             for (gain, decay) in gain.iter_mut().zip(decay) {
                 *gain *= decay;
             }
@@ -606,16 +605,16 @@ fn room(ir: &mut [f32], spec: &Spec, rng: &mut Rng) {
         };
     }
     for echo in 0..spec.early_count {
-        let fraction = (echo as f32 + rng.unit() * 0.9) / spec.early_count as f32;
-        let index =
-            ((0.0015 + spec.early_span * 0.001 * f64::from(fraction).powf(1.25)) * RATE) as usize;
+        let fraction = rng.unit().fma(0.9, echo as f32) / spec.early_count as f32;
+        let delay = (spec.early_span * 0.001).fma(f64::from(fraction).powf(1.25), 0.0015);
+        let index = (delay * RATE) as usize;
         if index + 2 < ir.len() {
             let amplitude = 9.0
-                * (1.0 - 0.55 * fraction)
-                * (0.55 + 0.45 * rng.unit())
+                * (-0.55_f32).fma(fraction, 1.0)
+                * 0.45_f32.fma(rng.unit(), 0.55)
                 * if rng.unit() < 0.5 { -1.0 } else { 1.0 };
             for (sample, amount) in ir[index..].iter_mut().zip([0.5, 0.3, 0.2]) {
-                *sample = amplitude.mul_add(amount, *sample);
+                *sample = amplitude.fma(amount, *sample);
             }
         }
     }
@@ -640,14 +639,14 @@ fn spring(ir: &mut [f32], spec: &Spec, channel: usize, rng: &mut Rng) {
         let delayed = line[write];
         let mut filtered = delayed;
         for memory in &mut allpass {
-            let val = flush(0.72_f32.mul_add(memory[1], (-0.72_f32).mul_add(filtered, memory[0])));
+            let val = flush(0.72_f32.fma(memory[1], (-0.72_f32).fma(filtered, memory[0])));
             *memory = [filtered, val];
             filtered = val;
         }
-        lp = lp_coeff.mul_add(filtered - lp, lp);
+        lp = lp_coeff.fma(filtered - lp, lp);
         hp = flush(hp_coeff * (hp + lp - previous));
         previous = lp;
-        line[write] = gain.mul_add(hp, input);
+        line[write] = gain.fma(hp, input);
         *value = delayed;
     }
 }
@@ -704,10 +703,10 @@ pub(super) fn shape(
     let mut mains = 0;
     for (channel, values) in source.channels.iter().enumerate() {
         if source.channels.len() != 4 || channel == 0 || channel == 3 {
-            energy += values
-                .iter()
-                .map(|&value| f64::from(value).powi(2))
-                .sum::<f64>();
+            energy += values.iter().fold(0.0_f64, |sum, &value| {
+                let value = f64::from(value);
+                value.fma(value, sum)
+            });
             mains += 1;
         }
     }
@@ -740,7 +739,7 @@ pub(super) fn shape(
             };
             let mut samples = (0..count)
                 .map(|i| {
-                    let position = start + i as f64 * step;
+                    let position = (i as f64).fma(step, start);
                     let k = position as isize;
                     let fraction = (position - k as f64) as f32;
                     cubic(at(k - 1), at(k), at(k + 1), at(k + 2), fraction) * gain

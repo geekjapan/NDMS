@@ -4,9 +4,10 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
-use super::{Delay, fast_exp2, fast_gain, retain};
+use super::{Delay, retain};
 use crate::eq::filter::{self, Coefficients, STAGES, Shape};
 use crate::eq::natural::Natural;
+use crate::fast_math::{db_to_linear, exp2, linear_to_db, log2};
 use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, Sidechain};
 
@@ -192,9 +193,9 @@ impl BandConfig {
             route: Route::from_parameter(values[101 + band]),
             active: p[0] > 0.5 || solo == Some(band),
             target: [
-                fast_log2(f64::from(p[2]).min(rate * 0.49) as f32).into(),
+                log2(f64::from(p[2]).min(rate * 0.49) as f32).into(),
                 f64::from(p[3]),
-                fast_log2(p[4]).into(),
+                log2(p[4]).into(),
             ],
             mode,
             threshold: f64::from(p[6]),
@@ -259,11 +260,11 @@ impl Band {
     }
 
     fn frequency(&self) -> f64 {
-        f64::from(fast_exp2(self.glide[0] as f32))
+        f64::from(exp2(self.glide[0] as f32))
     }
 
     fn q(&self) -> f64 {
-        f64::from(fast_exp2(self.glide[2] as f32))
+        f64::from(exp2(self.glide[2] as f32))
     }
 
     fn rebuild_detector(&mut self, rate: f64) {
@@ -465,8 +466,8 @@ impl DynamicEq {
         if let Some(index) = solo {
             self.rebuild_solo(index);
         }
-        let external_gain = external.map_or(1.0, |key| fast_gain(key.gain_db));
-        let output_gain = fast_gain(self.params[80]);
+        let external_gain = external.map_or(1.0, |key| db_to_linear(key.gain_db));
+        let output_gain = db_to_linear(self.params[80]);
         let delay = self.latency_frames();
         let detector = 1.0 - retain(self.rate, 0.005);
         let adaptive = 1.0 - retain(self.rate, 1.2);
@@ -851,18 +852,6 @@ impl Processor for DynamicEq {
     }
 }
 
-fn fast_log2(x: f32) -> f32 {
-    if x <= 1e-15 {
-        return -50.0;
-    }
-    let bits = x.to_bits();
-    let exp = (bits >> 23) as i32 - 127;
-    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000) - 1.0;
-    exp as f32
-        + m * (1.441_740_3
-            + m * (-0.707_770_17 + m * (0.412_344_22 + m * (-0.190_319_03 + m * 0.044_004_69))))
-}
-
 fn level_db(x: f64) -> f64 {
-    f64::from(6.020_6 * fast_log2(x as f32))
+    f64::from(linear_to_db(x as f32))
 }

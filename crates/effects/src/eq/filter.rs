@@ -2,7 +2,10 @@
 // Adapted from Nota's EqFilterBank.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI, TAU};
+use std::f64::consts::{LN_2, PI, TAU};
+
+// Nota divides the resonance by a rounded 1/sqrt(2).
+const BUTTERWORTH_Q: f64 = 0.707_106_78;
 
 pub(crate) const ORDERS: [usize; 9] = [2, 4, 8, 1, 3, 6, 12, 16, 24];
 pub(crate) const STAGES: usize = 12;
@@ -288,7 +291,7 @@ pub(crate) fn build(
                 let brick = slope == 8;
                 let coefficient = if cut {
                     let mut q = if last {
-                        butterworth * q / FRAC_1_SQRT_2
+                        butterworth * q / BUTTERWORTH_Q
                     } else {
                         butterworth
                     };
@@ -311,7 +314,7 @@ pub(crate) fn build(
                     let q = if pairs == 1 {
                         q
                     } else if last {
-                        butterworth * q.max(0.1) / FRAC_1_SQRT_2
+                        butterworth * q.max(0.1) / BUTTERWORTH_Q
                     } else {
                         butterworth
                     };

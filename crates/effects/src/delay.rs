@@ -8,6 +8,7 @@ mod history;
 mod reverb;
 pub use reverb::reverb_comb_wrap_selftest;
 
+use crate::fast_math::{sin_phase, tanh};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
@@ -204,30 +205,6 @@ fn exp_map(value: f32, low: f64, high: f64) -> f64 {
 
 fn one_pole(hz: f64, rate: f64) -> f32 {
     (1.0 - (-std::f64::consts::TAU * hz.min(rate * 0.45).max(5.0) / rate).exp()) as f32
-}
-
-fn sin_phase(phase: f32) -> f32 {
-    // Use the f32 values of the pinned FastMath polynomial coefficients.
-    let phase = phase - phase.floor() - 0.5;
-    let square = phase * phase;
-    -phase
-        * square.fma(
-            square.fma((-57.133_476_f32).fma(square, 78.333_176), -41.13684),
-            6.279744,
-        )
-}
-
-fn tanh_precise(x: f32) -> f32 {
-    if x.abs() >= 4.2 {
-        return x.signum();
-    }
-    let square = x * x;
-    let numerator = x * square.fma(square.fma(square + 378.0, 17_325.0), 135_135.0);
-    let denominator = square.fma(
-        square.fma(28.0_f32.fma(square, 3150.0), 62_370.0),
-        135_135.0,
-    );
-    numerator / denominator
 }
 
 fn loop_count(feedback: f64) -> f64 {
@@ -618,7 +595,7 @@ impl Processor for Delay {
         let lp = one_pole(exp_map(p[17], 200.0, 20_000.0), self.rate);
         let tape_coefficient = one_pole(8000.0, self.rate);
         let drive = 1.0 + 2.0 * p[6];
-        let inverse_drive = tanh_precise(drive).recip();
+        let inverse_drive = tanh(drive).recip();
         let diffusion_gain = (0.62 * f64::from(p[15])) as f32;
         let mono_coefficient = one_pole(exp_map(p[21], 30.0, 500.0), self.rate);
         let mut output_peak = 0.0_f32;
@@ -676,7 +653,7 @@ impl Processor for Delay {
                     if tape {
                         self.tape[channel] =
                             tape_coefficient.fma(feed - self.tape[channel], self.tape[channel]);
-                        feed = tanh_precise(self.tape[channel] * drive) * inverse_drive;
+                        feed = tanh(self.tape[channel] * drive) * inverse_drive;
                     }
                 }
                 for diffuser in &mut self.diffusion[channel] {

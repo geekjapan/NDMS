@@ -2,6 +2,7 @@
 // Adapted from Nota's AutoPan.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::fast_math::{sin_phase, tanh};
 use crate::idle::DeviceCall;
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
@@ -170,7 +171,7 @@ pub fn orbit_lfo_preview(
     let base = cycle - offset;
     let wave = (wave * 4.0).round() as usize;
     let sharpness = 1.0 + shape * 12.0;
-    let inv_tanh = 1.0 / tanh_precise(sharpness);
+    let inv_tanh = 1.0 / tanh(sharpness);
     let intervals = (left.len() - 1) as f64;
     let gain = |position: f64| {
         let whole = position.floor();
@@ -222,7 +223,7 @@ impl Processor for AutoPan {
         let wave = (self.params[2] * 4.0).round() as usize;
         let shape = self.params[3];
         let shape_gain = 1.0 + shape * 12.0;
-        let inv_tanh = 1.0 / tanh_precise(shape_gain);
+        let inv_tanh = 1.0 / tanh(shape_gain);
         let stereo_phase = f64::from(self.params[4]);
         let mut limits = [1.0_f32, -1.0_f32];
         for i in 0..128 {
@@ -436,7 +437,7 @@ impl Processor for AutoPan {
             waveform: (waveform * 4.0).round() as usize,
             shape,
             sharpness,
-            inv_tanh: 1.0 / tanh_precise(sharpness),
+            inv_tanh: 1.0 / tanh(sharpness),
             offsets: [0.0, f64::from(phase)],
             depth: mix * amount,
             locked,
@@ -549,24 +550,10 @@ fn lfo(wave: usize, shape: f32, cycle: i64, phase: f64, sharpness: f32, inv_tanh
             let start = hash_bipolar(cycle.wrapping_sub(1));
             return start + (hash_bipolar(cycle) - start) * t * t * (3.0 - 2.0 * t);
         }
-        _ => {
-            let phase = phase as f32 - 0.5;
-            let square = phase * phase;
-            -phase
-                * (6.279_744 + square * (-41.136_84 + square * (78.333_17 - 57.133_476 * square)))
-        }
+        _ => sin_phase(phase as f32),
     };
     if shape <= 1.0e-3 {
         return value;
     }
-    value * (1.0 - shape) + shape * tanh_precise(sharpness * value) * inv_tanh
-}
-
-fn tanh_precise(value: f32) -> f32 {
-    if value.abs() >= 4.2 {
-        return value.signum();
-    }
-    let square = value * value;
-    value * (135_135.0 + square * (17_325.0 + square * (378.0 + square)))
-        / (135_135.0 + square * (62_370.0 + square * (3150.0 + 28.0 * square)))
+    value * (1.0 - shape) + shape * tanh(sharpness * value) * inv_tanh
 }

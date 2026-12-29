@@ -10,9 +10,10 @@ mod rebuild;
 
 use std::sync::Arc;
 
-use super::{Ring, exp_map, finite, index, normalized, silent, tanh_precise};
+use super::{Ring, exp_map, finite, index, normalized, silent};
+use crate::fast_math::{db_to_linear, linear_to_db, tanh};
 use crate::idle::{SleepGate, replay};
-use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
+use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, ProcessContext, Processor};
 
 const CHUNK: usize = 64;
 const EMPTY_STATE: &[u8] = b"CHMB\x01\x00\x00\x00\x00\x00\x00\x00";
@@ -331,34 +332,10 @@ fn soft_clip(sample: f32) -> f32 {
     if magnitude <= 1.0 {
         sample
     } else {
-        (1.0 + 0.6 * tanh_precise((magnitude - 1.0) / 0.6)).copysign(sample)
+        0.6_f32
+            .fma(tanh((magnitude - 1.0) / 0.6), 1.0)
+            .copysign(sample)
     }
-}
-
-fn linear_to_db(value: f32) -> f32 {
-    let bits = value.to_bits();
-    let exponent = ((bits >> 23) as i32 - 127) as f32;
-    let mantissa = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
-    let poly = 0.04400469_f32
-        .mul_add(mantissa, -0.19031903)
-        .mul_add(mantissa, 0.41234422)
-        .mul_add(mantissa, -0.70777017)
-        .mul_add(mantissa, 1.4417403);
-    6.0206 * mantissa.mul_add(poly, exponent)
-}
-
-fn db_to_linear(db: f32) -> f32 {
-    let exponent = db * 0.1660964;
-    let whole = exponent.floor();
-    let fraction = exponent - whole;
-    let poly = 0.00015404_f32
-        .mul_add(fraction, 0.00133336)
-        .mul_add(fraction, 0.00961813)
-        .mul_add(fraction, 0.05550411)
-        .mul_add(fraction, 0.2402265)
-        .mul_add(fraction, std::f32::consts::LN_2)
-        .mul_add(fraction, 1.0);
-    poly * f32::from_bits(((whole as i32 + 127) as u32) << 23)
 }
 
 #[derive(Default)]
@@ -373,8 +350,8 @@ impl Biquad {
             for (value, state) in sample.iter_mut().zip(&mut self.z) {
                 let input = *value;
                 let output = b0.mul_add(input, state[0]);
-                state[0] = flush((-a1).mul_add(output, b1 * input) + state[1]);
-                state[1] = flush((-a2).mul_add(output, b2 * input));
+                state[0] = flush(b1.fma(input, -(a1 * output)) + state[1]);
+                state[1] = flush(b2.fma(input, -(a2 * output)));
                 *value = output;
             }
         }
@@ -561,7 +538,7 @@ impl Chamber {
         let wet_only = p[43] >= 0.5;
         let serial = p[5] >= 0.5;
         let eq_position = (p[36] * 2.0).round() as usize;
-        let out_gain = 10.0_f32.powf((-24.0 + 36.0 * p[39]) / 20.0);
+        let out_gain = 10.0_f32.powf(36.0_f32.fma(p[39], -24.0) / 20.0);
         let width = p[40] * 2.0;
         let mono = if p[41] > 0.001 {
             one_pole(exp_map(p[41], 30.0, 500.0), rate)

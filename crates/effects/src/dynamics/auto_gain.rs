@@ -4,7 +4,8 @@
 
 use std::f64::consts::PI;
 
-use super::{Biquad, Delay, Param, PeakWindow, fast_gain, initial, param, parameter_index, retain};
+use super::{Biquad, Delay, Param, PeakWindow, initial, param, parameter_index, retain};
+use crate::fast_math::db_to_linear;
 use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 
@@ -329,7 +330,7 @@ impl AutoGain {
                 self.correction += (desired - f64::from(self.correction)) as f32 * glide;
             }
             self.correction = self.correction.clamp(-limit, limit);
-            let gain = fast_gain(self.correction + trim);
+            let gain = db_to_linear(self.correction + trim);
             let corrected = frame.map(|sample| sample * gain);
             *frame = if width != 0 {
                 self.limiter.process(corrected, ceiling, release)
