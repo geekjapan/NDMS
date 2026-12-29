@@ -18,6 +18,16 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params
 mod scope;
 pub(crate) use scope::Readback;
 
+const MOD_PREVIEW: i32 = 0;
+
+/// While the pointer is down, override CC1 without replacing the patch's wheel value.
+pub fn preview_operator_modulation(
+    sender: &ndms_effects::ActionSender,
+    value: Option<f32>,
+) -> bool {
+    sender.enqueue(MOD_PREVIEW, 45, value.unwrap_or(-1.))
+}
+
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
     kind: 9,
@@ -192,6 +202,7 @@ pub(crate) struct Operator {
     bend_range: f32,
     mod_wheel: f32,
     initial_mod_wheel: f32,
+    mod_preview: Option<(f32, usize)>,
     filter_key_track: f64,
     velocity_level: f64,
     filter_mode: usize,
@@ -255,6 +266,7 @@ impl Operator {
             bend_range,
             mod_wheel: p[45],
             initial_mod_wheel: p[45],
+            mod_preview: None,
             filter_key_track: p[46].into(),
             velocity_level: p[47].into(),
             filter_mode: steps(p[34], 2.0),
@@ -266,6 +278,10 @@ impl Operator {
             global: [0.0; 3],
             last_frequency: 0.0,
         })
+    }
+
+    fn modulation(&self) -> f32 {
+        self.mod_preview.map_or(self.mod_wheel, |(v, _)| v)
     }
 
     fn expression_offsets(&self) -> [f32; 3] {
@@ -348,6 +364,22 @@ impl Operator {
 }
 
 impl VoiceEngine for Operator {
+    fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
+        Some(|id, index| id == MOD_PREVIEW as u32 && index == 45)
+    }
+
+    fn apply_action(&mut self, action: ndms_effects::DeviceAction) {
+        // The card refreshes a held gesture. Closing the window can swallow the release.
+        self.mod_preview = (0.0..=1.0)
+            .contains(&action.value)
+            .then_some((action.value, (self.sample_rate * 0.25) as usize));
+    }
+
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.mod_preview = None;
+        self.set_automated_parameter(index, value);
+    }
+
     fn synth_scope(&self) -> Option<crate::SynthScope> {
         Some(crate::SynthScope::Operator(self.sample_rate))
     }
@@ -493,11 +525,12 @@ impl VoiceEngine for Operator {
                 * inv_rate)
                 .tan()
         });
+        let depth = 6.0 * self.fm_depth * (1.0 + f64::from(self.modulation()));
         let fm_controls = self.voices.each_ref().map(|voice| {
             let key = f64::from(voice.key.pitch) - 60.0;
             let key_factor = (-self.key_level * key / 24.0).exp2();
             let vel_factor = 1.0 - self.velocity_fm * (1.0 - voice.velocity);
-            6.0 * self.fm_depth * (1.0 + f64::from(self.mod_wheel)) * vel_factor * key_factor
+            depth * vel_factor * key_factor
         });
         for (voice, goal) in self.voices.iter_mut().zip(filter_goals) {
             if voice
@@ -584,6 +617,11 @@ impl VoiceEngine for Operator {
             frame[1] += sample;
         }
         self.tap.finish(f0);
+        if let Some((value, remaining)) = self.mod_preview {
+            self.mod_preview = remaining
+                .checked_sub(output.len())
+                .map(|left| (value, left));
+        }
         let voice = &mut self.voices[self.last_voice];
         self.tap.envelopes = array::from_fn(|op| {
             if voice.active {
@@ -597,6 +635,7 @@ impl VoiceEngine for Operator {
     fn reset(&mut self) {
         self.tap.reset();
         self.pitch_preview = None;
+        self.mod_preview = None;
         self.voices = [Voice::default(); 12];
         self.pedal = Sustain::default();
         self.global = [0.0; 3];

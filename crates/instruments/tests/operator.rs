@@ -282,3 +282,46 @@ fn one_curved_operator_starts_tracking_every_envelope_at_the_stage_boundary() {
         }
     }
 }
+
+#[test]
+fn modulation_preview_sounds_while_dragging_and_returns_to_the_controller() {
+    let make = || prepare(9, &fm_patch(4), 39, RATE).unwrap();
+    let mut synth = make();
+    let mut reference = make();
+    let mut actual = [[0.; 2]; 512];
+    let mut expected = actual;
+    let scope = synth.observe_synth_scope().unwrap();
+    let sender = synth.enable_actions().expect("Operator mod wheel preview");
+    let mut values = [0.; 42];
+    let on = [note(0, 69, 127)];
+    synth.process(&mut actual, &on);
+    reference.process(&mut expected, &on);
+    for (drag, raw) in [(Some(0.83), 0.83), (Some(0.1), 0.1), (None, 0.29)] {
+        assert!(ndms_instruments::preview_operator_modulation(&sender, drag));
+        reference.set_automated_parameter(45, raw);
+        no_allocations(|| synth.process(&mut actual, &[]));
+        reference.process(&mut expected, &[]);
+        assert_eq!(actual, expected);
+        scope.read(&mut values);
+        assert_eq!(values[41], raw);
+    }
+    assert!(ndms_instruments::preview_operator_modulation(
+        &sender,
+        Some(0.77)
+    ));
+    let cc = event(
+        0,
+        MidiEventKind::ControlChange {
+            controller: 1,
+            value: 127,
+        },
+    );
+    synth.process(&mut actual, &[cc]);
+    scope.read(&mut values);
+    assert_eq!(values[41], 0.77);
+    for _ in 0..25 {
+        synth.process(&mut actual, &[]);
+    }
+    scope.read(&mut values);
+    assert_eq!(values[41], 1.);
+}

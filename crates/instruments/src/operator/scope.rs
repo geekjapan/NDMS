@@ -84,7 +84,7 @@ impl Readback {
             .envelopes
             .into_iter()
             .flatten()
-            .chain([bend.clamp(0., 1.), synth.mod_wheel]);
+            .chain([bend.clamp(0., 1.), synth.modulation()]);
         for (slot, value) in self.controls.iter().zip(values) {
             slot.store(value.to_bits(), Relaxed);
         }

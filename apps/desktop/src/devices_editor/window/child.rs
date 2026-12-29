@@ -407,7 +407,8 @@ impl Page {
                         chain,
                         params,
                         &mut edits,
-                        volt::Live {
+                        operator::Live {
+                            actions: rack.and_then(|(rack, i)| rack.instrument_actions(i)),
                             scope: &scope[..n],
                             spectrum: None,
                             pitch_wheel: wheel,

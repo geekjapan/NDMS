@@ -7,7 +7,7 @@ use ndms_session::Stamp;
 
 mod panel;
 use crate::theme;
-pub(super) use panel::{envelope_target, show};
+pub(super) use panel::{Live, envelope_target, show};
 
 #[cfg(test)]
 mod tests;

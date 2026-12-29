@@ -8,7 +8,7 @@ use crate::devices_editor::{
     parameters::{
         Parameter, graph_entry, instrument_control, numbers::Numbers, record_touch, units::Quantity,
     },
-    volt::{Live, wheel},
+    volt::wheel,
 };
 use crate::theme;
 use eframe::egui::{self, Rect, Sense, Stroke, Ui};
@@ -26,6 +26,13 @@ enum Tab {
 pub(in crate::devices_editor) fn envelope_target(ui: &Ui) -> usize {
     ui.data(|data| data.get_temp(ui.id().with("env-op")))
         .unwrap_or(3)
+}
+
+pub(in crate::devices_editor) struct Live<'a> {
+    pub scope: &'a [f32],
+    pub spectrum: Option<(f64, &'a [f32])>,
+    pub pitch_wheel: Option<wheel::Route<'a>>,
+    pub actions: Option<&'a ndms_effects::ActionSender>,
 }
 
 pub(in crate::devices_editor) fn show(
@@ -49,6 +56,7 @@ pub(in crate::devices_editor) fn show(
         scope,
         spectrum,
         pitch_wheel: wheel,
+        actions,
     } = live;
     if !scope.is_empty() || spectrum.is_some_and(|(_, pcm)| !pcm.is_empty()) {
         ui.ctx()
@@ -60,6 +68,7 @@ pub(in crate::devices_editor) fn show(
         params,
         commands,
         definitions: reg.parameters,
+        actions,
         scope,
         algorithm: units::step(params[0].value(), ALGORITHMS.len() - 1),
         range: units::bend_range(params[44].value()),
@@ -103,6 +112,7 @@ struct Panel<'a> {
     definitions: &'a [ndms_instruments::Parameter],
     commands: &'a mut Vec<Command>,
     scope: &'a [f32],
+    actions: Option<&'a ndms_effects::ActionSender>,
     algorithm: usize,
     range: f64,
 }
@@ -194,7 +204,18 @@ impl Panel<'_> {
         let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
         let dragging = response.dragged_by(egui::PointerButton::Primary);
         let start = response.drag_started_by(egui::PointerButton::Primary);
-        if focused && dragging && (start || active.is_some()) {
+        let held = focused && dragging && (start || active.is_some());
+        if matches!(kind, Control::Mod)
+            && (held || active.is_some())
+            && let Some(sender) = self.actions
+        {
+            ndms_instruments::preview_operator_modulation(sender, held.then_some(value as f32));
+            if held {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(32));
+            }
+        }
+        if held {
             ui.data_mut(|d| d.insert_temp(key, (stamp, value)));
             value = scale.snap(value);
             record_touch(ui, self.card, self.chain, index, Some((value, false)));

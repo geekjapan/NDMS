@@ -195,7 +195,8 @@ fn spectrum_frame(
                     chain,
                     &params,
                     &mut commands,
-                    crate::devices_editor::volt::Live {
+                    Live {
+                        actions: None,
                         scope: &[],
                         spectrum: Some((48_000., audio)),
                         pitch_wheel: None,
@@ -632,23 +633,37 @@ fn rack_operator_shows_live_envelopes_harmonics_and_an_isolated_wheel() {
     }
     let panel = frame(vec![]).0;
     let pos = node_point(&panel, "Pitch bend", 0.16);
-    let positions = || {
+    let positions = |slot: usize| {
         [0, 1].map(|chain| {
             let mut row = [0.; 42];
             assert_eq!(meters.instrument_scope(chain, &mut row), 42);
-            row[40]
+            row[slot]
         })
     };
-    assert_eq!(positions(), [0.5, 0.5]);
+    assert_eq!(positions(40), [0.5, 0.5]);
     assert!(
         frame(vec![Event::PointerMoved(pos), button(pos, true)])
             .1
             .is_empty()
     );
-    assert_eq!(positions()[0], 0.5);
-    assert!(positions()[1] > 0.6);
+    assert_eq!(positions(40)[0], 0.5);
+    assert!(positions(40)[1] > 0.6);
     frame(vec![button(pos, false)]);
-    assert_eq!(positions(), [0.5, 0.5]);
+    assert_eq!(positions(40), [0.5, 0.5]);
+    let modulator = node_point(&panel, "Mod Wheel control", 0.2);
+    assert!(
+        frame(vec![
+            Event::PointerMoved(modulator),
+            button(modulator, true)
+        ])
+        .1
+        .is_empty()
+    );
+    let held = positions(41);
+    assert_eq!(held[0], 0.);
+    assert!(held[1] > 0.6, "{held:?}");
+    assert_eq!(frame(vec![button(modulator, false)]).1.len(), 1);
+    assert_eq!(positions(41), [0., 0.]);
     frame(click(editor::text_position(&panel.shapes, "Env")));
     let env = frame(vec![]).0;
     assert_eq!(

@@ -1820,7 +1820,10 @@ impl DeviceEditor {
                             chain,
                             &params,
                             commands,
-                            volt::Live {
+                            operator::Live {
+                                actions: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.instrument_actions(chain.session, chain.track)
+                                }),
                                 scope: observed,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
