@@ -370,6 +370,36 @@ fn chamber_repeated_structural_switches_keep_two_tails_until_reset() {
 }
 
 #[test]
+fn chamber_follows_a_moving_decay_before_the_drag_stops() {
+    let mut chamber = effect_with_state(20, 48_000, &[(6, 1.0), (3, 0.0)], Some(&user_ir()));
+    let observer = chamber.enable_observation().unwrap();
+    let initial = chamber_block(&mut chamber, &observer, &mut [[0.1; 2]; 128]);
+    let mut last = initial;
+    for step in 1..=2000 {
+        chamber.set_parameter(8, 1.0 - step as f32 / 4000.0);
+        let scope = chamber_block(&mut chamber, &observer, &mut [[0.1; 2]; 128]);
+        assert!(scope[12] <= last[12]);
+        last = scope;
+        if scope[21] >= initial[21] + 3.0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(last[21] >= initial[21] + 3.0, "no progress during the drag");
+    assert!(last[12] < initial[12]);
+    chamber.set_parameter(8, 0.25);
+    for _ in 0..2000 {
+        let scope = chamber_block(&mut chamber, &observer, &mut [[0.0; 2]; 128]);
+        if scope[8] == 0.0 {
+            assert_eq!(scope[12], 1024.0 / 48_000.0);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the final IR never arrived");
+}
+
+#[test]
 fn chamber_drag_coalesces_and_newest_ir_reaches_the_existing_observer() {
     let state = user_ir();
     let mut chamber = effect_with_state(20, 48_000, &[(6, 1.0)], Some(&state));
