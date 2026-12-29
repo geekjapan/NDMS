@@ -1052,10 +1052,11 @@ impl SessionGrid {
             track.name,
             scene + 1
         );
-        let can_play = live.is_some()
-            && controls
-                .launch
-                .is_some_and(|runtime| self.can_play_group(track, runtime));
+        let can_play = controls.runtime.opens_output() && filled > 0
+            || live.is_some()
+                && controls
+                    .launch
+                    .is_some_and(|runtime| self.can_play_group(track, runtime));
         let (response, learning) = launch_button(
             ui,
             width,
@@ -1133,9 +1134,10 @@ impl SessionGrid {
         ui: &mut Ui,
         scene: usize,
         stamp: Stamp,
-        launch: Option<&StudioLaunch>,
+        runtime: &StudioRuntime,
         input: &mut StudioInput,
     ) -> Response {
+        let launch = runtime.launch.as_ref().ok();
         let detail = self.scenes.get(&scene);
         let title = detail.map_or_else(
             || format!("Scene {}", scene + 1),
@@ -1149,7 +1151,8 @@ impl SessionGrid {
         let has_unsupported_audio =
             self.audio_scenes.contains(&scene) && launch.is_some_and(|launch| !launch.audio_slots);
         let scene_error = launch.and_then(|launch| launch.scene_error.as_deref());
-        let can_launch = launch.is_some_and(|launch| self.can_launch_scene(launch, scene));
+        let can_launch = runtime.opens_output()
+            || launch.is_some_and(|launch| self.can_launch_scene(launch, scene));
         let timing = detail
             .and_then(|scene| scene.tempo)
             .map(|tempo| format!(" · {tempo:.1} BPM"))
@@ -1167,7 +1170,7 @@ impl SessionGrid {
             "The current audio graph cannot launch this scene's audio clips.".to_owned()
         } else if let Some(error) = scene_error.filter(|_| !is_cancel) {
             error.to_owned()
-        } else if launch.is_none() {
+        } else if launch.is_none() && !can_launch {
             "Start playback and wait for the Session audio graph.".to_owned()
         } else {
             format!("{action} {title}")
@@ -1245,7 +1248,7 @@ impl GridControls<'_> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Scene(scene);
-            let launch = grid.show_scene(ui, scene, self.stamp, self.launch, self.input);
+            let launch = grid.show_scene(ui, scene, self.stamp, self.runtime, self.input);
             let edit = ui
                 .push_id((self.stamp.revision, scene), |ui| {
                     edit_button(ui, format!("Edit scene {}", scene + 1))
@@ -1476,7 +1479,8 @@ impl GridControls<'_> {
         let slots = launch.and_then(|launch| launch.slots.as_ref());
         let active = slots.map_or(&[][..], |slots| slots.active.as_slice());
         let key = shown_key(ui.ctx(), LaunchScene);
-        let can_launch = launch.is_some_and(|launch| grid.can_launch_scene(launch, scene));
+        let can_launch = self.runtime.opens_output()
+            || launch.is_some_and(|launch| grid.can_launch_scene(launch, scene));
         if menu::item(ui, Glyph::Play, tr("Launch scene"), can_launch, &key) {
             self.pick(target);
             self.input.playback = Some(StudioPlayback::LaunchScene(scene));
@@ -1553,10 +1557,11 @@ impl GridControls<'_> {
         let chip = theme::track_color(column.effective_color);
         menu::header(ui, &slot.title, Some(chip), &place);
 
-        let can_launch = live.is_some()
-            && self
-                .launch
-                .is_some_and(|launch| column.kind.playable(launch));
+        let can_launch = self.runtime.opens_output()
+            || live.is_some()
+                && self
+                    .launch
+                    .is_some_and(|launch| column.kind.playable(launch));
         if menu::item(ui, Glyph::Play, tr("Launch"), can_launch, "") {
             self.pick(target);
             self.input.playback = Some(StudioPlayback::LaunchSlot { track, scene });
@@ -2272,20 +2277,21 @@ fn show_slot(
             );
         }
     };
+    let can_launch = live.is_some() || slot.is_some() && runtime.opens_output();
     let held_mode = slot.is_some_and(|slot| slot.held);
     let tooltip = if is_cancel {
         format!("Cancel {title} on {} in scene {}", track.name, scene + 1)
-    } else if held_mode && live.is_some() {
+    } else if held_mode && can_launch {
         format!("Hold {title} on {} in scene {}", track.name, scene + 1)
     } else if let Some(reason) = reason {
         reason.to_owned()
-    } else if launch.is_none() {
+    } else if launch.is_none() && !can_launch {
         format!(
             "{title} on {} in scene {} · Start playback and wait for the Session audio graph.",
             track.name,
             scene + 1
         )
-    } else if live.is_none() {
+    } else if !can_launch {
         "Individual clip launching is unavailable on the current playback graph.".to_owned()
     } else if slot.is_some() {
         format!("Launch {title} on {} in scene {}", track.name, scene + 1)
@@ -2311,7 +2317,7 @@ fn show_slot(
             format!("{title}{suffix}")
         },
         slot_state,
-        live.is_some() && (reason.is_none() || is_cancel),
+        can_launch && (reason.is_none() || is_cancel),
         &tooltip,
         (
             stamp,
@@ -2331,7 +2337,7 @@ fn show_slot(
     if learning {
         return response;
     }
-    if held_mode && live.is_some() && !is_cancel {
+    if held_mode && can_launch && !is_cancel {
         if !is_cancel
             && held.is_none()
             && let Some(source) = press_source(ui, &response)

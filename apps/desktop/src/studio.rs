@@ -137,6 +137,13 @@ pub(crate) struct StudioRuntime {
     pub(crate) connectable: bool,
 }
 
+impl StudioRuntime {
+    /// Launching a clip here opens the audio output first.
+    fn opens_output(&self) -> bool {
+        self.connectable && self.launch.is_err()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StudioLaunch {
     pub(crate) active_scene: Option<usize>,

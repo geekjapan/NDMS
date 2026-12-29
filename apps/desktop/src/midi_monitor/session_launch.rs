@@ -214,6 +214,7 @@ impl<K: Copy + Eq> Holds<K> {
 impl super::Monitor {
     fn mapped_source_active(&self, source: crate::playback::MappedSource) -> bool {
         match source {
+            MappedSource::Screen => true,
             MappedSource::Midi => {
                 self.controller.input_connected() && !self.controller.listening_paused
             }
