@@ -63,7 +63,7 @@ impl InstrumentAutomation {
         };
         if !matches!(
             instrument,
-            TrackInstrument::Leaf(_) | TrackInstrument::Rack(..)
+            TrackInstrument::Leaf(_) | TrackInstrument::Rack(..) | TrackInstrument::Custom(_)
         ) {
             return Ok(prepared);
         }
@@ -143,6 +143,9 @@ impl InstrumentAutomation {
                     parameter_index(i64::from(branch.instrument.kind), id)
                         .map(|index| Address::ChainInstrument(chain, index))
                 }
+            } else if let TrackInstrument::Custom(custom) = instrument {
+                ndms_custom::instrument_parameter_slot(custom.parameters(), id)
+                    .map(Address::Instrument)
             } else if matches!(kind, 3 | 4) {
                 parameter_index(kind, id).map(Address::Macro)
             } else {
@@ -384,8 +387,8 @@ impl InstrumentAutomation {
                 value.clamp(0.0, 1.0)
             };
             match (lane.address, &mut *instrument) {
-                (Address::Instrument(index), TrackInstrument::Leaf(leaf)) => {
-                    leaf.set_automated_parameter(index, value);
+                (Address::Instrument(index), instrument) => {
+                    instrument.set_cv_parameter(None, index as u32, value);
                 }
                 (Address::Macro(index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_macro(index, value)

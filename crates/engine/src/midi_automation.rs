@@ -121,6 +121,14 @@ impl MidiAutomation {
                 }
             }
             let within_device = match kind {
+                Some(7) if child.is_none() => {
+                    if device["ndmsCustomDisabled"] == true
+                        || parameter >= ndms_custom::MAX_PARAMETERS
+                    {
+                        continue;
+                    }
+                    true
+                }
                 Some(6) if child.is_none() => parameter < 8,
                 Some(kind) => MidiEffectKind::ALL
                     .get(kind as usize)

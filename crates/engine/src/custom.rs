@@ -509,7 +509,7 @@ impl CustomDevice {
         None
     }
 
-    fn parameters(&self) -> &[Parameter] {
+    pub(crate) fn parameters(&self) -> &[Parameter] {
         self.runtime.as_deref().map_or(&[], Instance::parameters)
     }
 
