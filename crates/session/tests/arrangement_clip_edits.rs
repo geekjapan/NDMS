@@ -94,3 +94,68 @@ fn f0170_loop_split_keeps_source_phase_and_bad_second_split_is_atomic() {
     assert_eq!(after[1]["notes"], before[0]["notes"]);
     assert_eq!(after[1]["clipSourceId"], 9);
 }
+
+#[test]
+fn f0170_stretch_scales_midi_and_automation_time_preserving_values_ids_and_extensions() {
+    let (mut session, clip) = project(json!({"events":[{"beat":1.5,"data":21}]}));
+    let before = clips(&session).to_vec();
+    let ids = session.note_ids(clip).unwrap().to_vec();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::StretchMidiClip {
+                clip,
+                start_beat: 3.,
+                length_beats: 2.,
+            }],
+        )
+        .unwrap();
+    let scaled = &clips(&session)[0];
+    assert_eq!(scaled["startBeat"], 3.);
+    assert_eq!(scaled["lengthBeats"], 2.);
+    assert_eq!(scaled["notes"][0]["start"], 0.125);
+    assert_eq!(scaled["notes"][0]["length"], 1.25);
+    assert_eq!(scaled["notes"][0]["mpe"]["pressure"], json!([0.25, 0.75]));
+    assert_eq!(scaled["notes"][0]["mpe"]["settings"], json!([3, 2]));
+    assert_eq!(scaled["notes"][1]["extension"], 42);
+    assert_eq!(scaled["controllers"][0]["beats"], json!([0., 1., 1.5]));
+    assert_eq!(
+        scaled["controllers"][0]["values"],
+        before[0]["controllers"][0]["values"]
+    );
+    assert_eq!(scaled["volumeEnvelope"][1]["beat"], 2.);
+    assert_eq!(scaled["velocityEnvelope"][1]["beat"], 1.5);
+    assert_eq!(scaled["events"][0]["beat"], 0.75);
+    assert_eq!(session.note_ids(clip).unwrap(), ids);
+    let after = clips(&session).to_vec();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(clips(&session), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(clips(&session), after);
+}
+
+#[test]
+fn f0170_stretch_refuses_shared_sources_loops_and_invalid_timing_without_history() {
+    for extra in [
+        json!({"clipSourceId":7}),
+        json!({"loop":{"begin":0.,"end":2.}}),
+        json!({"controllers":[{"beats":["bad"]}]}),
+    ] {
+        let (mut session, clip) = project(extra);
+        let before = clips(&session).to_vec();
+        assert!(
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::StretchMidiClip {
+                        clip,
+                        start_beat: 1.,
+                        length_beats: 2.
+                    }]
+                )
+                .is_err()
+        );
+        assert_eq!(clips(&session), before);
+        assert!(!session.can_undo());
+    }
+}
