@@ -243,7 +243,7 @@ enum HostedOwner {
         track: TrackId,
         device: DeviceId,
     },
-    Master(usize),
+    Master(DeviceId),
     Rack {
         track: TrackId,
         rack: DeviceId,
@@ -298,11 +298,6 @@ struct LiveHostedPlan {
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
-    unavailable: Vec<HostedBinding>,
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
     attach: bool,
 }
 
@@ -319,30 +314,8 @@ impl From<HostedPlan> for LiveHostedPlan {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            unavailable: Vec::new(),
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
             attach: false,
         }
-    }
-}
-
-impl LiveHostedPlan {
-    fn project(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        if !self.unavailable.is_empty() {
-            let mut manifest = document.manifest().clone();
-            for binding in &self.unavailable {
-                binding.bypass_pending(&mut manifest);
-            }
-            return document.with_manifest(manifest).map_err(|e| e.to_string());
-        }
-        Ok(document)
     }
 }
 
@@ -1060,7 +1033,10 @@ impl HostedPlan {
         (cancelled, mosaic): (&AtomicBool, Option<&ndms_instruments::MosaicLoader>),
         (mut ready, attach): (Vec<hosted_loading::Ready>, bool),
     ) -> Result<PreparedGraph, String> {
-        let document = &self.custom.prepare_document(document)?;
+        let document = &hosted_loading::playback_document(
+            self.custom.prepare_document(document)?,
+            &self.inserts,
+        )?;
         if !self.is_active() {
             return Renderer::prepare_with_mosaic_loading(
                 document,
@@ -1473,6 +1449,11 @@ enum HostedTarget<'a> {
     Rack(ndms_session::RackHostedPosition),
 }
 
+fn master_slot(session: &ProjectSession, device: DeviceId) -> Option<usize> {
+    (0..array(&session.document().manifest()["master"]["devices"]).len())
+        .find(|&index| session.master_audio_device_id(index) == Some(device))
+}
+
 fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option<HostedTarget<'a>> {
     if session.stamp().generation != consent.generation {
         return None;
@@ -1486,7 +1467,8 @@ fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option
                 effect,
             })
         }
-        HostedOwner::Master(index) => {
+        HostedOwner::Master(device) => {
+            let index = master_slot(session, device)?;
             let (_, _, effect) = session.hosted_effect(HostedEffect::Master(index), consent.id)?;
             Some(HostedTarget::Insert {
                 track: None,
@@ -2584,7 +2566,13 @@ impl Playback {
         ) {
             self.update_graph(ctx, session);
         }
-        // A live approval does not edit the project. poll_hosted_loads connects the new worker.
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if self.output.is_none() && self.pending.is_none() {
+            self.prepare_disconnected_hosted(ctx, session);
+        }
         ctx.request_repaint();
     }
 
@@ -2792,6 +2780,11 @@ impl Playback {
             return false;
         }
         if self.output.is_none() {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            self.prepare_disconnected_hosted(ctx, session);
             return false;
         }
         let attempt = self.prepare_live_change(
@@ -4258,7 +4251,6 @@ fn prepare_graph_document(
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
     let plan = plan.into();
-    let document = plan.project(document)?;
     let silent_inputs = Playback::master_monitor_inputs(session);
     let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);

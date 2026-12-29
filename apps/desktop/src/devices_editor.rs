@@ -126,6 +126,13 @@ pub(crate) struct RackHostedRequest {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostedProcessing {
+    Allow,
+    AllowAndEnable,
+    Revoke,
+}
+
 #[derive(Clone)]
 pub(crate) struct HostedApproval {
     pub(crate) stamp: Stamp,
@@ -581,7 +588,7 @@ impl DeviceEditor {
         self.plugins.revoke_rack_editor(device);
     }
 
-    pub(crate) fn poll_runtime_approval(&mut self) -> Option<(HostedApproval, bool)> {
+    pub(crate) fn poll_runtime_approval(&mut self) -> Option<(HostedApproval, HostedProcessing)> {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -3202,8 +3209,8 @@ mod tests {
         let enable = text_position(&shapes, "Allow Apple Lowpass processing");
         let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(enable));
         assert!(commands.is_empty());
-        let (approval, enable) = editor.poll_runtime_approval().unwrap();
-        assert!(!enable);
+        let (approval, processing) = editor.poll_runtime_approval().unwrap();
+        assert!(processing == HostedProcessing::Allow);
         assert_eq!(approval.stamp, session.stamp());
         assert_eq!(approval.track, track);
         assert_eq!(approval.device, device);

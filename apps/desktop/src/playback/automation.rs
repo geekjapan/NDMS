@@ -145,13 +145,14 @@ impl Playback {
             ui.menu_button("Master plug-ins", |ui| {
                 for (slot, plugin) in entries {
                     let active = self.hosted_permissions.iter().any(|consent| {
-                        consent.owner == HostedOwner::Master(slot)
+                        Some(consent.owner)
+                            == session
+                                .master_audio_device_id(slot)
+                                .map(HostedOwner::Master)
                             && consent.id == plugin
                             && resolve_consent(session, consent).is_some()
                     });
-                    if (self.output.is_some() || self.pending.is_some())
-                        && let Some(status) = self.hosted_loads.master_status(session, slot, plugin)
-                    {
+                    if let Some(status) = self.hosted_loads.master_status(session, slot, plugin) {
                         ui.label(format!("{}. {plugin}", slot + 1));
                         if let Some(action) = status.show(ui, false) {
                             actions.push(crate::Action::MasterHostedLoad {
@@ -219,7 +220,10 @@ impl Playback {
         {
             return Err("The master effect changed before approval.".into());
         }
-        let owner = HostedOwner::Master(slot);
+        let device = session
+            .master_audio_device_id(slot)
+            .ok_or("The master effect changed before approval.")?;
+        let owner = HostedOwner::Master(device);
         if !enabled {
             return Ok(self.revoke_hosted_owner(session, owner));
         }
@@ -241,10 +245,54 @@ impl Playback {
         .map(|()| false)
     }
 
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+    pub(crate) fn revoke_track_hosted(
+        &mut self,
+        session: &ProjectSession,
+        approval: &crate::devices_editor::HostedApproval,
+    ) -> bool {
+        let owner = HostedOwner::Track {
+            track: approval.track,
+            device: approval.device,
+        };
+        session.stamp() == approval.stamp
+            && self.hosted_permissions.iter().any(|consent| {
+                consent.owner == owner
+                    && consent.id == approval.plugin_id
+                    && same_binary(consent.binary.as_ref(), approval.binary.as_ref())
+            })
+            && self.revoke_hosted_owner(session, owner)
+    }
+
+    pub(crate) fn revoke_changed_hosted(
+        &mut self,
+        session: &ProjectSession,
+        editor: &crate::devices_editor::DeviceEditor,
+    ) -> Option<bool> {
+        let changed: Vec<_> = self
+            .hosted_permissions
+            .iter()
+            .filter_map(|consent| {
+                let binary = consent.binary.as_ref()?;
+                let instrument = match resolve_consent(session, consent)? {
+                    super::HostedTarget::Insert { slot, .. } => slot.is_none(),
+                    super::HostedTarget::Rack(leaf) => leaf.address.slot.is_none(),
+                };
+                let current = editor
+                    .rack_plugin_approval(consent.id, instrument)
+                    .flatten();
+                (!same_binary(Some(binary), current.as_ref())).then_some(consent.owner)
+            })
+            .collect();
+        if changed.is_empty() {
+            return None;
+        }
+        let mut released = false;
+        for owner in changed {
+            released |= self.revoke_hosted_owner(session, owner);
+        }
+        Some(released)
+    }
+
     pub(super) fn revoke_hosted_owner(
         &mut self,
         session: &ProjectSession,
@@ -281,6 +329,7 @@ impl Playback {
         self.release_output();
         self.mapped_output = mapped_output;
         self.route = route;
+        self.hosted_loads.refresh = !self.hosted_permissions.is_empty();
         true
     }
 }
@@ -629,7 +678,9 @@ mod tests {
         let plan = playback.hosted_plan(&session).unwrap();
         assert_eq!(plan.inserts[0].track, None);
         assert_eq!(plan.inserts[0].slot, Some(0));
-        assert!(matches!(plan.inserts[0].owner, HostedOwner::Master(0)));
+        assert!(
+            matches!(plan.inserts[0].owner, HostedOwner::Master(id) if Some(id) == session.master_audio_device_id(0))
+        );
         assert!(playback.mcp_hosted_automation(&session).is_empty());
         playback
             .set_master_hosted(&session, stamp, 0, plugin, None, false)

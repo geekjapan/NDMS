@@ -1089,12 +1089,19 @@ mod tests {
             assert_eq!(devices[1]["bypassed"], true);
         };
         check(&app, false);
-        for label in ["First", "Allow and enable this plug-in"] {
-            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-            let point = text_position(&shapes, label);
-            let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
-            assert!(commands.is_empty());
-        }
+        assert!(app.devices_detail_visible);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(track)
+        );
+        assert_eq!(
+            app.device_editor.palette_anchor(session, track),
+            Some(device)
+        );
+        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+        let point = text_position(&shapes, "Allow and enable this plug-in");
+        let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
+        assert!(commands.is_empty());
         check(&app, false);
         let mut actions = Vec::new();
         app.poll_plugin_editor(&ctx, &mut actions);
@@ -1113,8 +1120,52 @@ mod tests {
         app.device_editor
             .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
         assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        let restored = session.stamp();
+        let press = |app: &mut Desktop, label| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+            let point = text_position(&shapes, label);
+            frame(&ctx, &mut app.device_editor, session, track, Some(point));
+            let mut actions = Vec::new();
+            app.poll_plugin_editor(&ctx, &mut actions);
+            app.dispatch_frame_actions(&ctx, actions);
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.device_editor
+                .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
+            assert_eq!(session.stamp(), restored);
+            app.playback.hosted_plan(session).unwrap().is_active()
+        };
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.device_editor.plugins.playback_loads.insert(
+            (track, device),
+            crate::playback::hosted_loading::Status::Failed("Selected plug-in changed.".into()),
+        );
         let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-        text_position(&shapes, "Allow this plug-in to process audio");
+        text_position(&shapes, "Choose VST2 plug-in…");
+        text_position(&shapes, "Try again");
+        let replacement = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        app.device_editor
+            .plugins
+            .binaries
+            .approved
+            .get_mut(&plugin)
+            .unwrap()
+            .1 = replacement;
+        app.poll_plugin_editor(&ctx, &mut Vec::new());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        assert!(!press(&mut app, "Revoke processing approval"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert_eq!(
+            session.document().manifest()["tracks"][1]["devices"][0]["bypassed"],
+            false
+        );
     }
 
     #[test]
