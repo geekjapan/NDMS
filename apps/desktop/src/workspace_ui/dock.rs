@@ -6,6 +6,8 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::editor::ClipPanelSide;
+
 pub(super) const MAIN_HEIGHT: f32 = 170.0;
 pub(super) const DETAIL_MAIN_HEIGHT: f32 = 224.0;
 pub(super) const MIXER_MIN_HEIGHT: f32 = 120.0;
@@ -35,7 +37,7 @@ pub(crate) enum DetailPlacement {
 #[serde(default)]
 pub(crate) struct Placement {
     pub(crate) browser: BrowserSide,
-    pub(crate) clip_panel: crate::editor::ClipPanelSide,
+    pub(crate) clip_panel: ClipPanelSide,
     pub(crate) detail: DetailPlacement,
     pub(crate) track_headers: TrackHeadersSide,
 }
@@ -158,7 +160,42 @@ enum PreviewBlock {
     Browser,
     Detail,
     TrackHeaders,
-    ClipPanel,
+}
+
+fn choice_row<T: Copy + Eq>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    choices: [(T, &str, Option<&str>); 2],
+) -> eframe::egui::InnerResponse<bool> {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = if choices[0].2.is_some() { 40.0 } else { 30.0 };
+        let label = ui.label(label);
+        let cards = choices.map(|(option, name, hint)| {
+            let selected = *value == option;
+            let text = hint.map_or_else(|| name.to_owned(), |hint| format!("{name}\n{hint}"));
+            let card = ui
+                .add(Button::selectable(selected, text).min_size(vec2(112.0, 0.0)))
+                .labelled_by(label.id);
+            card.widget_info(|| {
+                WidgetInfo::selected(WidgetType::RadioButton, card.enabled(), selected, name)
+            });
+            if let Some(hint) = hint {
+                ui.ctx()
+                    .accesskit_node_builder(card.id, |node| node.set_description(hint));
+            }
+            if card.gained_focus() {
+                card.scroll_to_me(None);
+            }
+            card
+        });
+        if let Some(index) = crate::theme::move_card_focus(&cards, true)
+            .or_else(|| cards.iter().position(|card| card.clicked()))
+        {
+            *value = choices[index].0;
+        }
+        cards.iter().any(|card| card.has_focus())
+    })
 }
 
 impl Placement {
@@ -167,92 +204,63 @@ impl Placement {
         let (_, preview) = ui.allocate_space(vec2(ui.available_width(), 120.0));
         let response = ui.interact(preview, ui.id().with("layout-preview"), Sense::hover());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, tr("Layout preview")));
-        let browser = ui.horizontal_wrapped(|ui| {
-            let label = ui.label(tr("Browser"));
-            for (side, name) in [(BrowserSide::Left, "Left"), (BrowserSide::Right, "Right")] {
-                ui.selectable_value(&mut self.browser, side, tr(name))
-                    .labelled_by(label.id);
-            }
-        });
-        let detail = ui.horizontal_wrapped(|ui| {
-            let label = ui.label(tr("Detail panel"));
-            for (placement, name, hint) in [
-                (DetailPlacement::Bottom, "Bottom", "Full width"),
-                (DetailPlacement::Center, "Center", "Under the main view"),
-            ] {
-                let selected = self.detail == placement;
-                let name = tr(name);
-                let hint = tr(hint);
-                let choice = ui
-                    .add(
-                        Button::selectable(selected, format!("{name}\n{hint}"))
-                            .min_size(vec2(112.0, 40.0)),
-                    )
-                    .labelled_by(label.id);
-                choice.widget_info(|| {
-                    WidgetInfo::selected(
-                        WidgetType::SelectableLabel,
-                        choice.enabled(),
-                        selected,
-                        name,
-                    )
-                });
-                if choice.clicked() {
-                    self.detail = placement;
-                }
-            }
-        });
-        let headers = ui.horizontal_wrapped(|ui| {
-            let label = ui.label(tr("Track headers"));
-            let mut focused = false;
-            for (side, name) in [
-                (TrackHeadersSide::Left, "Left"),
-                (TrackHeadersSide::Right, "Right"),
-            ] {
-                let name = tr(name);
-                let choice = ui
-                    .selectable_value(&mut self.track_headers, side, name)
-                    .labelled_by(label.id);
-                choice.widget_info(|| {
-                    WidgetInfo::selected(
-                        WidgetType::SelectableLabel,
-                        choice.enabled(),
-                        self.track_headers == side,
-                        name,
-                    )
-                });
-                focused |= choice.has_focus();
-            }
-            focused
-        });
-        let editor = ui.horizontal_wrapped(|ui| {
-            let label = ui.label(tr("Clip editor panel"));
-            for (side, name) in [
-                (crate::editor::ClipPanelSide::Left, "Left"),
-                (crate::editor::ClipPanelSide::Right, "Right"),
-            ] {
-                ui.selectable_value(&mut self.clip_panel, side, tr(name))
-                    .labelled_by(label.id);
-            }
-        });
-        let pointer = ui.input(|input| input.pointer.hover_pos());
-        let highlight = [
-            (browser.response.rect, PreviewBlock::Browser),
-            (detail.response.rect, PreviewBlock::Detail),
-            (headers.response.rect, PreviewBlock::TrackHeaders),
-            (editor.response.rect, PreviewBlock::ClipPanel),
-        ]
-        .into_iter()
-        .find_map(|(rect, block)| {
-            pointer
-                .is_some_and(|point| rect.contains(point))
-                .then_some(block)
-        })
-        .unwrap_or(if headers.inner {
-            PreviewBlock::TrackHeaders
-        } else {
-            PreviewBlock::Detail
-        });
+        let left = tr("Left");
+        let right = tr("Right");
+        let browser = choice_row(
+            ui,
+            tr("Browser"),
+            &mut self.browser,
+            [
+                (BrowserSide::Left, left, None),
+                (BrowserSide::Right, right, None),
+            ],
+        );
+        let detail = choice_row(
+            ui,
+            tr("Detail panel"),
+            &mut self.detail,
+            [
+                (
+                    DetailPlacement::Bottom,
+                    tr("Bottom"),
+                    Some(tr("Full width")),
+                ),
+                (
+                    DetailPlacement::Center,
+                    tr("Center"),
+                    Some(tr("Under the main view")),
+                ),
+            ],
+        );
+        let headers = choice_row(
+            ui,
+            tr("Track headers"),
+            &mut self.track_headers,
+            [
+                (TrackHeadersSide::Left, left, None),
+                (TrackHeadersSide::Right, right, None),
+            ],
+        );
+        let editor = choice_row(
+            ui,
+            tr("Clip editor panel"),
+            &mut self.clip_panel,
+            [
+                (ClipPanelSide::Left, left, None),
+                (ClipPanelSide::Right, right, None),
+            ],
+        );
+        let rows = [
+            (browser, PreviewBlock::Browser),
+            (detail, PreviewBlock::Detail),
+            (headers, PreviewBlock::TrackHeaders),
+            (editor, PreviewBlock::Detail),
+        ];
+        let highlight = rows
+            .iter()
+            .find(|(row, _)| row.response.contains_pointer())
+            .or_else(|| rows.iter().find(|(row, _)| row.inner))
+            .map_or(PreviewBlock::Detail, |(_, block)| *block);
         self.preview(ui, preview, highlight);
     }
 
@@ -298,7 +306,7 @@ impl Placement {
         }
         let mut editor = detail.shrink(3.0);
         let editor_width = editor.width() * 0.22;
-        if self.clip_panel == crate::editor::ClipPanelSide::Left {
+        if self.clip_panel == ClipPanelSide::Left {
             editor.max.x = editor.left() + editor_width;
         } else {
             editor.min.x = editor.right() - editor_width;
@@ -315,7 +323,7 @@ impl Placement {
         tile(browser, highlight == PreviewBlock::Browser);
         tile(detail, highlight == PreviewBlock::Detail);
         tile(headers, highlight == PreviewBlock::TrackHeaders);
-        tile(editor, highlight == PreviewBlock::ClipPanel);
+        tile(editor, false);
     }
 }
 
