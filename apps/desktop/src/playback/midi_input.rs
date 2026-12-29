@@ -426,6 +426,8 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    mod custom_instrument;
+
     use std::collections::BTreeSet;
 
     use super::*;
