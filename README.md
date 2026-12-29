@@ -20,7 +20,7 @@ cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
 
 macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。実験用の最近使った曲や復旧情報は `NDMS_DESKTOP_STATE_DIR` で隔離できます。
 
-Arrangement、Session、Modular は同じ曲を共有します。「Tools」から [音声解析](docs/analysis.md) を開くと、ローカルモデルで MIDI やステムを作れます。MCP や Remote の待受、添付スクリプトの実行には個別の操作が必要です。
+Arrangement、Session、Modular は同じ曲を共有します。「Tools」から [音声解析](docs/analysis.md) を開くと、ローカルモデルで MIDI やステムを作れます。MCP と Remote の待受は初期状態ではオフです。このパソコン向けに開始した待受は、停止するまで、次に開く曲と次回の起動でも再開します。Remote をプライベートネットワークに公開した待受は再開しないため、毎回開始の操作が必要です。添付スクリプトは、内容を確認して承認するまで動きません。
 
 ## CLI で曲を開く
 
