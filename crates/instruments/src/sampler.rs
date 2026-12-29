@@ -1590,13 +1590,7 @@ mod tests {
                 48_000.,
             )
             .unwrap();
-            sampler.note_on(
-                Key {
-                    pitch: 60,
-                },
-                1.,
-                false,
-            );
+            sampler.note_on(Key { pitch: 60 }, 1., false);
             sampler.render(&mut [[0.; 2]; 16]);
             let frame = sampler.sample_playheads().unwrap()[0] * 48_004.;
             assert!((frame - expected).abs() < 0.01, "{frame}");
@@ -1616,13 +1610,7 @@ mod tests {
         let mut sampler =
             Sampler::with_sample(&Value::Null, Some(audio), Some(&program.encode()), 48_000.)
                 .unwrap();
-        sampler.note_on(
-            Key {
-                pitch: 60,
-            },
-            1.,
-            false,
-        );
+        sampler.note_on(Key { pitch: 60 }, 1., false);
         let mut output = vec![[0.; 2]; 24_000];
         sampler.render(&mut output);
         assert!(output.iter().flatten().any(|v| v.abs() > 0.01));

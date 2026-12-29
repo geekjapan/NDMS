@@ -127,7 +127,10 @@ fn wrap_releases_only_crossing_clip_notes_and_switches_before_chasing_the_latch(
             assert!(
                 previous.iter().any(|(_, kind)| matches!(
                     kind,
-                    Action(ArticulationAction::KeyOn { pitch: 30, .. })
+                    Action {
+                        action: ArticulationAction::KeyOn { pitch: 30, .. },
+                        ..
+                    }
                 )),
                 "{previous:?}"
             );
@@ -144,12 +147,14 @@ fn wrap_releases_only_crossing_clip_notes_and_switches_before_chasing_the_latch(
             let edges = landing
                 .iter()
                 .filter_map(|(channel, kind)| match kind {
-                    Action(ArticulationAction::KeyOn { pitch, .. }) => {
-                        Some((*channel, *pitch, true))
-                    }
-                    Action(ArticulationAction::KeyOff { pitch, .. }) => {
-                        Some((*channel, *pitch, false))
-                    }
+                    Action {
+                        action: ArticulationAction::KeyOn { pitch, .. },
+                        ..
+                    } => Some((*channel, *pitch, true)),
+                    Action {
+                        action: ArticulationAction::KeyOff { pitch, .. },
+                        ..
+                    } => Some((*channel, *pitch, false)),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -159,7 +164,13 @@ fn wrap_releases_only_crossing_clip_notes_and_switches_before_chasing_the_latch(
             renderer.process(&mut [[0.; 2]; 1]);
             assert!(matches!(
                 events.try_iter().collect::<Vec<_>>().as_slice(),
-                [(0, Action(ArticulationAction::KeyOff { pitch: 24, .. }))]
+                [(
+                    0,
+                    Action {
+                        action: ArticulationAction::KeyOff { pitch: 24, .. },
+                        ..
+                    }
+                )]
             ));
             renderer.process(&mut vec![[0.; 2]; span - 961]);
         }

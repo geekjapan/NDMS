@@ -246,7 +246,10 @@ impl MidiInput {
         let mut dropped = 0;
         for &event in events {
             if self.tracks.binary_search(&event.track).is_err()
-                || matches!(event.kind, ndms_midi::MidiEventKind::ArticulationAction(_))
+                || matches!(
+                    event.kind,
+                    ndms_midi::MidiEventKind::ArticulationAction { .. }
+                )
             {
                 continue;
             }

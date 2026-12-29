@@ -2126,13 +2126,15 @@ fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
         .unwrap();
         let mut events = Vec::new();
         timeline.arrangement_track_events(0, 0, 4000, |e| match e.kind {
-            ndms_midi::MidiEventKind::ArticulationAction(
-                ndms_midi::ArticulationAction::KeyOn {
-                    pitch: 24,
-                    velocity: 99,
-                    ..
-                },
-            ) => events.push((e.frame_offset, 24)),
+            ndms_midi::MidiEventKind::ArticulationAction {
+                action:
+                    ndms_midi::ArticulationAction::KeyOn {
+                        pitch: 24,
+                        velocity: 99,
+                        ..
+                    },
+                ..
+            } => events.push((e.frame_offset, 24)),
             ndms_midi::MidiEventKind::NoteOn { pitch, .. } => events.push((e.frame_offset, pitch)),
             _ => {}
         });

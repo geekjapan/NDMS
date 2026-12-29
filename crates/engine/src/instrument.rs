@@ -1415,7 +1415,7 @@ impl MidiRender {
                     || !matches!(
                         event.kind,
                         ndms_midi::MidiEventKind::Articulation { .. }
-                            | ndms_midi::MidiEventKind::ArticulationAction(_)
+                            | ndms_midi::MidiEventKind::ArticulationAction { .. }
                     )
             };
             self.timeline.arrangement_track_events_with_phase(

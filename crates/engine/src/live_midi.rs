@@ -130,7 +130,9 @@ impl LiveMidiEvent {
             MidiEventKind::ProgramChange { program } => program <= 127,
             MidiEventKind::Expression { pitch, value, .. } => pitch <= 127 && value.is_finite(),
             MidiEventKind::Articulation { .. } | MidiEventKind::AllNotesOff => true,
-            MidiEventKind::ArticulationAction(_) | MidiEventKind::AddressedPedal { .. } => false,
+            MidiEventKind::ArticulationAction { .. } | MidiEventKind::AddressedPedal { .. } => {
+                false
+            }
         }
     }
 

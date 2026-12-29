@@ -211,7 +211,7 @@ impl TryFrom<Event> for WireEvent {
                         },
                         value,
                     ),
-                    ArticulationAction(_) => {
+                    ArticulationAction { .. } => {
                         return Err(RecordingError::Data("generated articulation event"));
                     }
                     Articulation { index } => WireKind::Articulation(index),
@@ -396,7 +396,7 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
                     }
             }
             Articulation { .. } | AllNotesOff => true,
-            ArticulationAction(_) => false,
+            ArticulationAction { .. } => false,
         }
 }
 

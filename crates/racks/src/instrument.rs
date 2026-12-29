@@ -1734,7 +1734,7 @@ fn route_pad(
     for event in input.iter().take(EVENT_CAPACITY) {
         let tuned = |pitch| (i32::from(pitch) + tune).clamp(0, 127) as u8;
         let kind = match event.kind.with_normalized_controller() {
-            MidiEventKind::ArticulationAction(_) if hosted => event.kind,
+            MidiEventKind::ArticulationAction { .. } if hosted => event.kind,
             // A Drum Rack leaves the pedal to its pads (DrumRack.h:29): it holds no note of a
             // pad that has no damper.
             MidiEventKind::Controller {

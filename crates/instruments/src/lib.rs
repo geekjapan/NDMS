@@ -697,7 +697,7 @@ impl Instrument {
         device.sync_pitch_preview(self.pitch_wheel.as_ref());
         let mut cursor = 0;
         for event in events {
-            if matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
+            if matches!(event.kind, MidiEventKind::ArticulationAction { .. }) {
                 continue;
             }
             let offset = event.frame_offset as usize;
