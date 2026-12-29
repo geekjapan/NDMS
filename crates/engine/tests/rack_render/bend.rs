@@ -92,6 +92,52 @@ fn curved_bend() -> Value {
     )
 }
 
+fn tempo_ramp(kind: i32) -> ProjectDocument {
+    let doc = song(
+        kind,
+        json!([curved_bend()]),
+        json!([note(69, 127, 0, 16000)]),
+    );
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6, "points":[
+        {"beat":0, "value":120, "curve":-0.5}, {"beat":0.16, "value":165}
+    ]}]});
+    doc.with_manifest(manifest).unwrap()
+}
+
+// Nota ea4778c2, renderWithAutomation with TempoMap::fromLane at 48 kHz.
+#[test]
+fn aurora_bend_follows_the_mapped_sample_clock() {
+    let doc = tempo_ramp(5);
+    let pcm = tap(&doc, 0, 8192, 73);
+    assert_native(
+        &pcm,
+        &[
+            (874, -0.02823326, 0.09660806),
+            (922, -0.021767972, -0.1286853),
+            (3548, -0.08363127, -0.04204315),
+            (8191, 0.04676618, -0.005026813),
+        ],
+    );
+    assert_eq!(pcm, tap(&doc, 0, 8192, 256));
+}
+
+#[test]
+fn operator_bend_follows_the_mapped_grid_clock() {
+    let doc = tempo_ramp(9);
+    let pcm = tap(&doc, 0, 8192, 73);
+    assert_native(
+        &pcm,
+        &[
+            (874, -0.20927937, -0.20927937),
+            (922, 0.011578749, 0.011578749),
+            (2334, -0.06733702, -0.06733702),
+            (8191, -0.16776326, -0.16776326),
+        ],
+    );
+    assert_eq!(pcm, tap(&doc, 0, 8192, 256));
+}
+
 #[test]
 fn curved_bend_keeps_exact_steps_while_gain_cutoff_and_range_use_the_grid() {
     let lanes = json!([
