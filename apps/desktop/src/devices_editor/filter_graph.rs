@@ -11,7 +11,7 @@ use super::{
     Card, Chain, kind,
     parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
-use crate::theme::{self, AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
+use crate::theme::{self, AMBER, INK, LINE, MUTED, SOLO, WELL};
 
 mod response;
 mod spectrum;
@@ -245,8 +245,9 @@ fn draw(
             + ((TOP_DB - db) / (TOP_DB - FLOOR_DB)).clamp(0.0, 1.0) as f32 * (plot.height() - 6.0)
     };
 
-    let [amber, grid, ink, line, muted, solo, well] =
-        [AMBER, GRID, INK, LINE, MUTED, SOLO, WELL].map(theme::color);
+    let [amber, ink, line, muted, solo, well] =
+        [AMBER, INK, LINE, MUTED, SOLO, WELL].map(theme::color);
+    let grid = theme::role("VizGrid"); // FilterGraphBase.cs:146-147
     painter.rect(plot, 3, well, Stroke::new(1.0, line), StrokeKind::Inside);
     for hz in [100.0, 1_000.0, 10_000.0] {
         clipped.vline(x_at(hz), plot.y_range(), Stroke::new(1.0, grid));
