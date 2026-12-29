@@ -163,6 +163,73 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn sampler_mod_view_tracks_pitch_edits_playback_and_undo() {
+    let mut h = Harness::new();
+    let (_, shapes) = h.waveform();
+    assert!(h.click(card_test::text_position(&shapes, "Mod")).is_empty());
+    let (shapes, _) = h.frame(vec![]);
+    card_test::text_position(&shapes, "0 st");
+    let before = h.render();
+    let device = h
+        .session
+        .device_id(h.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let set = |index, value| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    };
+    h.apply(&[set(38, 0.25), set(39, 0.5), set(40, 0.75), set(31, 1.)]);
+    let check = |shapes: &[ClippedShape], above: bool| {
+        card_test::text_position(shapes, if above { "+24.0 st" } else { "−24.0 st" });
+        let points = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Path(path)
+                    if !path.closed
+                        && path.points.len() == 4
+                        && path.points[0].y == path.points[3].y
+                        && path.points[1].y != path.points[0].y =>
+                {
+                    Some(&path.points)
+                }
+                _ => None,
+            })
+            .expect("pitch envelope with a peak and a return to zero");
+        let width = points[3].x - points[0].x;
+        assert!((points[1].x - points[0].x - 0.1125 * width).abs() < 0.01);
+        assert!((points[2].x - points[1].x - 0.25 * width).abs() < 0.01);
+        assert_eq!(points[1].y < points[0].y, above);
+        assert!(shapes.iter().any(|shape| matches!(&shape.shape,
+            Shape::Path(path) if path.closed && path.fill.a() > 0 && path.points == points[..3])));
+    };
+    let (shapes, _) = h.frame(vec![]);
+    card_test::text_position(&shapes, "1/4");
+    check(&shapes, true);
+    let up = h.render();
+    assert!(up != before);
+    h.apply(&[set(40, 0.25)]);
+    check(&h.frame(vec![]).0, false);
+    assert!(h.render() != up);
+    h.session.undo(h.session.stamp()).unwrap();
+    check(&h.frame(vec![]).0, true);
+    assert!(h.render() == up);
+    h.session.redo(h.session.stamp()).unwrap();
+    check(&h.frame(vec![]).0, false);
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("pitch.nota");
+    ndms_storage::save_as(h.session.document(), &bundle).unwrap();
+    let saved = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    assert_eq!(
+        saved
+            .sampler_editor_program(saved.track_id(0).unwrap())
+            .unwrap()
+            .1,
+        h.controls()
+    );
+}
+
+#[test]
 fn sampler_scrollbar_pans_zooms_and_resets_without_editing_slices() {
     let mut h = Harness::new();
     let mut program = h.program();
