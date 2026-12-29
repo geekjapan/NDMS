@@ -66,6 +66,10 @@ pub(crate) fn install_factory_kit(
     }
     candidate.document = Cow::Owned(document);
     let reference = candidate.stage_tracked_state(&state)?;
+    if let Some(rhythm) = candidate.ids.0[track].instrument {
+        // The effects of the voices are new ones (DrumKitService.cs:210-228).
+        crate::rack_edit::children::replace(candidate, rhythm);
+    }
     let instrument = object(
         &mut candidate.manifest["tracks"][track]["instrument"],
         "Rhythm instrument",

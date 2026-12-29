@@ -443,9 +443,9 @@ fn install_rack(
     let position = device::position(candidate, rack)?;
     let old = device::get(candidate, position);
     let mut root = rack_edit::read_at(&candidate.document, old, position)?;
-    if let Some(previous) = old["state"].as_str() {
-        candidate.state_prune_candidates.insert(previous.to_owned());
-    }
+    let devices = rack_edit::children::Shape::of(&root);
+    let previous = old["state"].as_str().map(str::to_owned);
+    candidate.state_prune_candidates.extend(previous.clone());
     let (state, host) = if let Some(chain) = outer_chain {
         let Some(child) = root
             .chains
@@ -506,6 +506,10 @@ fn install_rack(
         });
     }
     let reference = candidate.stage_tracked_state(&root.encode()?)?;
+    if previous.as_ref() != Some(&reference) {
+        let after = rack_edit::children::Shape::of(&root);
+        rack_edit::children::replace_pads(candidate, rack, &devices, outer_chain, &after);
+    }
     crate::edit::object(device::get_mut(candidate, position)?, "rack")?
         .insert("state".into(), serde_json::json!(reference));
     Ok(())

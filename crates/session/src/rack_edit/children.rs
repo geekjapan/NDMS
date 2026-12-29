@@ -266,8 +266,14 @@ fn record(
         .3
         .get(&rack)
         .map_or_else(Layout::default, |layout| layout.as_ref().clone());
-    let mut chains = layout.chains.take().unwrap_or_default();
-    Names::fit(&mut chains, before, None, layout.base);
+    let recorded = layout.chains.take();
+    // A device that no edit recorded must not take the name that another one kept.
+    let missing = match recorded {
+        Some(_) => crate::identity::next_id(),
+        None => layout.base,
+    };
+    let mut chains = recorded.unwrap_or_default();
+    Names::fit(&mut chains, before, None, missing);
     let edited = match outer_chain {
         Some(outer) => chains.get_mut(outer).map(|names| &mut names.nested),
         None => Some(&mut chains),
@@ -280,6 +286,20 @@ fn record(
     Names::fit(&mut chains, after, None, next);
     layout.chains = Some(chains);
     batch.ids.3.insert(rack, Arc::new(layout));
+}
+
+/// A kit replaced the pads of a Drum Rack. None of them is one of the earlier ones.
+pub(crate) fn replace_pads(
+    batch: &mut Candidate<'_>,
+    rack: DeviceId,
+    before: &[Shape],
+    outer_chain: Option<usize>,
+    after: &[Shape],
+) {
+    record(batch, rack, before, outer_chain, after, |chains| {
+        chains.clear();
+        Some(())
+    });
 }
 
 /// The rack was replaced in place. None of its devices is one of the earlier ones.
