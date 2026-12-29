@@ -21,7 +21,6 @@ use serde_json::Value;
 use crate::dsp::{
     Adsr, Envelope, Expression, Held, Key, Stage, VOICES, exp_map, expression_coeff,
     note_frequency, phase_wrap, pitch_ratio, rate, sin_phase_fast, steps, velocity, voice_slot,
-    wheel,
 };
 use crate::{InstrumentError, Registration, SynthScope, VoiceEngine};
 
@@ -1174,7 +1173,7 @@ impl VoiceEngine for Aurora {
             pitch,
             channel: event.channel,
         };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -1188,33 +1187,44 @@ impl VoiceEngine for Aurora {
                     self.release(key);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.sustain.pedal(event.channel, value);
                 while let Some(key) = self.sustain.release_next() {
                     self.release(key);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
+                ..
             } => {
-                self.mod_wheel = velocity(value);
+                self.mod_wheel = value;
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
+                ..
             } => {
-                self.global[2] = velocity(value) - 0.5;
+                self.global[2] = value - 0.5;
             }
-            MidiEventKind::PitchBend { value } => {
-                self.midi_bend = wheel(value);
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => {
+                self.midi_bend = value;
                 self.global[0] = self.midi_bend * self.patch.bend_range;
             }
-            MidiEventKind::ChannelPressure { value } => {
-                self.global[1] = velocity(value);
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => {
+                self.global[1] = value;
             }
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
@@ -1243,7 +1253,7 @@ impl VoiceEngine for Aurora {
                 }
             }
             MidiEventKind::AllNotesOff
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             } => self.stop_notes(),

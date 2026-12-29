@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, exp_map,
-    expression_coeff, pitch_ratio, rate, steps, velocity, wheel,
+    expression_coeff, pitch_ratio, rate, steps, velocity,
 };
 use crate::scope::{MOSAIC_SCOPE_VALUES, SynthScope};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
@@ -1086,7 +1086,7 @@ impl VoiceEngine for Mosaic {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 pitch,
                 velocity: 0.0,
@@ -1102,19 +1102,29 @@ impl VoiceEngine for Mosaic {
                 velocity: value,
                 ..
             } if pitch < 128 => self.note_on(pitch, value),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
-            } => self.cc64 = value >= 64,
-            MidiEventKind::ControlChange {
+                ..
+            } => self.cc64 = value >= 0.5,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.global_expression[2] = velocity(value) - 0.5,
-            MidiEventKind::PitchBend { value } => {
-                self.wheel = wheel(value);
+                ..
+            } => self.global_expression[2] = value - 0.5,
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => {
+                self.wheel = value;
                 self.global_expression[0] = self.wheel * self.settings.bend_range
             }
-            MidiEventKind::ChannelPressure { value } => self.global_expression[1] = velocity(value),
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.global_expression[1] = value,
             MidiEventKind::PolyPressure { pitch, value } => {
                 self.note_expression(pitch, ExpressionDimension::Pressure, velocity(value))
             }
@@ -1125,7 +1135,7 @@ impl VoiceEngine for Mosaic {
                 ..
             } => self.note_expression(pitch, dimension, value),
             MidiEventKind::AllNotesOff
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             } => self.all_notes_off(),

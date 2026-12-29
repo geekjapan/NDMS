@@ -444,7 +444,7 @@ impl VoiceEngine for Grain {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 pitch,
                 velocity: 0.0,
@@ -467,12 +467,13 @@ impl VoiceEngine for Grain {
                 }
                 self.note_on(pitch, velocity);
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 let channel = 1 << event.channel.min(15);
-                if value >= 64 {
+                if value >= 0.5 {
                     self.pedal_channels |= channel;
                 } else {
                     self.pedal_channels &= !channel;
@@ -486,7 +487,7 @@ impl VoiceEngine for Grain {
                 }
             }
             MidiEventKind::AllNotesOff
-            | MidiEventKind::ControlChange {
+            | MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             } => self.release_for_playback_seek(),

@@ -17,7 +17,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocity, wheel};
+use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocity};
 use crate::pentad::dsp::{Decimator, STEEP, hash32};
 use crate::{InstrumentError, VoiceEngine};
 
@@ -1167,7 +1167,7 @@ impl VoiceEngine for Twin {
             pitch,
             channel: event.channel,
         };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -1187,9 +1187,10 @@ impl VoiceEngine for Twin {
             MidiEventKind::NoteOn { note_id, pitch, .. } => {
                 self.release_key(key(note_id, pitch), 0.0);
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.sustain.pedal(event.channel, value);
                 while let Some(key) = self.sustain.release_next() {
@@ -1201,16 +1202,26 @@ impl VoiceEngine for Twin {
                     self.note_off(key, release_velocity);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
-            } => self.mod_wheel = velocity(value),
-            MidiEventKind::ControlChange {
+                ..
+            } => self.mod_wheel = value,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.slide = velocity(value) - 0.5,
-            MidiEventKind::PitchBend { value } => self.wheel = wheel(value),
-            MidiEventKind::ChannelPressure { value } => self.pressure = velocity(value),
+                ..
+            } => self.slide = value - 0.5,
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.wheel = value,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.pressure = value,
             MidiEventKind::PolyPressure { pitch, value } => {
                 self.express(pitch, None, ExpressionDimension::Pressure, velocity(value))
             }

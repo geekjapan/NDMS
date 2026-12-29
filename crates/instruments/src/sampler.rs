@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, VOICES, exp_map,
-    expression_coeff, pitch_ratio, rate, steps, velocity, voice_slot, wheel,
+    expression_coeff, pitch_ratio, rate, steps, velocity, voice_slot,
 };
 use crate::sampler_program::{LoopMode, Playback, Policy, Program};
 use crate::{
@@ -1083,7 +1083,7 @@ impl VoiceEngine for Sampler {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -1095,30 +1095,41 @@ impl VoiceEngine for Sampler {
                 pitch,
                 velocity,
             } => self.note_on(key(note_id, pitch), velocity, false),
-            MidiEventKind::PitchBend { value } => {
-                self.wheel = wheel(value);
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => {
+                self.wheel = value;
                 self.global[0] = self.wheel * self.bend_range;
             }
-            MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.global[1] = value,
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
-            } => self.mod_wheel = velocity(value),
-            MidiEventKind::ControlChange {
+                ..
+            } => self.mod_wheel = value,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.global[2] = velocity(value) - 0.5,
-            MidiEventKind::ControlChange {
+                ..
+            } => self.global[2] = value - 0.5,
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 // Instrument's pedal router already merges channels and addressed sources.
-                self.pedal = value >= 64;
+                self.pedal = value >= 0.5;
                 if !self.pedal {
                     self.release_sustained();
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }

@@ -388,10 +388,6 @@ impl Expression {
     }
 }
 
-pub fn wheel(value: u16) -> f32 {
-    ((f32::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0)
-}
-
 pub fn velocity(value: u8) -> f32 {
     f32::from(value.min(127)) / 127.0
 }
@@ -445,9 +441,9 @@ pub struct Sustain {
 }
 
 impl Sustain {
-    pub fn pedal(&mut self, channel: u8, value: u8) {
+    pub fn pedal(&mut self, channel: u8, value: f32) {
         let mask = 1 << channel.min(15);
-        if value >= 64 {
+        if value >= 0.5 {
             self.held |= mask;
         } else {
             self.held &= !mask;

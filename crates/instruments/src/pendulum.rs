@@ -456,7 +456,7 @@ impl VoiceEngine for Pendulum {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -474,16 +474,17 @@ impl VoiceEngine for Pendulum {
                 }
                 self.note_on(pitch);
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.sustain.pedal(channel, value);
                 while let Some(released) = self.sustain.release_next() {
                     self.note_off(released.pitch);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }

@@ -11,7 +11,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Held, Key, Sustain, exp_map, steps, velocity, wheel};
+use crate::dsp::{Held, Key, Sustain, exp_map, steps, velocity};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 use dsp::{Decimator, MID, Rng, STEEP, Shape, hash32};
@@ -791,7 +791,7 @@ impl VoiceEngine for Pentad {
             channel: event.channel,
         };
         let midi_pitch = |pitch: u8| pitch.min(127);
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -815,30 +815,41 @@ impl VoiceEngine for Pentad {
                 *count = count.saturating_add(1);
                 self.note_on(pitch, attack_velocity);
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
-            } => self.mod_wheel = velocity(value),
-            MidiEventKind::ControlChange {
+                ..
+            } => self.mod_wheel = value,
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 self.pedal.pedal(event.channel, value);
                 while let Some(key) = self.pedal.release_next() {
                     self.note_off(key.pitch);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.global[2] = velocity(value) - 0.5,
-            MidiEventKind::ControlChange {
+                ..
+            } => self.global[2] = value - 0.5,
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }
             | MidiEventKind::AllNotesOff => self.reset_all(),
-            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value),
-            MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.global[0] = value,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.global[1] = value,
             MidiEventKind::PolyPressure { pitch, value } => self.expression(
                 midi_pitch(pitch),
                 ExpressionDimension::Pressure,

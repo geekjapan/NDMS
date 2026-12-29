@@ -13,7 +13,7 @@ use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{
-    Expression, exp_map, expression_coeff, pitch_ratio, steps, tanh_precise, velocity, wheel,
+    Expression, exp_map, expression_coeff, pitch_ratio, steps, tanh_precise, velocity,
 };
 use crate::{
     InstrumentError, LfoPlayback, Parameter, Registration, SynthScope, VoiceEngine, decode_params,
@@ -650,7 +650,7 @@ impl VoiceEngine for Keys {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 pitch,
                 velocity: v,
@@ -664,10 +664,11 @@ impl VoiceEngine for Keys {
             } => {
                 self.note_off(pitch);
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
-            } => self.cc64 = value >= 64,
+                ..
+            } => self.cc64 = value >= 0.5,
             MidiEventKind::AllNotesOff => {
                 for voice in &mut self.voices {
                     voice.stage = Stage::Silent;
@@ -677,12 +678,21 @@ impl VoiceEngine for Keys {
                 self.global = [0.0; 3];
                 self.fx.clear_dc();
             }
-            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value) * 2.0,
-            MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.global[0] = value * 2.0,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.global[1] = value,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.global[2] = velocity(value) - 0.5,
+                ..
+            } => self.global[2] = value - 0.5,
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in self
                     .voices
