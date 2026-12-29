@@ -2091,14 +2091,16 @@ impl Desktop {
         let device = session.rack_hosted_id(request.rack, request.address);
         match self.playback.set_rack_hosted(session, request, binary) {
             Ok(released) => {
+                let mut activated = false;
                 if let Some((before, command)) = activation {
+                    activated = request.stamp != before;
                     self.device_editor
                         .finish_child_window_edit(session, before, &[command]);
                 }
                 self.cancel_freeze();
-                if request.enabled {
+                if activated {
                     self.revision_changed(ctx);
-                } else {
+                } else if !request.enabled {
                     if let Some(device) = device {
                         self.device_editor.revoke_rack_plugin_editor(device);
                     }
