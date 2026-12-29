@@ -493,3 +493,87 @@ fn observed_chain_peaks_follow_the_mixed_stereo_samples_and_return_to_silence() 
         }
     }
 }
+
+#[test]
+fn rack_observation_exposes_meter_resets_only_to_the_addressed_processor() {
+    // ChainAudioEffect.cs:100-106 targets the same chain/slot as ReadScope.
+    for (kind, last_action) in [(0, 0), (8, 0), (12, 0), (14, 1), (16, 0), (18, 0), (22, 2)] {
+        let mut state = RackState::empty(RackKind::Audio);
+        state.chains.push(Chain {
+            effects: vec![
+                Child {
+                    kind,
+                    bypassed: true,
+                    ..Child::default()
+                },
+                Child {
+                    kind,
+                    ..Child::default()
+                },
+            ],
+            ..Chain::default()
+        });
+        let mut rack = AudioRack::prepare(&state, SPEC).unwrap();
+        let read = rack.observe();
+        assert!(read.effect_actions(0, 0).is_none());
+        let tx = read
+            .effect_actions(0, 1)
+            .unwrap_or_else(|| panic!("no reset for {kind}"));
+        for id in 0..=last_action {
+            assert!(tx.enqueue(id, 0, 0.), "kind={kind} action={id}");
+        }
+        assert!(!tx.enqueue(last_action + 1, 0, 0.));
+        assert!(!tx.enqueue(0, 1, 0.));
+        rack.process(&mut [[0.25; 2]; 128], context(0));
+        let mut scope = [0.; ndms_effects::EFFECT_SCOPE_CAPACITY];
+        assert!(read.effect(0, 1).unwrap().read_desktop_scope(&mut scope) > 0);
+    }
+}
+
+#[test]
+fn every_builtin_rack_insert_publishes_the_same_scope_and_layers_as_the_strip() {
+    // Exclude the rack itself (5) and hosted custom effects (28).
+    for kind in (0..=30).filter(|k| !matches!(k, 5 | 28)) {
+        let mut state = RackState::empty(RackKind::Audio);
+        state.chains.push(Chain {
+            effects: vec![Child {
+                kind,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let mut rack = AudioRack::prepare(&state, SPEC).unwrap();
+        let read = rack.observe();
+        let mut standalone =
+            ndms_effects::Effect::prepare(&serde_json::json!({"builtinKind":kind}), 48_000, 128)
+                .unwrap();
+        let baseline = standalone.enable_observation();
+        let actual = read.effect(0, 0);
+        assert_eq!(actual.is_some(), baseline.is_some(), "kind {kind}");
+        let (Some(actual), Some(baseline)) = (actual, baseline) else {
+            continue;
+        };
+        for block in 0..40 {
+            let mut a = std::array::from_fn::<_, 128, _>(|i| [(i as f32 - 64.) / 256.; 2]);
+            let mut b = a;
+            rack.process(&mut a, context(block * 128));
+            standalone.process(&mut b, context(block * 128));
+        }
+        let mut buf = vec![0.; ndms_effects::EFFECT_SCOPE_CAPACITY];
+        let n = actual.read_desktop_scope(&mut buf);
+        assert_eq!(n, baseline.read_desktop_scope(&mut buf), "kind {kind}");
+        assert_eq!(
+            actual.lfo_readback().is_some(),
+            baseline.lfo_readback().is_some(),
+            "LFO {kind}"
+        );
+        for layer in 0..8 {
+            let count = actual.read_layer_wave(layer, &mut buf);
+            assert_eq!(
+                count,
+                baseline.read_layer_wave(layer, &mut buf),
+                "kind {kind} layer {layer}"
+            );
+        }
+    }
+}

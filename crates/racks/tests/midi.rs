@@ -404,3 +404,23 @@ fn equal_frame_live_edges_keep_their_input_order_through_a_rack() {
     assert_eq!(render(&mut rack, 256, &[press]), [press]);
     assert_eq!(render(&mut rack, 512, &[release, press]), [release, press]);
 }
+
+#[test]
+fn rack_midi_observers_are_present_for_every_builtin_scope() {
+    for kind in ndms_midi_effects::MidiEffectKind::ALL {
+        let mut state = RackState::empty(RackKind::Midi);
+        state.chains.push(Chain {
+            midi: vec![Child {
+                kind: kind as i32,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let mut rack = prepare(&state);
+        let live = rack.observe();
+        let _ = render(&mut rack, 0, &[on(0, 1, 60, 100)]);
+        let mut values = [0.; ndms_midi_effects::MIDI_SCOPE_CAPACITY];
+        assert!(live.midi(0, 0).unwrap().scope(&mut values) > 0, "{kind:?}");
+        assert!(live.midi(0, 1).is_none());
+    }
+}

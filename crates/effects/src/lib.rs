@@ -772,9 +772,25 @@ impl Effect {
     /// Enables the existing realtime-safe device actions before graph publication.
     pub fn enable_actions(&mut self) -> Option<ActionSender> {
         self.processor.as_ref()?;
-        let filter = action::effect_filter(self.id?)?;
+        Some(self.prepare_actions(action::effect_filter(self.id?)?))
+    }
+
+    /// Rack slots are addressed through RackReadback rather than a track
+    /// device ID. Keep meter resets local to the observed rack processor.
+    pub fn enable_rack_actions(&mut self) -> Option<ActionSender> {
+        self.processor.as_ref()?;
+        let filter: fn(u32, i32) -> bool = match self.id? {
+            "eq" | "vintage" | "crush" | "eq3" | "auto-gain" => |id, index| (id, index) == (0, 0),
+            "ceiling" => |id, index| id <= 1 && index == 0,
+            "lens" => |id, index| id <= 2 && index == 0,
+            _ => return self.enable_actions(),
+        };
+        Some(self.prepare_actions(filter))
+    }
+
+    fn prepare_actions(&mut self, filter: fn(u32, i32) -> bool) -> ActionSender {
         let queue = self.actions.get_or_insert_with(|| ActionQueue::new(filter));
-        Some(queue.sender().clone())
+        queue.sender().clone()
     }
 
     pub fn action_sender(&self) -> Option<&ActionSender> {
