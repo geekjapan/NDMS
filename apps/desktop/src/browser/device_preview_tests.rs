@@ -520,7 +520,8 @@ fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
         .map(|(id, node)| (node.bounds().unwrap().y0, id))
         .collect();
     buttons.sort_by(|a, b| a.0.total_cmp(&b.0));
-    assert!(buttons.len() >= 2);
+    // Aurora, Mosaic and Pentad each have a Warm Pad, listed by device name.
+    assert!(buttons.len() >= 3);
     let mut audition = |target, device| {
         desktop_draw(
             &ctx,
@@ -547,7 +548,7 @@ fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
         pcm
     };
     let first = audition(buttons[0].1, "Aurora");
-    let second = audition(buttons[1].1, "Pentad");
+    let second = audition(buttons[2].1, "Pentad");
     assert!(first != second);
     assert!(first == audition(buttons[0].1, "Aurora"));
     let session = &desktop.workspace.as_ref().unwrap().session;
