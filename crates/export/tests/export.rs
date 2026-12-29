@@ -85,7 +85,10 @@ fn float_export_matches_playback_and_frame_range() {
         .render(FRAMES, 53)
         .unwrap();
     let mut manifest = doc.manifest().clone();
+    // A seam inside the range would jump back and fade Main.
     manifest["transport"]["loopOn"] = json!(true);
+    manifest["transport"]["loopStart"] = json!(0.0);
+    manifest["transport"]["loopEnd"] = json!(0.01);
     manifest["transport"]["metronomeOn"] = json!(true);
     let doc = doc.with_manifest(manifest).unwrap();
     let out = root.path().join("section.wav");

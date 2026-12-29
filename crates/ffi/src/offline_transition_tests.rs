@@ -343,6 +343,11 @@ fn fractional_source(frames: Vec<[f32; 2]>) -> (tempfile::TempDir, *mut NotaEngi
     (dir, engine)
 }
 
+/// Nota's gain on Main at a distance from a loop seam, for a fade of `length` frames.
+fn seam_gain(distance: usize, length: usize) -> f32 {
+    (0.5 - 0.5 * (std::f64::consts::PI * distance as f64 / (length + 1) as f64).cos()) as f32
+}
+
 #[test]
 fn fractional_half_hertz_renders_interior_stereo_samples_and_loops() {
     let (_dir, engine) = fractional_source(
@@ -391,7 +396,21 @@ fn fractional_half_hertz_renders_interior_stereo_samples_and_loops() {
         NotaResult::Ok
     );
     assert_eq!(nota_transport_position_beats(engine), 8.0);
-    assert_eq!(out, [left, right, left * 2., right * 2., left, right, 9.0]);
+    // A fade never lasts less than eight frames, so it covers this whole two-frame loop.
+    let [first, second] = [seam_gain(2, 8), seam_gain(1, 8)];
+    let third = seam_gain(2, 8) * seam_gain(1, 8);
+    assert_eq!(
+        out,
+        [
+            left * first,
+            right * first,
+            left * 2. * second,
+            right * 2. * second,
+            left * third,
+            right * third,
+            9.0
+        ]
+    );
     nota_engine_destroy(engine);
 }
 
@@ -422,7 +441,14 @@ fn fractional_seek_and_wrap_read_the_source_at_the_exact_sample() {
     assert_eq!(out[560], 9.0);
     for (i, pair) in out.chunks_exact(2).enumerate() {
         let position = (origin + (i % 131) as f64) * 48_000.0 / RATE;
-        let left = ((position - 96_000.0) / 1024.0) as f32 * std::f32::consts::FRAC_1_SQRT_2;
+        let mut left = ((position - 96_000.0) / 1024.0) as f32 * std::f32::consts::FRAC_1_SQRT_2;
+        let (since, until) = (i % 131, 131 - i % 131);
+        if until <= 72 {
+            left *= seam_gain(until, 72);
+        }
+        if i >= 131 && since < 72 {
+            left *= seam_gain(since + 1, 72);
+        }
         assert!(
             (pair[0] - left).abs() < 2e-6 && (pair[1] + left * 0.5).abs() < 2e-6,
             "frame {i}, actual {pair:?}, expected left {left}"

@@ -36,6 +36,7 @@ mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;
 pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
+mod loop_fade;
 mod metronome;
 mod modulation;
 pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
@@ -96,7 +97,7 @@ pub use ndms_mixer::{
         ScopeSample, ScopeTrace, ValueObserver, scope_trace,
     },
 };
-use ndms_mixer::{Mixer, MixerError};
+use ndms_mixer::{AuxInput, Mixer, MixerError};
 
 /// Decode a fader curve without preparing audio or opening project assets.
 pub fn prepare_mixer_automation(
@@ -297,6 +298,7 @@ pub struct Renderer {
     custom_fault: bool,
     loop_window: Option<prepare::LoopWindow>,
     loop_armed: bool,
+    loop_fade: loop_fade::LoopFade,
     arrangement_running: bool,
     offline_pool: Option<Box<instrument::offline::OfflinePool>>,
     session_audio: Option<Vec<Vec<SessionClip>>>,
@@ -915,7 +917,11 @@ impl Renderer {
         if self.modulation.is_none()
             && !split_wires
             && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
-            && (preview || (self.metronome.is_none() && !self.loop_armed && !player))
+            && (preview
+                || (self.metronome.is_none()
+                    && !self.loop_armed
+                    && !self.loop_fade.is_active()
+                    && !player))
         {
             self.begin_segment(callback, callback);
             self.render_span(output, cue, (tap, meter), preview, monitor);
@@ -1053,8 +1059,14 @@ impl Renderer {
         if let Some(metronome) = &mut self.metronome {
             metronome.reset_pulse(start_beat, None);
         }
+        self.loop_fade.wrap();
         self.position = start;
         self.set_sample_phase(phase);
+    }
+
+    /// Playback that resumes after a hold starts at full level, even inside a seam's fade.
+    pub fn end_loop_fade(&mut self) {
+        self.loop_fade.cancel();
     }
 
     fn render_span(
@@ -1084,6 +1096,9 @@ impl Renderer {
                 midi_cc,
                 modulation,
                 metronome,
+                loop_window,
+                loop_armed,
+                loop_fade,
                 click_sounds,
                 stereo,
                 track_peaks,
@@ -1147,6 +1162,17 @@ impl Renderer {
                         click_sounds,
                     )
                 });
+            let until_wrap = loop_window
+                .as_ref()
+                .filter(|_| *loop_armed)
+                .map(|window| window.end_frame(tempo.sample_phase()).saturating_sub(start));
+            let fade = (!preview)
+                .then(|| loop_fade.gains(output.len(), until_wrap))
+                .flatten();
+            let aux = (click.is_some() || fade.is_some()).then(|| AuxInput {
+                main_gain: fade,
+                ..click.unwrap_or_default()
+            });
             if let Some(midi) = midi.as_mut() {
                 *faulted |= !midi.prepare_routed_events(
                     tracks,
@@ -1161,7 +1187,7 @@ impl Renderer {
             mixer.process_insert_waves(
                 start,
                 output,
-                (cue.as_deref_mut(), click),
+                (cue.as_deref_mut(), aux),
                 (
                     tracks.as_mut_slice(),
                     |tracks, index, start, frames, instrument_key, rack_keys| {
@@ -1727,6 +1753,7 @@ impl Renderer {
             .loop_window
             .as_ref()
             .is_some_and(|window| frame < window.end_frame(phase));
+        self.loop_fade.cancel();
         self.faulted = false;
         self.custom_fault = false;
         self.arrangement_running |= !session_seek;
@@ -1975,6 +2002,7 @@ impl Renderer {
         }
         self.arrangement_running = previous.arrangement_running;
         self.loop_armed = previous.loop_armed;
+        self.loop_fade.continue_from(&previous.loop_fade);
         std::mem::swap(&mut self.metronome, &mut previous.metronome);
         self.continue_live_preview(previous);
         true
@@ -2053,6 +2081,7 @@ impl Renderer {
         }
         self.arrangement_running = previous.arrangement_running;
         self.loop_armed = previous.loop_armed;
+        self.loop_fade.continue_from(&previous.loop_fade);
         std::mem::swap(&mut self.metronome, &mut previous.metronome);
         if parameter_edit || previous.has_live_preview() {
             self.continue_live_preview(previous);

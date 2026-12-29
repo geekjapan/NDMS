@@ -653,6 +653,7 @@ pub(super) fn renderer(
         faulted: false,
         custom_fault: false,
         loop_armed: loop_window.is_some(),
+        loop_fade: crate::loop_fade::LoopFade::new(sample_rate),
         loop_window,
         arrangement_running: true,
         offline_pool: None,
