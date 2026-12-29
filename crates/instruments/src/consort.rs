@@ -596,17 +596,11 @@ struct Patch {
 }
 
 impl Patch {
-    fn new(values: &[f32]) -> Result<Self, InstrumentError> {
+    fn new(values: &[f32]) -> Self {
         let slots = std::array::from_fn(|i| {
             let start = 2 + 3 * i;
             [values[start], values[start + 1], values[start + 2]]
         });
-        for [src, dst, _] in slots {
-            let (src, dst) = (steps(src, 63.), steps(dst, 63.));
-            if src != 0 && dst != 0 && (src >= SOURCES || dst >= DESTINATIONS) {
-                return Err(InstrumentError::Unsupported("Consort patch jack"));
-            }
-        }
         let mut patch = Self {
             slots,
             global: Vec::with_capacity(CABLES),
@@ -616,7 +610,7 @@ impl Patch {
             dirty: true,
         };
         patch.refresh();
-        Ok(patch)
+        patch
     }
 
     fn set(&mut self, index: usize, value: f32) {
@@ -846,7 +840,7 @@ impl Consort {
         }));
         let sr = sample_rate;
         let slot_count = p.slot_count();
-        let patch = Patch::new(&values[107..145])?;
+        let patch = Patch::new(&values[107..145]);
         let sequence = Sequence::new(&p, &values[75..91], &values[91..107]);
         let mut synth = Self {
             circuit: voice::Circuit::new(&p, sr),
