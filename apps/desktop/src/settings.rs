@@ -3160,7 +3160,7 @@ impl Preferences {
             }) else {
                 return false;
             };
-            if !repeat || !once && !(from_menu && !fits_menu(binding)) {
+            if !repeat || !once && (!from_menu || fits_menu(binding)) {
                 found.get_or_insert(key);
             }
             true
