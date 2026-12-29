@@ -1107,7 +1107,7 @@ fn slider_widget(
             };
             ui.spacing_mut().interact_size.x = 36.0;
             ui.spacing_mut().button_padding.x = 2.0;
-            ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+            ui.style_mut().drag_value_text_style = small_value_style();
         } else {
             ui.spacing_mut().slider_width = (ui.available_width() - 50.0).clamp(24.0, 86.0);
         }

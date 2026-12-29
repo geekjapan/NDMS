@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     sync::{Arc, OnceLock},
 };
@@ -88,6 +88,20 @@ struct Radii {
 }
 
 impl Radii {
+    /// Classic's corners, for a theme that sets none (Looks.cs 61-80).
+    const CLASSIC: Self = Self {
+        scale: 0.4,
+        steps: [
+            Some(3.0),
+            Some(3.0),
+            Some(3.0),
+            Some(2.0),
+            Some(2.0),
+            Some(2.0),
+            Some(2.0),
+        ],
+    };
+
     fn from_theme(data: &Value) -> Self {
         let radius = &data["radius"];
         Self {
@@ -118,6 +132,7 @@ const CONTROL_ROLES: [&str; 6] = [
 thread_local! {
     static BUILTIN_ROLES: RefCell<BTreeMap<&'static str, Color32>> = const { RefCell::new(BTreeMap::new()) };
     static MAPPING: RefCell<Option<PalettePatch>> = const { RefCell::new(None) };
+    static CLASSIC: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The file of the theme in use. Without a palette that is the look's own.
@@ -143,6 +158,7 @@ pub(super) fn set_builtin_roles(
     classic: bool,
     worn: Option<AccentShades>,
 ) {
+    CLASSIC.set(classic);
     BUILTIN_ROLES.with_borrow_mut(|roles| {
         roles.clear();
         if let Some(palette) = palette {
@@ -181,10 +197,10 @@ pub(crate) fn role_color(role: &str, default: Color32) -> Color32 {
 }
 
 pub(crate) fn radius(step: RadiusStep, default: u8) -> u8 {
-    MAPPING.with_borrow(|mapping| {
-        mapping
-            .as_ref()
-            .map_or(default, |patch| patch.radii.pixels(step, default))
+    MAPPING.with_borrow(|mapping| match mapping {
+        Some(patch) => patch.radii.pixels(step, default),
+        None if CLASSIC.get() => Radii::CLASSIC.pixels(step, default),
+        None => default,
     })
 }
 
@@ -450,7 +466,11 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     })?;
     if data["radius"] == base.data()["radius"] {
         // Native controls use their local defaults, even when they share a radius role.
-        patch.radii = Radii::from_theme(&Value::Null);
+        patch.radii = if classic {
+            Radii::CLASSIC
+        } else {
+            Radii::from_theme(&Value::Null)
+        };
     }
     Some(patch)
 }
@@ -475,7 +495,11 @@ fn palette_patch(
     Some(PalettePatch {
         colors,
         role_colors,
-        radii: Radii::from_theme(data),
+        radii: if classic && !data["radius"].is_object() {
+            Radii::CLASSIC
+        } else {
+            Radii::from_theme(data)
+        },
     })
 }
 

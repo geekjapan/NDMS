@@ -325,6 +325,18 @@ fn text_styles(style: &mut egui::Style) {
         FontId::new(12.0 + builtin::text_step(), typography::code_family()),
     );
     style.text_styles.insert(TextStyle::Small, readable(11.0));
+    // Numbers that can be typed wear the face of the readouts (DragNumber.cs 42 and 51).
+    style.text_styles.insert(value_style(), numeric(13.0));
+    style.text_styles.insert(small_value_style(), numeric(11.0));
+    style.drag_value_text_style = value_style();
+}
+
+fn value_style() -> TextStyle {
+    TextStyle::Name("value".into())
+}
+
+pub(crate) fn small_value_style() -> TextStyle {
+    TextStyle::Name("small value".into())
 }
 
 fn appearance_style(

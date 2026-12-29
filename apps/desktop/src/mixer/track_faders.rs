@@ -369,7 +369,7 @@ pub(super) fn compact_gain(
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().interact_size.x = 24.0;
-            ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+            ui.style_mut().drag_value_text_style = small_value_style();
             let field = numeric::field(
                 ui,
                 &mut value,
