@@ -54,10 +54,12 @@ impl RackSample {
 pub(super) enum Target<'a> {
     Track {
         live: Option<(&'a [f32], f64, &'a [f32])>,
+        lfo: Option<ndms_instruments::LfoPlayback>,
         actions: Option<&'a ndms_effects::ActionSender>,
     },
     Rack {
         sample: &'a RackSample,
+        lfo: Option<ndms_instruments::LfoPlayback>,
         position: Option<f32>,
         destination: &'a ndms_session::PreparedSampleTarget,
     },
@@ -131,7 +133,19 @@ impl Editor {
             chain,
             params,
         };
-        let panel = ui.push_id(("nota-sampler", stamp.generation, card.id), |ui| {
+        let owner = match target {
+            Target::Rack {
+                destination:
+                    ndms_session::PreparedSampleTarget::RackSamplerPopup {
+                        rack,
+                        outer_chain,
+                        chain,
+                    },
+                ..
+            } => egui::Id::new((rack, outer_chain, chain)),
+            _ => egui::Id::new(card.id),
+        };
+        let panel = ui.push_id(("nota-sampler", stamp.generation, owner), |ui| {
             let tab_id = ui.id().with("tab");
             let mut tab = ui.data(|data| data.get_temp::<Tab>(tab_id).unwrap_or_default());
             ui.horizontal_wrapped(|ui| {
@@ -147,52 +161,67 @@ impl Editor {
             });
             ui.data_mut(|data| data.insert_temp(tab_id, tab));
 
+            let reference = card.value["sampler"]["sample"].as_str().unwrap_or_default();
+            let input = match target {
+                Target::Track { .. } => {
+                    if tab == Tab::Sample {
+                        sample_selector(ui, card, chain.tracks, commands);
+                    }
+                    (!reference.is_empty())
+                        .then_some(Input::Project(chain.session.document(), reference))
+                }
+                Target::Rack {
+                    sample,
+                    destination,
+                    ..
+                } => {
+                    if tab == Tab::Sample {
+                        ui.label(if sample.embedded.is_some() {
+                            "Sample · Embedded sample"
+                        } else {
+                            "No sample"
+                        });
+                        project_clip_selector(ui, chain, destination);
+                    }
+                    sample.embedded.as_ref().map(Input::Embedded)
+                }
+            };
+            if let Some(input) = input {
+                match self.source.get(ui.ctx(), stamp.generation, input) {
+                    Some(Ok(sample)) => {
+                        ui.push_id(reference, |ui| {
+                            let frames = sample.frames();
+                            let bounds =
+                                Bounds::new(MARKERS.map(|(_, i)| controls.value(i)), frames);
+                            let next =
+                                slicing::update(ui, chain.session, sample, &mut program, bounds);
+                            controls.set_bounds(commands, bounds, next, frames);
+                            if tab == Tab::Sample {
+                                sample_page(
+                                    ui,
+                                    sample,
+                                    &mut program,
+                                    controls,
+                                    commands,
+                                    target,
+                                    next,
+                                );
+                            } else if sample.pending.is_some() {
+                                ui.small("Analyzing…");
+                            }
+                        });
+                    }
+                    Some(Err(error)) if tab == Tab::Sample => {
+                        ui.label(format!("Waveform unavailable · {error}"));
+                    }
+                    None if tab == Tab::Sample => {
+                        ui.label("Loading waveform…");
+                    }
+                    _ => {}
+                }
+            }
             match tab {
                 Tab::Sample => {
-                    let reference = card.value["sampler"]["sample"].as_str().unwrap_or_default();
-                    let input = match target {
-                        Target::Track { .. } => {
-                            sample_selector(ui, card, chain.tracks, commands);
-                            (!reference.is_empty())
-                                .then_some(Input::Project(chain.session.document(), reference))
-                        }
-                        Target::Rack {
-                            sample,
-                            destination,
-                            ..
-                        } => {
-                            ui.label(if sample.embedded.is_some() {
-                                "Sample · Embedded sample"
-                            } else {
-                                "No sample"
-                            });
-                            project_clip_selector(ui, chain, destination);
-                            sample.embedded.as_ref().map(Input::Embedded)
-                        }
-                    };
-                    if let Some(input) = input {
-                        match self.source.get(ui.ctx(), stamp.generation, input) {
-                            Some(Ok(sample)) => {
-                                ui.push_id(reference, |ui| {
-                                    sample_page(
-                                        ui,
-                                        chain,
-                                        sample,
-                                        &mut program,
-                                        controls,
-                                        commands,
-                                        target,
-                                    )
-                                });
-                            }
-                            Some(Err(error)) => {
-                                ui.label(format!("Waveform unavailable · {error}"));
-                            }
-                            None => {
-                                ui.label("Loading waveform…");
-                            }
-                        }
-                    }
                     controls.sliders(
                         ui,
                         commands,
@@ -273,7 +302,8 @@ impl Editor {
                     );
                 }
                 Tab::Mod => {
-                    modulation::show(ui, chain, controls);
+                    let (Target::Track { lfo, .. } | Target::Rack { lfo, .. }) = target;
+                    modulation::show(ui, chain, controls, lfo);
                     controls.sliders(
                         ui,
                         commands,
@@ -574,26 +604,19 @@ fn number(
 
 fn sample_page(
     ui: &mut Ui,
-    chain: Chain<'_>,
     sample: &mut Sample,
     program: &mut SamplerProgram,
     controls: Controls<'_>,
     commands: &mut Vec<Command>,
     target: Target<'_>,
+    bounds: Bounds,
 ) {
+    let chain = controls.chain;
     let stamp = chain.session.stamp();
-    if let Some(job) = &sample.pending {
-        if job.matches(ui, stamp) {
-            ui.disable();
-        } else {
-            sample.pending = None;
-        }
-    }
     let tempo = chain.session.document().manifest()["transport"]["bpm"]
         .as_f64()
         .unwrap_or(120.0);
     let n = sample.frames();
-    let bounds = Bounds::new(MARKERS.map(|(_, index)| controls.value(index)), n);
     let mut next = bounds;
     let warped = !program.sliced && program.playback != SamplerPlayback::Repitch;
     let looping = !program.sliced && !warped && controls.value(7) >= 0.25;
@@ -651,14 +674,7 @@ fn sample_page(
             next = next.with_range(a, b);
         }
     });
-    ui.collapsing("Range (frames)", |ui| {
-        for (marker, &(label, _)) in MARKERS.iter().enumerate() {
-            let mut frame = next.0[marker];
-            if integer(ui, label, &mut frame, next.limits(marker, n)) {
-                next = next.at(marker, frame, n);
-            }
-        }
-    });
+    next = sample.window.range_fields(ui, next, n);
     controls.flag(ui, commands, "Reverse", 6);
     next = slicing::show(ui, stamp, sample, program, bounds, next);
     controls.set_bounds(commands, bounds, next, n);

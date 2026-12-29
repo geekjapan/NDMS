@@ -198,6 +198,7 @@ impl TrackReadback {
             .as_deref_mut()
             .and_then(TrackInstrument::instrument_actions);
         let instrument = instrument.as_deref();
+        let sampler_lfo = synth_scope.as_ref().and_then(|scope| scope.sampler_lfo());
         Self {
             synth_scope,
             actions,
@@ -218,7 +219,7 @@ impl TrackReadback {
                 .and_then(TrackInstrument::mosaic_readback)
                 .cloned(),
             lfo: instrument
-                .filter(|instrument| instrument.supports_lfo_preview())
+                .filter(|instrument| sampler_lfo.is_none() && instrument.supports_lfo_preview())
                 .map(|_| Box::default()),
         }
     }
@@ -231,7 +232,11 @@ impl InstrumentReadback {
         part: usize,
         lfo: usize,
     ) -> Option<ndms_instruments::LfoPlayback> {
-        let tap = self.tracks.get(track)?.lfo.as_ref()?.get(part)?.get(lfo)?;
+        let track = self.tracks.get(track)?;
+        if part == 0 && lfo == 0 && track.lfo.is_none() {
+            return track.synth_scope.as_ref()?.sampler_lfo();
+        }
+        let tap = track.lfo.as_ref()?.get(part)?.get(lfo)?;
         Some(tap.read())
     }
 

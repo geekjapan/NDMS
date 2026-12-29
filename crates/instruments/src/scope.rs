@@ -13,7 +13,7 @@ use std::sync::{
 
 use ndms_effects::{CpuReadback, CpuTimer, DeviceTelemetryPolicy, Frame};
 
-use crate::{PENDULUM_SCOPE_VALUES, VoiceEngine};
+use crate::{LfoPlayback, PENDULUM_SCOPE_VALUES, VoiceEngine};
 
 const SCALAR_SCOPE_VALUES: usize = 9;
 const TWIN_SCOPE_VALUES: usize = 38;
@@ -111,6 +111,10 @@ impl SynthScope {
                 &synth
             }
             Self::Sampler(values) => {
+                if let Some(lfo) = &state.sampler_lfo {
+                    let live = device.lfo_playback(0, 0).unwrap_or_default();
+                    lfo.publish(&[live.phase, live.value, live.next], 0.0);
+                }
                 for (index, (&value, slot)) in values.iter().zip(&state.values).enumerate() {
                     if index == 6 {
                         slot.fetch_max(left.max(right).to_bits(), Relaxed);
@@ -187,7 +191,7 @@ struct ScopeState {
     length: usize,
     values: [AtomicU32; TWIN_SCOPE_VALUES],
     snapshot: Option<SnapshotScope>,
-    sampler: bool,
+    sampler_lfo: Option<SnapshotScope>,
 }
 
 /// Shared readback for a native synth's scope.
@@ -195,6 +199,20 @@ struct ScopeState {
 pub struct InstrumentScope(Arc<ScopeState>);
 
 impl InstrumentScope {
+    /// The Sampler's phase and held value belong to the same voice and block.
+    /// Reading them separately keeps the ten-value scope and its peak latch intact.
+    pub fn sampler_lfo(&self) -> Option<LfoPlayback> {
+        let mut values = [0.; 3];
+        let count = self.0.sampler_lfo.as_ref()?.read(&mut values);
+        let [phase, value, hold] = values;
+        (count == 3).then_some(LfoPlayback {
+            phase,
+            value,
+            previous: hold,
+            next: hold,
+        })
+    }
+
     pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
         if let Some((_, cpu)) = &self.0.cpu {
             cpu.bind(policy);
@@ -209,7 +227,7 @@ impl InstrumentScope {
         for (out, value) in output[..count].iter_mut().zip(&self.0.values) {
             *out = f32::from_bits(value.load(Relaxed));
         }
-        if self.0.sampler && count > 6 {
+        if self.0.sampler_lfo.is_some() && count > 6 {
             output[6] = f32::from_bits(self.0.values[6].swap(0, Relaxed));
         }
         if let Some((index, cpu)) = &self.0.cpu
@@ -251,7 +269,8 @@ impl ScopeTiming {
                 SynthScope::Pendulum => Some(SnapshotScope::new(length, None)),
                 _ => None,
             },
-            sampler: matches!(scope, SynthScope::Sampler(_)),
+            sampler_lfo: matches!(scope, SynthScope::Sampler(_))
+                .then(|| SnapshotScope::new(3, None)),
         }));
         scope.publish(&readback.0, device, 0.0, [0.0; 2]);
         Self {
@@ -303,7 +322,7 @@ impl ScopeTiming {
             if let Some(snapshot) = &self.readback.0.snapshot {
                 snapshot.peak.store(0, Relaxed);
             }
-            if self.readback.0.sampler {
+            if self.readback.0.sampler_lfo.is_some() {
                 self.readback.0.values[6].store(0, Relaxed);
             }
             scope.publish(&self.readback.0, device, 0.0, [0.0; 2]);

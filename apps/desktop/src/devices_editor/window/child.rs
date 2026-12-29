@@ -351,6 +351,7 @@ impl Page {
                             &mut edits,
                             sampler::Target::Rack {
                                 sample,
+                                lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
                                 position: rack
                                     .and_then(|(rack, chain)| rack.sampler_position(chain)),
                                 destination: &destination,

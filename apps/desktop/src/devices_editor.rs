@@ -1786,6 +1786,9 @@ impl DeviceEditor {
                             commands,
                             sampler::Target::Track {
                                 live,
+                                lfo: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.sampler_lfo(chain.session, chain.track)
+                                }),
                                 actions: self.device_meters.as_ref().and_then(|meters| {
                                     meters.instrument_actions(chain.session, chain.track)
                                 }),
