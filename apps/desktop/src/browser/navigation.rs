@@ -62,6 +62,8 @@ pub(super) struct Files {
     // Display parents for packs stored outside the user's sample folders.
     pack_parents: BTreeMap<PathBuf, PathBuf>,
     files: BTreeMap<PathBuf, Vec<usize>>,
+    // Folders with a listed file somewhere below them.
+    leading: BTreeSet<PathBuf>,
     other_files: BTreeMap<PathBuf, Vec<OtherFile>>,
 }
 
@@ -220,6 +222,22 @@ impl Files {
         }
         self.expanded
             .retain(|p| kit_samples::is_folder(p) || self.directories.contains_key(p));
+        let mut leading = BTreeSet::new();
+        for (folder, files) in &self.files {
+            if files.iter().any(|&index| library[index].playable()) {
+                self.lead_to(folder, &mut leading);
+            }
+        }
+        self.leading = leading.into_iter().map(Path::to_owned).collect();
+    }
+
+    /// Adds the path and everything above it, up to its root.
+    fn lead_to<'a>(&'a self, path: &'a Path, folders: &mut BTreeSet<&'a Path>) {
+        for folder in std::iter::successors(Some(path), |p| self.display_parent(p)) {
+            if !folders.insert(folder) {
+                break;
+            }
+        }
     }
 
     pub(super) fn refresh_listing(&mut self, ctx: &eframe::egui::Context) {
@@ -521,6 +539,8 @@ impl Files {
         Some((Some(parent.to_owned()), Some(path)))
     }
 
+    /// The folders and files of the tree. A folder below a root is left out unless it leads
+    /// to a file, as in GetOrCreateFolder of BrowserViewModel.cs.
     pub(super) fn tree_rows<'a>(
         &'a self,
         library: &'a [Entry],
@@ -536,14 +556,11 @@ impl Files {
             for path in matches.iter().map(|entry| entry.path.as_path()).chain(
                 self.directories
                     .keys()
+                    .filter(|folder| self.leading.contains(*folder) || self.roots.contains(folder))
                     .filter(|folder| folder_matches(folder))
                     .map(PathBuf::as_path),
             ) {
-                for ancestor in std::iter::successors(Some(path), |p| self.display_parent(p)) {
-                    if !visible.insert(ancestor) {
-                        break;
-                    }
-                }
+                self.lead_to(path, &mut visible);
             }
         }
         let mut stack: Vec<_> = self
@@ -575,6 +592,7 @@ impl Files {
                         children
                             .iter()
                             .rev()
+                            .filter(|p| self.leading.contains(*p))
                             .filter(|p| self.display_parent(p) == Some(row.path))
                             .map(|p| Row::folder(p, child_depth)),
                     );

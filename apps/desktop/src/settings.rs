@@ -9,6 +9,7 @@ use std::{
 };
 
 mod appearance;
+mod browser_text;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 pub(crate) use clip_keys::{default_key, shown_key};
@@ -2490,7 +2491,7 @@ impl Language {
             "Save project as" => "プロジェクトを別名で保存",
             "Export mix" => "ミックスを書き出す",
             "Choose a parent folder for the stems" => "ステムの保存先フォルダーを選択",
-            _ => english,
+            _ => browser_text::japanese(english).unwrap_or(english),
         }
     }
 }
@@ -3718,6 +3719,7 @@ pub struct Settings {
     shortcut_editor: shortcuts::Editor,
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
+    browser_scans: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
     pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
     /// Catalog plug-ins that this computer can install. The Downloads page shows it as a badge.
@@ -4162,6 +4164,34 @@ impl Settings {
         self.open_page(Page::Plugins);
     }
 
+    /// Lists plug-ins from earlier scans whose file is unchanged and not yet approved.
+    /// The list is display metadata. It never allows a plug-in to load.
+    pub(crate) fn unreviewed_plugins(
+        &mut self,
+        ctx: &Context,
+        approved: &[ndms_plugins::PluginDescriptor],
+    ) -> Vec<ndms_plugins::PluginDescriptor> {
+        self.browser_scans
+            .refresh_history(ctx, &self.plugin_catalog, || {
+                self.current
+                    .plugin_scan_paths
+                    .roots(self.plugin_scan_root.as_deref())
+            });
+        let mut known: std::collections::HashSet<_> =
+            approved.iter().map(|plugin| plugin.id).collect();
+        self.browser_scans
+            .previous()
+            .filter(|(plugin, _)| known.insert(plugin.id))
+            .map(|(plugin, _)| plugin.clone())
+            .collect()
+    }
+
+    pub(crate) fn unreviewed_file(&self, id: ndms_plugins::PluginId) -> Option<&Path> {
+        self.browser_scans
+            .previous()
+            .find_map(|(plugin, path)| (plugin.id == id).then_some(path))
+    }
+
     #[cfg(test)]
     pub(crate) fn open_shortcuts(&mut self) {
         self.open_page(Page::Shortcuts);
@@ -4527,7 +4557,7 @@ impl Settings {
                                     ui,
                                     lang,
                                     &mut draft.plugin_scan_paths,
-                                    plugin_target.as_ref().is_some_and(|(editor, session)| editor.can_review_discovered_plugins(session)),
+                                    plugin_target.as_ref().is_some_and(|(editor, _)| editor.can_review_discovered_plugins()),
                                     self.plugin_scan_root.as_deref(),
                                 );
                                 if let Some((editor, session)) = plugin_target.as_mut() {
@@ -4537,7 +4567,6 @@ impl Settings {
                                     }
                                     if let Some(roots) = editor.review_discovered_plugins(
                                         ui,
-                                        session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join(storage::LOGS)),
@@ -4707,6 +4736,9 @@ impl Settings {
                 setup.normalize();
                 !setup.is_empty()
             });
+            if draft.plugin_scan_paths != self.current.plugin_scan_paths {
+                self.browser_scans = plugin_scan::Editor::default();
+            }
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
                 remote_listener: self.current.remote_listener,
