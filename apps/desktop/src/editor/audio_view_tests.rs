@@ -1554,7 +1554,10 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             } else {
                 assert_eq!(clip["sourceOffsetFrames"], 24000.5);
                 assert_eq!(clip["lengthFrames"], 24000);
-                assert!(clip.get("warpMarkers").is_none());
+                // The markers of an unwarped clip wait for its region (ClipWarpOps.cpp:183-193).
+                let markers = &before["tracks"][0]["audioClips"][0]["warpMarkers"];
+                assert_eq!(clip["warpMarkers"], *markers);
+                assert_eq!(clip["warpMarkedRegion"].is_null(), markers.is_null());
             }
             session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &before);

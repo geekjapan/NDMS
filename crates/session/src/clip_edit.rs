@@ -10,7 +10,10 @@ use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use crate::audio_clock::{split_fade_beats, whole_frames};
-use crate::audio_region::{AudioRegion, AudioSource, end_moved_timing};
+use crate::audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
 use crate::section_edit::shape_beats;
@@ -715,22 +718,15 @@ fn set_source_region(
     } else {
         length
     };
-    if source_region(clip, available)? == (offset, effective) {
+    let previous = source_region(clip, available)?;
+    if previous == (offset, effective) {
         return Ok(());
     }
-    clear_bypassed_warp(clip)?;
+    ensure_known_markers(clip)?;
+    keep_marked_region(clip, previous, (offset, effective));
     set_number(clip, "sourceOffsetFrames", offset, 0.)?;
     if clip["lengthFrames"].as_u64().unwrap_or(0) != length {
         object(clip, "audio clip")?.insert("lengthFrames".into(), json!(length));
-    }
-    Ok(())
-}
-
-fn clear_bypassed_warp(clip: &mut Value) -> Result<(), SessionError> {
-    ensure_known_markers(clip)?;
-    let fields = object(clip, "audio clip")?;
-    for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
-        fields.remove(key);
     }
     Ok(())
 }
@@ -868,7 +864,9 @@ fn split(
         };
         (fade, end)
     });
+    ensure_known_markers(original)?;
     let right_length = length - split_frame;
+    let whole = (offset, length);
     let reversed = original["reversed"].as_bool().unwrap_or(false);
     let mut right = original.clone();
     right["startBeat"] = json!(beat);
@@ -886,8 +884,9 @@ fn split(
     left["lengthFrames"] = json!(split_frame);
     left["joinedEdges"] = json!(2 | (edges & 1));
     object(left, "audio clip")?.remove("clipSourceId");
-    clear_bypassed_warp(left)?;
-    clear_bypassed_warp(&mut right)?;
+    keep_marked_region(left, whole, source_region(left, geometry.frames)?);
+    let half = source_region(&right, geometry.frames)?;
+    keep_marked_region(&mut right, whole, half);
     if let Some((fade, end)) = split_adsr {
         set_cut_adsr(left, fade, beat - start, false)?;
         set_cut_adsr(&mut right, fade, end - beat, true)?;
@@ -931,12 +930,11 @@ fn split_at_beat(
     if !(beat > span.start + 1e-6 && beat < span.end - 1e-6) {
         return Err(SessionError::InvalidEdit("split must be inside the clip"));
     }
+    if original["warpEnabled"].as_i64().unwrap_or(0) == 0 && original["loop"].is_null() {
+        ensure_known_markers(original)?;
+    }
     let (mut left, _) = media.arrangement_slice(original, &span, span.start, beat, true)?;
     let (mut right, _) = media.arrangement_slice(original, &span, beat, span.end, true)?;
-    if original["warpEnabled"].as_i64().unwrap_or(0) == 0 && original["loop"].is_null() {
-        clear_bypassed_warp(&mut left)?;
-        clear_bypassed_warp(&mut right)?;
-    }
     // Both halves of a loop keep reading the whole clip's ADSR.
     if original["loop"].is_null() {
         let length = shape_beats(&left, beat - span.start)?;
@@ -1213,6 +1211,12 @@ pub(super) fn set_warp(
                         && old["beat"].as_f64() == Some(mark.beat)
                 })
         });
+    if !enabled && !same_markers && !warp_markers_fit(clip) {
+        // The kept markers belong to a region that the clip no longer plays, with their trim.
+        let data = object(clip, "audio clip")?;
+        data.remove("warpPlayStart");
+        data.remove("warpPlayEnd");
+    }
     if clip
         .get("warpPlayEnd")
         .and_then(Value::as_f64)
@@ -1228,6 +1232,7 @@ pub(super) fn set_warp(
     if !same_markers {
         ensure_known_markers(clip)?;
     }
+    forget_marked_region(clip);
     let data = object(clip, "audio clip")?;
     data.insert("warpEnabled".into(), json!(1));
     data.insert("warpMode".into(), json!(mode));

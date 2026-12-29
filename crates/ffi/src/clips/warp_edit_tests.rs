@@ -170,6 +170,39 @@ fn a_warped_trim_moves_the_region_under_the_same_window() {
 }
 
 #[test]
+fn a_trim_past_the_end_of_the_file_is_silent_and_comes_back() {
+    // trimClip, ClipArrangementOps.cpp:487-494, keeps the offset it was asked for.
+    let rig = pulse_clip();
+    let render = || {
+        let mut out = vec![[0.0_f32; 2]; 48_000];
+        assert_eq!(nota_transport_play(rig.engine), NotaResult::Ok);
+        for block in out.chunks_mut(512) {
+            let frames = block.len() as i32;
+            let block = block.as_mut_ptr().cast();
+            assert_eq!(
+                unsafe { nota_engine_render_offline_at(rig.engine, block, frames, 48_000.0) },
+                NotaResult::Ok
+            );
+        }
+        out.iter()
+            .fold(0.0_f32, |max, frame| max.max(frame[0].abs()))
+    };
+    rig.trim(0, 0.9, 2.2);
+    rig.trim(0, 9.5, 9.0);
+    clips_near(
+        &rig.clips(),
+        &[[9.5, -3.818_727_777_777_8, 211_472.834_530_579, 159_018.0]],
+    );
+    assert_eq!(nota_transport_seek(rig.engine, 9.4), NotaResult::Ok);
+    assert_eq!(render(), 0.0);
+    rig.trim(0, 2.0, 1.1);
+    let back = [2.0, 1.100_014_359_225_1, 55_428.312_116_034, 32_364.0];
+    clips_near(&rig.clips(), &[back]);
+    assert_eq!(nota_transport_seek(rig.engine, 2.0), NotaResult::Ok);
+    assert!(render() > 0.1);
+}
+
+#[test]
 fn only_a_real_change_ends_kept_timing() {
     // retainedGeometryChanged, Track.h:142.
     let rig = pulse_clip();

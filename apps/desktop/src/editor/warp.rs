@@ -202,7 +202,7 @@ pub(super) fn controls(
             .changed()
         {
             warp_toggled = true;
-            if warp && array(&target.data["warpMarkers"]).len() < 2 {
+            if warp && !ndms_session::warp_markers_fit(target.data) {
                 detector.start(ui.ctx(), target, wave, source.clone(), Goal::Enable);
             } else {
                 out.push(Command::SetAudioClipWarp {
@@ -414,7 +414,10 @@ pub(crate) fn read_mapping(
         })
         .collect::<Option<Vec<_>>>()?;
     let mut beats = number(&data["warpBeats"], 0.0);
-    if !enabled && markers.is_empty() && beats <= 0.0 {
+    let waiting = markers.len() >= 2 && !ndms_session::warp_markers_fit(data);
+    if !enabled && (waiting || markers.is_empty() && beats <= 0.0) {
+        // The markers of a region that a trim has left wait for that region.
+        markers.clear();
         beats = default_beats;
     }
     if markers.len() < 2 {

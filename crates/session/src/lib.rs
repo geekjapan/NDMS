@@ -91,7 +91,10 @@ pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
 pub use audio_clock::whole_frames;
-pub use audio_region::{AudioRegion, AudioSource, end_moved_timing};
+pub use audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
 pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;

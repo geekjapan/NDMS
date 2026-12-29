@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{END, EPSILON, Region, Remap, array, lanes, number};
 use crate::audio_clock::whole_frames;
+use crate::audio_region::keep_marked_region;
 use crate::clip_edit::{AudioGeometry, audio_geometry, played_frames};
 use crate::edit::{Candidate, object, set_number, validate_position, validate_span};
 use crate::identity::ClipIdentity;
@@ -916,6 +917,8 @@ fn slice_audio(
             };
         set_number(clip, "sourceOffsetFrames", offset, 0.)?;
         clip["lengthFrames"] = json!(tail - head);
+        let whole = (source.offset, source.frames);
+        keep_marked_region(clip, whole, (offset, tail - head));
     }
     if mode == AudioSlice::Section {
         object(clip, "audio clip")?.remove("clipSourceId");
