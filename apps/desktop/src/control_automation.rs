@@ -2,6 +2,7 @@
 // Automation menus and markers follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Context, Id, Popup, Response, SetOpenCommand, Stroke, Ui, vec2};
 use ndms_engine::{EffectTarget, EffectTouch};
 use ndms_session::{
@@ -388,7 +389,7 @@ fn menu_inner(
     popup
         .show(|ui| {
             match entry {
-                Some(ValueEntry::Field(id)) if ui.button("Type value…").clicked() => {
+                Some(ValueEntry::Field(id)) if ui.button(loc("Type value…")).clicked() => {
                     ui.memory_mut(|memory| memory.request_focus(id));
                     ui.close();
                 }
@@ -412,18 +413,18 @@ fn items(
     resettable: bool,
 ) -> Option<Choice> {
     let mut selected = None;
-    if ui.button("Show automation").clicked() {
+    if ui.button(loc("Show automation")).clicked() {
         selected = Some(Choice::Show);
     }
-    if overridden && ui.button("Re-enable automation").clicked() {
+    if overridden && ui.button(loc("Re-enable automation")).clicked() {
         selected = Some(Choice::Resume);
     }
-    if resettable && ui.button("Reset to default").clicked() {
+    if resettable && ui.button(loc("Reset to default")).clicked() {
         selected = Some(Choice::Reset);
     }
     if automated
         && ui
-            .button(egui::RichText::new("Delete automation").color(themed(DANGER)))
+            .button(egui::RichText::new(loc("Delete automation")).color(themed(DANGER)))
             .clicked()
     {
         selected = Some(Choice::Delete);

@@ -30,7 +30,7 @@ impl RackControls {
                 ui.label(theme::secondary("Selector follows input level"));
                 self.selector
             } else {
-                let label = ui.label(theme::secondary("Selector"));
+                let label = ui.label(theme::secondary(crate::settings::loc("Selector")));
                 let bar = bar(
                     ui,
                     edit.stamp,

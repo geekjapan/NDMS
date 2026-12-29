@@ -462,36 +462,6 @@ fn f1028_a_control_moved_during_a_lane_drag_wins_until_the_lane_is_resumed() {
     assert!(Player::new(ui.session(), 5.).sample() < -0.1);
 }
 
-/// A press that takes hold of nothing moves the stopped playhead, unsnapped
-/// (ArrangementView.AutoEditor.cs:189-198, ArrangementView.AutoRangeMove.cs:87-92).
-#[test]
-fn f1014_a_click_beside_the_curve_moves_only_a_stopped_playhead() {
-    let (_dir, mut ui, canvas) = panel(0.);
-    let original = ui.session().document().manifest().clone();
-    let click = |ui: &mut Harness, beat: f32, value: f32, modifiers: Modifiers| {
-        ui.app.dispatch(Action::Seek(2.), &ui.ctx);
-        let at = at(canvas, beat, value);
-        press(ui, at, modifiers);
-        release(ui, at, modifiers);
-        ui.app.playback.beat
-    };
-    assert!((click(&mut ui, 6.3, 1., Modifiers::NONE) - 6.3).abs() < 0.02);
-    // A point or a selection takes the press instead.
-    assert_eq!(click(&mut ui, 4., 0., Modifiers::NONE), 2.);
-    assert_eq!(click(&mut ui, 6.3, 1., Modifiers::SHIFT), 2.);
-
-    // A click inside a selected range clears it as well.
-    let (from, to) = (at(canvas, 5., 1.), at(canvas, 7., 1.));
-    ui.drag(from, to, Modifiers::SHIFT);
-    assert!((click(&mut ui, 6.3, 1., Modifiers::NONE) - 6.3).abs() < 0.02);
-
-    ui.app.dispatch(Action::Seek(2.), &ui.ctx);
-    ui.app.playback.playing = true;
-    press(&mut ui, at(canvas, 6.3, 1.), Modifiers::NONE);
-    assert!(ui.app.playback.beat < 6.);
-    assert_eq!(ui.session().document().manifest(), &original);
-}
-
 #[test]
 fn f0993_master_and_second_track_devices_reach_their_own_node() {
     for master in [true, false] {

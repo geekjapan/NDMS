@@ -5,13 +5,13 @@ use ndms_session::{Command, ProjectSession};
 
 impl Surface {
     // A cable leaves and enters its jacks horizontally, so its middle is halfway between them.
-    fn cable(&self, from: &str, to: &str) -> egui::Pos2 {
+    pub(super) fn cable(&self, from: &str, to: &str) -> egui::Pos2 {
         self.bounds(from)
             .center()
             .lerp(self.bounds(to).center(), 0.5)
     }
 
-    fn press_at(&mut self, session: &ProjectSession, at: egui::Pos2) -> Vec<Command> {
+    pub(super) fn press_at(&mut self, session: &ProjectSession, at: egui::Pos2) -> Vec<Command> {
         let mut commands = Vec::new();
         for events in [
             vec![egui::Event::PointerMoved(at)],
@@ -24,7 +24,7 @@ impl Surface {
         commands
     }
 
-    fn delete(&mut self, session: &ProjectSession) -> Vec<Command> {
+    pub(super) fn delete(&mut self, session: &ProjectSession) -> Vec<Command> {
         let key = egui::Event::Key {
             key: egui::Key::Delete,
             physical_key: None,
@@ -35,7 +35,7 @@ impl Surface {
         self.frame(session, vec![key]).commands
     }
 
-    fn shows(&self, name: &str) -> bool {
+    pub(super) fn shows(&self, name: &str) -> bool {
         self.tree
             .nodes
             .iter()

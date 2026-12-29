@@ -2,6 +2,7 @@
 // Adapted from Nota FusionPadControl and FusionDevicePanels at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Stroke, Ui};
 
 use super::{
@@ -79,7 +80,7 @@ fn algorithm(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) -> usize {
         .width(ui.available_width().min(160.0))
         .truncate()
         .show_index(ui, &mut selected, ALGORITHMS.len(), |i| ALGORITHMS[i])
-        .on_hover_text("Algorithm");
+        .on_hover_text(loc("Algorithm"));
     controls.automation(ui, panel, ALGORITHM, &response, None);
     if selected != current {
         panel.set(ALGORITHM, selected as f64 / last);

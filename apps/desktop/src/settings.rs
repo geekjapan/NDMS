@@ -23,7 +23,8 @@ mod shortcuts;
 pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
-pub(crate) use translations::Translation;
+pub(crate) use clip_keys::pressed;
+pub(crate) use translations::{Translation, loc};
 #[cfg(test)]
 mod user_theme_tests;
 use shortcuts::Slot;
@@ -776,7 +777,12 @@ pub enum Language {
 }
 
 impl Language {
+    /// The wording of a running language file, else of this built-in language.
     pub fn text(self, english: &str) -> &str {
+        translations::running_text(english).unwrap_or_else(|| self.builtin_text(english))
+    }
+
+    fn builtin_text(self, english: &str) -> &str {
         if self == Self::English {
             return english;
         }
@@ -803,6 +809,53 @@ impl Language {
             "Remove stop button" => "停止ボタンを外す",
             "Duplicate below" => "下に複製",
             "Delete clip" => "クリップを削除",
+            "Choose a folder for the stems" => "ステムの保存先フォルダーを選択",
+            "The open plug-in editor may have unsaved settings." => {
+                "開いているプラグインエディターに未保存の設定がある場合があります。"
+            }
+            "Choose again to use the inherited color" => "もう一度選ぶと継承した色に戻ります",
+            "Captured" => "キャプチャ",
+            "Track diagram" => "トラックの配線図",
+            "Dock Modular" => "Modular を戻す",
+            "Open Modular window" => "Modular を別ウィンドウで開く",
+            "Audio in" => "オーディオ入力",
+            "Find device or track" => "デバイス・トラックを検索",
+            "Selected paths" => "選択した経路",
+            "No matching nodes" => "一致するノードなし",
+            "Track summaries" => "トラックの要約",
+            "Inspect MIDI sources" => "MIDI 送信元を確認",
+            "Inspect CV routes" => "CV 配線を確認",
+            "Drag a compatible CV output here" => "対応する CV 出力をここにドラッグ",
+            "Remove CV" => "CV を削除",
+            "Go to source" => "送信元へ移動",
+            "CV source parameter" => "CV 送信元パラメーター",
+            "CV target parameter" => "CV 接続先パラメーター",
+            "Filter parameters" => "パラメーターを絞り込む",
+            "No matching parameters" => "対象のパラメーターがありません",
+            "Missing source. Review MIDI sources in the mixer." => {
+                "送信元がありません。ミキサーで MIDI 送信元を確認してください。"
+            }
+            "Drag another track’s MIDI output here." => {
+                "別のトラックの MIDI 出力をここへドラッグします。"
+            }
+            "Missing MIDI source" => "不明な MIDI 送信元",
+            "Open Scope window" => "スコープを別ウィンドウで開く",
+            "Bypass" => "バイパス",
+            "Order" => "順序",
+            "Move earlier" => "前に移動",
+            "Move later" => "後に移動",
+            "Activate plug-ins in the device chain." => {
+                "プラグインの有効化はデバイスチェーンで行います。"
+            }
+            "Actions" => "操作",
+            "Preparing workspace…" => "作業画面を準備中…",
+            "Device editor is open in a separate window." => {
+                "デバイスエディターを別ウィンドウで表示中です。"
+            }
+            "Finish the active operation to edit devices." => {
+                "デバイスを編集するには、進行中の操作を完了してください。"
+            }
+            "Dock device editor" => "デバイスエディターをドックに戻す",
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
             "{count} clips" => "{count} 個のクリップ",
@@ -1442,6 +1495,13 @@ impl Language {
                 "テーマの投稿データを作成できませんでした。"
             }
             "Disconnect" => "切断",
+            "The device order fixes this connection." => "この接続はデバイスの並び順で決まります。",
+            "Destination" => "送り先",
+            "Send level %" => "センドの音量 %",
+            "Automated" => "オートメーション中",
+            "The track already sends to this return." => "このリターンにはすでに送っています。",
+            "Sidechain source" => "サイドチェーンの送信元",
+            "CV source" => "CV の送信元",
             "Copy code" => "コードをコピー",
             "Open GitHub" => "GitHub を開く",
             "Restore saved connection" => "保存した接続を復元",
@@ -1550,6 +1610,9 @@ impl Language {
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
+            "Count-in" => "カウントイン",
+            "1 bar" => "1 小節",
+            "2 bars" => "2 小節",
             "4 bars" => "4 小節",
             "8 bars" => "8 小節",
             "16 bars" => "16 小節",
@@ -2695,6 +2758,7 @@ pub struct Preferences {
     pub(crate) synthetic_gamepads: bool,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
+    pub(crate) count_in_bars: u8,
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
@@ -2764,6 +2828,7 @@ impl Default for Preferences {
             synthetic_gamepads: false,
             gamepad_enabled: false,
             gamepad_octave: 0,
+            count_in_bars: 0,
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
             dock_placement: Default::default(),
@@ -2913,6 +2978,7 @@ impl Preferences {
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
+        prefs.count_in_bars = prefs.count_in_bars.min(4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota ControllerMappingWindow. Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Key};
 
 use super::Role;
@@ -38,7 +39,7 @@ impl Picker {
         assigned: impl Iterator<Item = Role> + Clone,
     ) -> Option<Role> {
         let search =
-            ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search commands"));
+            ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(loc("Search commands")));
         if !self.focused {
             search.request_focus();
             self.focused = true;
@@ -48,7 +49,7 @@ impl Picker {
         }
         let commands = self.matches(assigned);
         if commands.is_empty() {
-            ui.label("No matching commands.");
+            ui.label(loc("No matching commands."));
             return None;
         }
         let (up, down, enter) = ui.input(|input| {
@@ -79,8 +80,8 @@ impl Picker {
                     .num_columns(2)
                     .striped(true)
                     .show(ui, |ui| {
-                        ui.strong("Command");
-                        ui.strong("Category");
+                        ui.strong(loc("Command"));
+                        ui.strong(loc("Category"));
                         ui.end_row();
                         for (index, f) in commands.iter().enumerate() {
                             let row = ui
