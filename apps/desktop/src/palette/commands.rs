@@ -128,7 +128,7 @@ pub(crate) const CATALOG: &[Item] = &[
     (GraphicsSettings, "Settings: Graphics", "Settings", "prefs.graphics", "preferences graphics gpu cpu rendering direct3d opengl vulkan metal video card black window 設定：グラフィックス"),
     (LanguageSettings, "Settings: Language", "Settings", "prefs.language", "preferences language langue francais english russian 設定：言語"),
     (EditingSettings, "Settings: Editing", "Settings", "prefs.editing", "preferences piano roll note names labels split fades detail panel 設定：編集"),
-    (ShortcutSettings, "Settings: Shortcuts", "Settings", "prefs.shortcuts", "preferences hotkeys keys keyboard 設定：ショートカット"),
+    (KeySettings, "Settings: Shortcuts", "Settings", "prefs.shortcuts", "preferences hotkeys keys keyboard 設定：ショートカット"),
     (UpdateSettings, "Settings: Updates", "Settings", "prefs.updates", "preferences update automatic check version 設定：更新"),
     (Documentation, "Documentation", "Help", "help.docs", "manual guide マニュアル"),
     (WhatsNew, "What's New", "Help", "help.whatsNew", "changelog release notes 新機能"),
@@ -156,7 +156,7 @@ impl Shortcut {
             GraphicsSettings => Page::Graphics,
             LanguageSettings => Page::Language,
             EditingSettings => Page::Editing,
-            ShortcutSettings => Page::Shortcuts,
+            KeySettings => Page::Shortcuts,
             UpdateSettings => Page::Updates,
             _ => return None,
         })

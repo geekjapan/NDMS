@@ -149,7 +149,7 @@ impl Action {
             ShowView(View::Modular) => Some(Shortcut::ShowModular),
             ShowPlayhead => Some(Shortcut::ShowPlayhead),
             AudioSettings => Some(Shortcut::AudioSettings),
-            ShortcutSettings => Some(Shortcut::ShortcutSettings),
+            ShortcutSettings => Some(Shortcut::KeySettings),
             _ => None,
         }
     }

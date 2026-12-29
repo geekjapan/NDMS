@@ -233,12 +233,18 @@ impl Desktop {
         let key = self.settings.current.label(ui.ctx(), id);
         let action = self.command_action(id, ui.ctx(), ViewportId::ROOT);
         let response = if let Some(mut selected) = checked {
-            let label = if key.is_empty() {
+            let label = if key.is_empty() || id == Shortcut::MaximizeClip {
                 title.to_owned()
             } else {
                 format!("{title}  {key}")
             };
-            ui.add_enabled(action.is_ok(), egui::Checkbox::new(&mut selected, label))
+            let response =
+                ui.add_enabled(action.is_ok(), egui::Checkbox::new(&mut selected, label));
+            if id == Shortcut::MaximizeClip {
+                response.on_hover_text(key)
+            } else {
+                response
+            }
         } else {
             ui.add_enabled(action.is_ok(), Button::new(title).shortcut_text(key))
         };
@@ -615,6 +621,12 @@ impl Desktop {
             categories[4] = transport.response.id;
             categories[5] = edit.response.id;
             category_count = 6;
+        }
+
+        for action in actions.extract_if(before.., |action| {
+            matches!(action, Action::WindowCommand(_))
+        }) {
+            self.dispatch(action, ctx);
         }
 
         if return_focus.is_some()

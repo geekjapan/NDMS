@@ -215,7 +215,7 @@ pub enum Shortcut {
     #[serde(rename = "prefs.editing")]
     EditingSettings,
     #[serde(rename = "prefs.shortcuts")]
-    ShortcutSettings,
+    KeySettings,
     #[serde(rename = "prefs.updates")]
     UpdateSettings,
     #[serde(rename = "help.docs")]
