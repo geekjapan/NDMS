@@ -633,6 +633,27 @@ fn preset_phrase(
     preset_notes(patch, notes, bpm, cancelled)
 }
 
+// Control values from Nota PresetAudition.MidiHostPatch at ea4778c2.
+fn midi_host_patch() -> Option<PresetPatch> {
+    let controls = [
+        ("wave", 0.667),
+        ("attack", 0.0),
+        ("decay", 0.55),
+        ("sustain", 0.5),
+        ("release", 0.35),
+        ("cutoff", 0.7),
+        ("resonance", 0.1),
+        ("filenv", 0.4),
+        ("velamp", 0.8),
+        ("gain", 0.8),
+    ];
+    let named = controls
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    PresetPatch::factory(DeviceKind::Instrument, 0, &named, true)
+}
+
 fn preset_notes(
     patch: PresetPatch,
     notes: Vec<ndms_session::SessionNote>,
@@ -669,7 +690,18 @@ fn preset_notes(
                 index: 0,
             }],
         )?;
-        prepare_instrument_source(&mut session, track, builtin_kind, cancelled)?;
+        if patch.kind == DeviceKind::Midi {
+            session.apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::InPlace { track, index: 0 },
+                    patch: midi_host_patch().ok_or("MIDI preview sound unavailable.")?,
+                    tag: None,
+                }],
+            )?;
+        } else {
+            prepare_instrument_source(&mut session, track, builtin_kind, cancelled)?;
+        }
         session.apply(
             session.stamp(),
             &[
