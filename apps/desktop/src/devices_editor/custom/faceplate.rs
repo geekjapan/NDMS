@@ -13,6 +13,8 @@ use crate::custom_devices::{Device, Review};
 use crate::{theme, workspace_ui::project_focus};
 
 mod inspector;
+mod layout;
+mod palette;
 pub(super) mod parameter;
 
 #[derive(Default)]
@@ -20,13 +22,15 @@ pub(super) struct Editor {
     snapshot: Option<Result<Snapshot, String>>,
     editing: bool,
     selected: Option<usize>,
+    query: String,
 }
 
 struct Snapshot {
     review: Arc<Review>,
     device: Device,
     card: Value,
-    controls: Option<Vec<Control>>,
+    controls: Vec<Control>,
+    placed: bool,
 }
 
 const TYPES: [(ControlKind, &str); 10] = [
@@ -46,14 +50,20 @@ impl Snapshot {
     fn read(session: &ProjectSession, device: Device) -> Result<Self, String> {
         let review = Review::read(session, device)?;
         let program = review.validation.as_ref().map_err(Clone::clone)?;
-        let card = faceplate::read(&review.source).map_err(|err| err.to_string())?;
-        let controls =
-            faceplate::controls(&card, &program.parameters).map_err(|err| err.to_string())?;
+        let mut card = faceplate::read(&review.source).map_err(|err| err.to_string())?;
+        let placed = card.get("controls").is_some();
+        if !placed {
+            card["controls"] = Value::Array(layout::arrange(&card, &program.parameters));
+        }
+        let controls = faceplate::controls(&card, &program.parameters)
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
         Ok(Self {
             review,
             device,
             card,
             controls,
+            placed,
         })
     }
 
@@ -97,48 +107,48 @@ impl Editor {
             self.editing = !self.editing;
         }
         if self.editing || was_editing {
-            let original = snapshot.controls.as_ref();
-            let mut card = snapshot.card.clone();
-            if original.is_none() {
-                card["controls"] =
-                    Value::Array(initial_layout(&card, &snapshot.program().parameters));
-            }
-            let arranged;
-            let controls = if let Some(controls) = original {
-                controls
-            } else {
-                arranged = faceplate::controls(&card, &snapshot.program().parameters)
-                    .expect("initial faceplate geometry is valid")
-                    .unwrap_or_default();
-                &arranged
-            };
+            let controls = &snapshot.controls;
             self.selected.take_if(|i| *i >= controls.len());
             let inspected = self.selected;
-            let change = design(ui, controls, session.stamp().revision, &mut self.selected);
-            let values = card["controls"]
-                .as_array_mut()
+            let (change, canvas, visible) =
+                design(ui, controls, session.stamp().revision, &mut self.selected);
+            let values = snapshot.card["controls"]
+                .as_array()
                 .expect("loaded card controls");
+            let parameters = &snapshot.program().parameters;
+            let add = palette::show(ui, &mut self.query, controls, parameters, canvas, visible);
+            let arrange = self.selected.is_none()
+                && !parameters.is_empty()
+                && ui.button("Arrange parameters")
+                    .on_hover_text("Replace the layout with parameter columns. Undo restores the original layout.")
+                    .clicked();
             let inspection = inspected.and_then(|i| {
                 ui.push_id((device.id, session.stamp().revision, i), |ui| {
-                    inspector::show(
-                        ui,
-                        i,
-                        &controls[i],
-                        &values[i],
-                        &snapshot.program().parameters,
-                    )
+                    inspector::show(ui, i, &controls[i], &values[i], parameters)
                 })
                 .inner
             });
             if !self.editing {
                 self.selected = None;
             }
-            let changed = if let Some(change) = change.or(inspection) {
-                change.apply(controls, values)
-            } else {
-                add(ui, controls, &snapshot.program().parameters, values)
-            };
-            if changed {
+            let change = change
+                .or(inspection)
+                .or_else(|| add.map(Change::Add))
+                .or_else(|| {
+                    arrange.then(|| Change::Arrange(layout::arrange(&Value::Null, parameters)))
+                });
+            if let Some(change) = change {
+                let mut card = snapshot.card.clone();
+                let values = card["controls"]
+                    .as_array_mut()
+                    .expect("loaded card controls");
+                if matches!(change, Change::Add(_)) {
+                    self.selected = Some(values.len());
+                }
+                let first_layout = !snapshot.placed && matches!(change, Change::Arrange(_));
+                if !change.apply(controls, values) && !first_layout {
+                    return true;
+                }
                 let result =
                     faceplate::write(&snapshot.review.source, snapshot.program().kind, card);
                 match result {
@@ -152,8 +162,8 @@ impl Editor {
                 }
             }
             true
-        } else if let Some(controls) = &snapshot.controls {
-            live(ui, controls, snapshot, telemetry, commands);
+        } else if snapshot.placed {
+            live(ui, &snapshot.controls, snapshot, telemetry, commands);
             true
         } else {
             false
@@ -161,57 +171,9 @@ impl Editor {
     }
 }
 
-fn initial_layout(card: &Value, parameters: &[Parameter]) -> Vec<Value> {
-    let mut placed = Vec::new();
-    let mut x = 0.0;
-    let mut y = 0.0;
-    let mut row: f32 = 0.0;
-    let mut place = |mut value: Value| {
-        let control: Control = serde_json::from_value(value.clone()).expect("generated control");
-        let [width, height] = control.extent();
-        if x + width > WIDTH {
-            x = 0.0;
-            y += ((row + GRID) / GRID).ceil() * GRID;
-            row = 0.0;
-        }
-        if y + height <= HEIGHT {
-            value["x"] = x.into();
-            value["y"] = y.into();
-            placed.push(value);
-            x += ((width + GRID) / GRID).ceil() * GRID;
-            row = row.max(height);
-        }
-    };
-    let mut visited = std::collections::HashSet::new();
-    if let Some(sections) = card["sections"].as_array() {
-        for section in sections {
-            if let Some(title) = section["title"].as_str() {
-                place(json!({"type": "label", "text": title}));
-            }
-            for name in section["params"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if let Some(parameter) = parameters.iter().find(|p| p.name == name)
-                    && visited.insert(name)
-                {
-                    place(json!({"type": Control::for_parameter(parameter), "param": name}));
-                }
-            }
-        }
-    }
-    for parameter in parameters
-        .iter()
-        .filter(|p| !visited.contains(p.name.as_str()))
-    {
-        place(json!({"type": Control::for_parameter(parameter), "param": parameter.name}));
-    }
-    placed
-}
-
 enum Change {
+    Add(Value),
+    Arrange(Vec<Value>),
     Update(usize, Control),
     Property(usize, &'static str, Value),
     Remove(usize),
@@ -220,6 +182,13 @@ enum Change {
 impl Change {
     fn apply(self, controls: &[Control], values: &mut Vec<Value>) -> bool {
         match self {
+            Self::Add(value) => values.push(value),
+            Self::Arrange(layout) => {
+                if values == &layout {
+                    return false;
+                }
+                *values = layout;
+            }
             Self::Property(i, key, value) => {
                 if values[i][key] == value {
                     return false;
@@ -410,8 +379,8 @@ fn design(
     controls: &[Control],
     revision: u64,
     selected: &mut Option<usize>,
-) -> Option<Change> {
-    let change = board(ui, |ui, canvas| {
+) -> (Option<Change>, Rect, Rect) {
+    let (change, canvas, visible) = board(ui, |ui, canvas| {
         let painter = ui.painter();
         let stroke = Stroke::new(1.0, ui.visuals().faint_bg_color);
         for x in (0..WIDTH as usize).step_by(GRID as usize) {
@@ -506,12 +475,13 @@ fn design(
                 accent.color,
             );
         }
-        match preview {
+        let change = match preview {
             Some((i, next)) => commit.then_some(Change::Update(i, next)),
             None => keyboard(ui, &board, selected, controls),
-        }
+        };
+        (change, canvas, canvas.intersect(ui.clip_rect()))
     });
-    change.or_else(|| {
+    let change = change.or_else(|| {
         let i = (*selected)?;
         let control = controls.get(i)?;
         ui.horizontal_wrapped(|ui| {
@@ -540,6 +510,21 @@ fn design(
             }
         })
         .inner
+    });
+    (change, canvas, visible)
+}
+
+fn release_position(ctx: &egui::Context) -> Option<egui::Pos2> {
+    ctx.input(|input| {
+        input.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                pressed: false,
+                button: egui::PointerButton::Primary,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
     })
 }
 
@@ -556,90 +541,13 @@ fn drag_displacement(response: &egui::Response) -> Option<egui::Vec2> {
             data.remove::<egui::Pos2>(key);
             origin
         })?;
-        let release = response.ctx.input(|input| {
-            input.events.iter().rev().find_map(|event| match event {
-                egui::Event::PointerButton {
-                    pos,
-                    pressed: false,
-                    button: egui::PointerButton::Primary,
-                    ..
-                } => Some(*pos),
-                _ => None,
-            })
-        })?;
+        let release = release_position(&response.ctx)?;
         Some(release - origin)
     } else if response.dragged_by(egui::PointerButton::Primary) {
         response.total_drag_delta()
     } else {
         None
     }
-}
-
-fn add(
-    ui: &mut Ui,
-    controls: &[Control],
-    parameters: &[Parameter],
-    values: &mut Vec<Value>,
-) -> bool {
-    let mut new = None;
-    let menu = ui.menu_button("Add control", |ui| {
-        for (kind, label) in TYPES {
-            if kind.uses_parameter() {
-                if parameters.is_empty() {
-                    continue;
-                }
-                let submenu = ui.menu_button(label, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .show(ui, |ui| {
-                            for parameter in parameters {
-                                let response = ui.button(&parameter.name);
-                                if project_focus(ui, response).clicked() {
-                                    new = Some(json!({"type": kind, "param": parameter.name}));
-                                    ui.close();
-                                }
-                            }
-                        });
-                });
-                project_focus(ui, submenu.response);
-            } else {
-                let response = ui.button(label);
-                if project_focus(ui, response).clicked() {
-                    new = Some(json!({"type": kind}));
-                    ui.close();
-                }
-            }
-        }
-    });
-    project_focus(ui, menu.response);
-    let Some(mut value) = new else {
-        return false;
-    };
-    let control: Control = serde_json::from_value(value.clone()).expect("generated control");
-    let [w, h] = control.extent();
-    let position = (0..=HEIGHT as usize).step_by(GRID as usize).find_map(|y| {
-        (0..=WIDTH as usize).step_by(GRID as usize).find_map(|x| {
-            let [x, y] = [x as f32, y as f32];
-            (x + w <= WIDTH
-                && y + h <= HEIGHT
-                && !controls.iter().any(|c| {
-                    let [cw, ch] = c.extent();
-                    x < c.x + cw && c.x < x + w && y < c.y + ch && c.y < y + h
-                }))
-            .then_some((x, y))
-        })
-    });
-    let Some((x, y)) = position else {
-        ui.colored_label(
-            theme::WARNING,
-            "Make room on the card before adding this control.",
-        );
-        return false;
-    };
-    value["x"] = x.into();
-    value["y"] = y.into();
-    values.push(value);
-    true
 }
 
 fn live(

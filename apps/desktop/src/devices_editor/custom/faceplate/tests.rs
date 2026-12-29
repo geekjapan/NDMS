@@ -466,3 +466,51 @@ fn custom_faceplate_short_value_bar_accepts_percentage_entry_and_undo() {
     card.session.undo(card.session.stamp()).unwrap();
     assert_eq!(value(&card), 0.25);
 }
+
+#[test]
+fn custom_faceplate_palette_places_controls_over_sections_and_filters_parameters() {
+    let mut card = Card::new(json!([
+        {"type":"section","title":"Background","x":0,"y":0,"w":688,"h":224}
+    ]));
+    card.click("Edit card");
+    let before = source(&card.session);
+    let canvas = card.bounds("Background");
+    card.click("Add control");
+    card.click("Label");
+    let mut with_label = before.clone();
+    with_label["card"]["controls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"label","x":16.0,"y":24.0,"w":120,"h":16,"text":"Label"}));
+    card.check_history(&before, &with_label);
+    card.click("Find controls or parameters");
+    card.frame(vec![Event::Text("MiX".into())]);
+    let output = card.frame(vec![]);
+    assert!(crate::devices_editor::tests::find_text_position(&output.shapes, "Segments").is_none());
+    let at = text_position(&output.shapes, "mix");
+    card.drag(at, canvas.min + vec2(85.0, 90.0) - at);
+    let after = source(&card.session);
+    let control = &after["card"]["controls"][2];
+    assert_eq!(control["type"], "knob");
+    assert_eq!(control["param"], "mix");
+    assert_eq!(control["x"], 88.0);
+    assert_eq!(control["y"], 88.0);
+    card.check_history(&with_label, &after);
+}
+
+#[test]
+fn custom_faceplate_auto_arrange_replaces_the_layout_as_one_undoable_edit() {
+    let mut card = Card::new(json!([{"type":"meter","tap":2,"future":true}]));
+    let before = source(&card.session);
+    card.click("Edit card");
+    card.click("Arrange parameters");
+    let arranged = source(&card.session);
+    let controls = arranged["card"]["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 5);
+    assert_eq!(controls[0]["type"], "section");
+    assert_eq!(controls[1]["type"], "switch");
+    assert_eq!(controls[2]["size"], 34);
+    assert_eq!(controls[4]["type"], "segments");
+    assert_eq!(arranged["card"]["customKey"], 3);
+    card.check_history(&before, &arranged);
+}

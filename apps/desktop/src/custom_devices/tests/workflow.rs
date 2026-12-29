@@ -1151,7 +1151,7 @@ fn custom_faceplate_edit_requires_fresh_approval_and_preserves_the_script() {
     let review = read(&editor);
     let patch: serde_json::Value = serde_json::from_str(&review.source).unwrap();
     assert_eq!(patch["blocks"][0]["source"], script);
-    assert_eq!(patch["card"]["controls"][0]["size"], 44);
+    assert_eq!(patch["card"]["controls"][1]["size"], 44);
     assert_eq!(
         review.normalized(&review.validation.as_ref().unwrap().parameters[0]),
         0.25
