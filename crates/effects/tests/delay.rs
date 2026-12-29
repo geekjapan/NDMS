@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "delay/chamber_latency.rs"]
+mod chamber_latency;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
