@@ -19,11 +19,17 @@ pub(super) struct Plan {
     pub virtual_tracks: Vec<(usize, u16)>,
 }
 
+enum VirtualTime {
+    Live(u64),
+    Held { pressed_while_playing: Option<u64> },
+}
+
 pub(super) struct Source {
     sink: RecordingMidiInput,
     hardware: Vec<(Subscription, Routes)>,
     virtual_routes: BTreeMap<usize, Routes>,
-    virtual_events: VecDeque<(u64, MidiEvent)>,
+    virtual_events: VecDeque<(VirtualTime, MidiEvent)>,
+    keyboard_seeded: bool,
     gamepad: Routes,
     gamepad_events: VecDeque<(u64, MidiEventKind)>,
     gamepad_through: Option<u64>,
@@ -261,6 +267,7 @@ impl Source {
                 })
                 .collect(),
             virtual_events: VecDeque::new(),
+            keyboard_seeded: false,
             gamepad: Routes::new(plan.gamepad_tracks, quantized_start, None),
             gamepad_events: VecDeque::new(),
             gamepad_through: None,
@@ -279,10 +286,52 @@ impl Source {
         if event.channel >= 16 || routes.tracks[0].1 & (1 << event.channel) == 0 {
             return Ok(());
         }
-        if self.virtual_events.len() >= ndms_engine::LIVE_MIDI_CAPACITY {
+        Self::queue(
+            &mut self.virtual_events,
+            VirtualTime::Live(host_time),
+            event,
+        )
+    }
+
+    pub(super) fn seed_keyboard(
+        &mut self,
+        held: impl Iterator<Item = (Option<u64>, MidiEventKind)> + Clone,
+    ) -> Result<(), String> {
+        if self.keyboard_seeded {
+            return Ok(());
+        }
+        self.keyboard_seeded = true;
+        for (pressed_while_playing, kind) in held {
+            for (&track, routes) in &self.virtual_routes {
+                if routes.tracks[0].1 & 1 != 0 {
+                    Self::queue(
+                        &mut self.virtual_events,
+                        VirtualTime::Held {
+                            pressed_while_playing,
+                        },
+                        MidiEvent {
+                            track,
+                            channel: 0,
+                            role: 0,
+                            frame_offset: 0,
+                            kind,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn queue(
+        events: &mut VecDeque<(VirtualTime, MidiEvent)>,
+        time: VirtualTime,
+        event: MidiEvent,
+    ) -> Result<(), String> {
+        if events.len() >= ndms_engine::LIVE_MIDI_CAPACITY {
             return Err("Virtual MIDI input overflowed. Recorded notes may be incomplete.".into());
         }
-        self.virtual_events.push_back((host_time, event));
+        events.push_back((time, event));
         Ok(())
     }
 
@@ -410,7 +459,23 @@ impl Source {
         let now = status
             .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
             .map_err(|error| error.to_string())?;
-        while let Some((host_time, event)) = self.virtual_events.pop_front() {
+        while let Some((time, event)) = self.virtual_events.pop_front() {
+            let host_time = match time {
+                VirtualTime::Live(at) => at,
+                VirtualTime::Held {
+                    pressed_while_playing,
+                } => {
+                    if rolling && let Some(at) = pressed_while_playing {
+                        let before = ndms_io::midi_host_delta_frames(at, clock.host_time, rate)
+                            .map_err(|error| error.to_string())?;
+                        if before > 0 {
+                            self.sink.push_pickup(generation, before as u64, &[event]);
+                            continue;
+                        }
+                    }
+                    clock.host_time
+                }
+            };
             if let Some(routes) = self.virtual_routes.get_mut(&event.track) {
                 capture.event(&mut self.sink, routes, host_time, event.channel, event.kind)?;
             }

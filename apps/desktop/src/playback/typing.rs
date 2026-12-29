@@ -80,6 +80,7 @@ pub(super) struct Typing {
     keys: Option<[Option<Key>; PIANO_KEYS]>,
     holds: [[Option<u8>; PIANO_KEYS]; 3],
     key_events: Vec<MidiEventKind>,
+    presses: std::collections::BTreeMap<u8, (Option<u64>, MidiEventKind)>,
     detached_viewport: Option<ViewportId>,
     octave: i8,
     velocity: u8,
@@ -96,6 +97,7 @@ impl Default for Typing {
             keys: None,
             holds: [[None; PIANO_KEYS]; 3],
             key_events: Vec::new(),
+            presses: Default::default(),
             detached_viewport: None,
             octave: 0,
             velocity: 100,
@@ -512,6 +514,13 @@ impl Desktop {
                 }
             }
         }
+        if self.recording.accepts_live_input() {
+            self.recording.seed_keyboard(
+                typing.presses.iter().filter_map(|(&pitch, &press)| {
+                    typing.keyboard_pitch_held(pitch).then_some(press)
+                }),
+            );
+        }
         if !typing.key_events.is_empty()
             && self.recording.accepts_live_input()
             && let Some(workspace) = &self.workspace
@@ -531,7 +540,19 @@ impl Desktop {
                 }
             }
         }
-        typing.key_events.clear();
+        for kind in typing.key_events.drain(..) {
+            match kind {
+                MidiEventKind::NoteOn { pitch, .. } => {
+                    typing
+                        .presses
+                        .insert(pitch, (self.playback.playing.then_some(now), kind));
+                }
+                MidiEventKind::NoteOff { pitch, .. } => {
+                    typing.presses.remove(&pitch);
+                }
+                _ => {}
+            }
+        }
         typing.gamepad_events(
             &mut output,
             receiving,

@@ -399,6 +399,22 @@ pub(super) struct CaptureReport {
     pub(super) rolling_cancelled: bool,
 }
 
+impl super::RecordingState {
+    pub(crate) fn seed_keyboard(
+        &mut self,
+        _held: impl Iterator<Item = (Option<u64>, ndms_midi::MidiEventKind)> + Clone,
+    ) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        for capture in self.captures_mut() {
+            if let Some(midi) = &mut capture.midi
+                && let Err(error) = midi.seed_keyboard(_held.clone())
+            {
+                capture.report.problem.get_or_insert(error);
+            }
+        }
+    }
+}
+
 pub(super) struct Capture {
     origin: Origin,
     recorder: Recorder,
