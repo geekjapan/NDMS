@@ -530,6 +530,17 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
     } else {
         &[]
     };
+    let focus = core.focus.as_ref().filter(|(at, _)| *at == stamp);
+    let focus_packet = focus.map_or_else(
+        || {
+            extras
+                .iter()
+                .find(|extra| extra["t"] == "foc")
+                .cloned()
+                .unwrap_or_else(|| json!({"t":"foc","on":false}))
+        },
+        |(_, focus)| focus.packet(session, &core.controls, &tracks),
+    );
     let mut presentation_session = extras.iter().find(|extra| extra["t"] == "ses").cloned();
     if let Some(rows) = presentation_session
         .as_mut()
@@ -594,6 +605,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             "access":if device.access == Access::Control { "control" } else { "play" }});
         let mut packets = vec![
             project,
+            focus_packet.clone(),
             tp.clone(),
             mix.clone(),
             who.clone(),
@@ -606,6 +618,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             extras
                 .iter()
                 .filter(|extra| match extra["t"].as_str() {
+                    Some("foc") => false,
                     Some("mac" | "xy") => core.controls.stamp.is_none(),
                     Some("led") => {
                         core.controls.stamp.is_none()
@@ -706,6 +719,7 @@ mod tests {
                     gestures: Default::default(),
                     macro_gesture: None,
                     control_cursor: Default::default(),
+                    followed_focus: None,
                     control_gesture: None,
                     articulations: Default::default(),
                     direct,

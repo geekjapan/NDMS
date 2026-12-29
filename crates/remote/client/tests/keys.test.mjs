@@ -323,6 +323,36 @@ test('MPE keeps the struck pitch, coalesces expression, and discards canceled or
   assert.equal(h.note(48).classList.contains('held'), false);
 });
 
+test('Changing pad bank or layout releases each note once and cancels rolls and queued bends', () => {
+  const h = harness();
+  h.tab('Pads');
+  h.click('Full velocity');
+  h.click('Repeat');
+  const pad = h.note(48);
+  h.pointer('pointerdown', 1, pad);
+  h.pointer('pointerdown', 2, pad);
+  h.pointer('pointerdown', 3, h.note(37));
+  h.pointer('pointermove', 1, pad, { clientX: 50 });
+  const hit = p => ({ ...on(p), v: 1 });
+  assert.deepEqual(h.messages(), [hit(48), off(48), hit(48), hit(37)]);
+  h.click('C2');
+  assert.deepEqual(h.messages(), []);
+  h.click('C3');
+  h.pointer('pointerup', 1, pad);
+  h.pointer('pointercancel', 2, pad);
+  h.frame();
+  h.advance(500);
+  assert.deepEqual(h.messages(), [off(48), off(37)]);
+  assert.equal(h.note(37), undefined);
+  assert.equal(h.note(48).classList.contains('held'), false);
+  h.pointer('pointerdown', 4, h.note(48));
+  h.window.innerWidth = 812;
+  h.window.emit('resize');
+  h.advance(1000);
+  assert.deepEqual(h.messages(), [hit(48), off(48)]);
+  assert.ok(h.note(79));
+});
+
 test('Pads repeat on the new grid after a slide, keep one roll per note, and release on final cancellation', () => {
   const h = harness();
   h.tab('Pads');
@@ -334,7 +364,7 @@ test('Pads repeat on the new grid after a slide, keep one roll per note, and rel
   assert.deepEqual(h.messages(), [strike]);
   h.advance(100);
   h.pointer('pointerdown', 2, pad);
-  assert.deepEqual(h.messages(), []);
+  assert.deepEqual(h.messages(), [off(36), strike]);
   h.advance(125);
   assert.deepEqual(h.messages(), [off(36), strike]);
   h.advance(140);

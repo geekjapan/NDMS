@@ -20,6 +20,7 @@ const assets = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
   ['/sw.js', ['sw.js', 'text/javascript']],
+  ['/keepawake.mp4', ['keepawake.mp4', 'video/mp4']],
   ['/icon-192.png', ['icon-192.png', 'image/png']],
   ['/icon-512.png', ['icon-512.png', 'image/png']],
 ]);
@@ -38,7 +39,7 @@ test('remote gestures follow one connection and one project generation', { timeo
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
   const tracks = [
     { id: 5, name: 'Test Synth', kind: 'inst', color: '#416600', mpe: true },
-    { id: 8, name: 'Test Drums', kind: 'drum', color: '#952e1c' },
+    { id: 8, name: 'Test Drums', kind: 'drum', color: '#952e1c', pads: [[48, 'Synthetic drum']] },
     { id: 12, name: 'Test Group', kind: 'group' },
   ];
   const scenes = { n: 1, tr: [
@@ -111,7 +112,7 @@ test('remote gestures follow one connection and one project generation', { timeo
         peer = ws;
         publish(ws, 'welcome', { host: 'Synthetic Host', conn: 1, via: 'wifi', token });
         if (message.t === 'hello') {
-          resumed = { track: message.track, follow: message.follow, screen: message.screen };
+          resumed = { track: message.track, follow: message.follow, screen: message.screen, fc: message.fc };
           return;
         }
         project(ws);
@@ -177,10 +178,78 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('123.0 BPM').waitFor();
     assert.equal(new URL(page.url()).hash, '');
 
+    const focus = page.locator('#controller-focus');
+    const knobs = { on: true, ctl: 'Synthetic', mode: 'device', id: 8, tn: 'Drums', dev: 'Filter', pg: 1, pn: 3 };
+    publish(peer, 'foc', knobs);
+    await focus.getByText('Knobs: Drums · Filter · 2 / 3').waitFor();
+    assert.equal(await focus.getAttribute('title'), 'Synthetic: Drums · Filter · 2 / 3');
+    assert.equal(await page.locator('#tracks').inputValue(), '5');
+    publish(peer, 'foc', { ...knobs, dev: null });
+    await focus.getByText('Knobs: Drums · no device').waitFor();
+    publish(peer, 'foc', { on: true, mode: 'send', send: 1, bank: [9, 16] });
+    await focus.getByText('Knobs: Send B · tracks 9–16').waitFor();
+    publish(peer, 'foc', { on: false });
+    await focus.waitFor({ state: 'hidden' });
+
     const note = page.locator('[data-pitch]').first();
     const pointer = (target, type, pointerId) => target.dispatchEvent(type, {
       pointerId, pointerType: 'touch', button: 0, buttons: type === 'pointerdown' ? 1 : 0, bubbles: true,
     });
+    const header = page.locator('h1');
+    const video = page.locator('#keep-awake');
+    const hidePage = () => page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+    });
+    await page.evaluate(() => {
+      window.locks = [];
+      Object.defineProperty(navigator, 'wakeLock', {
+        configurable: true,
+        value: {
+          async request(type) {
+            const lock = new EventTarget();
+            lock.type = type;
+            lock.release = async () => {
+              lock.released = true;
+              lock.dispatchEvent(new Event('release'));
+            };
+            window.locks.push(lock);
+            return lock;
+          },
+        },
+      });
+    });
+    await header.tap();
+    await header.tap();
+    assert.deepEqual(await page.evaluate(() => window.locks.map(lock => lock.type)), ['screen']);
+    assert.equal(await video.evaluate(v => v.paused), true);
+    await page.evaluate(() => window.locks[0].release());
+    await header.tap();
+    await hidePage();
+    assert.equal(await page.evaluate(() => window.locks[1].released), true);
+    await page.evaluate(() => {
+      const grant = navigator.wakeLock.request;
+      navigator.wakeLock.request = type => new Promise(resolve => {
+        window.lateLock = () => resolve(grant(type));
+      });
+    });
+    await header.tap();
+    await hidePage();
+    await page.evaluate(() => window.lateLock());
+    await page.waitForFunction(() => window.locks[2]?.released);
+    assert.equal(await video.evaluate(v => v.paused), true);
+    await page.evaluate(() => {
+      navigator.wakeLock.request = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
+    });
+    await header.tap();
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    assert.ok(await video.evaluate(v => !v.paused && v.muted && v.loop && v.playsInline));
+    await hidePage();
+    assert.equal(await video.evaluate(v => v.paused), true);
+    await page.evaluate(() => Object.defineProperty(navigator, 'wakeLock', { value: undefined }));
+    await header.tap();
+    await page.waitForFunction(() => !document.querySelector('video').paused);
     await note.waitFor();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
@@ -198,11 +267,7 @@ test('remote gestures follow one connection and one project generation', { timeo
 
     await pointer(note, 'pointerdown', 3);
     await until(() => held.has(pitch), 'second note reaches the host');
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
-      document.dispatchEvent(new Event('visibilitychange'));
-      delete document.hidden;
-    });
+    await hidePage();
     await until(() => count('off') === 2, 'hidden page releases its notes');
     assert.equal(held.size, 0);
 
@@ -220,6 +285,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     const action = t => page.locator(`[data-transport="${t}"]`);
     const sections = page.locator('#sections button');
     await sections.first().waitFor();
+    assert.deepEqual(await sections.locator('small').allTextContents(), ['Bar 1', 'Bar 3', 'Bar 8']);
     assert.equal(await action('undo').isDisabled(), true);
     publish(peer, 'tp', { bpm: 123, pos: 10.5, play: true, met: true, loop: false, can: true });
     await page.getByText('3.3.3', { exact: true }).waitFor();
@@ -248,8 +314,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     await pointer(sections.nth(1), 'pointerup', 91);
     publish(peer, 'tp', { pos:10.5, bpm:120, ls:8, le:28, loop:true });
     await page.locator('#sections [aria-pressed="true"]').waitFor();
+    assert.deepEqual(await sections.locator('small').allTextContents(), ['Bar 1', 'Looping', 'Bar 8']);
     await sections.nth(1).press('Shift+Enter');
     await until(() => seen.some(m => m.t === 'loop' && !m.on), 'existing range is toggled off');
+    publish(peer, 'tp', { pos:10.5, bpm:120, ls:8, le:28, loop:false });
+    await sections.nth(1).getByText('Bar 3').waitFor();
     await sections.last().press('Shift+Enter');
     await until(() => seen.filter(m => m.t === 'loopRange').length === 2, 'last range has four bars');
     assert.deepEqual(seen.filter(m => m.t === 'loopRange'), [
@@ -432,6 +501,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Keys', exact: true }).click();
     await page.getByRole('button', { name: 'Keyboard', exact: true }).click();
     const white = page.locator('.keys-white');
+    assert.equal(await white.first().evaluate(key => getComputedStyle(key).fontSize), '10px');
     const keyTouch = async (type, index) => {
       const touchPoints = [];
       if (index !== undefined) {
@@ -503,6 +573,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => seen.slice(beforeRotate).some(({ t, ph }) => t === 'mac' && ph === 1), 'macro gesture starts before rotation');
     await page.setViewportSize({ width: 812, height: 375 });
     const landscape = await knobBoxes();
+    assert.equal(await page.locator('.macro-row label').first().evaluate(el => getComputedStyle(el).fontSize), '9.5px');
     assert.equal(new Set(landscape.map(box => box.y)).size, 1);
     assert.ok(landscape.every((box, i) => box.width >= 44 && box.height >= 44 && (!i || box.x > landscape[i - 1].x)));
     assert.ok((await display.boundingBox()).width > portraitDisplayWidth);
@@ -708,7 +779,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => xyMessages().length === 14, 'held touch before socket disconnect');
     peer.close();
     await until(() => resumed, 'XY reconnects with a held touch');
-    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'XY' });
+    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'XY', fc: true });
     resumed = null;
     xy(peer, 5);
     project(peer, 'play');
@@ -965,9 +1036,53 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Pads', exact: true }).click();
     await until(() => ccMessages().length === 12, 'leaving CC releases the pedal');
     assert.deepEqual(ccMessages().slice(8), [cc(127), cc(127, 8), cc(127), cc(0)]);
-    const pad = page.locator('[data-pitch]').first();
+    const pad = page.locator('.note[data-pitch="36"]');
+    const banks = page.getByRole('group', { name: 'Bank', exact: true });
+    const grid = page.locator('.note');
+    const pitches = () => grid.evaluateAll(pads => pads.map(p => Number(p.dataset.pitch)));
+    const checkLayout = async (columns, rows) => {
+      const layout = await grid.evaluateAll(pads => {
+        window.scrollTo(0, 0);
+        const nav = document.querySelector('#tabs').getBoundingClientRect();
+        const surface = document.querySelector('#surface').getBoundingClientRect();
+        const boxes = pads.map(p => p.getBoundingClientRect());
+        return {
+          columns: new Set(boxes.map(box => box.x)).size,
+          rows: new Set(boxes.map(box => box.y)).size,
+          rail: nav.right <= surface.left,
+          visible: document.body.scrollWidth <= innerWidth && boxes.every(box =>
+            box.top >= 0 && box.bottom <= innerHeight + 1 && box.height >= 44),
+        };
+      });
+      assert.deepEqual(layout, { columns, rows, rail: columns === 8, visible: true });
+    };
+    await checkLayout(4, 4);
+    assert.deepEqual(await pitches(), [48,49,50,51,44,45,46,47,40,41,42,43,36,37,38,39]);
+    await grid.last().scrollIntoViewIfNeeded();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
+      { ...await point(pad), id: 1 }, { ...await point(grid.first()), id: 2 },
+    ] });
+    await until(() => held.has(36) && held.has(48), 'two pads sound together');
+    await banks.getByText('C3').click();
+    await until(() => !held.size, 'changing banks releases both fingers including the overlapping pitch');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.getByRole('button', { name: 'Full velocity' }).tap();
+    await page.setViewportSize({ width: 812, height: 375 });
+    await page.locator('.note[data-pitch="56"]:first-child').waitFor();
+    await checkLayout(8, 2);
+    assert.deepEqual(await pitches(), [56,57,58,59,60,61,62,63,48,49,50,51,52,53,54,55]);
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await page.locator('.note[data-pitch="79"]').waitFor();
+    await checkLayout(8, 4);
+    assert.equal(await page.locator('#tabs').evaluate(nav => getComputedStyle(nav).padding), '12px 8px');
+    assert.equal(await grid.count(), 32);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await banks.getByText('C2').tap();
+    await pad.waitFor();
+    const beforeTap = seen.length;
     await pad.tap();
-    await until(() => seen.some(message => message.t === 'off' && message.p === 36), 'touch tap releases the pad');
+    await until(() => seen.slice(beforeTap).some(message => message.t === 'off' && message.p === 36), 'touch tap releases the pad');
+    assert.equal(seen.slice(beforeTap).find(m => m.t === 'on').v, 1);
     await pointer(pad, 'pointerdown', 6);
     await until(() => held.has(36), 'held pad before project rotation');
     held.clear();
@@ -988,15 +1103,42 @@ test('remote gestures follow one connection and one project generation', { timeo
 
     await page.locator('#tracks').selectOption('8');
     await until(() => selected === 8 && !following, 'track selection is confirmed');
+    await banks.getByText('C3').tap();
+    const drum = page.locator('.note[data-pitch="48"][aria-label="Synthetic drum"]');
+    await drum.waitFor();
+    assert.equal(await grid.count(), 16);
+    await pointer(drum, 'pointerdown', 10);
+    await until(() => held.has(48), 'held bank C3 before disconnect');
+    peer.close();
+    await until(() => resumed, 'Pads reconnects after a held note');
+    assert.deepEqual(resumed, { track: 8, follow: false, screen: 'Pads', fc: true });
+    resumed = null;
+    assert.equal(held.size, 0);
+    const afterResume = seen.length;
+    project(peer, 'play');
+    await page.locator('#workspace[aria-busy="false"]').waitFor();
+    assert.equal(await banks.getByText('C3').getAttribute('aria-pressed'), 'true');
+    await pointer(drum, 'pointerup', 10);
+    await drum.tap();
+    await until(() => seen.slice(afterResume).some(m => m.t === 'off'), 'new tap after reconnect');
+    assert.deepEqual(seen.slice(afterResume).filter(m => m.t === 'on' || m.t === 'off')
+      .map(m => [m.t, m.p]), [['on', 48], ['off', 48]]);
     await page.getByRole('button', { name: 'Macros', exact: true }).click();
     await page.getByText('40%', { exact: true }).waitFor();
+    const followController = page.getByRole('button', { name: 'Follow the controller' });
+    assert.equal(await followController.getAttribute('aria-pressed'), 'true');
+    await followController.tap();
+    await until(() => seen.some(m => m.t === 'mfollow' && !m.on), 'disable hardware follow independently');
+    publish(peer, 'foc', knobs);
+    await focus.waitFor();
     peer.close();
     await page.getByText('Connection lost.', { exact: false }).waitFor();
+    assert.equal(await focus.isVisible(), false);
     assert.equal(await page.locator('#workspace').isVisible(), true);
     assert.equal(await page.locator('#workspace').getAttribute('aria-busy'), 'true');
     assert.equal(await page.locator('#tracks').isEnabled(), false);
     await until(() => resumed, 'closed connection re-authenticates');
-    assert.deepEqual(resumed, { track: 8, follow: false, screen: 'Macros' });
+    assert.deepEqual(resumed, { track: 8, follow: false, screen: 'Macros', fc: false });
     assert.equal(held.size, 0);
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.equal(await page.locator('#tracks').isEnabled(), false);
@@ -1010,7 +1152,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     resumed = null;
     peer.close();
     await until(() => resumed, 'later reconnect uses the replacement project selection');
-    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'Macros' });
+    assert.deepEqual(resumed, { track: 5, follow: false, screen: 'Macros', fc: false });
     resumed = null;
     let resumeScript;
     await page.route('**/client.js', route => { resumeScript = () => route.continue(); });
@@ -1022,9 +1164,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     await resumeScript();
     await page.unroute('**/client.js');
     await until(() => resumed, 'reload in the same tab re-authenticates');
+    assert.equal(resumed.fc, false);
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), [
-      'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-open-groups', 'ndms-remote-session-grid',
+      'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-macro-follow', 'ndms-remote-open-groups',
+      'ndms-remote-pads', 'ndms-remote-session-grid',
     ]);
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-open-groups'))), [12]);
     assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-session-grid')), 'nota');
@@ -1049,6 +1193,9 @@ test('remote gestures follow one connection and one project generation', { timeo
       mode: 'Chords', octave: 3, expressive: true, key: null,
     });
     project(peer);
+    await page.locator('[data-screen="Pads"]').tap();
+    assert.equal(await banks.getByText('C3').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.getByRole('button', { name: 'Full velocity' }).getAttribute('aria-pressed'), 'true');
     await ccTab.click();
     await sustain.waitFor();
     assert.equal(await sustain.inputValue(), '0');
@@ -1072,6 +1219,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('123.0 BPM').waitFor();
     assert.equal((await readTheme()).scheme, 'light');
     await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
+    assert.equal(await video.evaluate(v => v.paused), true);
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
     assert.equal((await readTheme()).background, '#141619');
     await page.evaluate(() => Object.defineProperty(window, 'sessionStorage', {

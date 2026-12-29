@@ -15,6 +15,7 @@
   <script type="module" src="/client.js"></script>
 </head>
 <body>
+  <video id="keep-awake" aria-hidden="true" playsinline muted loop preload="none" src="/keepawake.mp4"></video>
   <main>
     <header>
       <div>
@@ -49,6 +50,7 @@
       <button id="rejoin" type="button" hidden>Reconnect</button>
     </form>
     <section id="workspace" hidden aria-label="Remote controls">
+      <p id="controller-focus" hidden></p>
       <div class="track-bar">
         <label for="tracks">Track</label>
         <select id="tracks"></select>
@@ -78,11 +80,11 @@
       <nav id="tabs" aria-label="Control pages">
         <button type="button" data-screen="Pads">Pads</button>
         <button type="button" data-screen="Keys">Keys</button>
-        <button type="button" data-screen="Mixer">Mixer</button>
-        <button type="button" data-screen="Scenes">Scenes</button>
-        <button type="button" data-screen="Macros">Macros</button>
         <button type="button" data-screen="XY">XY</button>
         <button type="button" data-screen="CC">CC</button>
+        <button type="button" data-screen="Mixer">Mixer</button>
+        <button type="button" data-screen="Macros">Macros</button>
+        <button type="button" data-screen="Scenes">Scenes</button>
       </nav>
       <section id="surface" aria-label="Control page"></section>
       <footer>

@@ -18,6 +18,9 @@ const major = [0, 2, 4, 5, 7, 9, 11];
 const minor = [0, 2, 3, 5, 7, 8, 10];
 const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
 const keysPrefsStorage = 'ndms-remote-keys';
+const padPrefsStorage = 'ndms-remote-pads';
+const macroFollowStorage = 'ndms-remote-macro-follow';
+const padBanks = [36, 48, 60, 72];
 const sessionGridStorage = 'ndms-remote-session-grid';
 const openGroupsStorage = 'ndms-remote-open-groups';
 
@@ -35,6 +38,7 @@ const model = {
   openGroups: restoreOpenGroups(),
   clips: new Map(),
   macros: null,
+  macroFollow: restoreMacroFollow(),
   macroFrame: null,
   xy: null,
   art: null,
@@ -42,6 +46,7 @@ const model = {
   screen: 'Pads',
   screenPicked: false,
   keys: restoreKeysPrefs(),
+  pads: restorePadPrefs(),
   link: 'pair',
   host: '',
   via: '',
@@ -53,6 +58,7 @@ let retryTimer;
 let pingTimer;
 let handshakeTimer;
 let lastPong;
+let awake;
 let surfaceKey;
 let trackKey;
 let sectionKey;
@@ -117,9 +123,13 @@ function heldPitches() {
 
 function noteOn(key, pitches, velocity, target) {
   if (!live() || !midiTrack() || presses.has(key)) return;
+  if (model.screen === 'Pads' && model.pads.fullVel) velocity = 1;
   const held = heldPitches();
-  const sounding = pitches.filter(pitch => isPitch(pitch) &&
-    (held.includes(pitch) || send({ t: 'on', p: pitch, v: velocity })));
+  const sounding = pitches.filter(pitch => {
+    if (!isPitch(pitch)) return false;
+    if (!held.includes(pitch)) return send({ t: 'on', p: pitch, v: velocity });
+    return model.screen !== 'Pads' || retriggerPad(pitch, velocity);
+  });
   if (sounding.length) {
     presses.set(key, { pitches: sounding, target });
     if (model.screen === 'Pads' && padRepeat && key !== 'activation') {
@@ -180,6 +190,7 @@ function notice(message) {
 }
 
 function clearSnapshots() {
+  showControllerFocus(null);
   model.transport = null;
   model.mix = null;
   model.scene = null;
@@ -217,6 +228,7 @@ function forgetProject() {
 }
 
 function stopSocket() {
+  releaseScreen();
   clearTimeout(retryTimer);
   clearInterval(pingTimer);
   clearTimeout(handshakeTimer);
@@ -237,6 +249,7 @@ function retry() {
 }
 
 function sessionLost() {
+  showControllerFocus(null);
   clearPresses(false);
   finishGestures(false);
   finishCc(false);
@@ -279,7 +292,7 @@ function connect() {
     const identity = {
       v: 1, name: 'NDMS Remote', model: 'Browser',
       track: Number.isSafeInteger(previous?.you) && previous.you > 0 ? previous.you : 0,
-      screen: model.screen, follow: previous?.follow !== false, fc: true, pg: 1,
+      screen: model.screen, follow: previous?.follow !== false, fc: model.macroFollow, pg: 1,
     };
     raw(model.code ? { t: 'pair', code: model.code, ...identity } : {
       t: 'hello', token: model.token, ...identity,
@@ -419,6 +432,9 @@ function receive(message) {
     case 'tp':
       model.transport = message;
       break;
+    case 'foc':
+      showControllerFocus(message);
+      return;
     case 'lit':
       model.lit = new Set(Array.isArray(message.n) ? message.n : []);
       break;
@@ -481,6 +497,22 @@ function receive(message) {
   refresh();
 }
 
+function showControllerFocus(focus) {
+  const line = byId('controller-focus');
+  let text = '';
+  if (focus?.on && focus.mode === 'device') {
+    text = focus.id > 0 ? `${focus.tn} · ${focus.dev || 'no device'}` : 'No track';
+    if (focus.dev && focus.pn > 1) text += ` · ${focus.pg + 1} / ${focus.pn}`;
+  } else if (focus?.on && Array.isArray(focus.bank)) {
+    const mode = focus.mode === 'send' ? `Send ${String.fromCharCode(65 + (focus.send ?? 0))}` :
+      focus.mode === 'pan' ? 'Pan' : 'Volume';
+    text = `${mode} · tracks ${focus.bank[0]}–${focus.bank[1]}`;
+  }
+  line.hidden = !text;
+  line.textContent = text ? `Knobs: ${text}` : '';
+  line.title = text ? `${focus.ctl}: ${text}` : '';
+}
+
 function button(label, action) {
   const element = document.createElement('button');
   element.type = 'button';
@@ -540,6 +572,7 @@ function updateTransport(project) {
     list.replaceChildren(...sections.map(([name, start], index) => {
       const end = sections[index + 1]?.[1] ?? start + 16;
       const section = button(name || `Section ${index + 1}`);
+      section.append(node('small'));
       const loop = () => {
         if (section.getAttribute('aria-pressed') === 'true') return edit({ t:'loop', on:false });
         return edit({ t:'loopRange', v:start, v2:end, on:true });
@@ -561,7 +594,11 @@ function updateTransport(project) {
     const looping = tp?.loop && Math.abs(tp.ls - start) < .01 && Math.abs(tp.le - (next ?? start + 16)) < .01;
     element.disabled = !enabled;
     element.setAttribute('aria-current', String(beat >= start && (next === undefined || beat < next)));
-    element.setAttribute('aria-pressed', String(Boolean(looping)));
+    const pressed = String(Boolean(looping));
+    if (element.getAttribute('aria-pressed') !== pressed) {
+      element.setAttribute('aria-pressed', pressed);
+      element.querySelector('small').textContent = looping ? 'Looping' : `Bar ${Math.floor(start / 4) + 1}`;
+    }
   });
 }
 
@@ -600,8 +637,8 @@ function refresh() {
     view === 'Macros' ? [macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
     view === 'XY' ? [current?.id, xyShape(model.xy)] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
-    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), keysForm()] :
-    [current?.id, current?.pads];
+    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), deviceForm()] :
+    [current?.id, current?.kind, current?.pads, model.pads.bank, deviceForm()];
   const nextKey = JSON.stringify([view, shape, canControl()]);
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
@@ -635,6 +672,29 @@ function refresh() {
   updateLights();
 }
 
+function restorePadPrefs() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(padPrefsStorage)); } catch { /* Use defaults. */ }
+  return {
+    bank: Number.isInteger(saved?.bank) && padBanks[saved.bank] !== undefined ? saved.bank : 0,
+    fullVel: saved?.fullVel === true,
+  };
+}
+
+function changePadPrefs(change) {
+  Object.assign(model.pads, change);
+  try { localStorage.setItem(padPrefsStorage, JSON.stringify(model.pads)); } catch { /* Keep in memory. */ }
+  refresh();
+}
+
+function retriggerPad(pitch, velocity) {
+  if (!send({ t: 'off', p: pitch }) || !send({ t: 'on', p: pitch, v: velocity })) return false;
+  noteExpression.delete(pitch * 4);
+  const bend = padRolls.get(pitch)?.bend;
+  if (bend) send({ t: 'x', p: pitch, d: 0, v: Math.round(bend * 1000) / 1000 });
+  return true;
+}
+
 // Schedule from the last due hit. A throttled timer starts a new grid without catch-up.
 function armPadRoll(pitch, roll) {
   const bpm = model.transport?.bpm;
@@ -642,12 +702,10 @@ function armPadRoll(pitch, roll) {
   const due = roll.last + step;
   clearTimeout(roll.timer);
   roll.timer = setTimeout(() => {
-    if (!send({ t: 'off', p: pitch }) || !send({ t: 'on', p: pitch, v: roll.velocity })) {
+    if (!retriggerPad(pitch, roll.velocity)) {
       stopPadRoll(pitch);
       return;
     }
-    noteExpression.delete(pitch * 4);
-    if (roll.bend) send({ t: 'x', p: pitch, d: 0, v: Math.round(roll.bend * 1000) / 1000 });
     const now = performance.now();
     roll.last = now - due < step / 2 ? due : now;
     armPadRoll(pitch, roll);
@@ -701,6 +759,20 @@ function buildNotes(view, current) {
     return;
   }
   if (view === 'Pads') {
+    heading.classList.add('pads-bar');
+    const banks = node('div', undefined, 'pad-banks');
+    banks.setAttribute('role', 'group');
+    banks.setAttribute('aria-label', 'Bank');
+    padBanks.forEach((base, bank) => {
+      const pick = button(title(base), () => changePadPrefs({ bank }));
+      pick.setAttribute('aria-pressed', String(bank === model.pads.bank));
+      banks.append(pick);
+    });
+    const full = button('Full velocity', () => {
+      changePadPrefs({ fullVel: !model.pads.fullVel });
+      full.setAttribute('aria-pressed', String(model.pads.fullVel));
+    });
+    full.setAttribute('aria-pressed', String(model.pads.fullVel));
     const rate = button(padRates[padRate][0], () => {
       padRate = (padRate + 1) % padRates.length;
       rate.textContent = padRates[padRate][0];
@@ -718,17 +790,24 @@ function buildNotes(view, current) {
       }
     });
     repeat.setAttribute('aria-pressed', String(padRepeat));
-    heading.append(repeat, rate);
+    heading.append(banks, full, repeat, rate);
   }
   const noteGrid = node('div', undefined, 'grid');
-  const data = current.pads?.length ? current.pads :
-    Array.from({ length: 16 }, (_, i) => [36 + i, String(i + 1)]);
-  for (const [pitch, label] of data) {
-    if (!isPitch(pitch)) continue;
-    const pad = noteButton(label, 'note', [pitch], 0.8);
+  const form = deviceForm();
+  const cols = form === 'portrait' ? 4 : 8;
+  const count = form === 'tablet' ? 32 : 16;
+  noteGrid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  const names = new Map(current.pads ?? []);
+  for (let i = 0; i < count; i++) {
+    const row = Math.floor(i / cols);
+    const pitch = padBanks[model.pads.bank] + count - (row + 1) * cols + i % cols;
+    const label = names.get(pitch) || title(pitch);
+    const pad = noteButton('', 'note', [pitch], .8);
+    pad.setAttribute('aria-label', label);
     const rollReadout = node('span', undefined, 'pad-roll');
     rollReadout.setAttribute('aria-hidden', 'true');
-    pad.append(rollReadout);
+    pad.append(node('small', String(pitch - 35)), rollReadout, node('span', label, 'pad-name'));
+    if (label !== title(pitch)) pad.append(node('small', title(pitch)));
     pad.addEventListener('pointerdown', event => {
       if (event.button !== 0 || !pad.isConnected) return;
       event.preventDefault();
@@ -819,7 +898,7 @@ function changeKeysPrefs(change) {
   refresh();
 }
 
-function keysForm() {
+function deviceForm() {
   if (Math.min(window.innerWidth, window.innerHeight) >= 600) return 'tablet';
   return window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
 }
@@ -832,7 +911,7 @@ function buildKeys() {
   const { mode, octave, expressive, key: override } = model.keys;
   const project = projectKey();
   const key = override ?? project ?? { root: 0, minor: false };
-  const form = keysForm();
+  const form = deviceForm();
   const canExpress = track()?.mpe === true && mode !== 'Chords';
   const base = 12 * (octave + 1);
   const heading = node('div', undefined, 'section-bar keys-bar');
@@ -2166,9 +2245,22 @@ macroFullscreen.addEventListener('close', () => {
   }
 });
 
+function restoreMacroFollow() {
+  try { return localStorage.getItem(macroFollowStorage) !== 'false'; } catch { return true; }
+}
+
 function buildMacros() {
-  const heading = node('div', undefined, 'section-bar');
-  heading.append(node('h2', 'Macros'));
+  const heading = node('div', undefined, 'section-bar macro-bar');
+  const follow = button('Follow', () => {
+    const on = !model.macroFollow;
+    if (!send({ t: 'mfollow', on })) return;
+    model.macroFollow = on;
+    follow.setAttribute('aria-pressed', String(on));
+    try { localStorage.setItem(macroFollowStorage, String(on)); } catch { /* Keep in memory. */ }
+  });
+  follow.setAttribute('aria-label', 'Follow the controller');
+  follow.setAttribute('aria-pressed', String(model.macroFollow));
+  heading.append(node('h2', 'Macros'), follow);
   surface.append(heading);
   const macro = macros();
   if (!macro || !macro.k.length) {
@@ -2230,7 +2322,7 @@ function buildMacros() {
 }
 
 function updateSurface(themeChanged = false) {
-  if (model.screen === 'XY' || model.screen === 'Macros') {
+  if (['XY', 'Macros', 'Pads'].includes(model.screen)) {
     const color = track()?.color;
     if (validColor(color)) {
       surface.style.setProperty('--track-value', color);
@@ -2382,7 +2474,7 @@ xyLandscape.addEventListener('change', () => {
   finishCc(true);
 });
 window.addEventListener('resize', () => {
-  if (model.screen === 'Keys') refresh();
+  if (model.screen === 'Keys' || model.screen === 'Pads') refresh();
 });
 window.addEventListener('keyup', event => noteOff(`k${event.code}`));
 window.addEventListener('blur', () => {
@@ -2390,13 +2482,48 @@ window.addEventListener('blur', () => {
   finishGestures(true, true);
   finishCc(true);
 });
+// Plain HTTP on a LAN cannot request a screen lock. Start silent playback inside the touch.
+async function keepAwake() {
+  if (!live() || document.hidden || (awake && !awake.video?.paused)) return;
+  const request = {};
+  awake = request;
+  if (window.isSecureContext && navigator.wakeLock) {
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (awake !== request) return lock.release().catch(() => {});
+      request.lock = lock;
+      lock.addEventListener('release', () => {
+        if (awake === request) awake = undefined;
+      }, { once: true });
+      return;
+    } catch {
+      if (awake !== request) return;
+    }
+  }
+  request.video = byId('keep-awake');
+  request.video.muted = true;
+  try { await request.video.play(); } catch {
+    if (awake === request) awake = undefined;
+  }
+}
+
+function releaseScreen() {
+  const current = awake;
+  awake = undefined;
+  current?.lock?.release().catch(() => {});
+  current?.video?.pause();
+}
+
+window.addEventListener('pointerdown', keepAwake, true);
 window.addEventListener('pagehide', () => {
+  releaseScreen();
   clearPresses(true);
   finishGestures(true);
   finishCc(true);
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    releaseScreen();
     clearPresses(true);
     finishGestures(true);
     finishCc(true);

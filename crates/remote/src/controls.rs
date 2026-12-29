@@ -25,7 +25,7 @@ pub enum ControlBinding {
 }
 
 impl ControlBinding {
-    fn device(&self) -> DeviceId {
+    pub(crate) fn device(&self) -> DeviceId {
         match *self {
             Self::DeviceParameter { device, .. } | Self::RackMacro { device, .. } => device,
         }
