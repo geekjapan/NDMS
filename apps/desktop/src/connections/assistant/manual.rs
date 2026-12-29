@@ -8,6 +8,19 @@ use crate::theme;
 
 use super::{AssistantAction, AssistantPanel, markdown};
 
+pub(super) fn turn(question: &str, hits: &[ManualHit]) -> super::history::Turn {
+    let answer = if hits.is_empty() {
+        "No manual topics matched.".into()
+    } else {
+        hits.iter()
+            .take(3)
+            .map(|hit| format!("**{}**\n\n{}", hit.title, hit.excerpt))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    super::history::Turn::message(question.to_owned(), answer)
+}
+
 #[derive(Default)]
 pub(super) struct Reader {
     topic: Option<ManualTopic>,

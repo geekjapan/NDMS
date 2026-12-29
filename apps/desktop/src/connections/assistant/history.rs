@@ -243,6 +243,16 @@ impl History {
         self.draft.turns.len() >= MAX_TURNS
     }
 
+    pub(super) fn refine_manual_result(&mut self, previous: Turn, answer: Turn) {
+        if answer.valid()
+            && self.has_unsaved_turns()
+            && let Some(last) = self.draft.turns.last_mut()
+            && *last == previous
+        {
+            *last = answer;
+        }
+    }
+
     pub(super) fn record(&mut self, turn: Turn) -> Result<(), String> {
         if self.full() || !turn.valid() {
             return Err(turn.answer);

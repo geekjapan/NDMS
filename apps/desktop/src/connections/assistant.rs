@@ -37,6 +37,7 @@ pub(crate) struct AssistantPanel {
     manual_reader: manual::Reader,
     manual_guidance: Option<&'static str>,
     semantic: Option<semantic::Worker>,
+    auto_search_paused: bool,
     installed_search: Option<std::path::PathBuf>,
     draft: Draft,
     proposal: Option<Proposal>,
@@ -157,6 +158,9 @@ impl AssistantPanel {
         }
 
         if self.history.show(ui) {
+            self.search.clear();
+            self.search_results = None;
+            self.manual_reader = manual::Reader::default();
             self.mode = Mode::Ask;
             mode = Mode::Ask;
             self.proposal = None;
@@ -389,6 +393,13 @@ impl AssistantPanel {
             });
             return false;
         }
+        if !recording
+            && self.mode == Mode::Ask
+            && matches!(action, AssistantAction::Search)
+            && !self.search.trim().is_empty()
+        {
+            self.start_installed_search();
+        }
         match self.handle(action, session, self.effective_mode(recording)) {
             Ok(changed) => changed,
             Err(error) => {
@@ -414,10 +425,16 @@ impl AssistantPanel {
                 self.manual_guidance = None;
                 self.search_results = None;
                 let query = ndms_assistant::manual_query_prefix(&self.search);
-                self.search_results = Some(
-                    search_manual_in_language(query, self.manual_language, 12, &cancel)
-                        .map_err(|error| error.to_string())?,
-                );
+                let hits = search_manual_in_language(query, self.manual_language, 12, &cancel)
+                    .map_err(|error| error.to_string())?;
+                if self
+                    .history
+                    .record(manual::turn(&self.search, &hits))
+                    .is_err()
+                {
+                    self.status=Some(Status{error:true,text:"Search results are available below. Start a new chat to keep more questions.".into()});
+                }
+                self.search_results = Some(hits);
                 if let Some(worker) = &mut self.semantic {
                     worker.submit(query, self.manual_language);
                 }
