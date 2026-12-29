@@ -386,6 +386,13 @@ pub enum AutomationTarget {
         slot: usize,
         param: usize,
     },
+    /// A built-in effect in a chain of a track's or the master's own rack.
+    RackAudio {
+        rack: DeviceId,
+        chain: usize,
+        slot: usize,
+        param: usize,
+    },
     MasterVolume,
     MasterPan,
     MasterDevice {

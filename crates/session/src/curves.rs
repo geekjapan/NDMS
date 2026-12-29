@@ -219,6 +219,12 @@ impl LaneAddress {
             } => {
                 return RackMidiLane::address(edit, rack, chain, slot, param);
             }
+            RackAudio {
+                rack,
+                chain,
+                slot,
+                param,
+            } => return Self::rack_audio(edit, rack, (chain, slot), param),
             RackCustom { rack, control } => {
                 return Self::rack_custom(&edit.document, &edit.manifest, &edit.ids, rack, control);
             }
@@ -267,6 +273,43 @@ impl LaneAddress {
         })
     }
 
+    fn rack_audio(
+        edit: &Candidate<'_>,
+        rack: crate::DeviceId,
+        (chain, slot): (usize, usize),
+        param: usize,
+    ) -> Result<Self, SessionError> {
+        let missing = || SessionError::InvalidEdit("rack effect no longer available");
+        let (track, host, root) =
+            rack_root(&edit.document, &edit.manifest, &edit.ids, rack)?.ok_or_else(missing)?;
+        let child = root
+            .chains
+            .get(chain)
+            .and_then(|chain| chain.effects.get(slot))
+            .filter(|child| child.plugin_id.is_empty())
+            .ok_or_else(missing)?;
+        let range = device::parameter_range_for_code(DeviceKind::Audio, child.kind, param)?;
+        if ndms_effects::builtin_parameters(child.kind as u32)
+            .and_then(|parameters| parameters.get(param))
+            .is_some_and(|parameter| parameter.flags & ndms_effects::ParameterInfo::CONFIG != 0)
+        {
+            return Err(SessionError::InvalidEdit(
+                "device configuration cannot be automated",
+            ));
+        }
+        Ok(Self {
+            track,
+            kind: 2,
+            device: host.into(),
+            param: param as i64,
+            child: Some((chain, slot)),
+            rack_midi: None,
+            parameter_id: None,
+            range,
+            custom_before: None,
+        })
+    }
+
     fn rack_custom(
         document: &ndms_project::ProjectDocument,
         manifest: &Value,
@@ -275,30 +318,8 @@ impl LaneAddress {
         control: RackCustomParameter,
     ) -> Result<Self, SessionError> {
         let missing = SessionError::InvalidEdit("custom rack effect no longer available");
-        let (track, host, root) = if let Some(pos) = ids.device_position(rack) {
-            let row = device::node(manifest, pos);
-            (
-                Some(pos.track),
-                crate::rack_edit::host(pos)?,
-                crate::rack_edit::read_at(document, row, pos)?,
-            )
-        } else {
-            let index = ids
-                .master_audio_device_index(rack)
-                .ok_or(SessionError::UnknownDevice(rack))?;
-            let row = &manifest["master"]["devices"][index];
-            if row["builtinKind"] != 5 || !row["pluginId"].is_null() {
-                return Err(missing);
-            }
-            (
-                None,
-                index as i32,
-                ndms_racks::read_state(
-                    document,
-                    ndms_racks::RackKind::Audio,
-                    row["state"].as_str(),
-                )?,
-            )
+        let Some((track, host, root)) = rack_root(document, manifest, ids, rack)? else {
+            return Err(missing);
         };
         let child = crate::RackHostedAddress {
             drum: control.outer_chain,
@@ -414,7 +435,10 @@ impl LaneAddress {
                     }
             });
         let first = matches.next();
-        if (self.parameter_id.is_some() || self.custom_before.is_some() || self.rack_midi.is_some())
+        if (self.parameter_id.is_some()
+            || self.custom_before.is_some()
+            || self.child.is_some()
+            || self.rack_midi.is_some())
             && first.is_some_and(|(_, lane)| {
                 lane["suppressRead"] == true
                     || (self.parameter_id.is_none() && !lane["pluginParamId"].is_null())
@@ -450,6 +474,34 @@ impl LaneAddress {
         }
         row
     }
+}
+
+/// The rack a track or the master holds itself, with its lane owner and device index.
+/// Another kind of master insert has none.
+fn rack_root(
+    document: &ndms_project::ProjectDocument,
+    manifest: &Value,
+    ids: &crate::identity::Identities,
+    rack: crate::DeviceId,
+) -> Result<Option<(Option<usize>, i32, ndms_racks::RackState)>, SessionError> {
+    if let Some(pos) = ids.device_position(rack) {
+        let row = device::node(manifest, pos);
+        return Ok(Some((
+            Some(pos.track),
+            crate::rack_edit::host(pos)?,
+            crate::rack_edit::read_at(document, row, pos)?,
+        )));
+    }
+    let index = ids
+        .master_audio_device_index(rack)
+        .ok_or(SessionError::UnknownDevice(rack))?;
+    let row = &manifest["master"]["devices"][index];
+    if row["builtinKind"] != 5 || !row["pluginId"].is_null() {
+        return Ok(None);
+    }
+    let kind = ndms_racks::RackKind::Audio;
+    let state = ndms_racks::read_state(document, kind, row["state"].as_str())?;
+    Ok(Some((None, index as i32, state)))
 }
 
 fn automation_owner(manifest: &Value, track: Option<usize>) -> &Value {
