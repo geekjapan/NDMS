@@ -70,6 +70,29 @@ async function exercise(browser) {
     assert.deepEqual(errors, []);
     return;
   }
+  if (scenario === 'scenes') {
+    await button('Scenes').tap();
+    const group = page.locator('.scene-group-slot[data-row="128"]');
+    const selected = page.locator('[data-slot][data-row="128"]:not(.scene-group-slot)');
+    await group.waitFor();
+    assert.equal(await page.locator('[data-scene]').count(), 129);
+    assert.equal(await group.locator('.clip-name').textContent(), '1 of 128');
+    assert.equal(await group.locator('[data-member]').count(), 128);
+    assert.equal(await group.isDisabled(), true);
+    assert.equal(await selected.getAttribute('aria-current'), 'true');
+    await selected.getByText('Tail clip', { exact: true }).waitFor();
+    await selected.getByText('4 beats', { exact: true }).waitFor();
+    await selected.locator('canvas').waitFor();
+    await step('grant');
+    await page.locator('.scene-group-slot[data-row="128"]:enabled').waitFor();
+    await button('Stop Large group').waitFor();
+    for (const [name, length] of [['edit', 2], ['undo', 4], ['redo', 2]]) {
+      await step(name);
+      await selected.getByText(length + ' beats', { exact: true }).waitFor();
+    }
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (scenario === 'automation') {
     const range = (selector, value) => page.locator(selector).evaluate((input, v) => {
       input.value = String(v);
