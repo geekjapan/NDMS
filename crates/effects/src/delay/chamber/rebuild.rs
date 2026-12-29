@@ -364,6 +364,11 @@ impl Convolution {
         // The transport may stop rendering at this bound. A shorter replacement
         // must leave enough time for any still-audible response from the old IR.
         let mut length = self.current.kernel.length + self.current.kernel.latency;
+        if let Some(next) = &self.queued {
+            // A stop before the current crossfade completes takes this budget
+            // once. A longer queued IR will also inherit the preceding input.
+            length = length.max(next.kernel.length + next.kernel.latency);
+        }
         if let Some(old) = &self.fade {
             length = length.max(old.kernel.remaining);
         }

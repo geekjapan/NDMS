@@ -442,6 +442,62 @@ fn chamber_user_edits_during_a_morph_keep_only_the_latest_destination() {
 }
 
 #[test]
+fn chamber_longer_queued_user_ir_keeps_the_stopped_tail_budget() {
+    let prepare = |state: &[u8]| {
+        effect_with_state(
+            20,
+            48_000,
+            &[(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)],
+            Some(state),
+        )
+    };
+    let mut state = user_ir();
+    let mut first = prepare(&state);
+    first.process(&mut [[1.0, 0.0]], context(0, 120.0));
+    state[28 + 3000 * 4..32 + 3000 * 4].copy_from_slice(&0.8_f32.to_le_bytes());
+    let mut second = prepare(&state);
+    assert!(second.continue_morph_from(&mut first));
+    second.process(&mut [[0.0; 2]; 37], context(1, 120.0));
+    state[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
+    state.resize(28 + 16_000 * 4, 0);
+    state[28 + 14_000 * 4..32 + 14_000 * 4].copy_from_slice(&(-0.4_f32).to_le_bytes());
+    let mut third = prepare(&state);
+    let observer = third.enable_observation().unwrap();
+    assert!(third.continue_morph_from(&mut second));
+    assert!(
+        third.tail_frames() >= 14_000 - 38,
+        "tail {}",
+        third.tail_frames()
+    );
+    let mut tail = vec![[0.0; 2]; 17_000];
+    for chunk in tail.chunks_mut(128) {
+        chamber_block(&mut third, &observer, chunk);
+    }
+    assert!(tail[14_000 - 38][0] < -0.03);
+    assert!(!third.has_pending_update());
+}
+
+#[test]
+fn chamber_renaming_identical_audio_does_not_double_the_response() {
+    let mut state = user_ir();
+    let params = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
+    let prepare = |state: &[u8]| effect_with_state(20, 48_000, &params, Some(state));
+    let mut old = prepare(&state);
+    let mut reference = prepare(&state);
+    for effect in [&mut old, &mut reference] {
+        effect.process(&mut [[1.0, -0.25]], context(0, 120.0));
+    }
+    state[12..16].copy_from_slice(&4_u32.to_le_bytes());
+    state.splice(16..16, *b"Hall");
+    let mut new = prepare(&state);
+    assert!(new.continue_morph_from(&mut old));
+    assert_eq!(new.device_text(0).as_deref(), Some("Hall"));
+    assert_eq!(new.save_state(), Some(state));
+    assert!(!new.has_pending_update());
+    assert_eq!(render(&mut new, 4096, 0), render(&mut reference, 4096, 0));
+}
+
+#[test]
 fn chamber_shorter_ir_does_not_truncate_the_old_tail_budget() {
     let mut state = user_ir();
     state[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
