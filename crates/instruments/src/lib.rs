@@ -118,7 +118,6 @@ pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
         1 => index < sampler::PARAMETERS.len(),
         8 => pendulum::supports_live_parameter(index),
         12 => rhythm::supports_live_parameter(index),
-        14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
         _ => named_automation_parameter(kind, index).is_some(),
     }
@@ -142,7 +141,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
         (9, _) => Some(id),
         (13, _) => Some(id),
-        (14, _) if pentad::automatable(index) => Some(id),
+        (14, _) => Some(id),
         (15, _) if consort::automatable(index) => Some(id),
         (
             5,
@@ -181,6 +180,10 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
             return dsp::release_frames(dsp::rate(1., 0.004, 20., sample_rate));
         }
         (13, Some("adecay")) => (0.004, 20.),
+        // These lanes can restore a patch's longer RC release without an arelease lane.
+        (14, Some("releaseon" | "adcurve" | "arcurve" | "aenvexp")) if peak >= 0.5 => {
+            return pentad::automation_release(1., sample_rate);
+        }
         (14, Some("arelease")) => {
             return pentad::automation_release(peak.clamp(0., 1.), sample_rate);
         }

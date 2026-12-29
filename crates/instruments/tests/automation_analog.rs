@@ -109,7 +109,7 @@ fn flux_retargets_the_sidechain_immediately_but_advances_motion_on_its_grid() {
 
 #[test]
 fn named_lanes_cover_the_native_sound_controls() {
-    for (kind, count) in [(0, 19), (11, 13), (9, 64), (13, 58)] {
+    for (kind, count) in [(0, 19), (11, 13), (9, 64), (13, 58), (14, 82)] {
         assert_eq!(parameters(kind).len(), count + usize::from(kind == 0));
         for (i, parameter) in parameters(kind).iter().enumerate() {
             assert_eq!(
@@ -118,6 +118,101 @@ fn named_lanes_cover_the_native_sound_controls() {
             );
         }
         assert_eq!(named_automation_parameter(kind, usize::MAX), None);
+    }
+}
+
+#[test]
+fn pentad_changes_oversampling_sync_and_vintage_offsets_without_reseeding_the_note() {
+    held_note(
+        14,
+        &[
+            ("oversample", 1.),
+            ("oafine", 0.72),
+            ("oapulse", 1.),
+            ("oasync", 1.),
+            ("obsemi", 0.625),
+            ("seed", 0.8),
+            ("drift", 0.8),
+            ("lfosync", 1.),
+            ("lfoamt", 0.3),
+            ("adcurve", 0.77),
+            ("arcurve", 0.2),
+            ("aenvexp", 0.),
+        ],
+        &[
+            (508, [-0.14907739; 2]),
+            (509, [-1.6386675e-5; 2]),
+            (607, [-0.08205973; 2]),
+            (1103, [0.12595926; 2]),
+            (1402, [-0.108190805; 2]),
+            (1403, [-0.00013806355; 2]),
+            (1597, [-0.05547992; 2]),
+            (2401, [0.056363687; 2]),
+        ],
+    );
+}
+
+#[test]
+fn pentad_fades_removed_voices_and_changes_the_stack_only_on_the_next_note() {
+    let mut live = prepared(14, &[("polyphony", 1.), ("releaseon", 0.)]);
+    let mut pcm = [[0.; 2]; 256];
+    let set = |inst: &mut Instrument, id, value| inst.set_automated_parameter(index(14, id), value);
+    no_allocations(|| {
+        live.process(&mut pcm, &[note(0, 69, 127)]);
+        set(&mut live, "unison", 1.);
+        live.process(&mut pcm, &[]);
+        assert_eq!(live.active_voices(), Some(1));
+        live.process(&mut pcm, &[note(0, 62, 127)]);
+        assert_eq!(live.active_voices(), Some(6));
+        set(&mut live, "polyphony", 0.);
+        live.process(&mut pcm[..191], &[]);
+        assert_eq!(live.active_voices(), Some(6));
+        live.process(&mut pcm[..1], &[]);
+        assert_eq!(live.active_voices(), Some(5));
+        set(&mut live, "voicemode", 1.);
+        for _ in 0..4 {
+            live.process(&mut pcm, &[]);
+        }
+        assert_eq!(live.active_voices(), Some(0));
+        live.process(&mut pcm, &[note(0, 57, 127)]);
+        assert_eq!(live.active_voices(), Some(1));
+        set(&mut live, "voicemode", 0.5);
+        live.process(&mut pcm, &[note(0, 60, 127)]);
+        assert_eq!(live.active_voices(), Some(5));
+    });
+}
+
+#[test]
+fn pentad_automated_release_and_shape_can_restore_the_long_rc_tail() {
+    let mut live = prepared(
+        14,
+        &[
+            ("releaseon", 0.),
+            ("arelease", 0.68),
+            ("arcurve", 0.25),
+            ("aenvexp", 0.),
+        ],
+    );
+    let mut saved = prepared(14, &[("arelease", 0.68)]);
+    let mut output = [[0.; 2]; 1024];
+    let mut expected = output;
+    let changes = [("releaseon", 1.), ("arcurve", 0.5), ("aenvexp", 1.)];
+    no_allocations(|| {
+        for (id, value) in changes {
+            live.set_automated_parameter(index(14, id), value);
+        }
+        let notes = [note(0, 69, 127), note(300, 69, 0)];
+        live.process(&mut output, &notes);
+        saved.process(&mut expected, &notes);
+    });
+    assert!(expected == output);
+    assert_eq!(live.tail_frames(), saved.tail_frames());
+    for (id, value) in changes {
+        assert!(
+            ndms_instruments::automation_release_frames(14, index(14, id), value, RATE.into())
+                >= saved.tail_frames(),
+            "{id}"
+        );
     }
 }
 

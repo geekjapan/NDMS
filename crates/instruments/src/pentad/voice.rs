@@ -9,7 +9,7 @@ use ndms_midi::ExpressionDimension;
 use super::dsp::{Ladder, Mixer, Oscillator, Rng, Shape, hash32, prewarp};
 use crate::dsp::{Adsr, Envelope, Expression, Stage, exp2_fast};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct EnvelopeModel {
     pub(super) time: [f32; 3],
     pub(super) sustain: f32,
@@ -84,7 +84,7 @@ impl EnvelopeControl {
             if envelope.stage == Stage::Decay && envelope.level <= self.stages.sustain + 1e-3 {
                 envelope.stage = Stage::Sustain;
             }
-            envelope.tick(&self.stages);
+            envelope.tick_tracked(&self.stages);
             if envelope.stage == Stage::Sustain {
                 envelope.level += (self.stages.sustain - envelope.level) * self.d;
             }
@@ -94,6 +94,7 @@ impl EnvelopeControl {
 
 #[derive(Clone, Copy)]
 pub(super) struct VoiceControl {
+    pub(super) seed: u32,
     pub(super) sample_rate: f64,
     pub(super) oversampling: usize,
     pub(super) cutoff_max: f32,
@@ -245,13 +246,20 @@ pub(super) struct Voice {
     velocity: [f32; 2],
 }
 
+fn vintage_offsets(index: usize, seed: u32) -> [f32; 6] {
+    let seed = seed
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(hash32(index as u32 + 17));
+    let mut rng = Rng::seeded(hash32(seed));
+    std::array::from_fn(|_| rng.bipolar())
+}
+
 impl Voice {
-    pub(super) fn new(
-        index: usize,
-        phase_seed: u32,
-        voice_seed: u32,
-        control: &VoiceControl,
-    ) -> Self {
+    pub(super) fn set_vintage(&mut self, seed: u32) {
+        self.vintage = vintage_offsets(self.index, seed);
+    }
+
+    pub(super) fn new(index: usize, phase_seed: u32, control: &VoiceControl) -> Self {
         let index_seed = (index as u32).wrapping_mul(0x9e3779b9).wrapping_add(1);
         let mut rng = Rng::seeded(hash32(phase_seed ^ hash32(index_seed)));
         let osc = [
@@ -259,11 +267,7 @@ impl Voice {
             Oscillator::new(rng.uniform()),
         ];
         let walk_left = 1 + u64::from(rng.next() % 4096);
-        let voice_seed = voice_seed
-            .wrapping_mul(2_654_435_761)
-            .wrapping_add(hash32(index as u32 + 17));
-        let mut static_rng = Rng::seeded(hash32(voice_seed));
-        let vintage = std::array::from_fn(|_| static_rng.bipolar());
+        let vintage = vintage_offsets(index, control.seed);
         let filter_control = control.filter_env.prepare(
             1.0 + control.drift * 0.2 * vintage[3],
             control.sample_rate,
@@ -318,6 +322,7 @@ impl Voice {
         self.filter_env.start();
         self.amp_env.start();
         if !self.active {
+            self.update_envelopes(control);
             self.active = true;
             self.previous = None;
             for (osc, duty) in self.osc.iter_mut().zip(control.duty) {

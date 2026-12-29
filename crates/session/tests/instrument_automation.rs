@@ -175,6 +175,8 @@ fn discrete_instrument_lanes_record_undo_redo_and_reopen_by_name() {
         (9, "algo"),
         (13, "priority"),
         (13, "a440"),
+        (14, "oversample"),
+        (14, "arcurve"),
     ] {
         let mut s = instrument_session(kind, json!([]));
         let track = s.track_id(0).unwrap();
