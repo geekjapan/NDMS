@@ -118,7 +118,6 @@ pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
         12 => rhythm::supports_live_parameter(index),
-        18 => twin::supports_live_parameter(index),
         _ => named_automation_parameter(kind, index).is_some(),
     }
 }
@@ -1200,7 +1199,7 @@ pub fn instrument_mod_fx_preview(
 
 /// True if prepared graphs can transfer held voices for compatible control edits.
 pub fn supports_control_edits(kind: i32) -> bool {
-    matches!(kind, 0..=2 | 5..=11 | 13..=17)
+    matches!(kind, 0..=2 | 5..=11 | 13..=18)
 }
 
 /// Validate the state portion of an otherwise identical track instrument on the control thread.
@@ -1214,6 +1213,9 @@ pub fn compatible_control_edit(
     }
     let old = load_state(before.0, before.1)?;
     let next = load_state(after.0, after.1)?;
+    if kind == twin::REGISTRATION.kind {
+        return twin_authoring::same_patterns(old.as_deref(), next.as_deref());
+    }
     let (old, next) = if kind == sampler::REGISTRATION.kind {
         let sampler = |node: &Value, bytes: Option<&[u8]>| {
             let data = &node["sampler"];

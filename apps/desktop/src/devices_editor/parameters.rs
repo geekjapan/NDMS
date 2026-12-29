@@ -572,8 +572,13 @@ pub(crate) fn automation_parameters(
     stage: DeviceKind,
     node: &Value,
 ) -> impl Iterator<Item = (usize, String, f64, u16)> {
-    automatable_controls(document, stage, node).map(|p| {
-        let levels = p.levels();
+    let twin = stage == DeviceKind::Instrument && super::instrument_control_kind(node) == Some(18);
+    automatable_controls(document, stage, node).map(move |p| {
+        let levels = if twin {
+            ndms_instruments::twin_authoring::twin_parameter_steps(p.index)
+        } else {
+            p.levels()
+        };
         (p.index, p.name.into_owned(), p.value, levels)
     })
 }

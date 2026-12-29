@@ -307,3 +307,51 @@ fn protected_or_ambiguous_named_curves_are_not_replaced() {
     });
     assert_eq!(session.document().manifest(), &before);
 }
+
+#[test]
+fn twin_named_endpoints_and_side_parameters_round_trip_without_duplicate_lanes() {
+    let mut s = session(json!([{"type":1,"instrument":{"kind":18}}]));
+    let track = s.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let ids = [
+        "mode",
+        "lo.a.o1wave",
+        "lo.m64.src",
+        "up.b.m64amt",
+        "arp.mode",
+    ];
+    owner(&mut server, &mut s, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let add = "add_instrument_param_automation";
+        for (i, id) in ids.iter().enumerate() {
+            let args = json!({"trackId":track, "paramId":id});
+            assert_eq!(call(add, args.clone()), i);
+            assert_eq!(call(add, args), i);
+        }
+        let lanes = call("list_automation", json!({"trackId":track}));
+        assert_eq!(lanes.as_array().unwrap().len(), ids.len());
+        for (i, index) in [0, 165, 163, 991, 16].into_iter().enumerate() {
+            assert_eq!(lanes[i]["paramIndex"], index);
+        }
+        let points = json!([{"beat":0.0,"value":0.75,"curve":0.0}]);
+        call(
+            "set_automation_points",
+            json!({"trackId":track, "laneIndex":3, "points":points}),
+        );
+        let read = || {
+            call(
+                "get_automation_points",
+                json!({"trackId":track,"laneIndex":3}),
+            )
+        };
+        assert_eq!(read(), points);
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(read(), json!([]));
+        assert_eq!(call("redo", json!({})), true);
+        assert_eq!(read(), points);
+    });
+    let lanes = &s.document().manifest()["tracks"][0]["automation"];
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(lanes[i]["pluginParamId"], *id);
+    }
+}
