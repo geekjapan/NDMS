@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Surface, egui, json, project};
-use ndms_session::{CvDevice, DeviceKind, ProjectSession};
+use ndms_session::{Command, CvDevice, DeviceKind, ProjectSession};
 
 #[test]
 fn drag_to_labelled_cv_input_reconnect_and_remove_are_undoable() {
@@ -640,6 +640,66 @@ fn modular_cv_drop_resolves_each_fusion_pad_region() {
     }
     session.undo(session.stamp()).unwrap();
     session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn modular_cv_drop_finds_each_stage_of_an_envelope_graph() {
+    // ModularRegionTargets.cs:41 with VoltEnv.cs:178-186.
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 1, "name": "Track", "modulators": [{"id": 3, "kind": 4}],
+        "instrument": {"kind": 0, "name": "Synth"}
+    }])));
+    let parameters = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|registration| registration.kind == 0)
+        .unwrap()
+        .parameters;
+    let track = session.track_id(0).unwrap();
+    let whole_card = Command::SetDeviceParameter {
+        device: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+        index: parameters.iter().position(|p| p.id == "view").unwrap(),
+        value: 0.0,
+    };
+    session.apply(session.stamp(), &[whole_card]).unwrap();
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.ctx.style_mut(|style| style.animation_time = 0.0);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Env");
+    graph.frame(&session, vec![]);
+    let plot = |graph: &Surface| {
+        let (_, readout) = (graph.tree.nodes.iter())
+            .find(|(_, node)| {
+                node.value()
+                    .is_some_and(|text| text.starts_with("A ") && text.contains("  ·  D "))
+            })
+            .expect("envelope readout");
+        let readout = readout.bounds().unwrap();
+        let card = graph.bounds("Resize Synth");
+        // 100 px of graph above its readout, with 29 px of level names at the left.
+        egui::Rect::from_min_max(
+            egui::pos2(readout.x0 as f32 + 29.0, readout.y0 as f32 - 90.0),
+            egui::pos2(card.left() - 8.0, readout.y0 as f32 - 30.0),
+        )
+    };
+    let names = ["attack", "decay", "sustain", "release"];
+    for (stage, name) in names.into_iter().enumerate() {
+        let plot = plot(&graph);
+        let quarter = (stage as f32 + 0.5) / 4.0;
+        let target = egui::pos2(egui::lerp(plot.x_range(), quarter), plot.center().y);
+        let commands = cv_drop(&mut graph, &session, target, "Synth");
+        assert_eq!(commands.len(), 1, "{name}");
+        session.apply(session.stamp(), &commands).unwrap();
+        let links = session.document().manifest()["tracks"][0]["cvLinks"].clone();
+        let index = links.as_array().unwrap().last().unwrap()["param"].as_u64();
+        assert_eq!(parameters[index.unwrap() as usize].id, name);
+        graph.frame(&session, vec![]);
+    }
+    for _ in names {
+        session.undo(session.stamp()).unwrap();
+    }
     assert_eq!(session.document().manifest(), &original);
 }
 

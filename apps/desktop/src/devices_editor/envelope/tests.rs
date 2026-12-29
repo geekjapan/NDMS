@@ -358,6 +358,83 @@ fn curve_drag_targets_the_decay_bend_and_scope_draws_a_sustain_dot() {
 }
 
 #[test]
+fn the_graph_names_its_levels_and_shows_the_value_under_a_drag() {
+    // VoltEnv.cs:373-380 and 436-460.
+    let ctx = crate::devices_editor::tests::test_context();
+    let session = session(6);
+    let texts = |output: &FullOutput| -> Vec<(String, Pos2)> {
+        (output.shapes.iter())
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => {
+                    let center = text.pos + text.galley.size() * 0.5;
+                    Some((text.galley.text().to_owned(), center))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let (idle, _) = frame(&ctx, &session, Vec::new(), &[]);
+    let points = circles(&idle, 3.5);
+    let (top, bottom) = (points[0].y, points[2].y);
+    for level in [25.0, 50.0, 75.0] {
+        let shown = texts(&idle);
+        let label = shown.iter().find(|(text, _)| *text == format!("{level}%"));
+        let (_, at) = label.unwrap_or_else(|| panic!("{level}: {shown:?}"));
+        assert!(at.x < points[0].x);
+        assert!((at.y - (bottom - (bottom - top) * level / 100.0)).abs() < 1.0);
+    }
+    assert!(circles(&idle, 8.0).is_empty());
+
+    let diamonds = |output: &FullOutput| -> Vec<Pos2> {
+        (output.shapes.iter())
+            .filter_map(|shape| match &shape.shape {
+                Shape::Path(path) if path.closed && path.points.len() == 4 => {
+                    Some(path.points[0].lerp(path.points[2], 0.5))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // Volt draws a second envelope after this one.
+    let bends = diamonds(&idle);
+    assert_eq!(bends.len(), 4);
+    let sign = |text: &str, up: bool| text.contains(if up { '+' } else { '−' });
+    for (from, letter, halo) in [
+        (points[0], "A ", true),
+        (points[1], "D ", true),
+        (points[2], "R ", true),
+        (bends[0], "D curve ", false),
+        (bends[1], "R curve ", false),
+    ] {
+        for up in [true, false] {
+            let to = from + egui::vec2(-4.0, if up { -9.0 } else { 9.0 });
+            frame(&ctx, &session, vec![Event::PointerMoved(from)], &[]);
+            frame(&ctx, &session, vec![primary(from, true)], &[]);
+            let (held, _) = frame(&ctx, &session, vec![Event::PointerMoved(to)], &[]);
+            let shown = texts(&held);
+            let tip = shown.iter().filter(|(text, _)| {
+                text.strip_prefix(letter)
+                    .is_some_and(|rest| !rest.contains("curve") && !rest.contains('·'))
+            });
+            let tip: Vec<_> = tip.collect();
+            assert_eq!(tip.len(), 1, "{letter}: {shown:?}");
+            let value = &tip[0].0[letter.len()..];
+            if halo {
+                assert!(value.ends_with("ms") || value.ends_with('s'), "{value}");
+            } else {
+                assert!(sign(value, up), "{value}");
+            }
+            assert_eq!(circles(&held, 8.0).len(), usize::from(halo), "{letter}");
+            frame(&ctx, &session, vec![Event::PointerMoved(from)], &[]);
+            let (_, commands) = frame(&ctx, &session, vec![primary(from, false)], &[]);
+            assert!(commands.is_empty(), "{letter}: {commands:?}");
+        }
+    }
+    let (idle, _) = frame(&ctx, &session, Vec::new(), &[]);
+    assert!(circles(&idle, 8.0).is_empty());
+}
+
+#[test]
 fn volt_bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
     use ndms_engine::{LiveMidiEvent, Renderer};
     use ndms_midi::{MidiEvent, MidiEventKind};
@@ -438,10 +515,11 @@ fn volt_bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
         // The common time scale clamps these contours' span to 50 ms.
         assert!(0.040 + minimum_decay + 0.004 < 0.050);
         // BassInstrumentCard.cs:472-473 puts its pair side by side, as Volt does.
+        // The curve starts 29 px in, right of the level names (VoltEnv.cs:58 and 196).
         let (plot_width, origins) = if kind == 13 {
-            (448.0, [16.0; 2])
+            (427.0, [37.0; 2])
         } else {
-            (212.0, [16.0, 252.0])
+            (191.0, [37.0, 273.0])
         };
         let pixels_per_second = plot_width * 0.82 / 0.050;
         for ((attack_node, time), x) in attacks.into_iter().zip([0.020, 0.040]).zip(origins) {
@@ -632,7 +710,8 @@ fn f1121_segment_bar_spans_the_stages_and_lights_the_held_zone() {
     for (i, x) in [(0, handles[0].x), (1, handles[1].x), (3, handles[2].x)] {
         assert!((bars[i].0.right() + 0.5 - x).abs() < 0.01);
     }
-    assert!((bars[2].0.width() + 1. - 448. * 0.18).abs() < 0.01);
+    // The stages share the width right of the level names (VoltEnv.cs:58,196).
+    assert!((bars[2].0.width() + 1. - 427. * 0.18).abs() < 0.01);
     let (hover, _) = frame(
         &ctx,
         &song,

@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Time scale, curve shape and gestures follow Nota's VoltEnv.cs.
 
-use eframe::egui::{self, Align2, ComboBox, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, ComboBox, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
+};
 use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::parameters::graph_entry::{self, Edit, Field};
-use super::{Card, Chain, builtin_kind, parameters::Parameter};
+use super::{
+    Card, Chain, builtin_kind,
+    parameters::{Parameter, cv_control_region},
+};
 use crate::{mixer::parse_parameter_quantity, theme};
 
 const HOLD: f32 = 0.18;
+/// Room for the level names, left of the curve (VoltEnv.cs:58 and 196).
+const GUTTER: f32 = 29.0;
 const MIN_SPAN: f64 = 0.05;
 const VOLT: [(f64, f64); 3] = [(0.001, 2.0), (0.002, 4.0), (0.002, 5.0)];
 const SAMPLER: [(f64, f64); 3] = [(0.0005, 4.0), (0.002, 6.0), (0.002, 6.0)];
@@ -253,6 +260,14 @@ impl Envelope {
         Some(self.time_drag(stage, seconds))
     }
 
+    fn stage_text(self, slot: usize) -> String {
+        match slot {
+            2 => self.sustain_text(),
+            3 => time_text(self.seconds(2)),
+            _ => time_text(self.seconds(slot)),
+        }
+    }
+
     fn total(self) -> f64 {
         (0..3).map(|stage| self.seconds(stage)).sum()
     }
@@ -363,6 +378,24 @@ impl Plot {
             .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
     }
 
+    /// What a drag moves, as VoltEnv.cs:447-459 writes it.
+    fn drag_text(self, envelope: Envelope, handle: Handle) -> String {
+        let bend = |stage: usize| {
+            let percent = (self.bend[stage] * 100.0).round() as i32;
+            match percent {
+                0 => "0".to_owned(),
+                _ => format!("{percent:+}").replace('-', "−"),
+            }
+        };
+        match handle {
+            Handle::Attack => format!("A {}", envelope.stage_text(0)),
+            Handle::DecaySustain => format!("D {}", envelope.stage_text(1)),
+            Handle::Release => format!("R {}", envelope.stage_text(3)),
+            Handle::DecayCurve => format!("D curve {}", bend(1)),
+            Handle::ReleaseCurve => format!("R curve {}", bend(3)),
+        }
+    }
+
     fn field_at(self, point: Pos2) -> Option<usize> {
         if let Some(slot) = [0, 1, 3]
             .into_iter()
@@ -379,7 +412,7 @@ impl Plot {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Handle {
     Attack,
     DecaySustain,
@@ -401,10 +434,6 @@ impl Handle {
             Self::DecayCurve => &[4],
             Self::ReleaseCurve => &[5],
         }
-    }
-
-    fn curve(self) -> bool {
-        matches!(self, Self::DecayCurve | Self::ReleaseCurve)
     }
 }
 
@@ -537,7 +566,17 @@ pub(super) fn show(
                         }
                     }
                 });
-                draw(ui, envelope, span, (card.id, stamp), scope, edit);
+                let plot = draw(ui, envelope, span, (card.id, stamp), scope, edit);
+                // A cable finds one stage in each quarter of the plot (VoltEnv.cs:178-186).
+                let (response, bounds, stages) = plot;
+                for (stage, &index) in envelope.indices[..stages].iter().enumerate() {
+                    let quarter = bounds.width() / 4.0;
+                    let region = Rect::from_min_size(
+                        bounds.min + egui::vec2(quarter * stage as f32, 0.0),
+                        egui::vec2(quarter, bounds.height()),
+                    );
+                    cv_control_region(ui, &response, index, region);
+                }
             });
         };
         // These three cards draw their pair side by side on one time scale.
@@ -587,13 +626,13 @@ fn draw(
     (device, stamp): (ndms_session::DeviceId, Stamp),
     scope: &[f32],
     mut edit: impl FnMut(usize, f64, bool),
-) {
+) -> (egui::Response, Rect, usize) {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(32.0), 100.0),
         Sense::click_and_drag(),
     );
     let bounds = Rect::from_min_max(
-        rect.min + egui::vec2(8.0, 8.0),
+        rect.min + egui::vec2(GUTTER, 8.0),
         rect.max - egui::vec2(8.0, 24.0),
     );
     let key = response.id.with("envelope-gesture");
@@ -676,15 +715,12 @@ fn draw(
         scope,
         drag.map_or(pps, |drag| drag.pps),
         active,
+        drag.map(|drag| drag.handle),
     );
     let fields = [0, 1, 2, 3].map(|slot| Field {
         label: ["Attack", "Decay", "Sustain", "Release"][slot],
         center: plot.point([0, 1, 1, 3][slot], 1.0),
-        initial: match slot {
-            2 => envelope.sustain_text(),
-            3 => time_text(envelope.seconds(2)),
-            _ => time_text(envelope.seconds(slot)),
-        },
+        initial: envelope.stage_text(slot),
     });
     graph_entry::show(
         ui,
@@ -714,7 +750,7 @@ fn draw(
             false
         },
     );
-    response.on_hover_text(
+    let response = response.on_hover_text(
         "Option-click a stage to type · Tab to move · Double-click a handle to reset",
     );
     ui.label(theme::secondary(format!(
@@ -724,6 +760,7 @@ fn draw(
         preview.sustain_text(),
         time_text(preview.seconds(2))
     )));
+    (response, bounds, count)
 }
 
 fn time_text(seconds: f64) -> String {
@@ -742,6 +779,7 @@ fn paint(
     scope: &[f32],
     pps: f64,
     active: Option<usize>,
+    held: Option<Handle>,
 ) {
     if !ui.is_rect_visible(rect) {
         return;
@@ -753,9 +791,16 @@ fn paint(
     let axis = ui.visuals().weak_text_color();
     let font = FontId::monospace(9.0);
     painter.rect_filled(rect, 4.0, panel);
-    for level in [0.25, 0.5, 0.75] {
-        let y = egui::lerp(plot.bounds.y_range(), level);
-        painter.hline(plot.bounds.x_range(), y, grid);
+    for level in [75, 50, 25] {
+        let y = plot.bounds.bottom() - plot.bounds.height() * level as f32 / 100.0;
+        painter.hline(plot.bounds.left() - 3.0..=rect.right() - 1.0, y, grid);
+        painter.text(
+            egui::pos2(plot.bounds.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{level}%"),
+            FontId::monospace(7.5),
+            axis,
+        );
     }
     painter.rect_filled(
         Rect::from_x_y_ranges(plot.x[2]..=plot.x[3], plot.bounds.y_range()),
@@ -844,23 +889,30 @@ fn paint(
         painter.galley(badge.min + egui::vec2(3., 1.), level, ink);
     }
     for (handle, pos, enabled) in plot.handles(envelope) {
-        if handle.curve() {
+        // The dragged one fills, and a breakpoint gets a halo.
+        let on = held == Some(handle);
+        let ground = if on { ink } else { panel };
+        if handle.bends() {
             if !enabled {
                 continue;
             }
+            let reach = if on { 4.5 } else { 3.5 };
             let corners = [
-                egui::vec2(0.0, -3.5),
-                egui::vec2(3.5, 0.0),
-                egui::vec2(0.0, 3.5),
-                egui::vec2(-3.5, 0.0),
+                egui::vec2(0.0, -reach),
+                egui::vec2(reach, 0.0),
+                egui::vec2(0.0, reach),
+                egui::vec2(-reach, 0.0),
             ];
             painter.add(Shape::convex_polygon(
                 corners.map(|offset| pos + offset).to_vec(),
-                panel,
+                ground,
                 Stroke::new(1.0, ink),
             ));
         } else if enabled {
-            painter.circle(pos, 3.5, panel, Stroke::new(1.3, ink));
+            if on {
+                painter.circle_filled(pos, 8.0, ink.gamma_multiply(0.25));
+            }
+            painter.circle(pos, 3.5, ground, Stroke::new(1.3, ink));
         } else {
             painter.circle_filled(pos, 2.0, ink);
         }
@@ -912,6 +964,26 @@ fn paint(
                 painter.galley(egui::pos2(x, rect.bottom() - 10.0), galley, axis);
             }
         }
+    }
+    if let Some((held, anchor, _)) =
+        (plot.handles(envelope).into_iter()).find(|(handle, ..)| held == Some(*handle))
+    {
+        let text = plot.drag_text(envelope, held);
+        let text = painter.layout_no_wrap(text, font, ui.visuals().text_color());
+        let size = text.size() + egui::vec2(8.0, 3.0);
+        let left = (anchor.x - size.x / 2.0)
+            .min(rect.right() - size.x - 1.0)
+            .max(rect.left() + 1.0);
+        let above = anchor.y - size.y - 9.0;
+        let top = if above < rect.top() + 1.0 {
+            anchor.y + 10.0
+        } else {
+            above
+        };
+        let tip = Rect::from_min_size(egui::pos2(left, top), size);
+        let raised = ui.visuals().widgets.inactive.bg_fill;
+        painter.rect(tip, 2.0, raised, grid, egui::StrokeKind::Inside);
+        painter.galley(tip.min + egui::vec2(4.0, 1.5), text, Color32::PLACEHOLDER);
     }
 }
 
