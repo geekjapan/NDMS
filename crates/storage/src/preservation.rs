@@ -20,6 +20,7 @@ pub(crate) fn validate(
     managed_freeze: bool,
 ) -> Result<(), SaveError> {
     let after = document.manifest();
+    let same_audio_order = document.has_source_audio_order(source);
     let managed_midi_map = document.midi_map_tracks_managed();
     let managed_overrides = document.controller_overrides_managed();
     preserve(
@@ -27,7 +28,7 @@ pub(crate) fn validate(
         after,
         Shape::Object("ProjectDocument"),
         "",
-        document.has_source_audio_order(source),
+        same_audio_order,
     )?;
     let sidecar = [
         ndms_project::CONTROLLER_OVERRIDES_SIDECAR,
@@ -48,6 +49,7 @@ pub(crate) fn validate(
     if let Some(sidecar) = sidecar
         && let (Some(old), Some(new)) = (before["tracks"].as_array(), after["tracks"].as_array())
         && old != new
+        && !(same_audio_order && old.len() == new.len())
     {
         let mut pairing = Pairing::new(old, new);
         for (index, exact) in pairing.exact.clone().into_iter().enumerate() {
@@ -91,16 +93,19 @@ fn preserve(
         Shape::Array(record) if before.is_array() && after.is_array() => {
             let old = before.as_array().expect("array");
             let new = after.as_array().expect("array");
-            // A moved clip can land exactly on a peer's former beat. Consult the
-            // session's proven ordering before attempting any content matches.
-            if record == "AudioClipDto" && same_audio_order && old.len() == new.len() {
+            // Names can repeat, and a clip can land on a peer's former beat.
+            // Only these two arrays have their ordered IDs checked by the session.
+            if same_audio_order
+                && matches!(record, "TrackDto" | "AudioClipDto")
+                && old.len() == new.len()
+            {
                 for (index, (original, updated)) in old.iter().zip(new).enumerate() {
                     preserve(
                         original,
                         updated,
                         Shape::Object(record),
                         &format!("{path}/{index}"),
-                        false,
+                        record == "TrackDto",
                     )?;
                 }
                 return Ok(());
@@ -112,13 +117,7 @@ fn preserve(
                     let matched = pairing
                         .match_record(record, index)
                         .ok_or_else(|| SaveError::Metadata(path.clone()))?;
-                    preserve(
-                        value,
-                        &new[matched],
-                        Shape::Object(record),
-                        &path,
-                        same_audio_order && index == matched,
-                    )?;
+                    preserve(value, &new[matched], Shape::Object(record), &path, false)?;
                 }
             }
         }

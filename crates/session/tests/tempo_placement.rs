@@ -535,3 +535,39 @@ fn distinct_sample_paths_that_merge_on_save_still_identify_each_placement() {
     assert_eq!(rows[1]["startBeat"], 5.);
     assert_eq!(rows[1]["loop"]["duration"], 0.75);
 }
+
+#[test]
+fn repeated_sample_on_identically_named_tracks_uses_track_and_clip_ids_together() {
+    let (dir, session) = repeated_sample();
+    let root = session.document().root();
+    let mut m = session.document().manifest().clone();
+    m["tracks"][1] = m["tracks"][0].clone();
+    m["tracks"][1]["audioClips"][0]["future"]["label"] = json!("other");
+    std::fs::write(root.join("project.json"), m.to_string()).unwrap();
+    let view = br#"{"trackHeights":[{"index":0,"height":47}]}"#;
+    std::fs::write(root.join("track-view.json"), view).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 60. }])
+        .unwrap();
+    let target = dir.path().join("Identical.nota");
+    let saved = ndms_storage::save_as(session.document(), &target).unwrap();
+    for (i, label) in ["first", "other"].iter().enumerate() {
+        let rows = &saved.manifest()["tracks"][i]["audioClips"];
+        assert_eq!(rows[0]["future"]["label"], *label);
+        assert_eq!(rows[0]["startBeat"], 4.);
+        assert_eq!(rows[1]["future"]["label"], "second");
+        assert_eq!(rows[1]["startBeat"], 8.);
+    }
+    assert_eq!(std::fs::read(target.join("track-view.json")).unwrap(), view);
+
+    // Even a session with stable identities must keep the original opaque values.
+    let mut changed = session.document().manifest().clone();
+    changed["tracks"][0]["audioClips"][0]["future"]["label"] = json!("other");
+    let changed = session.document().with_same_audio_order(changed).unwrap();
+    let target = dir.path().join("Invalid.nota");
+    assert!(matches!(ndms_storage::save_as(&changed, &target),
+        Err(ndms_storage::SaveError::Metadata(path)) if path == "/tracks/0/audioClips/0/future"
+    ));
+    assert!(!target.exists());
+}
