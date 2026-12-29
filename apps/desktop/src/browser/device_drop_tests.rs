@@ -140,6 +140,71 @@ fn f1799_audio_file_drag_selects_the_destination_after_session_commit() {
 }
 
 #[test]
+fn f1799_drag_indexed_one_shot_from_filter_to_another_arrangement_lane() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({
+            "formatVersion":39, "transport":{"bpm":100,"key":"D"},
+            "tracks":[{"type":0,"name":"First"},{"type":0,"name":"Second"}]
+        }),
+        Tab::Files,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("One Shots/Room/Test_120bpm_Am.wav");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 192_000],
+    }
+    .write_wav(&file)
+    .unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    app.browser.preferences.sample_player.auto = false;
+    app.browser.preferences.match_key = true;
+    app.browser.set_pack_roots(&ctx, vec![root]);
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while !app.browser.scans.is_empty() || app.browser.index.analysing() {
+        app.poll_panels(&ctx);
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let first = session(&app).track_id(0).unwrap();
+    let second = session(&app).track_id(1).unwrap();
+    app.dispatch(Action::SelectTrack(first), &ctx);
+    let before = session(&app).document().manifest().clone();
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&frame, "One-shots")]);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    let from = bounds(&frame, "Test_120bpm_Am.wav").center();
+    let to = bounds(&frame, "Second arrangement lane").center();
+    drop(&ctx, &mut app, from, to);
+    app.poll_panels(&ctx);
+    assert!(app.browser.importing_audio());
+    while app.browser.importing_audio() {
+        assert!(std::time::Instant::now() < until);
+        app.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let after = session(&app).document().manifest().clone();
+    assert_eq!(before["tracks"][0], after["tracks"][0]);
+    let clip = &after["tracks"][1]["audioClips"][0];
+    assert!(clip["startBeat"].as_f64().unwrap() > 0.);
+    assert_ne!(clip["warpEnabled"], 1);
+    assert_eq!(clip["pitchSemitones"].as_i64().unwrap_or_default(), 0);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(second)
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
 fn f1799_arrangement_rack_drop_adds_a_track_at_the_drop_beat() {
     let ctx = context();
     let mut app = desktop(
