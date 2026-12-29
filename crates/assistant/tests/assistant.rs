@@ -741,8 +741,8 @@ fn write_model_reply(stream: &mut TcpStream, reply: &str) {
 }
 
 #[test]
-fn explicit_tool_requests_accept_only_one_offered_function_with_object_arguments() {
-    use ndms_assistant::{ModelReply, ToolDescriptor};
+fn explicit_tool_requests_return_every_call_as_the_model_wrote_it() {
+    use ndms_assistant::{ModelReply, ToolCall, ToolDescriptor};
     let tool = ToolDescriptor {
         name: "search_skills".into(),
         group: "Skills".into(),
@@ -800,13 +800,22 @@ fn explicit_tool_requests_accept_only_one_offered_function_with_object_arguments
                     &mut |_| (),
                 )
         };
-        for _ in 0..2 {
-            assert!(
-                matches!(send(),Ok(ModelReply::ToolCall{name,arguments,..}) if name=="search_skills" && arguments==json!({"query":"filter"}))
-            );
-        }
-        for _ in 0..2 {
-            assert!(matches!(send(), Err(AssistantError::InvalidModelResponse)));
+        let call = |name: &str, arguments| ToolCall {
+            id: None,
+            name: name.into(),
+            arguments,
+        };
+        let search = call("search_skills", Some(json!({"query":"filter"})));
+        // Nota passes on every call (ModelResponder.cs:192). Whoever runs them refuses a tool
+        // that was not offered and arguments that are not an object (ToolExecutor.cs:112, 122).
+        for calls in [
+            vec![search.clone()],
+            vec![search.clone(), search],
+            vec![call("undo", Some(json!({})))],
+            vec![call("search_skills", None)],
+        ] {
+            let text = String::new();
+            assert_eq!(send().unwrap(), ModelReply::Tools { text, calls });
         }
         server.join().unwrap();
     }
@@ -857,15 +866,12 @@ fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
         });
         let cancel = Cancellation::default();
         let tools = std::slice::from_ref(&tool);
-        let ModelReply::ToolCall {
-            id,
-            name,
-            arguments,
-        } = chat.reply(tools, &cancel, &mut |_| ()).unwrap()
+        let ModelReply::Tools { text, mut calls } =
+            chat.reply(tools, &cancel, &mut |_| ()).unwrap()
         else {
             panic!()
         };
-        chat.push_result(id, &name, &arguments, &json!({"bpm":123}))
+        chat.push_results(&text, &[(calls.remove(0), json!({"bpm":123}))])
             .unwrap();
         let cancelled = Cancellation::default();
         cancelled.cancel();
@@ -918,18 +924,24 @@ fn bounded_conversation_keeps_whole_pairs_and_never_resets_the_step_limit() {
     let mut chat = model
         .conversation("Rules", vec![], "Read state", None)
         .unwrap();
+    let call = |name: &str, arguments| ndms_assistant::ToolCall {
+        id: None,
+        name: name.into(),
+        arguments: Some(arguments),
+    };
     for index in 0..25 {
-        chat.push_result(
-            None,
-            "get_device_state",
-            &json!({"index":index}),
-            &json!("合".repeat(8000)),
+        chat.push_results(
+            "",
+            &[(
+                call("get_device_state", json!({"index":index})),
+                json!("合".repeat(8000)),
+            )],
         )
         .unwrap();
     }
     assert_eq!(chat.steps(), 25);
     assert!(matches!(
-        chat.push_result(None, "get_transport", &json!({}), &json!(1)),
+        chat.push_results("", &[(call("get_transport", json!({})), json!(1))]),
         Err(AssistantError::Limit(_))
     ));
     assert!(serde_json::to_vec(chat.messages()).unwrap().len() <= 64 * 1024);

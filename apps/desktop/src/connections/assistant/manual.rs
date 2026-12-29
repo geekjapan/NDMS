@@ -41,7 +41,7 @@ impl Reader {
         self.fallback = None;
     }
 
-    fn begin(&mut self, topic: ManualTopic) -> AssistantAction {
+    pub(super) fn begin(&mut self, topic: ManualTopic) -> AssistantAction {
         self.walk = Some((topic, 0));
         self.entered = true;
         AssistantAction::Guide(self.anchor().unwrap())

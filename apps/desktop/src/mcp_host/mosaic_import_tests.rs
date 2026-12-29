@@ -56,6 +56,21 @@ fn mosaic_import_file_authority_rejects_links_and_unselected_dependencies() {
     let (_, dependencies) = inputs.open().unwrap();
     assert!(dependencies.open("selected.wav").unwrap().is_some());
     assert!(dependencies.open("link.wav").is_err());
+    // Another case names a selected file only when a single one matches.
+    assert!(dependencies.open("Selected.WAV").unwrap().is_some());
+    assert!(dependencies.open("LINK.wav").is_err());
+    assert!(dependencies.open("Unapproved.wav").unwrap().is_none());
+    let twin = pack.join("SELECTED.wav");
+    fs::write(&twin, "").unwrap();
+    let mut both = Inputs {
+        source: inputs.source.clone(),
+        format: MosaicImportFormat::Sfz,
+        dependencies: inputs.dependencies.clone(),
+    };
+    both.add_dependencies(vec![twin]).unwrap();
+    let (_, both) = both.open().unwrap();
+    assert!(both.open("Selected.WAV").unwrap().is_none());
+    assert!(both.open("SELECTED.wav").unwrap().is_some());
     assert!(open_file(&base.join("link-dir/selected.wav")).is_err());
     assert!(open_file(&pack).is_err());
 }

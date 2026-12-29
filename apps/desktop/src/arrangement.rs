@@ -165,7 +165,6 @@ pub struct Arrangement {
     pending_copy: Option<PendingCopy>,
     pending_split: Option<Stamp>,
     narrowed: Option<selection::Narrowed>,
-    shift_extension: Option<Stamp>,
     clip_focus: Option<egui::Id>,
     reveal_moved_clip: Option<(Stamp, ClipId)>,
     drag: Option<ClipDrag>,
@@ -235,7 +234,6 @@ impl Default for Arrangement {
             pending_copy: None,
             pending_split: None,
             narrowed: None,
-            shift_extension: None,
             clip_focus: None,
             reveal_moved_clip: None,
             drag: None,
@@ -373,7 +371,6 @@ impl Arrangement {
         self.pending_unique = None;
         self.pending_copy = None;
         self.narrowed = None;
-        self.shift_extension = None;
     }
 
     pub(crate) fn select_added_track(&mut self, track: TrackId) {
@@ -2413,20 +2410,37 @@ impl Arrangement {
             .is_some_and(|selection| selection.track == track.id)
             || self.headers.selected(track.id);
         let recordable = matches!(track.kind, "Audio" | "MIDI");
-        let controls = if recordable { 89.0 } else { 62.0 } + if show_cue { 27.0 } else { 0.0 };
+        let group = track.kind == "Group";
+        let compact = rect.height() < 68.0;
+        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
+        let route = &tracks[track.number - 1];
+        let show_key = self.automation_mode
+            || self.automation.shows(false, Some(track.id))
+            || crate::song::array(&route["automation"])
+                .iter()
+                .any(|lane| !crate::song::array(&lane["points"]).is_empty());
+        // Nota heads a group with its fold mark, name and one row of keys: automation, M, S, Cue
+        // and Link (ArrangementView.cs:2318-2329). Only the name gives way in a narrow column.
+        // They take its key size and spacing too (3258, 2641), which leaves the name more room.
+        let (side, gap) = if group { (18.0, 4.0) } else { (22.0, 5.0) };
+        let pitch = side + gap;
+        let lane_key = if group && compact && show_key {
+            pitch
+        } else {
+            0.0
+        };
+        let keys = 2 + usize::from(recordable || group) + usize::from(show_cue);
+        let controls = 8.0 + lane_key + pitch * keys as f32;
         let content_bottom = rect.bottom() - sizing::SEAM;
         let target = Rect::from_min_max(
             rect.min,
             pos2((rect.right() - controls).max(rect.left()), rect.bottom()),
         );
-        let compact = rect.height() < 68.0;
         let compact_override = compact
             && session
                 .overridden_automation(Some(track.id))
                 .next()
                 .is_some();
-        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
-        let route = &tracks[track.number - 1];
         let live_freeze = session.live_freeze_link(track.id);
         let live_status = live_freeze.map(|link| {
             track_menu
@@ -2501,11 +2515,7 @@ impl Arrangement {
             response.request_focus();
         }
         self.headers.register_focus(&response);
-        let group_link = (track.kind == "Group").then(|| {
-            tracks
-                .get(track.number - 1)
-                .is_some_and(|track| track["editLink"] == true)
-        });
+        let group_link = group.then(|| route["editLink"] == true);
         let stamp = session.stamp();
         TrackMenu::context(&response, |ui| {
             let targets = ui.data(|data| data.get_temp::<Vec<TrackId>>(menu_targets));
@@ -2665,11 +2675,6 @@ impl Arrangement {
             Stroke::new(1.0, themed(LINE)),
         );
         let key = Some(track.id);
-        let show_key = self.automation_mode
-            || self.automation.shows(false, key)
-            || crate::song::array(&route["automation"])
-                .iter()
-                .any(|lane| !crate::song::array(&lane["points"]).is_empty());
         let picker = Rect::from_min_max(
             rect.min
                 + if compact {
@@ -2677,7 +2682,15 @@ impl Arrangement {
                 } else {
                     vec2(33., 35.)
                 },
-            pos2(target.right() - 3., content_bottom),
+            // A group's keys stay on its title row, so the picker has the row below to itself.
+            pos2(
+                if group {
+                    rect.right() - 8.
+                } else {
+                    target.right() - 3.
+                },
+                content_bottom,
+            ),
         );
         let title_center = if picker.height() >= 20. || frozen {
             12.
@@ -2685,17 +2698,16 @@ impl Arrangement {
             (content_bottom - rect.top()) / 2.
         };
         if show_key {
-            let offset = if compact {
-                // The fold mark leads a group's title row, so its key sits after the mark.
-                vec2(
-                    if track.kind == "Group" { 28. } else { 6. },
-                    title_center - 10.,
+            let button = if group && compact {
+                Rect::from_min_size(
+                    pos2(target.right() + gap, rect.top() + title_center - side / 2.0),
+                    vec2(side, side),
                 )
+            } else if compact {
+                Rect::from_min_size(rect.min + vec2(6., title_center - 10.), vec2(20., 20.))
             } else {
-                vec2(7., 36.)
+                Rect::from_min_size(rect.min + vec2(7., 36.), vec2(23., 20.))
             };
-            let size = vec2(if compact { 20. } else { 23. }, 20.);
-            let button = Rect::from_min_size(rect.min + offset, size);
             self.lane_switch(ui, key, button, session, &track.title);
         }
         let show_picker = !frozen
@@ -2711,12 +2723,9 @@ impl Arrangement {
         } else {
             (content_bottom - rect.top()) / 2.
         };
-        let link_on_title = group_link.is_some() && (compact || show_picker);
-        let short_title = processing_audio
-            || compact && (frozen || show_key)
-            || link_on_title
-            || target.width() < 66.0;
-        if track.kind == "Group" {
+        let short_title =
+            processing_audio || compact && (frozen || show_key) || group || target.width() < 66.0;
+        if group {
             let area = Rect::from_center_size(
                 pos2(rect.left() + 17., rect.top() + title_y),
                 vec2(18., 18.),
@@ -2729,6 +2738,7 @@ impl Arrangement {
                         egui::Direction::LeftToRight,
                     )),
             );
+            button.spacing_mut().interact_size.y = area.height();
             if crate::mixer::fold_button(
                 &mut button,
                 track,
@@ -2747,27 +2757,20 @@ impl Arrangement {
                 themed(SUBTLE),
             );
         }
-        let title_x = if track.kind == "Group" && compact && show_key {
-            51.0
-        } else if track.kind == "Group" || compact && show_key {
+        let title_x = if group || compact && show_key {
             29.0
         } else if short_title {
             6.0
         } else {
             38.0
         };
-        let link_size = if compact { 36.0 } else { 45.0 };
-        let link_rightmost = target.right() - link_size - 3.0;
-        let link_left = if show_picker {
-            link_rightmost
+        // The second line of a taller header starts after the automation key.
+        let detail_x = if show_key && !compact {
+            f32::max(title_x, 34.0)
         } else {
-            (rect.left() + 84.0).min(link_rightmost)
+            title_x
         };
-        let mut title_right = if link_on_title {
-            link_left
-        } else {
-            target.right()
-        };
+        let mut title_right = target.right();
         if self
             .takes
             .disclosure(ui, session, track, target, rect.top() + title_y)
@@ -2852,9 +2855,9 @@ impl Arrangement {
         } else if !compact {
             title(
                 painter.with_clip_rect(target),
-                rect.left_top() + vec2(title_x, 43.0),
+                rect.left_top() + vec2(detail_x, 43.0),
                 &track_kind,
-                target.width() - title_x - 1.0,
+                target.width() - detail_x - 1.0,
                 11.0,
                 themed(MUTED),
             );
@@ -2862,9 +2865,9 @@ impl Arrangement {
         if let Some(status) = live_status.filter(|_| !compact && !show_picker) {
             title(
                 painter.with_clip_rect(target),
-                rect.left_top() + vec2(title_x, 58.0),
+                rect.left_top() + vec2(detail_x, 58.0),
                 status,
-                target.width() - title_x - 5.0,
+                target.width() - detail_x - 5.0,
                 11.0,
                 ice,
             );
@@ -2873,7 +2876,7 @@ impl Arrangement {
             let (x, y, height, size) = if compact {
                 (title_x, 12.0, 12.0, 10.0)
             } else {
-                (title_x, 50.0, 16.0, 11.0)
+                (detail_x, 50.0, 16.0, 11.0)
             };
             let label = Rect::from_min_size(
                 rect.left_top() + vec2(x, y),
@@ -2890,63 +2893,34 @@ impl Arrangement {
                 .sense(Sense::hover()),
             );
         }
-        let link_rect = if let Some(linked) = group_link {
-            let (y, height) = if show_picker && !compact {
-                let height = ui.spacing().interact_size.y.max(20.0);
-                (picker.top() - height - 2.0, height)
-            } else if compact {
-                (rect.top() + title_y - 10.0, 20.0)
-            } else {
-                (rect.top() + 33.0, 20.0)
-            };
-            let key = Rect::from_min_size(pos2(link_left, y), vec2(link_size, height));
-            let response = ui
-                .push_id(
-                    ("group-link", track.id, stamp.generation, stamp.revision),
-                    |ui| ui.place(key, state_button("Link", linked, SOLO)),
-                )
-                .inner
-                .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
-            response.widget_info(|| {
-                WidgetInfo::selected(
-                    WidgetType::Checkbox,
-                    response.enabled(),
-                    linked,
-                    format!("Arrangement link tracks in {}", track.title),
-                )
-            });
-            if response.clicked() {
-                commands.push(Command::SetGroupLink {
-                    track: track.id,
-                    on: !linked,
-                });
-            }
-            response.interact_rect
-        } else {
-            Rect::NOTHING
-        };
         if track.kind != "Return" {
             let title = Rect::from_min_max(
                 target.min,
                 pos2(target.right(), (target.top() + 32.0).min(content_bottom)),
             );
-            self.start_header_drag(&response, ui, title, link_rect, track.id, stamp);
+            self.start_header_drag(&response, ui, title, track.id, stamp);
         }
         let mute = Rect::from_min_size(
             pos2(
-                target.right() + 5.0,
-                if recordable && !compact {
-                    rect.top() + 12.0
+                target.right() + gap + lane_key,
+                (if group && compact {
+                    rect.top() + title_center
+                } else if (recordable || group) && !compact {
+                    rect.top() + 23.0
                 } else if !compact {
-                    rect.center().y - 11.0
+                    rect.center().y
                 } else {
-                    (content_bottom + rect.top()) / 2.0 - 11.0
-                },
+                    (content_bottom + rect.top()) / 2.0
+                }) - side / 2.0,
             ),
-            vec2(22.0, 22.0),
+            vec2(side, side),
         );
-        let solo = mute.translate(vec2(27.0, 0.0));
+        let solo = mute.translate(vec2(pitch, 0.0));
         let cell = radius(RadiusStep::Cell, 4);
+        // The theme's control size would stretch the keys over each other and the row's seam.
+        let spacing = ui.spacing().clone();
+        ui.spacing_mut().interact_size.y = mute.height();
+        ui.spacing_mut().button_padding = vec2(2.0, 2.0);
         if ui
             .place(
                 mute,
@@ -2973,7 +2947,7 @@ impl Arrangement {
                 value: !track.solo,
             });
         }
-        let after_solo = solo.translate(vec2(27.0, 0.0));
+        let after_solo = solo.translate(vec2(pitch, 0.0));
         if show_cue {
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -3001,14 +2975,38 @@ impl Arrangement {
                     .max_rect(picker)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            *ui.spacing_mut() = spacing.clone();
             midi_source_picker(&mut ui, track, route, session, song, commands);
         }
+        let last = after_solo.translate(vec2(if show_cue { pitch } else { 0.0 }, 0.0));
+        if let Some(linked) = group_link {
+            let response = ui
+                .push_id(
+                    ("group-link", track.id, stamp.generation, stamp.revision),
+                    |ui| ui.place(last, state_button("🔗", linked, SOLO).corner_radius(cell)),
+                )
+                .inner
+                .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::Checkbox,
+                    response.enabled(),
+                    linked,
+                    format!("Arrangement link tracks in {}", track.title),
+                )
+            });
+            if response.clicked() {
+                commands.push(Command::SetGroupLink {
+                    track: track.id,
+                    on: !linked,
+                });
+            }
+        }
         if recordable {
-            let arm = after_solo.translate(vec2(if show_cue { 27.0 } else { 0.0 }, 0.0));
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("header-arm", track.id))
-                    .max_rect(arm)
+                    .max_rect(last)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             links.arm_button(
@@ -3016,10 +3014,11 @@ impl Arrangement {
                 stamp,
                 track.id,
                 &format!("Arrangement arm {}", track.title),
-                arm.height(),
+                last.height(),
                 commands,
             );
         }
+        *ui.spacing_mut() = spacing;
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         crate::midi_monitor::marks::track_row(ui, &header, rect, track.id);
     }
@@ -3147,7 +3146,6 @@ impl Arrangement {
                 },
             );
         } else if selecting && !range_context {
-            self.shift_extension = None;
             self.headers.reset_selection();
             let add = !copying && (modifiers.shift || modifiers.command || modifiers.ctrl);
             let narrow = response.clicked() && !add && !shaping;

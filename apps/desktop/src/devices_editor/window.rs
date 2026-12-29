@@ -434,11 +434,13 @@ impl DeviceEditor {
                 }),
             _ => None,
         };
-        let width = match view {
-            Some((_, true)) => 280.0,
-            Some((_, false)) => 720.0,
-            None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => 960.0,
-            None => 480.0,
+        let [width, height] = match view {
+            Some((_, true)) => [280.0, 600.0],
+            Some((_, false)) => [720.0, 600.0],
+            None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => [960.0, 600.0],
+            // Auto Filter, Forge and Prism: the centre and side columns with their last rows.
+            None if stage == DeviceKind::Audio && matches!(builtin, 7 | 17 | 21) => [720.0, 720.0],
+            None => [480.0, 600.0],
         };
         let title = format!("{name} · {track_name}");
         let voices = self
@@ -470,7 +472,7 @@ impl DeviceEditor {
             id,
             ViewportBuilder::default()
                 .with_title(&title)
-                .with_inner_size([width, 600.0])
+                .with_inner_size([width, height])
                 .with_min_inner_size([280.0, 240.0]),
             language,
             |ctx, class| {
@@ -696,7 +698,7 @@ impl DeviceEditor {
                     egui::Window::new(&title)
                         .id(egui::Id::new(("detached-device-editor", target)))
                         .open(&mut open)
-                        .default_size([width - 20.0, 570.0])
+                        .default_size([width - 20.0, height - 30.0])
                         .min_width(260.0)
                         .collapsible(false)
                         .show(ctx, &mut content);

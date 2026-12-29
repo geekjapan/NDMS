@@ -92,6 +92,12 @@ impl PluginControl {
         Ok(())
     }
 
+    /// An instrument's values in the order of its parameters, as they were after its saved
+    /// state was restored. An unreadable control is NaN. Empty until the worker is ready.
+    pub fn starting_values(&self) -> &[f32] {
+        self.status.values.get().map_or(&[], AsRef::as_ref)
+    }
+
     pub fn poll_event(&mut self) -> Option<PluginEvent> {
         self.events.pop().ok()
     }
@@ -125,6 +131,7 @@ impl Drop for PluginControl {
 
 struct PlaybackStatus {
     info: OnceLock<PluginInfo>,
+    values: OnceLock<Box<[f32]>>,
     // Zero means the effect has no active worker.
     revision: AtomicU64,
     latency_frames: AtomicU32,
@@ -456,6 +463,7 @@ fn start_worker(
     }
     let status = Arc::new(PlaybackStatus {
         info: OnceLock::new(),
+        values: OnceLock::new(),
         revision: AtomicU64::new(0),
         latency_frames: AtomicU32::new(0),
         continuity: AtomicU64::new(0),
@@ -567,6 +575,9 @@ impl PlaybackWorker {
         if !host.supports_au_workgroup {
             self.workgroup = None;
         }
+        if host.info().instrument {
+            let _ = self.status.values.set(starting_values(&mut host)?);
+        }
         let mut revision = 1;
         self.status
             .latency_frames
@@ -632,6 +643,17 @@ impl PlaybackWorker {
     }
 }
 
+fn starting_values(host: &mut PluginHost) -> Result<Box<[f32]>, PluginError> {
+    let ids: Vec<_> = host.info().parameters.iter().map(|p| p.id).collect();
+    ids.into_iter()
+        .map(|id| match host.parameter(id) {
+            Ok(value) => Ok(value),
+            Err(PluginError::InvalidRequest(_) | PluginError::Rejected(_)) => Ok(f32::NAN),
+            Err(error) => Err(error),
+        })
+        .collect()
+}
+
 fn handle_command(
     host: &mut PluginHost,
     command: PluginCommand,
@@ -690,6 +712,7 @@ mod tests {
         let (mut render_output, output) = RingBuffer::new(4);
         let status = Arc::new(PlaybackStatus {
             info: OnceLock::new(),
+            values: OnceLock::new(),
             revision: AtomicU64::new(1),
             latency_frames: AtomicU32::new(0),
             continuity: AtomicU64::new(0),
@@ -760,6 +783,7 @@ mod tests {
         let (mut render_output, output) = RingBuffer::new(12);
         let status = Arc::new(PlaybackStatus {
             info: OnceLock::new(),
+            values: OnceLock::new(),
             revision: AtomicU64::new(1),
             latency_frames: AtomicU32::new(17),
             continuity: AtomicU64::new(0),

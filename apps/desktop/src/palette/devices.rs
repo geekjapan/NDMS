@@ -814,21 +814,28 @@ pub(crate) struct PendingKit {
     viewport: egui::ViewportId,
     target: Target,
     keep_open: bool,
-    kind: i32,
     kit: &'static Kit,
+    name: String,
+    usage: UsageKey,
 }
 
 impl Desktop {
-    pub(crate) fn finish_palette_kit(&mut self, ctx: &Context, previous: Stamp, track: TrackId) {
+    /// Reports whether the palette asked for the kit that has just landed on `track`.
+    pub(crate) fn finish_palette_kit(
+        &mut self,
+        ctx: &Context,
+        previous: Stamp,
+        track: TrackId,
+    ) -> bool {
         let Some(request) = self
             .palette_kit
             .take()
             .filter(|request| request.stamp == previous)
         else {
-            return;
+            return false;
         };
         let Some(workspace) = &self.workspace else {
-            return;
+            return false;
         };
         let session = &workspace.session;
         let stamp = session.stamp();
@@ -849,14 +856,13 @@ impl Desktop {
                 })
         };
         if !matches_kit || stamp == previous {
-            return;
+            return false;
         }
-        self.palette_usage
-            .record(UsageKey::Kit(request.kind, kit.id.as_str().into()), true);
+        self.palette_usage.record(request.usage, true);
         self.palette_undo = Some(UndoNotice {
             viewport: request.viewport,
             stamp,
-            message: format!("Applied {}", kit.name),
+            message: format!("Applied {}", request.name),
             expires: ctx.input_for(request.viewport, |input| input.time) + 5.0,
         });
         if request.keep_open
@@ -871,6 +877,54 @@ impl Desktop {
             palette.focus_search = true;
             ctx.request_repaint_of(request.viewport);
         }
+        true
+    }
+
+    /// Rhythm arrives with its default kit, prepared off the UI thread, in one edit. Returns the
+    /// kit when the item went that way.
+    fn insert_palette_rhythm(&self, insert: &Insert, ctx: &Context) -> Option<&'static Kit> {
+        use crate::arrangement::add_track::{AddTrack, NewTrack};
+        use crate::browser::{
+            DEFAULT_RHYTHM_KIT,
+            device_drop::{self, Placement, RHYTHM},
+        };
+        let item = &insert.item;
+        if !matches!(item.source, Source::Builtin)
+            || (item.stage, item.builtin) != (DeviceKind::Instrument, RHYTHM)
+        {
+            return None;
+        }
+        let kit = factory_kits()
+            .iter()
+            .find(|kit| kit.id == DEFAULT_RHYTHM_KIT)?;
+        let target = match insert
+            .target
+            .resolve(
+                item.stage,
+                item.builtin,
+                &item.source,
+                insert.mode,
+                self.workspace.as_ref()?,
+            )
+            .ok()?
+        {
+            Destination::New => device_drop::Target::AddTrack(AddTrack {
+                kind: NewTrack::RHYTHM,
+                after: None,
+            }),
+            Destination::Insert { track, .. }
+            | Destination::Replace { track, .. }
+            | Destination::ReplaceInstrument { track } => device_drop::Target::Track {
+                track,
+                scene: 0,
+                // The palette has already asked about an instrument whose routing goes with it.
+                placement: Placement::ReplaceInstrument { ask: false },
+            },
+            // Nota adds a plain Rhythm to a rack chain or pad.
+            Destination::Rack { .. } | Destination::Apply { .. } => return None,
+        };
+        device_drop::Source::Builtin(item.stage, item.builtin).queue(ctx, insert.stamp, target);
+        Some(kit)
     }
 
     pub(crate) fn insert_palette_item(&mut self, insert: Insert, ctx: &Context) {
@@ -922,17 +976,12 @@ impl Desktop {
                 insert.item.builtin == 12,
             )
             .enqueue(ctx, &workspace.session, track);
-            self.palette_kit = Some(PendingKit {
-                stamp: insert.stamp,
-                viewport: self.palette_host,
-                target: insert.target,
-                keep_open: insert.mode.keep_open,
-                kind: insert.item.builtin,
-                kit,
-            });
-            if !insert.mode.keep_open {
-                self.toggle_palette(ctx);
-            }
+            self.await_palette_kit(insert, kit, kit.name.clone(), ctx);
+            return;
+        }
+        if let Some(kit) = self.insert_palette_rhythm(&insert, ctx) {
+            let name = insert.item.name.clone();
+            self.await_palette_kit(insert, kit, name, ctx);
             return;
         }
         let (track, index, commands, new_track) = match insert.commands(workspace, &self.browser) {
@@ -998,6 +1047,28 @@ impl Desktop {
                 ctx.request_repaint_of(self.palette_host);
             }
         } else if self.palette.is_some() {
+            self.toggle_palette(ctx);
+        }
+    }
+
+    fn await_palette_kit(
+        &mut self,
+        insert: Insert,
+        kit: &'static Kit,
+        name: String,
+        ctx: &Context,
+    ) {
+        let item = &insert.item;
+        self.palette_kit = Some(PendingKit {
+            stamp: insert.stamp,
+            viewport: self.palette_host,
+            target: insert.target,
+            keep_open: insert.mode.keep_open,
+            kit,
+            name,
+            usage: item.source.usage_key(item.stage, item.builtin, &item.name),
+        });
+        if !insert.mode.keep_open {
             self.toggle_palette(ctx);
         }
     }

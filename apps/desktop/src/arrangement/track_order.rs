@@ -534,7 +534,6 @@ impl Arrangement {
         response: &egui::Response,
         ui: &Ui,
         title: Rect,
-        link_rect: Rect,
         track: TrackId,
         stamp: Stamp,
     ) {
@@ -546,7 +545,6 @@ impl Arrangement {
                     .filter(|_| !input.modifiers.any())
             })
             && title.contains(press)
-            && !link_rect.contains(press)
         {
             self.headers.drag = Some(HeaderDrag {
                 track,
