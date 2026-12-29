@@ -18,6 +18,7 @@ mod midi;
 mod model;
 mod scope;
 mod shortcuts;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +47,7 @@ pub(in crate::studio) struct Editor {
     projection: Option<(Stamp, Graph)>,
     approval_revision: u64,
     patch: Option<(Stamp, Port)>,
+    refusal: Option<status::Refusal>,
     cables: cables::Selection,
     cv: cv::Editor,
     cv_scopes: scope::Editor,
@@ -200,6 +202,7 @@ impl Editor {
         if scope_changed {
             self.scope = scope;
             self.patch = None;
+            self.refusal = None;
             self.cv = cv::Editor::default();
             self.focused = None;
         }
@@ -870,14 +873,13 @@ impl Editor {
                                     self.cv = cv::Editor::default();
                                     self.patch = Some((stamp, port));
                                 }
-                                if jack == Jack::Midi {
-                                    if self.patch == Some((stamp, port)) {
-                                        egui::Tooltip::for_widget(&response).show(|ui| {
-                                            ui.label(midi::hint(language));
-                                        });
-                                    } else {
-                                        response.clone().on_hover_text(midi::hint(language));
-                                    }
+                                let hint = status::hint(jack, language);
+                                if self.patch == Some((stamp, port)) {
+                                    egui::Tooltip::for_widget(&response).show(|ui| {
+                                        ui.label(hint);
+                                    });
+                                } else {
+                                    response.clone().on_hover_text(hint);
                                 }
                                 if cv_source {
                                     if response.clicked() {
@@ -1040,6 +1042,7 @@ impl Editor {
                     let cancelled = ui.input_mut(|i| {
                         !i.focused || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                     });
+                    let mut refusal = Some(status::Refusal::Cancelled);
                     if let Some(pointer) = position {
                         if let Some(start) = anchor(from, true) {
                             ui.painter().add(curve(
@@ -1070,6 +1073,7 @@ impl Editor {
                             );
                             if released {
                                 self.cv.drop_track(graph, from, strip);
+                                refusal = None;
                             }
                         } else if !cancelled
                             && (released || cv_control.is_some())
@@ -1105,19 +1109,26 @@ impl Editor {
                             );
                             if released && let Some(command) = direct {
                                 input.commands.push(command);
+                                refusal = None;
                             } else if released {
-                                if from.1 == Jack::Cv {
+                                let accepted = if from.1 == Jack::Cv {
                                     self.cv.drop_drag(graph, session, from, to, input);
+                                    cv::Editor::accepts_drag(graph, from, to)
                                 } else {
-                                    input
-                                        .commands
-                                        .extend(graph.command(session, strips, from, to, true));
-                                }
+                                    let command = graph.command(session, strips, from, to, true);
+                                    let accepted = command.is_some();
+                                    input.commands.extend(command);
+                                    accepted
+                                };
+                                refusal = (!accepted)
+                                    .then(|| status::Refusal::of(graph, session, strips, from, to))
+                                    .flatten();
                             }
                         }
                     }
                     if released || !held || cancelled {
                         self.patch = None;
+                        self.refusal = refusal;
                     }
                 }
                 origin
@@ -1132,6 +1143,12 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.refusal = None;
+        }
+        if let Some(refusal) = self.refusal {
+            refusal.show(ui, viewport.inner_rect, language);
+        }
         if device_edits
             && let Some(track) = scope
             && let Some(insert) =

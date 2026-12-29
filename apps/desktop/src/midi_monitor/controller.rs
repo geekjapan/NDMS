@@ -499,7 +499,7 @@ impl Controller {
                 connection: self.connection_revision,
                 armed: self.learn_armed.is_some(),
                 pending: match &self.pending {
-                    Some(LearnTarget::Device(target)) => target.midi_parameter(),
+                    Some(LearnTarget::Device(target)) => target.card_parameter(),
                     _ => None,
                 },
                 mapped: if self.learn_armed.is_some() {
@@ -510,7 +510,7 @@ impl Controller {
                             binding.visible(self.preferences.source.as_ref(), Some(session))
                         })
                         .filter_map(|binding| {
-                            Some((binding.midi_parameter()?, binding.source_label()?))
+                            Some((binding.card_parameter()?, binding.source_label()?))
                         })
                         .collect()
                 } else {
@@ -544,13 +544,13 @@ impl Controller {
                 card_learn::Intent::Cancel if state.armed => {
                     if let Some(LearnTarget::Device(target)) = &self.pending
                         && state.pending.is_some()
-                        && state.pending == target.midi_parameter()
+                        && state.pending == target.card_parameter()
                     {
                         self.pending = None;
                     }
                 }
                 card_learn::Intent::Pick(track, device, index) if state.armed => {
-                    if let Some(target) = device::Target::for_midi(session, track, device, index) {
+                    if let Some(target) = device::Target::for_card(session, track, device, index) {
                         self.learn_target(LearnTarget::Device(target));
                     }
                 }
