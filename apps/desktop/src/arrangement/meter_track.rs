@@ -55,6 +55,7 @@ impl Draft {
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
+        meter: &MeterMap,
         language: Language,
         open: &mut bool,
     ) -> Option<Command> {
@@ -72,12 +73,15 @@ impl Draft {
             egui::Grid::new("meter-editor-fields").show(ui, |ui| {
                 let edit_bar = self.from_bar != Some(0);
                 ui.label(tr("Bar"));
-                ui.add_enabled(
+                let bar = ui.add_enabled(
                     edit_bar,
                     egui::DragValue::new(&mut self.display_bar)
                         .range(1..=(MAX_BAR + 1).max(self.original.bar + 1)),
-                )
-                .widget_info(|| WidgetInfo::labeled(WidgetType::DragValue, edit_bar, tr("Bar")));
+                );
+                if bar.changed() {
+                    self.error = None;
+                }
+                bar.widget_info(|| WidgetInfo::labeled(WidgetType::DragValue, edit_bar, tr("Bar")));
                 ui.end_row();
                 ui.label(tr("Numerator"));
                 ui.add(
@@ -124,6 +128,13 @@ impl Draft {
             .inner
         });
         let command = response?.inner?;
+        if let Command::SetMeterMarker { from_bar, bar, .. } = command
+            && from_bar != Some(bar)
+            && meter.at_bar(bar).marker.bar == bar
+        {
+            self.error = Some(tr("This bar already has a time signature.").into());
+            return None;
+        }
         match session.preview(session.stamp(), std::slice::from_ref(&command)) {
             Ok(_) => Some(command),
             Err(error) => {
@@ -261,7 +272,7 @@ impl MeterTrack {
         match gesture {
             Gesture::Edit(draft) => {
                 let mut open = true;
-                let command = draft.show(ui, session, language, &mut open);
+                let command = draft.show(ui, session, meter, language, &mut open);
                 if !open || command.is_some() {
                     self.gesture = None;
                 }

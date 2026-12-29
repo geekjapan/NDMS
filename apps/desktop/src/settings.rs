@@ -773,6 +773,7 @@ impl Language {
             "Denominator" => "拍子の分母",
             "Delete marker" => "マーカーを削除",
             "Apply meter" => "拍子を適用",
+            "This bar already has a time signature." => "この小節にはすでに拍子があります。",
             "+ Add" => "+ 追加",
             "Add a time signature at the playhead" => "再生ヘッドの位置に拍子を追加",
             "Edit time signature at bar" => "拍子を編集する小節",

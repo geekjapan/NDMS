@@ -144,6 +144,44 @@ fn meter_track_view_menu_and_double_click_allow_a_new_denominator() {
 }
 
 #[test]
+fn meter_track_names_a_bar_in_use_in_the_chosen_language_until_the_bar_changes() {
+    use crate::settings::Language;
+
+    for (language, message, bar, apply) in [
+        (
+            Language::English,
+            "This bar already has a time signature.",
+            "Bar",
+            "Apply meter",
+        ),
+        (
+            Language::Japanese,
+            "この小節にはすでに拍子があります。",
+            "小節",
+            "拍子を適用",
+        ),
+    ] {
+        let mut ui = Harness::new(48.);
+        ui.app.settings.current.language = language;
+        ui.app.settings.current.arrangement_show_meter_track = true;
+        ui.app.playback.beat = 3.2;
+        let shown = ui.frame(vec![]);
+        let add = language.text("+ Add");
+        let editor = click(&mut ui, at(&shown, add), PointerButton::Primary);
+        let editor = ui.frame(vec![set_number(&editor, bar, 3.)]);
+        let refused = click(&mut ui, at(&editor, apply), PointerButton::Primary);
+        assert!(paints_text(&refused, message, SCREEN), "{language:?}");
+        assert_eq!(ui.workspace().session.stamp().revision, 0);
+
+        ui.frame(vec![set_number(&refused, bar, 2.)]);
+        let changed = ui.frame(vec![]);
+        assert!(!paints_text(&changed, message, SCREEN), "{language:?}");
+        click(&mut ui, at(&changed, apply), PointerButton::Primary);
+        assert_eq!(ui.workspace().song.meter.at_beat(4.).marker.bar, 1);
+    }
+}
+
+#[test]
 fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids() {
     let mut ui = Harness::new(48.);
     ui.app.show_mixer = false;
