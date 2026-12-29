@@ -3000,3 +3000,98 @@ fn saved_bass_pad_opens_its_panel_and_edits_only_the_nested_instrument() {
         .unwrap();
     assert_eq!(reopened.rack_state(id).unwrap(), after);
 }
+
+#[test]
+fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        name: "Room FX".into(),
+        effects: vec![
+            Child {
+                kind: 4,
+                ..Default::default()
+            },
+            Child {
+                kind: 20,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let (doc, state) = project()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"][0]["state"] = json!(state);
+    let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    test.open_control("Audio Effect Rack");
+    test.open_control("Room FX");
+    test.open_control("Chamber: Dedicated device editor");
+    test.until_visible("Load IR…");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.wav");
+    let mut frames = vec![[0.0; 2]; 1024];
+    frames[0] = [0.5, -0.25];
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav(&path)
+    .unwrap();
+    let before = test.session().stamp();
+    let begin = |test: &mut DesktopTest| {
+        test.frame(vec![]);
+        let point =
+            crate::devices_editor::tests::text_position(&test.shapes, "IR waveform unavailable");
+        let button = |pressed| Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        test.frame(vec![Event::PointerMoved(point), button(true)]);
+        egui::DragAndDrop::set_payload(&test.ctx, crate::browser::BrowserAudio(path.clone()));
+        test.frame(vec![Event::PointerMoved(point)]);
+        let (_, edits) = test.frame(vec![button(false)]);
+        assert!(edits.is_empty());
+        let request = test
+            .app
+            .device_editor
+            .effect_request
+            .take()
+            .expect("rack IR request");
+        test.app.card_request(&test.ctx, request).unwrap();
+        assert!(test.app.card_job.is_some());
+    };
+    let finish = |test: &mut DesktopTest, error| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while test.app.card_job.is_some() {
+            assert!(Instant::now() < deadline);
+            test.app.tick_card_job(&test.ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let notice = test.app.notice.take().unwrap();
+        assert_eq!(notice.error, error, "{}", notice.message);
+    };
+    begin(&mut test);
+    finish(&mut test, false);
+    assert_eq!(test.session().stamp().revision, before.revision + 1);
+    let loaded = test.session().rack_state(test.rack).unwrap();
+    assert_eq!(loaded.chains[0].effects[0], rack.chains[0].effects[0]);
+    let chamber = &loaded.chains[0].effects[1];
+    assert_eq!(chamber.params[6], 1.0);
+    assert_eq!(&chamber.payload.bytes().unwrap()[16..24], b"Sample 2");
+    test.until_visible("Load IR…");
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), rack);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
+    test.until_visible("Load IR…");
+    begin(&mut test);
+    test.app.device_editor.close_window();
+    finish(&mut test, true);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
+}

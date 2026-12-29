@@ -15,7 +15,7 @@ use crate::{
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
-use ndms_session::Stamp;
+use ndms_session::{PreparedSampleTarget, Stamp};
 
 const IR: usize = 6;
 const START: usize = 7;
@@ -49,10 +49,21 @@ const IR_NAMES: [&str; 17] = [
 ];
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let target = panel
+        .session
+        .device_order()
+        .any(|id| id == panel.card.id)
+        .then_some(PreparedSampleTarget::Chamber {
+            device: panel.card.id,
+        });
+    draw(ui, panel, target);
+}
+
+pub(super) fn draw(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedSampleTarget>) {
     let controls = Controls::new(panel);
     match tabs(ui, &["Convolution", "Algorithm", "EQ · Mod", "Mix"]) {
         0 => {
-            convolution(ui, panel);
+            convolution(ui, panel, target);
             convolution_controls(ui, panel, &controls);
         }
         1 => decay(ui, panel),
@@ -228,8 +239,7 @@ fn convolution_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls)
     controls.segments(ui, panel, 42, "Quality", &["Eco", "Mid", "High"]);
 }
 
-fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
+fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedSampleTarget>) {
     let ir = choice(panel.value(IR), IR_NAMES.len() - 1);
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("chamber-ir-preset")
@@ -243,7 +253,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
                     }
                 }
             });
-        if has_track_device && ui.button("Load IR…").clicked() {
+        if target.is_some() && ui.button("Load IR…").clicked() {
             panel.load_ir(None);
         }
     });
@@ -255,32 +265,33 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
     ) else {
         return;
     };
-    if has_track_device {
-        ClipSample::drop_on(
-            ui,
-            rect,
-            ndms_session::PreparedSampleTarget::Chamber {
-                device: panel.card.id,
-            },
-        );
+    let gesture = gesture.filter(|_| !egui::DragAndDrop::has_any_payload(ui.ctx()));
+    if let Some(target) = &target {
+        ClipSample::drop_on(ui, rect, target.clone());
+        if let Some((
+            crate::browser::AudioDrop::File(path) | crate::browser::AudioDrop::Library(path),
+            _,
+        )) = crate::browser::take_audio_drop(ui, rect)
+        {
+            panel.load_ir(Some(path));
+        }
         let response = ui.interact(rect, ui.id().with("chamber-ir-drop"), Sense::hover());
         if response.dnd_hover_payload::<BrowserAudio>().is_some() {
             ui.painter()
                 .rect_stroke(rect, 3, Stroke::new(2.0, AMBER), StrokeKind::Inside);
-            if let Some(payload) = response.dnd_release_payload::<BrowserAudio>() {
-                panel.load_ir(Some(payload.0.clone()));
-            }
         }
     }
 
     let missing_user_ir = ir == IR_NAMES.len() - 1
         && (scope(panel, 16).is_some_and(|v| v < 0.5)
-            || (panel.observer.is_none() && panel.card.value["state"].is_null()));
+            || (panel.observer.is_none()
+                && !panel.card.value["state"].is_string()
+                && panel.card.value["hasUserIr"] != true));
     if missing_user_ir {
         ui.painter().with_clip_rect(rect).text(
             rect.center(),
             Align2::CENTER_CENTER,
-            if has_track_device {
+            if target.is_some() {
                 "Drop an audio file here"
             } else {
                 "User IR unavailable"

@@ -57,6 +57,10 @@ pub(crate) enum Request {
     ExportMono(&'static str, u32, Vec<f32>),
     DeviceAction(ndms_effects::DeviceAction),
     LoadIr(Option<std::path::PathBuf>),
+    LoadRackIr(
+        ndms_session::PreparedSampleTarget,
+        Option<std::path::PathBuf>,
+    ),
     LoadGrain(std::path::PathBuf),
 }
 
@@ -97,6 +101,7 @@ fn renderer(kind: u32) -> Option<fn(&mut Ui, &mut Panel<'_>)> {
 }
 
 pub(super) enum View {
+    RackChamber(ndms_session::PreparedSampleTarget),
     Compact(bool),
     Xl(f32),
 }
@@ -135,13 +140,15 @@ pub(super) fn show(
     let modular_small = match view {
         Some(View::Compact(small)) => Some(small),
         Some(View::Xl(_)) => Some(false),
-        None => None,
+        Some(View::RackChamber(_)) | None => None,
     };
     let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
         let response = ui
             .scope(|ui| {
-                if kind == 19 {
+                if let (20, Some(View::RackChamber(destination))) = (kind, &view) {
+                    chamber::draw(ui, &mut panel, Some(destination.clone()));
+                } else if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
                 } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {
                     auto_filter::show_at_height(ui, &mut panel, Some(*height));
