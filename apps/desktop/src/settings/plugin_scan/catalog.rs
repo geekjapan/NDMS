@@ -118,12 +118,15 @@ impl Store {
         }
         private::verify_directory(directory)?;
         let path = record.file(directory);
-        if record.failed
-            && let Ok(previous) = Record::read(&path)
+        if let Ok(previous) = Record::read(&path)
             && previous.digest == record.digest
             && previous.format == record.format
         {
-            record.plugins = previous.plugins;
+            // A file picked by hand can lie outside the scan folders.
+            record.from_settings &= previous.from_settings;
+            if record.failed {
+                record.plugins = previous.plugins;
+            }
         }
         let bytes = serde_json::to_vec(&record)?;
         if bytes.len() as u64 > RECORD_LIMIT {
@@ -198,10 +201,9 @@ pub(super) struct View {
 impl View {
     pub(super) fn poll(
         &mut self,
-        ui: &mut eframe::egui::Ui,
+        ctx: &eframe::egui::Context,
         store: &std::sync::Arc<Store>,
         roots: impl FnOnce() -> Roots,
-        language: super::Language,
         prune: bool,
     ) {
         use std::sync::mpsc::{self, TryRecvError};
@@ -235,9 +237,13 @@ impl View {
             }
         }
         if self.pending.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    pub(super) fn show(&self, ui: &mut eframe::egui::Ui, store: &Store, language: super::Language) {
+        if self.pending.is_some() {
             ui.weak(language.text("Checking previous plug-in scans…"));
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
         }
         if self.history.incomplete {
             ui.weak(language.text("Some previous plug-in scans could not be verified."));
@@ -340,6 +346,38 @@ mod tests {
         fs::remove_file(manual.source_path()).unwrap();
         assert!(store.restore(roots, true).unwrap().records.is_empty());
         assert_eq!(fs::read_dir(store.directory.unwrap()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn f1748_a_hand_picked_file_keeps_its_origin_only_while_it_is_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(root.path()));
+        let manual = fixture(root.path(), "manual.so");
+        let found = fixture(root.path(), "found.so");
+        let listed = |prune| {
+            let history = store.restore(Roots::default(), prune).unwrap();
+            history.records.into_keys().collect::<Vec<_>>()
+        };
+        store.record(&manual, false, Some(&[descriptor()]));
+        store.record(&manual, true, Some(&[descriptor()]));
+        store.record(&found, true, Some(&[descriptor()]));
+        assert_eq!(listed(false), [manual.source_path()]);
+
+        fs::write(manual.source_path(), b"another version").unwrap();
+        assert!(listed(false).is_empty());
+        let changed = StagedBinary::stage(BinaryFormat::Vst2, manual.source_path())
+            .unwrap()
+            .approve();
+        store.record(&changed, true, Some(&[descriptor()]));
+        assert!(listed(false).is_empty());
+        store.record(&changed, false, Some(&[descriptor()]));
+        store.record(&changed, true, None);
+        assert_eq!(listed(true), [changed.source_path()]);
+
+        fs::remove_file(changed.source_path()).unwrap();
+        assert!(listed(true).is_empty());
+        let directory = store.directory.as_ref().unwrap();
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
     }
 
     #[test]
