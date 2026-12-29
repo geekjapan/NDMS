@@ -12,7 +12,7 @@ use ndms_midi::MidiEvent;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::preview::TakePreview;
-use crate::spool::{AudioFrame, Event, Spool, Stop, recover_stopped, write_parameter_checkpoint};
+use crate::spool::{AudioFrame, Event, LockedJournal, Spool, Stop, write_parameter_checkpoint};
 use crate::{CaptureStats, ProjectLoop, Recording, RecordingConfig, RecordingError};
 
 const STOPPED: u64 = 1 << 63;
@@ -382,7 +382,7 @@ pub struct Recorder {
     control_events: Producer<Event>,
     directory: PathBuf,
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<Result<(), RecordingError>>>,
+    worker: Option<JoinHandle<Result<LockedJournal, RecordingError>>>,
     previews: Option<Arc<Mutex<Vec<TakePreview>>>>,
 }
 
@@ -479,14 +479,11 @@ impl Recorder {
     pub fn finish(mut self, stop_frame: u64) -> Result<Recording, RecordingError> {
         self.shared.active.fetch_or(STOPPED, Ordering::AcqRel);
         let worker = self.worker.take().ok_or(RecordingError::Worker)?;
-        worker.join().map_err(|_| RecordingError::Worker)??;
-        recover_stopped(
-            &self.directory,
-            Stop {
-                frame: stop_frame,
-                stats: self.stats(),
-            },
-        )
+        let journal = worker.join().map_err(|_| RecordingError::Worker)??;
+        journal.recover_stopped(Stop {
+            frame: stop_frame,
+            stats: self.stats(),
+        })
     }
 }
 

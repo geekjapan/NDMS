@@ -470,10 +470,22 @@ impl Recording {
 }
 
 pub(crate) struct Spool {
-    directory: PathBuf,
     audio: Vec<AudioWriter>,
     events: BufWriter<File>,
-    _lock: File,
+    journal: LockedJournal,
+}
+
+pub(crate) struct LockedJournal {
+    directory: PathBuf,
+    lock: File,
+}
+
+impl Drop for LockedJournal {
+    fn drop(&mut self) {
+        // Closing our file alone can leave a flock held by a copy briefly
+        // inherited by a concurrently starting child process.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Spool {
@@ -503,15 +515,14 @@ impl Spool {
             .collect();
         let events = BufWriter::new(new_file(&directory.join("events.jsonl"))?);
         Ok(Self {
-            directory,
-            _lock: lock,
             audio,
             events,
+            journal: LockedJournal { directory, lock },
         })
     }
 
     pub fn directory(&self) -> &Path {
-        &self.directory
+        &self.journal.directory
     }
 
     pub fn anchor(
@@ -519,7 +530,7 @@ impl Spool {
         config: &RecordingConfig,
         manual_bpm: Option<f64>,
     ) -> Result<(), RecordingError> {
-        let path = self.directory.join("config.json");
+        let path = self.directory().join("config.json");
         atomic_json(
             &path,
             &JournalConfig {
@@ -528,7 +539,7 @@ impl Spool {
             },
             true,
         )?;
-        let audio = stream::audio_dir(&self.directory);
+        let audio = stream::audio_dir(self.directory());
         self.audio = (0..config.audio.len())
             .map(|lane| AudioWriter::new(&audio, config, lane))
             .collect();
@@ -546,7 +557,7 @@ impl Spool {
     }
 
     pub fn mark_incomplete(&mut self, stats: CaptureStats) -> Result<(), RecordingError> {
-        let path = self.directory.join("events.jsonl");
+        let path = self.directory().join("events.jsonl");
         self.write_event(&path, WireEvent::EventLoss(stats))?;
         at(&path, self.events.flush())?;
         at(&path, self.events.get_ref().sync_all())
@@ -584,7 +595,7 @@ impl Spool {
                 wrote = true;
             }
         }
-        let path = self.directory.join("events.jsonl");
+        let path = self.directory().join("events.jsonl");
         let mut events_written = false;
         for queue in event_queues {
             for _ in 0..queue.slots() {
@@ -615,21 +626,25 @@ impl Spool {
         Ok((wrote || events_written, preview_changed))
     }
 
-    pub fn finish(&mut self) -> Result<(), RecordingError> {
+    pub fn finish(mut self) -> Result<LockedJournal, RecordingError> {
         for writer in &mut self.audio {
             writer.finish()?;
         }
-        let path = self.directory.join("events.jsonl");
+        let path = self.directory().join("events.jsonl");
         at(&path, self.events.flush())?;
         at(&path, self.events.get_ref().sync_all())?;
-        Ok(())
+        // Transfer ownership of the lock to the control thread with no gap
+        // for external recovery between draining and writing the stop marker.
+        Ok(self.journal)
     }
 }
 
-pub(crate) fn recover_stopped(directory: &Path, stop: Stop) -> Result<Recording, RecordingError> {
-    let _lock = lock_existing(directory)?;
-    write_json(&directory.join("stop.json"), &stop)?;
-    recover_locked(directory, Some(stop))
+impl LockedJournal {
+    pub fn recover_stopped(self, stop: Stop) -> Result<Recording, RecordingError> {
+        ensure_regular_file(&self.directory.join("lock"))?;
+        write_json(&self.directory.join("stop.json"), &stop)?;
+        recover_locked(&self.directory, Some(stop))
+    }
 }
 
 /// Finalizes an interrupted journal once its writer has released the directory lock.
@@ -1055,7 +1070,7 @@ fn audio_path(directory: &Path, index: usize) -> PathBuf {
     directory.join(format!("audio-{index}.raw"))
 }
 
-fn lock_existing(directory: &Path) -> Result<File, RecordingError> {
+fn lock_existing(directory: &Path) -> Result<LockedJournal, RecordingError> {
     let path = directory.join("lock");
     ensure_regular_file(&path)?;
     let lock = at(&path, OpenOptions::new().read(true).write(true).open(&path))?;
@@ -1063,7 +1078,10 @@ fn lock_existing(directory: &Path) -> Result<File, RecordingError> {
         path,
         source: error.into(),
     })?;
-    Ok(lock)
+    Ok(LockedJournal {
+        directory: directory.to_owned(),
+        lock,
+    })
 }
 
 pub(crate) fn new_file(path: &Path) -> Result<File, RecordingError> {
@@ -1134,4 +1152,42 @@ pub(crate) fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, RecordingEr
         path: path.to_owned(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drained_journal_stays_exclusive_until_the_control_thread_finishes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
+        new_file(&directory.join("lock")).unwrap();
+        let spool = Spool {
+            audio: vec![],
+            events: BufWriter::new(new_file(&directory.join("events.jsonl")).unwrap()),
+            journal: lock_existing(directory).unwrap(),
+        };
+        let journal = std::thread::spawn(move || spool.finish().unwrap())
+            .join()
+            .unwrap();
+        assert!(lock_existing(directory).is_err());
+        drop(journal);
+        lock_existing(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_journal_unlocks_even_when_a_child_still_has_a_descriptor() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
+        new_file(&directory.join("lock")).unwrap();
+        let guard = lock_existing(directory).unwrap();
+        // A duplicate models the open file description shared between fork and exec.
+        let inherited = guard.lock.try_clone().unwrap();
+        assert!(lock_existing(directory).is_err());
+        drop(guard);
+        let _next = lock_existing(directory).unwrap();
+        drop(inherited);
+    }
 }
