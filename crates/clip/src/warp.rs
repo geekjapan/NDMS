@@ -12,11 +12,11 @@ use std::{
 };
 
 use ndms_media::{Audio, DiskAudio, ScratchAudio};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     ClipError, ClipPages, ClipTempo, finite, interpolate, interpolate_from, invalid, list,
-    retained::RetainedWarpSource,
+    retained::{Retained, RetainedWarpSource},
     sample_value, setting,
     stretch::{self, Mode},
     validate_frame,
@@ -559,42 +559,14 @@ impl WarpPlayback {
             end: to,
         } = play_window(clip, total, window.is_some())?;
         let length_beats = to - from;
-        let mut source_window = None;
-        if let Some([low, high, anchor]) = window
-            && 0.0 <= low
-            && low <= from
-            && to <= high
-            && high <= total
-        {
-            let offset = if reversed { high - to } else { from - low };
-            let beat = if (start_beat - (anchor + offset)).abs() <= 1e-9 {
-                anchor
-            } else {
-                start_beat - offset
-            };
-            source_window = Some(RetainedWarpSource {
-                beat,
-                seconds: tempo.seconds_at(beat),
-                from: low,
-                to: high,
-            });
-        }
-        // Split pieces read the original stretch on its frame grid, even after repeated cuts.
-        let source_window = retained_source
-            .filter(|source| {
-                // A direction change can put the saved cut at the opposite end of the
-                // stretch. In that case render this piece from its own play window.
-                let head = if reversed {
-                    source.to - to
-                } else {
-                    from - source.from
-                };
-                source.from <= from
-                    && source.to >= to
-                    && source.to <= total
-                    && (source.beat + head - start_beat).abs() <= 1e-6
-            })
-            .or(source_window);
+        let source_window = stretched_window(
+            window,
+            retained_source,
+            (tempo, start_beat),
+            &(from..to),
+            total,
+            reversed,
+        );
         let source = source_window.unwrap_or_else(|| RetainedWarpSource {
             beat: start_beat,
             seconds: tempo.seconds_at(start_beat),
@@ -938,18 +910,192 @@ fn markers(
         ];
     }
     anchors.sort_by(|a, b| a.source_frame.total_cmp(&b.source_frame));
+    // The last marker may sit past the file, which plays as silence: a region that starts inside
+    // a frame ends up to one frame late (seedAutoWarp, ClipWarpOps.cpp:176).
     if anchors[0].position < 0.0
         || anchors[0].source_frame < 0.0
-        || anchors.last().unwrap().source_frame > source_frames as f64
         || anchors.windows(2).any(|pair| {
             pair[0].position >= pair[1].position || pair[0].source_frame >= pair[1].source_frame
         })
     {
         return Err(invalid(
-            "warp marker beats and source frames must increase within the clip and source",
+            "warp marker beats and source frames must increase within the clip",
         ));
     }
     Ok(anchors)
+}
+
+/// The window that the stretch of a cut piece was made over, so that the piece reads the original
+/// stretch on its frame grid even after repeated cuts. `None` when it has its own.
+fn stretched_window(
+    preserved: Option<[f64; 3]>,
+    retained: Option<RetainedWarpSource>,
+    (tempo, start_beat): (&ClipTempo, f64),
+    played: &Range<f64>,
+    total: f64,
+    reversed: bool,
+) -> Option<RetainedWarpSource> {
+    // A direction change can put the saved cut at the opposite end of the stretch. In that case
+    // render this piece from its own play window.
+    let head = |low: f64, high: f64| {
+        if reversed {
+            high - played.end
+        } else {
+            played.start - low
+        }
+    };
+    let holds = |low: f64, high: f64| low <= played.start && played.end <= high && high <= total;
+    let retained = retained.filter(|source| {
+        holds(source.from, source.to)
+            && (source.beat + head(source.from, source.to) - start_beat).abs() <= 1e-6
+    });
+    if retained.is_some() {
+        return retained;
+    }
+    let [low, high, anchor] = preserved.filter(|&[low, high, _]| 0.0 <= low && holds(low, high))?;
+    let offset = head(low, high);
+    let beat = if (start_beat - (anchor + offset)).abs() <= 1e-9 {
+        anchor
+    } else {
+        start_beat - offset
+    };
+    Some(RetainedWarpSource {
+        beat,
+        seconds: tempo.seconds_at(beat),
+        from: low,
+        to: high,
+    })
+}
+
+/// Largest error in source frames where markers replace a curve between two clocks.
+const STRAIGHT: f64 = 0.5;
+
+/// Move the markers and windows of a warped clip that keeps its own timing onto the project's
+/// beats, so that it reads the same source frame at every moment of the song.
+pub(crate) fn follow_project(
+    clip: &mut Value,
+    kept: &Retained,
+    project: &ClipTempo,
+    source_region: Range<f64>,
+    source_frames: usize,
+) -> Result<(), ClipError> {
+    let reversed = setting(clip, "reversed", false)?;
+    let anchors = markers(clip, source_region, source_frames)?;
+    let (first, last) = (anchors[0].position, anchors.last().unwrap().position);
+    let preserved = preserved_window(clip)?;
+    let played = play_window(clip, last, preserved.is_some())?;
+    let clock = &kept.clock;
+    let own = RetainedWarpSource {
+        beat: kept.original_start,
+        seconds: kept.seconds.start,
+        from: played.start,
+        to: played.end,
+    };
+    let source = stretched_window(
+        preserved,
+        kept.warp_source,
+        (clock, kept.original_start),
+        &played,
+        last,
+        reversed,
+    )
+    .unwrap_or(own);
+
+    // Beats from the head of the stretch, in the direction it plays.
+    let elapsed = |position: f64| {
+        if reversed {
+            source.to - position
+        } else {
+            position - source.from
+        }
+    };
+    let head = clock.seconds_at(source.beat);
+    let seconds = |elapsed: f64| source.seconds + clock.seconds_at(source.beat + elapsed) - head;
+    let song = |position: f64| project.beat_at(seconds(elapsed(position)));
+    let zero = song(0.0);
+    let moved = |position: f64| (song(position) - zero).abs();
+
+    // Between two markers both clocks run straight except at their own nodes.
+    let (low, high) = if reversed {
+        (elapsed(last), elapsed(first))
+    } else {
+        (elapsed(first), elapsed(last))
+    };
+    let mut bends: Vec<f64> = clock
+        .warp_anchors(source.beat + low, source.beat + high)
+        .map(|(beat, _)| beat - source.beat)
+        .chain(
+            project
+                .warp_anchors(
+                    project.beat_at(seconds(low)),
+                    project.beat_at(seconds(high)),
+                )
+                .map(|(_, at)| clock.beat_at(at - source.seconds + head) - source.beat),
+        )
+        .map(|beats| {
+            if reversed {
+                source.to - beats
+            } else {
+                source.from + beats
+            }
+        })
+        .collect();
+    bends.sort_by(f64::total_cmp);
+    let point = |position: f64| [position_at(&anchors, position), moved(position)];
+    let mut points = vec![point(first)];
+    for pair in anchors.windows(2) {
+        let (from, to) = (pair[0].position, pair[1].position);
+        let begin = bends.partition_point(|&bend| bend <= from + 1e-6);
+        let end = bends.partition_point(|&bend| bend < to - 1e-6);
+        let span: Vec<_> = std::iter::once(from)
+            .chain(bends[begin..end.max(begin)].iter().copied())
+            .chain(std::iter::once(to))
+            .map(point)
+            .collect();
+        straighten(&span, &mut points);
+    }
+
+    clip["warpMarkers"] = points
+        .iter()
+        .map(|[frame, beat]| json!({"src":frame, "beat":beat}))
+        .collect();
+    clip["warpBeats"] = json!(moved(last));
+    let whole = played.start == 0.0 && played.end == last;
+    clip["warpPlayStart"] = json!(if whole { 0.0 } else { moved(played.start) });
+    clip["warpPlayEnd"] = json!(if whole { 0.0 } else { moved(played.end) });
+    if (source.from, source.to) == (played.start, played.end) {
+        clip.as_object_mut()
+            .map(|clip| clip.remove("warpSourceWindow"));
+    } else {
+        clip["warpSourceWindow"] = json!({
+            "playStart": moved(source.from),
+            "playEnd": moved(source.to),
+            "startBeat": project.beat_at(source.seconds),
+        });
+    }
+    Ok(())
+}
+
+/// Append the points after the first that a straight line cannot stand in for.
+fn straighten(points: &[[f64; 2]], kept: &mut Vec<[f64; 2]>) {
+    let mut spans = vec![(0, points.len() - 1)];
+    while let Some((from, to)) = spans.pop() {
+        let ([a, start], [b, end]) = (points[from], points[to]);
+        let furthest = (from + 1..to)
+            .map(|index| {
+                let [frame, beat] = points[index];
+                let line = a + (b - a) * ((beat - start) / (end - start));
+                (index, (frame - line).abs())
+            })
+            .max_by(|x, y| x.1.total_cmp(&y.1));
+        match furthest {
+            Some((index, error)) if error > STRAIGHT => {
+                spans.push((index, to));
+                spans.push((from, index));
+            }
+            _ => kept.push([b, end]),
+        }
+    }
 }
 
 fn preserved_window(clip: &Value) -> Result<Option<[f64; 3]>, ClipError> {

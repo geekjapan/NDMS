@@ -2,8 +2,10 @@
 
 use ndms_effects::{Effect, ProcessContext};
 use ndms_project::ProjectDocument;
+use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use ndms_session::{
     Command, DeviceId, DeviceKind, ProjectSession, SessionError, StrataLayerEdit, StrataStateInfo,
+    StrataTarget,
 };
 use serde_json::json;
 
@@ -255,6 +257,139 @@ fn fractional_source_rate_and_a_saved_partial_take_remain_readable() {
     );
     assert_eq!(session.stamp(), stored);
     assert_eq!(session.strata_state(device).unwrap().unwrap(), bytes);
+}
+
+#[test]
+fn a_loop_in_a_rack_is_stored_with_its_own_chain() {
+    let strata = || Chain {
+        effects: vec![
+            Child {
+                kind: 4,
+                ..Child::default()
+            },
+            Child {
+                kind: 15,
+                ..Child::default()
+            },
+        ],
+        ..Chain::default()
+    };
+    let rack = |kind| RackState {
+        chains: vec![strata(), strata()],
+        ..RackState::empty(kind)
+    };
+    let mut instrument = rack(RackKind::Instrument);
+    instrument.chains[1].instrument = Child {
+        kind: 4,
+        payload: Payload::Rack(Box::new(rack(RackKind::Drum))),
+        ..Child::default()
+    };
+    let save = |doc: ProjectDocument, rack: &RackState| {
+        doc.with_plugin_state(&rack.encode().unwrap()).unwrap()
+    };
+    let (doc, audio) = save(ProjectDocument::new(), &rack(RackKind::Audio));
+    let (doc, instrument) = save(doc, &instrument);
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{
+                "type": 1, "instrument": {"kind": 3, "state": instrument},
+                "devices": [{"builtinKind": 5, "state": audio}]
+            }],
+            "master": {"devices": [{"builtinKind": 5, "state": audio}]}
+        }))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let device = |session: &ProjectSession, stage| session.device_id(track, stage, 0).unwrap();
+    let insert = device(&session, DeviceKind::Audio);
+    let source = device(&session, DeviceKind::Instrument);
+    let master = session.master_audio_device_id(0).unwrap();
+    let loops = |session: &ProjectSession, rack| {
+        let state = session.rack_state(rack).unwrap();
+        let saved = |rack: &RackState| {
+            let children = rack.chains.iter().flat_map(|chain| &chain.effects);
+            children
+                .map(|child| child.payload.bytes().unwrap().to_vec())
+                .collect::<Vec<_>>()
+        };
+        let mut all = saved(&state);
+        for chain in &state.chains {
+            if let Payload::Rack(nested) = &chain.instrument.payload {
+                all.extend(saved(nested));
+            }
+        }
+        all
+    };
+
+    for (rack, outer_chain, chain, at) in [
+        (insert, None, 1, 3),
+        (source, None, 0, 1),
+        (source, Some(1), 1, 7),
+        (master, None, 0, 1),
+    ] {
+        let target = StrataTarget::Rack {
+            rack,
+            outer_chain,
+            chain,
+            slot: 1,
+        };
+        let empty = loops(&session, rack);
+        assert!(empty.iter().all(Vec::is_empty));
+        let edit = session
+            .command_snapshot()
+            .preview_strata_capture(target, Some(&captured()), Some(96.0))
+            .unwrap();
+        session.commit_preview(edit).unwrap();
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 96.0);
+        let mut expected = empty.clone();
+        expected[at] = captured();
+        assert_eq!(loops(&session, rack), expected);
+
+        let edit = session
+            .command_snapshot()
+            .preview_strata_layer(target, 1, StrataLayerEdit::Muted(true))
+            .unwrap();
+        session.commit_preview(edit).unwrap();
+        expected[at][36..40].copy_from_slice(&1_i32.to_le_bytes());
+        assert_eq!(loops(&session, rack), expected);
+
+        // One undo takes back the loop together with its tempo.
+        session.undo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(loops(&session, rack), empty);
+        assert_ne!(session.document().manifest()["transport"]["bpm"], 96.0);
+        session.redo(session.stamp()).unwrap();
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(loops(&session, rack), expected);
+
+        let edit = session
+            .command_snapshot()
+            .preview_strata_state(target, None)
+            .unwrap();
+        session.commit_preview(edit).unwrap();
+        assert_eq!(loops(&session, rack), empty);
+        // The transport goes back too, so the next rack sees the tempo change.
+        let bpm = 120.0;
+        session
+            .apply(session.stamp(), &[Command::SetTempo { bpm }])
+            .unwrap();
+
+        let current = session.stamp();
+        let wrong = StrataTarget::Rack {
+            rack,
+            outer_chain,
+            chain,
+            slot: 0,
+        };
+        assert!(
+            session
+                .command_snapshot()
+                .preview_strata_state(wrong, Some(&captured()))
+                .is_err()
+        );
+        assert_eq!(session.stamp(), current);
+    }
 }
 
 #[test]

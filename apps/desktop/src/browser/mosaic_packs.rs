@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Packs folder of Nota Mosaic is adapted from Nota BrowserViewModel.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, mpsc};
+
+use eframe::egui::{self, Context, Ui};
+use ndms_session::preset::PresetPatch;
+use ndms_session::{DeviceKind, PreparedFactoryMosaicPreset};
+
+use super::audition::rows::{Item, Rows};
+use super::factory_presets::{leaf, matches};
+use crate::settings::Translation;
+use crate::theme;
+use crate::workspace_ui::project_focus;
+
+pub(super) const MOSAIC: i32 = 17;
+
+type Prepare =
+    dyn Fn(&dyn Fn() -> bool) -> Result<PreparedFactoryMosaicPreset, String> + Send + Sync;
+
+/// A Mosaic sound of an installed sample pack. Its samples are read when it is used.
+pub(crate) struct PackPreset {
+    pub(super) name: String,
+    pack: String,
+    pub(super) patch: PresetPatch,
+    prepare: Box<Prepare>,
+}
+
+impl PackPreset {
+    pub(super) fn prepare(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedFactoryMosaicPreset, String> {
+        (self.prepare)(cancelled)
+    }
+}
+
+#[cfg(unix)]
+fn installed(samples: &Path, cancelled: &AtomicBool) -> Vec<PackPreset> {
+    use crate::mcp_host::mosaic_packs::installed;
+
+    installed::list(samples, || cancelled.load(Relaxed))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|instrument| {
+            Some(PackPreset {
+                name: instrument.name().into(),
+                pack: instrument.pack().into(),
+                patch: instrument.controls()?,
+                prepare: Box::new(move |cancelled| instrument.prepare(cancelled)),
+            })
+        })
+        .collect()
+}
+
+/// Reading a pack without following links needs the Unix folder calls.
+#[cfg(not(unix))]
+fn installed(_: &Path, _: &AtomicBool) -> Vec<PackPreset> {
+    Vec::new()
+}
+
+struct Scan {
+    cancel: Arc<AtomicBool>,
+    presets: mpsc::Receiver<Vec<PackPreset>>,
+}
+
+impl Scan {
+    fn start(ctx: &Context, samples: &Path) -> Option<Self> {
+        let (send, presets) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancelled, repaint, samples) = (cancel.clone(), ctx.clone(), samples.to_owned());
+        std::thread::Builder::new()
+            .name("browser-packs".into())
+            .spawn(move || {
+                let _ = send.send(installed(&samples, &cancelled));
+                repaint.request_repaint();
+            })
+            .ok()?;
+        Some(Self { cancel, presets })
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+/// The presets of the packs in the approved samples folder.
+#[derive(Default)]
+pub(super) struct Packs {
+    folder: Option<PathBuf>,
+    outdated: bool,
+    scan: Option<Scan>,
+    /// Sorted by pack and then by name.
+    presets: Vec<Arc<PackPreset>>,
+}
+
+impl Packs {
+    pub(super) fn rescan(&mut self) {
+        self.outdated = true;
+    }
+
+    pub(super) fn update(&mut self, ctx: &Context, folder: Option<&Path>) {
+        if self.folder.as_deref() != folder {
+            self.folder = folder.map(Path::to_owned);
+            self.presets.clear();
+            self.outdated = true;
+        }
+        if std::mem::take(&mut self.outdated) {
+            self.scan = folder.and_then(|folder| Scan::start(ctx, folder));
+        }
+        let Some(scan) = &self.scan else { return };
+        match scan.presets.try_recv() {
+            Ok(presets) => {
+                self.presets = presets.into_iter().map(Arc::new).collect();
+                self.presets.sort_by_cached_key(|preset| {
+                    [&preset.pack, &preset.name].map(|s| s.to_lowercase())
+                });
+                self.scan = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.scan = None,
+        }
+    }
+
+    pub(super) fn matches(&self, terms: &[&str]) -> bool {
+        self.presets
+            .iter()
+            .any(|preset| matches(&preset.pack, terms) || matches(&preset.name, terms))
+    }
+
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        terms: &[&str],
+        target: &super::BrowserTarget<'_>,
+        preview_rows: &mut Rows,
+    ) -> usize {
+        if !self.matches(terms) {
+            return 0;
+        }
+        let searching = !terms.is_empty();
+        let folder = |ui: &mut Ui, name: &str, show: &mut dyn FnMut(&mut Ui) -> usize| {
+            let mut header = egui::CollapsingHeader::new(theme::secondary(name)).id_salt((
+                "pack presets",
+                name,
+                searching,
+            ));
+            if searching {
+                header = header.open(Some(true));
+            }
+            let response = header.show(ui, show);
+            project_focus(ui, response.header_response);
+            1 + response.body_returned.unwrap_or_default()
+        };
+        let title = Translation::shared(ui.ctx()).text("Packs").to_owned();
+        ui.indent("pack presets", |ui| {
+            folder(ui, &title, &mut |ui| {
+                let mut rows = 0;
+                for presets in self.presets.chunk_by(|a, b| a.pack == b.pack) {
+                    let whole = matches(&presets[0].pack, terms);
+                    let shown = |preset: &&Arc<PackPreset>| whole || matches(&preset.name, terms);
+                    if !presets.iter().any(|preset| shown(&preset)) {
+                        continue;
+                    }
+                    rows += folder(ui, &presets[0].pack, &mut |ui| {
+                        let mut leaves = 0;
+                        for preset in presets.iter().filter(shown) {
+                            leaf(
+                                ui,
+                                &preset.name,
+                                DeviceKind::Instrument,
+                                target,
+                                preview_rows,
+                                || super::device_drop::Source::Pack(preset.clone()),
+                                Item::Pack(preset.clone()),
+                            );
+                            leaves += 1;
+                        }
+                        leaves
+                    });
+                }
+                rows
+            })
+        })
+        .inner
+    }
+
+    #[cfg(test)]
+    pub(super) fn find(&self, name: &str) -> Option<Arc<PackPreset>> {
+        self.presets
+            .iter()
+            .find(|preset| preset.name == name)
+            .cloned()
+    }
+}

@@ -13,7 +13,7 @@ use crate::{
     envelope::Envelopes,
     finite, invalid,
     retained::Retained,
-    setting, validate_frame,
+    setting, settle, validate_frame,
     warp::{WarpAudio, WarpPlayback},
 };
 
@@ -321,11 +321,11 @@ fn varispeed_frame(frames: &Range<f64>, ratio: f64, reversed: bool, progress: f6
 
 impl Clock {
     fn at_beat(&self, beat: f64) -> f64 {
-        if let Some(spb) = self.flat_spb {
+        settle(if let Some(spb) = self.flat_spb {
             beat * spb
         } else {
             self.tempo.seconds_at(beat) * self.sample_rate
-        }
+        })
     }
 
     fn beat_at(&self, frame: f64) -> f64 {

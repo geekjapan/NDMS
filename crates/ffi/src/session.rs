@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{Engine, NotaEngine, NotaResult, access, change};
 
-mod media;
+pub(crate) mod media;
 mod metadata;
 mod notes;
 pub(crate) mod playback;

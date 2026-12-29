@@ -155,6 +155,8 @@ pub(crate) struct Editor {
     pub(crate) single_click_adds_note: bool,
     pub(crate) label_all_notes: bool,
     pub(crate) show_time: bool,
+    /// The transport's beat. A Session slot plays elsewhere, but at the tempo here.
+    pub(crate) playhead: f64,
     page: Page,
     pub(crate) dock_tabs: bool,
     lanes: lanes::Lanes,
@@ -507,13 +509,15 @@ impl Editor {
         selection: Option<Selection>,
         transport: impl Into<EditorTransport<'a>>,
     ) -> Vec<Command> {
+        let mut transport = transport.into();
+        self.playhead = transport.beat;
         let (commands, _) = self.content(
             ui,
             session,
             song,
             assets,
             DetailSelection::Arrangement(selection),
-            &mut transport.into(),
+            &mut transport,
         );
         if self.floating {
             self.cancel_gestures();
@@ -615,6 +619,7 @@ impl Editor {
             return (Vec::new(), None);
         }
         let mut transport = transport.into();
+        self.playhead = transport.beat;
         let mut open = true;
         let mut dock = false;
         let mut commands = Vec::new();
@@ -3282,8 +3287,7 @@ impl Editor {
             // The cut plays the whole frames before the playhead, as Nota's split does
             // (ClipHelpers.h:186, 217).
             wave.map_or(0, |wave| {
-                let elapsed =
-                    tempo.playback_sample_at(position, 1.) - tempo.playback_sample_at(anchor, 1.);
+                let elapsed = tempo.seconds_at(position) - tempo.seconds_at(anchor);
                 ndms_session::whole_frames(elapsed * f64::from(wave.sample_rate) * ratio) as u64
             })
         };
@@ -3392,7 +3396,8 @@ impl Editor {
                             target,
                             section,
                             material,
-                            self.show_time,
+                            self.show_time
+                                .then(|| target.song.tempo.clock_bpm(self.playhead)),
                             picked,
                         );
                     }
@@ -3451,6 +3456,7 @@ impl Editor {
                 wave,
                 (mapping, retained.as_ref()),
                 (position, &mut self.seek),
+                target.song.tempo.clock_bpm(self.playhead),
                 &mut self.grid_settings,
                 self.show_time,
                 &mut self.warp_drag,
@@ -3637,7 +3643,13 @@ impl Editor {
                     * audio_tools::volume_at(&shown.volume, beat)
             },
         );
-        material.paint_adsr(&painter, frame, &edit, adsr_handles, tempo.bpm_at(position));
+        material.paint_adsr(
+            &painter,
+            frame,
+            &edit,
+            adsr_handles,
+            tempo.clock_bpm(self.playhead),
+        );
         paint_audio_ruler(
             &painter,
             rect,
@@ -3771,7 +3783,7 @@ fn audio_trim(
 ) {
     if !source_editable(target.data) {
         ui.label(secondary(
-            "This clip has retained timing or a take reference.",
+            "This clip plays a part of an older warp or loop.",
         ));
     } else {
         ui.horizontal_wrapped(|ui| {
