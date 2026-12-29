@@ -1323,7 +1323,13 @@ impl Editor {
         if let Some(message) = self.duplicate_feedback {
             ui.label(secondary(message));
         }
-        let available = ui.available_height();
+        let bottom = ui.available_rect_before_wrap().bottom();
+        let scroll_height = if ui.available_height() >= if show_lanes { 170.0 } else { 110.0 } {
+            10.0
+        } else {
+            0.0
+        };
+        let available = ui.available_height() - scroll_height;
         let height = if show_lanes || show_velocity {
             // The lanes scroll independently, leaving enough room for the notes in a short dock.
             (available * 0.6)
@@ -1565,11 +1571,17 @@ impl Editor {
                 input.pointer.hover_pos(),
             )
         });
-        if response.hovered()
+        let over_header = controls_available
+            && ui.rect_contains_pointer(Rect::from_min_max(
+                pos2(canvas.left(), area.top()),
+                canvas.right_top(),
+            ));
+        if (response.hovered() || over_header)
             && self.scrub.is_none()
             && !self.tools.active()
             && !self.multi_clip.dragging()
-            && let Some(pointer) = pointer.filter(|p| canvas.contains(*p) || keys.contains(*p))
+            && let Some(pointer) =
+                pointer.filter(|p| over_header || canvas.contains(*p) || keys.contains(*p))
         {
             let zoom_rows = (row_zoom - 1.0).abs() > f32::EPSILON;
             if zoom_rows
@@ -1586,7 +1598,7 @@ impl Editor {
                 self.pitch_row = Some(grid.row_height);
                 self.set_pitch_scroll(grid, grid.scroll);
             }
-            if canvas.contains(pointer) && (zoom - 1.0).abs() > f32::EPSILON {
+            if (over_header || canvas.contains(pointer)) && (zoom - 1.0).abs() > f32::EPSILON {
                 let x = f64::from(pointer.x - canvas.left());
                 let beat = self.first + x / self.zoom;
                 self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
@@ -1598,11 +1610,11 @@ impl Editor {
                     && canvas.contains(pointer)
                     && self.wheel_velocity(ui, clips, Some(grid), out))
             {
-                if canvas.contains(pointer) {
+                if over_header || canvas.contains(pointer) {
                     manual_scroll |= horizontal != 0.0;
                     self.first -= f64::from(horizontal) / self.zoom;
                 }
-                if vertical != 0.0 && self.key_zoom.is_none() {
+                if !over_header && vertical != 0.0 && self.key_zoom.is_none() {
                     grid.scroll = grid.clamp_scroll(grid.scroll - vertical / grid.row_height);
                     self.set_pitch_scroll(grid, grid.scroll);
                 }
@@ -1616,13 +1628,6 @@ impl Editor {
         let mut follow = false;
         if let Some(arrangement) = timeline.as_deref_mut() {
             follow = arrangement.follow;
-            if manual_scroll {
-                let was_suspended = arrangement.follow_suspended();
-                arrangement.suspend_follow();
-                if !was_suspended && arrangement.follow_suspended() {
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
-            }
             if follow {
                 self.follow_end = self
                     .follow_end
@@ -1636,6 +1641,7 @@ impl Editor {
                 if visible_width > 0.0
                     && position.is_finite()
                     && !gesturing
+                    && !manual_scroll
                     && !zoomed
                     && arrangement.piano_should_center()
                 {
@@ -1649,10 +1655,15 @@ impl Editor {
             view.start = view.start.min(-clips.origin);
             view.end = view.end.max(self.follow_end - clips.origin);
         }
-        self.first = self.first.clamp(
-            view.start,
-            (view.end - visible_width / self.zoom).max(view.start),
-        );
+        let bar = Rect::from_x_y_ranges(canvas.x_range(), (bottom - scroll_height)..=bottom);
+        manual_scroll |= roll_scrollbar(ui, bar, &view, self.zoom, &mut self.first);
+        if manual_scroll && let Some(arrangement) = timeline.as_deref_mut() {
+            let was_suspended = arrangement.follow_suspended();
+            arrangement.suspend_follow();
+            if !was_suspended && arrangement.follow_suspended() {
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }
         grid.first = self.first;
         grid.zoom = self.zoom;
         let painter = ui.painter().with_clip_rect(area);
@@ -1785,6 +1796,7 @@ impl Editor {
                     first: grid.first + clips.origin - target.clip.start,
                     zoom: grid.zoom,
                     gutter,
+                    scroll_height,
                 }),
                 controls,
                 position,
@@ -3588,6 +3600,59 @@ impl RollGeometry<'_> {
             pos2(self.x(end).max(left + 3.0), y + self.row_height - 1.0),
         )
     }
+}
+
+// Recompute the thumb and the legal viewport on every layout, including dock resizes.
+fn roll_scrollbar(
+    ui: &mut Ui,
+    bar: Rect,
+    view: &std::ops::Range<f64>,
+    zoom: f64,
+    first: &mut f64,
+) -> bool {
+    let span = f64::from(bar.width().max(0.)) / zoom;
+    let min = view.start.min(-span);
+    let max = view.end;
+    *first = first.clamp(min, max);
+    if bar.width() < 32.0 || bar.height() <= 0.0 {
+        return false;
+    }
+    let response = ui.interact(
+        bar,
+        ui.id().with("roll-time-scroll"),
+        Sense::click_and_drag(),
+    );
+    response.widget_info(|| WidgetInfo::slider(true, *first, "Scroll piano roll"));
+    let thumb = (bar.width() * (span / (max - min + span)) as f32).max(16.);
+    let scale = f64::from(bar.width() - thumb) / (max - min);
+    let start = bar.left() + ((*first - min) * scale) as f32;
+    let jump = response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| !(start..=start + thumb).contains(&p.x));
+    let manual = response.dragged_by(egui::PointerButton::Primary) || jump;
+    if manual && let Some(pointer) = response.interact_pointer_pos() {
+        if jump {
+            *first = min + f64::from(pointer.x - bar.left() - thumb * 0.5) / scale;
+        } else {
+            *first += f64::from(response.drag_delta().x) / scale;
+        }
+        *first = first.clamp(min, max);
+        ui.ctx().request_repaint();
+    }
+    let x = bar.left() + ((*first - min) * scale) as f32;
+    let painter = ui.painter();
+    painter.rect_filled(bar, 2., WELL);
+    painter.rect_filled(
+        Rect::from_min_size(pos2(x, bar.top() + 1.), vec2(thumb, bar.height() - 2.)),
+        3.,
+        if response.hovered() || manual {
+            MUTED
+        } else {
+            SUBTLE
+        },
+    );
+    manual
 }
 
 fn draw_time_grid(

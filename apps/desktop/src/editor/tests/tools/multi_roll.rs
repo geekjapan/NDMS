@@ -1137,3 +1137,110 @@ fn strip_overflow_toggles_reference_tracks_and_gutter_menu_reveals_a_clip_by_bar
     assert_eq!(roll.editor.first, 8.);
     assert!(!roll.session.can_undo());
 }
+
+fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
+    roll.tick += 1;
+    let song = Song::read(&roll.session, &roll.assets);
+    let output = roll.ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 360.))),
+            time: Some(f64::from(roll.tick) / 60.),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(
+                    roll.editor
+                        .show(
+                            ui,
+                            &roll.session,
+                            &song,
+                            &roll.assets,
+                            Some(roll.selection),
+                            0.
+                        )
+                        .is_empty()
+                );
+            });
+        },
+    );
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let rect = |name: &str| {
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                node.label().filter(|label| label.starts_with(name))?;
+                node.bounds()
+            })
+            .unwrap_or_else(|| panic!("missing {name}"));
+        Rect::from_min_max(
+            pos2(bounds.x0 as f32, bounds.y0 as f32),
+            pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    };
+    let bar = rect("Scroll piano roll");
+    let notes = rect("Piano roll, 3 clips");
+    assert_eq!(bar.x_range(), (notes.left() + PIANO_GUTTER)..=notes.right());
+    assert!(bar.top() >= notes.bottom(), "{bar:?}, {notes:?}");
+    let thumb = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Rect(r)
+                if bar.contains_rect(r.rect)
+                    && r.rect.width() < bar.width()
+                    && r.rect.height() == 8. =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("scroll thumb");
+    (bar, thumb)
+}
+
+#[test]
+fn roll_scrollbar_tracks_dock_width_and_the_strip_preserves_the_zoom_anchor() {
+    let mut roll = selected_roll(false, false);
+    let (canvas, _) = grid(&mut roll);
+    let (bar, thumb) = roll_layout(&mut roll, 940.);
+    assert!((thumb.width() / bar.width() - 1. / 3.).abs() < 0.001);
+    let from = thumb.center();
+    let to = from + vec2(50., 0.);
+    assert!(
+        roll.button(from, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    assert!(
+        roll.button(to, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    let scrolled = roll.editor.first;
+    assert!(scrolled > 0.);
+    let (wide, wide_thumb) = roll_layout(&mut roll, 1320.);
+    assert_eq!(roll.editor.first, scrolled);
+    assert!(wide_thumb.width() / wide.width() > thumb.width() / bar.width());
+    let (narrow, narrow_thumb) = roll_layout(&mut roll, 810.);
+    assert_eq!(roll.editor.first, scrolled);
+    assert!(narrow_thumb.width() / narrow.width() < thumb.width() / bar.width());
+    roll_layout(&mut roll, 940.);
+    let pointer = pos2(canvas.center().x, canvas.top() - 30.);
+    let x = f64::from(pointer.x - canvas.left());
+    let anchor = scrolled + x / roll.editor.zoom;
+    let before = roll.editor.zoom;
+    assert!(
+        roll.frame(vec![Event::PointerMoved(pointer), Event::Zoom(0.5)])
+            .1
+            .is_empty()
+    );
+    assert!((roll.editor.zoom - before * 0.5).abs() < 1e-6);
+    assert!((roll.editor.first + x / roll.editor.zoom - anchor).abs() < 1e-6);
+    assert!(roll.editor.first < 0.);
+    roll.editor.first = -1000.;
+    let (bar, thumb) = roll_layout(&mut roll, 810.);
+    assert!((roll.editor.first + f64::from(bar.width()) / roll.editor.zoom).abs() < 1e-6);
+    assert_eq!(thumb.left(), bar.left());
+    assert!(!roll.session.can_undo());
+}

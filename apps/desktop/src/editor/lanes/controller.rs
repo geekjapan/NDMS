@@ -67,6 +67,7 @@ pub(in crate::editor) struct TimeView {
     pub first: f64,
     pub zoom: f64,
     pub gutter: f32,
+    pub scroll_height: f32,
 }
 
 impl Lanes {
@@ -122,7 +123,7 @@ impl Lanes {
             preferences.controllers.push(cc);
         }
 
-        let height = ui.available_height().max(0.0);
+        let height = (ui.available_height() - view.map_or(0., |view| view.scroll_height)).max(0.0);
         let mut fold = false;
         ScrollArea::vertical()
             .id_salt(if view.is_some() {
