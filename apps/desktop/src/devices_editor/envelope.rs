@@ -488,12 +488,20 @@ pub(super) fn show(
             .fold(MIN_SPAN, f64::max);
         let mut panel = |ui: &mut Ui, envelope: Envelope| {
             ui.push_id((selection, envelope.spec.title), |ui| {
-                draw(ui, envelope, span, stamp, scope, |index, value| {
-                    commands.push(Command::SetDeviceParameter {
+                let ctx = ui.ctx().clone();
+                draw(ui, envelope, span, stamp, scope, |slot, value, released| {
+                    let index = envelope.indices[slot];
+                    let edit = Command::SetDeviceParameter {
                         device: card.id,
                         index,
                         value,
-                    });
+                    };
+                    if ndms_instruments::named_automation_parameter(kind, index).is_some() {
+                        crate::record::parameters::touch(&ctx, stamp, edit.clone(), released);
+                    }
+                    if released && envelope.values[slot] != value {
+                        commands.push(edit);
+                    }
                 });
             });
         };
@@ -511,13 +519,17 @@ pub(super) fn show(
     });
 }
 
+fn stage_slots(slot: usize) -> &'static [usize] {
+    [&[0][..], &[1, 2], &[2], &[3]][slot]
+}
+
 fn draw(
     ui: &mut Ui,
     envelope: Envelope,
     span: f64,
     stamp: Stamp,
     scope: &[f32],
-    mut edit: impl FnMut(usize, f64),
+    mut edit: impl FnMut(usize, f64, bool),
 ) {
     ui.label(envelope.spec.title);
     let (rect, response) = ui.allocate_exact_size(
@@ -537,15 +549,26 @@ fn draw(
         .filter(|drag| drag.stamp == stamp);
     let pointer = response.interact_pointer_pos();
     let mut preview = envelope;
+    let count = if envelope.release_locked || envelope.fixed_release {
+        3
+    } else {
+        4
+    };
+    let hit = pointer
+        .and_then(|p| plot.field_at(p))
+        .filter(|&slot| slot < count);
     if escape || graph_entry::option_clicked(ui, &response) {
         drag = None;
     } else if response.double_clicked_by(egui::PointerButton::Primary) {
-        if let Some(handle) = pointer.and_then(|pos| plot.hit(envelope, pos)) {
-            for &slot in handle.slots() {
-                preview.values[slot] = envelope.defaults[slot];
-                if preview.values[slot] != envelope.values[slot] {
-                    edit(envelope.indices[slot], preview.values[slot]);
-                }
+        let slots = pointer
+            .and_then(|pos| plot.hit(envelope, pos))
+            .map(Handle::slots)
+            .or_else(|| hit.map(stage_slots))
+            .unwrap_or_default();
+        for &slot in slots {
+            preview.values[slot] = envelope.defaults[slot];
+            if preview.values[slot] != envelope.values[slot] {
+                edit(slot, preview.values[slot], true);
             }
         }
     } else {
@@ -564,12 +587,9 @@ fn draw(
         if let Some(active) = drag {
             if let Some(pos) = pointer {
                 preview = active.values(envelope, pos - active.origin);
-                if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    for &slot in active.handle.slots() {
-                        if preview.values[slot] != envelope.values[slot] {
-                            edit(envelope.indices[slot], preview.values[slot]);
-                        }
-                    }
+                let released = response.drag_stopped_by(egui::PointerButton::Primary);
+                for &slot in active.handle.slots() {
+                    edit(slot, preview.values[slot], released);
                 }
             }
             if !response.dragged_by(egui::PointerButton::Primary) {
@@ -601,14 +621,6 @@ fn draw(
             _ => time_text(envelope.seconds(slot)),
         },
     });
-    let count = if envelope.release_locked || envelope.fixed_release {
-        3
-    } else {
-        4
-    };
-    let hit = pointer
-        .and_then(|p| plot.field_at(p))
-        .filter(|&slot| slot < count);
     graph_entry::show(
         ui,
         &response,
@@ -618,13 +630,20 @@ fn draw(
         hit,
         |slot, change| {
             let value = match change {
-                Edit::Reset => Some(envelope.defaults[slot]),
+                Edit::Reset => {
+                    for &index in stage_slots(slot) {
+                        if envelope.defaults[index] != envelope.values[index] {
+                            edit(index, envelope.defaults[index], true);
+                        }
+                    }
+                    return false;
+                }
                 Edit::Type(text) => envelope.parse(slot, text),
             };
             if let Some(value) = value
                 && value as f32 != envelope.values[slot] as f32
             {
-                edit(envelope.indices[slot], value);
+                edit(slot, value, true);
                 return true;
             }
             false
