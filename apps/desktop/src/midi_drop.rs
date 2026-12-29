@@ -127,7 +127,7 @@ impl Desktop {
             }
         };
         if let MidiDrop::Library(path) = &drop
-            && !self.browser.in_approved_folder(path)
+            && !self.browser.can_read_browser_file(path)
         {
             self.error(
                 "Could not import MIDI",

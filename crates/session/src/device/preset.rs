@@ -86,6 +86,31 @@ impl FactoryPreset {
     }
 }
 
+/// Include sample-backed rows for consumers that can prepare Mosaic programs.
+/// The parameter-only catalog and its callers continue to expose just Mosaic Init.
+pub fn browser_factory_catalog() -> impl Iterator<Item = &'static FactoryPreset> {
+    static MOSAIC: OnceLock<Vec<FactoryPreset>> = OnceLock::new();
+    let multisamples = MOSAIC.get_or_init(|| {
+        crate::factory_mosaic_presets()
+            .iter()
+            .filter(|preset| preset.name != "Init")
+            .map(|preset| FactoryPreset {
+                id: format!("mosaic/{}", preset.name),
+                category: preset.folder.into(),
+                kind: DeviceKind::Instrument,
+                builtin_kind: 17,
+                grain_source: None,
+                named_params: preset
+                    .parameters()
+                    .into_iter()
+                    .map(|(id, value)| (id.to_owned(), value))
+                    .collect(),
+            })
+            .collect()
+    });
+    factory_catalog().iter().chain(multisamples)
+}
+
 pub fn factory_catalog() -> &'static [FactoryPreset] {
     static PRESETS: OnceLock<Vec<FactoryPreset>> = OnceLock::new();
     PRESETS.get_or_init(|| {
@@ -128,7 +153,7 @@ impl PresetState {
     pub fn sanitized(mut self) -> Self {
         if !self.id.is_empty()
             && !valid_preset_name(&self.id)
-            && !factory_catalog().iter().any(|preset| preset.id == self.id)
+            && !browser_factory_catalog().any(|preset| preset.id == self.id)
         {
             self.id.clear();
         }

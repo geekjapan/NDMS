@@ -125,6 +125,7 @@ impl BrowserState {
             .validate_for(state.plugin_id())
             .map_err(|error| error.to_string())?;
         self.preferences.presets.push(Preset {
+            file_id: Default::default(),
             identity: Arc::new(()),
             trash_position: None,
             name: name.into(),

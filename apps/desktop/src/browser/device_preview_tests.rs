@@ -501,6 +501,70 @@ fn browser_preview_auto_off_keeps_a_focused_selection_silent_and_prefetches_one_
     assert!(session.track_id(0).is_none());
 }
 
+// Mosaic synthesizes its multisample before the preview renders.
+const MOSAIC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Finds the row and Play button called `name` in the list under `device`.
+fn preset_under(
+    output: &egui::FullOutput,
+    device: &str,
+    name: &str,
+) -> (accesskit::NodeId, accesskit::NodeId) {
+    let nodes = &output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    let top = |node: &accesskit::Node| node.bounds().map(|bounds| bounds.y0);
+    let headers: Vec<_> = nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            let title = node.label()?.strip_prefix("Collapse ")?;
+            Some((top(node)?, title.strip_suffix(" presets")?))
+        })
+        .collect();
+    let find = |label: &str| {
+        let found: Vec<_> = nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.label() == Some(label)
+                    && node.supports_action(accesskit::Action::Click)
+                    && top(node).is_some_and(|y| {
+                        headers
+                            .iter()
+                            .filter(|(header, _)| *header < y)
+                            .max_by(|a, b| a.0.total_cmp(&b.0))
+                            .is_some_and(|(_, title)| *title == device)
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(found.len(), 1, "{label} under {device}");
+        found[0]
+    };
+    (find(name), find(&format!("Preview {name}")))
+}
+
+/// Renders a catalog preset by ID without the browser's rows or preview cache.
+fn catalog_audio(ctx: &Context, id: &str) -> Vec<[f32; 2]> {
+    let preset = ndms_session::preset::browser_factory_catalog()
+        .find(|preset| preset.id == id)
+        .unwrap();
+    let preview = audition::rows::Item::Factory(preset).preview(&[]).unwrap();
+    let plan = audition::Plan::new(preview, audition::Demo::Auto, None);
+    let worker = audition::Worker::new().unwrap();
+    let mut task = Audition::prepare(&worker, ctx, plan, 0);
+    let deadline = Instant::now() + MOSAIC_TIMEOUT;
+    loop {
+        if let Some(audio) = task.render_prepared().unwrap() {
+            return audio.frames;
+        }
+        assert!(Instant::now() < deadline, "{id} did not render");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
     let ctx = context();
@@ -510,50 +574,45 @@ fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
     desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
     key_click(&ctx, &mut desktop, "Instruments");
     search_devices(&ctx, &mut desktop, "Warm Pad");
-    let output = desktop_draw(&ctx, &mut desktop, vec![]);
-    let mut buttons: Vec<_> = output
-        .platform_output
-        .accesskit_update
-        .unwrap()
-        .nodes
-        .into_iter()
-        .filter(|(_, node)| {
-            node.label() == Some("Preview Warm Pad")
-                && node.supports_action(accesskit::Action::Click)
-        })
-        .map(|(id, node)| (node.bounds().unwrap().y0, id))
-        .collect();
-    buttons.sort_by(|a, b| a.0.total_cmp(&b.0));
-    assert!(buttons.len() >= 2);
-    let mut audition = |target, device| {
+    let list = desktop_draw(&ctx, &mut desktop, vec![]);
+    let devices = ["Aurora", "Mosaic", "Pentad"];
+    let expected = ["aurora", "mosaic", "pentad"]
+        .map(|device| catalog_audio(&ctx, &format!("{device}/Warm Pad")));
+    assert!(expected[0] != expected[1] && expected[1] != expected[2] && expected[0] != expected[2]);
+
+    // Return to a row both while its preview is cached and after two others replaced it.
+    for index in [0, 1, 0, 2, 1, 0] {
+        let device = devices[index];
+        let (row, play) = preset_under(&list, device, "Warm Pad");
         desktop_draw(
             &ctx,
             &mut desktop,
             vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
                 action: accesskit::Action::Click,
-                target,
+                target: play,
                 data: None,
             })],
         );
-        let title = format!("{device} · Warm Pad");
+        let shown = |output: &egui::FullOutput| {
+            let update = output.platform_output.accesskit_update.as_ref().unwrap();
+            assert_eq!(update.focus, row, "{device} is not the selected row");
+            devices.map(|name| text_position(output, &format!("{name} · Warm Pad")).is_some())
+        };
+        let only_this = devices.map(|name| name == device);
         desktop_draw(&ctx, &mut desktop, vec![]);
         let pending = desktop_draw(&ctx, &mut desktop, vec![]);
-        assert!(text_position(&pending, &title).is_some());
+        assert_eq!(shown(&pending), only_this, "pending {device}");
         assert!(
             text_position(&pending, "pad chord").is_some()
                 || text_position(&pending, "pad chord · 2.00 s").is_some()
         );
-        let pcm = prepared_audio(&ctx, &mut desktop);
+        let pcm = wait_for_audio(&ctx, &mut desktop, MOSAIC_TIMEOUT);
+        assert!(pcm == expected[index], "{device} played another sound");
         desktop_draw(&ctx, &mut desktop, vec![]);
-        let output = desktop_draw(&ctx, &mut desktop, vec![]);
-        assert!(text_position(&output, &title).is_some(), "missing {title}");
-        assert!(text_position(&output, "pad chord · 2.00 s").is_some());
-        pcm
-    };
-    let first = audition(buttons[0].1, "Aurora");
-    let second = audition(buttons[1].1, "Pentad");
-    assert!(first != second);
-    assert!(first == audition(buttons[0].1, "Aurora"));
+        let ready = desktop_draw(&ctx, &mut desktop, vec![]);
+        assert_eq!(shown(&ready), only_this, "ready {device}");
+        assert!(text_position(&ready, "pad chord · 2.00 s").is_some());
+    }
     let session = &desktop.workspace.as_ref().unwrap().session;
     assert!(!session.can_undo() && session.track_id(0).is_none());
 }

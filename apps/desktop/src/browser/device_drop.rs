@@ -9,8 +9,8 @@ use ndms_plugins::PluginId;
 use ndms_racks::RackKind;
 use ndms_session::preset::{FactoryPreset, PresetPatch, PresetTarget};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, FactoryKitRecipe, PreparedFactoryKit, ProjectSession, RackEdit,
-    Stamp, TrackId, TrackKind,
+    Command, DeviceId, DeviceKind, FactoryKitRecipe, PreparedFactoryKit,
+    PreparedFactoryMosaicPreset, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
 };
 use serde_json::Value;
 
@@ -19,6 +19,8 @@ use crate::devices_editor::{TrackDrop, pristine_instrument, stage_values};
 const REQUEST: &str = "browser-device-drop";
 
 type TaggedPatch = (PresetPatch, (String, String));
+
+type MosaicLoad = Arc<OnceLock<Result<PreparedFactoryMosaicPreset, String>>>;
 
 #[derive(Clone)]
 pub(crate) enum Source {
@@ -32,6 +34,7 @@ pub(crate) enum Source {
         state: Arc<ndms_plugins::PluginState>,
     },
     Factory(&'static FactoryPreset),
+    Mosaic(&'static FactoryPreset, MosaicLoad),
     User(PresetPatch, String),
     SavedInstrument(crate::custom_devices::library::Drag),
 }
@@ -58,7 +61,7 @@ impl Source {
             Self::Builtin(stage, _)
             | Self::Plugin(stage, _, _)
             | Self::PluginPreset { stage, .. } => *stage,
-            Self::Factory(preset) => preset.kind,
+            Self::Factory(preset) | Self::Mosaic(preset, _) => preset.kind,
             Self::User(patch, _) => patch.kind,
             Self::SavedInstrument(_) | Self::Rhythm(_) => DeviceKind::Instrument,
         }
@@ -76,15 +79,30 @@ impl Source {
         match self {
             Self::Builtin(_, kind) => Some(*kind),
             Self::Rhythm(_) => Some(12),
-            Self::Factory(preset) => Some(preset.builtin_kind),
+            Self::Factory(preset) | Self::Mosaic(preset, _) => Some(preset.builtin_kind),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
         }
     }
 
+    fn is_preset(&self) -> bool {
+        matches!(self, Self::Factory(_) | Self::Mosaic(..) | Self::User(..))
+    }
+
+    fn mosaic(&self) -> Result<Option<PreparedFactoryMosaicPreset>, String> {
+        if let Self::Mosaic(_, load) = self {
+            return load
+                .get()
+                .ok_or("Mosaic is still preparing samples.")?
+                .clone()
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     fn patch(&self) -> Result<Option<TaggedPatch>, String> {
         let preset = match self {
-            Self::Factory(preset) => (
+            Self::Factory(preset) | Self::Mosaic(preset, _) => (
                 preset
                     .placement_patch()
                     .ok_or("Factory preset is unavailable.")?,
@@ -309,7 +327,38 @@ impl Request {
             }
             self.source = Source::Rhythm(kit);
         }
+        if let Source::Factory(row) = self.source
+            && row.kind == DeviceKind::Instrument
+            && row.builtin_kind == 17
+        {
+            let load = MosaicLoad::default();
+            let worker = Arc::downgrade(&load);
+            let repaint = ctx.clone();
+            let task = std::thread::Builder::new()
+                .name("browser-mosaic".into())
+                .spawn(move || {
+                    let prepared = ndms_session::factory_mosaic_presets()
+                        .iter()
+                        .find(|preset| preset.name == row.name())
+                        .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
+                        .and_then(|preset| {
+                            PreparedFactoryMosaicPreset::prepare(preset, || {
+                                worker.strong_count() == 0
+                            })
+                            .map_err(|error| error.to_string())
+                        });
+                    if let Some(load) = worker.upgrade() {
+                        let _ = load.set(prepared);
+                        repaint.request_repaint();
+                    }
+                });
+            if let Err(error) = task {
+                let _ = load.set(Err(error.to_string()));
+            }
+            self.source = Source::Mosaic(row, load);
+        }
         ctx.data_mut(|data| data.insert_temp(REQUEST.into(), Some(self)));
+        ctx.request_repaint();
     }
 
     pub(crate) fn take(ctx: &Context) -> Option<Self> {
@@ -317,6 +366,9 @@ impl Request {
             let request = data.get_temp_mut_or_default::<Option<Self>>(REQUEST.into());
             if let Source::Rhythm(kit) = &request.as_ref()?.source {
                 kit.get()?;
+}
+            if matches!(request, Some(Self {source: Source::Mosaic(_, load), ..}) if load.get().is_none()) {
+                return None;
             }
             request.take()
         })
@@ -372,7 +424,10 @@ impl Request {
                 self.apply_preset(track, 0, &mut commands)?;
                 if !matches!(
                     self.source,
-                    Source::Factory(_) | Source::User(..) | Source::PluginPreset { .. }
+                    Source::Factory(_)
+                        | Source::Mosaic(..)
+                        | Source::User(..)
+                        | Source::PluginPreset { .. }
                 ) {
                     commands.push(Command::CreateMidiClip {
                         track,
@@ -502,7 +557,7 @@ impl Request {
             );
         }
         let empty = current.is_null() || current["kind"] == -2;
-        let same_preset_kind = matches!(&self.source, Source::Factory(_) | Source::User(..))
+        let same_preset_kind = self.source.is_preset()
             && current["kind"].as_i64() == self.source.builtin().map(i64::from);
         if !empty && !pristine_instrument(current) {
             *confirmation = Some("Replace the current instrument sound?");
@@ -560,7 +615,14 @@ impl Request {
                 track,
                 kit: kit.get().ok_or("Rhythm kit is still loading.")?.clone()?,
             });
-        } else if let Some((patch, tag)) = self.source.patch()? {
+        } else if let Some(preset) = self.source.mosaic()? {
+            commands.push(Command::LoadFactoryMosaicPreset {
+                track,
+                chain: None,
+                preset,
+            });
+        }
+        if let Some((patch, tag)) = self.source.patch()? {
             commands.push(Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace { track, index },
                 patch,
@@ -666,8 +728,7 @@ impl Request {
                         *confirmation = Some("Replace the instrument on this rack chain?");
                     }
                     let same_preset_kind =
-                        matches!(self.source, Source::Factory(_) | Source::User(..))
-                            && current.instrument.kind == builtin;
+                        self.source.is_preset() && current.instrument.kind == builtin;
                     if !same_preset_kind {
                         push(RackEdit::SetChainInstrument {
                             chain,
@@ -690,7 +751,9 @@ impl Request {
                 builtin_kind: builtin,
             });
         }
-        if let Some((mut patch, _)) = self.source.patch()? {
+        if let Some(preset) = self.source.mosaic()? {
+            push(RackEdit::LoadMosaicPreset { chain, preset });
+        } else if let Some((mut patch, _)) = self.source.patch()? {
             if let Some(preset) = patch.sampler() {
                 push(RackEdit::LoadSamplerPreset {
                     chain,
