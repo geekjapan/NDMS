@@ -75,6 +75,9 @@ pub enum Request {
     SaveState,
     RestoreState(PluginState),
     Reset,
+    SetAudioWorkgroup {
+        device_uid: Option<String>,
+    },
     SetOffline {
         offline: bool,
         // Existing v3 requests expect Done. Opt in to Info for mode-dependent latency.
@@ -224,6 +227,35 @@ pub fn write(writer: &mut impl Write, message: &impl Serialize) -> Result<(), Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_workgroup_transfers_only_a_device_uid_or_null() {
+        for uid in [Some("出力-1"), None] {
+            let mut bytes = Vec::new();
+            write(
+                &mut bytes,
+                &Request::SetAudioWorkgroup {
+                    device_uid: uid.map(str::to_owned),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes[8..]).unwrap(),
+                serde_json::json!({"op": "set_audio_workgroup", "args": {"device_uid": uid}})
+            );
+            let Some(Request::SetAudioWorkgroup { device_uid }) = read(&mut &bytes[..]).unwrap()
+            else {
+                panic!("expected a workgroup notification");
+            };
+            assert_eq!(device_uid.as_deref(), uid);
+        }
+        for invalid in [
+            r#"{"op":"set_audio_workgroup","args":{"device_uid":1234}}"#,
+            r#"{"op":"set_audio_workgroup","args":{"device_uid":null,"pointer":1234}}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(invalid).is_err());
+        }
+    }
 
     #[test]
     fn editor_preview_fits_the_v3_frame_in_the_worst_case() {

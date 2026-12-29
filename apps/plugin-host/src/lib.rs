@@ -353,6 +353,10 @@ mod hosted {
                     result.map(|()| Reply::Done)
                 }
                 Request::Reset => unit.reset().map(|()| Reply::Done),
+                Request::SetAudioWorkgroup { device_uid } => {
+                    unit.set_audio_workgroup(device_uid.as_deref());
+                    Ok(Reply::Done)
+                }
                 Request::SetOffline {
                     offline,
                     return_info,

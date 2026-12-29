@@ -24,6 +24,7 @@ use objc2_core_foundation::{
 
 mod bundle;
 mod transport;
+mod workgroup;
 
 use transport::TransportFrame;
 
@@ -348,6 +349,8 @@ impl Drop for Instance {
 }
 
 pub struct Unit {
+    // Notify the observer before disposing the AU, including on IPC disconnect.
+    workgroup: Option<workgroup::Workgroup>,
     gestures: Option<Gestures>,
     instance: Instance,
     context: Rc<RenderContext>,
@@ -556,6 +559,7 @@ impl Unit {
             (tail.clamp(0.25, 10.0) * sample_rate).round() as u64
         };
         Ok(Self {
+            workgroup: None,
             gestures,
             instance,
             context,
@@ -581,6 +585,7 @@ impl Unit {
     }
 
     pub fn close(mut self) -> Result<(), PluginError> {
+        self.workgroup = None;
         self.gestures = None;
         self.instance.close()
     }
@@ -920,6 +925,12 @@ impl crate::backend::PluginBackend for Unit {
     fn info(&self) -> &PluginInfo {
         &self.info
     }
+    fn set_audio_workgroup(&mut self, device_uid: Option<&str>) {
+        self.workgroup = None;
+        if let Some(uid) = device_uid {
+            self.workgroup = workgroup::Workgroup::attach(&self.instance, uid);
+        }
+    }
     fn set_transport(&mut self, transport: Option<PluginTransport>) {
         self.transport = transport;
     }
@@ -1018,6 +1029,9 @@ impl crate::backend::PluginBackend for Unit {
         Unit::reset(self)
     }
     fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
+        if offline {
+            self.workgroup = None;
+        }
         Unit::set_offline(self, offline)
     }
     fn close(self: Box<Self>) -> Result<(), PluginError> {
