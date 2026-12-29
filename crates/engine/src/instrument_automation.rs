@@ -8,7 +8,7 @@ use ndms_instruments::{
 };
 use ndms_mixer::{Automation, Point};
 use ndms_project::ProjectDocument;
-use ndms_racks::{InstrumentRack, RackKind, RackState};
+use ndms_racks::{InstrumentRack, MacroMapping, RackKind, RackState};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
@@ -168,10 +168,10 @@ impl InstrumentAutomation {
         if !prepared.lanes.is_empty() {
             prepared.audio_tail = match (instrument, rack) {
                 (TrackInstrument::Leaf(leaf), _) => {
-                    let mut bounds = AutomationBounds::new();
+                    let mut bounds = BTreeMap::new();
                     for lane in &prepared.lanes {
                         if let Address::Instrument(index) = lane.address {
-                            bounds.insert(index, lane.range());
+                            bounds.insert(index, TailLane::new(lane));
                         }
                     }
                     Some(leaf_tail(leaf, kind as i32, &bounds, sample_rate))
@@ -255,17 +255,102 @@ impl InstrumentAutomation {
     }
 }
 
-impl Lane {
-    fn range(&self) -> [f32; 2] {
-        self.curve.points().iter().fold([1., 0.], |[lo, hi], p| {
+// Keep the underlying breakpoints through both levels of rack mapping. Extrema
+// alone cannot distinguish a cable from two jacks used at different times.
+#[derive(Clone, Copy)]
+struct TailLane<'a> {
+    points: &'a [Point],
+    mappings: [Option<&'a MacroMapping>; 2],
+    range: [f32; 2],
+}
+
+impl<'a> TailLane<'a> {
+    fn new(lane: &'a Lane) -> Self {
+        let points = lane.curve.points();
+        let range = points.iter().fold([1_f32, 0_f32], |[lo, hi], p| {
             let value = p.value.clamp(0., 1.);
             [lo.min(value), hi.max(value)]
-        })
+        });
+        Self {
+            points,
+            mappings: [None; 2],
+            range,
+        }
+    }
+
+    fn mapped(self, mapping: &'a MacroMapping) -> Self {
+        let [a, b] = self.range.map(|v| mapping.value(v).clamp(0., 1.));
+        Self {
+            mappings: [self.mappings[1], Some(mapping)],
+            range: [a.min(b), a.max(b)],
+            ..self
+        }
+    }
+
+    fn first(&self) -> f32 {
+        self.mappings
+            .iter()
+            .flatten()
+            .fold(self.points[0].value.clamp(0., 1.), |v, m| {
+                m.value(v).clamp(0., 1.)
+            })
     }
 }
 
-fn leaf_tail(leaf: &Instrument, kind: i32, bounds: &AutomationBounds, sample_rate: f64) -> u64 {
-    let base = leaf.tail_frames_with_automation(bounds);
+type TailLanes<'a> = BTreeMap<usize, TailLane<'a>>;
+
+fn disconnected(mut fields: [Option<TailLane<'_>>; 3]) -> bool {
+    if fields.iter().flatten().count() < 2 {
+        return false;
+    }
+    // A constant zero jack or centred depth breaks the circuit. Any ramp
+    // with a non-neutral endpoint may conduct for its full interval.
+    let mut previous = fields.map(|field| field.map(|f| f.first()));
+    loop {
+        let mut open = false;
+        let mut next = f64::INFINITY;
+        for (i, lane) in fields.iter().enumerate() {
+            let off = if i == 2 { 0.5 } else { 0. };
+            let until = if let Some(lane) = lane {
+                next = next.min(lane.points[0].beat);
+                Some(lane.first())
+            } else {
+                previous[i]
+            };
+            open |= previous[i] == Some(off) && until == Some(off);
+        }
+        if !open {
+            return false;
+        }
+        if !next.is_finite() {
+            return true;
+        }
+        // Consume both sides of a step together, just as sample_piece does.
+        for (i, field) in fields.iter_mut().enumerate() {
+            while let Some(lane) = field
+                && lane.points[0].beat == next
+            {
+                previous[i] = Some(lane.first());
+                lane.points = &lane.points[1..];
+                if lane.points.is_empty() {
+                    *field = None;
+                }
+            }
+        }
+    }
+}
+
+fn leaf_tail(leaf: &Instrument, kind: i32, lanes: &TailLanes<'_>, sample_rate: f64) -> u64 {
+    let mut bounds: AutomationBounds = lanes.iter().map(|(&i, lane)| (i, lane.range)).collect();
+    if kind == 15 {
+        for source in (109..=144).step_by(3) {
+            let fields = [source, source + 1, source + 2].map(|index| lanes.get(&index).copied());
+            if disconnected(fields) {
+                bounds.insert(source, [0.; 2]);
+            }
+        }
+    }
+    let base = leaf.tail_frames_with_automation(&bounds);
     if matches!(kind, 8 | 15) {
         return base;
     }
@@ -284,33 +369,35 @@ fn leaf_tail(leaf: &Instrument, kind: i32, bounds: &AutomationBounds, sample_rat
     }
 }
 
-fn rack_tail(rack: &InstrumentRack, state: &RackState, lanes: &[Lane], sample_rate: f64) -> u64 {
-    let mut bounds = BTreeMap::<(Option<usize>, usize), AutomationBounds>::new();
+fn rack_tail<'a>(
+    rack: &InstrumentRack,
+    state: &'a RackState,
+    lanes: &'a [Lane],
+    sample_rate: f64,
+) -> u64 {
+    let mut bounds = BTreeMap::<(Option<usize>, usize), TailLanes<'a>>::new();
     // Resolve the same mappings, in the same write order, as set_macro and apply.
-    let mut include = |chain: usize, index: usize, range: [f32; 2]| {
+    let mut include = |chain: usize, index: usize, lane: TailLane<'a>| {
         if let Some(drum) = rack.nested_drum(chain) {
             if drum.supports_macro(index)
                 && let Some(state) = state.chains[chain].instrument.payload.rack()
             {
-                map_macro(state, index, range, |pad, param, range| {
+                map_macro(state, index, lane, |pad, param, mapped| {
                     bounds
                         .entry((Some(chain), pad))
                         .or_default()
-                        .insert(param, range);
+                        .insert(param, mapped);
                 });
             }
         } else {
-            bounds
-                .entry((None, chain))
-                .or_default()
-                .insert(index, range);
+            bounds.entry((None, chain)).or_default().insert(index, lane);
         }
     };
     for lane in lanes {
         match lane.address {
-            Address::ChainInstrument(chain, index) => include(chain, index, lane.range()),
+            Address::ChainInstrument(chain, index) => include(chain, index, TailLane::new(lane)),
             Address::Macro(index) if rack.supports_macro(index) => {
-                map_macro(state, index, lane.range(), &mut include);
+                map_macro(state, index, TailLane::new(lane), &mut include);
             }
             _ => {}
         }
@@ -331,19 +418,18 @@ fn rack_tail(rack: &InstrumentRack, state: &RackState, lanes: &[Lane], sample_ra
     })
 }
 
-fn map_macro(
-    rack: &RackState,
+fn map_macro<'a>(
+    rack: &'a RackState,
     index: usize,
-    range: [f32; 2],
-    mut include: impl FnMut(usize, usize, [f32; 2]),
+    lane: TailLane<'a>,
+    mut include: impl FnMut(usize, usize, TailLane<'a>),
 ) {
     for mapping in &rack.mappings {
         if mapping.macro_index == index as i32 && mapping.device == -1 {
-            let [a, b] = range.map(|v| mapping.value(v).clamp(0., 1.));
             include(
                 mapping.chain as usize,
                 mapping.parameter as usize,
-                [a.min(b), a.max(b)],
+                lane.mapped(mapping),
             );
         }
     }

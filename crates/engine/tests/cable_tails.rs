@@ -333,3 +333,31 @@ fn consort_disjoint_patches_do_not_invent_a_delay_between_steps() {
         assert!(prepare(&preset, rack, joined, 48000).duration_frames() > dry + 48000);
     }
 }
+
+#[test]
+fn consort_inverted_macro_crossfade_can_connect_jacks_but_a_jump_cannot() {
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(chain(15, &[(53, 0.), (63, 0.), (64, 0.)]));
+    for (parameter, min, max) in [(109, 20. / 63., 0.), (110, 0., 18. / 63.)] {
+        rack.mappings.push(MacroMapping {
+            macro_index: 0,
+            chain: 0,
+            device: -1,
+            parameter,
+            min,
+            max,
+            curve: 0,
+        });
+    }
+    let bytes = rack.encode().unwrap();
+    let dry = song(3, &bytes, &[], 48000).duration_frames();
+    let mut control = lane("macro1", 0.);
+    control["points"] =
+        json!([{"beat":0.,"value":0.},{"beat":0.25,"value":0.},{"beat":0.25,"value":1.}]);
+    assert_eq!(
+        song(3, &bytes, &[control.clone()], 48000).duration_frames(),
+        dry
+    );
+    control["points"].as_array_mut().unwrap().remove(1);
+    assert!(song(3, &bytes, &[control], 48000).duration_frames() > dry);
+}
