@@ -199,7 +199,7 @@ def ndms_api(root):
             "state.host_request = Some(request);")
     require(" ".join(prelude.split()),
             "if (reads.some(([name]) => name === 'controller_sent')) { "
-            "nota.controller_sent = args => stage('controller_sent', args, checkNumber); }")
+            "nota.controller_sent = args => stage('controller_sent', args, checkNumber, awaitingHost); }")
     changes = unique([*changes, *midi_changes, *host_changes])
     reads = unique([*reads, *host_reads])
     destroys = unique([*destroys, *host_destroys])

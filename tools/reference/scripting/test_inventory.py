@@ -147,6 +147,8 @@ class InventoryTest(unittest.TestCase):
         for file, before, after in (
             ("prelude.js", "operation === name", "true"),
             ("prelude.js", "name === 'controller_sent'", "true"),
+            ("prelude.js", "stage('controller_sent', args, checkNumber, awaitingHost)",
+             "stage('controller_sent', args, checkNumber)"),
             ("host_tools.rs", '"controller_inject"', '"controller_sent"'),
             ("host_tools.rs", '"controller_sent"', '"missing"'),
             ("host_tools.rs", '"export_master"', '"export_stems"'),
