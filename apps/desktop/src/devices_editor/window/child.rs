@@ -305,7 +305,7 @@ impl Page {
     ) {
         use crate::devices_editor::{
             bass, consort, effect_panel, envelope, filter_graph, keys, midi_kind, midi_panel,
-            operator, pendulum, physical, synth, volt,
+            operator, pendulum, pentad, physical, synth, volt,
         };
 
         // Rack slots have no track device ID. Session identities start at one.
@@ -397,6 +397,24 @@ impl Page {
                 }
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
                 9 => operator::show(ui, card, chain, params, &mut edits, None),
+                pentad::KIND => {
+                    let mut scope = [0.0; 28];
+                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
+                    pentad::show(
+                        ui,
+                        card,
+                        chain,
+                        params,
+                        &mut edits,
+                        volt::Live {
+                            scope: &scope[..n],
+                            spectrum: None,
+                            pitch_wheel: rack
+                                .and_then(|(rack, i)| rack.pitch_wheel(i))
+                                .map(volt::wheel::Route::Rack),
+                        },
+                    );
+                }
                 consort::KIND => {
                     let mut scope = [0.0; 29];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
@@ -822,7 +840,7 @@ fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {
     match stage {
         DeviceKind::Audio => crate::devices_editor::effect_panel::has_panel(builtin),
         DeviceKind::Midi => crate::devices_editor::midi_kind(builtin).is_some(),
-        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 15 | 16),
+        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 14 | 15 | 16),
     }
 }
 

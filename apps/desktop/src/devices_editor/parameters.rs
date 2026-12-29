@@ -10,7 +10,7 @@ use ndms_session::{
 };
 use serde_json::Value;
 
-use super::{Card, Chain, array, builtin_kind, midi_kind};
+use super::{Card, Chain, array, builtin_kind, midi_kind, pentad};
 use crate::{mixer, theme};
 
 pub(super) mod focus;
@@ -66,6 +66,7 @@ pub(super) struct Parameter {
 
 #[derive(Clone)]
 enum Control {
+    Pentad(pentad::Format, f64),
     Number { integral: bool },
     Physical(Quantity, f64),
     Toggle,
@@ -125,6 +126,7 @@ impl Parameter {
 
     fn levels(&self) -> u16 {
         match self.control {
+            Control::Pentad(format, _) => format.levels(),
             Control::Toggle => 2,
             Control::Choice(labels) => labels.len() as u16,
             Control::Number { integral: true } => (self.high - self.low + 1.) as u16,
@@ -147,6 +149,13 @@ impl Parameter {
         ui.push_id(self.index, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let (value, response, touch, label_response) = match self.control {
+                    Control::Pentad(format, default) => {
+                        let (value, response, touch) =
+                            format.edit(ui, &self.name, self.value, default);
+                        let label =
+                            ui.add(egui::Label::new(theme::secondary(label.as_ref())).wrap());
+                        (value, response.labelled_by(label.id), touch, Some(label))
+                    }
                     Control::Physical(quantity, default) => {
                         let (value, response, touch) = numbers
                             .field(ui, self.index, &self.name, quantity, self.value, default);
@@ -517,6 +526,12 @@ pub(super) fn parameters(
                 (_, None) => return Err("Instrument settings are loading.".into()),
             };
 
+            let synced = kind == pentad::KIND
+                && registration
+                    .parameters
+                    .iter()
+                    .zip(values.iter())
+                    .any(|(p, v)| p.id == "lfosync" && *v > 0.5);
             registration
                 .parameters
                 .iter()
@@ -527,6 +542,9 @@ pub(super) fn parameters(
                         && let Some((name, scale)) = super::consort::units::display(p.id, &values)
                     {
                         (name, "", Control::Physical(scale, f64::from(p.default)))
+                    } else if kind == pentad::KIND {
+                        let (name, format) = pentad::definition(p.id, synced);
+                        (name, "", Control::Pentad(format, f64::from(p.default)))
                     } else {
                         (p.id, "normalized", Control::Number { integral: false })
                     };
