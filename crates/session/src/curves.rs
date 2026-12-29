@@ -5,6 +5,7 @@ pub(crate) mod mapping;
 pub(crate) mod overrides;
 mod rack_midi;
 mod recording;
+pub use mapping::at_hand_tempo;
 use rack_midi::RackMidiLane;
 pub use recording::{ParameterCheckpoint, RecordedParameters};
 

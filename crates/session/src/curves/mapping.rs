@@ -161,6 +161,34 @@ pub(crate) fn place_for_bpm(
     retain_frozen(document, manifest, from, None, false)
 }
 
+/// `document` as it plays while a hand moves its tempo. Audio that keeps its own time stays at
+/// its second, unless the hand leads over a Tempo lane: EngineTempoPlacement.cpp 51-83.
+pub fn at_hand_tempo(
+    document: ProjectDocument,
+    bpm: f64,
+    leads_lane: bool,
+) -> Result<ProjectDocument, SessionError> {
+    let mut manifest = document.manifest().clone();
+    let mut document = Cow::Owned(document);
+    if !leads_lane {
+        place_for_bpm(&mut document, &mut manifest, bpm)?;
+    }
+    manifest["transport"]["bpm"] = json!(bpm);
+    for lane in manifest
+        .pointer_mut("/master/automation")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|lane| lane["target"] == 6)
+    {
+        lane["points"] = json!([]);
+    }
+    if leads_lane {
+        place_starts(&mut manifest, None)?;
+    }
+    Ok(document.with_manifest(manifest)?)
+}
+
 fn retain_frozen(
     document: &mut Cow<'_, ProjectDocument>,
     manifest: &mut Value,

@@ -321,3 +321,55 @@ fn f0075_voices_and_echoes_play_on_while_the_bpm_field_moves() {
     ]);
     assert_eq!(plain.iter().zip(&moved).position(|(a, b)| a != b), None);
 }
+
+/// Audio with Warp off keeps its place in seconds at every step of the drag
+/// (EngineTempoPlacement.cpp 51-83), so nobody hears the tempo change.
+#[test]
+fn f0075_unwarped_audio_stays_in_time_while_the_bpm_field_moves() {
+    let play = |steps: &[Option<f64>]| {
+        let noise =
+            (0..192_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 131_072.0);
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: noise.map(|sample| [sample, -sample]).collect(),
+        };
+        let asset = ndms_project::PreparedAudio::stage(std::sync::Arc::new(audio), 2).unwrap();
+        let (song, _) = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120}, "master":{},
+                "tracks":[{"type":0}]
+            }))
+            .unwrap()
+            .with_prepared_audio_clip(0, asset, 0.25)
+            .unwrap();
+        let mut rig = Rig::open(song);
+        let session = &rig.app.workspace.as_ref().unwrap().session;
+        let mut clock = rig.app.playback.connect_stepped_test_clock(session);
+        rig.app.playback.play_recording_test_clock();
+        let mut audio = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            match step {
+                Some(bpm) if index + 1 == steps.len() => rig.release(*bpm),
+                Some(bpm) => rig.drag(*bpm),
+                None => {}
+            }
+            rig.frame();
+            rig.app.playback.wait_for_prepared_graph();
+            rig.frame();
+            for _ in 0..40 {
+                clock.step();
+                audio.extend_from_slice(clock.samples());
+            }
+            assert_eq!(rig.frame().session_bpm, step.unwrap_or(120.0));
+        }
+        audio
+    };
+    let plain = play(&[None; 4]);
+    assert!(
+        plain[plain.len() - 64..]
+            .iter()
+            .any(|sample| *sample != 0.0)
+    );
+    let moved = play(&[None, Some(150.0), Some(90.0), Some(90.0)]);
+    assert_eq!(plain.iter().zip(&moved).position(|(a, b)| a != b), None);
+}

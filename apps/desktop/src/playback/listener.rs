@@ -62,25 +62,24 @@ impl ListenerGraph {
         ))
     }
 
-    pub(super) fn apply(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
+    pub(super) fn apply(
+        &self,
+        session: &ProjectSession,
+        mut document: ProjectDocument,
+    ) -> Result<ProjectDocument, String> {
         if self.tracks.is_empty() && self.transport.is_empty() {
             return Ok(document);
+        }
+        if let Some((tempo, leads_lane)) = self.tempo(session) {
+            document = ndms_session::at_hand_tempo(document, tempo.clock_bpm(0.0), leads_lane)
+                .map_err(|error| error.to_string())?;
         }
         let mut data = document.manifest().clone();
         for (i, key, value) in &self.tracks {
             data["tracks"][*i][*key] = value.clone();
         }
-        for (key, value) in &self.transport {
+        for (key, value) in self.transport.iter().filter(|(key, _)| *key != "bpm") {
             data["transport"][*key] = value.clone();
-            if *key == "bpm"
-                && let Some(lanes) = data
-                    .pointer_mut("/master/automation")
-                    .and_then(Value::as_array_mut)
-            {
-                for lane in lanes.iter_mut().filter(|lane| lane["target"] == 6) {
-                    lane["points"] = Value::Array(Vec::new());
-                }
-            }
         }
         document
             .with_manifest(data)

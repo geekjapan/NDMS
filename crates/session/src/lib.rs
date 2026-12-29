@@ -18,7 +18,7 @@ pub use curves::builtin::{
     automation_tempo_at, builtin_instrument_parameter_index,
 };
 use curves::overrides::ManualTarget;
-pub use curves::{ParameterCheckpoint, RecordedParameters};
+pub use curves::{ParameterCheckpoint, RecordedParameters, at_hand_tempo};
 mod device;
 pub use device::clipboard::{DeviceClipboardDestination, DeviceClipboardSource, DeviceSnapshot};
 pub use device::eq::read_eq_annotation_state;

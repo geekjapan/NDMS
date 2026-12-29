@@ -3018,7 +3018,7 @@ impl Playback {
     fn follow_live_document(&mut self, session: &ProjectSession) {
         if let Some(published) = &mut self.published
             && let Ok(document) = Self::live_recording_document(session)
-            && let Ok(document) = self.listener_graph.apply(document.into_owned())
+            && let Ok(document) = self.listener_graph.apply(session, document.into_owned())
         {
             *published = Arc::new(GraphSource::new(session, document));
         }
@@ -4761,7 +4761,7 @@ fn prepare_graph(
 ) -> Result<GraphRequest, String> {
     let mut document = Playback::live_recording_document(session)?.into_owned();
     if let GraphDestination::Listener { preview, .. } = &destination {
-        document = preview.apply(document)?;
+        document = preview.apply(session, document)?;
     }
     prepare_graph_document(
         ctx,
