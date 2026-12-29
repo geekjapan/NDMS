@@ -189,7 +189,7 @@ impl AnalysisPanel {
                 });
                 ui.separator();
                 if let Some(error) = &self.error {
-                    ui.colored_label(crate::theme::DANGER, error);
+                    ui.colored_label(crate::theme::role("Danger"), error);
                 }
                 self.show_progress(ui, ctx);
                 ui.add_enabled_ui(self.worker.is_none() && self.dialog.is_none(), |ui| {
@@ -445,7 +445,7 @@ impl AnalysisPanel {
                             ui.label("Verified");
                         }
                         Some(status) => {
-                            ui.colored_label(crate::theme::DANGER, status.to_string());
+                            ui.colored_label(crate::theme::role("Danger"), status.to_string());
                         }
                         None => {
                             ui.label("Folder not selected");

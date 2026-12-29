@@ -273,7 +273,7 @@ impl AnalysisPanel {
             self.sharing.error = Some(error.to_string());
         }
         if let Some(error) = &self.sharing.error {
-            ui.colored_label(crate::theme::DANGER, error);
+            ui.colored_label(crate::theme::role("Danger"), error);
         }
     }
 
