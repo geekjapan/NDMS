@@ -139,6 +139,13 @@ impl Launches {
     }
 
     fn start_with(&self, preferences: Preferences) -> Desktop {
+        let mut app = self.launch(preferences);
+        self.settle(&mut app);
+        app
+    }
+
+    /// Start the app without drawing its first frame.
+    fn launch(&self, preferences: Preferences) -> Desktop {
         let mut app = Desktop::initialize_preferences(
             &self.ctx,
             Some(self.root.path()),
@@ -155,7 +162,6 @@ impl Launches {
             Some(self.root.path().into()),
             &self.ctx,
         );
-        self.settle(&mut app);
         app
     }
 
@@ -294,8 +300,7 @@ fn f0035_driver_that_cannot_start_is_tried_once_per_launch() {
     assert_eq!(route(&app), None);
     assert!(app.playback.output.is_some());
     assert!(notice(&app).contains("Synthetic ASIO"), "{}", notice(&app));
-    assert!(notice(&app).contains("Synthetic refusal"));
-    assert!(notice(&app).contains("Using the WASAPI default output."));
+    assert!(notice(&app).ends_with("Synthetic refusal. Using the WASAPI default output."));
 
     // Playing, new frames and another project stay on the default output.
     app.notice = None;
@@ -311,6 +316,24 @@ fn f0035_driver_that_cannot_start_is_tried_once_per_launch() {
     let app = launches.start();
     assert_eq!(opened(), [ID, ID]);
     assert_eq!(route(&app), Some(DEVICE));
+}
+
+#[test]
+fn f0035_project_opened_during_the_fallback_does_not_retry_the_driver() {
+    let launches = Launches::with_saved_driver();
+    script(|script| script.start_failure = Some("Synthetic refusal"));
+    let mut app = launches.launch(Preferences::default());
+    app.tick(&launches.ctx);
+    assert_eq!(opened(), [ID]);
+    assert!(app.playback.connecting_output());
+    app.replace(crate::project_template::new(), &launches.ctx);
+    launches.settle(&mut app);
+    assert_eq!(opened(), [ID]);
+    assert!(app.playback.preferred.asio.is_some());
+
+    play(&mut app, &launches.ctx).unwrap();
+    launches.settle(&mut app);
+    assert_eq!(opened(), [ID]);
 }
 
 #[test]
@@ -367,17 +390,7 @@ fn f0035_start_that_ended_the_process_waits_for_an_explicit_connection() {
 #[test]
 fn f0035_start_is_recorded_until_audio_runs() {
     let launches = Launches::with_saved_driver();
-    let mut app = Desktop::initialize_preferences(
-        &launches.ctx,
-        Some(launches.root.path()),
-        Preferences::default(),
-        Some(&launches.storage),
-    );
-    app.finish_startup(
-        startup::Prepared::read(vec![], None),
-        Some(launches.root.path().into()),
-        &launches.ctx,
-    );
+    let mut app = launches.launch(Preferences::default());
     assert!(opened().is_empty());
     app.tick(&launches.ctx);
     assert_eq!(opened(), [ID]);

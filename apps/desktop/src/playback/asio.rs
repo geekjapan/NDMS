@@ -284,7 +284,7 @@ impl Playback {
             .expect("ASIO fallback requested");
         fallback
             .reason
-            .push_str(&format!(" WASAPI default output failed. {error}"));
+            .push_str(&format!(". WASAPI default output failed. {error}"));
         fallback.silent = true;
         let plan = self.hosted_plan(session)?;
         self.prepare_open(
@@ -375,7 +375,7 @@ impl Playback {
         let status = self.fallback_status()?;
         let fallback = self.asio_fallback.as_mut()?;
         (!std::mem::replace(&mut fallback.reported, true))
-            .then(|| format!("{} {status}", fallback.reason))
+            .then(|| format!("{}. {status}", fallback.reason))
     }
 }
 
