@@ -893,3 +893,78 @@ fn withdrawn_attach_does_not_publish_and_does_not_block_a_newer_graph() {
     assert!(control.poll_session_event().is_none());
     assert_eq!(control.reclaim(), 2);
 }
+
+#[test]
+fn hybrid_seeks_and_replacements_never_reuse_another_graphs_audio() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("ndms-hybrid-generation-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("synthetic.wav");
+    let mut pcm = silent().render(16_384, 256).unwrap();
+    for (index, frame) in pcm.frames.iter_mut().enumerate() {
+        *frame = if index < 8192 {
+            [0.5, -0.25]
+        } else {
+            [-0.25, 0.5]
+        };
+    }
+    pcm.write_wav(&path).unwrap();
+    let project = ProjectDocument::new()
+        .with_sample_file(&dir, &path)
+        .unwrap();
+    let prepare = |gain: f32| {
+        let document = project
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":0, "volume":1, "audioClips":[{
+                    "sample":path, "startBeat":0, "lengthFrames":pcm.frames.len(), "gain":gain
+                }]}]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        let observer = renderer
+            .enable_device_hybrid(&document, 256, Default::default())
+            .unwrap()
+            .unwrap();
+        (renderer, observer)
+    };
+
+    let (first, old) = prepare(1.0);
+    let (mut control, mut audio) = connect(first, FIRST);
+    control.play();
+    let mut check = |control: &mut ndms_realtime::Control, frame: usize, gain: f32| {
+        control.seek(frame as u64);
+        let mut block = [[0.0; 2]; 128];
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+        let expected =
+            pcm.frames[frame].map(|value| value * gain * std::f32::consts::FRAC_1_SQRT_2);
+        assert_eq!(block, [expected; 128]);
+    };
+    check(&mut control, 256, 1.0);
+    check(&mut control, 8192 + 256, 1.0);
+    check(&mut control, 256, 1.0);
+    assert!(old.stats(true).invalidations >= 2);
+    let (next, live) = prepare(0.5);
+    control.publish(revision(1), next).unwrap();
+    check(&mut control, 256, 0.5);
+    assert_eq!(control.snapshot().stamp, revision(1));
+    assert_eq!(control.reclaim(), 1);
+    assert!(!old.stats(true).active);
+    assert!(live.stats(true).active);
+
+    let (queued, waiting) = prepare(0.25);
+    control.publish(revision(2), queued).unwrap();
+    assert!(waiting.stats(true).active);
+    assert_eq!(memory_operations(|| drop(audio)), (0, 0));
+    assert!(control.snapshot().closed);
+    let reclaimed = control.reclaim();
+    assert!(!live.stats(true).active);
+    assert!(
+        !waiting.stats(true).active,
+        "pending worker survived output shutdown"
+    );
+    assert_eq!(reclaimed, 2);
+    assert_eq!(control.reclaim(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
