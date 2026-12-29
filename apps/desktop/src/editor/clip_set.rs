@@ -257,6 +257,13 @@ impl<'a> ClipSet<'a> {
             .find_map(|clip| clip.note(clip.ids.binary_search(&id).ok()?))
     }
 
+    fn unlocked_notes(&self) -> impl Iterator<Item = RollNote<'a>> {
+        self.clips
+            .iter()
+            .filter(|clip| !clip.locked)
+            .flat_map(|clip| (0..clip.notes.len()).filter_map(move |index| clip.note(index)))
+    }
+
     pub(super) fn unique_notes(
         notes: impl IntoIterator<Item = RollNote<'a>>,
     ) -> impl Iterator<Item = RollNote<'a>> {
@@ -1913,6 +1920,23 @@ impl Editor {
         }
     }
 
+    pub(crate) fn has_out_of_scale_notes(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        selection: Option<Selection>,
+    ) -> bool {
+        self.scale.enabled
+            && selection
+                .and_then(|selection| SelectedClip::resolve(session, song, selection))
+                .and_then(|target| ClipSet::new(target, self))
+                .is_some_and(|clips| {
+                    clips
+                        .unlocked_notes()
+                        .any(|member| !self.scale.contains(member.note.pitch as i32))
+                })
+    }
+
     pub(crate) fn roll_command(
         &mut self,
         session: &ProjectSession,
@@ -1940,16 +1964,20 @@ impl Editor {
                     return Err("No selected notes need quantizing.");
                 }
             }
+            RollRemoveOutOfScale => {
+                edits.extend(
+                    ClipSet::unique_notes(clips.unlocked_notes())
+                        .filter(|member| !self.scale.contains(member.note.pitch as i32))
+                        .map(|member| Command::DeleteNote { note: member.id }),
+                );
+                if edits.is_empty() {
+                    return Err("No editable notes outside the active scale.");
+                }
+                self.clear_notes();
+            }
             RollOctaveUp | RollOctaveDown => {
-                let unlocked = clips
-                    .clips
-                    .iter()
-                    .filter(|clip| !clip.locked)
-                    .flat_map(|clip| {
-                        (0..clip.notes.len()).filter_map(move |index| clip.note(index))
-                    });
                 let delta = if id == RollOctaveUp { 12 } else { -12 };
-                for member in ClipSet::unique_notes(unlocked) {
+                for member in ClipSet::unique_notes(clips.unlocked_notes()) {
                     let pitch = (member.note.pitch as i16 + delta).clamp(0, 127) as u8;
                     if member.note.pitch as u8 != pitch {
                         edits.push(Command::SetNotePitch {

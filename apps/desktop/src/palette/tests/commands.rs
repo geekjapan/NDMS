@@ -458,3 +458,49 @@ fn f1880_detach_and_dock_commands_keep_the_original_selection_without_an_edit() 
     assert_eq!(project(&app), &before);
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
 }
+
+#[test]
+fn f1880_track_freeze_checks_readiness_renders_and_restores_the_selected_track() {
+    use std::time::{Duration, Instant};
+    let ctx = Context::default();
+    let mut app = clip_project(&ctx);
+    let available = |app: &Desktop| {
+        app.command_action(Shortcut::FreezeTrack, &ctx, egui::ViewportId::ROOT)
+            .is_ok()
+    };
+    app.playback.preparing = true;
+    assert!(!available(&app));
+    app.playback.preparing = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !available(&app) {
+        let workspace = app.workspace.as_mut().unwrap();
+        if workspace.assets.poll() {
+            workspace.refresh();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let before = project(&app).clone();
+    run(&mut app, &ctx, "track.freeze");
+    assert!(app.freeze.is_some());
+    while app.freeze.is_some() {
+        app.tick_freeze(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let frozen = project(&app).clone();
+    assert!(frozen["tracks"][0]["frozenState"].is_string());
+    run(&mut app, &ctx, "track.freeze");
+    assert!(project(&app)["tracks"][0]["frozenState"].is_null());
+    assert_eq!(
+        project(&app)["tracks"][0]["midiClips"],
+        before["tracks"][0]["midiClips"]
+    );
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &frozen);
+    run(&mut app, &ctx, "edit.redo");
+    assert_eq!(
+        project(&app)["tracks"][0]["midiClips"],
+        before["tracks"][0]["midiClips"]
+    );
+}

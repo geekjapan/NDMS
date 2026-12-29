@@ -24,6 +24,7 @@ pub(crate) const CATALOG: &[Item] = &[
     (RollOctaveDown, "Transpose notes down an octave", "Piano roll", "roll.octaveDown", "pitch shift ノートを1オクターブ下げる"),
     (RollFold, "Fold the piano roll", "Piano roll", "roll.fold", "fold scale rows drum pads names hide keys ピアノロールを折り畳む"),
     (RollFitNotes, "Fit to notes", "Piano roll", "roll.fitNotes", "zoom vertical rows height ノートに合わせる"),
+    (RollRemoveOutOfScale, "Remove out-of-scale notes", "Piano roll", "roll.removeOutOfScale", "key fix スケール外のノートを削除"),
     (RollRandomize, "Randomize", "Piano roll · Transform", "roll.randomize", "randomise notes clip tools variation ランダム化"),
     (PopOutDetail, "Open detail in its own window", "View", "view.popOutDetail", "detach float pop out 詳細を別ウィンドウで表示"),
     (MidiLearn, "MIDI Learn", "View", "view.midiLearn", "map controller MIDI学習"),
@@ -111,6 +112,7 @@ pub(crate) const CATALOG: &[Item] = &[
     (TempoDown, "Decrease tempo", "Transport", "transport.tempoDown", " テンポを下げる"),
     (TempoUp, "Increase tempo", "Transport", "transport.tempoUp", " テンポを上げる"),
     (NewInstrument, "New instrument track", "Track", "track.newInstrument", "add instrument track 楽器トラックを追加"),
+    (FreezeTrack, "Freeze or unfreeze track", "Track", "track.freeze", "render bounce cpu トラックをフリーズまたは解除"),
     (NewAudio, "New audio track", "Track", "track.newAudio", "add オーディオトラックを追加"),
     (NewReturn, "New return track", "Track", "track.newReturn", "add send bus aux リターントラックを追加"),
     (GroupTracks, "Group tracks", "Track", "track.group", "folder bus トラックをグループ化"),
@@ -205,12 +207,21 @@ impl Desktop {
         }
         Ok(match id {
             RollFold | RollFitNotes | RollRandomize | RollQuantize | RollOctaveUp
-            | RollOctaveDown => {
+            | RollOctaveDown | RollRemoveOutOfScale => {
                 if self.view != View::Arrangement {
                     return Err("Select a MIDI clip in Arrangement first.");
                 }
                 let clip = Editor::palette_target(session, &workspace.song, arrangement.selection)
                     .ok_or("Select a MIDI clip")?;
+                if id == RollRemoveOutOfScale
+                    && !workspace.editor.has_out_of_scale_notes(
+                        session,
+                        &workspace.song,
+                        arrangement.selection,
+                    )
+                {
+                    return Err("No editable notes outside the active scale.");
+                }
                 if id == RollQuantize && !workspace.editor.has_note_selection() {
                     return Err("Select notes in the piano roll first.");
                 }
@@ -432,6 +443,21 @@ impl Desktop {
                         after: workspace.selected_track(),
                     },
                 )
+            }
+            FreezeTrack => {
+                use crate::freeze::Edit;
+                let track = workspace
+                    .selected_track()
+                    .ok_or("Select a track in the arrangement.")?;
+                let edit = Edit::entries(session, track)
+                    .iter()
+                    .copied()
+                    .find(|edit| matches!(edit, Edit::Freeze | Edit::Unfreeze))
+                    .ok_or("The selected tracks cannot change freeze state.")?;
+                if let Some(reason) = self.freeze_availability().blocked_for(edit, session, track) {
+                    return Err(reason);
+                }
+                Action::TrackFreeze(stamp, edit, vec![track])
             }
             GroupTracks | UngroupTracks => {
                 if !self.arrangement_visible() || arrangement.selection.is_none() {

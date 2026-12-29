@@ -388,6 +388,10 @@ pub enum Shortcut {
     PopOutDetail,
     #[serde(rename = "view.midiLearn")]
     MidiLearn,
+    #[serde(rename = "track.freeze")]
+    FreezeTrack,
+    #[serde(rename = "roll.removeOutOfScale")]
+    RollRemoveOutOfScale,
     UserTool([u8; 16]),
 }
 
@@ -902,6 +906,11 @@ impl Language {
             "Randomize" => "ランダム化",
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
+            "Freeze or unfreeze track" => "トラックをフリーズまたは解除",
+            "No editable notes outside the active scale." => {
+                "有効なスケールの外に編集可能なノートがありません。"
+            }
+            "Remove out-of-scale notes" => "スケール外のノートを削除",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
