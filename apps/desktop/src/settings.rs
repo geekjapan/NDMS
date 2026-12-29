@@ -2405,6 +2405,10 @@ impl Settings {
         self.midi_inventory = Some(inventory);
     }
 
+    pub(crate) fn midi_inventory(&self) -> Option<&ndms_io::MidiInventory> {
+        self.midi_inventory.as_ref()?.as_ref().ok()
+    }
+
     pub(crate) fn midi_inventory_error(&self) -> Option<&str> {
         match self.midi_inventory.as_ref()? {
             Ok(inventory) => inventory.error.as_deref(),

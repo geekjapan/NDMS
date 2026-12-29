@@ -28,6 +28,176 @@ fn reopen(dock: &Dock) -> Dock {
     Dock::new(ProjectDocument::open(&bundle).unwrap(), dock.screen.size())
 }
 
+impl Dock {
+    fn midi_frame(&mut self, inputs: &[(i32, &str)], events: Vec<egui::Event>) -> egui::FullOutput {
+        let mut actions = Vec::new();
+        let output = self.ctx.run(
+            egui::RawInput {
+                events,
+                time: Some(self.ctx.cumulative_frame_nr() as f64 * 1.1),
+                screen_rect: Some(self.screen),
+                ..Default::default()
+            },
+            |ctx| {
+                actions.clear();
+                actions.extend(crate::midi_monitor::ports::prepare(
+                    ctx,
+                    &mut self.app.settings,
+                    self.app
+                        .workspace
+                        .as_ref()
+                        .map(|workspace| &workspace.session),
+                    || {
+                        Ok(ndms_io::MidiInventory {
+                            backend: Some("synthetic"),
+                            error: None,
+                            inputs: inputs
+                                .iter()
+                                .map(|&(id, name)| ndms_io::MidiPortInfo {
+                                    id,
+                                    name: name.into(),
+                                })
+                                .collect(),
+                            outputs: vec![ndms_io::MidiPortInfo {
+                                id: 11,
+                                name: "Live DIN".into(),
+                            }],
+                        })
+                    },
+                ));
+                self.app.draw(ctx, &mut actions);
+            },
+        );
+        for action in actions {
+            self.app.dispatch(action, &self.ctx);
+        }
+        output
+    }
+
+    fn open_ports(&mut self, inputs: &[(i32, &str)]) -> egui::FullOutput {
+        let mut frame = self.midi_frame(inputs, vec![]);
+        for label in ["MIDI from for Lead", "Ports and channels…"] {
+            self.midi_frame(inputs, vec![click(&frame, label)]);
+            frame = self.midi_frame(inputs, vec![]);
+        }
+        self.midi_frame(inputs, vec![])
+    }
+}
+
+#[test]
+fn f2269_port_picker_cancels_then_saves_disjoint_channels_as_one_edit() {
+    let project = ProjectDocument::new().with_manifest(json!({"formatVersion":39,"tracks":[
+        {"type":1,"name":"Lead","midiInputs":[{"uid":"gone","name":"Old keys","channels":1,"custom":42}]}
+    ]})).unwrap();
+    let mut dock = Dock::new(project, vec2(940.0, 680.0));
+    let inputs = &[(42, "Pads"), (-7, "Keys"), (80, "Unselected")];
+    for id in [42, -7] {
+        dock.app
+            .settings
+            .current
+            .set_performance_midi_input(id, true);
+    }
+    let stamp = dock.session().stamp();
+    let frame = dock.open_ports(inputs);
+    assert!(!has_text(&frame, "Unselected · Ch 1"));
+    assert_eq!(
+        control(&frame, "Old keys · Not connected · Ch 1")
+            .1
+            .toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    let frame = dock.midi_frame(inputs, vec![click(&frame, "All inputs")]);
+    dock.midi_frame(inputs, vec![click(&frame, "Cancel")]);
+    assert_eq!(dock.session().stamp(), stamp);
+    let mut frame = dock.open_ports(inputs);
+    for label in [
+        "Old keys · Not connected · Ch 16",
+        "Keys · Ch 2",
+        "Pads · Ch 1",
+        "Pads · Ch 16",
+        "Apply MIDI inputs",
+    ] {
+        frame = dock.midi_frame(inputs, vec![click(&frame, label)]);
+    }
+    let expected = json!([
+        {"uid":"gone","name":"Old keys","channels":32769,"custom":42},
+        {"uid":crate::record::midi_source_uid(-7),"channels":2},
+        {"uid":crate::record::midi_source_uid(42),"channels":32769}
+    ]);
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["midiInputs"],
+        expected
+    );
+    assert_eq!(
+        reopen(&dock).session().document().manifest()["tracks"][0]["midiInputs"],
+        expected
+    );
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert!(!dock.session().can_undo());
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["midiInputs"][0]["channels"],
+        1
+    );
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    let frame = dock.open_ports(&[]);
+    assert_eq!(
+        control(&frame, "Pads · Not connected · Ch 16").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    dock.midi_frame(&[], vec![key(egui::Key::Escape)]);
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["midiInputs"],
+        expected
+    );
+}
+
+#[test]
+fn f2269_route_filter_refresh_follows_uid_without_selecting_or_editing() {
+    let uid = crate::record::midi_source_uid(42);
+    let project = ProjectDocument::new().with_manifest(json!({"formatVersion":39,"tracks":[
+        {"type":1,"name":"Other"},
+        {"type":1,"name":"Lead","midiInputs":[{"uid":uid,"name":"Saved keys","channels":2}],
+         "instrument":{"kind":19,"externalMidi":{"outputUid":"11","outputName":"Old DIN","channel":4}}}
+    ]})).unwrap();
+    let mut dock = Dock::new(project, vec2(1000.0, 720.0));
+    dock.app
+        .settings
+        .current
+        .set_performance_midi_input(42, true);
+    let stamp = dock.session().stamp();
+    let selected = dock.app.workspace.as_ref().unwrap().selected_track();
+    let inputs = &[(42, "Live keys")];
+    let mut frame = dock.midi_frame(inputs, vec![]);
+    for label in ["MIDI routes", "MIDI route source", "In · Live keys · Ch 2"] {
+        dock.midi_frame(inputs, vec![click(&frame, label)]);
+        frame = dock.midi_frame(inputs, vec![]);
+    }
+    for (devices, label) in [
+        (vec![(42, "Renamed")], "Renamed · Ch 2"),
+        (vec![(10, "Live keys")], "Saved keys · Ch 2 · Not connected"),
+        (vec![(42, "X"), (42, "Y")], "Saved keys · Ch 2 · Ambiguous"),
+        (vec![(42, "Back")], "Back · Ch 2"),
+    ] {
+        let frame = dock.midi_frame(&devices, vec![]);
+        assert_eq!(
+            control(&frame, "MIDI route source").1.value(),
+            Some(format!("In · {label}").as_str())
+        );
+        assert!(!has_text(&frame, "MIDI route for Other"));
+        let text = control(&frame, "MIDI route for Lead").1.value().unwrap();
+        assert!(
+            text.contains(label) && text.contains("Out · Live DIN · Ch 4"),
+            "{text}"
+        );
+        assert_eq!(
+            dock.app.workspace.as_ref().unwrap().selected_track(),
+            selected
+        );
+        assert_eq!(dock.session().stamp(), stamp);
+    }
+    assert!(!dock.session().can_undo());
+}
+
 #[test]
 fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
     let project = ProjectDocument::new();

@@ -5262,6 +5262,12 @@ impl eframe::App for Desktop {
         let mut actions = Vec::new();
         self.shortcuts(ctx, &mut deferred);
         let drawn = self.workspace.as_ref().map(|w| w.session.stamp());
+        actions.extend(midi_monitor::ports::prepare(
+            ctx,
+            &mut self.settings,
+            self.workspace.as_ref().map(|workspace| &workspace.session),
+            ndms_io::inventory,
+        ));
         self.midi_monitor.prepare_hosted_card(
             ctx,
             self.workspace.as_ref().map(|workspace| &workspace.session),

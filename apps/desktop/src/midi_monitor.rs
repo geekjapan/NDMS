@@ -4,6 +4,7 @@ use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
 pub(crate) mod cue_learn;
+pub(crate) mod ports;
 pub(crate) mod tool_learn;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
