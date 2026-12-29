@@ -102,7 +102,6 @@ pub struct MixerInput {
     pub commands: Vec<Command>,
 }
 
-#[cfg(test)]
 pub fn show(
     ui: &mut Ui,
     song: &Song,

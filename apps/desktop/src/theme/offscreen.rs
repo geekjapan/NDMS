@@ -128,7 +128,7 @@ fn surface_info(surface: ThemePreviewSurface) -> (&'static str, [usize; 2]) {
         Overview => ("Overview", [1200, 710]),
         TopBar => ("Top Bar", [1200, 68]),
         Arrangement => ("Arrangement", [1200, 430]),
-        Mixer => ("Mixer", [900, 197]),
+        Mixer => ("Mixer", [1200, 520]),
         DeviceRack => ("Device Rack", [550, 420]),
         PianoRoll => ("Piano Roll", [1000, 385]),
         Browser => ("Browser", [260, 355]),
@@ -153,7 +153,6 @@ fn draw(desktop: &mut Desktop, ctx: &Context, surface: ThemePreviewSurface) {
         }
         TopBar => desktop.transport(ctx, &mut actions),
         Arrangement => desktop.timeline(ctx, &mut actions),
-        Mixer => desktop.mixer_dock(ctx, &mut actions),
         Preferences => desktop.settings_window(ctx, true, &mut actions),
         Dialog => desktop.dialog(ctx, &mut actions),
         Menu => {
@@ -165,12 +164,22 @@ fn draw(desktop: &mut Desktop, ctx: &Context, surface: ThemePreviewSurface) {
                 frame.show(ui, |ui| desktop.file_menu(ui, &mut actions));
             });
         }
-        DeviceRack | PianoRoll | Browser => {
+        Mixer | DeviceRack | PianoRoll | Browser => {
             let workspace = desktop
                 .workspace
                 .as_mut()
                 .expect("synthetic preview project");
             egui::CentralPanel::default().show(ctx, |ui| match surface {
+                Mixer => {
+                    crate::mixer::show(
+                        ui,
+                        &workspace.song,
+                        &workspace.session,
+                        workspace.selected_track(),
+                        (&[], None),
+                        false,
+                    );
+                }
                 DeviceRack => desktop.device_editor.show(
                     ui,
                     &workspace.session,
