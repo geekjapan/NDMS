@@ -10,6 +10,7 @@ use ndms_midi::{
 use ndms_recording::MidiInput as RecordingMidiInput;
 
 use crate::midi_inputs::{Delivery, Held, Input, Subscription};
+use crate::playback::PHONE_NOTES;
 use crate::settings::MpeInputPreferences;
 
 #[cfg(test)]
@@ -871,12 +872,19 @@ fn arrangement_midi_time(
     Some((frame, pickup))
 }
 
-/// Typing, gamepad and Remote notes carry an ID for the input that plays them.
+/// Typing and gamepad notes carry an ID for the input that plays them. Phones address a track,
+/// so all of them are one input (Nota RenderLiveMidi.cpp 610).
 fn virtual_device(kind: MidiEventKind) -> u64 {
     match kind {
         MidiEventKind::NoteOn { note_id, .. }
         | MidiEventKind::NoteOff { note_id, .. }
-        | MidiEventKind::Expression { note_id, .. } => note_id,
+        | MidiEventKind::Expression { note_id, .. } => {
+            if note_id >> 61 == PHONE_NOTES >> 61 {
+                PHONE_NOTES
+            } else {
+                note_id
+            }
+        }
         _ => 0,
     }
 }
@@ -1534,6 +1542,89 @@ mod tests {
             ])
         );
         assert!(notes[1]["mpe"]["pressure"].is_null());
+    }
+
+    /// Phones address a track, so Nota counts them as one input (RenderLiveMidi.cpp 610). A
+    /// second phone strikes the held key again, and the next release ends the note (616-640).
+    #[test]
+    fn f0772_two_phones_on_one_key_record_a_second_strike() {
+        use ndms_recording::{MidiMode, MidiRoute, RecordingConfig};
+        let scratch = tempfile::tempdir().unwrap();
+        let session = ndms_session::ProjectSession::new(
+            ndms_project::ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion": 39, "transport": {"bpm": 120},
+                    "tracks": [{"type": 1, "armed": true, "instrument": {"kind": 0}}]
+                }))
+                .unwrap(),
+        );
+        let stamp = session.stamp();
+        let (stream, recorder) = ndms_recording::open(
+            scratch.path(),
+            RecordingConfig {
+                generation: stamp.generation,
+                sample_rate: 48_000,
+                start_frame: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+                audio: vec![],
+                midi: vec![MidiRoute {
+                    track: 0,
+                    mode: MidiMode::Overdub,
+                }],
+                session_slots: false,
+                audio_queue_frames: 16,
+                event_queue_capacity: 64,
+            },
+        )
+        .unwrap();
+        let mut lanes = Lanes::new(stream.midi);
+        let phone = |connection: u64| PHONE_NOTES | (connection << 7) | 60;
+        for (frame, note_id, velocity) in [
+            (3_000, phone(1), Some(0.5)),
+            (6_000, phone(2), Some(0.75)),
+            (9_000, phone(2), None),
+            (12_000, phone(1), None),
+        ] {
+            let kind = match velocity {
+                Some(velocity) => MidiEventKind::NoteOn {
+                    note_id,
+                    pitch: 60,
+                    velocity,
+                },
+                None => MidiEventKind::NoteOff {
+                    note_id,
+                    pitch: 60,
+                    velocity: 0,
+                },
+            };
+            let tracks = [(0, 1)];
+            route_midi(
+                &mut lanes,
+                &tracks,
+                stamp.generation,
+                frame,
+                None,
+                (0, kind),
+                None,
+            );
+        }
+        lanes.flush();
+        let saved = recorder
+            .finish(24_000)
+            .unwrap()
+            .commit(&session, stamp, &scratch.path().join("phones.nota"))
+            .unwrap();
+        let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        let notes: Vec<_> = notes
+            .iter()
+            .map(|note| ["start", "length", "velocity"].map(|key| note[key].as_f64().unwrap()))
+            .collect();
+        assert_eq!(notes, [[0.125, 0.125, 0.5], [0.25, 0.125, 0.75]]);
     }
 
     #[test]

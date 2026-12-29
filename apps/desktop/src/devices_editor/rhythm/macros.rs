@@ -32,8 +32,7 @@ impl Group {
 
 pub(super) fn show(
     ui: &mut Ui,
-    card: Card<'_>,
-    chain: Chain<'_>,
+    (card, chain): (Card<'_>, Chain<'_>),
     state: &RhythmState,
     params: &[ndms_instruments::Parameter],
     sampled: [bool; VOICES.len()],

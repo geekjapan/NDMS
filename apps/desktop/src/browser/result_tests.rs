@@ -215,10 +215,10 @@ fn pending_scan_cannot_be_mistaken_for_a_finished_empty_library() {
         .scans
         .push((PathBuf::from("synthetic"), scan));
     let scanning = ui.frame(vec![]);
-    assert!(visible_text(&scanning, "Scanning folders…  1 item").is_some());
-    assert!(visible_text(&scanning, "1 item").is_none());
+    assert!(visible_text(&scanning, "Scanning folders…  1 sample").is_some());
+    assert!(visible_text(&scanning, "1 sample").is_none());
     ui.app.browser.scans.clear();
-    assert!(visible_text(&ui.frame(vec![]), "1 item").is_some());
+    assert!(visible_text(&ui.frame(vec![]), "1 sample").is_some());
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn large_file_search_previews_only_the_current_visible_selection() {
         "ＦＩＥＬＤ９９９",
         "10",
         "Matching files and folders",
-        "10 files",
+        "10 samples",
     );
     ui.app.show_mixer = false;
     ui.click("Field9990.wav");
@@ -294,6 +294,51 @@ fn large_file_search_previews_only_the_current_visible_selection() {
 }
 
 #[test]
+fn f1767_the_tree_lists_only_folders_that_lead_to_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("Fixture");
+    // Removing the last pack leaves its folder behind.
+    let folders = ["Downloaded", "Kits", "Kits/Deep", "Kits/Hollow"].map(|name| root.join(name));
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::create_dir(temp.path().join("Vacant")).unwrap();
+    let mut ui = DesktopBrowser::new(ProjectDocument::new());
+    ui.app.show_mixer = false;
+    let browser = &mut ui.app.browser;
+    browser.preferences.roots = vec![root.clone(), temp.path().join("Vacant")];
+    let loops = Entry::new(folders[2].join("Loop.wav"), "Synthetic audio".into());
+    browser.library.push(loops);
+    browser
+        .scanned_directories
+        .insert(root.clone(), folders.to_vec());
+    browser.files.expanded = [root.clone(), folders[1].clone(), folders[2].clone()].into();
+    browser.rebuild_files();
+    let output = ui.frame(vec![]);
+    for (name, listed) in [
+        ("Fixture", true),
+        ("Vacant", true),
+        ("Kits", true),
+        ("Deep", true),
+        ("Loop.wav", true),
+        ("Downloaded", false),
+        ("Hollow", false),
+    ] {
+        assert_eq!(visible_text(&output, name).is_some(), listed, "{name}");
+    }
+    // The two places, two folders, the file and the factory kits.
+    assert!(visible_text(&output, "6 samples").is_some());
+    let output = ui.query("Search files and tags", "Hollow");
+    assert!(visible_text(&output, "0 samples").is_some());
+    ui.clear_query();
+
+    ui.click("Browse");
+    ui.app.browser.files.go(Some(root));
+    let output = ui.frame(vec![]);
+    assert!(visible_text(&output, "▸ Downloaded").is_some());
+}
+
+#[test]
 fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable() {
     let mut ui = DesktopBrowser::new(ProjectDocument::new());
     let output = ui.frame(vec![]);
@@ -302,7 +347,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "1",
         "Matching files and folders",
-        "1 item",
+        "1 sample",
     );
     assert!(visible_text(&output, "Nota Kits").is_some());
     assert!(node_description(
@@ -339,7 +384,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "3",
         "Matching files and folders",
-        "3 items",
+        "3 samples",
     );
     let output = ui.query("Search files and tags", "Loop");
     assert_count(
@@ -347,7 +392,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop",
         "13",
         "Matching files and folders",
-        "13 items",
+        "13 samples",
     );
     assert!(visible_text(&output, "Loop 00.wav").is_some());
     let list = visible_text(&output, "Loop 00.wav").unwrap();
@@ -366,7 +411,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop 02",
         "2",
         "Matching files and folders",
-        "2 items",
+        "2 samples",
     );
     assert!(visible_text(&output, "Loop 02.wav").is_some());
     assert!(!ui.app.browser.files_have_focus(&ui.ctx));
@@ -393,7 +438,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop 02",
         "0",
         "Matching files and folders",
-        "0 files",
+        "0 samples",
     );
     assert!(node_description(
         &output,
@@ -410,7 +455,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop 02",
         "1",
         "Matching files and folders",
-        "1 file",
+        "1 sample",
     );
     assert!(visible_text(&output, "Loop 02.wav").is_some());
     ui.click("Loop 02");
@@ -421,7 +466,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "0",
         "Matching files and folders",
-        "0 files",
+        "0 samples",
     );
     assert!(node_description(
         &output,
@@ -1053,5 +1098,24 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
         assert_eq!(restored.presets.len(), 2);
         assert!(restored.preset_trash.is_empty());
         assert_eq!(fs::read(other).unwrap(), saved_bytes);
+    }
+}
+
+#[test]
+fn the_browser_follows_the_language_of_the_settings() {
+    let mut ui = DesktopBrowser::new(ProjectDocument::new());
+    ui.tab("Instruments");
+    ui.app.settings.current.language = crate::settings::Language::Japanese;
+    ui.frame(vec![]);
+    let output = ui.frame(vec![]);
+    for text in ["楽器", "シンセ", "機器を検索"] {
+        assert!(visible_text(&output, text).is_some(), "{text}");
+    }
+
+    ui.app.settings.current.language = crate::settings::Language::English;
+    ui.frame(vec![]);
+    let output = ui.frame(vec![]);
+    for text in ["Instruments", "Synths", "Search devices"] {
+        assert!(visible_text(&output, text).is_some(), "{text}");
     }
 }

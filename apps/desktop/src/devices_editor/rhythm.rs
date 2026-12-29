@@ -236,10 +236,9 @@ pub(super) fn show(
         ui.push_id(("voice-controls", voice), |ui| match tab {
             Tab::Sound => sound(
                 ui,
-                card,
+                (card, chain),
                 samples[usize::from(voice)],
                 &state,
-                chain,
                 live,
                 parameter,
                 &mut edit,
@@ -264,8 +263,7 @@ pub(super) fn show(
             Tab::Macros => match &macros {
                 Ok(editor) => macros::show(
                     ui,
-                    card,
-                    chain,
+                    (card, chain),
                     &state,
                     registration.parameters,
                     sampled,
@@ -625,10 +623,9 @@ fn voice_sample<'a>(
 
 fn sound(
     ui: &mut Ui,
-    card: Card<'_>,
+    (card, chain): (Card<'_>, Chain<'_>),
     asset: Option<VoiceSample<'_>>,
     state: &RhythmState,
-    chain: Chain<'_>,
     live: Live<'_>,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),

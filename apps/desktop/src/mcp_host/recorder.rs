@@ -4,10 +4,9 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction, SessionAction};
-use ndms_realtime::SessionRequestId;
 use ndms_session::{ProjectSession, Stamp};
 
-use crate::{Desktop, record::ScriptRecorderSnapshot};
+use crate::{Desktop, card_actions::StrataTake, record::ScriptRecorderSnapshot};
 
 pub(super) fn allows_playback(
     recording: &crate::record::RecordingState,
@@ -71,7 +70,7 @@ pub(super) enum TakeGuard {
     Retry(Vec<PathBuf>),
     Stop(Box<ScriptRecorderSnapshot>),
     /// The takes and Strata loop a transport stop would finish, or `None` once nothing is left.
-    Transport(Option<(Vec<PathBuf>, Option<SessionRequestId>)>),
+    Transport(Option<(Vec<PathBuf>, Option<StrataTake>)>),
 }
 
 impl TakeGuard {

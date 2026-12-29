@@ -167,13 +167,14 @@ fn f2254_every_built_in_device_the_browser_saves_is_offered_to_mcp() {
             } else {
                 PresetTarget::Append(track)
             };
-            let apply = shared
-                .rack_command(target)
-                .unwrap_or_else(|| Command::ApplyDevicePreset {
-                    target,
-                    patch: shared.load_patch().unwrap(),
-                    tag: None,
-                });
+            let apply =
+                shared
+                    .device_command(target)
+                    .unwrap_or_else(|| Command::ApplyDevicePreset {
+                        target,
+                        patch: shared.load_patch().unwrap(),
+                        tag: None,
+                    });
             session.apply(session.stamp(), &[apply]).unwrap();
             if instrument {
                 save.track = session.track_id(1).unwrap();

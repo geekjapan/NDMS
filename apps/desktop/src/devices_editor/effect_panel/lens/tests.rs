@@ -226,7 +226,7 @@ fn lens_requests_export_only_on_explicit_click_with_exact_mono_capture() {
 }
 
 #[test]
-fn synced_scope_uses_live_beat_span_without_exporting_the_triggered_window() {
+fn synced_scope_names_its_span_and_keeps_the_cursor_tools() {
     let ctx = editor::test_context();
     let mut song = session(22);
     set(&mut song, 0, 0.5);
@@ -248,9 +248,92 @@ fn synced_scope_uses_live_beat_span_without_exporting_the_triggered_window() {
     }
 
     let (output, edits, request) = frame_with_request(&ctx, &song, vec![], 265.0, live);
-    assert!(has_text(&output, "0.25 beats · 120.0 BPM"));
-    assert!(!has_text(&output, "Export WAV") && !has_text(&output, "Δt"));
+    // LensDeviceBody.cs:523-525 and LensViews.cs:479-486.
+    assert!(has_text(&output, "1/4 beat · 120 BPM"));
+    // The panel keeps its cursor tools whatever Sync says (LensDeviceBody.cs:365-383).
+    assert!(has_text(&output, "Export WAV") && has_text(&output, "Δt"));
     assert!(edits.is_empty() && request.is_none());
+
+    // The span ends on the song's grid. 6400 frames reach beat 0.266 (LensViews.cs:549-551).
+    for corner in ["1.1.25", "1.1.5"] {
+        editor::text_position(&output.shapes, corner);
+    }
+    let mut window = [0.0; 16_384];
+    let count = observer.read_layer_wave(3, &mut window);
+    let click = |label| {
+        let at = editor::text_position(&output.shapes, label);
+        let events = vec![Event::PointerMoved(at), button(at, true), button(at, false)];
+        frame_with_request(&ctx, &song, events, 265.0, live)
+    };
+    let (_, edits, request) = click("Export WAV");
+    assert!(edits.is_empty());
+    assert!(
+        matches!(request, Some(Request::ExportMono("Nota Lens capture.wav", 48_000, samples))
+            if samples == window[..count])
+    );
+    let request = click("Re-arm").2;
+    assert!(matches!(request, Some(Request::DeviceAction(action)) if action.id == 0));
+
+    // The graph itself takes no cursor drag (LensViews.cs:336).
+    let graph = plot(&output).shrink(4.0);
+    let start = egui::pos2(graph.left() + 0.25 * graph.width(), graph.center().y);
+    let end = egui::pos2(graph.left() + 0.67 * graph.width(), graph.center().y);
+    for events in [
+        vec![Event::PointerMoved(start), button(start, true)],
+        vec![Event::PointerMoved(end)],
+        vec![button(end, false)],
+    ] {
+        let (_, edits, _) = frame_with_request(&ctx, &song, events, 265.0, live);
+        assert!(edits.is_empty(), "{edits:?}");
+    }
+}
+
+#[test]
+fn synced_scope_keeps_its_trace_controls_and_reads_the_transport() {
+    let ctx = editor::test_context();
+    let mut song = session(22);
+    set(&mut song, 0, 0.5);
+    set(&mut song, 37, 1.0);
+    let mut lens = effect();
+    lens.set_parameter(37, 1.0);
+    let observer = lens.enable_observation().unwrap();
+    for block in 0..200 {
+        let playing = ProcessContext {
+            playing: false,
+            ..context(block * 256)
+        };
+        lens.process(&mut [[0.5; 2]; 256], playing);
+    }
+    let draw = |song: &ProjectSession| {
+        frame_with_live(&ctx, song, vec![], 700.0, Some((RATE, &observer))).0
+    };
+    let stopped = draw(&song);
+    // LensDeviceBody.cs:355-364 and LensViews.cs:547-551. The default span is one bar.
+    for name in [
+        "Holdoff ms",
+        "Persist s",
+        "Traces",
+        "Bright %",
+        "−1 bar",
+        "now",
+    ] {
+        editor::text_position(&stopped.shapes, name);
+    }
+    assert!(has_text(&stopped, "1 bar · 120 BPM · Stopped"));
+
+    set(&mut song, 37, 0.0);
+    // LensDeviceBody.cs:105 and LensViews.cs:436. The default Time/Div and its eight divisions.
+    let free = draw(&song);
+    for name in ["Time/Div", "Holdoff ms"] {
+        editor::text_position(&free.shapes, name);
+    }
+    for (raw, division, window) in [(0.0, "20 µs", "160 µs"), (1.0, "20.00 ms", "160.00 ms")] {
+        set(&mut song, 15, raw);
+        let scope = draw(&song);
+        for label in [division, window] {
+            editor::text_position(&scope.shapes, label);
+        }
+    }
 }
 
 #[test]
@@ -282,7 +365,7 @@ fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
     set(&mut song, 0, 0.5);
     let scope = draw(&song);
     for name in [
-        "Time/Div ms",
+        "Time/Div",
         "Volt/Div",
         "Trig level",
         "Key gain dB",
@@ -296,13 +379,7 @@ fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
     assert!(!has_text(&scope, "Export WAV"));
     set(&mut song, 25, 1.);
     let cursors = draw(&song);
-    for name in [
-        "A pos ms",
-        "B pos ms",
-        "Re-arm",
-        "Export WAV",
-        "Snap to peaks",
-    ] {
+    for name in ["A pos", "B pos", "Re-arm", "Export WAV", "Snap to peaks"] {
         editor::text_position(&cursors.shapes, name);
     }
     assert!(!has_text(&cursors, "Holdoff ms"));
@@ -354,10 +431,10 @@ fn f1490_lens_units_edit_the_saved_scale_timebase_and_fft() {
     enter(&mut song, "Average", 13., 6, 0.8);
     enter(&mut song, "Decay s", 0.05, 8, 0.);
     press(&mut song, "Scope");
-    enter(&mut song, "Time/Div ms", 0.2, 15, 1. / 3.);
+    enter(&mut song, "Time/Div", 0.2, 15, 1. / 3.);
     enter(&mut song, "Volt/Div", 0.2, 16, 0.5);
     press(&mut song, "Cursors");
-    enter(&mut song, "B pos ms", 1.2, 27, 0.75);
+    enter(&mut song, "B pos", 1.2, 27, 0.75);
     press(&mut song, "Waterfall");
     press(&mut song, "Blackman-Harris");
     press(&mut song, "16384");
