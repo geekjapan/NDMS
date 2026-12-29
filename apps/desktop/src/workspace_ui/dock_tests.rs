@@ -1787,3 +1787,32 @@ fn short_dock_scroll_reaches_the_pan_law_and_resizing_preserves_undo_and_redo() 
     view.app.dispatch(Action::Redo, &view.context);
     assert_eq!(view.manifest(), &edited);
 }
+
+#[test]
+fn f0383_map_compact_and_routes_restore_from_egui_memory() {
+    let mut view = Harness::new(Preferences::default());
+    view.activate("Compact");
+    view.activate("Stereo Map");
+    view.activate("MIDI routes");
+    let mut storage = Storage::default();
+    view.context
+        .memory(|memory| eframe::set_value(&mut storage, "egui", memory));
+    let mut restored = Harness::new(Preferences::default());
+    let saved: eframe::egui::Memory = eframe::get_value(&storage, "egui").unwrap();
+    restored.context.data_mut(|data| *data = saved.data);
+    restored.frame(vec![]);
+    let frame = restored.frame(vec![]);
+    for name in ["Stereo Map · Keys", "MIDI route for Keys"] {
+        assert!(rect(&frame, name).is_some(), "{name}");
+    }
+    let compact = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Compact"))
+        .unwrap();
+    assert_eq!(compact.1.toggled(), Some(accesskit::Toggled::True));
+}
