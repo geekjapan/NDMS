@@ -332,10 +332,10 @@ fn f2254_plugin_presets_apply_only_under_the_current_matching_approval() {
 
     server.set_plugin_catalog(current, approved(EFFECT, SYNTH), full);
     owner(&mut server, &mut session, |client| {
-        assert_ne!(
-            result(&apply(client, &paths[0], json!(0), &json!(stamp))),
-            ""
-        );
+        for nowhere in [json!(null), json!(9999)] {
+            let refused = apply(client, &paths[0], nowhere, &json!(stamp));
+            assert_ne!(refused["result"]["content"][0]["text"], "\"\"", "{refused}");
+        }
         let applied = apply(client, &paths[0], json!(target), &json!(stamp));
         assert_eq!(result(&applied), "");
         let stale = apply(client, &paths[1], json!(0), &json!(stamp));
@@ -375,6 +375,27 @@ fn f2254_plugin_presets_apply_only_under_the_current_matching_approval() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
     check(&session);
+
+    let expected = json!(session.stamp());
+    owner(&mut server, &mut session, |client| {
+        let first = apply(client, &paths[0], json!(0), &expected);
+        assert_eq!(result(&first), "");
+        let second = apply(client, &paths[0], json!(0), recent(&first));
+        assert_eq!(result(&second), "");
+    });
+    let master = session.document().manifest()["master"]["devices"].clone();
+    let master = master.as_array().unwrap();
+    assert_eq!(master.len(), 2);
+    for device in master {
+        assert_eq!(device["pluginName"], "Fixture FX");
+        assert_eq!(device["preset"]["name"], "Quiet effect");
+        let reference = device["state"].as_str().unwrap();
+        let saved = read_hosted_plugin_state(session.document(), EFFECT, reference).unwrap();
+        assert_eq!(saved.as_bytes(), state.as_ref());
+    }
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
 }
 
 // The ten sounds and their order follow FactoryPresetCatalog.cs:1063-1080.

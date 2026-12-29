@@ -194,6 +194,25 @@ pub(crate) const LOAD_OPERATION: (&str, &[&str]) = (
 // Match the bounded off-thread factory kit preparation: at most two multisample renders.
 const MAX_FACTORY_PROGRAMS: usize = 2;
 
+pub(crate) fn count_program(staged_programs: &mut usize) -> Result<(), &'static str> {
+    *staged_programs += 1;
+    if *staged_programs > MAX_FACTORY_PROGRAMS {
+        return Err("Mosaic sample preparation exceeds its limit");
+    }
+    Ok(())
+}
+
+/// Show a loaded program to later calls of the same run, within the snapshot limit.
+pub(crate) fn keep_program(project: &mut ProjectView, track: u32, text: String) -> bool {
+    project.mosaics.remove(&track);
+    let used_bytes: usize = project.mosaics.values().map(String::len).sum();
+    let fits = project.mosaics.len() < MAX_TRACKS && used_bytes + text.len() <= MAX_SNAPSHOT_BYTES;
+    if fits {
+        project.mosaics.insert(track, text);
+    }
+    fits
+}
+
 pub(crate) enum Source {
     Factory(&'static ndms_session::FactoryMosaicPreset),
     Selected(serde_json::Value),
@@ -279,10 +298,7 @@ impl Load {
         }
         let program = preset.and_then(|preset| preset.program()).map(|p| p.text);
         if program.is_some() || selected.is_some() {
-            *staged_programs += 1;
-            if *staged_programs > MAX_FACTORY_PROGRAMS {
-                return Err("Mosaic sample preparation exceeds its limit");
-            }
+            count_program(staged_programs)?;
         }
 
         let track = if let Some(track) = existing {
@@ -328,13 +344,7 @@ impl Load {
             if let Some(text) =
                 program.or_else(|| selected.as_ref().map(|input| input.program.clone()))
             {
-                project.mosaics.remove(&track);
-                let used_bytes: usize = project.mosaics.values().map(String::len).sum();
-                if project.mosaics.len() < MAX_TRACKS
-                    && used_bytes + text.len() <= MAX_SNAPSHOT_BYTES
-                {
-                    project.mosaics.insert(track, text);
-                } else if selected.is_some() {
+                if !keep_program(project, track, text) && selected.is_some() {
                     return Err("the selected instrument exceeds the Mosaic script snapshot limit");
                 }
             }

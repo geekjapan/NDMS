@@ -381,11 +381,15 @@ impl UserPresets {
                 };
                 let mut commands = vec![];
                 let (track, index) = if let PresetTarget::Append(track) = target {
-                    let Some(at) = session.track_index(track) else {
+                    let manifest = session.document().manifest();
+                    let owner = if track == TrackId::MASTER {
+                        &manifest["master"]
+                    } else if let Some(at) = session.track_index(track) {
+                        &manifest["tracks"][at]
+                    } else {
                         return json!("Select a track first.");
                     };
-                    let devices = &session.document().manifest()["tracks"][at]["devices"];
-                    (track, Some(devices.as_array().map_or(0, Vec::len)))
+                    (track, Some(owner["devices"].as_array().map_or(0, Vec::len)))
                 } else {
                     let reservation = session.reserve_track();
                     commands.push(Command::CreateReservedTrack {
