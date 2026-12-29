@@ -81,7 +81,6 @@ impl PluginParameterRequest {
             }
             "describe_device" | "get_device_state" | "set_device_params" => {
                 let address = device_ref(args).ok()?;
-                session.track_index(address.track)?;
                 let slot = match address.chain {
                     DeviceKind::Instrument => 0,
                     DeviceKind::Audio => usize::try_from(address.index).ok()?,

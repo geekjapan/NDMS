@@ -41,13 +41,19 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
         .stage_mcp_javascript(&session, None, checked(ORIGINAL), "Create a tool")
         .unwrap();
     assert!(panel.has_mcp_draft(&id));
-    assert!(panel.author(Intent::ReviewMcpDraft, &mut session).is_err());
+    assert!(
+        panel
+            .author(Intent::ReviewMcpDraft(panel.first_draft()), &mut session)
+            .is_err()
+    );
     assert_eq!(panel.draft.as_ref().unwrap().asset, manual);
     assert_eq!(session.stamp(), empty);
     assert!(entries(session.document()).is_empty());
 
     panel.author(Intent::DiscardDraft, &mut session).unwrap();
-    panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+    panel
+        .author(Intent::ReviewMcpDraft(panel.first_draft()), &mut session)
+        .unwrap();
     assert!(panel.has_mcp_draft(&id));
     assert!(panel.author(Intent::RemoveDraft, &mut session).is_err());
     assert_eq!(panel.draft.as_ref().unwrap().asset.source, ORIGINAL);
@@ -83,7 +89,9 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
         .stage_mcp_javascript(&session, Some(&id), checked(REPLACEMENT), "")
         .unwrap();
     assert_eq!(staged, id);
-    panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+    panel
+        .author(Intent::ReviewMcpDraft(panel.first_draft()), &mut session)
+        .unwrap();
     assert!(host.is_approved(old));
     assert_eq!(session.stamp(), revision);
     assert_eq!(
@@ -109,7 +117,9 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
     panel
         .stage_mcp_javascript(&session, Some(&id), checked(REPLACEMENT), "")
         .unwrap();
-    panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+    panel
+        .author(Intent::ReviewMcpDraft(panel.first_draft()), &mut session)
+        .unwrap();
     panel.author(Intent::SaveDraft, &mut session).unwrap();
     let saved = review_session_script(&session, 0).unwrap();
     assert_eq!(saved.source(), REPLACEMENT);
@@ -119,7 +129,9 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
 
     let patch = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"Patch"},"blocks":[{"id":"run","type":"event.run"}],"wires":[]}"#;
     let patch_id = panel.stage_mcp_patch(&session, None, patch, "").unwrap();
-    panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+    panel
+        .author(Intent::ReviewMcpDraft(panel.first_draft()), &mut session)
+        .unwrap();
     panel.author(Intent::SaveDraft, &mut session).unwrap();
     let revision = session.stamp();
     assert!(

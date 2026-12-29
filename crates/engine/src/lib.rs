@@ -304,7 +304,6 @@ pub struct Renderer {
     arrangement_running: bool,
     offline_pool: Option<Box<instrument::offline::OfflinePool>>,
     session_audio: Option<Vec<Vec<SessionClip>>>,
-    blocked_audio_session: bool,
     session_clock_conflict: bool,
     streams: Option<streaming::Streams>,
     streaming_observer: StreamingObserver,
@@ -387,6 +386,29 @@ impl Renderer {
         )
     }
 
+    /// Prepare a graph that the caller renders in blocks and stops itself, so a latched MIDI
+    /// effect needs no known end. Unless `rolling`, built-in instruments hear a stopped transport
+    /// and add no pattern of their own; MIDI effects and devices always run (Audition.cpp 270-300).
+    pub fn prepare_audition(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        rolling: bool,
+    ) -> Result<Self, RenderError> {
+        let mut renderer = prepare::renderer(
+            doc,
+            sample_rate,
+            BTreeMap::new(),
+            HostedInserts::default(),
+            &CustomPrograms::default(),
+            StreamConfig::default(),
+            prepare::RenderMode::BoundedAudition,
+        )?;
+        if let Some(midi) = &mut renderer.midi {
+            midi.instruments_idle = !rolling;
+        }
+        Ok(renderer)
+    }
+
     /// Fill a fixed preview buffer without waiting for a latched MIDI effect to end.
     /// Returns false on cancellation. Discard the partial buffer in that case.
     pub fn render_audition(
@@ -398,15 +420,7 @@ impl Renderer {
         if cancelled() {
             return Ok(false);
         }
-        let mut renderer = prepare::renderer(
-            doc,
-            sample_rate,
-            BTreeMap::new(),
-            HostedInserts::default(),
-            &CustomPrograms::default(),
-            StreamConfig::default(),
-            prepare::RenderMode::BoundedAudition,
-        )?;
+        let mut renderer = Self::prepare_audition(doc, sample_rate, true)?;
         for block in output.chunks_mut(128) {
             if cancelled() {
                 return Ok(false);
@@ -2643,6 +2657,21 @@ impl TrackSource {
     }
 }
 
+/// The signature that devices hear at a beat. A scene sets the base signature, and authored
+/// markers lead it (Transport.cpp 73-83 at ea4778c2).
+pub(crate) fn meter_at(
+    meter: &ndms_transport::MeterMap,
+    beat: f64,
+    scene: Option<SessionMeter>,
+) -> ndms_transport::MeterMarker {
+    match scene {
+        Some(scene) if !meter.has_markers() => {
+            ndms_transport::MeterMarker::new(0, scene.numerator.into(), scene.denominator.into())
+        }
+        _ => meter.at_beat(beat).marker,
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstrumentKeys<'a> {
     pub notes: ndms_racks::NoteTimelines<'a>,
@@ -2653,6 +2682,8 @@ pub(crate) struct InstrumentKeys<'a> {
     pub rack_replays: &'a [LiveMidiEvent],
     pub external_replays: &'a [LiveMidiEvent],
     pub direct: Option<&'a [Frame]>,
+    /// The signature of the applied scene, which leads the base signature.
+    pub scene_meter: Option<SessionMeter>,
     rack: ndms_mixer::RackKeyBlock<'a>,
     target: usize,
     before: &'a [TrackSource],
@@ -2759,6 +2790,7 @@ fn keyed_source<'a>(
             rack_replays: &[],
             external_replays: &[],
             direct,
+            scene_meter: None,
             rack,
             target,
             before,

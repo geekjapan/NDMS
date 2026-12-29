@@ -703,6 +703,36 @@ pub(crate) fn learnable_effect_parameters(
     })
 }
 
+/// What a controller's knobs move. Some settings, such as a lookahead, cannot hold a lane.
+pub(super) fn surface_controls(
+    document: &ProjectDocument,
+    stage: DeviceKind,
+    node: &Value,
+) -> Vec<Parameter> {
+    let mut controls: Vec<_> = automatable_controls(document, stage, node).collect();
+    if controls.is_empty() {
+        return controls;
+    }
+    let mut others: Vec<_> = learnable_effect_parameters(stage, node)
+        .map(|(index, ..)| index)
+        .collect();
+    others.retain(|index| !controls.iter().any(|control| control.index == *index));
+    let known = parameters(stage, node, None).unwrap_or_default();
+    controls.extend(known.into_iter().filter(|p| others.contains(&p.index)));
+    controls.sort_by_key(|control| control.index);
+    controls
+}
+
+/// The names a controller page can use.
+pub(crate) fn surface_parameters(
+    document: &ProjectDocument,
+    stage: DeviceKind,
+    node: &Value,
+) -> Vec<(usize, String)> {
+    let controls = surface_controls(document, stage, node).into_iter();
+    controls.map(|p| (p.index, p.name.into_owned())).collect()
+}
+
 /// The lane picker uses the same values and names as the device card.
 pub(crate) fn automation_parameters(
     document: &ProjectDocument,

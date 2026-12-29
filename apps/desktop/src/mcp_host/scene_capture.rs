@@ -19,7 +19,7 @@ impl Desktop {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
         }
-        if !self.playback.playing {
+        if !self.playback.playing || self.playback.has_nothing_to_launch(&workspace.session) {
             if request
                 .commit_scene_capture(&mut workspace.session, Vec::new())
                 .is_ok()

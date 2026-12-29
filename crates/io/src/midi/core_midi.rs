@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{MidiEvent, MidiInputPoll, MidiInventory, MidiPortInfo, word_count};
+use super::{
+    MidiEvent, MidiInputPoll, MidiInventory, MidiPortInfo, sysex::packets as sysex_words,
+    word_count,
+};
 use crate::IoError;
 use block2::RcBlock;
 use crossbeam_queue::ArrayQueue;
@@ -391,42 +394,9 @@ impl MidiOutput {
     }
 }
 
-fn sysex_words(message: &[u8]) -> Result<([u32; 22], usize), IoError> {
-    let payload = super::sysex_payload(message)?;
-    let mut words = [0; 22];
-    let count = payload.len().max(1).div_ceil(6);
-    for index in 0..count {
-        let start = index * 6;
-        let bytes = &payload[start..(start + 6).min(payload.len())];
-        let status = match (index == 0, index + 1 == count) {
-            (true, true) => 0,   // complete
-            (true, false) => 1,  // start
-            (false, false) => 2, // continue
-            (false, true) => 3,  // end
-        };
-        let mut packet = [0; 8];
-        packet[0] = 0x30;
-        packet[1] = status << 4 | bytes.len() as u8;
-        packet[2..2 + bytes.len()].copy_from_slice(bytes);
-        words[index * 2] = u32::from_be_bytes(packet[..4].try_into().unwrap());
-        words[index * 2 + 1] = u32::from_be_bytes(packet[4..].try_into().unwrap());
-    }
-    Ok((words, count * 2))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn f1055_sysex_encodes_complete_and_segmented_messages() {
-        let (words, count) = sysex_words(&[0xf0, 0, 0, 0x66, 0x14, 0, 0xf7]).unwrap();
-        assert_eq!(&words[..count], &[0x3005_0000, 0x6614_0000]);
-        let (words, count) = sysex_words(&[0xf0, 1, 2, 3, 4, 5, 6, 7, 0xf7]).unwrap();
-        assert_eq!(&words[..count], &[0x3016_0102, 0x0304_0506, 0x3031_0700, 0]);
-        assert!(sysex_words(&[0xf0, 0xff, 0xf7]).is_err());
-        assert!(sysex_words(&[0xf0, 1]).is_err());
-    }
 
     #[test]
     fn coremidi_variable_packet_layout_preserves_events() {

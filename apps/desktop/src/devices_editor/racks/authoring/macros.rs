@@ -374,7 +374,7 @@ impl Macros {
         let default = if graphs { 0. } else { 0.5 };
         for (index, name) in self.names.iter().enumerate() {
             let title = self.title(index);
-            egui::CollapsingHeader::new(collapse_title(ui, &title))
+            let slot = egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
                     let position = if graphs {
@@ -440,6 +440,10 @@ impl Macros {
                         self.mapping(ui, id, mapping, edit, position);
                     }
                 });
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if edit.outer_chain.is_none() {
+                crate::midi_monitor::marks::rack_macro(ui, &slot.header_response, edit.rack, index);
+            }
         }
     }
 

@@ -113,6 +113,14 @@ impl Insert {
         }
     }
 
+    fn set_bar_numerator(&mut self, numerator: u32) {
+        match self {
+            Self::Leaf(leaf) => leaf.set_bar_numerator(numerator),
+            Self::Rack(rack) => rack.set_bar_numerator(numerator),
+            _ => {}
+        }
+    }
+
     fn set_ramp_frames(&mut self, frames: usize) {
         match self {
             Self::Leaf(leaf) => leaf.set_ramp_frames(frames),
@@ -1434,6 +1442,8 @@ impl Effects {
             }
             let end = offset + span;
             let key = effect_sidechain(tracks, key, offset, end);
+            let marker = crate::meter_at(&self.clock.meter, beat, meter);
+            effect.set_bar_numerator(marker.numerator);
             let context = self
                 .clock
                 .context(frame, beat, (span, !preview), meter, key);
@@ -1576,10 +1586,7 @@ impl EffectClock {
             beat,
             bpm,
             playing,
-            beats_per_bar: session_meter.map_or_else(
-                || self.meter.at_beat(beat).marker.beats_per_bar(),
-                |meter| 4.0 * f64::from(meter.numerator) / f64::from(meter.denominator),
-            ),
+            beats_per_bar: crate::meter_at(&self.meter, beat, session_meter).beats_per_bar(),
             sidechain,
         }
     }

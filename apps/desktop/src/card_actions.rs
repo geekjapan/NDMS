@@ -600,7 +600,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let rack_sample = self.card_job.take().and_then(|job| job.rack_sample);
+        let (storing_loop, rack_sample) = self
+            .card_job
+            .take()
+            .map_or((false, None), |job| (job.storing_loop, job.rack_sample));
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -665,6 +668,9 @@ impl Desktop {
                                 change
                             };
                             self.revision_changed_for_graph(ctx, change);
+                        }
+                        if storing_loop {
+                            self.recording.strata_settled();
                         }
                         self.status(format!("Updated the {label}."));
                     }

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -14,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from check_distribution import main
-from inventory import collect_notices, sha256
+from inventory import REGISTER, build_register, check_register, collect_notices, sha256
 from native import text as native_text
 from package import MANIFEST, STAGE_NAMES, TARGETS, file_inventory, file_names, layout, stage_package
 from source_crates import CRATES_IO
@@ -71,6 +72,7 @@ class DistributionTest(unittest.TestCase):
             self.write(name, name.encode())
         self.write("packaging/linux/AppRun", b"#!/bin/sh\nexit 0\n")
         self.write("packaging/cargo-notices/index.json", b"[]")
+        self.write("packaging/rust-library/NOTICE.txt", b"Rust library fixture")
         self.write("packaging/macos/Info.plist", plistlib.dumps({
             "CFBundleExecutable": "ndms-desktop",
             "CFBundleIdentifier": "io.github.geekjapan.ndms",
@@ -88,9 +90,6 @@ class DistributionTest(unittest.TestCase):
                 check=True, stdout=subprocess.PIPE,
             )
 
-        git("init", "-q", "--template=")
-        git("add", ".")
-        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Fixture")
         dep = self.root / "dep"
         (dep / "fonts").mkdir(parents=True)
         (dep / "fonts/test.ttf").write_bytes(b"Bundled font fixture")
@@ -109,6 +108,12 @@ class DistributionTest(unittest.TestCase):
             ]})
 
         self.start_patch("inventory.text", side_effect=cargo_text)
+        # The fixture describes its crates differently in Cargo metadata and in the archived sources,
+        # so only the register test compares them.
+        self.start_patch("package.check_register")
+        git("init", "-q", "--template=")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Fixture")
         self.start_patch("package.inspect", return_value=self.native)
         self.start_patch("package.ROOT", self.repo)
         self.start_patch("package.CONFIG", self.repo / "packaging")
@@ -259,6 +264,22 @@ class DistributionTest(unittest.TestCase):
         code, _, stderr = self.check(tag="v1.2.3")
         self.assertEqual(code, 1)
         self.assertIn("plugin/new.md", stderr)
+
+    def test_a_package_cannot_ship_other_notices_than_help_shows(self):
+        register = build_register(self.repo, [self.target])
+        self.assertEqual([row["name"] for row in register["components"] if "version" in row], ["fonts", "missing"])
+
+        def package_with(document):
+            self.write(REGISTER, json.dumps(document).encode())
+            shutil.rmtree(self.stage)
+            with patch("package.check_register", check_register):
+                stage_package(self.target, self.root / "binaries", self.stage)
+
+        package_with(register)
+        for stale in ({**register, "components": register["components"][:-1]},
+                      {**register, "texts": dict.fromkeys(register["texts"], "Another license")}):
+            with self.assertRaisesRegex(ValueError, "--register"):
+                package_with(stale)
 
     def test_reports_embedded_bytes_missing_evidence_and_local_update_target(self):
         code, stdout, stderr = self.check()
