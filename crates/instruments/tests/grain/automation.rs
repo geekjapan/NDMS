@@ -155,3 +155,26 @@ fn cutoff_and_resonance_follow_the_native_five_millisecond_sweep() {
         }
     }
 }
+
+#[test]
+fn owned_sample_survives_a_graph_edit_and_restores_its_saved_controls() {
+    let audio = sample();
+    let mut params = parameter_values(10, None).unwrap();
+    params[19] = 0.72;
+    params[22] = 0.4;
+    let mut playing = prepare(&audio, &params);
+    let mut next = prepare(&audio, &params);
+    let mut reference = prepare(&audio, &params);
+    let mut expected = [[0.; 2]; 4096];
+    let mut frames = expected;
+    reference.process(&mut expected, &[note_on(60)]);
+    without_allocations(|| {
+        playing.set_automated_parameter(19, 0.);
+        playing.process(&mut frames[..1024], &[note_on(60)]);
+        next.continue_midi_routing_from(&mut playing);
+        next.process(&mut frames[1024..], &[]);
+    });
+    assert!(frames[..1024].iter().all(|&x| x == [0.; 2]));
+    assert!(frames[1024..] == expected[1024..]);
+    assert!(frames[1024..].iter().flatten().any(|x| x.abs() > 0.001));
+}

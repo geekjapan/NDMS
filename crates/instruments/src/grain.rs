@@ -181,7 +181,7 @@ pub(crate) struct Grain {
     source_ratio: f64,
     dry_end: f64,
     dry_fade: f64,
-    params: [f32; PARAMETERS.len()],
+    pub(super) params: [f32; PARAMETERS.len()],
     controls: Option<Controls>,
     smoothed_filter: Option<[f64; 2]>,
     filter_step: f64,

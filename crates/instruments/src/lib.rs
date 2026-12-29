@@ -133,7 +133,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0 | 16 | 17, _) if id != "view" => Some(id),
-        (1 | 2 | 5 | 8 | 9 | 11 | 13 | 14 | 15, _) => Some(id),
+        (1 | 2 | 5 | 8 | 9 | 10 | 11 | 13 | 14 | 15, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
         (12, "bank" | "bank_switch" | "volume") => Some(id),
@@ -165,6 +165,7 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
                 .saturating_add((3. * sample_rate).ceil() as u64);
         }
         (6 | 7, Some("release")) => (0.002, 5.0),
+        (10, Some("release")) => (0.003, 6.0),
         (8, Some(id @ ("notelen" | "release"))) => {
             // Curves are bounded independently. Either part can outlive the other lane.
             let peak = peak.clamp(0., 1.);
@@ -534,7 +535,10 @@ impl Instrument {
         let sample_rate = sample_rate.into();
         validate_processing_rate(sample_rate)?;
         let grain = grain::Grain::prepare_sample(state, sample_rate, audio, root.clamp(0, 127))?;
-        Ok(Self::with_device(Some(Box::new(grain))))
+        let controls = Box::new(grain.params);
+        let mut instrument = Self::with_device(Some(Box::new(grain)));
+        instrument.control_values = controls;
+        Ok(instrument)
     }
 
     /// Returns the Grain sample synthesized after creating a fresh instrument.
@@ -590,7 +594,11 @@ impl Instrument {
         };
         let node = instrument;
         let mut instrument = Self::with_device(Some(device));
-        if matches!(state_source, StateSource::Bundle) && supports_control_edits(registration.kind)
+        if registration.kind == grain::REGISTRATION.kind {
+            instrument.control_values =
+                Box::new(grain::Grain::parameters(&node["sampler"], state)?);
+        } else if matches!(state_source, StateSource::Bundle)
+            && supports_control_edits(registration.kind)
         {
             instrument.control_values = if registration.kind == sampler::REGISTRATION.kind {
                 sampler::read_parameter_values(&node["sampler"], state)?
@@ -1187,7 +1195,7 @@ pub fn instrument_mod_fx_preview(
 
 /// True if prepared graphs can transfer held voices for compatible control edits.
 pub fn supports_control_edits(kind: i32) -> bool {
-    matches!(kind, 0..=2 | 5..=9 | 11 | 13..=17)
+    matches!(kind, 0..=2 | 5..=11 | 13..=17)
 }
 
 /// Validate the state portion of an otherwise identical track instrument on the control thread.
