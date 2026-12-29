@@ -97,7 +97,7 @@ impl Package {
         self.unavailable_reason_for(false)
     }
 
-    /// Availability for the interactive desktop catalog, including VST3 ZIP packages.
+    /// Availability for the interactive desktop catalog, including VST3 packages.
     pub fn desktop_unavailable_reason(&self) -> Option<&'static str> {
         self.unavailable_reason_for(true)
     }
@@ -128,13 +128,9 @@ impl Package {
                 Some("Unsupported plug-in version")
             }
             Kind::Plugin if self.vst3_names.is_empty() => Some("A VST3 provider must be declared"),
-            Kind::Plugin if asset.archive != "zip" || asset.has_inner || asset.root.is_some() => {
-                Some("Only direct VST3 ZIP packages can be staged")
+            Kind::Plugin if asset.size <= MAX_PACK_BYTES => {
+                crate::payload::plugin::unavailable_reason(asset)
             }
-            Kind::Plugin if crate::payload::declared_bundle(asset).is_none() => {
-                Some("Declare exactly one directory bundle with a safe .vst3 path")
-            }
-            Kind::Plugin if asset.size <= MAX_PACK_BYTES => None,
             Kind::Skill if asset.size <= MAX_SKILL_ZIP_BYTES => None,
             Kind::Theme if asset.size <= MAX_THEME_BYTES => None,
             Kind::SamplePack if asset.archive != "zip" => {
@@ -182,8 +178,8 @@ pub(crate) struct Asset {
     pub sha256: String,
     pub archive: String,
     pub root: Option<String>,
-    pub has_inner: bool,
-    pub bundle: Option<String>,
+    pub inner: Option<String>,
+    pub bundles: Vec<String>,
     pub unpacked_size: u64,
     pub files: usize,
     pub inline: Option<Vec<u8>>,
@@ -289,7 +285,7 @@ impl Catalog {
                         repo.eq_ignore_ascii_case(package.publisher_source.trim_end_matches('/'))
                     })
             {
-                return Some("The VST3 ZIP must come from the publisher's GitHub releases");
+                return Some("The VST3 archive must come from the publisher's GitHub releases");
             }
         }
         package.desktop_unavailable_reason().or_else(|| {
@@ -532,6 +528,8 @@ struct RawAsset {
 
 impl RawAsset {
     fn asset(self) -> Asset {
+        // An empty path is refused later, so a malformed value cannot be mistaken for absence.
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let archive = self.archive.unwrap_or_else(|| {
             let lower = self.url.to_ascii_lowercase();
             if [".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2"]
@@ -553,13 +551,13 @@ impl RawAsset {
             sha256: self.sha256.to_ascii_lowercase(),
             archive,
             root: self.root,
-            has_inner: self.inner.is_some(),
-            bundle: self.bundles.as_ref().and_then(Value::as_array).and_then(
-                |bundles| match bundles.as_slice() {
-                    [bundle] => bundle.as_str().map(str::to_owned),
-                    _ => None,
-                },
-            ),
+            inner: self.inner.as_ref().map(text),
+            bundles: self
+                .bundles
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(|bundles| bundles.iter().map(text).collect())
+                .unwrap_or_default(),
             unpacked_size: self.unpacked_size,
             files: self.files,
             inline: None,
@@ -627,8 +625,8 @@ fn parse_package(source: &Source, kind: Kind, entry: Value) -> Result<Package, E
                 sha256: source::sha256(&bytes),
                 archive: "json".into(),
                 root: None,
-                has_inner: false,
-                bundle: None,
+                inner: None,
+                bundles: Vec::new(),
                 unpacked_size: bytes.len() as u64,
                 files: 1,
                 inline: Some(bytes),

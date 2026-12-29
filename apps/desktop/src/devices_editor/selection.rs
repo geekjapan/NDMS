@@ -14,7 +14,7 @@ use ndms_session::{
 };
 
 use super::{
-    Card, Chain, DeviceEditor, card_name,
+    Card, CardLayout, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
     is_plugin, kind, rack_kind, stage_values, track_name,
     transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
@@ -245,8 +245,8 @@ impl DeviceEditor {
             return;
         }
         self.track_selection(Some((session.stamp().generation, TrackId::MASTER)));
-        self.racks.cancel_confirmation();
         self.cancel_instrument_transfer();
+        self.refresh(session, Some(TrackId::MASTER));
         let manifest = session.document().manifest();
         let node = &manifest["master"];
         let chain = Chain {
@@ -321,9 +321,17 @@ impl DeviceEditor {
                                 });
                             }
                         }
+                        if self.selected == Some(card.id) && rack_kind(card).is_some() {
+                            let _text = crate::theme::device_card_text(ui);
+                            self.card_body(ui, card, chain, commands, CardLayout::default());
+                        }
                     });
                 }
             });
+        if ui.is_enabled() {
+            self.racks
+                .show_confirmation(ui.ctx(), session, TrackId::MASTER, commands);
+        }
     }
 
     pub(super) fn header_drag(

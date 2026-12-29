@@ -57,7 +57,15 @@ pub struct Installed {
     pub vst3_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bundle_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_bundles: Vec<PluginBundle>,
     primary_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct PluginBundle {
+    name: String,
+    sha256: String,
 }
 
 impl Installed {
@@ -66,7 +74,16 @@ impl Installed {
         self.sample_path.as_deref()
     }
 
+    /// The VST3 bundles of this package, in catalog order.
+    pub fn plugin_bundles(&self) -> impl Iterator<Item = &str> {
+        self.plugin_bundle
+            .as_deref()
+            .into_iter()
+            .chain(self.other_bundles.iter().map(|bundle| bundle.name.as_str()))
+    }
+
     fn valid_plugin_receipt(&self) -> bool {
+        let mut names = BTreeSet::new();
         let official = self.catalog_source == source::index_url(Kind::Plugin);
         let valid_digest = match &self.bundle_sha256 {
             Some(hash) => valid_hash(hash),
@@ -74,10 +91,14 @@ impl Installed {
         };
         valid_digest
             && self.primary_sha256.is_none()
+            && self.plugin_bundle.is_some()
             && self
-                .plugin_bundle
-                .as_deref()
-                .is_some_and(payload::valid_bundle_name)
+                .plugin_bundles()
+                .all(|name| payload::valid_bundle_name(name) && names.insert(name))
+            && self
+                .other_bundles
+                .iter()
+                .all(|bundle| valid_hash(&bundle.sha256))
             && if official {
                 crate::catalog::plugin_version(&self.version).is_some()
             } else {
@@ -184,8 +205,17 @@ impl Store {
             .unwrap_or_else(|| self.root.join(&package.directory))
     }
 
-    /// Returns the staged bundle path for a separate interactive binary inspection.
+    /// Returns the first staged bundle for a separate interactive binary inspection.
     pub fn installed_plugin_path(&self, key: &Key) -> Result<Option<PathBuf>, Error> {
+        self.plugin_path(key, None)
+    }
+
+    /// Returns one staged bundle of a package that may contain several.
+    pub fn installed_plugin_bundle(&self, key: &Key, name: &str) -> Result<Option<PathBuf>, Error> {
+        self.plugin_path(key, Some(name))
+    }
+
+    fn plugin_path(&self, key: &Key, name: Option<&str>) -> Result<Option<PathBuf>, Error> {
         if key.kind != Kind::Plugin {
             return Ok(None);
         }
@@ -194,7 +224,16 @@ impl Store {
         let Some(item) = snapshot.installed.iter().find(|item| &item.key == key) else {
             return Ok(None);
         };
-        let name = item.plugin_bundle.as_deref().ok_or(Error::Unavailable)?;
+        let first = item.plugin_bundle.as_deref().ok_or(Error::Unavailable)?;
+        let name = name.unwrap_or(first);
+        let expected = if name == first {
+            item.bundle_sha256.as_ref()
+        } else {
+            let Some(other) = item.other_bundles.iter().find(|other| other.name == name) else {
+                return Ok(None);
+            };
+            Some(&other.sha256)
+        };
         let bundle = self.data_path(item).join(name);
         let module = bundle.join(payload::plugin_module(name).ok_or(Error::Unavailable)?);
         if !module
@@ -206,7 +245,7 @@ impl Store {
         {
             return Err(Error::Invalid("Staged VST3 bundle is missing or damaged"));
         }
-        if let Some(expected) = &item.bundle_sha256
+        if let Some(expected) = expected
             && payload::bundle_sha256(&bundle, &Cancellation::default())? != *expected
         {
             return Err(Error::Invalid("The installed VST3 contents have changed"));
@@ -332,7 +371,7 @@ impl Store {
         self.plan_install_for(catalog, selected, false)
     }
 
-    /// Only the interactive desktop Downloads flow may opt into staging VST3 ZIPs.
+    /// Only the interactive desktop Downloads flow may opt into staging VST3 packages.
     pub fn plan_desktop_install(&self, catalog: &Catalog, selected: &[Key]) -> Result<Plan, Error> {
         self.plan_install_for(catalog, selected, true)
     }
@@ -513,19 +552,27 @@ impl Store {
                             status.received = received;
                             progress(status.clone());
                         })?;
-                    let (primary_sha256, plugin_bundle) = match primary {
-                        Some(payload::Primary::DataSha256(hash)) => (Some(hash), None),
-                        Some(payload::Primary::PluginBundle(bundle)) => (None, Some(bundle)),
-                        None if sample_path.is_some() => (
-                            Some(packs::mark(directory.path(), &package.key, cancel)?),
-                            None,
-                        ),
-                        None => (None, None),
+                    let mut bundles = Vec::new();
+                    let primary_sha256 = match primary {
+                        Some(payload::Primary::DataSha256(hash)) => Some(hash),
+                        Some(payload::Primary::PluginBundles(names)) => {
+                            for name in names {
+                                let path = directory.path().join(&name);
+                                let sha256 = payload::bundle_sha256(&path, cancel)?;
+                                bundles.push(PluginBundle { name, sha256 });
+                            }
+                            None
+                        }
+                        None if sample_path.is_some() => {
+                            Some(packs::mark(directory.path(), &package.key, cancel)?)
+                        }
+                        None => None,
                     };
-                    let bundle_sha256 = plugin_bundle
-                        .as_ref()
-                        .map(|name| payload::bundle_sha256(&directory.path().join(name), cancel))
-                        .transpose()?;
+                    let mut other_bundles = bundles.into_iter();
+                    let (plugin_bundle, bundle_sha256) = other_bundles
+                        .next()
+                        .map(|first| (first.name, first.sha256))
+                        .unzip();
                     payload::sync_tree(directory.path())?;
                     snapshot.installed.retain(|item| item.key != package.key);
                     snapshot.installed.push(Installed {
@@ -544,6 +591,7 @@ impl Store {
                         plugin_bundle,
                         vst3_names: package.vst3_names,
                         bundle_sha256,
+                        other_bundles: other_bundles.collect(),
                         sha256: asset.sha256.clone(),
                         size: asset.size,
                         installed_at: SystemTime::now()
@@ -692,6 +740,7 @@ impl Store {
                         && (!valid_version(item.key.kind, &item.version)
                             || item.plugin_bundle.is_some()
                             || item.bundle_sha256.is_some()
+                            || !item.other_bundles.is_empty()
                             || !item.vst3_names.is_empty()))
                     || item.sample_path().is_some_and(|path| {
                         item.key.kind != Kind::SamplePack

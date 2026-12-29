@@ -332,6 +332,7 @@ impl From<HostedPlan> for LiveHostedPlan {
 struct HostedWorker {
     binding: HostedBinding,
     facts: hosted_loading::CardFacts,
+    parameters: Arc<[ndms_plugins::ParameterInfo]>,
     automation: Option<HostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
@@ -588,7 +589,11 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = ndms_engine::NodeId::Track(session.track_index(track)?);
+        let node = if track == TrackId::MASTER {
+            ndms_engine::NodeId::Master
+        } else {
+            ndms_engine::NodeId::Track(session.track_index(track)?)
+        };
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)
@@ -1187,6 +1192,7 @@ impl HostedPlan {
             workers.push(HostedWorker {
                 binding,
                 facts: hosted_loading::CardFacts::from(&info),
+                parameters: info.parameters.into(),
                 automation,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
@@ -1392,13 +1398,33 @@ pub(crate) fn installed_worker(name: &str) -> Result<std::path::PathBuf, String>
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| error.to_string())?;
-    let path = executable
+    let folder = executable
         .parent()
-        .ok_or("NDMS installation directory is unavailable.")?
-        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    let metadata = path
-        .symlink_metadata()
-        .map_err(|error| format!("Missing installed worker {name}: {error}"))?;
+        .ok_or("NDMS installation directory is unavailable.")?;
+    worker_beside(folder, name)
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn worker_beside(folder: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
+    let path = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let metadata = path.symlink_metadata().map_err(|error| {
+        // `cargo run -p ndms-desktop` builds no other program. Cargo locks its output folder.
+        if folder.join(".cargo-lock").exists() {
+            let release = if folder.ends_with("release") {
+                " --release"
+            } else {
+                ""
+            };
+            format!(
+                "{name} has not been built. Run `cargo build --locked{release} -p ndms-plugin-host -p ndms-script-host`, then try again."
+            )
+        } else {
+            format!("Missing installed worker {name}: {error}")
+        }
+    })?;
     if !metadata.file_type().is_file() {
         return Err(format!(
             "The installed worker {name} is not a regular file."
@@ -1832,7 +1858,7 @@ impl Playback {
                         if leaf.bypassed {
                             return None;
                         }
-                        (Some(leaf.track), leaf.rack_slot, None, Some(leaf))
+                        (leaf.track, leaf.rack_slot, None, Some(leaf))
                     }
                     HostedTarget::Insert {
                         track,
@@ -5189,6 +5215,30 @@ mod hosted_tests {
     use super::*;
     use ndms_session::{Command, DeviceKind};
 
+    #[test]
+    fn f2422_workers_are_found_only_beside_the_program_and_development_builds_name_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("release");
+        std::fs::create_dir(&folder).unwrap();
+        let find = |name: &str| worker_beside(&folder, name);
+        let packaged = find("ndms-plugin-host").unwrap_err();
+        assert!(packaged.starts_with("Missing installed worker ndms-plugin-host"));
+        std::fs::write(folder.join(".cargo-lock"), b"").unwrap();
+        for name in ["ndms-plugin-host", "ndms-plugin-scan", "ndms-script-host"] {
+            let path = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            let missing = find(name).unwrap_err();
+            assert!(missing.contains(
+                "`cargo build --locked --release -p ndms-plugin-host -p ndms-script-host`"
+            ));
+            std::fs::create_dir(&path).unwrap();
+            assert!(find(name).unwrap_err().contains("not a regular file"));
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, b"worker").unwrap();
+            assert_eq!(find(name).unwrap(), path);
+            assert!(worker_beside(root.path(), name).is_err());
+        }
+    }
+
     #[cfg(target_os = "macos")]
     mod stock_au;
     #[cfg(target_os = "linux")]
@@ -5784,6 +5834,331 @@ mod hosted_tests {
     fn f0442_selected_binary_receives_the_key_in_live_playback_and_wav_export()
     -> Result<(), Box<dyn std::error::Error>> {
         exercise_selected_binary(true)
+    }
+
+    /// The last of 32 callbacks in a row that every worker answered in time.
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn settled_live(renderer: &mut Renderer) -> Vec<[f32; 2]> {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut settled = Vec::new();
+        while settled.len() < 32 * 128 {
+            assert!(Instant::now() < until, "the plug-in workers did not settle");
+            let underruns = renderer.hosted_telemetry().underruns;
+            let mut block = [[0.0; 2]; 128];
+            renderer.process(&mut block);
+            if renderer.hosted_telemetry().underruns != underruns || block[0] == [0.0; 2] {
+                settled.clear();
+            } else {
+                settled.extend(block);
+            }
+            std::thread::sleep(Duration::from_secs_f64(128.0 / 48_000.0));
+        }
+        settled.split_off(24 * 128)
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    #[ignore = "requires the self-built NDMS VST3 gain fixture and sibling ndms-plugin-host"]
+    fn f1659_master_rack_effect_processes_the_mix_only_while_approved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+        use ndms_session::{RackEdit, RackHostedAddress};
+        use serde_json::json;
+
+        let source = std::env::var_os("NDMS_TEST_VST3_FIXTURE").expect("self-built VST3");
+        let binary =
+            StagedBinary::stage(BinaryFormat::Vst3, std::path::Path::new(&source))?.approve();
+        let plugin = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+        let mut host = PluginHost::open_binary(
+            &installed_worker("ndms-plugin-host")?,
+            plugin,
+            &binary,
+            48_000,
+            HOST_WAIT,
+        )?;
+        host.set_parameter(0, 0.25)?;
+        let saved = host.save_state()?.as_bytes().to_vec();
+        host.close()?;
+
+        let scratch = tempfile::tempdir()?;
+        let bundle = scratch.path().join("Input.nota");
+        std::fs::create_dir_all(bundle.join("samples"))?;
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.4, -0.2]; 5 * 48_000],
+        }
+        .write_wav(&bundle.join("samples/input.wav"))?;
+        std::fs::write(
+            bundle.join("project.json"),
+            json!({"formatVersion":39,"tracks":[{
+                "type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":0}]
+            }]})
+            .to_string(),
+        )?;
+        let document = ProjectDocument::open(&bundle)?;
+        let dry = Renderer::prepare(&document, 48_000)?.render(1024, 128)?;
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains.push(Chain {
+            effects: vec![Child {
+                plugin_id: plugin.to_string(),
+                bypassed: true,
+                payload: Payload::Bytes(saved),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let (document, reference) = document.with_plugin_state(&rack.encode()?)?;
+        let mut manifest = document.manifest().clone();
+        manifest["master"]["devices"] =
+            json!([{"builtinKind":1,"bypassed":true},{"builtinKind":5,"state":reference}]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest)?);
+        let mut playback = Playback::default();
+        let approve = |session: &mut ProjectSession, playback: &mut Playback| {
+            let rack = session.master_audio_device_id(1).unwrap();
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::EditRack {
+                        rack,
+                        edit: RackEdit::ActivateHostedEffect {
+                            chain: 0,
+                            slot: 0,
+                            plugin_id: plugin,
+                        },
+                    }],
+                )
+                .unwrap();
+            let request = crate::devices_editor::RackHostedRequest {
+                stamp: session.stamp(),
+                track: TrackId::MASTER,
+                rack,
+                rack_slot: Some(1),
+                address: RackHostedAddress {
+                    drum: None,
+                    chain: 0,
+                    slot: Some(0),
+                },
+                plugin,
+                enabled: true,
+            };
+            playback.set_rack_hosted(session, request, Some(binary.clone()))
+        };
+        let cancel = AtomicBool::new(false);
+        let render = |session: &ProjectSession, playback: &Playback| {
+            let plan = playback.hosted_plan(session).unwrap();
+            if !plan.is_active() {
+                return Renderer::prepare(session.document(), 48_000)
+                    .unwrap()
+                    .render(1024, 128)
+                    .unwrap()
+                    .frames;
+            }
+            let mut offline = plan
+                .prepare_offline(session.document(), 48_000, &cancel)
+                .unwrap();
+            let mut frames = vec![[0.0; 2]; 1024];
+            offline.process(&mut frames).unwrap();
+            frames
+        };
+        let level = |frames: &[[f32; 2]]| frames[512][0] / dry.frames[512][0];
+
+        assert_eq!(level(&render(&session, &playback)), 1.0);
+        approve(&mut session, &mut playback)?;
+        assert!((level(&render(&session, &playback)) - 0.25).abs() < 1.0e-6);
+        let mut graph = playback.hosted_plan(&session)?.prepare_live(
+            session.document(),
+            48_000,
+            Some(128),
+            Vec::new(),
+            &cancel,
+        )?;
+        assert_eq!(graph.renderer.hosted_telemetry().inserts, 1);
+        assert!((level(&settled_live(&mut graph.renderer)) - 0.25).abs() < 1.0e-6);
+        drop(graph);
+
+        session.undo(session.stamp())?;
+        assert_eq!(level(&render(&session, &playback)), 1.0);
+        session.redo(session.stamp())?;
+        let path = scratch.path().join("Saved.nota");
+        ndms_storage::save_as(session.document(), &path)?;
+        let mut reopened = ProjectSession::new(ProjectDocument::open(&path)?);
+        let mut playback = Playback::default();
+        assert_eq!(level(&render(&reopened, &playback)), 1.0);
+        approve(&mut reopened, &mut playback)?;
+        assert!((level(&render(&reopened, &playback)) - 0.25).abs() < 1.0e-6);
+        Ok(())
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    #[ignore = "requires the self-built NDMS VST3 instrument and gain fixtures and sibling workers"]
+    fn f1659_outer_macro_reaches_plugins_inside_a_nested_drum_rack()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+        use ndms_session::{RackEdit, RackHostedAddress, RackMappingTarget};
+        use serde_json::json;
+
+        let external = |plugin: PluginId| Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            ..Child::default()
+        };
+        let note = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        let gain = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            trigger: 60,
+            instrument: external(note),
+            effects: vec![external(gain)],
+            ..Chain::default()
+        });
+        let mut root = RackState::empty(RackKind::Instrument);
+        root.chains.push(Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let (document, reference) = ProjectDocument::new().with_plugin_state(&root.encode()?)?;
+        let mut session = ProjectSession::new(document.with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1, "instrument":{"kind":3,"state":reference},
+                "midiClips":[{"startBeat":0,"lengthBeats":16,"notes":[
+                    {"pitch":60,"start":0,"length":16,"velocity":1.0}
+                ]}]
+            }]
+        }))?);
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let mut playback = Playback::default();
+        for (slot, plugin, variable) in [
+            (None, note, "NDMS_TEST_VST3_INSTRUMENT"),
+            (Some(0), gain, "NDMS_TEST_VST3_FIXTURE"),
+        ] {
+            let source = std::env::var_os(variable).expect("self-built VST3");
+            let binary =
+                StagedBinary::stage(BinaryFormat::Vst3, std::path::Path::new(&source))?.approve();
+            let mut request = crate::devices_editor::RackHostedRequest {
+                stamp: session.stamp(),
+                track,
+                rack,
+                rack_slot: None,
+                address: RackHostedAddress {
+                    drum: Some(0),
+                    chain: 0,
+                    slot,
+                },
+                plugin,
+                enabled: true,
+            };
+            session.apply(session.stamp(), &[request.activation_command()])?;
+            request.stamp = session.stamp();
+            playback.set_rack_hosted(&session, request, Some(binary))?;
+        }
+        let nested = |edit| Command::EditNestedDrumRack {
+            rack,
+            outer_chain: 0,
+            edit,
+        };
+        let map = |macro_index, target| RackEdit::AddMapping {
+            macro_index,
+            target,
+            min: 0.0,
+            max: 1.0,
+        };
+        let hosted = |slot, plugin_id| RackMappingTarget::Hosted {
+            chain: 0,
+            slot,
+            plugin_id,
+            parameter: 0,
+            parameter_count: 1,
+        };
+        let set = |index, value| Command::EditRack {
+            rack,
+            edit: RackEdit::SetMacro {
+                index,
+                value: Some(value),
+                name: None,
+            },
+        };
+        let mut commands = vec![
+            nested(map(0, hosted(None, note))),
+            nested(map(1, hosted(Some(0), gain))),
+        ];
+        for parameter in 0..2 {
+            commands.push(Command::EditRack {
+                rack,
+                edit: map(
+                    parameter,
+                    RackMappingTarget::Instrument {
+                        chain: 0,
+                        parameter,
+                    },
+                ),
+            });
+            commands.push(set(parameter, 1.0));
+        }
+        session.apply(session.stamp(), &commands)?;
+
+        let cancel = AtomicBool::new(false);
+        let peaks = |session: &ProjectSession| {
+            let peak = |frames: &[[f32; 2]]| {
+                frames
+                    .iter()
+                    .flatten()
+                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+            };
+            let plan = playback.hosted_plan(session).unwrap();
+            let mut offline = plan
+                .prepare_offline(session.document(), 48_000, &cancel)
+                .unwrap();
+            let mut rendered = vec![[0.0; 2]; 4096];
+            offline.process(&mut rendered).unwrap();
+            let mut graph = plan
+                .prepare_live(session.document(), 48_000, Some(128), Vec::new(), &cancel)
+                .unwrap();
+            assert_eq!(graph.workers.len(), 2);
+            assert!(
+                graph
+                    .workers
+                    .iter()
+                    .all(|worker| worker.parameters.len() == 1)
+            );
+            let live = settled_live(&mut graph.renderer);
+            [peak(&rendered[2048..]), peak(&live)]
+        };
+        let full = peaks(&session);
+        assert!(full.iter().all(|peak| *peak > 0.01), "{full:?}");
+        for (note, gain) in [(0.5, 1.0), (1.0, 0.25), (0.5, 0.25)] {
+            session.apply(session.stamp(), &[set(0, note), set(1, gain)])?;
+            for (scaled, full) in peaks(&session).into_iter().zip(full) {
+                let expected = full * (note * gain) as f32;
+                assert!((scaled - expected).abs() < 1.0e-5, "{scaled} != {expected}");
+            }
+        }
+        Ok(())
     }
 
     #[cfg(any(

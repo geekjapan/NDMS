@@ -2317,7 +2317,8 @@ impl Default for Preferences {
             phrase_bars: crate::edit_grid::PhraseBars::Off,
             plugin_visibility: Default::default(),
             plugin_scan_paths: Default::default(),
-            open_plugin_editor_on_insert: false,
+            // On Linux this choice also lets the plug-in reach the user's X11 display.
+            open_plugin_editor_on_insert: !cfg!(target_os = "linux"),
             save_plugin_card_pictures: false,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
