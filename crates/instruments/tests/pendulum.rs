@@ -210,3 +210,41 @@ fn pendulum_observer_follows_reverse_and_stopped_rate_without_allocating() {
         assert_eq!(&stopped.held[..stopped.held_count], &[60, 67]);
     });
 }
+
+#[test]
+fn f2204_pendulum_scope_appends_cycle_and_strike_ages_without_moving_existing_fields() {
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+
+    let mut synth = prepare(8, DEFAULT, 39, RATE).unwrap();
+    let observer = synth.observe_synth_scope().unwrap();
+    synth.set_transport(0., 12_000., true);
+    synth.set_automated_parameter(1, 0.25);
+    synth.set_automated_parameter(6, 0.);
+    let mut frames = [[0.; 2]; 4800];
+    let mut data = [0.; PENDULUM_SCOPE_VALUES];
+    no_allocations(|| {
+        synth.process(&mut frames, &[note(0, 61, 97)]);
+        let count = observer.read(&mut data);
+        assert_eq!(count, PENDULUM_SCOPE_VALUES);
+        let full = PendulumSnapshot::read(&data).unwrap();
+        assert_eq!(full.swing_seconds, 0.5);
+        assert_eq!(full.since_note[0], 4799. / 48000.);
+        let mut legacy = [0.; 145];
+        assert_eq!(observer.read(&mut legacy), 145);
+        assert_eq!(legacy, data[..145]);
+        let old = PendulumSnapshot::read(&legacy).unwrap();
+        assert_eq!(old.beat, full.beat);
+        assert_eq!(old.held[0], 61);
+        assert_eq!(old.last_pitch, Some(61));
+        assert_eq!(old.balls[0].phase, full.balls[0].phase);
+        assert_eq!(old.levels, full.levels);
+        assert_eq!(old.generated_at(0.), Some(61));
+        assert!(old.since_note[0] > 0.16);
+        synth.set_automated_parameter(1, 0.5);
+        synth.process(&mut frames, &[]);
+        observer.read(&mut data);
+        let stopped = PendulumSnapshot::read(&data).unwrap();
+        assert_eq!(stopped.swing_seconds, 0.);
+        assert_eq!(stopped.since_note[0], 9599. / 48000.);
+    });
+}

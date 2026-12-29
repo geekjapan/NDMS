@@ -185,6 +185,7 @@ struct Ball {
     phase: f64,
     last_degree: Option<usize>,
     pitch: Option<i32>,
+    frames_since_note: usize,
 }
 
 #[derive(Default)]
@@ -504,6 +505,10 @@ impl VoiceEngine for Pendulum {
         let grid_frames = self.controls.grid_beats * self.spb;
         let beats_per_sample = self.spb.recip();
         let end_beat = self.beat + output.len() as f64 * beats_per_sample;
+        let frames = output.len();
+        for ball in &mut self.balls {
+            ball.frames_since_note = ball.frames_since_note.saturating_add(frames);
+        }
         let mut peak = 0.0_f32;
         for (offset, frame) in output.iter_mut().enumerate() {
             let evaluate = if grid_frames > 0.0 {
@@ -538,6 +543,7 @@ impl VoiceEngine for Pendulum {
                         );
                         let pan = ((pos - 0.5) * 2.0 * self.controls.pan).clamp(-1.0, 1.0);
                         ball.pitch = Some(pitch);
+                        ball.frames_since_note = frames - offset - 1;
                         self.last_pitch = Some(pitch);
                         let beat = self.beat + (offset + 1) as f64 * beats_per_sample;
                         Generated::record(&mut self.history, beat, pitch);
@@ -670,6 +676,7 @@ fn initial_balls() -> [Ball; BALLS] {
         phase: i as f64 / BALLS as f64,
         last_degree: None,
         pitch: None,
+        frames_since_note: usize::MAX,
     })
 }
 

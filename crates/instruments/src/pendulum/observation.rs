@@ -10,7 +10,10 @@ const BALL_AT: usize = HEADER + HELD;
 const HISTORY_AT: usize = BALL_AT + BALLS * BALL_WIDTH;
 const LEVELS_AT: usize = HISTORY_AT + HISTORY;
 pub(super) const HISTORY: usize = 64;
-pub const PENDULUM_SCOPE_VALUES: usize = LEVELS_AT + VOICES;
+// Preserve the original scope prefix for readers with a fixed-size buffer.
+const SWING_AT: usize = LEVELS_AT + VOICES;
+const SINCE_AT: usize = SWING_AT + 1;
+pub const PENDULUM_SCOPE_VALUES: usize = SINCE_AT + BALLS;
 pub const PENDULUM_RESET_PHASE: i32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,12 +39,16 @@ pub struct PendulumSnapshot {
     pub held: [u8; HELD],
     pub held_count: usize,
     pub levels: [f32; VOICES],
+    pub swing_seconds: f32,
+    pub since_note: [f32; BALLS],
     history: [f32; HISTORY],
 }
 
 impl PendulumSnapshot {
     pub fn read(values: &[f32]) -> Option<Self> {
-        let values: &[f32; PENDULUM_SCOPE_VALUES] = values.try_into().ok()?;
+        if !matches!(values.len(), SWING_AT | PENDULUM_SCOPE_VALUES) {
+            return None;
+        }
         let ball_count = values[2] as usize;
         let held_count = values[3] as usize;
         if !(2..=BALLS).contains(&ball_count) || held_count > HELD {
@@ -69,7 +76,11 @@ impl PendulumSnapshot {
             ball_count,
             held: std::array::from_fn(|index| values[HEADER + index] as u8),
             held_count,
-            levels: values[LEVELS_AT..].try_into().expect("fixed voice levels"),
+            levels: values[LEVELS_AT..SWING_AT]
+                .try_into()
+                .expect("fixed voice levels"),
+            swing_seconds: values.get(SWING_AT).copied().unwrap_or_default(),
+            since_note: std::array::from_fn(|i| values.get(SINCE_AT + i).copied().unwrap_or(1e9)),
             history: values[HISTORY_AT..LEVELS_AT]
                 .try_into()
                 .expect("fixed note history"),
@@ -129,7 +140,12 @@ impl Pendulum {
         {
             *slot = f32::from(note);
         }
+        let speed = self.controls.rate_multiplier.abs();
+        if speed > 1e-6 {
+            values[SWING_AT] = (self.cycle_frames() / speed / self.rate) as f32;
+        }
         for (index, ball) in self.balls[..self.controls.ball_count].iter().enumerate() {
+            values[SINCE_AT + index] = (ball.frames_since_note as f64 / self.rate) as f32;
             let spread = self.ball_spread(index);
             let rate = self.controls.rate_multiplier * spread;
             let increment = (self.controls.rate_multiplier / self.cycle_frames()) * spread;
@@ -169,7 +185,7 @@ impl Pendulum {
                 .filter(|note| note.slot == slot)
                 .map_or(-128.0, |note| note.pitch as f32);
         }
-        for (value, voice) in values[LEVELS_AT..].iter_mut().zip(&self.voices) {
+        for (value, voice) in values[LEVELS_AT..SWING_AT].iter_mut().zip(&self.voices) {
             if voice.stage != Stage::Off {
                 *value = (voice.envelope * voice.envelope * voice.level).clamp(0.0, 1.0);
             }
