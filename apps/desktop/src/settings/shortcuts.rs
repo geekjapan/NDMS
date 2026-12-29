@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod reference;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Slot {
     Primary,
@@ -106,6 +108,36 @@ impl Preferences {
     #[cfg(test)]
     pub(crate) fn set_test_tool_shortcut(&mut self, id: [u8; 16], binding: KeyboardShortcut) {
         self.set_slot(UserTool(id), Slot::Primary, Some(binding));
+    }
+
+    // Editor gestures share the Escape event. Translate only inside an active editing view,
+    // after text fields, modal windows and the command palette have claimed their keys.
+    pub(crate) fn route_cancel(&self, ctx: &Context) {
+        if !self.is_edited(EditCancel) {
+            return;
+        }
+        ctx.input_mut(|input| {
+            let pressed = self.consume(input, EditCancel);
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            if pressed {
+                input.events.push(Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        });
     }
 
     pub(crate) fn envelope_bindings(&self) -> Vec<(EnvelopeCommand, KeyboardShortcut)> {
@@ -246,7 +278,10 @@ impl Preferences {
         let mut text = self.translation().text(name).to_owned();
         text.push(' ');
         text.push_str(name);
-        if let Some((_, _, code, ..)) = editor_keys::row(id) {
+        if let Some(code) = editor_keys::row(id)
+            .map(|row| row.2)
+            .or_else(|| CONTEXT_KEYS.iter().find(|row| row.0 == id).map(|row| row.2))
+        {
             text.push_str(&format!(" {code}"));
         }
         if let Some((_, _, _, code, aliases)) = id.info() {
@@ -601,19 +636,7 @@ impl Editor {
                 }
             }
             if !self.edited_only {
-                for (name, keys) in [
-                    ("Text and list navigation", "Tab / Enter / Esc"),
-                    ("Navigate the file list / activate a row", "↑ ↓ ← → / Enter"),
-                    ("Arrange or edit with the mouse", "Click / drag"),
-                ] {
-                    if matches_search(&format!("{} {name} {} {keys}", tr(name), tr(keys)), &self.filter) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(tr(name));
-                            ui.small(tr(keys));
-                        });
-                        shown = true;
-                    }
-                }
+                shown |= reference::show(ui, &translation, &self.filter);
             }
             if !shown {
                 ui.label(tr("No matching shortcuts."));

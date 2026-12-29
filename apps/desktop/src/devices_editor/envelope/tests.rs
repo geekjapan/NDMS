@@ -751,8 +751,10 @@ fn f1121_live_cards_follow_rendered_notes_then_stop_and_reopen_idle() {
                 out
             };
             let initial = draw(vec![]);
-            if matches!(kind, 1 | 5 | 6 | 9 | 14 | 15) {
-                let pos = text_position(&initial.shapes, "Env");
+            if matches!(kind, 1 | 5 | 6 | 7 | 9 | 14 | 15) {
+                // BassInstrumentCard.cs:44 has the pages Signal and Mod, and no Env.
+                let page = if kind == 7 { "Mod" } else { "Env" };
+                let pos = text_position(&initial.shapes, page);
                 draw(vec![
                     Event::PointerMoved(pos),
                     primary(pos, true),

@@ -15,6 +15,8 @@ enum Action {
 pub(super) struct Handle {
     note: NoteId,
     action: Action,
+    // Alt at the press keeps this gesture even when the key is released.
+    stretch: bool,
 }
 
 impl Handle {
@@ -29,6 +31,10 @@ impl Handle {
             && let Some(handle) = Self::hit(grid, hit.note, hit.offset, hit.rect, point, modifiers)
         {
             let (cursor, hint) = match handle.action {
+                _ if handle.stretch => (
+                    egui::CursorIcon::ResizeHorizontal,
+                    "Drag to stretch the selected notes, Shift to leave the grid",
+                ),
                 Action::Velocity => (
                     egui::CursorIcon::ResizeVertical,
                     "Drag up or down to change velocity",
@@ -77,7 +83,12 @@ impl Handle {
         Some(Self {
             note: member.id,
             action,
+            stretch: modifiers.alt && !matches!(action, Action::Velocity),
         })
+    }
+
+    pub(super) fn stretches(self) -> bool {
+        self.stretch
     }
 
     pub(super) fn preview(
@@ -96,18 +107,19 @@ impl Handle {
         };
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         let movement = f64::from(pointer.x - anchor.x) / grid.zoom;
+        if self.stretch
+            && let Some(note) = clips.note(self.note).map(|member| member.note)
+        {
+            let offset = time - if left { note.start } else { note.end };
+            let grabbed = (self.note, offset, left);
+            if let Some(edits) = editor.stretch_notes(ui, clips, grid, grabbed, movement) {
+                return edits;
+            }
+        }
         let free = ui.input(|input| input.modifiers.alt);
         let delta = clip_set::snap_delta(editor, clips, time, movement, free);
         let selected = editor.selected_roll_notes(clips, Some(self.note));
-        let step = editor
-            .edit_grid(clips.active.target)
-            .step(clips.origin + time);
-        let min_length = if editor.grid_settings.snap && !free {
-            step
-        } else {
-            step.min(0.125)
-        }
-        .max(MIN_LENGTH);
+        let min_length = editor.min_note_length(clips, time, free);
         let painter = ui.painter().with_clip_rect(grid.canvas);
         clips.resize_notes(&selected, left, delta, min_length, |member, start, next| {
             clip_set::paint_pitch(
@@ -217,6 +229,18 @@ impl ClipSet<'_> {
     }
 }
 impl Editor {
+    pub(super) fn min_note_length(&self, clips: &ClipSet<'_>, time: f64, free: bool) -> f64 {
+        let step = self
+            .edit_grid(clips.active.target)
+            .step(clips.origin + time);
+        if self.grid_settings.snap && !free {
+            step
+        } else {
+            step.min(0.125)
+        }
+        .max(MIN_LENGTH)
+    }
+
     pub(super) fn capture_note_press(
         &mut self,
         response: &egui::Response,

@@ -25,6 +25,27 @@ use super::authoring::{SlotAddress, Target};
 
 mod slot_length;
 
+const SESSION_KEY_FOCUS: &str = "session-key-focus";
+
+impl super::StudioState {
+    pub(crate) fn session_keys_available(
+        &self,
+        ctx: &egui::Context,
+        session: &ProjectSession,
+    ) -> bool {
+        let Some(selected) = self.selection.filter(|s| s.stamp == session.stamp()) else {
+            return false;
+        };
+        // Pointer selection can leave keyboard focus empty. When a widget does
+        // own it, never launch a different cell or steal another panel's keys.
+        ctx.memory(|m| m.focused()).is_none_or(|id| {
+            ctx.data(|data| {
+                data.get_temp::<(egui::Id, Stamp, Target)>(egui::Id::new(SESSION_KEY_FOCUS))
+            }) == Some((id, selected.stamp, selected.target))
+        })
+    }
+}
+
 const EDIT_WIDTH: f32 = 27.0;
 const EDIT_GAP: f32 = 4.0;
 const CUE_WIDTH: f32 = 22.0;
@@ -110,6 +131,15 @@ enum PressSource {
 }
 
 impl HeldSlot {
+    pub(super) fn from_key(stamp: Stamp, track: TrackId, scene: usize, key: Key) -> Self {
+        Self {
+            stamp,
+            track,
+            scene,
+            source: PressSource::Key(key),
+        }
+    }
+
     pub(super) fn ended(self, context: &egui::Context) -> bool {
         context.input(|input| {
             !input.focused
@@ -1808,6 +1838,10 @@ impl GridControls<'_> {
                 .any(|button| button.id == focus.id);
             super::cell_edit::note_focus(ui, focus.id);
             ui.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new(SESSION_KEY_FOCUS),
+                    (focus.id, self.stamp, target),
+                );
                 data.insert_temp(self.navigation.id, (focus.id, target, editor_focused))
             });
             ui.memory_mut(|memory| {

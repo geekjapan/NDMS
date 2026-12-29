@@ -32,6 +32,7 @@ mod mcp;
 mod picture;
 mod presets;
 mod project_save;
+mod remote;
 
 use project_save::{Capture, Snapshot};
 

@@ -104,18 +104,27 @@ pub enum ControlBinding {
         device: DeviceId,
         index: usize,
     },
+    CustomParameter {
+        device: DeviceId,
+        parameter: u32,
+    },
+    /// A parameter of the plug-in whose approved editor is loaded on the computer. That
+    /// editor holds the value until the project saves it, so no session command sets it.
+    HostedParameter {
+        device: DeviceId,
+        parameter: u32,
+    },
 }
 
 impl ControlBinding {
-    pub(crate) fn device(&self) -> DeviceId {
-        match *self {
-            Self::DeviceParameter { device, .. } | Self::RackMacro { device, .. } => device,
-        }
+    pub(crate) fn is_hosted(&self) -> bool {
+        matches!(self, Self::HostedParameter { .. })
     }
 
-    pub fn command(&self, normalized: f64) -> Command {
+    /// The edit this movement makes in the project, unless a plug-in editor holds the value.
+    pub fn command(&self, normalized: f64) -> Option<Command> {
         let value = normalized.clamp(0.0, 1.0);
-        match *self {
+        Some(match *self {
             Self::DeviceParameter {
                 device,
                 parameter,
@@ -134,13 +143,20 @@ impl ControlBinding {
                     name: None,
                 },
             },
-        }
+            Self::CustomParameter { device, parameter } => Command::SetCustomDeviceParameter {
+                device,
+                parameter_id: parameter,
+                normalized: value as f32,
+            },
+            Self::HostedParameter { .. } => return None,
+        })
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct ControlKnob {
     pub name: String,
+    /// Not a number until a plug-in reports its value. The phone leaves that slot empty.
     pub normalized: f64,
     pub text: String,
     pub automated: bool,
@@ -153,20 +169,20 @@ pub struct ControlPage {
     pub knobs: Vec<ControlKnob>,
 }
 
-#[derive(Clone, Debug)]
-pub struct ControlDevice {
-    pub name: String,
-    pub pages: Vec<ControlPage>,
+impl ControlPage {
+    /// The knob in this slot, once its value is known.
+    pub(crate) fn knob(&self, index: usize) -> Option<&ControlKnob> {
+        self.knobs
+            .get(index)
+            .filter(|knob| knob.normalized.is_finite())
+    }
 }
 
-impl ControlDevice {
-    pub(crate) fn id(&self) -> Option<DeviceId> {
-        self.pages
-            .iter()
-            .flat_map(|page| &page.knobs)
-            .next()
-            .map(|knob| knob.binding.device())
-    }
+#[derive(Clone, Debug)]
+pub struct ControlDevice {
+    pub device: DeviceId,
+    pub name: String,
+    pub pages: Vec<ControlPage>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +211,8 @@ pub enum DisplayReadback {
     ForgeElapsed(std::time::Duration),
     GainReduction(u8),
     ReverbTail([Option<u8>; 64]),
+    /// An instrument's output in whole dB, in equal steps of pitch from 20 Hz to 20 kHz.
+    Spectrum([i8; 64]),
     MidiNotes {
         input: Option<u8>,
         output: Option<u8>,
@@ -308,7 +326,7 @@ impl Cursor {
         let current = self.valid(controls);
         let page = current.page(controls);
         let knobs: Vec<_> = page.map_or_else(Vec::new, |page| (0..8).map(|i| {
-            let Some(knob) = page.knobs.get(i) else { return json!({"map":null}) };
+            let Some(knob) = page.knob(i) else { return json!({"map":null}) };
             json!({"n":knob.name,"v":rounded(knob.normalized),"txt":knob.text,"a":knob.automated,"map":null})
         }).collect());
         let devices: Vec<_> = if paged {
@@ -354,13 +372,7 @@ impl Cursor {
         track: TrackId,
     ) -> Option<(DeviceId, DisplayDevice)> {
         let controls = tracks.on_track(Some(track))?;
-        let device = self
-            .valid(controls)
-            .page(controls)?
-            .knobs
-            .first()?
-            .binding
-            .device();
+        let device = controls.devices.get(self.valid(controls).device)?.device;
         Some((device, tracks.displays.get(&device)?.kind))
     }
 
@@ -377,10 +389,8 @@ impl Cursor {
         let page = controls.and_then(|controls| {
             let device = controls.devices.get(current.device)?;
             let page = device.pages.get(current.page)?;
-            let id = page.knobs.first().map(|knob| knob.binding.device());
-            let kind = id.and_then(|id| tracks.displays.get(&id));
-            let readback = id.and_then(|id| tracks.readbacks.get(&id));
-            let picture = kind.and_then(|profile| {
+            let readback = tracks.readbacks.get(&device.device);
+            let picture = tracks.displays.get(&device.device).and_then(|profile| {
                 display::Picture::for_device(
                     profile.kind,
                     device,
@@ -514,7 +524,7 @@ impl Gesture {
                 .bindings
                 .into_iter()
                 .zip(values)
-                .filter_map(|(binding, value)| Some(binding?.command(value)))
+                .filter_map(|(binding, value)| binding?.command(value))
                 .collect();
             let _ = session.apply(self.stamp, &changes);
         }
@@ -584,6 +594,7 @@ mod tests {
         let mut controls = TrackControls {
             track,
             devices: vec![ControlDevice {
+                device,
                 name: "EQ-8".into(),
                 pages: vec![
                     page("Freq", 2, 20.0, 20_000.0),
@@ -665,6 +676,7 @@ mod tests {
             tracks: vec![TrackControls {
                 track,
                 devices: vec![ControlDevice {
+                    device,
                     name: "Renamed".into(),
                     pages: vec![
                         ControlPage {
@@ -759,7 +771,8 @@ mod tests {
             name: name.into(),
             knobs,
         };
-        let device = |pages| ControlDevice {
+        let device = |id, pages| ControlDevice {
+            device: id,
             name: "Same user display name".into(),
             pages,
         };
@@ -769,30 +782,39 @@ mod tests {
                 track,
                 xy: None,
                 devices: vec![
-                    device(vec![
-                        page(
-                            "Main",
-                            vec![knob(filter, 0, "Freq", 0.35), knob(filter, 1, "Res", 0.45)],
-                        ),
-                        page(
-                            "More",
-                            vec![
-                                knob(filter, 2, "LFO Rate", 0.35),
-                                knob(filter, 3, "LFO Amt", 0.45),
-                            ],
-                        ),
-                    ]),
-                    device(vec![page(
-                        "Main",
+                    device(
+                        filter,
                         vec![
-                            knob(reverb, 0, "Decay", 0.35),
-                            knob(reverb, 1, "HF Damp", 0.45),
+                            page(
+                                "Main",
+                                vec![knob(filter, 0, "Freq", 0.35), knob(filter, 1, "Res", 0.45)],
+                            ),
+                            page(
+                                "More",
+                                vec![
+                                    knob(filter, 2, "LFO Rate", 0.35),
+                                    knob(filter, 3, "LFO Amt", 0.45),
+                                ],
+                            ),
                         ],
-                    )]),
-                    device(vec![page(
-                        "Main",
-                        vec![knob(other, 0, "Freq", 0.35), knob(other, 1, "Res", 0.45)],
-                    )]),
+                    ),
+                    device(
+                        reverb,
+                        vec![page(
+                            "Main",
+                            vec![
+                                knob(reverb, 0, "Decay", 0.35),
+                                knob(reverb, 1, "HF Damp", 0.45),
+                            ],
+                        )],
+                    ),
+                    device(
+                        other,
+                        vec![page(
+                            "Main",
+                            vec![knob(other, 0, "Freq", 0.35), knob(other, 1, "Res", 0.45)],
+                        )],
+                    ),
                 ],
             }],
             readbacks: BTreeMap::new(),

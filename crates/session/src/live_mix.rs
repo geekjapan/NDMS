@@ -4,10 +4,14 @@
 
 use std::{borrow::Cow, sync::Arc};
 
+use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
+use crate::curves::overrides::ManualTarget;
+use crate::identity::items;
 use crate::{
-    Command, EditPreview, History, ProjectSession, SessionError, Snapshot, Stamp, TrackId, routing,
+    AutomationTarget, Command, EditPreview, History, ProjectSession, SessionError, Snapshot, Stamp,
+    TrackId, routing,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +46,18 @@ impl ListenerTarget {
 }
 
 impl LiveMix {
-    pub(super) fn single(commands: &[Command]) -> Option<Self> {
-        match *commands {
-            [Command::SetMute { track, .. }] => Some(Self::Mute(track)),
-            [Command::SetSend { track, bus, .. }] => Some(Self::Send(track, bus)),
-            _ => None,
+    /// Every control in a gesture that leaves the history alone, or None for an ordinary edit.
+    pub(super) fn manual(commands: &[Command]) -> Option<Vec<Self>> {
+        if let [Command::SetSend { track, bus, .. }] = *commands {
+            return Some(vec![Self::Send(track, bus)]);
         }
+        let mutes = commands.iter().map(|command| match *command {
+            Command::SetMute { track, .. } | Command::SetSolo { track, .. } => {
+                Some(Self::Mute(track))
+            }
+            _ => None,
+        });
+        mutes.collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())
     }
 
     fn listener(command: &Command) -> Option<Self> {
@@ -56,10 +66,13 @@ impl LiveMix {
             Command::SetPan { track, .. } => Some(Self::Pan(track)),
             Command::RenameTrack { track, .. } => Some(Self::Name(track)),
             Command::SetTrackColor { track, .. } => Some(Self::Color(track)),
-            Command::SetSolo { track, .. } => Some(Self::Mute(track)),
             Command::SetTempo { .. } => Some(Self::Tempo),
             Command::SetLoop { .. } => Some(Self::Loop),
-            _ => Self::single(std::slice::from_ref(command)),
+            Command::SetMute { track, .. } | Command::SetSolo { track, .. } => {
+                Some(Self::Mute(track))
+            }
+            Command::SetSend { track, bus, .. } => Some(Self::Send(track, bus)),
+            _ => None,
         }
     }
 
@@ -138,6 +151,50 @@ impl LiveMix {
     }
 }
 
+/// Everything a mixer strip does not own, for comparing two states of a project.
+fn without_mixer(document: &ProjectDocument) -> Value {
+    fn remove(row: &mut Value, keys: &[&str]) {
+        if let Some(row) = row.as_object_mut() {
+            row.retain(|key, _| !keys.contains(&key.as_str()));
+        }
+    }
+    let mut manifest = document.manifest().clone();
+    for track in manifest["tracks"].as_array_mut().into_iter().flatten() {
+        remove(
+            track,
+            &[
+                "volume",
+                "pan",
+                "sends",
+                "name",
+                "colorIndex",
+                "mute",
+                "solo",
+                "muteBeforeSolo",
+            ],
+        );
+    }
+    if let Some(transport) = manifest.get_mut("transport") {
+        remove(transport, &["masterVolume"]);
+    }
+    if let Some(master) = manifest.get_mut("master") {
+        remove(master, &["pan"]);
+        // Moving the master pan creates this object.
+        if master.as_object().is_some_and(|master| master.is_empty()) {
+            remove(&mut manifest, &["master"]);
+        }
+    }
+    manifest
+}
+
+/// An undo or redo that only moves the mixer.
+pub struct MixerStep {
+    /// The volumes and pans it changes, except those an automation lane is playing.
+    pub faders: Vec<(AutomationTarget, f64)>,
+    /// Whether it also changes sends, mute or solo.
+    pub reroutes: bool,
+}
+
 /// A checked Keep batch and the exact controls it may carry across the history.
 pub struct ListenerEdit {
     preview: EditPreview,
@@ -191,14 +248,83 @@ impl ProjectSession {
         Ok(stamp)
     }
 
+    /// The next undo or redo, if it changes mixer values and nothing else.
+    pub fn next_mixer_step(&self, redo: bool) -> Result<Option<MixerStep>, SessionError> {
+        let entry = if redo {
+            self.redo.last().filter(|_| self.can_redo())
+        } else {
+            self.undo.back()
+        };
+        let Some(entry) = entry else { return Ok(None) };
+        let next = self.restore_piano_folds(&entry.restore(&self.current)?)?;
+        // Equal rows do not prove equal tracks. Two empty tracks may have traded places.
+        let tracks = |snapshot: &Snapshot| -> Vec<_> {
+            snapshot.ids.0.iter().map(|track| track.id).collect()
+        };
+        if tracks(&next) != tracks(&self.current)
+            || without_mixer(&next.document) != without_mixer(&self.current.document)
+        {
+            return Ok(None);
+        }
+        let mut step = MixerStep {
+            faders: Vec::new(),
+            reroutes: false,
+        };
+        let (old, new) = (self.document().manifest(), next.document.manifest());
+        let mut fader = |target, old: &Value, new: &Value, default: f64| {
+            let value = |row: &Value| row.as_f64().unwrap_or(default);
+            if value(old) != value(new) {
+                step.faders.push((target, value(new)));
+            }
+        };
+        let plays = |target: ManualTarget| {
+            !self.manual_automation.contains(&target) && target.locate(&self.current).is_some()
+        };
+        let [old_rows, new_rows] = [old, new].map(|manifest| items(&manifest["tracks"]));
+        for ((ids, old), new) in next.ids.0.iter().zip(old_rows).zip(new_rows) {
+            let track = ids.id;
+            if !plays(ManualTarget::Volume(track)) {
+                let target = AutomationTarget::Volume { track };
+                fader(target, &old["volume"], &new["volume"], 1.0);
+            }
+            if !plays(ManualTarget::Pan(track)) {
+                fader(
+                    AutomationTarget::Pan { track },
+                    &old["pan"],
+                    &new["pan"],
+                    0.0,
+                );
+            }
+        }
+        if items(&old["masterVolumeAutomation"]).is_empty() {
+            let volume = |manifest: &Value| manifest["transport"]["masterVolume"].clone();
+            fader(
+                AutomationTarget::MasterVolume,
+                &volume(old),
+                &volume(new),
+                1.0,
+            );
+        }
+        if !plays(ManualTarget::MasterPan) {
+            let pan = |manifest: &Value| manifest["master"]["pan"].clone();
+            fader(AutomationTarget::MasterPan, &pan(old), &pan(new), 0.0);
+        }
+        step.reroutes = old_rows.iter().zip(new_rows).any(|(old, new)| {
+            ["sends", "mute", "solo", "muteBeforeSolo"]
+                .iter()
+                .any(|&key| old[key] != new[key])
+        });
+        Ok(Some(step))
+    }
+
     pub(super) fn apply_live_mix(
         &mut self,
         expected: Stamp,
         commands: &[Command],
-        control: LiveMix,
+        controls: &[LiveMix],
     ) -> Result<Stamp, SessionError> {
         let preview = self.preview(expected, commands)?;
-        self.commit_live_mix(preview, &[control])
+        self.commit_live_mix(preview, controls)
     }
 }
 
