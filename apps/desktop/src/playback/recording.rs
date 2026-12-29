@@ -550,7 +550,6 @@ impl Playback {
 
     pub(crate) fn hold_slot_recording_transport(&mut self) {
         self.transport_changed();
-        self.slot_recording_started_transport = true;
     }
 
     pub(crate) fn slot_count_pending(&mut self) -> bool {
@@ -590,7 +589,6 @@ impl Playback {
             .map_err(|error| error.to_string())?;
         self.external_midi.playing(true);
         self.transport_changed();
-        self.slot_recording_started_transport = true;
         self.playing = true;
         self.error = None;
         Ok(())

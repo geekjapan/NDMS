@@ -35,6 +35,8 @@ mod routing_edit;
 #[cfg(all(test, target_os = "linux"))]
 mod sample_rate_tests;
 mod scene_capture;
+#[cfg(test)]
+mod song_end_tests;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
 mod typing;
@@ -929,7 +931,6 @@ pub struct Playback {
     pub(crate) transport_command_epoch: u64,
     #[cfg(all(test, target_os = "linux"))]
     test_silent_route: bool,
-    slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
     pub preparing: bool,
@@ -2209,6 +2210,12 @@ impl Playback {
         Ok(())
     }
 
+    /// Let a test press Play without opening a sound card.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn use_silent_test_route(&mut self) {
+        self.test_silent_route = true;
+    }
+
     #[cfg(all(
         test,
         any(
@@ -2379,13 +2386,10 @@ impl Playback {
         ctx: &Context,
         session: &ProjectSession,
         tempo: &TempoMap,
-        end_beat: f64,
+        _end_beat: f64,
     ) -> Result<(), String> {
         if self.preparing {
             return Err("The updated playback graph is still loading.".into());
-        }
-        if end_beat > 0.0 && self.beat >= end_beat {
-            self.beat = 0.0;
         }
         let needs_reconnect = self
             .output
@@ -3432,7 +3436,7 @@ impl Playback {
         ctx: &Context,
         session: &mut ProjectSession,
         tempo: &TempoMap,
-        end_beat: f64,
+        _end_beat: f64,
         recording: RecordingActivity,
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
@@ -3469,7 +3473,6 @@ impl Playback {
             ))]
             self.poll_hosted_loads(ctx, session, hold_hosted_attach);
         }
-        self.slot_recording_started_transport &= recording.transport;
 
         let Some(output) = &mut self.output else {
             return;
@@ -3648,22 +3651,6 @@ impl Playback {
                 tempo.frame_to_beat(position, sample_rate)
             };
             self.peak = peak;
-            let end_frame = self
-                .render_extent
-                .filter(|(stamp, _)| *stamp == snapshot.stamp)
-                .map_or_else(
-                    || tempo.beat_to_frame(end_beat, sample_rate),
-                    |(_, duration)| duration,
-                );
-            if !self.arrangement_bus_recording
-                && !self.slot_recording_started_transport
-                && !session_active
-                && end_frame > 0
-                && position >= end_frame
-            {
-                self.stop();
-                self.seek(tempo.frame_to_beat(end_frame, sample_rate));
-            }
         }
         let refresh_ms = if self.playing || self.mixer_visible || !self.studio_requests.is_empty() {
             32
@@ -5007,7 +4994,7 @@ fn channel(ui: &mut Ui, label: &str, value: &mut u16, channels: u16) {
     all(windows, target_pointer_width = "64")
 ))]
 #[test]
-fn lookahead_follows_saved_edits_and_stops_at_the_same_tempo_mapped_frame()
+fn lookahead_follows_saved_edits_and_plays_on_past_the_same_tempo_mapped_frame()
 -> Result<(), Box<dyn std::error::Error>> {
     use ndms_session::{ClipKind, Command};
 
@@ -5065,21 +5052,22 @@ fn lookahead_follows_saved_edits_and_stops_at_the_same_tempo_mapped_frame()
         loop {
             playback.tick(&ctx, &mut session, &tempo, 99.0, Default::default(), |_| {});
             assert_eq!(playback.error, None);
-            if playback
-                .snapshot
-                .is_some_and(|s| !s.playing && s.position == end)
-            {
+            // Nota's playhead has no end to stop at (Transport.cpp 64-67).
+            if let Some(snapshot) = playback.snapshot.filter(|s| s.position > end) {
+                assert!(snapshot.playing && playback.playing);
+                assert_eq!(
+                    playback.beat,
+                    tempo.frame_to_beat(snapshot.position, 48_000)
+                );
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "silent output failed to stop at frame {end}"
+                "silent output failed to pass frame {end}"
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(!playback.playing);
         assert_eq!(playback.render_extent, Some((stamp(&session), end)));
-        assert_eq!(playback.beat, tempo.frame_to_beat(end, 48_000));
         assert_eq!(playback.hybrid_observer.is_some(), auto);
         if let Some((_, observer)) = playback.hybrid_observer {
             assert!(observer.stats(false).cache_hits > 0);

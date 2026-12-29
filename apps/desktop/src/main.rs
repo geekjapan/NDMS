@@ -230,14 +230,6 @@ impl Workspace {
         matches!(self.assets.validation, Some(Ok(frames)) if frames > 0)
     }
 
-    fn can_play(&self) -> bool {
-        self.playable()
-            || matches!(self.assets.validation, Some(Ok(_)))
-                && song::array(&self.session.document().manifest()["tracks"])
-                    .iter()
-                    .any(|track| !song::array(&track["sessionSlots"]).is_empty())
-    }
-
     fn end_beat(&self) -> f64 {
         let Some(Ok(frames)) = self.assets.validation else {
             return self.song.end_beat;
@@ -2276,21 +2268,16 @@ impl Desktop {
             && self.after_export.is_none()
     }
 
+    /// Play needs nothing to play: Nota starts an empty song too (TransportViewModel.cs 299-303).
     fn play_ready(&self) -> bool {
-        if self.freeze.is_some() {
-            return false;
-        }
-        self.workspace.as_ref().is_some_and(|workspace| {
-            workspace.can_play()
-                || (workspace.end_beat() > 0.0
-                    || song::array(&workspace.session.document().manifest()["tracks"])
-                        .iter()
-                        .any(|track| !song::array(&track["sessionSlots"]).is_empty()))
-                    && self
+        self.freeze.is_none()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                !matches!(workspace.assets.validation, Some(Err(_)))
+                    || self
                         .playback
                         .hosted_plan(&workspace.session)
                         .is_ok_and(|plan| plan.is_active())
-        })
+            })
     }
 
     fn begin_export(
@@ -6876,9 +6863,20 @@ mod tests {
         let stop = call(&mut app, "stop", serde_json::json!({}));
         assert_eq!(stop["result"]["isError"], false);
         assert_eq!(app.playback.beat, 0.0);
-        let play = call(&mut app, "play", serde_json::json!({}));
-        assert_eq!(play["result"]["isError"], true);
-        assert!(!app.playback.playing);
+        // Nota plays an empty project too (TransportViewModel.cs 299-303).
+        #[cfg(target_os = "linux")]
+        {
+            app.playback.use_silent_test_route();
+            let play = call(&mut app, "play", serde_json::json!({}));
+            assert_eq!(play["result"]["isError"], false);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !app.playback.playing && Instant::now() < deadline {
+                app.tick_mcp(&ctx);
+                app.tick(&ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.playback.playing, "{:?}", app.playback.error);
+        }
         assert!(!app.dirty());
         Ok(())
     }

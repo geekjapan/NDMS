@@ -324,8 +324,7 @@ impl crate::Desktop {
                 let allow_preparation = !group
                     && !self.playback.has_graph()
                     && self.export.is_none()
-                    && self.freeze.is_none()
-                    && (self.play_ready() || workspace.assets.validation.is_none());
+                    && self.play_ready();
                 if let Err(error) = self.playback.mapped_session_action(
                     ctx,
                     session,
