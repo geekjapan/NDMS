@@ -7,6 +7,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Glyph {
     Arrow,
+    Back,
     Bypass,
     ChainLink,
     Close,
@@ -16,9 +17,11 @@ pub(crate) enum Glyph {
     Cycle,
     Duplicate,
     Edit,
+    Folder,
     Follow,
     Grid,
     Minus,
+    Patch,
     Paste,
     Play,
     Plus,
@@ -30,6 +33,7 @@ pub(crate) enum Glyph {
     Stop,
     Tick,
     Trash,
+    Ungroup,
 }
 
 /// Points and sizes are fractions of the icon's side, measured from its centre.
@@ -106,6 +110,10 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, glyph: Glyph, ink: Color32) {
             pen.line(&[(-0.4, 0.), (0.38, 0.)]);
             pen.line(&[(0.12, -0.26), (0.38, 0.), (0.12, 0.26)]);
         }
+        Glyph::Back => {
+            pen.line(&[(0.4, 0.), (-0.38, 0.)]);
+            pen.line(&[(-0.12, -0.26), (-0.38, 0.), (-0.12, 0.26)]);
+        }
         Glyph::Bypass => {
             pen.ring((0., 0.), 0.36);
             pen.line(&[(-0.252, 0.252), (0.252, -0.252)]);
@@ -155,6 +163,15 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, glyph: Glyph, ink: Color32) {
             (-0.06, 0.2),
             (-0.34, 0.34),
         ]),
+        Glyph::Folder => pen.line(&[
+            (-0.42, -0.32),
+            (-0.12, -0.32),
+            (0., -0.18),
+            (0.42, -0.18),
+            (0.42, 0.34),
+            (-0.42, 0.34),
+            (-0.42, -0.32),
+        ]),
         Glyph::Follow => {
             pen.line(&[(-0.21, -0.19), (-0.21, 0.33)]);
             pen.line(&[(0., 0.06), (0.33, 0.06)]);
@@ -169,6 +186,11 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, glyph: Glyph, ink: Color32) {
             }
         }
         Glyph::Minus => pen.line(&[(-0.36, 0.), (0.36, 0.)]),
+        Glyph::Patch => {
+            pen.ring((-0.26, -0.22), 0.16);
+            pen.ring((0.26, 0.22), 0.16);
+            pen.line(&[(-0.14, -0.11), (0.14, 0.11)]);
+        }
         Glyph::Paste => {
             pen.frame((-0.34, -0.3, 0.68, 0.74));
             pen.block((-0.2, -0.46, 0.4, 0.28));
@@ -208,6 +230,10 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, glyph: Glyph, ink: Color32) {
             pen.line(&[(-0.4, -0.24), (0.4, -0.24)]);
             pen.line(&[(-0.12, -0.26), (-0.12, -0.4), (0.12, -0.4), (0.12, -0.26)]);
             pen.line(&[(-0.28, -0.2), (-0.22, 0.4), (0.22, 0.4), (0.28, -0.2)]);
+        }
+        Glyph::Ungroup => {
+            pen.frame((-0.42, -0.42, 0.36, 0.36));
+            pen.frame((0.06, 0.06, 0.36, 0.36));
         }
     }
 }

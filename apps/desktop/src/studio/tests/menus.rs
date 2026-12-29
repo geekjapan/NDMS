@@ -492,3 +492,29 @@ fn f1933_an_empty_slot_sets_its_take_length_and_where_its_take_goes_next() {
             .all(|shape| !matches!(shape, Shape::Text(text) if text.galley.text() == "2 bars"))
     );
 }
+
+#[test]
+fn f1933_the_session_master_menu_names_it_and_adds_a_track() {
+    let mut grid = Grid::new();
+    let before = grid.session().document().manifest().clone();
+    let menu = grid.menu_of("Master");
+    let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+    let header = Some("Master · Master");
+    assert!(tree.nodes.iter().any(|(_, node)| node.value() == header));
+    assert_rows(&menu, &["Master", "Add track"]);
+    grid.click("Add track");
+    grid.output(vec![], Modifiers::NONE);
+    grid.output(vec![], Modifiers::NONE);
+    grid.click("Audio");
+    grid.output(vec![], Modifiers::NONE);
+    let tracks = |grid: &Grid| {
+        array(&grid.session().document().manifest()["tracks"])
+            .iter()
+            .map(|track| track["type"].as_u64())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tracks(&grid).len(), array(&before["tracks"]).len() + 1);
+    assert_eq!(tracks(&grid).last(), Some(&Some(0)));
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &before);
+}

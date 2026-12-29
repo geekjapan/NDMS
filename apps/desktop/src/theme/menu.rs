@@ -33,7 +33,13 @@ pub(crate) fn header(ui: &mut Ui, name: &str, chip: Option<Color32>, badge: &str
         ui.painter().rect_filled(rect, 2.0, chip);
     }
     row.response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} · {badge}"))
+        let label = [name, badge].map(str::trim);
+        let label = label.into_iter().filter(|part| !part.is_empty());
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            label.collect::<Vec<_>>().join(" · "),
+        )
     });
     row.response.on_hover_text(name);
     ui.separator();
@@ -197,6 +203,11 @@ fn slot() -> Atom<'static> {
     Atom::custom(egui::Id::new("menu-icon"), Vec2::splat(ICON))
 }
 
+/// A command at the end of a menu that removes something.
+pub(crate) fn danger(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, "")
+}
+
 fn row(
     ui: &mut Ui,
     icon: Glyph,
@@ -205,6 +216,22 @@ fn row(
     enabled: bool,
     key: &str,
 ) -> bool {
+    let clicked = command(ui, icon, label, ink, enabled, key).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+/// The row of a command, for a menu that decides itself when to close.
+pub(crate) fn command(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    ink: Option<Color32>,
+    enabled: bool,
+    key: &str,
+) -> egui::Response {
     let mut text = RichText::new(label);
     if let Some(ink) = ink {
         text = text.color(ink);
@@ -226,8 +253,5 @@ fn row(
         ui.ctx()
             .accesskit_node_builder(row.id, |node| node.set_keyboard_shortcut(key));
     }
-    if row.clicked() {
-        ui.close();
-    }
-    row.clicked()
+    row
 }

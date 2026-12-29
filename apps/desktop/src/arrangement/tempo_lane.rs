@@ -266,7 +266,11 @@ impl Arrangement {
                     let selected = ui
                         .horizontal(|ui| {
                             let master = ui.selectable_label(self.master_selected, "Master");
-                            master.context_menu(|ui| self.track_height_presets(ui, None, language));
+                            master.context_menu(|ui| {
+                                let name = language.text("Master");
+                                crate::theme::menu::header(ui, name, None, name);
+                                self.track_height_presets(ui, None, language);
+                            });
                             let selected = master.clicked();
                             let (_, toggle) = ui.allocate_space(vec2(21., 20.));
                             self.lane_switch(ui, None, toggle, session, "Master");

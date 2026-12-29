@@ -376,27 +376,48 @@ impl Arrangement {
         targets: &[TrackId],
         result: &mut ArrangementInput,
     ) {
-        for (edit, label, key, enabled) in [
-            (TrackEdit::Copy, "Copy tracks", egui::Key::C, regular),
-            (TrackEdit::Cut, "Cut tracks", egui::Key::X, regular),
+        use crate::theme::menu::Glyph;
+        for (edit, icon, label, key, enabled) in [
+            (
+                TrackEdit::Copy,
+                Glyph::Copy,
+                "Copy tracks",
+                egui::Key::C,
+                regular,
+            ),
+            (
+                TrackEdit::Cut,
+                Glyph::Cut,
+                "Cut tracks",
+                egui::Key::X,
+                regular,
+            ),
             (
                 TrackEdit::Paste,
+                Glyph::Paste,
                 "Paste tracks",
                 egui::Key::V,
                 self.track_clipboard().is_some(),
             ),
             (
                 TrackEdit::Duplicate,
+                Glyph::Duplicate,
                 "Duplicate tracks",
                 egui::Key::D,
                 regular,
             ),
-            (TrackEdit::Delete, "Delete tracks", egui::Key::Delete, true),
+            (
+                TrackEdit::Delete,
+                Glyph::Trash,
+                "Delete tracks",
+                egui::Key::Delete,
+                true,
+            ),
         ] {
-            let mut label = egui::RichText::new(language.text(label));
+            let mut ink = None;
             if matches!(edit, TrackEdit::Delete) {
                 ui.separator();
-                label = label.color(themed(DANGER));
+                ink = Some(themed(DANGER));
             }
             let modifiers = if matches!(edit, TrackEdit::Delete) {
                 egui::Modifiers::NONE
@@ -406,7 +427,9 @@ impl Arrangement {
             let shortcut = ui
                 .ctx()
                 .format_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
-            if TrackMenu::command(ui, label, &shortcut, enabled).clicked() {
+            if TrackMenu::command(ui, (icon, ink), language.text(label), &shortcut, enabled)
+                .clicked()
+            {
                 let ids = if regular || !matches!(edit, TrackEdit::Paste) {
                     targets.to_vec()
                 } else {

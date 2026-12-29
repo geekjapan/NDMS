@@ -2569,6 +2569,7 @@ impl Arrangement {
             if regular {
                 if TrackMenu::command(
                     ui,
+                    (menu::Glyph::Folder, None),
                     language.text("Group tracks"),
                     &self.track_menu_shortcuts[1],
                     true,
@@ -2591,6 +2592,7 @@ impl Arrangement {
                     && let Some(label) = ungroup
                     && TrackMenu::command(
                         ui,
+                        (menu::Glyph::Ungroup, None),
                         language.text(label),
                         &self.track_menu_shortcuts[2],
                         true,

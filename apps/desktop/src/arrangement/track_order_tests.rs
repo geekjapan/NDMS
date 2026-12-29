@@ -1055,3 +1055,23 @@ fn f1933_header_colors_store_shades_for_a_selection_and_undo_together() {
 
 #[path = "freeze_tests.rs"]
 mod freeze_tests;
+
+#[test]
+fn f1933_the_arrangement_master_menu_opens_with_its_name() {
+    let mut ui = project(json!([{"type":0,"name":"Vocals"}]));
+    let initial = ui.frame(vec![]);
+    let master = row(&initial, "Master").center();
+    right_click(&mut ui, master);
+    let menu = ui.frame(vec![]);
+    let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+    let header = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.value() == Some("Master · Master"))
+        .map(|(_, node)| bounds(node))
+        .expect("the menu's header");
+    assert!(paints(&menu, |shape, _| matches!(
+        shape, Shape::Text(text)
+            if text.galley.text() == "Track height" && text.pos.y > header.bottom()
+    )));
+}

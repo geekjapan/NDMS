@@ -1094,10 +1094,9 @@ impl SessionGrid {
         let mut cancel = queued && response.clicked() && ui.input(|input| input.modifiers.alt);
         if queued {
             response.context_menu(|ui| {
-                if ui.button("Cancel launch").clicked() {
-                    cancel = true;
-                    ui.close();
-                }
+                menu::dense(ui);
+                let label = self.track_menu.language.text("Cancel launch");
+                cancel |= menu::item(ui, Glyph::Close, label, true, "");
             });
         }
         let action = if cancel {
@@ -1643,7 +1642,7 @@ impl GridControls<'_> {
             let across = (Glyph::Arrow, "Copy to Arrangement", EditCopyAcross);
             self.cell_item(ui, target, across);
             ui.separator();
-            self.add_track_menu(ui, track);
+            self.add_track_menu(ui, Some(track));
             ui.separator();
             for item in [
                 (Glyph::Copy, "Copy", EditCopy),
@@ -1716,15 +1715,15 @@ impl GridControls<'_> {
             ui.separator();
             self.cell_item(ui, target, (Glyph::Paste, "Paste", Shortcut::EditPaste));
             ui.separator();
-            self.add_track_menu(ui, track);
+            self.add_track_menu(ui, Some(track));
         });
     }
 
-    fn add_track_menu(&mut self, ui: &mut Ui, after: TrackId) {
+    fn add_track_menu(&mut self, ui: &mut Ui, after: Option<TrackId>) {
         let track_menu = self.track_menu;
         let label = track_menu.language.text("Add track");
         menu::submenu(ui, Glyph::Plus, label, |ui| {
-            track_menu.items(ui, Some(after), &mut self.input.add_track);
+            track_menu.items(ui, after, &mut self.input.add_track);
         });
     }
 
@@ -1902,6 +1901,11 @@ impl GridControls<'_> {
         if header.double_clicked() {
             self.input.open_mixer = true;
         }
+        header.context_menu(|ui| {
+            let master = self.track_menu.language.text("Master");
+            menu::header(ui, master, None, master);
+            self.add_track_menu(ui, None);
+        });
     }
 
     fn mixer_button(&mut self, ui: &mut Ui, track: Option<&TrackColumn>) {
@@ -2546,8 +2550,8 @@ fn show_track(
         } else {
             "Delete tracks"
         };
-        let label = RichText::new(language.text(label)).color(theme::color(theme::DANGER));
-        if TrackMenu::command(ui, label, "", true).clicked() {
+        let danger = (Glyph::Trash, Some(theme::color(theme::DANGER)));
+        if TrackMenu::command(ui, danger, language.text(label), "", true).clicked() {
             input.delete_track = Some(track.id);
             ui.close();
         }
