@@ -26,6 +26,7 @@ pub(super) struct ChainSelection {
     members: Vec<DeviceId>,
     anchor: Option<DeviceId>,
     pending: Option<PendingSelection>,
+    group_shortcut: Option<(u64, egui::Id, bool)>,
     seen: Option<Stamp>,
     history: Vec<(Weak<ProjectDocument>, Vec<DeviceId>)>,
 }
@@ -318,6 +319,68 @@ impl DeviceEditor {
         }
     }
 
+    // The shell consumes track grouping before drawing the device cards. Route
+    // the configured shortcut back to the same focused header for this frame.
+    pub(crate) fn capture_group_shortcut(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &crate::settings::Preferences,
+    ) {
+        use crate::settings::Shortcut::{GroupTracks, UngroupTracks};
+        let Some(focus) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let ungroup = ctx.input_mut(|input| {
+            if !input.focused || input.events.contains(&egui::Event::WindowFocused(false)) {
+                return None;
+            }
+            let ungroup = settings.consume(input, UngroupTracks);
+            (ungroup || settings.consume(input, GroupTracks)).then_some(ungroup)
+        });
+        self.selection.group_shortcut =
+            ungroup.map(|value| (ctx.cumulative_frame_nr(), focus, value));
+    }
+
+    fn group_cards(
+        &mut self,
+        ui: &Ui,
+        chain: Chain<'_>,
+        selected: &[Card<'_>],
+        commands: &mut Vec<Command>,
+        group: Command,
+    ) {
+        let custom = selected
+            .iter()
+            .any(|member| member.value["builtinKind"] == 28);
+        let notice = custom.then_some(
+            "Custom audio effects stay bypassed in racks. Ungroup to review and enable them.",
+        );
+        if clipboard::apply(ui, chain.session, commands, vec![group], notice) {
+            self.follow_edit(
+                chain,
+                SelectionEdit::Group(
+                    selected
+                        .iter()
+                        .map(|card| (card.stage, kind(*card), card.id))
+                        .collect(),
+                ),
+            );
+        }
+    }
+
+    fn ungroup_card(
+        &mut self,
+        ui: &Ui,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+        rack: DeviceId,
+    ) {
+        let ungroup = Command::UngroupDeviceCard { rack };
+        if clipboard::apply(ui, chain.session, commands, vec![ungroup], None) {
+            self.follow_edit(chain, SelectionEdit::Ungroup(rack));
+        }
+    }
+
     pub(super) fn header_keys(
         &mut self,
         ui: &Ui,
@@ -338,6 +401,31 @@ impl DeviceEditor {
         {
             self.select_one(None);
             self.last_header_click = None;
+        }
+        if let Some((frame, focus, ungroup)) = self.selection.group_shortcut.take()
+            && frame == ui.ctx().cumulative_frame_nr()
+            && focus == title.id
+        {
+            let selected: Vec<_> = chain_cards(chain)
+                .into_iter()
+                .filter(|card| self.is_selected(card.id))
+                .collect();
+            if ungroup {
+                if let [rack] = selected.as_slice()
+                    && rack_kind(*rack).is_some()
+                {
+                    self.ungroup_card(ui, chain, commands, rack.id);
+                }
+            } else if let Some(group) = group_selection(&selected, chain) {
+                self.group_cards(ui, chain, &selected, commands, group);
+            } else {
+                clipboard::report(
+                    ui,
+                    chain.session.stamp(),
+                    Some("Select adjacent devices that can share a rack.".into()),
+                );
+            }
+            return;
         }
         if let Some(action) = clipboard::key(ui, title) {
             let selected: Vec<_> = chain_cards(chain)
@@ -644,21 +732,7 @@ impl DeviceEditor {
 
         if let Some(group) = group_selection(&selected, chain) {
             if ui.button("Group into rack").clicked() {
-                let custom = selected
-                    .iter()
-                    .any(|member| member.value["builtinKind"] == 28);
-                let notice = custom.then_some("Custom audio effects stay bypassed in racks. Ungroup to review and enable them.");
-                if clipboard::apply(ui, chain.session, commands, vec![group], notice) {
-                    self.follow_edit(
-                        chain,
-                        SelectionEdit::Group(
-                            selected
-                                .iter()
-                                .map(|card| (card.stage, kind(*card), card.id))
-                                .collect(),
-                        ),
-                    );
-                }
+                self.group_cards(ui, chain, &selected, commands, group);
                 ui.close();
             }
         } else if let [rack] = selected.as_slice()
@@ -672,10 +746,7 @@ impl DeviceEditor {
             )
         {
             if ui.button("Ungroup rack").clicked() {
-                let ungroup = Command::UngroupDeviceCard { rack: rack.id };
-                if clipboard::apply(ui, chain.session, commands, vec![ungroup], None) {
-                    self.follow_edit(chain, SelectionEdit::Ungroup(rack.id));
-                }
+                self.ungroup_card(ui, chain, commands, rack.id);
                 ui.close();
             }
         } else if multiple {

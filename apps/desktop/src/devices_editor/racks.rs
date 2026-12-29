@@ -637,6 +637,8 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
             RackKind::Midi => "MIDI Effect Rack",
         }
         .into()
+    } else if stage == DeviceKind::Audio && child.kind == 28 {
+        "Custom Audio Effect".into()
     } else if let Some(slug) = registered_slug(stage, child.kind) {
         device_name(slug)
     } else {
@@ -653,6 +655,8 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
         && plugin.is_none()
     {
         Err("Unsupported plug-in. Saved state is retained.".into())
+    } else if stage == DeviceKind::Audio && child.kind == 28 {
+        Err("Custom audio is inactive in racks. Ungroup to review the saved program.".into())
     } else if child.plugin_id.is_empty() && rack.is_none() {
         child_parameters(child, stage)
     } else {

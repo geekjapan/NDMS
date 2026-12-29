@@ -1285,3 +1285,156 @@ fn f0463_menu_moves_unapproved_and_custom_effects_with_their_automation() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
 }
+
+#[test]
+fn f0463_focused_header_groups_and_ungroups_without_grouping_tracks() {
+    use crate::{Desktop, View, Workspace};
+    let mut ui = Inspector::new();
+    let mut app = Desktop::empty(None, vec![]);
+    app.show_welcome = false;
+    app.view = View::Arrangement;
+    app.workspace = Some(Workspace::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":0,"devices":[
+            {"builtinKind":-1,"pluginId":"missing","pluginName":"Absent","bypassed":true}]},{"type":0}]
+    })).unwrap(),&ui.ctx,false));
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    for (label, shift) in [("Absent", false), ("Audio Effect Rack", true)] {
+        let session = &app.workspace.as_ref().unwrap().session;
+        ui.click(
+            session,
+            track,
+            label,
+            PointerButton::Primary,
+            Modifiers::NONE,
+        );
+        std::mem::swap(&mut ui.editor, &mut app.device_editor);
+        let modifiers = Modifiers {
+            shift,
+            ..Modifiers::COMMAND
+        };
+        let input = RawInput {
+            modifiers,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 1200.0))),
+            events: [true, false]
+                .map(|pressed| Event::Key {
+                    key: egui::Key::G,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .into(),
+            ..Default::default()
+        };
+        let mut commands = Vec::new();
+        let mut actions = Vec::new();
+        let _ = ui.ctx.run(input, |ctx| {
+            app.shortcuts(ctx, &mut actions);
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.device_editor.refresh(session, Some(track));
+            egui::SidePanel::right("device-selection-test")
+                .exact_width(248.0)
+                .show(ctx, |ui| {
+                    app.device_editor
+                        .show(ui, session, Some(track), &mut commands);
+                });
+        });
+        assert!(
+            actions.is_empty(),
+            "device keys must not change the track selection"
+        );
+        assert_eq!(commands.len(), 1, "{label}");
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session.apply_manual(session.stamp(), &commands).unwrap();
+        let tracks = &session.document().manifest()["tracks"];
+        assert_eq!(tracks.as_array().unwrap().len(), 2);
+        assert_eq!(
+            tracks[0]["devices"][0]["builtinKind"],
+            if shift { -1 } else { 5 }
+        );
+        std::mem::swap(&mut ui.editor, &mut app.device_editor);
+    }
+}
+
+#[test]
+fn f0463_cut_and_paste_mixed_racks_and_pending_cards_are_two_undoable_edits() {
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&[1, 2, 255])
+        .unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":1,
+            "midiEffects":[{"kind":6},{"kind":7,"state":state}],
+            "instrument":{"kind":-1,"pluginId":"instrument","pluginName":"Lead","state":state},
+            "devices":[{"builtinKind":-1,"pluginId":"effect","pluginName":"Insert","state":state},
+                {"builtinKind":28,"state":state},{"builtinKind":5}]},
+            {"type":1,"instrument":{"kind":-2},"devices":[{"builtinKind":4}]}]
+    })).unwrap());
+    let source = session.track_id(0).unwrap();
+    let dest = session.track_id(1).unwrap();
+    let survivor = session.device_id(dest, DeviceKind::Audio, 0).unwrap();
+    let before = session.document().manifest().clone();
+    let mut ui = Inspector::new();
+    ui.click(
+        &session,
+        source,
+        "MIDI Effect Rack",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    ui.click(
+        &session,
+        source,
+        "Audio Effect Rack",
+        PointerButton::Primary,
+        Modifiers::SHIFT,
+    );
+    let keys = |event| RawInput {
+        events: vec![event],
+        ..Default::default()
+    };
+    let (_, commands) = ui.raw(&session, source, keys(Event::Cut));
+    assert_eq!(commands.len(), 6);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let cut = session.document().manifest().clone();
+    assert_eq!(cut["tracks"][0]["instrument"]["kind"], -2);
+    assert_eq!(cut["tracks"][0]["devices"], json!([]));
+    assert_eq!(cut["tracks"][0]["midiEffects"], json!([]));
+    ui.click(
+        &session,
+        dest,
+        "Utility",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    let (_, commands) = ui.raw(&session, dest, keys(Event::Paste(String::new())));
+    assert_eq!(commands.len(), 6);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    ui.frame(&session, dest, None);
+    let pasted = session.document().manifest().clone();
+    let target = &pasted["tracks"][1];
+    assert_eq!(target["midiEffects"], before["tracks"][0]["midiEffects"]);
+    assert_eq!(target["instrument"], before["tracks"][0]["instrument"]);
+    assert_eq!(
+        target["devices"].as_array().unwrap()[1..],
+        *before["tracks"][0]["devices"].as_array().unwrap()
+    );
+    assert_eq!(
+        session.device_id(dest, DeviceKind::Audio, 0),
+        Some(survivor)
+    );
+    assert!(!ui.editor.is_selected(survivor));
+    assert_eq!(
+        session
+            .device_order()
+            .filter(|id| ui.editor.is_selected(*id))
+            .count(),
+        6
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &cut);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &pasted);
+}

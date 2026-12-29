@@ -4909,6 +4909,13 @@ impl Desktop {
         }
         let browser_focused = browser_visible && self.browser.files_have_focus(ctx);
         let arrangement_visible = self.arrangement_visible();
+        if !self.show_welcome
+            && !popup_open
+            && text_active.is_none()
+            && palette::device_chain_has_focus(ctx, None)
+        {
+            self.device_editor.capture_group_shortcut(ctx, shortcuts);
+        }
         let track_headers_focused = self.view == View::Arrangement
             && self
                 .workspace
