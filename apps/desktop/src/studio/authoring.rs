@@ -126,6 +126,10 @@ struct ClipFields {
 }
 
 impl Editor {
+    pub(crate) fn is_open(&self) -> bool {
+        self.draft.is_some()
+    }
+
     pub(super) fn open(&mut self, session: &ProjectSession, target: Target) {
         self.draft = Draft::read(session, target);
     }

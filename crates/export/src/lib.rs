@@ -81,6 +81,8 @@ pub struct ExportOptions {
     pub normalize: bool,
     pub dither: bool,
     pub mp3_bitrate_kbps: u16,
+    /// Frames per render call. Gain ramps can depend on it, so the default is the
+    /// length that Nota uses to export and freeze.
     pub block_size: usize,
 }
 
@@ -96,7 +98,7 @@ impl Default for ExportOptions {
             normalize: false,
             dither: false,
             mp3_bitrate_kbps: 320,
-            block_size: 256,
+            block_size: 8192,
         }
     }
 }

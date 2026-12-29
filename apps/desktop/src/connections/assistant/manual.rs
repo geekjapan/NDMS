@@ -8,11 +8,26 @@ use crate::theme;
 
 use super::{AssistantAction, AssistantPanel, markdown};
 
+pub(super) fn turn(question: &str, hits: &[ManualHit]) -> super::history::Turn {
+    let answer = if hits.is_empty() {
+        "No manual topics matched.".into()
+    } else {
+        hits.iter()
+            .take(3)
+            .map(|hit| format!("**{}**\n\n{}", hit.title, hit.excerpt))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    super::history::Turn::message(question.to_owned(), answer)
+}
+
 #[derive(Default)]
 pub(super) struct Reader {
     topic: Option<ManualTopic>,
     back: Vec<ManualTopic>,
     walk: Option<(ManualTopic, usize)>,
+    entered: bool,
+    fallback: Option<&'static str>,
 }
 
 impl Reader {
@@ -23,10 +38,12 @@ impl Reader {
 
     pub(super) fn end_walk(&mut self) {
         self.walk = None;
+        self.fallback = None;
     }
 
     fn begin(&mut self, topic: ManualTopic) -> AssistantAction {
         self.walk = Some((topic, 0));
+        self.entered = true;
         AssistantAction::Guide(self.anchor().unwrap())
     }
 
@@ -47,7 +64,12 @@ impl Reader {
         }
     }
 
-    fn show_walk(&mut self, ui: &mut Ui, guidance: Option<&str>) -> Option<AssistantAction> {
+    fn show_walk(
+        &mut self,
+        ui: &mut Ui,
+        guidance: Option<&str>,
+        key: &str,
+    ) -> Option<AssistantAction> {
         let (topic, step) = self.walk?;
         let count = topic.steps.len();
         let mut action = None;
@@ -60,15 +82,26 @@ impl Reader {
             if let Some(guidance) = guidance {
                 ui.label(theme::secondary(guidance));
             }
+            if !key.is_empty() {
+                ui.label(theme::strong(key, 12.0));
+            }
             ui.horizontal_wrapped(|ui| {
                 let back = ui
                     .add_enabled(step > 0, egui::Button::new("Back"))
                     .clicked();
-                let next = step + 1 < count && ui.button("Next").clicked();
-                if ui.button("Done").clicked() {
+                let next = (step + 1 < count).then(|| ui.button("Next"));
+                let done = ui.button("Done");
+                if std::mem::take(&mut self.entered) {
+                    let button = next.as_ref().unwrap_or(&done);
+                    button.request_focus();
+                    button.scroll_to_me(None);
+                }
+                let next = next.is_some_and(|next| next.clicked());
+                if done.clicked() {
                     self.end_walk();
                 } else if back || next {
                     self.walk = Some((topic, if next { step + 1 } else { step - 1 }));
+                    self.entered = true;
                     action = self.anchor().map(AssistantAction::Guide);
                 }
             });
@@ -138,6 +171,12 @@ impl AssistantPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_manual_topic(&mut self, reference: &str) -> AssistantAction {
+        self.manual_reader
+            .begin(manual_topic(reference).expect("bundled manual topic"))
+    }
+
     pub(crate) fn manual_anchor(&self) -> Option<&'static str> {
         self.manual_reader.anchor()
     }
@@ -147,8 +186,28 @@ impl AssistantPanel {
         self.manual_guidance = None;
     }
 
-    pub(crate) fn set_manual_guidance(&mut self, guidance: Option<&'static str>) {
+    pub(crate) fn manual_highlight(&self) -> Option<&'static str> {
+        self.manual_anchor()
+            .map(|a| self.manual_reader.fallback.unwrap_or(a))
+    }
+
+    pub(crate) fn set_manual_key(&mut self, key: String) {
+        self.manual_key = key;
+    }
+
+    pub(crate) fn set_manual_guidance(
+        &mut self,
+        guidance: Option<&'static str>,
+        fallback: Option<&'static str>,
+    ) {
+        self.manual_reader.fallback = fallback;
         self.manual_guidance = guidance;
+    }
+
+    /// Shows the current step. It stays out of the scrolling part of the pane.
+    pub(crate) fn show_manual_step(&mut self, ui: &mut Ui) -> Option<AssistantAction> {
+        self.manual_reader
+            .show_walk(ui, self.manual_guidance, &self.manual_key)
     }
 
     pub(super) fn show_ask(&mut self, ui: &mut Ui) -> Option<AssistantAction> {
@@ -180,9 +239,6 @@ impl AssistantPanel {
         }
 
         let reader = &mut self.manual_reader;
-        if let Some(action) = reader.show_walk(ui, self.manual_guidance) {
-            return Some(action);
-        }
         if let Some(topic) = reader.topic {
             let back = if reader.back.is_empty() {
                 "Back to results"
@@ -227,32 +283,71 @@ impl AssistantPanel {
 }
 
 pub(crate) fn outline(ui: &Ui, response: &Response, anchor: &'static str) {
-    let current = ui
-        .ctx()
-        .data(|data| data.get_temp::<&'static str>(egui::Id::new("manual-anchor")));
-    let current = match current {
-        Some("ui:view.arrangement" | "cmd:view.arrangement") => Some("ui:arrangement"),
-        Some("ui:view.session" | "cmd:view.session") => Some("ui:session"),
-        Some("ui:view.modular" | "cmd:view.modular") => Some("ui:modular"),
-        Some("ui:transport.mixer" | "cmd:view.mixer") => Some("ui:mixer"),
-        Some("ui:browser.search" | "ui:browser.collapse" | "cmd:view.toggleBrowser") => {
-            Some("ui:browser")
-        }
+    outline_rect(ui, response.rect, anchor);
+}
+
+pub(crate) fn current_anchor(ctx: &egui::Context) -> Option<&'static str> {
+    ctx.data(|data| data.get_temp::<&'static str>(egui::Id::new("manual-anchor")))
+}
+
+/// Points a step at the button that shows its panel while the panel itself has no room.
+pub(crate) fn redirect(ctx: &egui::Context, from: &str, to: &'static str) {
+    if current_anchor(ctx) == Some(from) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("manual-anchor"), to));
+    }
+}
+
+pub(crate) fn outline_rect(ui: &Ui, rect: egui::Rect, anchor: &str) {
+    outline_with(ui.painter(), rect, anchor);
+}
+
+/// Outlines a main-window panel after its contents have been drawn.
+pub(crate) fn outline_panel(ctx: &egui::Context, rect: egui::Rect, anchor: &str) {
+    outline_with(
+        &ctx.layer_painter(egui::LayerId::background()),
+        rect,
+        anchor,
+    );
+}
+
+fn outline_with(painter: &egui::Painter, rect: egui::Rect, anchor: &str) {
+    let current = match current_anchor(painter.ctx()) {
+        Some("cmd:view.arrangement") => Some("ui:view.arrangement"),
+        Some("cmd:view.session") => Some("ui:view.session"),
+        Some("cmd:view.modular") => Some("ui:view.modular"),
+        Some("cmd:view.mixer") => Some("ui:transport.mixer"),
+        Some("ui:browser.collapse" | "cmd:view.toggleBrowser") => Some("ui:browser"),
         Some("ui:detail.devices") => Some("ui:detail"),
+        Some("cmd:transport.loop") => Some("ui:transport.loop"),
         current => current,
     };
     if current != Some(anchor) {
         return;
     }
-    let rect = response.rect.intersect(ui.clip_rect());
+    let rect = rect.intersect(painter.clip_rect());
     if rect.is_positive() {
-        ui.painter().rect_stroke(
+        painter.rect_stroke(
             rect,
             3.0,
-            egui::Stroke::new(2.0, theme::AMBER),
+            egui::Stroke::new(2.0, theme::color(theme::AMBER)),
             egui::StrokeKind::Inside,
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) fn outlines(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+    shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.color == theme::color(theme::AMBER) && rect.stroke.width == 2.0 =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

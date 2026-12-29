@@ -13,7 +13,7 @@ use crate::{
     NotaEngine, NotaResult, access,
     gestures::Key,
     state::{Engine, MASTER_TRACK_ID},
-    transport::tempo,
+    transport::{clock, tempo},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,6 +170,25 @@ struct TempoWrite {
 }
 
 impl TempoWrite {
+    /// The playhead's beat. A new point subdivides the table again, which can move the held
+    /// sample by a fraction of a frame, so a playhead still on the last point stays on it.
+    fn playhead(&self, engine: &Engine) -> f64 {
+        let on = |beat: &f64| {
+            let frame = engine
+                .tempo()
+                .playback_sample_at(*beat, engine.sample_rate());
+            (frame - engine.song_sample()).abs() < 0.5
+        };
+        let last = self.points.last().map(beat_of).filter(on);
+        last.unwrap_or_else(|| engine.position())
+    }
+
+    /// Whether the replacement leaves the played part, up to `beat`, at the same time.
+    fn keeps_time(&self, engine: &Engine, map: &TempoMap, beat: f64) -> bool {
+        let rate = engine.sample_rate();
+        (map.sample_at(beat, rate) - engine.tempo().sample_at(beat, rate)).abs() <= 1e-5
+    }
+
     fn apply(&self, manifest: &mut Value, end: Option<f64>) -> Result<TempoMap, NotaResult> {
         let mut points = self.points.clone();
         if let Some(end) = end {
@@ -196,8 +215,8 @@ impl TempoWrite {
             lane["points"] = Value::Array(points);
             lanes.push(lane);
         }
-        let map = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
-        tempo::reproject_clip_starts(manifest, &self.before, &map)?;
+        let map = clock::tempo_of(manifest).map_err(|_| NotaResult::InvalidArg)?;
+        tempo::reproject_audio(manifest, &self.before, &map)?;
         Ok(map)
     }
 }
@@ -231,21 +250,19 @@ fn update_tempo(engine: &mut Engine, bpm: f64) -> Result<(), NotaResult> {
     {
         return Err(NotaResult::AlreadyRunning);
     }
-    let beat = engine.position();
-    let rate = engine.sample_rate();
-    let sample = engine.song_sample();
-    if !(0.0..=1e8).contains(&beat) || sample >= (1_u64 << 53) as f64 {
+    let mut write = engine
+        .automation_write
+        .tempo_write
+        .clone()
+        .expect("tempo touch");
+    let beat = write.playhead(engine);
+    if !(0.0..=1e8).contains(&beat) || engine.song_sample() >= (1_u64 << 53) as f64 {
         return Err(NotaResult::InvalidArg);
     }
     let bpm = bpm.clamp(20.0, 300.0);
     if bpm == engine.tempo_at(beat) {
         return Ok(());
     }
-    let mut write = engine
-        .automation_write
-        .tempo_write
-        .clone()
-        .expect("tempo touch");
     let last = write.points.last().map(beat_of);
     if let Some(last) = last {
         if beat < last || beat != last && beat - last < 1e-6 {
@@ -290,7 +307,7 @@ fn update_tempo(engine: &mut Engine, bpm: f64) -> Result<(), NotaResult> {
     let mut trial = engine.document().manifest().clone();
     let map = write.apply(&mut trial, None)?;
     // Reject maps whose normalized endpoints cannot represent this sample without a seek.
-    if map.bpm_at(beat) != bpm || (map.sample_at(beat, rate) - sample).abs() > 1e-5 {
+    if map.bpm_at(beat) != bpm || !write.keeps_time(engine, &map, beat) {
         return Err(NotaResult::InvalidArg);
     }
     // Reserve room for the held endpoint as well as the untouched original suffix.
@@ -315,16 +332,19 @@ fn finish_tempo(engine: &mut Engine) -> Result<(), NotaResult> {
     if write.points.is_empty() {
         return Ok(());
     }
-    let end = engine.position();
-    let sample = engine.song_sample();
-    let rate = engine.sample_rate();
-    if let Err(err) = engine.commit_tempo_write(|manifest| {
-        let map = write.apply(manifest, Some(end))?;
-        if (map.sample_at(end, rate) - sample).abs() > 1e-5 {
-            return Err(NotaResult::InvalidArg);
-        }
-        Ok(())
-    }) {
+    let end = write.playhead(engine);
+    // Try it on a copy, since the edit cannot read the engine's present tempo.
+    let map = write.apply(&mut engine.document().manifest().clone(), Some(end));
+    let kept = map.and_then(|map| {
+        write
+            .keeps_time(engine, &map, end)
+            .then_some(())
+            .ok_or(NotaResult::InvalidArg)
+    });
+    let committed = kept.and_then(|()| {
+        engine.commit_tempo_write(|manifest| write.apply(manifest, Some(end)).map(drop))
+    });
+    if let Err(err) = committed {
         engine.automation_write.tempo_write = Some(write);
         return Err(err);
     }
@@ -632,7 +652,7 @@ fn begin(
             return Ok(());
         }
         let manifest = engine.document().manifest();
-        let before = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
+        let before = clock::tempo_of(manifest).map_err(|_| NotaResult::InvalidArg)?;
         let mut original = tempo::tempo_points(manifest)
             .and_then(Value::as_array)
             .cloned()

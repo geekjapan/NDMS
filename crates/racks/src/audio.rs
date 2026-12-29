@@ -36,11 +36,14 @@ pub struct AudioRack {
     latency: usize,
     tail: u64,
     sample_rate: f64,
+    ramp_frames: usize,
     readback: Option<RackReadback>,
 }
 
 struct PreparedChain {
     devices: Vec<AudioChild>,
+    /// Shorter ramp spans set by the devices' own automation for the next call.
+    ramp_limits: Vec<usize>,
     gain: f32,
     pan: f32,
     active: bool,
@@ -364,6 +367,7 @@ impl AudioRack {
             }
             timings.push((chain_latency, chain_tail));
             chains.push(PreparedChain {
+                ramp_limits: vec![usize::MAX; devices.len()],
                 devices,
                 gain: chain.gain,
                 pan: chain.pan,
@@ -425,6 +429,7 @@ impl AudioRack {
             latency,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
             readback: None,
+            ramp_frames: 0,
             sample_rate: spec.sample_rate,
         })
     }
@@ -464,6 +469,18 @@ impl AudioRack {
         }
     }
 
+    /// End a chain device's next ramp at its own automation split. Other devices keep the
+    /// span given by [`Processor::set_ramp_frames`].
+    pub fn limit_chain_ramp(&mut self, chain: usize, slot: usize, frames: usize) {
+        if let Some(limit) = self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.ramp_limits.get_mut(slot))
+        {
+            *limit = (*limit).min(frames);
+        }
+    }
+
     pub fn set_chain_midi_key_mask(&mut self, chain: usize, slot: usize, mask: Option<u16>) {
         if let Some(AudioChild::Effect(device)) = self
             .chains
@@ -500,9 +517,15 @@ impl AudioRack {
         if self.chains.is_empty() {
             return;
         }
+        let ramp = std::mem::take(&mut self.ramp_frames);
         let cap = self.buffers[0].len();
         for (i, frames) in frames.chunks_mut(cap).enumerate() {
             let offset = i * cap;
+            for chain in &mut self.chains {
+                for (device, limit) in chain.devices.iter_mut().zip(&chain.ramp_limits) {
+                    device.set_ramp_frames(ramp.min(*limit).saturating_sub(offset));
+                }
+            }
             let ctx = ProcessContext {
                 start_frame: context.start_frame.saturating_add(offset as u64),
                 beat: context.beat + offset as f64 * context.bpm / (self.sample_rate * 60.),
@@ -510,6 +533,9 @@ impl AudioRack {
                 ..context
             };
             self.process_chunk(frames, ctx, offset, &mut sidechain);
+        }
+        for chain in &mut self.chains {
+            chain.ramp_limits.fill(usize::MAX);
         }
     }
 
@@ -701,6 +727,12 @@ impl AudioChild {
         }
     }
 
+    pub(crate) fn set_ramp_frames(&mut self, frames: usize) {
+        if let Self::Effect(effect) = self {
+            effect.set_ramp_frames(frames);
+        }
+    }
+
     pub(crate) fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
@@ -853,6 +885,10 @@ impl Processor for AudioRack {
                 child.prepare_offline_span(span);
             }
         }
+    }
+
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
     }
 
     fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
