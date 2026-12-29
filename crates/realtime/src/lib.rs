@@ -3043,7 +3043,7 @@ impl AudioEndpoint {
             let length = range.len();
             start = range.end;
             let main = &mut main[range.clone()];
-            let mut cue = cue.as_deref_mut().map(|cue| &mut cue[range]);
+            let cue = cue.as_deref_mut().map(|cue| &mut cue[range]);
             let rendered = self.run_renderer(|renderer, session, stamp, _| {
                 match click {
                     StoppedClick::None => {}
@@ -3056,11 +3056,7 @@ impl AudioEndpoint {
                 }
                 let position = renderer.position();
                 let faulted = renderer.faulted();
-                renderer.process_live_preview_with_track_monitor(
-                    main,
-                    cue.as_deref_mut(),
-                    source.as_deref_mut(),
-                );
+                renderer.process_live_preview_with_track_monitor(main, cue, source.as_deref_mut());
                 if !faulted && renderer.faulted() {
                     session.render_fault(stamp, position);
                 }
@@ -3115,7 +3111,7 @@ impl AudioEndpoint {
                     .is_err()
                 {
                     frames.fill([0.0; 2]);
-                    if let Some(cue) = cue.as_deref_mut() {
+                    if let Some(cue) = cue {
                         cue.fill([0.0; 2]);
                     }
                 }
