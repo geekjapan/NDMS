@@ -359,6 +359,17 @@ impl StandardCommand {
     }
 }
 
+pub(crate) struct Contents<'a> {
+    heading: &'a str,
+    can_edit: bool,
+    can_insert: bool,
+    plugins: Vec<devices::Entry>,
+    user_presets: Vec<devices::Entry>,
+    tools: Vec<PaletteTool>,
+    commands: Vec<ResultItem<'a>>,
+}
+
+#[derive(Clone)]
 enum ResultItem<'a> {
     Command {
         command: PaletteCommand,
@@ -662,6 +673,35 @@ impl Desktop {
     }
 
     fn toggle_palette_from(&mut self, ctx: &Context, origin: PaletteOrigin) {
+        self.toggle_palette_at(
+            ctx,
+            origin,
+            ctx.viewport_id(),
+            ctx.memory(|memory| memory.focused()),
+        );
+    }
+
+    pub(crate) fn toggle_device_palette(
+        &mut self,
+        ctx: &Context,
+        host: egui::ViewportId,
+        track: TrackId,
+        focus: Option<Id>,
+    ) {
+        let target = devices::Target {
+            track: Some(track),
+            anchor: None,
+        };
+        self.toggle_palette_at(ctx, PaletteOrigin::Detached(target), host, focus);
+    }
+
+    fn toggle_palette_at(
+        &mut self,
+        ctx: &Context,
+        origin: PaletteOrigin,
+        host: egui::ViewportId,
+        focus: Option<Id>,
+    ) {
         if self.palette.take().is_some() {
             if self.palette_host == ctx.viewport_id()
                 && let Some(id) = self.palette_return_focus
@@ -671,8 +711,8 @@ impl Desktop {
         } else if self.palette_available()
             && let Some(workspace) = &self.workspace
         {
-            self.palette_host = ctx.viewport_id();
-            self.palette_return_focus = ctx.memory(|memory| memory.focused());
+            self.palette_host = host;
+            self.palette_return_focus = focus;
             let (target, modular) = match origin {
                 PaletteOrigin::Current => {
                     let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
@@ -717,29 +757,56 @@ impl Desktop {
             return;
         }
         if self.palette.is_none() {
-            // The previous modal layer can still reject widget focus during this frame's layout.
-            if let Some(id) = self.palette_return_focus.take()
-                && self.palette_available()
-                && ctx
-                    .read_response(id)
-                    .is_some_and(|response| response.enabled())
-            {
-                ctx.memory_mut(|memory| memory.request_focus(id));
-            }
+            restore_focus(
+                ctx,
+                self.palette_return_focus.take(),
+                self.palette_available(),
+            );
             return;
         }
         if !self.palette_available() {
             self.toggle_palette(ctx);
             return;
         }
+        let translation = self.settings.preview().translation();
+        let contents = self.palette_contents(ctx, &translation);
+        let palette = self.palette.as_mut().unwrap();
+        let workspace = self.workspace.as_ref().unwrap();
+        if let Some(action) = contents.show(ctx, workspace, palette, &mut self.palette_usage, ime) {
+            self.finish_palette_action(ctx, action, actions);
+        }
+    }
+
+    pub(crate) fn finish_palette_action(
+        &mut self,
+        ctx: &Context,
+        action: Action,
+        actions: &mut Vec<Action>,
+    ) {
+        if !matches!(
+            action,
+            Action::InsertPaletteItem(_) | Action::AddPaletteModulator(..)
+        ) {
+            self.toggle_palette(ctx);
+        }
+        if !matches!(action, Action::TogglePalette) {
+            actions.push(action);
+        }
+    }
+
+    // Collect the catalog before the device editor borrows the window for its controls.
+    pub(crate) fn palette_contents<'a>(
+        &self,
+        ctx: &Context,
+        translation: &'a crate::settings::Translation,
+    ) -> Contents<'a> {
         let can_edit = !self.recording.busy();
-        let can_insert = can_edit && !self.device_editing_blocked() && !ime;
+        let can_insert = can_edit && !self.device_editing_blocked();
         let user_presets = if can_insert {
             devices::user_presets(&self.browser)
         } else {
             Vec::new()
         };
-        let translation = self.settings.preview().translation();
         let tr = |label: &'static str| translation.text(label);
         let workspace = self.workspace.as_ref().expect("palette requires a project");
         let plugins: Vec<_> = if can_insert {
@@ -774,7 +841,7 @@ impl Desktop {
                 category: tr("Transport"),
                 name: tr("Discard and retry take"),
                 aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
-                enabled: self.recording.can_retry_take() && !ime,
+                enabled: self.recording.can_retry_take(),
                 disabled_reason: None,
                 shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
             },
@@ -869,7 +936,7 @@ impl Desktop {
         });
         let standard_item = |(command, name, category, aliases, shortcut): StandardItem| {
             let disabled_reason = command
-                .action(self, workspace, ctx.viewport_id())
+                .action(self, workspace, self.palette_host)
                 .err()
                 .map(tr);
             ResultItem::Command {
@@ -908,70 +975,24 @@ impl Desktop {
                     .current
                     .label(ctx, Shortcut::envelope(command)),
             });
-        let palette = self.palette.as_mut().expect("checked open palette");
-        if workspace.session.stamp().generation != palette.generation {
-            self.toggle_palette(ctx);
-            return;
-        }
         let tools = if can_edit {
             self.scripts.palette_tools(&workspace.session)
         } else {
             Vec::new()
         };
-        if !can_edit && palette.form.take().is_some() {
-            palette.focus_search = true;
-        }
-        let modal = egui::Modal::new(Id::new("command-palette")).show(ctx, |ui| {
-            let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
-            ui.set_width(width);
-            ui.set_max_width(width);
-            ui.heading(tr("Command palette"));
-            if let Some(form) = &mut palette.form {
-                let current = tools.iter().find(|tool| **tool == form.tool);
-                let outcome = form.show(ui, current, workspace);
-                if matches!(outcome, FormOutcome::Cancel) {
-                    palette.form = None;
-                    palette.focus_search = true;
-                }
-                if let FormOutcome::Run(action) = outcome {
-                    return Some(Action::RunPaletteTool(*action));
-                }
-                None
-            } else {
-                palette.search(
-                    ui,
-                    &tools,
-                    can_edit.then_some(workspace),
-                    can_insert.then_some((plugins.as_slice(), user_presets.as_slice())),
-                    commands
-                        .into_iter()
-                        .chain(standard_commands)
-                        .chain(arrangement_commands)
-                        .chain(envelope_commands),
-                    &mut self.palette_usage,
-                )
-            }
-        });
-        if ime || !ctx.input(input_focused) {
-            return;
-        }
-        if let Some(action) = modal.inner {
-            if !matches!(
-                action,
-                Action::InsertPaletteItem(_) | Action::AddPaletteModulator(..)
-            ) {
-                self.toggle_palette(ctx);
-            }
-            actions.push(action);
-        } else if modal.backdrop_response.clicked() {
-            self.toggle_palette(ctx);
-        } else if modal.should_close() {
-            if palette.form.take().is_some() {
-                palette.focus_search = true;
-                ctx.request_repaint();
-            } else {
-                self.toggle_palette(ctx);
-            }
+        Contents {
+            heading: tr("Command palette"),
+            can_edit,
+            can_insert,
+            plugins,
+            user_presets,
+            tools,
+            commands: commands
+                .into_iter()
+                .chain(standard_commands)
+                .chain(arrangement_commands)
+                .chain(envelope_commands)
+                .collect(),
         }
     }
 
@@ -1125,6 +1146,90 @@ impl Desktop {
             workspace.editor.queue_palette_transform(stamp, clip, name);
             self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
         }
+    }
+}
+
+pub(crate) fn restore_focus(ctx: &Context, id: Option<Id>, available: bool) {
+    // The previous modal layer can still reject widget focus during the closing frame.
+    if let Some(id) = id
+        && available
+        && ctx
+            .read_response(id)
+            .is_some_and(|response| response.enabled())
+    {
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+}
+
+impl Contents<'_> {
+    pub(crate) fn show(
+        &self,
+        ctx: &Context,
+        workspace: &Workspace,
+        palette: &mut Palette,
+        usage: &mut Usage,
+        ime: bool,
+    ) -> Option<Action> {
+        if workspace.session.stamp().generation != palette.generation {
+            return Some(Action::TogglePalette);
+        }
+        let Self {
+            heading,
+            can_edit,
+            can_insert,
+            plugins,
+            user_presets,
+            tools,
+            commands,
+        } = self;
+        if !*can_edit && palette.form.take().is_some() {
+            palette.focus_search = true;
+        }
+        let modal = egui::Modal::new(Id::new("command-palette")).show(ctx, |ui| {
+            let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.heading(*heading);
+            if let Some(form) = &mut palette.form {
+                let current = tools.iter().find(|tool| **tool == form.tool);
+                let outcome = form.show(ui, current, workspace);
+                if matches!(outcome, FormOutcome::Cancel) {
+                    palette.form = None;
+                    palette.focus_search = true;
+                }
+                if let FormOutcome::Run(action) = outcome {
+                    return Some(Action::RunPaletteTool(*action));
+                }
+                None
+            } else {
+                palette.search(
+                    ui,
+                    tools,
+                    can_edit.then_some(workspace),
+                    can_insert.then_some((plugins.as_slice(), user_presets.as_slice())),
+                    commands.iter().cloned(),
+                    usage,
+                )
+            }
+        });
+        if ime || !ctx.input(input_focused) {
+            return None;
+        }
+        if modal.inner.is_some() {
+            return modal.inner;
+        }
+        if modal.backdrop_response.clicked() {
+            return Some(Action::TogglePalette);
+        }
+        if modal.should_close() {
+            if palette.form.take().is_some() {
+                palette.focus_search = true;
+                ctx.request_repaint();
+            } else {
+                return Some(Action::TogglePalette);
+            }
+        }
+        None
     }
 }
 

@@ -2199,25 +2199,59 @@ impl Desktop {
         let mut commands = Vec::new();
         let mut window_actions = Vec::new();
         let palette_available = self.detached_palette_available();
-        let mut toggle_palette = false;
+        let target = self.device_editor.detached_target();
+        let hosting = target.is_some_and(|(id, _)| self.palette_host == id);
+        let language = self.settings.preview().ui_language();
+        let translation = self.settings.preview().translation();
+        let contents = (hosting && palette_available && self.palette.is_some())
+            .then(|| self.palette_contents(ctx, &translation));
+        let mut toggle = None;
+        let mut ime = false;
+        let mut palette_action = None;
         self.device_editor.show_window(
             ctx,
             &workspace.session,
-            self.settings.preview().ui_language(),
+            language,
             blocked,
             &mut commands,
             |ctx, before_contents| {
                 if before_contents {
-                    let ime = detached_keys::ime_for_frame(ctx);
-                    toggle_palette |= !ime && palette_available && crate::palette::shortcut(ctx);
+                    ime = detached_keys::ime_for_frame(ctx);
+                    if !ime && palette_available && crate::palette::shortcut(ctx) {
+                        toggle = Some(ctx.memory(|memory| memory.focused()));
+                    }
                     detached_keys::transport(
                         ctx,
-                        shortcuts.filter(|_| !ime && !toggle_palette),
+                        shortcuts.filter(|_| !ime && toggle.is_none()),
                         false,
                         &mut window_actions,
                     );
-                } else if !toggle_palette {
+                } else if toggle.is_none() {
                     detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    if let Some(contents) = &contents {
+                        palette_action = contents.show(
+                            ctx,
+                            workspace,
+                            self.palette.as_mut().unwrap(),
+                            &mut self.palette_usage,
+                            ime,
+                        );
+                    } else if palette_available && self.palette.is_none() {
+                        if hosting {
+                            crate::palette::restore_focus(
+                                ctx,
+                                self.palette_return_focus.take(),
+                                true,
+                            );
+                        }
+                        crate::palette::UndoNotice::show(
+                            &mut self.palette_undo,
+                            ctx,
+                            &mut window_actions,
+                            workspace.session.stamp(),
+                            language,
+                        );
+                    }
                 }
             },
         );
@@ -2225,13 +2259,16 @@ impl Desktop {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
         actions.extend(window_actions);
-        if toggle_palette && let Some(track) = self.device_editor.detached_track() {
-            // The small device window uses the main overlay but keeps its own insertion track.
-            let opening = self.palette.is_none();
-            self.toggle_palette_detached(ctx, Some(track), false);
-            if opening {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if target != self.device_editor.detached_target() || !palette_available || blocked {
+            if hosting {
+                self.palette = None;
+                self.palette_return_focus = None;
+                self.palette_undo = None;
             }
+        } else if let (Some(focus), Some((host, track))) = (toggle, target) {
+            self.toggle_device_palette(ctx, host, track, focus);
+        } else if let Some(action) = palette_action {
+            self.finish_palette_action(ctx, action, actions);
         }
     }
 
