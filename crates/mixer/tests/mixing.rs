@@ -180,6 +180,34 @@ fn muted_cued_group_keeps_child_feed_but_does_not_send_it_outside() {
 }
 
 #[test]
+fn return_solo_only_opens_senders_on_the_main_graph() {
+    let tracks = json!([
+        {"pan":-1,"sends":[0.5],"cue":true},
+        {"pan":-1,"sends":[0.5],"groupId":3},
+        {"pan":-1},
+        {"type":3,"groupId":5,"sends":[0.0]},
+        {"type":2,"returnIndex":0,"pan":-1,"solo":true},
+        {"type":3},
+        {"type":2,"returnIndex":1,"pan":-1},
+    ]);
+    let samples = [[0.25, 0.0], [0.125, 0.0], [0.5, 0.0]];
+    let check = |index: usize, field: &str, value: Value, expected: f32| {
+        let mut variant = tracks.clone();
+        variant[index][field] = value;
+        let (main, cue) = process(&mut mixer(variant), &samples);
+        assert_eq!(cue, samples[0]);
+        assert_eq!(main, [expected, 0.0], "track {index} {field}");
+    };
+    check(0, "mainOutput", Value::Null, 0.0);
+    check(1, "solo", json!(true), 0.1875);
+    check(5, "solo", json!(true), 0.1875);
+    check(0, "mainOutput", json!(-2), 0.5625);
+    check(2, "mainOutput", json!(-1), 0.5625);
+    check(3, "sends", json!([0.5]), 0.625);
+    check(6, "sends", json!([0.5]), 0.5625);
+}
+
+#[test]
 fn explicit_solo_survives_routed_bus_without_its_own_source() {
     let mut mixer = mixer(json!([
         {"mainOutput":1,"solo":true,"mute":true},

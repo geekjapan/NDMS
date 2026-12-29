@@ -1561,6 +1561,12 @@ fn stems_fold_in_returns_and_distinguish_legacy_and_explicit_solo_routes() {
         assert_eq!(stems.files.len(), 1);
         let stem = Audio::read(&stems.files[0]).unwrap().frames;
         assert_eq!(stem, Audio::read(&mix).unwrap().frames);
+        let playback = Renderer::prepare(&doc, RATE)
+            .unwrap()
+            .render(FRAMES, 53)
+            .unwrap();
+        assert_eq!(playback.frames[2048], stem[2048], "{name}");
+        assert!(playback.frames == stem, "{name}");
         amplitudes.push(stem[2048][0]);
     }
     let [wet, dry, legacy_solo, main_solo] = amplitudes[..] else {
@@ -1569,6 +1575,44 @@ fn stems_fold_in_returns_and_distinguish_legacy_and_explicit_solo_routes() {
     assert!(wet > dry && dry > 0.1, "{amplitudes:?}");
     assert_eq!(legacy_solo, 0.0, "{amplitudes:?}");
     assert_eq!(main_solo, wet, "{amplitudes:?}");
+}
+
+#[test]
+fn return_solo_keeps_the_post_fader_key_for_the_master_but_stems_mute_other_tracks() {
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 2, FRAMES, |track, frame| {
+        let amplitude = match track {
+            0 => 0.05,
+            _ if (777..2800).contains(&frame) => 0.8,
+            _ => 0.0,
+        };
+        [amplitude; 2]
+    });
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["solo"] = json!(true);
+    manifest["tracks"][0]["devices"] = json!([{
+        "builtinKind":1, "params":[-35,8,0.1,20,0,0,100,1], "sidechainSource":1
+    }]);
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type":2, "returnIndex":0, "solo":true
+    }));
+    let doc = doc.with_manifest(manifest).unwrap();
+    let options = ExportOptions::default();
+    let cancel = AtomicBool::new(false);
+    let mix = root.path().join("keyed.wav");
+    export_mix(&doc, &mix, &options, &cancel).unwrap();
+    let stems = export_stems(&doc, &root.path().join("stems"), &options, &cancel).unwrap();
+    let isolated = Audio::read(&stems.files[0]).unwrap().frames;
+    let master = Audio::read(&mix).unwrap().frames;
+    let playback = Renderer::prepare(&doc, RATE)
+        .unwrap()
+        .render(FRAMES, 53)
+        .unwrap();
+    assert!(isolated[1024][0] > 0.02);
+    assert!(playback.frames[1024][0] < isolated[1024][0] / 10.0);
+    assert_eq!(master[1024], playback.frames[1024]);
+    assert!(master == playback.frames);
+    assert_eq!(master[..777], isolated[..777]);
 }
 
 #[test]
