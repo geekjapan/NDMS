@@ -586,3 +586,70 @@ fn authoritative_consolidation_rejects_lossy_clip_metadata_atomically() {
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
 }
+
+#[test]
+fn partial_script_consolidation_handles_empty_loops_and_omitted_midi_defaults() {
+    let mut session = session(json!([
+        {"type":1,"midiClips":[
+            {"startBeat":0,"lengthBeats":4,"active":true,"loop":{"begin":0,"end":2}}
+        ]},
+        {"type":1,"midiClips":[
+            {"lengthBeats":4,"loop":{"end":1},
+             "notes":[{"pitch":64,"length":0.25}],
+             "controllers":[{"beats":[0.75],"values":[1]}]}
+        ]}
+    ]));
+    let before = session.document().manifest().clone();
+    let host = host();
+    let cancel = Cancellation::default();
+    let source = r#"tool({run(){
+        const trackIds = nota.get_overview().tracks.map(t=>t.id);
+        const clips = nota.consolidate_clips({trackIds,startBeat:1,endBeat:3});
+        return clips.map(c=>[c.clipIndex,nota.get_clip_notes(c).map(n=>[n.start,n.velocity]),
+                             nota.get_clip_controllers(c).map(l=>[l.ctl,l.points])]);
+    }})"#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let output = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        output.result,
+        json!([
+            [2,[],[]], [2,[[0,1],[1,1]],[[64,[{"beat":0,"value":1}]]]]
+        ])
+    );
+    let after = session.document().manifest().clone();
+    let clips = &after["tracks"][0]["midiClips"];
+    assert_eq!(clips[0]["lengthBeats"], 1);
+    assert_eq!(clips[1]["loop"]["offset"], 3);
+    assert_eq!(clips[2]["lengthBeats"], 2);
+    assert!(clips[2]["loop"].is_null());
+    session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn script_consolidation_rejects_controller_growth_without_editing_any_track() {
+    let beats = (0..257).map(|i| i as f64 / 512.).collect::<Vec<_>>();
+    let make = |start| {
+        json!({"startBeat":start,"lengthBeats":1,
+        "controllers":[{"ctl":1,"beats":beats,"values":vec![0.5;257]}]})
+    };
+    let session = session(json!([
+        {"type":1,"midiClips":[{"lengthBeats":2,"loop":{"begin":0,"end":1}}]},
+        {"type":1,"midiClips":[make(0),make(1)]}
+    ]));
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let source = r#"tool({run(){
+        const trackIds = nota.get_overview().tracks.map(t=>t.id);
+        nota.consolidate_clips({trackIds,startBeat:0,endBeat:2});
+    }})"#;
+    assert!(
+        matches!(stage(&host(), &session, source, &Cancellation::default()),
+        Err(ScriptError::Rejected(message)) if message.contains("snapshot limit"))
+    );
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
