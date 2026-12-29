@@ -3097,14 +3097,13 @@ impl Editor {
                 pos2(x_at(0.), frame.rect.top()),
                 pos2(x_at(played), frame.rect.bottom()),
             ),
-            origin: anchor,
             material,
             grid: EditGrid {
-                meter: &target.song.meter,
+                meter: &audio_tools::local_meter(target),
                 settings: self.grid_settings,
                 zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
             },
-            clock: Some(tempo),
+            clock: Some((tempo, anchor)),
         };
         self.seek = self.audio_tools.scrub_waveform(
             &response,
@@ -3125,8 +3124,7 @@ impl Editor {
         }) {
             response.request_focus();
             if tool == tools::Tool::Split && pointer.y >= rect.top() + TIME_HEADER {
-                let beat = edit_frame.beat(pointer.x, ui.input(|input| input.modifiers.alt));
-                audio_tools::split(target, material.origin + beat, out);
+                audio_tools::split(target, beat_at(pointer.x), out);
             } else if audio_split_supported(target.data) {
                 self.anchor = played_at(pointer.x).clamp(0.0, played).round();
             }
@@ -3150,6 +3148,9 @@ impl Editor {
             wave_area.center().y,
             Stroke::new(1.0, GRID),
         );
+        if envelope {
+            edit_frame.paint_grid(&painter);
+        }
         let source_at = |x| window.mirror(axis.at(x));
         let (detail, base) = self
             .audio_tools

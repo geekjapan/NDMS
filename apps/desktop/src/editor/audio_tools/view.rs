@@ -23,6 +23,7 @@ impl Default for Viewport {
 pub(in crate::editor) struct WaveView {
     sample: Viewport,
     played: Option<Viewport>,
+    fitted: Viewport,
 }
 
 // The axis always reads left to right in playback order. Only source coordinates
@@ -59,13 +60,15 @@ impl WaveView {
         let width = ui.available_width().max(1.);
         let max_zoom = (frames as f64 * 8. / f64::from(width)).max(60.);
         let view = if fit_played {
-            self.played.get_or_insert_with(|| {
+            if self.played == Some(self.fitted) || self.played.is_none() {
                 let zoom = (window.total / (window.end - window.start)).clamp(1., max_zoom);
-                Viewport {
+                self.fitted = Viewport {
                     first: (window.played_start() / window.total).clamp(0., 1. - 1. / zoom),
                     zoom,
-                }
-            })
+                };
+                self.played = Some(self.fitted);
+            }
+            self.played.get_or_insert(self.fitted)
         } else {
             self.played = None;
             &mut self.sample

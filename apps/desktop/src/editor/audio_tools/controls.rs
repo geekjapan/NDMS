@@ -118,7 +118,7 @@ impl Handle {
             if free || (at.x - from.x).abs() <= 3.0 {
                 beat
             } else {
-                frame.grid.snap(frame.origin + beat) - frame.origin
+                frame.grid.snap(beat)
             }
         };
         let db = db && lane == Lane::Volume;
@@ -697,10 +697,9 @@ impl Controls {
             Action::Duplicate => {
                 if let Some(copy) = CopiedEnvelope::new(items, self.range, bounds) {
                     let last = edits::span(items).map_or(0.0, |(_, last, _, _)| last.beat);
-                    let at = self.range.map_or_else(
-                        || last + frame.grid.step(frame.origin + last),
-                        |range| range.end,
-                    );
+                    let at = self
+                        .range
+                        .map_or_else(|| last + frame.grid.step(last), |range| range.end);
                     if at < bounds.length - 1e-6 {
                         let (result, range) = copy.paste(items, at, false, bounds);
                         self.range = range;

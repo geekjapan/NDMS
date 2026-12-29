@@ -125,9 +125,8 @@ impl AudioTools {
         {
             let at = window.mirror(axis.at(pos.x));
             if let Some(grid) = grid {
-                let origin = target.clip.start;
                 let (beat, minimum) = if grid.settings.snap && !free {
-                    (grid.snap(origin + at) - origin, grid.step(origin).max(1e-4))
+                    (grid.snap(at), grid.step(at).max(1e-4))
                 } else {
                     (at, 1e-4)
                 };

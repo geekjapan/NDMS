@@ -69,10 +69,9 @@ pub(super) struct AudioTools {
 #[derive(Clone, Copy)]
 pub(super) struct Frame<'a> {
     pub(super) rect: Rect,
-    pub(super) origin: f64,
     pub(super) material: Material,
     pub(super) grid: EditGrid<'a>,
-    pub(super) clock: Option<&'a ndms_transport::TempoMap>,
+    pub(super) clock: Option<(&'a ndms_transport::TempoMap, f64)>,
 }
 
 struct Gesture {
@@ -600,7 +599,7 @@ impl AudioTools {
                         if horizontal && delta.x.abs() > 3.0 {
                             beats = cursor.beat - origin.beat;
                             if !modifiers.alt {
-                                let beat = frame.origin + base[*index].beat;
+                                let beat = base[*index].beat;
                                 beats = frame.grid.snap(beat + beats) - beat;
                             }
                         }
@@ -839,7 +838,7 @@ impl AudioTools {
                         .filter_map(|(i, item)| item.selected.then_some(i))
                         .collect();
                     let mut points = before.clone();
-                    let step = frame.grid.step(frame.origin);
+                    let step = frame.grid.step(0.);
                     move_points(
                         &mut points,
                         &before,
@@ -1234,25 +1233,48 @@ impl Frame<'_> {
         (nearest, curve)
     }
 
+    pub(super) fn paint_grid(self, painter: &egui::Painter) {
+        let rect = self.rect.intersect(painter.clip_rect());
+        if !rect.is_positive() {
+            return;
+        }
+        let lines = self.grid.lines(
+            self.raw_beat(rect.left()),
+            self.raw_beat(rect.right()),
+            PhraseBars::Off,
+        );
+        for beat in lines
+            .subdivisions
+            .into_iter()
+            .chain(lines.bars.into_iter().map(|(_, beat)| beat))
+        {
+            if beat > 0. && beat < self.material.length {
+                painter.vline(self.x(beat), rect.y_range(), Stroke::new(1., GRID));
+            }
+        }
+    }
+
     pub(super) fn x(self, beat: f64) -> f32 {
-        let ratio = self.clock.map_or(beat / self.material.length, |clock| {
-            let start = clock.seconds_at(self.origin);
-            (clock.seconds_at(self.origin + beat) - start)
-                / (clock.seconds_at(self.origin + self.material.length) - start)
-        });
+        let ratio = self
+            .clock
+            .map_or(beat / self.material.length, |(clock, anchor)| {
+                let start = clock.seconds_at(anchor);
+                (clock.seconds_at(anchor + beat) - start)
+                    / (clock.seconds_at(anchor + self.material.length) - start)
+            });
         self.rect.left() + self.rect.width() * ratio as f32
     }
 
     pub(super) fn raw_beat(self, x: f32) -> f64 {
         let ratio = f64::from((x - self.rect.left()) / self.rect.width()).clamp(0.0, 1.0);
-        self.clock.map_or(ratio * self.material.length, |clock| {
-            let seconds = egui::lerp(
-                clock.seconds_at(self.origin)
-                    ..=clock.seconds_at(self.origin + self.material.length),
-                ratio,
-            );
-            clock.beat_at_seconds(seconds) - self.origin
-        })
+        self.clock
+            .map_or(ratio * self.material.length, |(clock, anchor)| {
+                let seconds = egui::lerp(
+                    clock.seconds_at(anchor)..=clock.seconds_at(anchor + self.material.length),
+                    ratio,
+                );
+                clock.beat_at_seconds(seconds) - anchor
+            })
     }
 
     pub(super) fn beat(self, x: f32, free: bool) -> f64 {
@@ -1260,7 +1282,7 @@ impl Frame<'_> {
         if free {
             beat
         } else {
-            (self.grid.snap(self.origin + beat) - self.origin).clamp(0.0, self.material.length)
+            self.grid.snap(beat).clamp(0.0, self.material.length)
         }
     }
 
@@ -1284,6 +1306,19 @@ impl Frame<'_> {
     fn position(self, lane: Lane, point: Point) -> Pos2 {
         pos2(self.x(point.beat), self.y(lane, point.value))
     }
+}
+
+// Nota's grid starts at the first warp or envelope beat, regardless of
+// where the clip was placed. Ruler text still uses the song position.
+pub(super) fn local_meter(target: SelectedClip<'_>) -> ndms_transport::MeterMap {
+    let beats = target
+        .song
+        .meter
+        .at_beat(target.clip.start)
+        .marker
+        .numerator;
+    ndms_transport::MeterMap::new(&[ndms_transport::MeterMarker::new(0, beats, 4)])
+        .expect("validated clip meter")
 }
 
 pub(super) fn split(target: SelectedClip<'_>, beat: f64, out: &mut Vec<Command>) {
@@ -1444,10 +1479,7 @@ fn ramp(
     let span = end.beat - start.beat;
     if span > 1e-9 {
         if line == Line::Steps {
-            let step = frame
-                .grid
-                .step(frame.origin + start.beat)
-                .max(span / 4096.0);
+            let step = frame.grid.step(start.beat).max(span / 4096.0);
             let count = (span / step - 1e-9).ceil().max(1.0) as usize;
             for i in 0..count {
                 let left = start.beat + i as f64 * step;

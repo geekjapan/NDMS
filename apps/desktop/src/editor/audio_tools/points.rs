@@ -107,7 +107,7 @@ impl Edit {
             }
             Self::Move(delta, snap) => {
                 let by = if snap && delta != 0. {
-                    frame.grid.snap(frame.origin + first.beat + delta) - frame.origin - first.beat
+                    frame.grid.snap(first.beat + delta) - first.beat
                 } else {
                     delta
                 };

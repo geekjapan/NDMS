@@ -2559,3 +2559,94 @@ fn zoomed_loop_marker_drag_only_commits_on_release_and_preserves_the_source_phas
         assert_eq!(session.document().manifest(), &after);
     }
 }
+
+#[test]
+fn split_at_a_fractional_clip_start_uses_source_frames_or_the_local_warp_grid() {
+    for warp in [false, true] {
+        let mut clip = json!({"sample":SAMPLE, "startBeat":4.03, "reversed":true, "lengthFrames":96000,
+            "loop":{"begin":0.25,"end":2.75,"offset":0.1,"duration":7.}});
+        if warp {
+            clip["warpEnabled"] = json!(1);
+            clip["warpBeats"] = json!(4.);
+            clip["warpPlayStart"] = json!(0.4);
+            clip["warpPlayEnd"] = json!(3.75);
+        }
+        let session = session(clip);
+        let mut view = EnvelopeView::new();
+        view.editor.grid_settings.snap = true;
+        let (output, _) = view.draw(&session, 0, 4.03, vec![]);
+        let (output, _) = view.click(&session, 0, 4.03, &output, "Split");
+        let rect = wave_rect(&output);
+        let pointer = rect.left_center().lerp(rect.right_center(), 2.007 / 4.);
+        let (_, commands) = view.draw(
+            &session,
+            0,
+            4.03,
+            vec![
+                Event::PointerMoved(pointer),
+                button(pointer, true),
+                button(pointer, false),
+            ],
+        );
+        let expected = 4.03 - 0.35 + if warp { 2. - 0.25 } else { 2.007 };
+        assert!(
+            matches!(&commands[..],[Command::SplitAudioClipAtBeat{beat,..}] if (*beat-expected).abs()<1e-5),
+            "warp {warp}, expected {expected}, got {commands:?}"
+        );
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn envelope_refits_after_reverse_until_the_user_zooms_manually() {
+    let mut session = session(json!({"sample":SAMPLE,"startBeat":2., "lengthFrames":48000,
+        "sourceOffsetFrames":12000, "volumeEnvelope":[{"beat":1.,"value":0.5}]}));
+    let clip = session
+        .clip_id(
+            session.track_id(0).unwrap(),
+            ndms_session::ClipKind::Audio,
+            0,
+        )
+        .unwrap();
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 2., vec![]);
+    let (output, _) = view.click(&session, 0, 2., &output, "Envelope");
+    let rect = wave_rect(&output);
+    let point_at = |output: &FullOutput, x: f32| {
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill==AMBER &&
+            (c.center.x - rect.left() - x * rect.width()).abs() < 0.75)),
+            "point missing at {x}"
+        );
+    };
+    point_at(&output, 0.5);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetClipReversed {
+                clip,
+                reversed: true,
+            }],
+        )
+        .unwrap();
+    let (output, edits) = view.draw(&session, 0, 2., vec![]);
+    assert!(edits.is_empty());
+    point_at(&output, 0.5);
+    view.draw(
+        &session,
+        0,
+        2.,
+        wave_wheel(
+            rect.left_center().lerp(rect.right_center(), 0.25),
+            vec2(0., 1.),
+            true,
+        ),
+    );
+    session.undo(session.stamp()).unwrap();
+    let (_, edits) = view.draw(&session, 0, 2., vec![]);
+    assert!(edits.is_empty());
+    assert!((view.editor.audio_tools.view.zoom() - 2.4).abs() < 1e-6);
+}
