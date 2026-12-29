@@ -181,7 +181,10 @@ impl Assets<'_, '_> {
     fn walk(&mut self, value: &mut Value, path: &mut String) -> Result<(), SaveError> {
         if let Some(kind) = asset_kind(path) {
             let Some(reference) = value.as_str() else {
-                return if value.is_null() && kind == Asset::State {
+                return if value.is_null()
+                    && (kind == Asset::State
+                        || path == "/tracks[]/instrument/voiceSamples[]/sample")
+                {
                     Ok(())
                 } else {
                     Err(SaveError::Reference(path.clone()))
@@ -191,6 +194,7 @@ impl Assets<'_, '_> {
                 && matches!(
                     path.as_str(),
                     "/tracks[]/instrument/sampler/sample"
+                        | "/tracks[]/instrument/voiceSamples[]/sample"
                         | "/tracks[]/instrument/wavetables[]/sample"
                 )
             {
@@ -207,7 +211,6 @@ impl Assets<'_, '_> {
                     "/tracks[]/audioClips[]"
                     | "/tracks[]/takes[]"
                     | "/tracks[]/sessionSlots[]/audio"
-                    | "/tracks[]/instrument/voiceSamples[]"
                     | "/tracks[]/instrument/mosaicSamples[]"
                     | "/tracks[]/instrument/rackGrainSamples[]"
                         if !fields.contains_key("sample") =>

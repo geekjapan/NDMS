@@ -7,7 +7,7 @@ use std::f64::consts::TAU;
 use ndms_effects::{Effect, EffectObserver, Frame, ProcessContext};
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
-use ndms_project::ProjectDocument;
+use ndms_project::{ProjectDocument, ProjectError};
 use serde_json::{Value, json};
 
 use crate::dsp::{tanh_precise, xorshift32};
@@ -741,7 +741,6 @@ impl Rhythm {
         let State {
             values,
             pattern,
-            mut samples,
             effects,
             ..
         } = State::read(state, sample_rate)?;
@@ -749,31 +748,31 @@ impl Rhythm {
         if let Some(items) = optional(instrument, "voiceSamples", Value::as_array)? {
             let mut seen = [false; PADS];
             for item in items {
+                let Some(reference) =
+                    optional(item, "sample", Value::as_str)?.filter(|sample| !sample.is_empty())
+                else {
+                    continue;
+                };
                 let index = optional(item, "voice", Value::as_u64)?
                     .and_then(|index| (index < PADS as u64).then_some(index as usize))
                     .ok_or(InstrumentError::Invalid("Rhythm pad index"))?;
                 if std::mem::replace(&mut seen[index], true) {
                     return Err(InstrumentError::Invalid("duplicate Rhythm pad sample"));
                 }
-                let reference = optional(item, "sample", Value::as_str)?
-                    .filter(|sample| !sample.is_empty())
-                    .ok_or(InstrumentError::Invalid("Rhythm pad sample path"))?;
-                samples[index] = !optional(item, "synth", Value::as_bool)?.unwrap_or(false);
-                if samples[index] {
-                    let audio = crate::sample_audio(doc, reference)?.as_ref().clone();
-                    if audio.frames.is_empty() || audio.sample_rate == 0 {
-                        return Err(InstrumentError::Invalid("empty Rhythm pad sample"));
-                    }
-                    sources[index] = Some(audio);
+                if optional(item, "synth", Value::as_bool)?.unwrap_or(false) {
+                    continue;
                 }
+                let audio = match crate::sample_audio(doc, reference) {
+                    Ok(audio) => audio,
+                    // The project warns about missing files. A pad without a buffer plays its synth.
+                    Err(InstrumentError::Asset(ProjectError::MissingSample(_))) => continue,
+                    Err(error) => return Err(error),
+                };
+                if audio.frames.is_empty() || audio.sample_rate == 0 {
+                    return Err(InstrumentError::Invalid("empty Rhythm pad sample"));
+                }
+                sources[index] = Some(audio.as_ref().clone());
             }
-        }
-        if samples
-            .iter()
-            .zip(&sources)
-            .any(|(on, source)| *on && source.is_none())
-        {
-            return Err(InstrumentError::Invalid("missing Rhythm pad sample"));
         }
         let rate = sample_rate;
         let pads =

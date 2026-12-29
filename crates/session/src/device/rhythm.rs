@@ -293,6 +293,12 @@ fn voice_samples(instrument: &Value) -> Result<[Option<VoiceSample<'_>>; VOICES]
         .iter()
         .enumerate()
     {
+        let reference = match &row["sample"] {
+            Value::Null => continue,
+            Value::String(path) if path.is_empty() => continue,
+            Value::String(path) => path.as_str(),
+            _ => return Err(SessionError::MalformedField("voiceSamples.sample")),
+        };
         let voice = row["voice"]
             .as_u64()
             .and_then(|voice| usize::try_from(voice).ok())
@@ -301,10 +307,6 @@ fn voice_samples(instrument: &Value) -> Result<[Option<VoiceSample<'_>>; VOICES]
         if voice.is_some() {
             return Err(SessionError::InvalidEdit("duplicate Rhythm voice sample"));
         }
-        let reference = row["sample"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or(SessionError::MalformedField("voiceSamples.sample"))?;
         let synth = row["synth"]
             .is_null()
             .then_some(false)

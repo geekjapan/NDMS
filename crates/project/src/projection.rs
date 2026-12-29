@@ -379,7 +379,7 @@ impl Report<'_> {
             self.samples(
                 format_args!("{location}.voiceSamples"),
                 instrument.voice_samples.as_deref(),
-                true,
+                instrument.kind != Some(12),
             );
             self.samples(
                 format_args!("{location}.mosaicSamples"),
