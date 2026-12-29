@@ -83,7 +83,7 @@ impl Playback {
     }
 }
 
-fn preview_mix(
+pub(crate) fn preview_mix(
     control: &mut Control,
     session: &ProjectSession,
     touches: &[(Fader, f64)],

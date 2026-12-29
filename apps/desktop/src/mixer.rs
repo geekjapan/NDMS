@@ -1424,6 +1424,7 @@ mod tests {
     mod numeric_tests;
     mod parity_tests;
     mod routing_tests;
+    mod takeover_tests;
 
     #[test]
     fn automatic_device_rows_appear_at_the_strip_height_boundary_in_each_layout() {
