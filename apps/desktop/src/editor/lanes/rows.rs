@@ -336,10 +336,7 @@ impl<'a> Owner<'a> {
                     AutomationTarget::Volume { track }
                 }),
                 "Volume".to_owned(),
-                [
-                    0.,
-                    self.track.map_or(ndms_engine::MAX_MASTER_VOLUME, |_| 2.),
-                ],
+                [0., 2.],
                 self.track.map_or_else(
                     || {
                         self.session.document().manifest()["transport"]["masterVolume"]
@@ -1126,6 +1123,8 @@ impl ArrangementLanes {
             .is_some_and(|action| self.clipboard.edit(points, selection, action, paste_at))
     }
 
+    /// Show a row's lane. Returns the beat of a press that edits nothing: a stopped
+    /// playhead goes there, as in an empty arrangement lane.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show(
         &mut self,
@@ -1137,7 +1136,7 @@ impl ArrangementLanes {
         grid: &EditGrid<'_>,
         playhead: f64,
         out: &mut Vec<Command>,
-    ) {
+    ) -> Option<f64> {
         let owner = Owner {
             approved: &self.approved,
             card: self.card.as_ref(),
@@ -1198,7 +1197,10 @@ impl ArrangementLanes {
                 }
                 owner.choose(ui, row, None, false);
             });
-            return;
+            return response
+                .interact_pointer_pos()
+                .filter(|_| response.clicked())
+                .map(|at| scale.beat(at.x).max(0.));
         }
         let control = key.and_then(|key| row.resolve(&owner, key));
         let name = control
@@ -1276,7 +1278,10 @@ impl ArrangementLanes {
             });
         }
         let Some((mut control, mut points)) = data else {
-            return;
+            return response
+                .interact_pointer_pos()
+                .filter(|_| response.clicked())
+                .map(|at| scale.beat(at.x).max(0.));
         };
         if overridden.is_none()
             && !points.is_empty()
@@ -1351,15 +1356,26 @@ impl ArrangementLanes {
             }),
             _ => Some(control.lane.current),
         };
+        let plot = segment::Plot {
+            lane: control.lane,
+            scale,
+            rect: rect.shrink2(vec2(0., 4.)),
+        };
+        let free_press = row.free_press(ui, &response, plot, &points);
+        if let Some(Address(2, -1, param)) = key {
+            level_names(ui, plot, |level| {
+                crate::devices_editor::instrument_level_name(
+                    &owner.node["instrument"],
+                    usize::try_from(param).ok()?,
+                    level,
+                )
+            });
+        }
         row.graph(
             ui,
             response,
             session.stamp(),
-            segment::Plot {
-                lane: control.lane,
-                scale,
-                rect: rect.shrink2(vec2(0., 4.)),
-            },
+            plot,
             grid,
             &points,
             current,
@@ -1394,6 +1410,28 @@ impl ArrangementLanes {
                 );
             }
         }
+        free_press
+    }
+}
+
+/// Name a stepped control's levels at the right edge while the row has room for them
+/// (Nota ArrangementView.AutoEditor.cs:467-484).
+fn level_names(ui: &Ui, plot: segment::Plot<'_>, name: impl Fn(u16) -> Option<String>) {
+    let segment::Plot { rect, lane, .. } = plot;
+    let gap = rect.height() / f32::from(lane.levels.saturating_sub(1).max(1));
+    if lane.levels < 2 || gap < 9. {
+        return;
+    }
+    for level in 0..lane.levels {
+        if let Some(name) = name(level) {
+            ui.painter().with_clip_rect(rect.expand(4.)).text(
+                pos2(rect.right() - 6., rect.bottom() - gap * f32::from(level)),
+                Align2::RIGHT_CENTER,
+                name,
+                readable(9.),
+                color(SUBTLE),
+            );
+        }
     }
 }
 
@@ -1416,6 +1454,41 @@ fn read_points(raw: &[Value]) -> Option<Vec<Point>> {
 }
 
 impl Row {
+    /// The beat of a plain press that edits nothing: off the points, and in a selected
+    /// range a click, since a drag there moves the range (Nota
+    /// ArrangementView.AutoEditor.cs:191-198, AutoRangeMove.cs:92-109).
+    fn free_press(
+        &self,
+        ui: &Ui,
+        response: &egui::Response,
+        plot: segment::Plot<'_>,
+        points: &[Point],
+    ) -> Option<f64> {
+        let primary = PointerButton::Primary;
+        let (keys, origin) = ui.input(|input| (input.modifiers, input.pointer.press_origin()));
+        let clicked = response.clicked_by(primary) && !response.double_clicked_by(primary);
+        let at = if clicked {
+            response.interact_pointer_pos()?
+        } else {
+            origin.filter(|_| response.drag_started_by(primary))?
+        };
+        let beat = plot.scale.beat(at.x).max(0.);
+        let bends = keys.alt && plot.hit(points, at).is_some();
+        if keys.shift || bends {
+            return None;
+        }
+        let selected = self
+            .edit
+            .automation_range
+            .is_some_and(|[start, end]| (start..=end).contains(&beat));
+        (if selected {
+            clicked
+        } else {
+            plot.point_at(points, at).is_none()
+        })
+        .then_some(beat)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn graph(
         &mut self,

@@ -587,6 +587,92 @@ fn f1016_master_focus_replaces_tempo_and_respects_hidden_lanes() {
     assert!(edited["tracks"][0]["automation"].is_null());
 }
 
+/// Every hardware move begins an automation write in Nota, which shows its lane
+/// (ControlApplier.cs:62-69,117,231-254, ArrangementView.Automation.cs:158 at ea4778c2).
+#[test]
+fn f1016_a_hardware_move_shows_its_lane_except_the_master_fader() {
+    let mut panel = Panel::with_manifest(|manifest| {
+        manifest["tracks"][0]["devices"] = json!([{"builtinKind":4}]);
+        manifest["master"] = json!({"devices":[],"automation":[
+            {"target":6,"points":[{"beat":0.,"value":120.}]}
+        ]});
+    });
+    let track = panel.ui.session().track_id(0).unwrap();
+    let device = panel
+        .ui
+        .session()
+        .device_id(track, DeviceKind::Audio, 0)
+        .unwrap();
+    panel.find("Channel automation · Volume");
+    panel.find("Master tempo automation lane");
+    for (command, lane) in [
+        (
+            Command::SetPan { track, value: 0.5 },
+            "Channel automation · Pan",
+        ),
+        (
+            Command::SetDeviceParameter {
+                device,
+                index: 0,
+                value: 0.5,
+            },
+            "Channel automation · Gain",
+        ),
+        (
+            Command::SetVolume { track, value: 0.5 },
+            "Channel automation · Volume",
+        ),
+        (
+            Command::SetMasterPan { pan: -0.5 },
+            "Master automation · Pan",
+        ),
+        (
+            Command::SetMasterVolume { volume: 0.5 },
+            "Master automation · Pan",
+        ),
+    ] {
+        let before = panel.ui.session().stamp();
+        let ctx = panel.ui.ctx.clone();
+        panel
+            .ui
+            .app
+            .dispatch(Action::ControllerCommands(vec![command]), &ctx);
+        assert_ne!(panel.ui.session().stamp(), before);
+        panel.find(lane);
+    }
+
+    // Touching a fader shows its lane before the value moves.
+    let ctx = panel.ui.ctx.clone();
+    let pan = Command::SetPan { track, value: 0.25 };
+    panel
+        .ui
+        .app
+        .dispatch(Action::ControllerCommands(vec![pan]), &ctx);
+    panel.find("Channel automation · Pan");
+    let touch = crate::midi_monitor::profiles::ProfileAction::TouchFader(
+        ndms_session::AutomationTarget::Volume { track },
+        0,
+    );
+    panel
+        .ui
+        .app
+        .dispatch_ordered_profile_action(&ctx, touch, 0, false);
+    panel.find("Channel automation · Volume");
+
+    // Outside automation mode the hidden lane keeps its parameter.
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.set_automation_mode(false);
+    let ctx = panel.ui.ctx.clone();
+    let pan = Command::SetPan { track, value: 0. };
+    panel
+        .ui
+        .app
+        .dispatch(Action::ControllerCommands(vec![pan]), &ctx);
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.set_automation_mode(true);
+    panel.find("Channel automation · Volume");
+}
+
 #[test]
 fn f0988_return_filter_and_touch_edit_the_same_lane_without_changing_other_owners() {
     let mut panel = Panel::with_manifest(|manifest| {

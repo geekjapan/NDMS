@@ -635,28 +635,16 @@ impl Unit {
     }
 
     pub fn set_offline(&self, offline: bool) -> Result<(), PluginError> {
-        let mut writable = 0;
-        let result = unsafe {
-            AudioUnitGetPropertyInfo(
-                self.instance.0,
+        // The property is a hint, so a failure must leave the unit usable (PluginHost_mac.mm:96).
+        self.instance
+            .set(
                 kAudioUnitProperty_OfflineRender,
                 GLOBAL,
-                0,
-                ptr::null_mut(),
-                &mut writable,
+                &u32::from(offline),
             )
-        };
-        if result == kAudioUnitErr_InvalidProperty || (result == 0 && writable == 0) {
-            return Err(PluginError::Rejected(
-                "Audio Unit does not expose an offline-mode switch".into(),
-            ));
-        }
-        status("AudioUnitGetPropertyInfo for offline mode", result)?;
-        self.instance.set(
-            kAudioUnitProperty_OfflineRender,
-            GLOBAL,
-            &u32::from(offline),
-        )
+            .map_err(|_| {
+                PluginError::Rejected("Audio Unit does not expose an offline-mode switch".into())
+            })
     }
 
     pub fn notify_editor(&self, id: Option<u32>) -> Result<(), PluginError> {
