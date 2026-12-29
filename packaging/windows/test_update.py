@@ -94,7 +94,7 @@ class Update(test_setup.WineTest):
         shutil.copyfile(setup, candidate)
         windows_path = "C:\\" + str(candidate.relative_to(self.prefix / "drive_c")).replace("/", "\\")
         before = set(self.installed.parent.glob(".ndms-update-*"))
-        self.wine(self.desktop, windows_path, pin or digest(setup), *args, success=success)
+        self.wine(self.desktop, windows_path, pin or digest(setup), *args, success=success and args != ("abnormal",))
         if not success or args in (("cancel",), ("discard",)):
             self.assertEqual(set(self.installed.parent.glob(".ndms-update-*")), before)
             return scratch
@@ -107,8 +107,9 @@ class Update(test_setup.WineTest):
         self.assertEqual(digest(self.desktop), digest(self.fixture))
 
     def test_checks_setup_before_running_and_verifies_payload(self):
-        rejected = self.stage(self.setup, pin="0" * 64, success=False)
-        self.assertFalse((rejected / "NDMS").exists())
+        self.stage(self.probe, pin="0" * 64, success=False)
+        self.assertFalse((self.installed.parent / "restarted").exists())
+        self.stage(self.setup, pin="0" * 64, success=False)
         accepted = self.stage(self.setup)
         self.assertEqual((accepted / "verified").read_text(),
                          digest(accepted / "NDMS/licenses/package.json"))
@@ -142,6 +143,8 @@ class Update(test_setup.WineTest):
                 self.assertEqual(self.wait(record).splitlines(), ["--safe-graphics", "--", r"C:\作業 場所\song.ndms"])
             else:
                 self.assertFalse(record.exists())
+            if record.exists():
+                record.rename(scratch / "restart-log")
             self.installed.rename(scratch / "tested")
             original.rename(self.installed)
 
@@ -155,6 +158,16 @@ class Update(test_setup.WineTest):
                 self.assertEqual((scratch / "previous").read_text(), "personal")
             self.assertEqual((self.installed / "licenses/LICENSE").read_text(), "fixture 1.0.0")
             self.assertEqual(digest(self.desktop), digest(self.fixture))
+
+    def test_late_project_and_abnormal_exit_prevent_activation(self):
+        project = self.installed / "personal.ndms"
+        for mode in ("late-project", "abnormal"):
+            scratch = self.stage(self.setup, mode)
+            self.assertEqual(self.wait(scratch / "finished"), "failed")
+            self.assertEqual(digest(self.desktop), digest(self.fixture))
+            if mode == "late-project":
+                self.assertEqual(project.read_text(), "personal")
+                project.rename(scratch / "saved")
 
     def test_unknown_copy_extra_content_and_hardlinks_are_rejected(self):
         self.wine(self.fixture, success=False)

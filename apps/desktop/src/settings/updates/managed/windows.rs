@@ -54,8 +54,28 @@ fn directory(path: &Path) -> io::Result<()> {
 }
 
 fn installed() -> io::Result<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?;
-    let root = PathBuf::from(local).join("Programs/NDMS");
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::MAX_PATH,
+        UI::Shell::{CSIDL_LOCAL_APPDATA, SHGetFolderPathW},
+    };
+    let mut folder = [0; MAX_PATH as usize];
+    // SAFETY: the shell writes up to MAX_PATH UTF-16 units for this user.
+    let result = unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_LOCAL_APPDATA as i32,
+            null_mut(),
+            0,
+            folder.as_mut_ptr(),
+        )
+    };
+    let len = folder
+        .iter()
+        .position(|&c| c == 0)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    require(result == 0 && len != 0)?;
+    let root = PathBuf::from(OsString::from_wide(&folder[..len])).join("Programs/NDMS");
     require(
         root.is_absolute()
             && matches!(
@@ -285,7 +305,7 @@ const APPLY: &str = "--apply-ndms-update";
 
 #[derive(serde::Serialize, Deserialize)]
 struct Handoff {
-    parent: u32,
+    parent_handle: usize,
     active: String,
     version: String,
     manifest: String,
@@ -308,20 +328,13 @@ impl Installation {
         io::copy(&mut original, &mut File::create_new(&helper)?)?;
         let copy = locked(&helper)?;
         require(digest(&copy)? == digest(&original)?)?;
-        let job = Handoff {
-            parent: std::process::id(),
-            active: self.active.clone(),
-            version: version.to_owned(),
-            manifest: candidate.to_owned(),
-            restart: restart.is_some(),
-        };
         let mut command = Command::new(&helper);
         command
             .arg(APPLY)
             .current_dir(scratch)
             .stdin(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
-        if let Some(restart) = restart {
+        if let Some(restart) = &restart {
             command.args(restart.get_args());
             for (key, value) in restart.get_envs() {
                 if let Some(value) = value {
@@ -332,6 +345,13 @@ impl Installation {
             }
         }
         let child = command.spawn()?;
+        let job = Handoff {
+            parent_handle: duplicate_parent_for(&child)?,
+            active: self.active.clone(),
+            version: version.to_owned(),
+            manifest: candidate.to_owned(),
+            restart: restart.is_some(),
+        };
         serde_json::to_writer(child.stdin.ok_or(io::ErrorKind::BrokenPipe)?, &job)?;
         Ok(())
     }
@@ -348,25 +368,50 @@ fn check_scratch(scratch: &Path, root: &Path) -> io::Result<()> {
     directory(scratch)
 }
 
-fn wait_for_exit(pid: u32) -> io::Result<()> {
+fn duplicate_parent_for(child: &std::process::Child) -> io::Result<usize> {
     use windows_sys::Win32::{
-        Foundation::ERROR_INVALID_PARAMETER,
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
+        Foundation::DuplicateHandle,
+        System::Threading::{
+            GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        },
     };
-    require(pid != 0 && pid != std::process::id())?;
-    // SAFETY: this process handle is used only for the wait and closed exactly once.
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: both processes are live. Only the child owns the resulting handle,
+    // which stays valid even if the parent exits before the helper starts.
+    let copied = unsafe {
+        let current = GetCurrentProcess();
+        DuplicateHandle(
+            current,
+            current,
+            child.as_raw_handle(),
+            &mut handle,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            0,
+        )
+    };
+    if copied == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(handle as usize)
+}
+
+fn wait_for_exit(parent: usize) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::Threading::{GetExitCodeProcess, GetProcessId},
+    };
+    let process = parent as HANDLE;
+    let mut code = 1;
+    // SAFETY: check that the pipe supplied a process handle before waiting on it.
     unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if process.is_null() {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        let status = WaitForSingleObject(process, 120_000);
+        let pid = GetProcessId(process);
+        require(pid != 0 && pid != std::process::id())?;
+        let clean = WaitForSingleObject(process, 120_000) == WAIT_OBJECT_0
+            && GetExitCodeProcess(process, &mut code) != 0
+            && code == 0;
         CloseHandle(process);
-        require(status == WAIT_OBJECT_0)
+        require(clean)
     }
 }
 
@@ -414,7 +459,7 @@ pub(crate) fn apply_pending(
             && version.build.is_empty()
             && version > semver::Version::parse(CURRENT).unwrap(),
     )?;
-    wait_for_exit(job.parent)?;
+    wait_for_exit(job.parent_handle)?;
     let root = installed()?;
     check_scratch(scratch, &root)?;
     let candidate = scratch.join("NDMS");
@@ -425,18 +470,18 @@ pub(crate) fn apply_pending(
     probe(&candidate, &job.version)?;
     verify(&candidate, &job.version, &job.manifest)?;
     move_new(&root, &previous)?;
-    if let Err(error) =
-        verify(&previous, CURRENT, &job.active).and_then(|_| move_new(&candidate, &root))
-    {
+    if let Err(error) = move_new(&candidate, &root) {
         move_new(&previous, &root)?;
         return Err(error);
     }
-    let result = verify(&root, &job.version, &job.manifest).and_then(|_| {
-        if job.restart {
-            launch(Command::new(root.join(DESKTOP)).args(std::env::args_os().skip(2)))?;
-        }
-        Ok(())
-    });
+    let result = verify(&previous, CURRENT, &job.active)
+        .and_then(|_| verify(&root, &job.version, &job.manifest))
+        .and_then(|_| {
+            if job.restart {
+                launch(Command::new(root.join(DESKTOP)).args(std::env::args_os().skip(2)))?;
+            }
+            Ok(())
+        });
     if let Err(error) = result {
         move_new(&root, &candidate)?;
         move_new(&previous, &root)?;

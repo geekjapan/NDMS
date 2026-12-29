@@ -84,12 +84,18 @@ mod managed {
                 _ => None,
             };
             ready.schedule(restart)?;
+            if mode == "abnormal" {
+                std::process::exit(9);
+            }
             std::thread::sleep(std::time::Duration::from_millis(300));
             assert!(!scratch.join("finished").exists());
             assert_eq!(
                 fs::read_to_string(install.root.join("licenses/LICENSE"))?,
                 "fixture 1.0.0"
             );
+            if mode == "late-project" {
+                fs::write(install.root.join("personal.ndms"), "personal")?;
+            }
             if mode == "change" {
                 fs::write(scratch.join("NDMS/ndms.exe"), "changed")?;
             }
