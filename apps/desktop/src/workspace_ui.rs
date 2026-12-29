@@ -10,9 +10,9 @@ use std::{path::PathBuf, time::Instant};
 use crate::edit_grid::{GridScale, GridTarget};
 use crate::midi_monitor::cue_learn::{Transport, transport_menu};
 use crate::palette::DetachedOrigin;
-use crate::record::live_midi::MidiTake;
+use crate::record::{input_setup::SharedInputs, live_midi::MidiTake};
 use crate::settings::{
-    ConnectionPage, Language, Preferences, SessionGridOrientation, Shortcut, Translation,
+    ConnectionPage, Language, Page, Preferences, SessionGridOrientation, Shortcut, Translation,
 };
 use crate::song::ClipContent;
 use crate::theme::*;
@@ -1095,6 +1095,16 @@ impl Desktop {
             language,
             recent: &recent,
         };
+        if SharedInputs::share(
+            ctx,
+            self.recording
+                .input_layout(self.playback.asio_input(), &self.settings.current),
+        ) {
+            actions.push(Action::OpenPaletteSettings(
+                Page::Connection(ConnectionPage::Inputs),
+                egui::ViewportId::ROOT,
+            ));
+        }
         workspace.arrangement.track_menu_shortcuts = [
             Shortcut::Rename,
             Shortcut::GroupTracks,

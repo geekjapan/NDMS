@@ -10,7 +10,10 @@ use eframe::egui::{self, Context, Id, Ui};
 use ndms_session::{Command, MidiInputPort, MidiInputRouting, ProjectSession, TrackId};
 use serde_json::Value;
 
-use crate::{Action, record::midi_source_uid, settings::Settings};
+use crate::settings::{Language, Settings};
+use crate::{Action, record::midi_source_uid};
+
+pub(crate) mod menu;
 
 const PORTS: &str = "midi-track-ports";
 const EDITOR: &str = "midi-track-input-editor";
@@ -36,6 +39,8 @@ pub(crate) struct Ports {
     inputs: BTreeMap<String, Endpoint>,
     outputs: BTreeMap<String, Endpoint>,
     known: bool,
+    mpe: bool,
+    language: Language,
 }
 
 impl Ports {
@@ -44,6 +49,8 @@ impl Ports {
         let known = inventory.is_some_and(|list| list.error.is_none());
         let mut ports = Ports {
             known,
+            mpe: settings.current.midi_mpe.enabled,
+            language: settings.current.ui_language(),
             ..Default::default()
         };
         for id in settings.current.selected_midi_ports() {
@@ -161,6 +168,17 @@ pub(crate) fn overview(ctx: &Context) -> Arc<Ports> {
         ctx.request_repaint();
         Arc::default()
     })
+}
+
+/// Keeps a port's name in the UI's storage, outside the project, for when the port is away.
+fn remember_name(ctx: &Context, ports: &Ports, uid: &str) {
+    let Some(endpoint) = ports.inputs.get(uid).filter(|port| !port.name.is_empty()) else {
+        return;
+    };
+    ctx.data_mut(|data| {
+        data.get_persisted_mut_or_default::<BTreeMap<String, String>>(Id::new(NAMES))
+            .insert(uid.into(), endpoint.name.clone());
+    });
 }
 
 #[derive(Clone)]

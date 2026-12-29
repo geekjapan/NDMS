@@ -16,6 +16,7 @@ pub(crate) mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
+pub(crate) mod keys;
 pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
@@ -25,6 +26,7 @@ pub(crate) mod updates;
 pub(crate) use translations::Translation;
 #[cfg(test)]
 mod user_theme_tests;
+use keys::{FUNCTION_KEYS, is_chord, is_pressed, take_presses};
 use shortcuts::Slot;
 
 use crate::{editor::EnvelopeCommand, scripting::PaletteTool, theme};
@@ -448,12 +450,6 @@ impl Shortcut {
             EnvelopeCommand::ResetRange => Self::EnvelopeResetRange,
             EnvelopeCommand::ResetAll => Self::EnvelopeResetAll,
         }
-    }
-
-    fn is_envelope(self) -> bool {
-        EnvelopeCommand::ALL
-            .iter()
-            .any(|(command, ..)| Self::envelope(*command) == self)
     }
 
     fn is_fixed(self) -> bool {
@@ -1623,6 +1619,10 @@ impl Language {
             "Press keys…" => "キーを入力…",
             "Already assigned to" => "割り当て済み",
             "Reserved shortcut" => "予約済みのキーです",
+            "This key moves the selection here" => {
+                "ここでは選択を動かすキーのため、割り当てられません"
+            }
+            "Assign Esc" => "Escを割り当てる",
             "Primary shortcut" => "主ショートカット",
             "Alternative shortcut" => "代替ショートカット",
             "Filter names or keys" => "名前またはキーで絞り込み",
@@ -1671,6 +1671,20 @@ impl Language {
             "{count} tracks" => "{count} トラック",
             "Show in Modular" => "モジュラーで表示",
             "Record input" => "録音入力",
+            "Collapse browser" => "ブラウザーを折りたたむ",
+            "Expand browser" => "ブラウザーを広げる",
+            "Audio I/O setup…" => "オーディオ入出力の設定…",
+            "Mono inputs" => "モノラル入力",
+            "MIDI input" => "MIDI 入力",
+            "All inputs" => "すべての入力",
+            "No input" => "入力なし",
+            "{count} ports" => "{count} 個のポート",
+            "Ports and channels…" => "ポートとチャンネル…",
+            "Channel" => "チャンネル",
+            "All channels" => "すべてのチャンネル",
+            "MPE controller? Pick All channels" => {
+                "MPE コントローラーでは「すべてのチャンネル」を選びます"
+            }
             "Automation lane" => "オートメーションレーン",
             "Delete group and its tracks" => "グループとそのトラックを削除",
             "Track color" => "トラックの色",
@@ -2853,6 +2867,15 @@ impl Preferences {
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
+        // Older profiles name a shifted symbol after what it types.
+        let saved = prefs.shortcuts.values_mut();
+        for binding in saved.chain(prefs.alternate_shortcuts.values_mut().flatten()) {
+            if binding.modifiers.shift
+                && let Some(plain) = keys::unshifted(binding.logical_key)
+            {
+                binding.logical_key = plain;
+            }
+        }
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.
         let displaced = prefs.shortcuts.iter().find_map(|(&id, &binding)| {
             (!matches!(id, Fullscreen | UserTool(_))
@@ -2903,13 +2926,9 @@ impl Preferences {
                     default.logical_key,
                 );
                 let fallback = std::iter::once(alternate)
-                    .chain(
-                        Key::ALL
-                            .iter()
-                            .map(|&key| KeyboardShortcut::new(Modifiers::NONE, key)),
-                    )
+                    .chain(FUNCTION_KEYS.map(|key| KeyboardShortcut::new(Modifiers::NONE, key)))
                     .find(|&key| {
-                        valid_replacement(id, key)
+                        keys::refusal(id, key).is_none()
                             && commands().all(|(other, ..)| {
                                 prefs.binding(other) != key
                                     && prefs.slot_binding(other, Slot::Alternative) != Some(key)
@@ -2980,10 +2999,9 @@ impl Preferences {
         })
     }
 
-    pub fn piano_keys(&self) -> [Option<Key>; 34] {
+    pub fn piano_keys(&self) -> [Option<KeyboardShortcut>; 34] {
         std::array::from_fn(|index| {
             self.slot_binding(PIANO[index % PIANO.len()].0, Slot::ALL[index / PIANO.len()])
-                .map(|binding| binding.logical_key)
         })
     }
 
@@ -3046,51 +3064,68 @@ impl Preferences {
         text_focused: bool,
     ) -> Option<Key> {
         let bindings = self.bindings(command);
-        let mut found = None;
-        input.events.retain(|event| {
-            let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
-            if bindings.into_iter().flatten().any(|binding| {
-                (!text_focused || binding.modifiers.command)
-                    && (command != Quit || !cfg!(target_os = "macos") || !modifiers.ctrl)
-                    && *key == binding.logical_key
-                    && modifiers.matches_exact(binding.modifiers)
-            }));
-            if matches
-                && let Event::Key { key, .. } = event
-                && !(matches!(
-                    command,
-                    Quit | Fullscreen
-                        | OpenMenu
-                        | AutomationMode
-                        | MaximizeClip
-                        | PopOutDetail
-                        | ModularFit
-                        | ModularBypass
-                        | EditCancel
-                        | CycleDetailTab
-                        | GroupDevices
-                        | UngroupDevices
-                        | LaunchSelection
-                        | RenameSession
-                        | ToggleAssistant
-                        | PasteBounced
-                        | Consolidate
-                        | GroupTracks
-                        | UngroupTracks
-                        | Loop
-                        | ShowPlayhead
-                        | LoopRecordMode
-                        | Play
-                        | PlayPause
-                        | Stop
-                        | Record
-                        | RetryTake
-                        | Metronome
-                ) && matches!(event, Event::Key { repeat: true, .. }))
-            {
-                found.get_or_insert(*key);
+        let types_nothing = |binding: KeyboardShortcut| {
+            if command == ToggleAssistant {
+                is_chord(binding)
+            } else {
+                binding.modifiers.command || binding.modifiers.ctrl
             }
-            !matches
+        };
+        let once = matches!(
+            command,
+            Quit | Fullscreen
+                | OpenMenu
+                | AutomationMode
+                | MaximizeClip
+                | PopOutDetail
+                | ModularFit
+                | ModularBypass
+                | EditCancel
+                | CycleDetailTab
+                | GroupDevices
+                | UngroupDevices
+                | LaunchSelection
+                | RenameSession
+                | ToggleAssistant
+                | PasteBounced
+                | Consolidate
+                | GroupTracks
+                | UngroupTracks
+                | Loop
+                | ShowPlayhead
+                | LoopRecordMode
+                | Play
+                | PlayPause
+                | Stop
+                | Record
+                | RetryTake
+                | Metronome
+        );
+        // The menu repeats the keys it can show. Any other key runs its command once per press.
+        let from_menu = matches!(
+            command,
+            New | Open
+                | Save
+                | SaveAs
+                | SaveVersionWithNote
+                | Export
+                | Undo
+                | Redo
+                | Rename
+                | ZoomIn
+                | ZoomOut
+        );
+        let mut found = None;
+        take_presses(input, |key, modifiers, repeat| {
+            let Some(binding) = bindings.into_iter().flatten().find(|&binding| {
+                (!text_focused || types_nothing(binding)) && is_pressed(binding, key, modifiers)
+            }) else {
+                return false;
+            };
+            if !repeat || !once && !(from_menu && !fits_menu(binding)) {
+                found.get_or_insert(key);
+            }
+            true
         });
         found
     }
@@ -3110,24 +3145,16 @@ impl Preferences {
             .next()
             .filter(|binding| fits_menu(*binding));
         let mut runs = false;
-        input.events.retain(|event| {
-            let Event::Key {
-                key,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
+        take_presses(input, |key, modifiers, repeat| {
+            let Some(binding) = bindings
+                .into_iter()
+                .flatten()
+                .find(|&binding| is_pressed(binding, key, modifiers))
             else {
-                return true;
-            };
-            let Some(binding) = bindings.into_iter().flatten().find(|binding| {
-                *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
-            }) else {
-                return true;
+                return false;
             };
             runs |= !repeat || floating || menu_key == Some(binding);
-            false
+            true
         });
         runs
     }
@@ -3140,7 +3167,7 @@ impl Preferences {
     fn conflict(&self) -> Option<&'static str> {
         for (index, (id, _, default)) in commands().enumerate() {
             let binding = self.binding(id);
-            if binding != default && (id.is_fixed() || !valid_replacement(id, binding)) {
+            if binding != default && keys::refusal(id, binding).is_some() {
                 return Some("Reserved shortcut");
             }
             if let Some((_, label, _)) = commands().take(index).find(|(previous, ..)| {
@@ -3155,15 +3182,7 @@ impl Preferences {
 
 /// A chord or a bare F1–F12, the keys a menu item can show.
 fn fits_menu(binding: KeyboardShortcut) -> bool {
-    use Key::{F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12};
-    let modifiers = binding.modifiers;
-    modifiers.command
-        || modifiers.ctrl
-        || modifiers.alt
-        || matches!(
-            binding.logical_key,
-            F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12
-        )
+    is_chord(binding) || FUNCTION_KEYS.contains(&binding.logical_key)
 }
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -3186,104 +3205,6 @@ fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> b
         && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
         || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
             && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
-}
-
-fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
-    if PIANO.iter().any(|(id, ..)| *id == command) {
-        let key = binding.logical_key.name();
-        return binding.modifiers == Modifiers::NONE
-            && key.len() == 1
-            && key.as_bytes()[0].is_ascii_alphabetic();
-    }
-    let m = binding.modifiers;
-    let key = binding.logical_key;
-    if m.ctrl
-        || m.mac_cmd
-        || matches!(
-            key,
-            Key::Escape | Key::Tab | Key::Enter | Key::Delete | Key::Backspace
-        )
-    {
-        return false;
-    }
-    if (editor_keys::row(command).is_some() || command.clip_default().is_some())
-        && !m.command
-        && matches!(
-            key,
-            Key::ArrowUp
-                | Key::ArrowDown
-                | Key::ArrowLeft
-                | Key::ArrowRight
-                | Key::Num0
-                | Key::Num1
-                | Key::Num2
-                | Key::Num3
-                | Key::Num4
-                | Key::Num5
-                | Key::Num6
-                | Key::Num7
-                | Key::Num8
-                | Key::Num9
-        )
-    {
-        return true;
-    }
-    if m.command {
-        if cfg!(target_os = "macos")
-            && (key == Key::Q
-                || !m.alt
-                    && matches!(
-                        (m.shift, key),
-                        (false, Key::Space | Key::Backtick)
-                            | (true, Key::Num3 | Key::Num4 | Key::Num5)
-                    ))
-        {
-            return false;
-        }
-        if cfg!(target_os = "linux")
-            && m.alt
-            && !m.shift
-            && matches!(
-                key,
-                Key::F1
-                    | Key::F2
-                    | Key::F3
-                    | Key::F4
-                    | Key::F5
-                    | Key::F6
-                    | Key::F7
-                    | Key::F8
-                    | Key::F9
-                    | Key::F10
-                    | Key::F11
-                    | Key::F12
-            )
-        {
-            return false;
-        }
-        return !matches!(
-            key,
-            Key::A | Key::C | Key::V | Key::X | Key::W | Key::H | Key::M
-        );
-    }
-    if m.alt && !m.shift && key == Key::F4 && !cfg!(target_os = "macos") {
-        return false;
-    }
-    matches!(
-        key,
-        Key::F1
-            | Key::F2
-            | Key::F3
-            | Key::F4
-            | Key::F5
-            | Key::F6
-            | Key::F7
-            | Key::F8
-            | Key::F9
-            | Key::F10
-            | Key::F11
-            | Key::F12
-    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3711,7 +3632,7 @@ pub struct Settings {
     translation_error: Option<String>,
     translation_catalog: translations::Catalog,
     restart_for_settings: Option<Restart>,
-    page: Page,
+    pub(crate) page: Page,
     reveal_settings_page: bool,
     graphics: graphics::Graphics,
     appearance_editor: appearance::Editor,
@@ -5664,7 +5585,7 @@ mod tests {
                 .piano_keys()
                 .into_iter()
                 .flatten()
-                .map(|key| key.name())
+                .map(|key| key.logical_key.name())
                 .collect::<String>(),
             "AWSEDFTGYHUJKZXCV"
         );
@@ -5677,11 +5598,14 @@ mod tests {
             .shortcuts
             .insert(PianoC, KeyboardShortcut::new(Modifiers::COMMAND, Key::R));
         assert!(prefs.conflict().is_some());
+        let free = KeyboardShortcut::new(Modifiers::SHIFT, Key::R);
+        prefs.shortcuts.insert(PianoC, free);
+        assert!(prefs.conflict().is_none());
         prefs.shortcuts.insert(PianoC, bare(Key::R));
         assert!(prefs.conflict().is_none());
         let decoded: Preferences =
             serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
-        assert_eq!(decoded.piano_keys()[0], Some(Key::R));
+        assert_eq!(decoded.piano_keys()[0], Some(bare(Key::R)));
     }
 
     #[test]
