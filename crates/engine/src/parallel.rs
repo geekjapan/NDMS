@@ -199,7 +199,7 @@ impl ParallelOfflineRenderer {
         mut cue: Option<&mut [Frame]>,
     ) -> Result<(), RenderError> {
         self.check_cancelled()?;
-        self.renderer.callback_left = output.len();
+        self.renderer.callback_left = self.renderer.callback_left.max(output.len());
         for (index, block) in output.chunks_mut(MIX_FRAMES).enumerate() {
             let start = self.renderer.position();
             for worker in &mut self.workers {
