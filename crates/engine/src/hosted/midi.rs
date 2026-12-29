@@ -30,7 +30,7 @@ struct Held {
 
 #[derive(Clone, Copy)]
 struct Voice {
-    key: Key,
+    pressed: Option<Key>,
     route: BendRoute,
     pressure: bool,
     slide: bool,
@@ -43,6 +43,7 @@ pub(super) struct MidiBlock {
     messages: [Message; MAX_MIDI_EVENTS],
     len: usize,
     pedals: [PedalRoutes; 2],
+    mirrored_sustain: u16,
     deferred: VecDeque<Message>,
     suppressed: Vec<Key>,
     dropped: bool,
@@ -57,6 +58,7 @@ impl MidiBlock {
             messages: [Message::default(); MAX_MIDI_EVENTS],
             len: 0,
             pedals: [PedalRoutes::default(); 2],
+            mirrored_sustain: 0,
             deferred: VecDeque::with_capacity(MAX_DEFERRED_RELEASES),
             suppressed: Vec::with_capacity(MAX_KEYS),
             dropped: false,
@@ -92,6 +94,7 @@ impl MidiBlock {
         self.voices.fill(None);
         self.releasing.fill(false);
         self.pedals.fill(PedalRoutes::default());
+        self.mirrored_sustain = 0;
         self.deferred.clear();
         self.suppressed.clear();
         self.dropped = false;
@@ -262,10 +265,39 @@ impl MidiBlock {
             return true;
         }
         if down {
-            self.optional(event)
-        } else {
-            self.release(event)
+            return self.optional(event);
         }
+        if controller != 64 {
+            return self.release(event);
+        }
+        if self.mirrored_sustain & (1 << channel) != 0 {
+            return true;
+        }
+        if !self.release(event) {
+            return false;
+        }
+        let master = self.pedals[0].held(0);
+        for member in 0..16 {
+            if self.pedals[0].held(member) {
+                continue;
+            }
+            if channel == 0
+                && self.mirrored_sustain & (1 << member) != 0
+                && !self.release(message(offset, [0xb0 | member, 64, 0], None))
+            {
+                return false;
+            }
+            if !master
+                && self.voices[member as usize].is_some_and(|voice| voice.pressed.is_none())
+                && !self.release_route(member, offset)
+            {
+                return false;
+            }
+        }
+        if channel == 0 {
+            self.mirrored_sustain = 0;
+        }
+        true
     }
 
     fn press(&mut self, key: Key, route: Option<BendRoute>, velocity: u8, offset: usize) -> bool {
@@ -288,6 +320,14 @@ impl MidiBlock {
             return true;
         };
         if retrigger && !self.release_key(0, index, offset) {
+            return false;
+        }
+        if let Some(channel) = route.and_then(|route| route.channel().checked_sub(1))
+            && self.voices[channel as usize].is_some_and(|voice| {
+                voice.pressed.is_none() && voice.route.channel() == channel + 1
+            })
+            && !self.release_route(channel, offset)
+        {
             return false;
         }
         if self.len == MAX_MIDI_EVENTS {
@@ -327,7 +367,7 @@ impl MidiBlock {
             return 0;
         };
         self.voices[index] = Some(Voice {
-            key,
+            pressed: Some(key),
             route,
             pressure: false,
             slide: false,
@@ -344,7 +384,9 @@ impl MidiBlock {
         offset: usize,
     ) -> bool {
         for index in 0..self.voices.len() {
-            let Some(mut voice) = self.voices[index].filter(|voice| voice.key.id == id) else {
+            let Some(mut voice) =
+                self.voices[index].filter(|voice| voice.pressed.is_some_and(|key| key.id == id))
+            else {
                 continue;
             };
             let channel = index as u8;
@@ -390,12 +432,34 @@ impl MidiBlock {
             return true;
         }
         let Held { key, output } = self.keys[index].expect("active MIDI key");
-        let routed = self.voices[output as usize].is_some_and(|voice| voice.key == key);
+        let voice = self.voices[output as usize]
+            .as_mut()
+            .filter(|voice| voice.pressed == Some(key));
+        let mut reset = false;
+        if let Some(voice) = voice {
+            let master = self.pedals[0].held(0);
+            let local = self.pedals[0].held(output);
+            if master || local {
+                voice.pressed = None;
+                if output != 0 && voice.route.channel() != 0 && master {
+                    let bit = 1 << output;
+                    if !local
+                        && self.mirrored_sustain & bit == 0
+                        && !self.release(message(offset, [0xb0 | output, 64, 127], None))
+                    {
+                        return false;
+                    }
+                    self.mirrored_sustain |= bit;
+                }
+            } else {
+                reset = true;
+            }
+        }
         self.release(message(
             offset,
             [0x80 | output, key.pitch, velocity],
             Some(index as i32),
-        )) && (!routed || self.release_route(output, offset))
+        )) && (!reset || self.release_route(output, offset))
     }
 
     fn release_route(&mut self, channel: u8, offset: usize) -> bool {

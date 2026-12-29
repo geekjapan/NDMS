@@ -165,3 +165,140 @@ fn ordinary_pressure_stays_polyphonic_without_a_routed_bend() {
         ]
     );
 }
+
+fn with_pedal(doc: ProjectDocument, up: usize) -> ProjectDocument {
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["events"] = json!([
+        {"beat":0,"controller":64,"value":127},
+        {"beat":up as f64/SPB,"controller":64,"value":0}
+    ]);
+    doc.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn sustain_mirrors_the_master_to_a_fixed_channel_before_key_up() {
+    let doc = with_pedal(
+        document(json!([{
+            "pitch":60, "start":4.0/SPB, "length":4.0/SPB,
+            "mpe":{"bendRoute":[0,67],"bend":[0,2]}
+        }])),
+        12,
+    );
+    let (mut renderer, sink) = render(&doc);
+    renderer.process(&mut [[0.0; 2]; 64]);
+    assert_eq!(
+        wire(&sink),
+        [
+            (0, [0xb0, 64, 127], None),
+            (4, [0x92, 60, 127], Some(0)),
+            (4, [0xe2, 127, 127], None),
+            (8, [0xb2, 64, 127], None),
+            (8, [0x82, 60, 0], Some(0)),
+            (12, [0xb0, 64, 0], None),
+            (12, [0xb2, 64, 0], None),
+            (12, [0xe2, 0, 64], None),
+        ]
+    );
+}
+
+#[test]
+fn sustain_reserves_members_until_the_master_pedal_is_up() {
+    let doc = with_pedal(
+        document(json!([
+            {"pitch":60,"start":4.0/SPB,"length":4.0/SPB,"mpe":{"bendRoute":[0,1536],"bend":[0,24]}},
+            {"pitch":61,"start":12.0/SPB,"length":4.0/SPB,"mpe":{"bendRoute":[0,1536],"bend":[0,-48]}},
+            {"pitch":62,"start":20.0/SPB,"length":4.0/SPB,"mpe":{"bendRoute":[0,1536],"bend":[0,48]}}
+        ])),
+        20,
+    );
+    let (mut renderer, sink) = render(&doc);
+    renderer.process(&mut [[0.0; 2]; 64]);
+    assert_eq!(
+        wire(&sink),
+        [
+            (0, [0xb0, 64, 127], None),
+            (4, [0x91, 60, 127], Some(0)),
+            (4, [0xe1, 127, 95], None),
+            (8, [0x81, 60, 0], Some(0)),
+            (12, [0x92, 61, 127], Some(0)),
+            (12, [0xe2, 0, 0], None),
+            (16, [0x82, 61, 0], Some(0)),
+            (20, [0xb0, 64, 0], None),
+            (20, [0xe1, 0, 64], None),
+            (20, [0xe2, 0, 64], None),
+            (20, [0x91, 62, 127], Some(0)),
+            (20, [0xe1, 127, 127], None),
+            (24, [0x81, 62, 0], Some(0)),
+            (24, [0xe1, 0, 64], None),
+        ]
+    );
+}
+
+#[test]
+fn full_member_zone_plays_the_sixteenth_key_on_the_master_without_stealing() {
+    let notes = (0..16)
+        .map(|i| {
+            json!({
+                "pitch":48+i,"start":i as f64/SPB,"length":32.0/SPB,
+                "mpe":{"bendRoute":[0,1536],"bend":[0,24]}
+            })
+        })
+        .collect();
+    let (mut renderer, sink) = render(&document(notes));
+    renderer.process(&mut [[0.0; 2]; 64]);
+    let events = wire(&sink);
+    assert_eq!(events.len(), 62);
+    for index in 0..16 {
+        let channel = (index as u8 + 1) % 16;
+        let pitch = index as u8 + 48;
+        assert!(events.contains(&(index, [0x90 | channel, pitch, 127], Some(index as i32))));
+        assert!(events.contains(&(index + 32, [0x80 | channel, pitch, 0], Some(index as i32))));
+        if channel != 0 {
+            assert!(events.contains(&(index, [0xe0 | channel, 127, 95], None)));
+            assert!(events.contains(&(index + 32, [0xe0 | channel, 0, 64], None)));
+        }
+    }
+}
+
+#[test]
+fn reserved_and_switch_controllers_are_never_used_for_bends() {
+    for cc in [6, 38, 64, 65, 66, 67, 68, 69, 96, 97, 98, 99, 100, 101] {
+        let route = 65 | ((cc + 1) << 12);
+        let doc = document(json!([{"pitch":60,"length":8.0/SPB,
+            "mpe":{"bendRoute":[0,route],"bend":[0,2],"pressure":[0,1]}}]));
+        let (mut renderer, sink) = render(&doc);
+        renderer.process(&mut [[0.0; 2]; 64]);
+        assert_eq!(
+            wire(&sink),
+            [
+                (0, [0x90, 60, 127], Some(0)),
+                (0, [0xd0, 127, 0], None),
+                (8, [0x80, 60, 0], Some(0)),
+                (8, [0xd0, 0, 0], None)
+            ]
+        );
+    }
+}
+
+#[test]
+fn saturated_packet_defers_the_member_release_and_resets_in_order() {
+    let doc = document(json!([{"pitch":60,"length":80.0/SPB,
+        "mpe":{"bendRoute":[0,1536],"bend":[0,24],"pressure":[0,1],"slide":[0,0]}}]));
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["events"] = json!(vec![
+        json!({"beat":70.0/SPB,"controller":1,"value":42}); ndms_plugins::wire::MAX_MIDI_EVENTS
+    ]);
+    let (mut renderer, sink) = render(&doc.with_manifest(manifest).unwrap());
+    renderer.process(&mut [[0.0; 2]; 192]);
+    let events = wire(&sink);
+    assert_eq!(events.len(), ndms_plugins::wire::MAX_MIDI_EVENTS + 8);
+    assert_eq!(
+        events[events.len() - 4..],
+        [
+            (128, [0x81, 60, 0], Some(0)),
+            (128, [0xe1, 0, 64], None),
+            (128, [0xd1, 0, 0], None),
+            (128, [0xb1, 74, 64], None),
+        ]
+    );
+}
