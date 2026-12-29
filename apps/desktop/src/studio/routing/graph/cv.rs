@@ -331,10 +331,19 @@ impl Editor {
                     picker.selected = 0;
                 }
                 let query = picker.query.trim().to_lowercase();
-                let parameters = session
-                    .cv_parameters(picker.device)
-                    .filter(|(_, info)| info.name.to_lowercase().contains(&query))
-                    .collect::<Vec<_>>();
+                let matches = |(_, info): &(usize, ndms_effects::ParameterInfo)| {
+                    info.name.to_lowercase().contains(&query)
+                };
+                let parameters: Vec<_> = match picker.pick {
+                    Pick::Source(_) => session
+                        .cv_source_parameters(picker.device)
+                        .filter(matches)
+                        .collect(),
+                    Pick::Target(_) => session
+                        .cv_parameters(picker.device)
+                        .filter(matches)
+                        .collect(),
+                };
                 let move_selection = ui.input_mut(|i| {
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                         1

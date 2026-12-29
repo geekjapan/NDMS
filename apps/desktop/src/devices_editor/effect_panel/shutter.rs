@@ -722,6 +722,26 @@ mod tests {
     }
 
     #[test]
+    fn map_selects_the_pattern_output_in_one_edit() {
+        let ctx = test_context();
+        let mut song = session(19);
+        let before = song.document().manifest().clone();
+        tab(&ctx, &song, "Pattern");
+        let target = text_position(&frame(&ctx, &song, vec![]).0.shapes, "Off");
+        frame(&ctx, &song, click(target));
+        let map = text_position(&frame(&ctx, &song, vec![]).0.shapes, "Map");
+        let edits = frame(&ctx, &song, click(map)).1;
+        assert_eq!(changed(&edits, TARGET), 1.0);
+        song.apply_manual(song.stamp(), &edits).unwrap();
+        let after = song.document().manifest().clone();
+        assert_eq!(after["tracks"][0]["devices"][0]["params"][TARGET], 1.0);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &after);
+    }
+
+    #[test]
     fn every_pattern_tool_commits_once_and_restores_in_one_undo() {
         for (tool, start, end, expected) in [
             ("Draw", 0, 2, vec![(28, 0.25), (30, 0.75)]),
