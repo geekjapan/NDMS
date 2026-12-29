@@ -92,7 +92,7 @@ fn verify_looped_callbacks(
             renderer,
             workers: _workers,
         } = prepare(app, ctx, callback)?;
-        assert_eq!(renderer.main_latency(), callback);
+        assert_eq!(renderer.main_latency(), BLOCK);
         let (mut control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
         control.play();
         let mut output = vec![0.0; FRAMES * 4];
@@ -118,12 +118,12 @@ fn verify_looped_callbacks(
         }
         assert_eq!(wraps, 2);
         assert!(
-            output[..(FIRST_IMPULSE + callback) * 2]
+            output[..(FIRST_IMPULSE + BLOCK) * 2]
                 .iter()
                 .all(|&sample| sample == 0.0)
         );
-        assert_eq!(output[(DRY_IMPULSE + callback) * 2 + 1], dry_impulse);
-        let aligned = &output[callback * 2..(callback + LOOP_FRAMES * 2) * 2];
+        assert_eq!(output[(DRY_IMPULSE + BLOCK) * 2 + 1], dry_impulse);
+        let aligned = &output[BLOCK * 2..(BLOCK + LOOP_FRAMES * 2) * 2];
         assert!(
             aligned[..LOOP_FRAMES * 2]
                 .iter()

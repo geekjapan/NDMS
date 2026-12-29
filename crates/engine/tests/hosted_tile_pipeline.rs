@@ -242,17 +242,17 @@ fn realtime_impulse_stays_aligned_when_callback_has_to_use_dry_fallback() {
     .unwrap();
     let mut renderer =
         Renderer::prepare_with_hosted_inserts(&document, RATE, vec![insert]).unwrap();
-    let latency = CALLBACK + INTRINSIC;
+    let latency = 64 + INTRINSIC;
     assert_eq!(renderer.main_latency(), latency);
-    let mut rendered = [[0.0; 2]; 3 * CALLBACK];
+    assert_eq!(renderer.track_tap_latency(0), Some(latency));
+    let mut rendered = [[0.0; 2]; 2 * CALLBACK + BLOCK_FRAMES];
     let (first, rest) = rendered.split_at_mut(CALLBACK);
     let (second, third) = rest.split_at_mut(CALLBACK);
     renderer.process(first);
     renderer.process(second);
-    assert_eq!(
-        renderer.hosted_telemetry().underruns,
-        (CALLBACK / BLOCK_FRAMES) as u64
-    );
+    // The first tile primes the pipeline. Both callbacks finish with the worker gated.
+    let missed = (2 * CALLBACK / 64 - 1) as u64;
+    assert_eq!(renderer.hosted_telemetry().underruns, missed);
 
     fs::write(root.path().join("run-dsp"), []).unwrap();
     renderer
@@ -260,8 +260,8 @@ fn realtime_impulse_stays_aligned_when_callback_has_to_use_dry_fallback() {
         .unwrap();
     renderer.process(third);
     let telemetry = renderer.hosted_telemetry();
-    assert_eq!(telemetry.underruns, (CALLBACK / BLOCK_FRAMES) as u64);
-    assert_eq!(telemetry.late_blocks, (CALLBACK / BLOCK_FRAMES) as u64);
+    assert_eq!(telemetry.underruns, missed);
+    assert_eq!(telemetry.late_blocks, missed);
     assert_eq!(
         impulses(&rendered),
         [(
@@ -319,12 +319,16 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
         .enable_device_hybrid(&document, 0, Default::default())
         .unwrap()
         .expect("hosted processing can coexist with arrangement clip workers");
-    assert_eq!(renderer.main_latency(), CALLBACK + INTRINSIC);
+    assert_eq!(renderer.main_latency(), 64 + INTRINSIC);
+    assert_eq!(
+        renderer.hosted_telemetry().minimum_pipeline_frames,
+        CALLBACK as u64
+    );
 
     let mut rendered = [[0.0; 2]; 2 * CALLBACK];
     let began = renderer.begin_device_hybrid_callback().unwrap();
-    renderer.process(&mut rendered[..CALLBACK]);
-    renderer.finish_device_hybrid_callback(CALLBACK, began);
+    renderer.process(&mut rendered[..64]);
+    renderer.finish_device_hybrid_callback(64, began);
     let stats = observer.stats(true);
     assert_eq!(stats.anticipative_tracks, 2);
     assert_eq!(stats.live_tracks, 1);
@@ -345,12 +349,14 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
     for root in worker_roots {
         fs::write(root.join("run-dsp"), []).unwrap();
     }
-    renderer
-        .wait_for_pending_hosted_insert_wet(Instant::now() + TIMEOUT)
-        .unwrap();
-    let began = renderer.begin_device_hybrid_callback().unwrap();
-    renderer.process(&mut rendered[CALLBACK..]);
-    renderer.finish_device_hybrid_callback(CALLBACK, began);
+    for tile in rendered[64..].chunks_exact_mut(64) {
+        renderer
+            .wait_for_pending_hosted_insert_wet(Instant::now() + TIMEOUT)
+            .unwrap();
+        let began = renderer.begin_device_hybrid_callback().unwrap();
+        renderer.process(tile);
+        renderer.finish_device_hybrid_callback(tile.len(), began);
+    }
 
     let telemetry = renderer.hosted_telemetry();
     assert_eq!(telemetry.inserts, 2);
@@ -358,7 +364,7 @@ fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
     assert_eq!(
         impulses(&rendered),
         [(
-            IMPULSE + CALLBACK + INTRINSIC,
+            IMPULSE + 64 + INTRINSIC,
             [
                 0.25 * FRAC_1_SQRT_2,
                 0.25 * FRAC_1_SQRT_2 + 0.125 * FRAC_1_SQRT_2
@@ -437,7 +443,7 @@ fn changed_live_latency_requires_preparation_and_keeps_fallback_aligned() {
     };
     assert_eq!(info.latency_frames, u32::from(INITIAL));
 
-    let latency = CALLBACK + usize::from(INITIAL);
+    let latency = 64 + usize::from(INITIAL);
     assert_eq!(endpoint.latency_frames() as usize, latency);
     let control = Arc::new(Mutex::new(control));
     let insert =
