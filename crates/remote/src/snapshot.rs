@@ -549,7 +549,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
     let playing = matches!(transport.state(), PlaybackState::Playing { .. });
     let recording = transport.state() == (PlaybackState::Playing { recording: true });
     let tp = json!({"t":"tp","play":playing,"rec":recording,"loop":core.flags.loop_on,"met":core.flags.metronome,
-        "pos":(playhead * 1000.0).round() / 1000.0, "bpm":(transport.tempo().bpm_at(playhead) * 100.0).round() / 100.0,
+        "pos":(playhead * 1000.0).round() / 1000.0, "bpm":(transport.tempo().clock_bpm(playhead) * 100.0).round() / 100.0,
         "ls":loop_start,"le":loop_end,"can":session.can_undo()});
     let mix = json!({"t":"mix","ch":mixer_rows,"m":master});
     let mut extras = if core.presentation_generation == stamp.generation {

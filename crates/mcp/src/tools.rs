@@ -1050,7 +1050,7 @@ pub(crate) fn query(
     let bpm = || {
         session
             .playback_tempo()
-            .map(|tempo| tempo.bpm_at(state.position_beats))
+            .map(|tempo| tempo.clock_bpm(state.position_beats))
             .map_err(|_| "Project tempo map is invalid".to_string())
     };
     match name {

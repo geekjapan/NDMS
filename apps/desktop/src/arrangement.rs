@@ -3853,7 +3853,7 @@ impl Arrangement {
                     &edit,
                     selected || response.is_some_and(egui::Response::hovered),
                     detail,
-                    song.tempo.bpm_at(self.playhead),
+                    song.tempo.clock_bpm(self.playhead),
                 );
             }
         }

@@ -165,7 +165,7 @@ pub(crate) fn add_prepared_audio(
     let tempo = TempoMap::from_manifest(&edit.manifest)
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
     let info = asset.info();
-    let length = info.frames as f64 / f64::from(info.sample_rate) * tempo.bpm_at(beat) / 60.0;
+    let length = info.frames as f64 / f64::from(info.sample_rate) * tempo.clock_bpm(beat) / 60.0;
     let existing = slot.index(edit)?.map(|_| slot.existing(edit)).transpose()?;
     write_prepared_audio(edit, slot, asset, length, existing)
 }
@@ -218,7 +218,7 @@ pub(crate) fn insert_imported_audio(
     let tempo = TempoMap::from_manifest(&edit.manifest)
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
     clip["lengthFrames"] = json!(frames);
-    let length = audio_duration(&clip, frames, sample_rate)?.beats(tempo.bpm_at(beat));
+    let length = audio_duration(&clip, frames, sample_rate)?.beats(tempo.clock_bpm(beat));
     validate_number(
         length,
         f64::MIN_POSITIVE,

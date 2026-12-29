@@ -276,7 +276,7 @@ impl Editor {
             ui.separator();
             match self.panel.tab {
                 Tab::Pattern => {
-                    let bpm = workspace.song.tempo.bpm_at(beat);
+                    let bpm = workspace.song.tempo.clock_bpm(beat);
                     let preview_available = playback.click_preview_available();
                     if !preview_available || !playback.click_preview_requested() {
                         Self::set_preview(&mut self.panel, playback, None);

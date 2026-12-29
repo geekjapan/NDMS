@@ -35,7 +35,7 @@ impl Clock {
             .and_then(|snapshot| snapshot.session_meter)
             .map(|meter| MeterMarker::new(0, meter.numerator.into(), meter.denominator.into()));
         let bpm = if song.automated_tempo {
-            song.tempo.bpm_at(beat)
+            song.tempo.clock_bpm(beat)
         } else {
             session.map_or(song.base_bpm, |snapshot| snapshot.session_bpm)
         };

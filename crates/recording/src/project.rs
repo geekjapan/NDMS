@@ -850,7 +850,7 @@ impl Timeline {
             self.beat(start + offset as u64)
         } else {
             let beat = self.beat(start);
-            beat + offset as f64 * self.map.bpm_at(beat) / (60.0 * f64::from(self.rate))
+            beat + offset as f64 * self.map.clock_bpm(beat) / (60.0 * f64::from(self.rate))
         }
     }
 

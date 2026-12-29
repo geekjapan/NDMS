@@ -576,7 +576,7 @@ impl Index {
                 if let Ok(tempo) = ndms_transport::TempoMap::from_manifest(document.manifest())
                     && ui.button("Project tempo ±5%").clicked()
                 {
-                    let bpm = tempo.bpm_at(beat.max(0.));
+                    let bpm = tempo.clock_bpm(beat.max(0.));
                     filter.min = (bpm * 0.95).floor();
                     filter.max = (bpm * 1.05).ceil();
                     ui.close();

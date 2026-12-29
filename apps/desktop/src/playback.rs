@@ -3843,7 +3843,7 @@ impl Playback {
         }
         self.cv_monitors
             .as_ref()?
-            .active(session, self.snapshot?, tempo.bpm_at(self.beat))
+            .active(session, self.snapshot?, tempo.clock_bpm(self.beat))
     }
 
     pub(crate) fn mosaic_progress(

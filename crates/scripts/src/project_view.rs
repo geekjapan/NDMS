@@ -526,7 +526,7 @@ impl Transport {
             .playback_tempo()
             .map_err(|_| ScriptError::Input("project tempo map is invalid"))?;
         Ok(Self {
-            bpm: tempo.bpm_at(live.position_beats),
+            bpm: tempo.clock_bpm(live.position_beats),
             playing: live.playing,
             position_beats: live.position_beats,
             loop_enabled: stored["loopOn"].as_bool().unwrap_or(false),

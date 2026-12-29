@@ -833,7 +833,7 @@ pub(super) fn waveform(
         frame,
         &edit,
         adsr_handles,
-        target.song.tempo.bpm_at(position),
+        target.song.tempo.clock_bpm(position),
     );
     paint_audio_ruler(
         &painter,
