@@ -604,7 +604,7 @@ pub(super) fn renderer(
             u64::MAX
         } else {
             duration
-                .checked_add(mixer.main_latency() as u64)
+                .checked_add(mixer.output_latency() as u64)
                 .and_then(|frames| frames.checked_add(tail))
                 .ok_or_else(|| {
                     RenderError::InvalidSetting("insert tail exceeds the timeline".into())

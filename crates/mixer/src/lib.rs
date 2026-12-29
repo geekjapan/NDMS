@@ -246,7 +246,7 @@ impl Mixer {
         );
     }
 
-    /// Overwrite outputs and deliver compensated detector audio and automation
+    /// Overwrite outputs and deliver detector audio and automation
     /// to each insert. The caller applies detector gain and dry/wet as defined
     /// by its DSP. Cue is the same length as Main when supplied.
     pub fn process_inserts(
@@ -546,6 +546,7 @@ impl Mixer {
                 }
                 match operation {
                     graph::Operation::Source(_, node) => boundary(*node, buffer),
+                    graph::Operation::Compensation => {} // The input delay produced this buffer.
                     graph::Operation::Effect { id, lanes } => {
                         let sidechain = match key {
                             Some(key) => key.render(ready, block.len(), history_offset),
@@ -772,7 +773,15 @@ impl Mixer {
         self.graph.track_latency(track)
     }
 
+    /// Direct-path compensation plus master inserts, excluding extra ordinary bus delays.
     pub fn main_latency(&self) -> usize {
+        self.graph
+            .flat_main_latency
+            .unwrap_or_else(|| self.output_latency())
+    }
+
+    /// The latest path can trail the direct signal through ordinary groups and returns.
+    pub fn output_latency(&self) -> usize {
         self.graph.stages[self.graph.main].arrival
     }
 

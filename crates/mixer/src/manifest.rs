@@ -29,6 +29,7 @@ pub(crate) struct Strip {
     pub parent: Option<usize>,
     pub main: Option<usize>,
     pub source_latency: SourceLatency,
+    pub latency: usize,
     pub return_bus: Option<usize>,
     pub mute: bool,
     pub solo: bool,
@@ -63,7 +64,8 @@ pub(crate) struct Insert {
 
 pub(crate) struct Manifest {
     pub strips: Vec<Strip>,
-    pub main_routing: bool,
+    /// Ordinary routing compensates each live strip to this latency before its fader.
+    pub flat_latency: Option<usize>,
     pub law: PanLaw,
     pub cue_gain: f32,
 }
@@ -89,8 +91,8 @@ impl Manifest {
             if matches!(strip.kind, Kind::Audio | Kind::Instrument) {
                 strip.source_latency = source_latency(index);
             }
-            let latency = strip.prepare_latency(&mut effect_latency)?;
-            max_latency = max_latency.max(latency);
+            strip.prepare_latency(&mut effect_latency)?;
+            max_latency = max_latency.max(strip.latency);
             if let SourceLatency::Frozen(Some(frames)) = strip.source_latency {
                 min_print = min_print.min(frames);
                 main_routing |= frames > u16::MAX as usize;
@@ -111,7 +113,7 @@ impl Manifest {
         };
         Ok(Self {
             strips,
-            main_routing,
+            flat_latency: (!main_routing).then_some(max_latency),
             law,
             cue_gain: number(&doc["mixer"], "cueVolume", 1.0)?.clamp(0.0, 2.0),
         })
@@ -122,15 +124,16 @@ impl Strip {
     fn prepare_latency(
         &mut self,
         effect_latency: &mut impl FnMut(EffectId) -> usize,
-    ) -> Result<usize, MixerError> {
-        let mut total = self.source_latency.frames();
+    ) -> Result<(), MixerError> {
+        self.latency = self.source_latency.frames();
         for insert in &mut self.effects {
             insert.latency = effect_latency(insert.id);
-            total = total
+            self.latency = self
+                .latency
                 .checked_add(insert.latency)
                 .ok_or(MixerError::LatencyOverflow)?;
         }
-        Ok(total)
+        Ok(())
     }
 
     fn read(
@@ -186,6 +189,7 @@ impl Strip {
             parent,
             main,
             source_latency: SourceLatency::Live(0),
+            latency: 0,
             return_bus,
             mute: setting(node, "mute", false)?,
             solo: setting(node, "solo", false)?,

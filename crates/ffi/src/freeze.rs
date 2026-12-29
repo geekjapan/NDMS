@@ -471,8 +471,10 @@ mod tests {
         };
         let mut expected = [[0.0; 2]; 512];
         expected[273] = [0.1875, 0.0];
-        let unmuted = render(None, false);
-        assert_eq!(unmuted.iter().map(|frame| frame[0]).sum::<f32>(), 0.1875);
+        let mut legacy_mix = [[0.0; 2]; 512];
+        legacy_mix[257] = [0.125, 0.0];
+        legacy_mix[273] = [0.0625, 0.0];
+        assert!(render(None, false) == legacy_mix);
         assert!(render(Some(0), false) == expected);
         assert!(render(Some(0), true) == expected);
         let legacy = render(None, true);

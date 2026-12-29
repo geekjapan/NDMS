@@ -1666,7 +1666,11 @@ fn assert_print_output(doc: &ProjectDocument, rate: u32, delay: usize, expected:
 
 fn ordinary_sends_project(root: &Path, pulse: usize) -> ProjectDocument {
     let doc = project_with_audio(root, 1, 512, |_, frame| {
-        if frame == pulse { [0.125, 0.0] } else { [0.0; 2] }
+        if frame == pulse {
+            [0.125, 0.0]
+        } else {
+            [0.0; 2]
+        }
     });
     let mut manifest = doc.manifest().clone();
     let tracks = manifest["tracks"].as_array_mut().unwrap();
@@ -1740,8 +1744,9 @@ fn whole_mix_keeps_the_last_sample_through_two_ordinary_groups_and_a_return() {
     )
     .unwrap();
     let mut expected = vec![[0.0; 2]; 560];
-    expected[543] = [0.0625, 0.0];
-    expected[559] = [0.125, 0.0];
+    // The clip's 3 ms edge fade leaves 1/144 of the pulse at its final frame.
+    expected[543] = [0.0625 / 144.0, 0.0];
+    expected[559] = [0.125 / 144.0, 0.0];
     assert_eq!(report.frames, 560);
     assert_eq!(Audio::read(&path).unwrap().frames, expected);
 }
