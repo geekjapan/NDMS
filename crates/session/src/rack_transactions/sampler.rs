@@ -8,7 +8,37 @@ use ndms_instruments::{
 };
 use ndms_racks::{EmbeddedSample, Payload, RackKind, RackState};
 
-use crate::SessionError;
+use crate::{RackEdit, SessionError, edit::Candidate, identity::DevicePosition};
+
+pub(crate) fn install_pad_sampler(
+    batch: &mut Candidate<'_>,
+    position: DevicePosition,
+    rack: &mut RackState,
+    outer: Option<usize>,
+    chain: usize,
+) -> Result<(), SessionError> {
+    let instrument = &rack.chains[chain].instrument;
+    if instrument.kind == 1 && instrument.plugin_id.is_empty() {
+        return Ok(());
+    }
+    let host = outer.map_or(-1, |index| ndms_racks::grouping::DRUM_BASE - index as i32);
+    let edit = RackEdit::SetChainInstrument {
+        chain,
+        instrument_kind: 1,
+    };
+    super::chain::apply(
+        rack,
+        &mut batch.manifest,
+        ndms_racks::links::LinkOwner::Track(position.track),
+        host,
+        &edit,
+        &mut None,
+    )?;
+    // Parameter indices from the old instrument do not describe Sampler controls.
+    rack.mappings
+        .retain(|entry| entry.chain != chain as i32 || entry.device != -1);
+    super::grain::remap(batch, position, host, &edit, None)
+}
 
 pub(super) fn apply(
     rack: &mut RackState,
