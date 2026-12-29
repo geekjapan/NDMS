@@ -4,9 +4,12 @@
 //! holds one clip and one device, and Nota renders it in calls of 8192 frames.
 //! The clip has gaps that are long enough to put every device to sleep.
 
+use std::path::Path;
+
 use ndms_engine::Renderer;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
+use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
 use serde_json::{Value, json};
 
 type Frame = [f32; 2];
@@ -53,14 +56,18 @@ fn device_params(kind: u32, changed: &[(usize, f32)]) -> Vec<f32> {
 fn play(project: &Value, rate: u32, last: usize, span: usize) -> Vec<Frame> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("samples")).unwrap();
+    play_in(dir.path(), project, rate, last, span)
+}
+
+fn play_in(dir: &Path, project: &Value, rate: u32, last: usize, span: usize) -> Vec<Frame> {
     Audio {
         sample_rate: RATE,
         frames: clip(98_304),
     }
-    .write_wav(&dir.path().join("samples/clip.wav"))
+    .write_wav(&dir.join("samples/clip.wav"))
     .unwrap();
-    std::fs::write(dir.path().join("project.json"), project.to_string()).unwrap();
-    let doc = ProjectDocument::open(dir.path()).unwrap();
+    std::fs::write(dir.join("project.json"), project.to_string()).unwrap();
+    let doc = ProjectDocument::open(dir).unwrap();
     Renderer::prepare(&doc, rate)
         .unwrap()
         .render((last + 1).next_multiple_of(CALL), span)
@@ -703,6 +710,115 @@ fn devices_follow_the_tempo_map_of_nota() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+// Nota refuses a lane only on the settings of `isLatencyConfigurationParam` (Device.h 107-119).
+// The look-ahead of a device follows its lane while the song keeps the prepared compensation
+// (Compressor.cpp 76-78, Ceiling.cpp 88-92, AutoGain.cpp 199-201, EngineDeviceParams.cpp 126-138).
+#[test]
+fn look_ahead_lanes_match_nota_pcm() {
+    assert_pins(&[
+        Pin {
+            name: "Compressor look-ahead",
+            kind: 1,
+            params: &[(0, -3e+01), (1, 6.0)],
+            lanes: &[(
+                7,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 5.0),
+                    (0.4059583333333333, 5.0),
+                    (0.4059583333333333, 2.0),
+                ],
+            )],
+            expected: &[
+                (745, [0.11256605, 0.037522018]),
+                (2247, [0.055621337, 0.052284054]),
+                (3756, [0.051005866, -0.026483817]),
+            ],
+        },
+        Pin {
+            name: "Ceiling look-ahead",
+            kind: 14,
+            params: &[(0, -9.0), (1, 6.0)],
+            lanes: &[(
+                5,
+                &[
+                    (0.0, 3.0),
+                    (0.030958333333333334, 3.0),
+                    (0.030958333333333334, 9.0),
+                    (0.4059583333333333, 9.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (2140, [0.13300891, 0.10231454]),
+                (3642, [0.14394303, -0.083966754]),
+                (5143, [0.09452528, -0.042011235]),
+            ],
+        },
+        Pin {
+            name: "Ceiling true peak",
+            kind: 14,
+            params: &[(0, -9.0), (1, 6.0)],
+            lanes: &[(
+                7,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 1.0),
+                    (0.4059583333333333, 1.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (2065, [-0.13918838, -0.009942027]),
+                (3607, [0.15714692, -0.10571701]),
+                (5116, [-0.18218747, -0.045546867]),
+            ],
+        },
+        Pin {
+            name: "Level safe",
+            kind: 18,
+            params: &[(7, 0.0)],
+            lanes: &[(
+                7,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 1.0),
+                    (0.4059583333333333, 1.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (1708, [-0.035907764, -0.102199025]),
+                (3215, [-0.124296114, -0.110485435]),
+                (4722, [0.09943689, -0.11877184]),
+            ],
+        },
+        Pin {
+            name: "Level response",
+            kind: 18,
+            params: &[(7, 1.0)],
+            lanes: &[(
+                4,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 1.0),
+                    (0.4059583333333333, 1.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (560, [0.15467961, 0.0690534]),
+                (2061, [-0.0027621358, -0.019334951]),
+                (3562, [-0.060766988, 0.024859222]),
+            ],
+        },
+    ]);
+}
+
 // EqDsp.cpp 254-307 designs the linear-phase kernel once per call and fades to it.
 #[test]
 fn linear_phase_eq_lanes_match_nota_pcm() {
@@ -1008,4 +1124,159 @@ fn notes_restart_a_moving_shutter_pattern_like_nota() {
         })
         .collect();
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+// RackDevice.cpp 60-79, 221 and 266. A rack aligns its paths by the look-aheads at the start of
+// each call.
+#[test]
+fn racks_follow_a_moving_look_ahead_like_nota() {
+    let child = |kind: u32, changed: &[(usize, f32)]| Child {
+        kind: kind as i32,
+        params: device_params(kind, changed),
+        ..Child::default()
+    };
+    let play_rack = |rack: &RackState, automation: Value, last: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["samples", "plugin-states"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("plugin-states/rack.bin"),
+            rack.encode().unwrap(),
+        )
+        .unwrap();
+        let project = song(json!([{
+            "type":0, "volume":1, "pan":0,
+            "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+            "devices":[{"builtinKind":5, "state":"plugin-states/rack.bin"}],
+            "automation":[automation]
+        }]));
+        play_in(dir.path(), &project, RATE, last, CALL)
+    };
+    let nested = |parameter: u32, points: Value| {
+        json!({
+            "target":2, "deviceIndex":0, "chain":0, "slot":0,
+            "paramIndex":parameter, "points":points
+        })
+    };
+    let rack = |kind: u32, changed: &[(usize, f32)]| {
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains = vec![
+            Chain {
+                effects: vec![child(kind, changed)],
+                ..Chain::default()
+            },
+            Chain {
+                effects: vec![child(4, &[(0, -3.0)])],
+                ..Chain::default()
+            },
+        ];
+        rack.dry_wet = 0.6;
+        rack
+    };
+    let compressor = rack(1, &[(0, -30.0), (1, 6.0)]);
+    let mut mapped = compressor.clone();
+    mapped.mappings.push(MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: 0,
+        parameter: 7,
+        min: 0.0,
+        max: 10.0,
+        curve: 0,
+    });
+    let mut series = rack(14, &[(0, -9.0), (1, 6.0), (5, 2.0)]);
+    series.mode = 1;
+    let cases: [(&str, RackState, Value, Expected); 4] = [
+        (
+            "Compressor lane",
+            compressor,
+            nested(7, steps(0.0, 5.0, 2.0)),
+            &[
+                (745, [-0.039532002, 0.09996929]),
+                (2247, [-0.0828113, -0.04608564]),
+                (3756, [-0.08102434, -0.04094961]),
+            ],
+        ),
+        (
+            "Compressor macro",
+            mapped,
+            json!({"target":3, "deviceIndex":0, "pluginParamId":"macro1", "points":steps(0.25, 1.0, 0.0)}),
+            &[
+                (439, [0.22038247, 0.09838503]),
+                (1941, [0.101338826, 0.089416616]),
+                (3457, [0.12074827, 0.13512306]),
+            ],
+        ),
+        (
+            "Ceiling lane in series",
+            series,
+            nested(5, steps(2.0, 9.0, 0.0)),
+            &[
+                (1969, [0.003378307, 0.00033995317]),
+                (3521, [0.0027335135, 0.00957937]),
+                (5073, [-0.016440213, 0.019694513]),
+            ],
+        ),
+        (
+            "Level lane",
+            rack(18, &[(7, 1.0)]),
+            nested(7, steps(1.0, 0.0, 1.0)),
+            &[
+                (1280, [0.1275747, 0.056952994]),
+                (2781, [0.13773903, 0.16135144]),
+                (4282, [0.055095617, -0.15741605]),
+            ],
+        ),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .flat_map(|(name, rack, automation, expected)| {
+            let pcm = play_rack(rack, automation.clone(), expected.last().unwrap().0);
+            wrong_frames(name, expected, pcm)
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+// RenderParameterAutomation.cpp 104 and 131 pass over these lanes.
+#[test]
+fn lanes_on_configuration_settings_do_nothing() {
+    for (kind, changed, parameter, values) in [
+        (0, &[(15, 1.0), (17, 900.0), (18, 9.0)][..], 64, [0.0, 2.0]),
+        (
+            0,
+            &[(15, 1.0), (17, 900.0), (18, 9.0), (64, 2.0)],
+            65,
+            [0.0, 3.0],
+        ),
+        (4, &[], 15, [0.0, 1.0]),
+        (13, &[(0, 1.0)], 135, [0.0, 1.0]),
+        (19, &[(16, 0.5), (18, 1.0)], 27, [0.0, 1.0]),
+        (27, &[], 22, [0.0, 1.0]),
+        (27, &[], 28, [0.0, 1.0]),
+        (27, &[], 31, [0.0, 1.0]),
+        (29, &[], 4, [0.0, 1.0]),
+        (29, &[], 5, [0.0, 1.0]),
+    ] {
+        let render = |lanes: Value| {
+            let project = song(json!([{
+                "type":0, "volume":1, "pan":0,
+                "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+                "devices":[{"builtinKind":kind, "params":device_params(kind, changed)}],
+                "automation":lanes
+            }]));
+            play(&project, RATE, 8191, CALL)
+        };
+        let lane = json!([{
+            "target":2, "deviceIndex":0, "paramIndex":parameter,
+            "points":steps(values[0], values[1], values[0])
+        }]);
+        let plain = render(json!([]));
+        assert!(plain.iter().flatten().any(|sample| sample.abs() > 0.01));
+        assert!(
+            render(lane) == plain,
+            "device {kind}, parameter {parameter}"
+        );
+    }
 }

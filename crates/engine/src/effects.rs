@@ -1463,17 +1463,7 @@ impl Effects {
                 let value = if let Some(held) = self.held_beat {
                     lane.value_at(held)
                 } else {
-                    lane.sample_piece(
-                        frame,
-                        beat,
-                        |grid| {
-                            self.clock
-                                .tempo
-                                .beat_at_sample(grid as f64, self.clock.sample_rate)
-                        },
-                        |beat| self.clock.tempo.sample_at(beat, self.clock.sample_rate),
-                        &mut piece,
-                    )
+                    self.clock.sample(lane, frame, &mut piece)
                 };
                 span = span.min(piece);
                 let part = self.clock.piece(lane, segment, (frame, beat), piece);
@@ -1535,6 +1525,18 @@ impl Effects {
             // (EngineAutomation.cpp 185-204).
             if frame == segment.start {
                 effect.begin_call();
+                if let Insert::Rack(rack) = &mut *effect
+                    && !preview
+                {
+                    let last = segment.end - 1;
+                    for (child, parameter, lane) in automation.addressed_lanes() {
+                        if let (Some((chain, slot)), Parameter::Builtin(index)) = (child, parameter)
+                        {
+                            let value = self.clock.sample(lane, last, &mut 1);
+                            rack.end_call_with(chain, slot, index as u32, value);
+                        }
+                    }
+                }
             }
             if self.offline {
                 match effect {
@@ -1624,6 +1626,18 @@ struct EffectClock {
 }
 
 impl EffectClock {
+    /// The value of a lane at `frame`. Shortens `piece` to the part of the lane that holds it.
+    fn sample(&self, lane: &ndms_mixer::Automation, frame: u64, piece: &mut usize) -> f32 {
+        let beat_at = |frame| self.tempo.beat_at_sample(frame as f64, self.sample_rate);
+        lane.sample_piece(
+            frame,
+            beat_at(frame),
+            beat_at,
+            |beat| self.tempo.sample_at(beat, self.sample_rate),
+            piece,
+        )
+    }
+
     fn prepare(
         manifest: &Value,
         tempo: &TempoMap,

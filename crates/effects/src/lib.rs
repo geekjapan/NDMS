@@ -217,6 +217,16 @@ fn take_ramp_frames(ramp: &mut usize, call: usize) -> usize {
     }
 }
 
+/// The longest look-ahead is the slow response of Level.
+const LOOKAHEAD_SECONDS: f64 = 0.020;
+
+/// Controls that move the look-ahead of a device while it plays.
+const LOOKAHEAD: [(&str, &[usize]); 3] = [
+    ("compressor", &[7]),
+    ("ceiling", &[5, 7]),
+    ("auto-gain", &[4, 7]),
+];
+
 /// Hand the meter that readers of `next` already follow to the processor that plays on.
 pub(crate) fn swap_meter<'a, P: Processor, M>(
     next: &mut P,
@@ -543,6 +553,8 @@ pub struct Effect {
     sample_rate: f64,
     observation: Option<observation::Observation>,
     actions: Option<ActionQueue>,
+    /// Latency that the graph compensates while a control moves the look-ahead of the device.
+    lookahead: Option<usize>,
 }
 
 impl std::fmt::Debug for Effect {
@@ -598,6 +610,7 @@ impl Effect {
                 sample_rate,
                 observation: None,
                 actions: None,
+                lookahead: None,
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
@@ -636,6 +649,10 @@ impl Effect {
                 touched: false,
             })
             .collect();
+        let lookahead = LOOKAHEAD
+            .iter()
+            .any(|&(moving, _)| moving == id)
+            .then(|| processor.latency_frames());
         Ok(Self {
             parameters,
             id: Some(id),
@@ -643,6 +660,7 @@ impl Effect {
             sample_rate,
             observation: None,
             actions: None,
+            lookahead,
         })
     }
 
@@ -713,10 +731,51 @@ impl Effect {
         self.id
     }
 
+    /// Latency for the graph to compensate. A lane, macro or cable can move the look-ahead of a
+    /// device while it plays. The compensation stays, as Nota recomputes it only for an edit
+    /// (EngineDeviceParams.cpp 116-131).
     pub fn latency_frames(&self) -> usize {
+        self.lookahead
+            .unwrap_or_else(|| self.playing_latency_frames())
+    }
+
+    /// Latency at the look-ahead that the device plays with now.
+    pub fn playing_latency_frames(&self) -> usize {
         self.processor
             .as_deref()
             .map_or(0, Processor::latency_frames)
+    }
+
+    /// Whether the control moves a look-ahead. The device follows it without a restart.
+    pub fn moves_look_ahead(&self, index: u32) -> bool {
+        LOOKAHEAD
+            .iter()
+            .any(|&(id, moving)| self.id == Some(id) && moving.contains(&(index as usize)))
+    }
+
+    /// What [`Self::playing_latency_frames`] reports once the control holds `value`.
+    pub fn latency_frames_with(&mut self, index: u32, value: f32) -> usize {
+        let moves = self.moves_look_ahead(index);
+        let held = self
+            .parameters
+            .get(index as usize)
+            .filter(|state| moves && !state.touched)
+            .map(|state| state.value);
+        let Some(held) = held else {
+            return self.playing_latency_frames();
+        };
+        self.set_parameter(index, value);
+        let latency = self.playing_latency_frames();
+        self.set_parameter(index, held);
+        latency
+    }
+
+    /// The most that [`Self::playing_latency_frames`] can report.
+    pub fn latency_limit(&self) -> usize {
+        self.lookahead.map_or_else(
+            || self.latency_frames(),
+            |prepared| prepared.max((LOOKAHEAD_SECONDS * self.sample_rate) as usize + 2),
+        )
     }
 
     pub fn is_idle(&self) -> bool {
