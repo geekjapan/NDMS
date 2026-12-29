@@ -110,8 +110,10 @@ fn mapped_bend_uses_its_range_and_does_not_fight_slide_on_cc74() {
             (12, [0xb3, 74, 64], None),
             (16, [0x9f, 62, 127], Some(0)),
             (16, [0xbf, 74, 127], None),
-            (28, [0x8f, 62, 0], Some(0)),
-            (28, [0xbf, 74, 64], None),
+            // (16 + 12)/24000 beats end a hair under frame 28, which Nota truncates
+            // (RenderMidiAndSynth.cpp:131-151).
+            (27, [0x8f, 62, 0], Some(0)),
+            (27, [0xbf, 74, 64], None),
         ]
     );
 }
@@ -249,14 +251,17 @@ fn full_member_zone_plays_the_sixteenth_key_on_the_master_without_stealing() {
     renderer.process(&mut [[0.0; 2]; 64]);
     let events = wire(&sink);
     assert_eq!(events.len(), 62);
+    // The fourth note ends a hair under frame 35, which Nota truncates
+    // (RenderMidiAndSynth.cpp:131-151).
+    let off = |index: usize| index + 32 - usize::from(index == 3);
     for index in 0..16 {
         let channel = (index as u8 + 1) % 16;
         let pitch = index as u8 + 48;
         assert!(events.contains(&(index, [0x90 | channel, pitch, 127], Some(index as i32))));
-        assert!(events.contains(&(index + 32, [0x80 | channel, pitch, 0], Some(index as i32))));
+        assert!(events.contains(&(off(index), [0x80 | channel, pitch, 0], Some(index as i32))));
         if channel != 0 {
             assert!(events.contains(&(index, [0xe0 | channel, 127, 95], None)));
-            assert!(events.contains(&(index + 32, [0xe0 | channel, 0, 64], None)));
+            assert!(events.contains(&(off(index), [0xe0 | channel, 0, 64], None)));
         }
     }
 }
@@ -350,15 +355,17 @@ fn rack_delivery(nested: bool) {
     manifest["tracks"][0]["instrument"] = json!({"kind":3,"state":state});
     let doc = doc.with_manifest(manifest).unwrap();
     let pitch = if nested { 67 } else { 60 };
+    // (5 + 96)/24000 beats end a hair under frame 101, which Nota truncates
+    // (RenderMidiAndSynth.cpp:131-151).
     let expected = [
         (5, [0x91, pitch, 127], Some(0)),
         (5, [0xe1, 127, 95], None),
         (5, [0xd1, 127, 0], None),
         (5, [0xb1, 74, 0], None),
-        (101, [0x81, pitch, 0], Some(0)),
-        (101, [0xe1, 0, 64], None),
-        (101, [0xd1, 0, 0], None),
-        (101, [0xb1, 74, 64], None),
+        (100, [0x81, pitch, 0], Some(0)),
+        (100, [0xe1, 0, 64], None),
+        (100, [0xd1, 0, 0], None),
+        (100, [0xb1, 74, 64], None),
     ];
     let run = |doc: &ProjectDocument, block: usize| {
         let (host, sink) = diagnostics::rack_instrument(RATE, PLUGIN, nested.then_some(0)).unwrap();

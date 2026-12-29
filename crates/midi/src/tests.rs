@@ -1635,7 +1635,7 @@ fn indexed_and_chased_notes_follow_the_fractional_playhead() {
 }
 
 #[test]
-fn recorded_note_edges_lose_only_roundoff_before_flooring() {
+fn recorded_note_edges_fall_where_the_pinned_build_truncates_them() {
     for phase in [0.0, 0.25, -0.25] {
         let beat = |sample: f64| 1.0 + (sample + phase) / 4000.0;
         let midi = prepare_fixture(
@@ -1661,9 +1661,132 @@ fn recorded_note_edges_lose_only_roundoff_before_flooring() {
                 played.push((u64::from(event.frame_offset), event));
             })
             .unwrap();
-        let expected = [(22, true, 60), (23, true, 61)];
+        // Beat 1.00575 times 4000 samples is 4022.9999999999995. Nota truncates that to frame 4022
+        // (RenderMidiAndSynth.cpp:135-150). The other two positions land on frame 4023.
+        let second = if phase == 0.0 { 22 } else { 23 };
+        let expected = [(22, true, 60), (second, true, 61)];
         assert_eq!(note_edges(&indexed), expected);
         assert_eq!(note_edges(&played), expected);
+    }
+}
+
+/// Play a track in blocks, from prepared events and through a player.
+fn played(midi: &MidiTimeline, block: u32, frames: u64) -> [Vec<(u64, MidiEvent)>; 2] {
+    let mut player = midi.new_player();
+    let mut out = [Vec::new(), Vec::new()];
+    for start in (0..frames).step_by(block as usize) {
+        midi.arrangement_track_events(0, start, block, |event| {
+            out[0].push((start + u64::from(event.frame_offset), event));
+        });
+        player
+            .process(midi, block, |event| {
+                out[1].push((start + u64::from(event.frame_offset), event));
+            })
+            .unwrap();
+    }
+    out
+}
+
+/// Clips whose edges fall between samples, at 22050.5 samples per beat.
+fn fractional_clips() -> MidiTimeline {
+    prepare_fixture(
+        json!([{"type":1,"midiClips":[
+            {"startBeat":0.1,"lengthBeats":2.2,"notes":[
+                {"pitch":60,"start":0.3,"length":0.45},
+                {"pitch":62,"start":1.0 / 3.0,"length":0.7}
+            ],"controllers":[
+                {"ctl":1,"beats":[0.1,0.103,0.11,0.112],"values":[0.2_f32,0.8_f32,0.8_f32,0.1_f32]},
+                {"ctl":64,"beats":[0.2,0.70001],"values":[1,0]}
+            ]},
+            {"startBeat":2.5,"lengthBeats":1.1,
+             "loop":{"begin":0.1,"end":0.1 + 1.0 / 3.0,"offset":0.2},"notes":[
+                {"pitch":65,"start":0.15,"length":0.2},{"pitch":67,"start":0.35,"length":0.3}
+            ]}
+        ]}]),
+        Value::Null,
+        44_101,
+    )
+}
+
+// The frames come from the pinned build's gatherInstrumentNotes (RenderMidiAndSynth.cpp:101-240).
+#[test]
+fn arrangement_notes_sound_on_the_frames_of_the_pinned_build() {
+    let merged = prepare_fixture(
+        json!([{"type":1,"midiClips":[{"startBeat":1,"lengthBeats":3.5,"notes":[
+            {"pitch":64,"start":1.85,"length":1.499_999_999_999_999_6}
+        ]}]}]),
+        Value::Null,
+        48_000,
+    );
+    let split = [
+        (8820, true, 60),
+        (9555, true, 62),
+        (18742, false, 60),
+        (24990, false, 62),
+        (55126, true, 65),
+        (56228, false, 65),
+        (56228, true, 67),
+        (58066, false, 67),
+        (59168, true, 65),
+        (63578, false, 65),
+        (63578, true, 67),
+        (65416, false, 67),
+        (66519, true, 65),
+        (70929, false, 65),
+        (70929, true, 67),
+        (72766, false, 67),
+        (73869, true, 65),
+        (78279, false, 65),
+        (78279, true, 67),
+        (79381, false, 67),
+    ];
+    for block in [23, 256, 4096] {
+        for events in played(&merged, block, 126_000) {
+            assert_eq!(
+                note_edges(&events),
+                [(68400, true, 64), (104_399, false, 64)]
+            );
+        }
+        for events in played(&fractional_clips(), block, 90_000) {
+            assert_eq!(note_edges(&events), split);
+        }
+    }
+}
+
+// The values come from the pinned build's clipCtlEvents (RenderLiveMidi.cpp:113-161). It sends a
+// value again on each 64-frame step of a call in which the curve moves anywhere, while NDMS sends
+// it only on the steps that move, so the two agree on every change.
+#[test]
+fn clip_controllers_sound_on_the_frames_of_the_pinned_build() {
+    for block in [23, 256, 4096] {
+        for events in played(&fractional_clips(), block, 90_000) {
+            let values = |ctl| -> Vec<_> {
+                events
+                    .iter()
+                    .filter_map(|(frame, event)| match event.kind {
+                        MidiEventKind::Controller {
+                            controller, value, ..
+                        } if controller == ctl => Some((*frame, value.to_bits())),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert_eq!(values(64), [(6615, 1.0f32.to_bits()), (17640, 0)]);
+            let wheel = values(1);
+            let mut changes = wheel.clone();
+            changes.dedup_by_key(|&mut (_, value)| value);
+            assert_eq!(
+                changes,
+                [
+                    (4410, 0.2f32.to_bits()),
+                    (4445, 1_057_242_206),
+                    (4476, 0.8f32.to_bits()),
+                    (4637, 1_060_294_791),
+                    (4674, 0.1f32.to_bits()),
+                ]
+            );
+            assert!(wheel.len() < 9, "{wheel:?}");
+        }
     }
 }
 

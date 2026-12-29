@@ -629,6 +629,7 @@ impl MidiTimeline {
             return;
         }
         debug_assert!((-0.5..=0.5).contains(&phase));
+        let mapped = self.tempo.has_tempo_lane();
         let Some(indices) = self.arrangement_tracks.get(track) else {
             return;
         };
@@ -643,7 +644,7 @@ impl MidiTimeline {
             .filter_map(|mut entry| {
                 let original_frame = entry.frame;
                 if entry.sample.is_finite() {
-                    let sample = clip::snap_sample(entry.sample - phase);
+                    let sample = clip::on_output_grid(entry.sample, phase, mapped);
                     if sample < 0.0 {
                         return None;
                     }

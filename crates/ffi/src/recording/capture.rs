@@ -681,7 +681,9 @@ mod tests {
             }
             _ => {}
         });
-        assert_eq!(notes, [(2, 23, true, 61), (2, 141, false, 61)]);
+        // Beat 1.00575 is a hair under frame 4023 at 8 kHz, which Nota truncates
+        // (RenderMidiAndSynth.cpp:131-151).
+        assert_eq!(notes, [(2, 22, true, 61), (2, 141, false, 61)]);
     }
 
     #[test]

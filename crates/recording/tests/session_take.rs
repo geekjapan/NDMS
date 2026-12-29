@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_media::Audio;
-use ndms_midi::{MidiEvent, MidiEventKind, MidiTimeline};
+use ndms_midi::{LaneOutput, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_project::ProjectDocument;
 use ndms_recording::{AudioRoute, MidiMode, MidiRoute, RecordingConfig, Source, open};
 use ndms_session::{ProjectSession, SessionTakeFollow, SessionTakeKind, SessionTakePlan};
@@ -246,10 +246,13 @@ fn f0996_session_slot_records_track_controllers_in_the_same_undo_step() {
     let mut player = timeline.new_player();
     player.seek(START);
     assert_eq!(player.queue_slot_immediate(&timeline, 0, 0).unwrap(), START);
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(1024);
     player
         .process(&timeline, 1200, |event| output.push(event))
         .unwrap();
+    // Nota reads a track's controller lanes where a host call begins, here 1200 frames after beat 4
+    // (RenderMidiAndSynth.cpp:714-727).
+    assert!(LaneOutput::new(1).send(&timeline, 0, (1200, 4.05), &mut output));
     assert!(output.iter().any(|event| {
         event.frame_offset == 480 && matches!(event.kind, MidiEventKind::NoteOn { pitch: 60, .. })
     }));

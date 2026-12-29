@@ -21,6 +21,23 @@ pub(crate) fn snap_sample(sample: f64) -> f64 {
     }
 }
 
+/// Move a song position onto an output grid that starts `phase` samples into the song.
+///
+/// Nota subtracts its fractional playhead from the position in doubles. An edge the arithmetic puts
+/// just before a frame plays one frame early, so it must not be rounded here.
+pub(crate) fn on_output_grid(sample: f64, phase: f64, mapped: bool) -> f64 {
+    let local = sample - phase;
+    if mapped {
+        return snap_sample(local);
+    }
+    let nearest = local.round();
+    if (local - nearest).abs() < 1e-6 {
+        nearest + (sample - (nearest + phase))
+    } else {
+        local
+    }
+}
+
 pub(crate) struct Clock<'a> {
     map: &'a TempoMap,
     rate: f64,
@@ -64,6 +81,20 @@ impl<'a> Clock<'a> {
             self.anchor_sample + self.time_at(beat) * self.rate + self.sample_offset(offset_ms)
                 - self.sample_phase,
         )
+    }
+
+    /// Samples per beat while one tempo leads the song, as in `Transport::samplesPerBeat`.
+    fn fixed_spb(&self) -> Option<f64> {
+        (self.override_bpm.is_none() && !self.map.has_tempo_lane())
+            .then(|| self.rate * 60.0 / self.map.bpm_at(0.0))
+    }
+
+    /// The output sample of an Arrangement beat, by `EngineRuntime::renderSampleAtBeat`.
+    fn song_sample(&self, beat: f64) -> f64 {
+        match self.fixed_spb() {
+            Some(spb) => on_output_grid(beat * spb, self.sample_phase, false),
+            None => self.sample(beat, 0.0),
+        }
     }
 
     fn time_at(&self, beat: f64) -> f64 {
@@ -241,6 +272,15 @@ impl Controller {
         (64..=69).contains(&self.number)
     }
 
+    /// Whether the value changes between two beats, as `ControllerCurve::movesIn`.
+    fn moves_in(&self, first: f64, last: f64) -> bool {
+        let next = self.points.partition_point(|point| point.beat <= first);
+        self.points[next.max(1) - 1..]
+            .windows(2)
+            .take_while(|pair| pair[0].beat < last)
+            .any(|pair| pair[0].value != pair[1].value)
+    }
+
     fn end_reset(&self, dest: Destination, length: f64) -> Option<MidiEvent> {
         (matches!(self.number, 64..=69 | 128)
             && self.points[0].beat <= length
@@ -294,11 +334,29 @@ pub(crate) struct Clip {
     pub tail: f64,
 }
 
+/// One pass of a clip's content, in beats.
 #[derive(Clone, Copy)]
 struct Occurrence {
+    /// Song beat of the content's beat zero.
     origin: f64,
+    /// What the pass plays of the content.
     begin: f64,
     end: f64,
+    /// Where the pass begins and ends in the song.
+    song: [f64; 2],
+}
+
+impl Occurrence {
+    /// The output samples of a note in an Arrangement pass (RenderMidiAndSynth.cpp:125-152).
+    fn note_edges(&self, note: &Note, clock: &Clock<'_>, spb: f64, shift_ms: [f64; 2]) -> [f64; 2] {
+        let [start, end] = self.song.map(|beat| beat * spb);
+        let at = |beat: f64| start + (beat - self.begin) * spb;
+        let samples_per_ms = clock.rate / 1000.0;
+        let shift = shift_ms[0] * samples_per_ms + shift_ms[1] * samples_per_ms;
+        let on = at(note.start.max(self.begin));
+        let off = at(note.start + note.length).min(end);
+        [on, off].map(|sample| on_output_grid(sample + shift, clock.sample_phase, false))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -315,9 +373,9 @@ impl crate::Track {
     ) -> Result<(), MidiError> {
         let first = self
             .loop_resets
-            .partition_point(|&(beat, _)| clock.sample(beat, 0.0) < sink.window.start as f64);
+            .partition_point(|&(beat, _)| clock.song_sample(beat) < sink.window.start as f64);
         for &(beat, event) in &self.loop_resets[first..] {
-            let sample = clock.sample(beat, 0.0);
+            let sample = clock.song_sample(beat);
             if sample >= sink.window.end as f64 {
                 break;
             }
@@ -354,38 +412,36 @@ impl Clip {
         channels
     }
 
-    fn arrangement_occurrence(&self, occurrence: u32) -> Occurrence {
-        if let Some(region) = self.loop_region {
-            let period = region.end - region.begin;
-            let phase = region.offset.rem_euclid(period);
-            let first_end = period - phase;
-            let index = f64::from(occurrence);
-            let local = if occurrence == 0 {
-                0.0
-            } else {
-                (index - 1.0) * period + first_end
-            };
-            let begin = region.begin + if occurrence == 0 { phase } else { 0.0 };
-            let available = if occurrence == 0 { first_end } else { period };
-            let end = begin + available.min(self.length - local);
-            return Occurrence {
-                origin: self.start + local - begin,
-                begin,
-                end,
-            };
-        }
-        Occurrence {
-            origin: self.start,
-            begin: 0.0,
-            end: self.length,
-        }
+    /// A pass of this clip in the Arrangement, by Nota's `ClipLoopRegion::occurrence`.
+    fn arrangement_occurrence(&self, index: u32) -> Option<Occurrence> {
+        let (first, last, begin) = match self.loop_region {
+            Some(region) => {
+                let period = region.end - region.begin;
+                let phase = region.offset.rem_euclid(period);
+                let first_end = period - phase;
+                let at = |index: f64| index.mul_add(period, first_end);
+                match index {
+                    0 => (0.0, self.length.min(first_end), region.begin + phase),
+                    _ => {
+                        let index = f64::from(index);
+                        (at(index - 1.0), self.length.min(at(index)), region.begin)
+                    }
+                }
+            }
+            None if index == 0 => (0.0, self.length, 0.0),
+            None => return None,
+        };
+        let start = self.start + first;
+        (first < self.length).then_some(Occurrence {
+            origin: start - begin,
+            begin,
+            end: begin + (last - first),
+            song: [start, self.start + last],
+        })
     }
 
     pub fn note_length(&self, note: &Note, occurrence: u32) -> Option<f64> {
-        if occurrence != 0 && self.loop_region.is_none() {
-            return None;
-        }
-        let window = self.arrangement_occurrence(occurrence);
+        let window = self.arrangement_occurrence(occurrence)?;
         let length = (note.start + note.length).min(window.end) - note.start.max(window.begin);
         (length > 0.0).then_some(length)
     }
@@ -400,7 +456,10 @@ impl Clip {
         if note.expressions.iter().all(Vec::is_empty) {
             return [None; 3];
         }
-        let origin = self.arrangement_occurrence(occurrence).origin + note.start;
+        let Some(pass) = self.arrangement_occurrence(occurrence) else {
+            return [None; 3];
+        };
+        let origin = pass.origin + note.start;
         let shift = self.shift_ms + note.articulation.as_ref().map_or(0.0, |art| art.shift);
         let local = clock.beat(sample - clock.sample_offset(shift)) - origin;
         note.expressions
@@ -465,11 +524,20 @@ impl Clip {
             if index - start_index >= MAX_EVENTS as u64 || index > u64::from(u32::MAX) {
                 return Err(MidiError::Density);
             }
-            let begin = region.map_or(0.0, |r| r.begin + if index == 0 { phase } else { 0.0 });
-            let occurrence = Occurrence {
-                origin: start + local - begin,
-                begin,
-                end: begin + (total - local).min(if index == 0 { first_end } else { period }),
+            let occurrence = if session {
+                let begin = region.map_or(0.0, |r| r.begin + if index == 0 { phase } else { 0.0 });
+                let length = (total - local).min(if index == 0 { first_end } else { period });
+                Occurrence {
+                    origin: start + local - begin,
+                    begin,
+                    end: begin + length,
+                    song: [start + local, start + local + length],
+                }
+            } else {
+                match self.arrangement_occurrence(index as u32) {
+                    Some(occurrence) => occurrence,
+                    None => break,
+                }
             };
             let first_frame = clock.frame(start, 0.0);
             let first_event = self.events.partition_point(|event| {
@@ -502,15 +570,27 @@ impl Clip {
                 if !session {
                     end = end.min(occurrence.end);
                 }
-                let on_sample = clock.sample(on_beat, shift);
+                let [on_sample, off_sample] = match clock.fixed_spb().filter(|_| !session) {
+                    Some(spb) => {
+                        let shift = [self.shift_ms, art.map_or(0.0, |entry| entry.shift)];
+                        occurrence.note_edges(note, clock, spb, shift)
+                    }
+                    None => {
+                        [on_beat, occurrence.origin + end].map(|beat| clock.sample(beat, shift))
+                    }
+                };
                 let on_sample = if session {
                     on_sample.max(clock.sample(start, 0.0))
                 } else {
                     on_sample
                 };
-                let off_sample = clock
-                    .sample(occurrence.origin + end, shift)
-                    .max(on_sample + 1.0);
+                // Rounding can leave a sliver of a note on the edge of a loop pass. Nota sorts its
+                // release before its attack, so the note would hang.
+                let sliver = end - note.start.max(occurrence.begin) <= 1e-9;
+                if sliver && !session && off_sample.floor() <= on_sample.floor() {
+                    continue;
+                }
+                let off_sample = off_sample.max(on_sample + 1.0);
                 let on = on_sample.floor() as u64;
                 let off = off_sample.floor() as u64;
                 let window_start = sink.window.start as f64;
@@ -609,46 +689,131 @@ impl Clip {
                     })?;
                 }
             }
+            let curve = ControllerClock::new(clock, &occurrence, session);
             for controller in controllers {
-                let start = clock.frame(occurrence.origin + occurrence.begin, 0.0);
-                let end = clock.frame(occurrence.origin + occurrence.end, 0.0);
-                let mut curve = CurveWindow {
-                    clock,
-                    sink,
-                    origin: occurrence.origin,
-                    shift: 0.0,
-                    start,
-                    end,
-                    chase,
-                };
                 let source = if session || controller.channel != 0 || dest.role != 0 {
                     CurveSource::OtherClip
                 } else {
                     CurveSource::Arrangement
                 };
-                curve.emit(controller, dest, source)?;
+                curve.emit(controller, chase, sink, |value| {
+                    controller.event(dest, source, value)
+                })?;
                 // Explicit channel lanes beyond channel one are an NDMS extension.
                 if !session && controller.channel == 0 {
-                    let end = clock.sample(self.start + self.length, 0.0);
-                    if end >= 0.0
-                        && sink.window.contains(&(end as u64))
-                        && let Some(event) = controller.end_reset(dest, self.length)
-                    {
-                        sink.put_at_sample(end, event)?;
+                    if let Some(event) = controller.end_reset(dest, self.length) {
+                        sink.put_at_sample(curve.end, event)?;
                     }
                 } else if controller.switch() || controller.number == 128 {
-                    let before_end = controller.points.partition_point(|point| {
-                        clock.frame(occurrence.origin + point.beat, 0.0) < end
-                    });
+                    let before_end = controller
+                        .points
+                        .partition_point(|point| curve.point(point.beat) < curve.end);
                     let active = before_end > 0
                         && (controller.points[before_end - 1].value != 0.0
                             || (controller.number == 128
                                 && value_at(&controller.points, occurrence.end, false) != 0.0));
                     if active {
-                        sink.put(end, controller.event(dest, source, 0.0))?;
+                        sink.put_at_sample(curve.end, controller.event(dest, source, 0.0))?;
                     }
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+/// Where a pass of a clip puts its controllers, as `EngineRuntime::clipCtlEvents`.
+struct ControllerClock<'a> {
+    clock: &'a Clock<'a>,
+    origin: f64,
+    /// Output samples where the pass begins and ends.
+    start: f64,
+    end: f64,
+    /// Song sample of the content's beat zero and the samples per beat, at a fixed tempo.
+    fixed: Option<(f64, f64)>,
+}
+
+impl<'a> ControllerClock<'a> {
+    fn new(clock: &'a Clock<'a>, pass: &Occurrence, session: bool) -> Self {
+        let sample = |beat| match session {
+            true => clock.sample(beat, 0.0),
+            false => clock.song_sample(beat),
+        };
+        let [start, end] = pass.song.map(sample);
+        let fixed = clock.fixed_spb().filter(|_| !session);
+        Self {
+            clock,
+            origin: pass.origin,
+            start,
+            end,
+            fixed: fixed.map(|spb| (pass.origin * spb, spb)),
+        }
+    }
+
+    /// The output sample of a recorded point, with a hair of slack: it sat on a whole sample.
+    fn point(&self, beat: f64) -> f64 {
+        let sample = match self.fixed {
+            Some((origin, spb)) => origin + beat * spb - self.clock.sample_phase,
+            None => self.clock.sample(self.origin + beat, 0.0),
+        };
+        sample + 1e-6
+    }
+
+    fn beat(&self, frame: u64) -> f64 {
+        match self.fixed {
+            Some((origin, spb)) => (frame as f64 + self.clock.sample_phase - origin) / spb,
+            None => self.clock.beat(frame as f64) - self.origin,
+        }
+    }
+
+    fn emit(
+        &self,
+        controller: &Controller,
+        chase: bool,
+        sink: &mut Sink<'_>,
+        event: impl Fn(f32) -> MidiEvent,
+    ) -> Result<(), MidiError> {
+        const STEP: u64 = 64;
+        let points = &controller.points;
+        let switch = controller.switch();
+        let pass = self.start.max(0.0).floor() as u64;
+        let start = pass.max(sink.window.start);
+        let end = (self.end.max(0.0).ceil() as u64).min(sink.window.end);
+        if start >= end {
+            return Ok(());
+        }
+        // Before a curve's first point it has no say: the controller keeps what it had.
+        let entry = start == pass || chase;
+        if entry && self.beat(start) >= points[0].beat - 1e-9 {
+            let value = value_at(points, self.beat(start), switch);
+            sink.put(start, event(value))?;
+        }
+        let first = points.partition_point(|point| self.point(point.beat) < start as f64);
+        for point in &points[first..] {
+            let sample = self.point(point.beat);
+            if sample >= end as f64 {
+                break;
+            }
+            sink.push(
+                sample as u64,
+                sample,
+                event(point.value),
+                articulation::Event::None,
+            )?;
+        }
+        if switch || points.len() < 2 {
+            return Ok(());
+        }
+        // Sample moving values on a grid from the clip's start. The value at a point's frame is
+        // the curve's, which has not quite reached the point.
+        let first = pass + (start - pass).div_ceil(STEP) * STEP;
+        for frame in (first..end).step_by(STEP as usize) {
+            let beat = self.beat(frame);
+            let moved = controller.moves_in(self.beat(frame.saturating_sub(STEP)), beat);
+            if (entry && frame == start) || beat < points[0].beat || !moved {
+                continue;
+            }
+            sink.put(frame, event(value_at(points, beat, false)))?;
         }
         Ok(())
     }
@@ -709,64 +874,6 @@ impl CurveWindow<'_, '_, '_> {
                 if !entry || frame != start {
                     self.sink.put(frame, sample(frame))?;
                 }
-            }
-        }
-        Ok(())
-    }
-
-    fn emit(
-        &mut self,
-        controller: &Controller,
-        dest: Destination,
-        source: CurveSource,
-    ) -> Result<(), MidiError> {
-        let points = &controller.points;
-        let switch = controller.switch();
-        let start = self.start.max(self.sink.window.start);
-        let end = self.end.min(self.sink.window.end);
-        if start >= end {
-            return Ok(());
-        }
-        let frame_for = |beat| self.clock.frame(self.origin + beat, self.shift);
-        let beat_at = |frame| {
-            self.clock
-                .beat(frame as f64 - self.clock.sample_offset(self.shift))
-                - self.origin
-        };
-        let first_frame = frame_for(points[0].beat);
-        let entry = (start == self.start || self.chase) && start >= first_frame;
-        let entry_frame = start;
-        let mut put = |frame, value| self.sink.put(frame, controller.event(dest, source, value));
-        if entry {
-            put(start, value_at(points, beat_at(start), switch))?;
-        }
-        let first = points.partition_point(|point| frame_for(point.beat) < start);
-        for point in &points[first..] {
-            let frame = frame_for(point.beat);
-            if frame >= end {
-                break;
-            }
-            // The recorded point is a separate event even when chased at this sample.
-            if source == CurveSource::Arrangement || !entry || frame != start {
-                put(frame, point.value)?;
-            }
-        }
-        if !switch && points.len() >= 2 {
-            let start = start.max(first_frame.saturating_add(1));
-            let end = end.min(frame_for(points[points.len() - 1].beat));
-            let rel = start.saturating_sub(self.start);
-            let grid = self
-                .start
-                .saturating_add(rel.div_ceil(64).saturating_mul(64));
-            for frame in (grid..end).step_by(64) {
-                if (entry && frame == entry_frame)
-                    || points
-                        .binary_search_by_key(&frame, |point| frame_for(point.beat))
-                        .is_ok()
-                {
-                    continue;
-                }
-                put(frame, value_at(points, beat_at(frame), false))?;
             }
         }
         Ok(())

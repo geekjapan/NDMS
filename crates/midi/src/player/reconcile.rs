@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::{
     BendRoute, ExpressionDimension, MAX_BLOCK_EVENTS, MidiEvent, MidiEventKind, MidiTimeline,
     Scheduled,
-    clip::{Clock, snap_sample},
+    clip::{Clock, on_output_grid},
 };
 
 use super::MidiPlayer;
@@ -178,20 +178,21 @@ impl MidiTimeline {
         if spans.is_empty() {
             return true;
         }
+        let mapped = self.tempo.has_tempo_lane();
         let (left, rest) = spans.split_at(spans.len() / 2);
         let (mid, right) = rest.split_first().unwrap();
-        if snap_sample(mid.latest - phase) < frame {
+        if on_output_grid(mid.latest, phase, mapped) < frame {
             return true;
         }
         if !self.collect_held(left, frame, phase, out) {
             return false;
         }
         let on = self.arrangement[mid.on];
-        if snap_sample(on.sample - phase) >= frame {
+        if on_output_grid(on.sample, phase, mapped) >= frame {
             return true;
         }
         let off = self.arrangement[mid.off].sample;
-        if snap_sample(off - phase) >= frame {
+        if on_output_grid(off, phase, mapped) >= frame {
             let MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -265,6 +266,7 @@ impl MidiPlayer {
         phase: f64,
     ) -> bool {
         let frame = window.start;
+        let mapped = timeline.tempo.has_tempo_lane();
         self.clear_note_edit();
         if old.has_articulations || timeline.has_articulations {
             return false;
@@ -321,7 +323,7 @@ impl MidiPlayer {
                 (Some(_), None) => (before.next().unwrap(), false),
                 _ => (after.next().unwrap(), true),
             };
-            if !down || snap_sample(held.off - phase) >= frame as f64 + 1.0 {
+            if !down || on_output_grid(held.off, phase, mapped) >= frame as f64 + 1.0 {
                 let mut expressions = if down { held.key.expression } else { [None; 3] };
                 if let Some(route) = previous_route {
                     // Re-send even a constant bend on output edits. Slide resumes
