@@ -3,7 +3,9 @@
 use eframe::egui::{Color32, Context};
 
 use super::*;
-use crate::theme::{Accent, Appearance, ColorMode, SkinPreview, apply_appearance, templates};
+use crate::theme::{
+    Accent, Appearance, ColorMode, SkinPreview, apply_appearance, ink_on, templates,
+};
 
 fn hex(value: u32) -> Color32 {
     let [_, r, g, b] = value.to_be_bytes();
