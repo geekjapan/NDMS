@@ -9,6 +9,7 @@ use std::process::Command;
 use eframe::egui::{self, Context, Ui};
 
 use super::{BrowserState, Preferences, Request, Tab, navigation, normalize, theme, user_dirs};
+use crate::workspace_ui::project_focus;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,8 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Folders {
     rename: Option<Rename>,
+    /// The default folder, while the browser asks whether to remove it.
+    removing: Option<PathBuf>,
     legacy_overlap: bool,
     pub(super) unavailable: BTreeSet<PathBuf>,
 }
@@ -273,6 +276,68 @@ impl BrowserState {
         Ok(())
     }
 
+    /// Performs a choice from a folder's menu. Removing the default folder asks first.
+    pub(super) fn choose_folder_action(&mut self, action: Action) {
+        match action {
+            // Dropping one of two equal registrations leaves the default in place.
+            Action::Remove(root)
+                if self.preferences.roots.len() > 1
+                    && self.sample_pack_folder() == Some(&root)
+                    && self
+                        .preferences
+                        .roots
+                        .iter()
+                        .filter(|path| **path == root)
+                        .count()
+                        == 1 =>
+            {
+                self.folders.removing = Some(root);
+            }
+            action => self.requests.push(Request::Folder(action)),
+        }
+    }
+
+    pub(super) fn show_folder_removal(&mut self, ctx: &Context) {
+        let Some(root) = self.folders.removing.take() else {
+            return;
+        };
+        let roots = &self.preferences.roots;
+        let Some(next) = roots
+            .iter()
+            .position(|path| path == &root)
+            .and_then(|index| {
+                roots
+                    .get(index + 1)
+                    .or_else(|| roots.get(index.checked_sub(1)?))
+            })
+        else {
+            return;
+        };
+        let next = label(&self.preferences, next);
+        let modal = egui::Modal::new("remove-default-folder".into()).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Remove the default sample folder?");
+            ui.label(format!(
+                "{next} becomes the default folder. Files stay on disk."
+            ));
+            ui.horizontal_wrapped(|ui| {
+                let cancel = ui.button("Cancel");
+                let confirm = ui.button("Remove from browser");
+                (
+                    project_focus(ui, cancel).clicked(),
+                    project_focus(ui, confirm).clicked(),
+                )
+            })
+            .inner
+        });
+        let (cancel, confirm) = modal.inner;
+        if confirm {
+            self.requests.push(Request::Folder(Action::Remove(root)));
+        } else if !cancel && !modal.should_close() {
+            self.folders.removing = Some(root);
+        }
+    }
+
     pub(super) fn show_folder_settings(&mut self, ui: &mut Ui) {
         ui.label(theme::strong("Sample folders", 15.0));
         ui.horizontal_wrapped(|ui| {
@@ -349,6 +414,7 @@ impl BrowserState {
                 self.folders.rename = Some(rename);
             }
         }
+        let mut chosen = None;
         egui::ScrollArea::vertical()
             .id_salt("sample-browser-folders")
             .max_height(180.0)
@@ -370,9 +436,7 @@ impl BrowserState {
                         });
                         self.folder_buttons(ui, root)
                     });
-                    if let Some(action) = row.inner {
-                        self.requests.push(Request::Folder(action));
-                    }
+                    chosen = chosen.take().or(row.inner);
                 }
                 for root in &self.pack_roots {
                     ui.label(theme::secondary(format!(
@@ -381,6 +445,9 @@ impl BrowserState {
                     )));
                 }
             });
+        if let Some(action) = chosen {
+            self.choose_folder_action(action);
+        }
     }
 
     pub(super) fn folder_buttons(&self, ui: &mut Ui, root: &Path) -> Option<Action> {

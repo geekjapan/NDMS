@@ -1177,6 +1177,7 @@ impl BrowserState {
     ) -> Vec<Command> {
         let session = target.session;
         self.sync_preset_preview_generation(session.stamp().generation);
+        self.show_folder_removal(ui.ctx());
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
         let scope = theme::panel(theme::PANEL, 10, 9).show(ui, |ui| {
@@ -2184,7 +2185,7 @@ impl BrowserState {
             self.stop_sample_player();
         }
         if let Some(action) = folder_action {
-            self.requests.push(Request::Folder(action));
+            self.choose_folder_action(action);
         }
         if let Some(path) = reveal_file {
             self.requests.push(Request::RevealFile(path));
