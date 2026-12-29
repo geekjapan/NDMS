@@ -2397,6 +2397,17 @@ fn validate_edit_access(
         {
             return Err(denied());
         }
+        // These edits may also come from a plain script, without a tool
+        // declaration. Replay their clip and linked-row limits in either case.
+        if matches!(
+            edit,
+            wire::Edit::AddNotes { .. } | wire::Edit::SetClipController { .. }
+        ) {
+            if !granted_change {
+                return Err(denied());
+            }
+            validate_clip_edits = true;
+        }
         let operation = edit.destructive_operation();
         let requires_change = edit.requires_change_tool();
         let grant = provenance.next_if(|grant| grant.index == index);

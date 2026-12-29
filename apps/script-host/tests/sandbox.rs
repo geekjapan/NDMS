@@ -669,7 +669,7 @@ fn midi_script_read_snapshot_refuses_oversized_clips_without_truncating_notes() 
     let doc = ProjectDocument::new();
     let mut manifest = doc.manifest().clone();
     let note = json!({"pitch":52,"start":0.5,"length":0.25,"velocity":0.5});
-    let oversized = vec![note.clone(); 513];
+    let oversized = vec![note.clone(); 4097];
     manifest["tracks"] = json!([{"type":1, "midiClips":[
         {"startBeat":0,"lengthBeats":4,"notes":[note]},
         {"startBeat":8,"lengthBeats":4,"notes":oversized}
@@ -844,7 +844,7 @@ fn script_controller_validation_rolls_back_the_whole_batch() {
         "{ctl:'sustain',points:[{beat:NaN,value:1}]}",
         "{ctl:'sustain',points:(()=>{ const p=[]; p.push(p); return p; })()}",
         "{ctl:'sustain',points:[{beat:0,value:1,curve:0.5}]}",
-        "{ctl:'sustain',points:Array.from({length:60},(_,beat)=>({beat,value:1}))}",
+        "{ctl:'sustain',points:Array.from({length:4097},(_,beat)=>({beat,value:1}))}",
         "{ctl:'sustain',points:[],clipIndex:9}",
         "{ctl:'sustain',points:[],trackId:tracks[1].id}",
     ] {
@@ -906,7 +906,7 @@ fn script_controller_snapshot_rejects_an_oversized_clip_without_returning_a_part
     let doc = ProjectDocument::new();
     let mut manifest = doc.manifest().clone();
     manifest["tracks"] = json!([{"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4,
-        "controllers":[{"ctl":1,"beats":(0..600).collect::<Vec<_>>(),"values":vec![0.5;600]}]
+        "controllers":[{"ctl":1,"beats":(0..4097).collect::<Vec<_>>(),"values":vec![0.5;4097]}]
     }]}]);
     let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
     let read = r#"
