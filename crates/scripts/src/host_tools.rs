@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::{ScriptError, ScriptHost, ScriptRun, StagedRun, ToolAccess, wire::RunMode};
 
-pub(crate) const MAX_REQUESTS: usize = 16;
+/// Maximum number of individually confirmed local host requests per run.
+pub const MAX_HOST_REQUESTS: usize = 16;
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[("controller_sent", &["portName"])];
 pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
@@ -169,6 +170,13 @@ impl HostReview {
 }
 
 impl StagedRun {
+    /// A permission change invalidates open prompts even if the same operation is shared again.
+    pub fn host_permission_expired(&self) -> bool {
+        self.host_request
+            .as_ref()
+            .is_some_and(|pending| pending.lease.strong_count() == 0)
+    }
+
     /// Number of confirmed requests already completed in this invocation.
     pub fn completed_host_requests(&self) -> usize {
         self.host_request
@@ -258,7 +266,7 @@ impl HostContinuation {
         let Some(request) = output.host_request else {
             return Ok(HostStep::Complete(output.result, output.log));
         };
-        if receipts.len() >= MAX_REQUESTS
+        if receipts.len() >= MAX_HOST_REQUESTS
             || !output.result.is_null()
             || !request.needs_result()
             || !request.permitted(
@@ -480,10 +488,13 @@ mod tests {
             evaluate(&names, "read", &body, both).unwrap().result,
             json!(["01", ""])
         );
-        let all = (0..MAX_REQUESTS).map(|_| answer(json!(""))).collect();
+        let all = (0..MAX_HOST_REQUESTS).map(|_| answer(json!(""))).collect();
         let forever = format!("while(true) {{ {read}; }}");
-        assert!(matches!(evaluate(&names,"read",&forever,all),
-            Err(crate::wire::Failure::Rejected(reason)) if reason.contains("host request limit")));
+        let outcome = evaluate(&names, "read", &forever, all);
+        assert!(
+            matches!(outcome, Err(crate::wire::Failure::Rejected(reason))
+            if reason.contains("host request limit"))
+        );
     }
 
     #[test]

@@ -2583,7 +2583,7 @@ impl ScriptPanel {
                     .ok_or("This run is no longer awaiting confirmation.")?;
                 if !confirm {
                     if staged.completed_host_requests() > 0 {
-                        return Err("Script stopped. Earlier requests remain completed.".into());
+                        return Err("Script stopped. Earlier operations still apply.".into());
                     }
                     return Err("Script run cancelled.".into());
                 }
@@ -3281,6 +3281,8 @@ impl ScriptPanel {
         if let Some(confirmation) = &self.confirmation {
             let stale = if confirmation.run.stamp != stamp {
                 Err("Run discarded because the project changed.".into())
+            } else if confirmation.staged.host_permission_expired() {
+                Err("Script stopped because host permission changed.".into())
             } else {
                 self.verified_review(session)
                     .and_then(|review| {

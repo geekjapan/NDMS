@@ -12,7 +12,7 @@ mod exchange;
 mod factory_kits;
 mod factory_presets;
 mod host_tools;
-pub use host_tools::{HostContinuation, HostReview, HostStep};
+pub use host_tools::{HostContinuation, HostReview, HostStep, MAX_HOST_REQUESTS};
 mod insert_macros;
 mod instrument_macros;
 mod library_directory;
@@ -2176,7 +2176,7 @@ impl ScriptHost {
         mosaic::import::check_multisample(staged.multisample_access.as_ref())?;
         if let CommitKind::HostRequest(next) = kind {
             let pending = staged.host_request.as_ref().expect("matched host request");
-            if staged.stamp != session.stamp() || pending.lease.strong_count() == 0 {
+            if staged.stamp != session.stamp() || staged.host_permission_expired() {
                 return Err(ScriptError::Input("host permission or project changed"));
             }
             if pending.input.is_none() {

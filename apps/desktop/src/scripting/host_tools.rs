@@ -58,7 +58,7 @@ impl Access {
         }
         if !names.is_empty() {
             ui.collapsing("Local host permissions", |ui| {
-                ui.label("Confirm each request separately. Closing Scripts ends access.");
+                ui.label(format!("Confirm each request separately, up to {} per run. Closing Scripts ends access.", ndms_scripts::MAX_HOST_REQUESTS));
                 ui.label("The script runs again on its original snapshot with each confirmed result. It may ask for another operation. Stopping leaves completed requests in place.");
                 for name in names {
                     let label = match name {
@@ -213,7 +213,7 @@ impl Running {
         if self.reading_result() {
             "Host operation completed. Script result cancelled.".into()
         } else if self.completed > 0 {
-            "Request cancelled. Earlier requests remain completed.".into()
+            "Request cancelled. Earlier operations still apply.".into()
         } else {
             "Script host request cancelled.".into()
         }
@@ -231,6 +231,9 @@ impl Running {
             Phase::Owner(reply, next) => {
                 let (completed, value) = match reply()? {
                     Ok(receipt) => receipt,
+                    Err(error) if self.completed > 0 => {
+                        return Some(Err(format!("{error} Earlier operations still apply.")));
+                    }
                     Err(error) => return Some(Err(error)),
                 };
                 if !current || stamp != completed {
@@ -384,13 +387,13 @@ impl Desktop {
                 || self.parameter_recording_pending()
                 || self.settings.is_open()
             {
-                return Err("The host is busy. Run the script again.".into());
+                return Err("Script stopped because the host is busy.".into());
             }
             self.sync_mcp_grants().map_err(|e| e.to_string())?;
             let workspace = self.workspace.as_mut().ok_or("Project closed.")?;
             let session = &mut workspace.session;
             if action.stamp != session.stamp() || run.stamp != action.stamp {
-                return Err("The project changed. Run the script again.".into());
+                return Err("Script stopped because the project changed.".into());
             }
             let review = self.scripts.verified_review(session)?;
             let host = review
@@ -455,7 +458,7 @@ impl Desktop {
             Ok(None) => {}
             Ok(Some(request)) => {
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-                let injected = matches!(
+                let queued_virtual_midi = matches!(
                     request.action(),
                     ndms_mcp::HostAction::Controller(ndms_mcp::ControllerAction::Inject { .. })
                 );
@@ -463,10 +466,8 @@ impl Desktop {
                 if let Some(workspace) = &self.workspace {
                     self.scripts.poll_host(&workspace.session, ctx);
                 }
-                // The virtual port acknowledges enqueueing before its mappings edit the project.
-                // Apply them in this dispatch, before accepting any later revision.
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-                if injected
+                if queued_virtual_midi
                     && self
                         .scripts
                         .host_job

@@ -57,7 +57,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
 
 fn evaluate(mut request: Request) -> Outcome<Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
-    if request.project.host_replies.len() > crate::host_tools::MAX_REQUESTS
+    if request.project.host_replies.len() > crate::MAX_HOST_REQUESTS
         || !request.arguments.is_object()
         || request
             .project
@@ -1410,7 +1410,7 @@ fn install_bridge<'js>(
                     state.answered.push(request);
                     return Ok(value);
                 }
-                if state.answered.len() >= crate::host_tools::MAX_REQUESTS {
+                if state.answered.len() >= crate::MAX_HOST_REQUESTS {
                     return Err(state.reject(&ctx, "host request limit reached"));
                 }
                 if !state.answered.is_empty() && !request.needs_result() {

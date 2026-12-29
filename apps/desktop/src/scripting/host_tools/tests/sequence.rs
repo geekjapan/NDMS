@@ -208,6 +208,8 @@ fn f2315_chain_cancel_revoke_and_stale_documents_never_dispatch_the_next_request
                     let access = &mut app.scripts.review.as_mut().unwrap().host_tools;
                     access.set(access.version, "controller_inject", false);
                     access.set(access.version, "controller_inject", true);
+                    app.poll_panels(&ctx);
+                    assert!(app.scripts.confirmation.is_none());
                 }
                 "edit review" => edit(&mut app),
                 "close" => app.scripts.suspend_interaction(),
@@ -277,7 +279,8 @@ fn f2315_chain_analysis_failure_and_decline_keep_prior_operations_only() {
             },
         );
         finish_analysis(&mut app, &ctx);
-        assert!(matches!(app.scripts.feedback, Some(Err(_))));
+        assert!(matches!(&app.scripts.feedback, Some(Err(error))
+            if error.contains("Earlier operations still apply")));
         assert!(app.scripts.confirmation.is_none());
         assert_eq!(std::fs::read(&mix).unwrap(), before);
         assert!(!app.workspace.as_ref().unwrap().session.can_undo());
@@ -288,13 +291,15 @@ fn f2315_chain_analysis_failure_and_decline_keep_prior_operations_only() {
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2315_chain_stem_id_selects_a_new_clip_and_each_analysis_undoes_once() {
-    let (root,ctx,mut app)=audio_project(br#"tool({can:'change',run(){
+    let (root, ctx, mut app) = audio_project(
+        br#"tool({can:'change',run(){
         const trackId=nota.get_overview().tracks[0].id;
         const stems=nota.separate_stems({trackId,clipIndex:0});
         const source=stems.stemTrackIds[3];
         const midi=nota.convert_audio_to_midi({trackId:source,clipIndex:0,mode:"melody"});
         return {source,notes:midi.notes,trackId:midi.trackId,originalTracks:nota.get_overview().tracks.length};
-    }});"#);
+    }});"#,
+    );
     share_models(&mut app, &ctx);
     let session = &app.workspace.as_ref().unwrap().session;
     let original = session.document().manifest().clone();
@@ -346,4 +351,31 @@ fn f2315_chain_stem_id_selects_a_new_clip_and_each_analysis_undoes_once() {
         12_000
     );
     assert_eq!(std::fs::read(input).unwrap(), before);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_chain_infinite_feedback_loop_stops_before_the_seventeenth_prompt() {
+    let (_root, ctx, mut app) = midi_project(
+        br#"tool({can:'change',run(){
+        const portName='Synthetic';
+        nota.controller_inject({portName,bytes:'B0 07 7F'});
+        while (true) { nota.controller_sent({portName}); }
+    }});"#,
+    );
+    let first = run(&mut app, &ctx, json!({})).unwrap();
+    confirm(&mut app, &ctx, first);
+    app.poll_midi_controller(&ctx);
+    finish_review(&mut app, &ctx);
+    for completed in 1..16 {
+        let (id, _) = review(&app, "controller_sent");
+        let request = &app.scripts.confirmation.as_ref().unwrap().staged;
+        assert_eq!(request.completed_host_requests(), completed);
+        confirm(&mut app, &ctx, id);
+        finish_review(&mut app, &ctx);
+    }
+    assert!(app.scripts.confirmation.is_none());
+    assert!(
+        matches!(&app.scripts.feedback, Some(Err(message)) if message.contains("host request limit"))
+    );
 }
