@@ -541,5 +541,32 @@ fn f0909_split_uses_song_time_at_the_visible_midpoint_of_retained_material() {
             assert_eq!(piece["sample"], track["takes"][0]["sample"]);
             assert_eq!(piece["retainedTiming"], expected["retainedTiming"]);
         }
+
+        // A direction change must read only the source interval of this piece.
+        let first = session
+            .clip_id(
+                session.track_id(0).unwrap(),
+                ndms_session::ClipKind::Audio,
+                0,
+            )
+            .unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetClipReversed {
+                    clip: first,
+                    reversed: false,
+                }],
+            )
+            .unwrap();
+        let changed = render(session.document());
+        for frame in [18_000, 30_000] {
+            assert_eq!(
+                changed[frame], after[frame],
+                "reverse one piece, warp {warped}, frame {frame}"
+            );
+        }
+        session.undo(session.stamp()).unwrap();
+        assert!(render(session.document()) == after);
     }
 }
