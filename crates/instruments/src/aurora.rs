@@ -6,8 +6,11 @@ pub mod authoring;
 mod fx;
 mod parallel;
 mod params;
+mod recovery;
 mod table;
+
 pub(crate) use fx::automation_release;
+pub(crate) use recovery::recover_state;
 pub use table::aurora_table_hash;
 pub(crate) use table::split_parameter_state;
 

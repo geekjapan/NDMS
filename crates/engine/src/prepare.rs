@@ -661,6 +661,7 @@ pub(super) fn renderer(
             });
         }
     }
+    let damaged = crate::damaged::notices(manifest, &prepared, &effects);
     let renderer = Renderer {
         external_midi_clock: None,
         sample_rate,
@@ -705,6 +706,7 @@ pub(super) fn renderer(
         track_peaks: None,
         mixer_meter: None,
         routing_activity: None,
+        damaged,
     };
     renderer.prime_streaming()?;
     Ok(renderer)

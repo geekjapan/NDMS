@@ -21,6 +21,7 @@ use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocit
 use crate::pentad::dsp::{Decimator, STEEP, hash32};
 use crate::{AutomationBounds, InstrumentError, VoiceEngine};
 
+pub(crate) use authoring::recover_state;
 use effects::{FxControls, Inserts};
 pub(crate) use parameters::REGISTRATION;
 use parameters::{

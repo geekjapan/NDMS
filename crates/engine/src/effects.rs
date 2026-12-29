@@ -530,6 +530,36 @@ impl Effects {
         strip.get(id.slot?)?.as_ref()
     }
 
+    /// Visit the devices that play only the readable part of their saved state, with the chain
+    /// of one inside a rack.
+    pub(crate) fn damaged_devices(
+        &self,
+        node: NodeId,
+        found: &mut dyn FnMut(Option<&str>, ndms_racks::DamagedKind),
+    ) {
+        let strip = match node {
+            NodeId::Track(track) => self.tracks.get(track),
+            NodeId::Master => Some(&self.master),
+        };
+        for insert in strip.into_iter().flatten().flatten() {
+            match insert {
+                Insert::Leaf(effect) if effect.state_was_damaged() => {
+                    let kind = (0..).map_while(|kind| Some((kind, ndms_effects::builtin_id(kind)?)));
+                    if let Some((kind, _)) = kind.into_iter().find(|(_, id)| Some(*id) == effect.id())
+                    {
+                        found(None, ndms_racks::DamagedKind::Effect(kind));
+                    }
+                }
+                Insert::Rack(rack) => {
+                    for child in rack.damaged_devices() {
+                        found(Some(&child.chain), child.device);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn custom_cv_value(&self, id: EffectId, parameter: u32) -> Option<f32> {
         let Insert::Custom(custom) = self.insert(id)? else {
             return None;
@@ -1765,7 +1795,7 @@ fn prepare_insert(
             ));
         }
     };
-    Effect::prepare_with_state(device, bytes.as_deref(), sample_rate, MIX_FRAMES)
+    Effect::prepare_saved(device, bytes.as_deref(), sample_rate, MIX_FRAMES)
         .map(|effect| Some(Insert::Leaf(effect)))
         .map_err(|error| effect_error(location, error))
 }

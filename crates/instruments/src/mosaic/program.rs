@@ -607,6 +607,29 @@ pub fn mosaic_program_with_samples(text: &str, samples: &[Option<usize>]) -> Str
 }
 
 impl Program {
+    pub(super) fn is_readable(text: &str) -> bool {
+        Self::parse(text).is_ok()
+    }
+
+    /// Point a `file` record that cannot be read at a missing sample. Its zones stay silent and
+    /// the zone numbers of the others stand, as with a file that Nota cannot open.
+    pub(super) fn readable_text(text: &str) -> String {
+        let mut readable = String::with_capacity(text.len());
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let damaged = fields.next() == Some("file")
+                && fields.next().is_some()
+                && !Self::is_readable(line);
+            readable.push_str(if damaged {
+                "file samples:unreadable"
+            } else {
+                line
+            });
+            readable.push('\n');
+        }
+        readable
+    }
+
     fn parse(text: &str) -> Result<(Self, Vec<Reference>), InstrumentError> {
         if text.len() > 8 * 1024 * 1024 {
             return Err(InstrumentError::Invalid("Mosaic program is too large"));

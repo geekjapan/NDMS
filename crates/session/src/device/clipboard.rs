@@ -336,6 +336,7 @@ impl ProjectSession {
                     params,
                     payload: Payload::Bytes(state),
                     preview,
+                    damaged: None,
                 };
                 let sidechain = match pos.kind {
                     DeviceKind::Instrument => builtin == 11,

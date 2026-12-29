@@ -222,7 +222,7 @@ fn child(
         Payload::Rack(Box::new(if blob.is_empty() {
             RackState::empty(RackKind::Drum)
         } else {
-            RackState::decode(RackKind::Drum, &blob).map_err(|_| INVALID)?
+            RackState::decode_saved(RackKind::Drum, &blob).map_err(|_| INVALID)?
         }))
     } else {
         Payload::Bytes(blob)
@@ -245,6 +245,7 @@ fn child(
         params,
         payload,
         preview,
+        damaged: None,
     })
 }
 

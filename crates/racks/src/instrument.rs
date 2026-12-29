@@ -199,6 +199,7 @@ pub struct InstrumentRack {
     latent: usize,
     tail: u64,
     readback: Option<RackReadback>,
+    damaged: Vec<crate::DamagedDevice>,
 }
 
 struct DrumTime {
@@ -538,9 +539,10 @@ impl InstrumentRack {
             sample_rate: spec.sample_rate.into(),
             max_block: spec.max_block,
         };
+        let damaged = state.damaged_devices();
         let mut state = state.clone();
         state.apply_initial_macros()?;
-        let rack = Self::prepare_applied(
+        let mut rack = Self::prepare_applied(
             doc,
             &state,
             spec,
@@ -552,7 +554,13 @@ impl InstrumentRack {
         if !hosts.custom.is_empty() || !hosts.effects.is_empty() || !hosts.instruments.is_empty() {
             return Err(RackError::Invalid("unused hosted rack binding"));
         }
+        rack.damaged = damaged;
         Ok(rack)
+    }
+
+    /// The devices that play only the readable part of their saved state.
+    pub fn damaged_devices(&self) -> &[crate::DamagedDevice] {
+        &self.damaged
     }
 
     fn prepare_applied(
@@ -773,6 +781,7 @@ impl InstrumentRack {
             ramp_frames: 0,
             latent,
             readback: None,
+            damaged: Vec::new(),
             tail,
         })
     }

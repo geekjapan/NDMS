@@ -41,6 +41,7 @@ pub struct AudioRack {
     sample_rate: f64,
     ramp_frames: usize,
     readback: Option<RackReadback>,
+    damaged: Vec<crate::DamagedDevice>,
 }
 
 struct PreparedChain {
@@ -278,6 +279,7 @@ impl AudioRack {
             sample_rate: spec.sample_rate.into(),
             max_block: spec.max_block,
         };
+        let damaged = state.damaged_devices();
         let resolved;
         let state = if state.mappings.is_empty() {
             state
@@ -287,11 +289,17 @@ impl AudioRack {
             resolved = macros;
             &resolved
         };
-        let rack = Self::prepare_applied(state, spec, &mut hosts)?;
+        let mut rack = Self::prepare_applied(state, spec, &mut hosts)?;
         if !hosts.effects.is_empty() || !hosts.custom.is_empty() || !hosts.instruments.is_empty() {
             return Err(RackError::Invalid("unused hosted rack effect binding"));
         }
+        rack.damaged = damaged;
         Ok(rack)
+    }
+
+    /// The devices that play only the readable part of their saved state.
+    pub fn damaged_devices(&self) -> &[crate::DamagedDevice] {
+        &self.damaged
     }
 
     fn prepare_applied(
@@ -433,6 +441,7 @@ impl AudioRack {
             latency,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
             readback: None,
+            damaged: Vec::new(),
             ramp_frames: 0,
             sample_rate: spec.sample_rate,
         })

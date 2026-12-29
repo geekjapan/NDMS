@@ -21,6 +21,8 @@ mod pendulum;
 mod pentad;
 mod physical;
 mod pitch_wheel;
+mod recovery;
+pub use recovery::{recover_state, state_is_damaged};
 pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
@@ -395,6 +397,7 @@ pub struct Instrument {
     pedals: pedals::Pedals,
     scope: Option<ScopeTiming>,
     mosaic_readback: Option<MosaicReadback>,
+    state_damaged: bool,
 }
 
 enum StateSource<'a> {
@@ -432,7 +435,13 @@ impl Instrument {
             pedals: Default::default(),
             scope: None,
             mosaic_readback,
+            state_damaged: false,
         }
+    }
+
+    /// Whether the song's saved state was damaged and only its readable part plays.
+    pub fn state_was_damaged(&self) -> bool {
+        self.state_damaged
     }
 
     pub fn has_device(&self) -> bool {
@@ -584,9 +593,10 @@ impl Instrument {
             ));
         }
         let loaded;
+        let mut state_damaged = false;
         let state = match state_source {
             StateSource::Bundle => {
-                loaded = load_state(doc, instrument)?;
+                (loaded, state_damaged) = load_saved(doc, instrument)?;
                 loaded.as_deref()
             }
             StateSource::Inline(state) => state,
@@ -607,6 +617,7 @@ impl Instrument {
         let node = instrument;
         let mut instrument = Self::with_device(Some(device));
         instrument.kind = Some(registration.kind);
+        instrument.state_damaged = state_damaged;
         if registration.kind == grain::REGISTRATION.kind {
             instrument.control_values =
                 Box::new(grain::Grain::parameters(&node["sampler"], state)?);
@@ -1476,10 +1487,23 @@ fn load_state(
     doc: &ProjectDocument,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, InstrumentError> {
-    optional(instrument, "state", Value::as_str)?
-        .filter(|value| !value.is_empty())
-        .map(|path| read_state(doc, path))
-        .transpose()
+    load_saved(doc, instrument).map(|(state, _)| state)
+}
+
+/// The readable part of a song's saved state, and whether some of it is damaged.
+fn load_saved(
+    doc: &ProjectDocument,
+    instrument: &Value,
+) -> Result<(Option<Vec<u8>>, bool), InstrumentError> {
+    let Some(path) =
+        optional(instrument, "state", Value::as_str)?.filter(|value| !value.is_empty())
+    else {
+        return Ok((None, false));
+    };
+    let bytes = read_state(doc, path)?;
+    let kind = i32::try_from(read_kind(instrument)?).unwrap_or(-1);
+    let (bytes, damaged) = recovery::recovered(kind, bytes);
+    Ok((Some(bytes).filter(|bytes| !bytes.is_empty()), damaged))
 }
 
 fn read_state(doc: &ProjectDocument, reference: &str) -> Result<Vec<u8>, InstrumentError> {

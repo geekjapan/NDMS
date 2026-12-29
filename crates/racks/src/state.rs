@@ -134,11 +134,38 @@ pub struct Child {
     pub params: Vec<f32>,
     pub payload: Payload,
     pub preview: Vec<u8>,
+    pub damaged: Option<DamagedState>,
+}
+
+/// State that the song holds although parts of it cannot be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamagedState {
+    stored: Vec<u8>,
+    readable: Vec<u8>,
 }
 
 impl Child {
     pub fn is_hosted_effect(&self) -> bool {
         self.kind == -1 && !self.plugin_id.is_empty() && self.payload.bytes().is_some()
+    }
+
+    /// The bytes that the song keeps for this child. Damaged state stays as it is until an edit
+    /// changes the part that could be read from it.
+    pub fn stored_state(&self) -> Option<&[u8]> {
+        let bytes = self.payload.bytes()?;
+        Some(match &self.damaged {
+            Some(damaged) if damaged.readable == bytes => &damaged.stored,
+            _ => bytes,
+        })
+    }
+
+    fn recover(&mut self, readable: Option<Vec<u8>>) {
+        if let Some(readable) = readable
+            && let Payload::Bytes(bytes) = &mut self.payload
+        {
+            let stored = std::mem::replace(bytes, readable.clone());
+            self.damaged = Some(DamagedState { stored, readable });
+        }
     }
 }
 
@@ -151,6 +178,7 @@ impl Default for Child {
             params: Vec::new(),
             payload: Payload::Bytes(Vec::new()),
             preview: Vec::new(),
+            damaged: None,
         }
     }
 }
@@ -198,6 +226,20 @@ impl EmbeddedSample {
     }
 }
 
+/// A rack device that plays only the readable part of its saved state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamagedDevice {
+    pub chain: String,
+    pub device: DamagedKind,
+}
+
+/// Which built-in device a damaged state belongs to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DamagedKind {
+    Instrument(i32),
+    Effect(u32),
+}
+
 impl RackState {
     pub fn empty(kind: RackKind) -> Self {
         Self {
@@ -224,6 +266,77 @@ impl RackState {
 
     pub fn decode(kind: RackKind, bytes: &[u8]) -> Result<Self, RackError> {
         decode(kind, bytes, 0)
+    }
+
+    /// Decodes a rack that a song holds. A damaged device in it keeps its readable part, so that
+    /// the other devices play. `encode` writes the damaged bytes back.
+    pub fn decode_saved(kind: RackKind, bytes: &[u8]) -> Result<Self, RackError> {
+        let mut rack = Self::decode(kind, bytes)?;
+        rack.recover_devices();
+        Ok(rack)
+    }
+
+    fn recover_devices(&mut self) {
+        for chain in &mut self.chains {
+            let instrument = &mut chain.instrument;
+            if let Payload::Rack(rack) = &mut instrument.payload {
+                rack.recover_devices();
+            } else if instrument.plugin_id.is_empty()
+                && let Some(bytes) = instrument.payload.bytes()
+            {
+                instrument.recover(ndms_instruments::recover_state(instrument.kind, bytes));
+            }
+            for effect in &mut chain.effects {
+                if effect.plugin_id.is_empty()
+                    && let Ok(kind) = u32::try_from(effect.kind)
+                    && let Some(bytes) = effect.payload.bytes()
+                {
+                    effect.recover(ndms_effects::recover_state(kind, bytes));
+                }
+            }
+        }
+    }
+
+    /// The devices whose saved state is damaged, each with its chain, such as
+    /// `chain 1 "Snare": Aurora`.
+    pub fn damaged_devices(&self) -> Vec<DamagedDevice> {
+        let mut found = Vec::new();
+        for (index, chain) in self.chains.iter().enumerate() {
+            let location = if chain.name.trim().is_empty() {
+                format!("chain {}", index + 1)
+            } else {
+                format!("chain {} {:?}", index + 1, chain.name)
+            };
+            let instrument = &chain.instrument;
+            if let Payload::Rack(rack) = &instrument.payload {
+                found.extend(rack.damaged_devices().into_iter().map(|mut device| {
+                    device.chain = format!("{location}, {}", device.chain);
+                    device
+                }));
+            } else if !instrument.bypassed
+                && instrument.plugin_id.is_empty()
+                && (instrument.damaged.is_some()
+                    || instrument.payload.bytes().is_some_and(|bytes| {
+                        ndms_instruments::state_is_damaged(instrument.kind, bytes)
+                    }))
+            {
+                found.push(DamagedDevice {
+                    chain: location.clone(),
+                    device: DamagedKind::Instrument(instrument.kind),
+                });
+            }
+            for effect in chain.effects.iter().filter(|effect| !effect.bypassed) {
+                if effect.damaged.is_some()
+                    && let Ok(kind) = u32::try_from(effect.kind)
+                {
+                    found.push(DamagedDevice {
+                        chain: location.clone(),
+                        device: DamagedKind::Effect(kind),
+                    });
+                }
+            }
+        }
+        found
     }
 
     /// Emits the canonical rack layout, upgrading legacy prefixes and owned children.
@@ -617,8 +730,8 @@ fn encode_chain(out: &mut Writer, chain: &Chain, depth: usize) -> Result<(), Rac
     if instrument.kind == -1 {
         out.blob(instrument.plugin_id.as_bytes())?;
     }
-    out.payload(
-        &instrument.payload,
+    out.child(
+        instrument,
         (instrument.kind == 4).then_some(RackKind::Drum),
         depth,
     )?;
@@ -668,11 +781,7 @@ fn encode_chain(out: &mut Writer, chain: &Chain, depth: usize) -> Result<(), Rac
     }
     for effect in &chain.effects {
         if effect.kind >= 0 {
-            out.payload(
-                &effect.payload,
-                (effect.kind == 5).then_some(RackKind::Audio),
-                depth,
-            )?;
+            out.child(effect, (effect.kind == 5).then_some(RackKind::Audio), depth)?;
         } else {
             out.u32(0);
         }
@@ -732,6 +841,18 @@ impl Writer {
             self.f32(*value);
         }
         Ok(())
+    }
+
+    fn child(
+        &mut self,
+        child: &Child,
+        rack: Option<RackKind>,
+        depth: usize,
+    ) -> Result<(), RackError> {
+        match child.stored_state() {
+            Some(bytes) => self.blob(bytes),
+            None => self.payload(&child.payload, rack, depth),
+        }
     }
 
     fn payload(

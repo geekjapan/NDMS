@@ -3,11 +3,13 @@
 // Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, RhythmMachine and RhythmVoiceDsp.
 
 mod macros;
+mod recovery;
 mod tail;
 
 use std::f64::consts::TAU;
 
 use macros::{Macros, Target};
+pub(crate) use recovery::recover_state;
 
 use ndms_effects::{Effect, EffectObserver, Frame, ProcessContext};
 use ndms_media::Audio;
@@ -179,8 +181,46 @@ struct State {
     macros: Macros,
 }
 
+/// A state whose pad effects are not built yet.
+struct Stored<'a> {
+    state: State,
+    pad_effects: [Vec<PadEffect<'a>>; PADS],
+    mappings: &'a [u8],
+}
+
 impl State {
     fn read(data: Option<&[u8]>, sample_rate: f64) -> Result<Self, InstrumentError> {
+        let Stored {
+            mut state,
+            pad_effects,
+            mappings,
+        } = Self::parse(data)?;
+        for (chain, effects) in state.effects.iter_mut().zip(pad_effects) {
+            for (slot, effect) in effects.into_iter().enumerate() {
+                let bypassed = effect.bypassed;
+                let kind = effect.kind;
+                let offset = effect.offset;
+                let opaque = !effect.state.is_empty();
+                match effect.prepare(sample_rate) {
+                    Ok((effect, params)) => chain.push(VoiceInsert {
+                        params,
+                        kind,
+                        offset,
+                        opaque,
+                        slot,
+                        bypassed,
+                        effect,
+                    }),
+                    Err(_) if bypassed => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        state.macros = macros::decode(mappings, &state.effects)?;
+        Ok(state)
+    }
+
+    fn parse(data: Option<&[u8]>) -> Result<Stored<'_>, InstrumentError> {
         let mut state = Self {
             values: PARAMETERS.map(|parameter| parameter.default),
             stored_parameters: COUNT,
@@ -202,7 +242,11 @@ impl State {
                     accent: false,
                 };
             }
-            return Ok(state);
+            return Ok(Stored {
+                state,
+                pad_effects: Default::default(),
+                mappings: &[],
+            });
         };
         let Some((tag, mut bytes)) = data.split_first_chunk::<4>() else {
             return Err(InstrumentError::Invalid("Rhythm state header"));
@@ -299,29 +343,11 @@ impl State {
         if !bytes.is_empty() {
             return Err(InstrumentError::Invalid("Rhythm state trailing bytes"));
         }
-        for (chain, effects) in state.effects.iter_mut().zip(pad_effects) {
-            for (slot, effect) in effects.into_iter().enumerate() {
-                let bypassed = effect.bypassed;
-                let kind = effect.kind;
-                let offset = effect.offset;
-                let opaque = !effect.state.is_empty();
-                match effect.prepare(sample_rate) {
-                    Ok((effect, params)) => chain.push(VoiceInsert {
-                        params,
-                        kind,
-                        offset,
-                        opaque,
-                        slot,
-                        bypassed,
-                        effect,
-                    }),
-                    Err(_) if bypassed => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        state.macros = macros::decode(mappings, &state.effects)?;
-        Ok(state)
+        Ok(Stored {
+            state,
+            pad_effects,
+            mappings,
+        })
     }
 
     fn initial_bytes(&self) -> Vec<u8> {
