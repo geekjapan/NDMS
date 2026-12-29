@@ -479,3 +479,41 @@ fn f0061_dragging_onto_an_occupied_bar_stops_at_the_last_free_bar() {
     assert_eq!(markers(&ui), [[0, 4, 4], [2, 2, 4], [5, 3, 4]]);
     assert!(!ui.workspace().session.can_undo());
 }
+
+#[test]
+fn f0061_right_click_on_a_marker_button_uses_the_bar_under_the_pointer() {
+    let mut ui = unmarked(4, 4);
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 2, "numerator": 1, "denominator": 8}
+    ]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    open(&mut ui, doc);
+    let shown = ui.frame(vec![]);
+    // Bars 3, 4 and 5 start at beats 8, 8.5 and 9, all under the button of bar 3.
+    let button = bounds(control(&shown, "1/8").1);
+    assert!(button.contains(lane_at(&shown, 8.6)));
+    let editor = click(&mut ui, lane_at(&shown, 8.6), PointerButton::Secondary);
+    assert_eq!(control(&editor, "Bar").1.numeric_value(), Some(4.));
+    assert!(!paints_text(&editor, "Delete marker", SCREEN));
+
+    // An occupied bar keeps the editor open, and the message goes with the next bar number.
+    let message = "invalid edit: this bar already has a meter marker";
+    let editor = ui.frame(vec![set_number(&editor, "Bar", 3.)]);
+    let refused = click(&mut ui, at(&editor, "Apply meter"), PointerButton::Primary);
+    assert!(paints_text(&refused, message, SCREEN));
+    assert!(!ui.workspace().session.can_undo());
+    ui.frame(vec![set_number(&refused, "Bar", 5.)]);
+    let editor = ui.frame(vec![]);
+    assert!(!paints_text(&editor, message, SCREEN));
+    let editor = ui.frame(vec![set_number(&editor, "Numerator", 3.)]);
+    click(&mut ui, at(&editor, "Apply meter"), PointerButton::Primary);
+    assert_eq!(markers(&ui), [[0, 4, 4], [2, 1, 8], [4, 3, 8]]);
+
+    let shown = ui.frame(vec![]);
+    let editor = click(&mut ui, lane_at(&shown, 8.1), PointerButton::Secondary);
+    assert_eq!(control(&editor, "Bar").1.numeric_value(), Some(3.));
+    assert!(paints_text(&editor, "Delete marker", SCREEN));
+}

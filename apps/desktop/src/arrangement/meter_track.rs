@@ -24,7 +24,12 @@ pub(super) struct MeterTrack {
 
 enum Gesture {
     Edit(Draft),
-    Drag { marker: MeterMarker, offset: f32 },
+    Drag {
+        marker: MeterMarker,
+        offset: f32,
+        /// The last bar under the pointer that has no other marker.
+        target: u32,
+    },
 }
 
 struct Draft {
@@ -75,12 +80,15 @@ impl Draft {
             egui::Grid::new("meter-editor-fields").show(ui, |ui| {
                 let edit_bar = self.from_bar != Some(0);
                 ui.label(tr("Bar"));
-                ui.add_enabled(
+                let bar = ui.add_enabled(
                     edit_bar,
                     egui::DragValue::new(&mut self.display_bar)
                         .range(1..=(MAX_BAR + 1).max(self.original.bar + 1)),
-                )
-                .widget_info(|| WidgetInfo::labeled(WidgetType::DragValue, edit_bar, tr("Bar")));
+                );
+                bar.widget_info(|| WidgetInfo::labeled(WidgetType::DragValue, edit_bar, tr("Bar")));
+                if bar.changed() {
+                    self.error = None;
+                }
                 ui.end_row();
                 ui.label(tr("Numerator"));
                 ui.add(
@@ -249,9 +257,15 @@ impl MeterTrack {
                         tr("Edit time signature at bar"),
                         marker.bar + 1
                     ));
-                    if response.clicked() || response.secondary_clicked() {
+                    if response.clicked() {
                         let draft =
                             Draft::at(meter, stored, marker.bar, response.rect.left_bottom());
+                        self.gesture = Some((stamp, Gesture::Edit(draft)));
+                    } else if response.secondary_clicked()
+                        && let Some(pointer) = response.interact_pointer_pos()
+                    {
+                        let bar = nearest_bar(meter, scale.beat(pointer.x));
+                        let draft = Draft::at(meter, stored, bar, pointer);
                         self.gesture = Some((stamp, Gesture::Edit(draft)));
                     } else if response.drag_started_by(PointerButton::Primary)
                         && let Some(press) = ui.input(|input| input.pointer.press_origin())
@@ -261,6 +275,7 @@ impl MeterTrack {
                             Gesture::Drag {
                                 marker,
                                 offset: press.x - x,
+                                target: marker.bar,
                             },
                         ));
                     }
@@ -278,7 +293,11 @@ impl MeterTrack {
                 }
                 command
             }
-            Gesture::Drag { marker, offset } => {
+            Gesture::Drag {
+                marker,
+                offset,
+                target,
+            } => {
                 let (pointer, released, down, canceled) = ui.input(|input| {
                     (
                         input.pointer.interact_pos(),
@@ -288,9 +307,13 @@ impl MeterTrack {
                     )
                 });
                 let marker = *marker;
-                let bar = pointer
-                    .map(|at| nearest_bar(meter, scale.beat(at.x - *offset)))
-                    .filter(|&bar| bar != marker.bar && meter.at_bar(bar).marker.bar != bar);
+                if let Some(at) = pointer {
+                    let bar = nearest_bar(meter, scale.beat(at.x - *offset));
+                    if bar == marker.bar || meter.at_bar(bar).marker.bar != bar {
+                        *target = bar;
+                    }
+                }
+                let bar = Some(*target).filter(|&bar| bar != marker.bar);
                 if canceled || released || !down {
                     self.gesture = None;
                     return bar.filter(|_| released && !canceled).map(|bar| {
