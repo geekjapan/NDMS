@@ -37,7 +37,9 @@ mod user_dirs;
 pub(crate) use audition::DEFAULT_RHYTHM_KIT;
 pub(crate) use modular::Insert as ModularInsert;
 pub(crate) use projects::{ProjectAction, ProjectTarget};
-pub(crate) use track::{Controls as TrackInspectorControls, record_input_menu};
+pub(crate) use track::{
+    Controls as TrackInspectorControls, record_input_menu, record_input_picker,
+};
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};

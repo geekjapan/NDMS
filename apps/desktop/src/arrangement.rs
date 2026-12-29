@@ -42,6 +42,7 @@ mod copy_drag;
 mod move_drag;
 mod resize_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
+mod group_tray;
 mod header_mix;
 mod labels;
 pub(crate) use labels::ClipNames;
@@ -1335,6 +1336,8 @@ impl Arrangement {
         let mut outline = Outline::new(session, song);
         outline.apply_folds(song, &self.folded_groups);
         self.takes.sync(session, ui);
+        let open = self.selection.map(|selection| selection.track);
+        self.sizing.slim_groups(ui, song, open);
         // The Returns stay above Master at the bottom and scroll on their own when they do not
         // fit (ArrangementView.cs:223).
         let return_rows = Rows::new(
@@ -1682,7 +1685,10 @@ impl Arrangement {
                         Color32::from_white_alpha(3),
                     );
                 }
-                if self.automation.shows(self.automation_mode, Some(track.id)) {
+                // A slim group has no room for an envelope (ArrangementView.LaneControl.cs:76).
+                if self.automation.shows(self.automation_mode, Some(track.id))
+                    && !self.sizing.slim(track.id)
+                {
                     self.show_automation_track(
                         ui,
                         session,
@@ -2446,6 +2452,9 @@ impl Arrangement {
         result: &mut ArrangementInput,
     ) {
         let processing = track_menu.language.text("Processing…");
+        let tray = group_tray::Tray::new(outline, song, track, rect.height());
+        let row = rect;
+        let rect = tray.content(row);
         let selected = self
             .selection
             .is_some_and(|selection| selection.track == track.id)
@@ -2470,7 +2479,13 @@ impl Arrangement {
         let lane_key = if group && show_key { pitch } else { 0.0 };
         let keys = 2 + usize::from(recordable || group) + usize::from(show_cue);
         let controls = header_mix::METER_ROOM + lane_key + pitch * keys as f32;
-        let content_bottom = rect.bottom() - sizing::SEAM;
+        // A slim group has no edge to drag, so its whole height is the title.
+        let seam = if self.sizing.slim(track.id) {
+            0.0
+        } else {
+            sizing::SEAM
+        };
+        let content_bottom = rect.bottom() - tray.band().max(seam);
         let target = Rect::from_min_max(
             rect.min,
             pos2((rect.right() - controls).max(rect.left()), rect.bottom()),
@@ -2530,10 +2545,13 @@ impl Arrangement {
         } else {
             response
         };
+        let mut twice = false;
         if response.clicked() {
             response.request_focus();
             self.header_clicked(ui, song, outline, track);
-            result.selection_detail = Some(SelectionDetail::from_click(&response));
+            let detail = SelectionDetail::from_click(&response);
+            twice = matches!(detail, SelectionDetail::Open);
+            result.selection_detail = Some(detail);
         }
         let menu_targets = response.id.with("track-menu-targets");
         if response.secondary_clicked() {
@@ -2694,8 +2712,9 @@ impl Arrangement {
         } else {
             themed(PANEL)
         };
-        let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 0.0, fill);
+        let painter = ui.painter().with_clip_rect(row);
+        tray.paint(&painter, row, fill, track_color(track.color));
+        let painter = painter.with_clip_rect(rect);
         if response.has_focus() {
             painter.rect_stroke(
                 target.shrink(2.0),
@@ -2704,16 +2723,6 @@ impl Arrangement {
                 StrokeKind::Inside,
             );
         }
-        painter.rect_filled(
-            Rect::from_min_size(rect.min + vec2(0.0, 5.0), vec2(3.0, rect.height() - 10.0)),
-            1.0,
-            track_color(track.color),
-        );
-        painter.hline(
-            rect.x_range(),
-            rect.bottom() - 0.5,
-            Stroke::new(1.0, themed(LINE)),
-        );
         let key = Some(track.id);
         let content_right = rect.right() - header_mix::METER_ROOM;
         // The name's line, then the levels 24 below it, centred until the row is large.
@@ -2868,10 +2877,8 @@ impl Arrangement {
             crate::mixer::group_link::linked_mark(&mut badge, &track.title);
             name_x += 18.;
         }
-        let indent =
-            (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
         let name = Rect::from_x_y_ranges(
-            name_x + indent..=(title_right - 5.0).max(name_x + indent),
+            name_x..=(title_right - 5.0).max(name_x),
             rect.top() + title_y - 9.0..=rect.top() + title_y + 9.0,
         );
         let size = if compact { 11.0 } else { 13.0 };
@@ -2951,11 +2958,12 @@ impl Arrangement {
                     ink,
                 );
             }
-            if response.double_clicked_by(egui::PointerButton::Primary)
+            if twice
                 && !processing_audio
                 && ui
                     .input(|input| input.pointer.interact_pos())
-                    .is_some_and(|at| name.contains(at))
+                    // The first click opens a slim group, which moves its name down.
+                    .is_some_and(|at| name.with_min_y(rect.top()).contains(at))
             {
                 self.name_in_header(session, track);
                 result.selection_detail = Some(SelectionDetail::Follow);
@@ -3012,7 +3020,7 @@ impl Arrangement {
                 line,
                 session,
                 track,
-                track.kind == "MIDI" && !large,
+                matches!(track.kind, "MIDI" | "Audio") && !large,
                 commands,
             );
         }
@@ -3051,7 +3059,7 @@ impl Arrangement {
                 .sense(Sense::hover()),
             );
         }
-        if large && track.kind == "MIDI" {
+        if large && matches!(track.kind, "MIDI" | "Audio") {
             source = Some(Rect::from_min_size(
                 pos2(rect.left() + 12.0, below + 6.0),
                 vec2((content_right - rect.left() - 12.0).min(120.0), 20.0),
@@ -3145,12 +3153,24 @@ impl Arrangement {
         if let Some(picker) = source {
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt(("header-midi-source", stamp.generation, track.id))
+                    .id_salt(("header-source", stamp.generation, track.id))
                     .max_rect(picker)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             *ui.spacing_mut() = spacing.clone();
-            midi_source_picker(&mut ui, track, route, session, song, commands);
+            if track.kind == "MIDI" {
+                midi_source_picker(&mut ui, track, route, session, song, commands);
+            } else {
+                crate::browser::record_input_picker(
+                    &mut ui,
+                    session,
+                    (track.id, track.number - 1),
+                    crate::song::array(&session.document().manifest()["tracks"]),
+                    &format!("Record input for {}", track.title),
+                    track_menu.language,
+                    commands,
+                );
+            }
         }
         let last = after_solo.translate(vec2(if show_cue { pitch } else { 0.0 }, 0.0));
         if let Some(linked) = group_link {

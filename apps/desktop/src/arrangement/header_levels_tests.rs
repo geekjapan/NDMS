@@ -257,3 +257,139 @@ fn f0170_double_clicking_the_header_name_renames_and_shift_enter_includes_the_cl
     }
     ui.history_and_save(&before);
 }
+
+#[test]
+fn f0170_an_audio_header_picks_its_record_input_beside_the_levels() {
+    // BuildInputCombo (ArrangementView.cs:3038): the device, Master, then the other tracks.
+    let input = "Record input for Kick";
+    let mut ui = project(54.);
+    let before = ui.manifest().clone();
+    for height in [54., 128.] {
+        set_heights(&mut ui, height);
+        let frame = ui.frame(vec![]);
+        let picker = find(&frame, input).expect("the input in the header");
+        for other in ["Arrangement volume Kick", "Arrangement pan Kick"] {
+            let other = find(&frame, other).unwrap();
+            let shared = picker.intersect(other);
+            assert!(shared.width() <= 0. || shared.height() <= 0., "{height}");
+        }
+        assert!(find(&frame, "Record input for Lead").is_none());
+    }
+    let picker = find(&ui.frame(vec![]), input).unwrap();
+    click(&mut ui, picker.center());
+    ui.frame(vec![]);
+    let choice = find(&ui.frame(vec![]), "Master output").expect("the open list");
+    click(&mut ui, choice.center());
+    assert_eq!(track(&ui, 1)["recordInput"], -1);
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0170_header_levels_follow_automation_until_a_hand_takes_over() {
+    let mut ui = Harness::with_tracks(json!([
+        {"type":1, "name":"Lead", "volume":1., "pan":0.,
+         "automation":[{"target":0, "points":[
+            {"beat":0, "value":0.25}, {"beat":4, "value":1.25}]}]}
+    ]));
+    set_heights(&mut ui, 100.);
+    ui.app.show_mixer = false;
+    let shown = |frame: &FullOutput| control(frame, VOLUME).1.numeric_value().unwrap();
+    assert!((shown(&ui.frame(vec![])) - 0.25).abs() < 1e-3);
+    ui.app.playback.beat = 2.;
+    let frame = ui.frame(vec![]);
+    assert!((shown(&frame) - 0.75).abs() < 1e-3);
+
+    let bar = find(&frame, VOLUME).unwrap();
+    let from = bar.left_center() + vec2(4., 0.);
+    let to = from + vec2(bar.width() / 3., 0.);
+    ui.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+    ui.frame(vec![Event::PointerMoved(to)]);
+    ui.frame(vec![pointer(to, false)]);
+    let volume = track(&ui, 0)["volume"].as_f64().unwrap();
+    assert!((volume - 1.25).abs() < 1e-3, "{volume}");
+    assert!(ui.workspace().session.has_automation_overrides());
+    ui.app.playback.beat = 0.;
+    assert!((shown(&ui.frame(vec![])) - 1.25).abs() < 1e-3);
+}
+
+#[test]
+fn f0170_keys_and_assistive_tools_change_the_header_levels() {
+    use egui::accesskit::{Action, ActionData, ActionRequest};
+    let mut ui = project(54.);
+    let request = |ui: &mut Harness, label: &str, action, data| {
+        let target = control(&ui.frame(vec![]), label).0;
+        ui.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target,
+            data,
+        })]);
+    };
+    let level = |ui: &Harness, key: &str| track(ui, 0)[key].as_f64().unwrap();
+    let value = Some(ActionData::NumericValue(0.25));
+    request(&mut ui, VOLUME, Action::SetValue, value);
+    assert!((level(&ui, "volume") - 0.25).abs() < 1e-3);
+    request(&mut ui, VOLUME, Action::Increment, None);
+    assert!((level(&ui, "volume") - 0.26).abs() < 1e-3);
+    request(&mut ui, PAN, Action::Focus, None);
+    ui.frame(vec![]);
+    ui.frame(vec![key(Key::ArrowLeft, Modifiers::NONE)]);
+    assert!((level(&ui, "pan") + 0.01).abs() < 1e-3);
+}
+
+#[test]
+fn f0170_a_group_is_a_slim_bar_until_it_is_the_selected_track() {
+    // IsSlimRow and GroupRowHeight (ArrangementView.cs:99, 126), GroupTrayLayout.Step.
+    let mut ui = Harness::with_tracks(json!([
+        {"type":1, "name":"Lead"},
+        {"type":3, "name":"Outer"},
+        {"type":3, "name":"Inner", "groupId":1},
+        {"type":1, "name":"Deep", "groupId":2},
+        {"type":1, "name":"Near", "groupId":1}
+    ]));
+    set_heights(&mut ui, 54.);
+    ui.app.show_mixer = false;
+    let row = |frame: &FullOutput, name: &str| {
+        bounds(control(frame, &format!("{name} arrangement lane")).1)
+    };
+    let frame = ui.frame(vec![]);
+    for (name, height) in [("Lead", 54.), ("Outer", 26.), ("Inner", 26.), ("Deep", 54.)] {
+        assert_eq!(row(&frame, name).height(), height, "{name}");
+    }
+    let left = |name: &str| find(&frame, name).unwrap().left();
+    assert_eq!(left("Outer"), left("Lead"));
+    assert_eq!(left("Inner"), left("Lead") + 6.);
+    assert_eq!(left("Deep"), left("Lead") + 12.);
+    assert_eq!(left("Near"), left("Lead") + 6.);
+    for name in ["Outer", "Inner"] {
+        assert!(find(&frame, &format!("Arrangement volume {name}")).is_none());
+        assert!(find(&frame, &format!("Arrangement row height for {name}")).is_none());
+        let lane = row(&frame, name);
+        let nodes = &frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let solo = nodes.iter().any(|(_, node)| {
+            node.label() == Some("S")
+                && node.bounds().is_some()
+                && lane.top() <= bounds(node).top()
+                && bounds(node).bottom() <= lane.bottom()
+        });
+        assert!(solo, "{name} keeps its keys");
+    }
+
+    // The first click opens the row. The second still renames.
+    let header = find(&frame, "Outer").unwrap();
+    let at = pos2(header.left() + 44., header.top() + 11.);
+    click(&mut ui, at);
+    let open = ui.frame(vec![]);
+    assert_eq!(row(&open, "Outer").height(), 54.);
+    assert_eq!(row(&open, "Inner").height(), 26.);
+    assert!(find(&open, "Arrangement volume Outer").is_some());
+    click(&mut ui, at);
+    ui.frame(vec![]);
+    ui.frame(vec![Event::Text(" 2".into())]);
+    ui.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(track(&ui, 1)["name"], "Outer 2");
+}

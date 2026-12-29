@@ -271,6 +271,7 @@ fn audio_input(
         (track, index),
         tracks,
         layout,
+        None,
         language,
         commands,
     ) {
@@ -289,7 +290,30 @@ pub(crate) fn record_input_menu(
     language: Language,
     commands: &mut Vec<Command>,
 ) {
-    record_input_choices(ui, session, target, tracks, None, language, commands);
+    record_input_choices(ui, session, target, tracks, None, None, language, commands);
+}
+
+/// The input of an audio track beside its levels in the header, read as `name`
+/// (ArrangementView.cs:3038).
+pub(crate) fn record_input_picker(
+    ui: &mut Ui,
+    session: &ndms_session::ProjectSession,
+    target: (TrackId, usize),
+    tracks: &[Value],
+    name: &str,
+    language: Language,
+    commands: &mut Vec<Command>,
+) {
+    record_input_choices(
+        ui,
+        session,
+        target,
+        tracks,
+        None,
+        Some(name),
+        language,
+        commands,
+    );
 }
 
 fn record_input_choices(
@@ -298,6 +322,7 @@ fn record_input_choices(
     (track, index): (TrackId, usize),
     tracks: &[Value],
     layout: Option<crate::record::input_setup::InputLayout<'_>>,
+    header: Option<&str>,
     language: Language,
     commands: &mut Vec<Command>,
 ) -> bool {
@@ -400,6 +425,31 @@ fn record_input_choices(
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .show(ui, choices);
+        });
+    } else if let Some(name) = header {
+        let short = match hardware.filter(|_| source == Some(0)) {
+            Some((first, 2)) => format!("In {}/{}", first + 1, first + 2),
+            Some((first, _)) => format!("In {}", first + 1),
+            None => caption,
+        };
+        ui.scope(|ui| {
+            let spacing = ui.spacing_mut();
+            spacing.interact_size.y = 14.0;
+            spacing.button_padding.y = 0.0;
+            spacing.icon_width = 10.0;
+            let response = ComboBox::from_id_salt("header-record-input")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(egui::RichText::new(&short).size(10.0))
+                .show_ui(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .show(ui, choices);
+                })
+                .response
+                .on_hover_text(name);
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_label(name));
         });
     } else {
         ui.label("Record input");
