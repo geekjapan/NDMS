@@ -529,6 +529,8 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => held.size === 0, 'expressive key released');
     await page.getByRole('button', { name: 'Chords', exact: true }).click();
     const chord = page.locator('.keys-chord').first();
+    assert.deepEqual(await chord.evaluate(key => [...key.children].map(label => getComputedStyle(label).fontSize)),
+      ['12px', '20px']);
     const triad = (await chord.getAttribute('data-chord')).split(',').map(Number);
     assert.equal(triad.length, 3);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...await point(chord), id: 4 }] });

@@ -283,6 +283,28 @@ test('phone key overrides display and chord tones stay held across overlapping g
   assert.deepEqual(h.messages(), [off(52), off(55), off(59)]);
 });
 
+test('Keys keeps a phone override sounding until the effective key changes', () => {
+  const h = harness();
+  h.chooser.value = '0';
+  h.chooser.emit('change');
+  const held = h.note(48);
+  h.pointer('pointerdown', 1, held);
+  assert.deepEqual(h.messages(), [on(48)]);
+  const project = { ...h.project, rev: 2, key: { root: 2, minor: false } };
+  h.receive(project);
+  h.receive({ ...project, access: 'control' });
+  assert.deepEqual(h.messages(), []);
+  assert.equal(h.note(48), held);
+  const chooser = h.surface.querySelector('select');
+  assert.equal(chooser.children[0].textContent, 'Project · D major');
+  chooser.value = '';
+  chooser.emit('change');
+  assert.deepEqual(h.messages(), [off(48)]);
+  assert.equal(h.note(50).textContent, 'D3');
+  h.pointer('pointerup', 1, held);
+  assert.deepEqual(h.messages(), []);
+});
+
 test('MPE keeps the struck pitch, coalesces expression, and discards canceled or stale expression', () => {
   const h = harness();
   h.click('Keyboard');

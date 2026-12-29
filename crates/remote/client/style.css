@@ -145,13 +145,15 @@ button.note.lit:not(.held) { background: var(--track-value, var(--accent)); colo
 .keys-piano .keys-black { position: absolute; top: 0; z-index: 1; height: 58%; min-height: 0; padding: 0; background: var(--sunken); }
 .keys-piano button.lit::after { position: absolute; inset: auto 0 0; height: 5px; background: var(--keys-track-color); content: ''; pointer-events: none; }
 .keys-grid { display: grid; grid-auto-rows: minmax(44px, 1fr); gap: .35rem; }
-.keys-grid button { padding-inline: .05rem; }
+.keys-grid button { padding-inline: .05rem; font-size: 12px; }
 .keys-grid button.lit { border-color: var(--keys-track-color); box-shadow: inset 0 0 0 1px var(--keys-track-color); }
 .keys-grid .keys-tonic { font-weight: 650; background: var(--panel); }
-.keys-chord { display: grid; place-content: center; justify-items: center; gap: .1rem; min-height: 3.25rem; }
-.keys-chord span { font-size: .8rem; }
+.keys-chord { display: grid; place-content: center; justify-items: center; gap: 4px; min-height: 3.25rem; }
+.keys-chord:not(.held):not(:active) span { color: var(--muted); }
+.keys-chord strong { font-size: 20px; font-weight: 600; }
+.keys-chord > * { pointer-events: none; }
 .keys-play button.held, .keys-play button:not(:disabled):active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-.keys-hint { margin-top: .45rem; font-size: .8rem; color: var(--muted); }
+.keys-hint { margin-top: .45rem; font-size: 11px; color: var(--muted); }
 .macro-display { display: block; width: 100%; height: auto; margin: .65rem 0; padding: .4rem; background: var(--sunken); border: 1px solid var(--border); border-radius: var(--radius-field); }
 .macro-nav, .macro-bar { flex-wrap: wrap; justify-content: flex-start; }
 .macro-nav select { flex: 1 1 8rem; min-width: 0; max-width: 100%; text-overflow: ellipsis; }

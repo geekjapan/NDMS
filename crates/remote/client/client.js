@@ -639,9 +639,10 @@ function refresh() {
       macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
     view === 'XY' ? [current?.id, xyShape(model.xy)] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
-    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), deviceForm()] :
+    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, effectiveKey(), deviceForm()] :
     [current?.id, current?.kind, current?.pads, model.pads.bank, deviceForm()];
-  const nextKey = JSON.stringify([view, shape, canControl()]);
+  // Keys remains playable at either access level. Preserve held pointers across host updates.
+  const nextKey = JSON.stringify([view, shape, view !== 'Keys' && canControl()]);
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
     if (view === 'Keys' || view === 'Pads') clearPresses(true);
@@ -883,6 +884,10 @@ function projectKey() {
   return validKey(key) ? { root: key.root, minor: key.minor } : null;
 }
 
+function effectiveKey() {
+  return model.keys.key ?? projectKey() ?? { root: 0, minor: false };
+}
+
 function restoreKeysPrefs() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(keysPrefsStorage)); } catch { /* Defaults suffice. */ }
@@ -911,8 +916,7 @@ function keyName(key) {
 
 function buildKeys() {
   const { mode, octave, expressive, key: override } = model.keys;
-  const project = projectKey();
-  const key = override ?? project ?? { root: 0, minor: false };
+  const key = effectiveKey();
   const form = deviceForm();
   const canExpress = track()?.mpe === true && mode !== 'Chords';
   const base = 12 * (octave + 1);
@@ -929,7 +933,7 @@ function buildKeys() {
   heading.append(modes);
   const chooser = node('select');
   chooser.setAttribute('aria-label', 'Key');
-  chooser.append(new Option(`${project ? 'Project' : 'Default'} · ${keyName(project ?? { root: 0, minor: false })}`, ''));
+  chooser.append(new Option('', ''));
   for (let i = 0; i < 24; i++) {
     const option = { root: i % 12, minor: i >= 12 };
     const selected = override?.root === option.root && override.minor === option.minor;
@@ -2357,7 +2361,12 @@ function updateSurface(themeChanged = false) {
       surface.style.removeProperty('--track-value-ink');
     }
   }
-  if (model.screen === 'Mixer' && model.mix) {
+  if (model.screen === 'Keys' && midiTrack()) {
+    const project = projectKey();
+    const label = `${project ? 'Project' : 'Default'} · ${keyName(project ?? { root: 0, minor: false })}`;
+    const option = surface.querySelector('select')?.children[0];
+    if (option && option.textContent !== label) option.textContent = label;
+  } else if (model.screen === 'Mixer' && model.mix) {
     const master = byId('master-volume');
     if (master) {
       const [value, left, right, owner, connection] = model.mix.m;
