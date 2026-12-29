@@ -100,6 +100,47 @@ fn note_array_limit_is_advertised_and_failures_do_not_commit_prefixes() {
 }
 
 #[test]
+fn session_note_batches_obey_both_array_and_http_limits() {
+    let mut session = instrument(json!({"startBeat":0,"lengthBeats":4,"notes":[]}));
+    let track = session.track_id(0).unwrap();
+    let tools = Toolsets::parse("core,session").unwrap();
+    let schema = tools.definition("set_session_notes").unwrap();
+    assert_eq!(
+        schema["inputSchema"]["properties"]["notes"]["maxItems"],
+        4096
+    );
+    let mut server = McpServer::start_with_toolsets(0, tools).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let slot = json!({"trackId":track,"scene":0});
+        result(&client.tool("add_session_midi_clip", slot.clone(), None));
+        let read = || result(&client.tool("get_session_notes", slot.clone(), None));
+        let notes = (0..4096)
+            .map(|start| json!({"pitch":60,"start":start,"length":1,"velocity":1}))
+            .collect::<Vec<_>>();
+        result(&client.tool(
+            "set_session_notes",
+            json!({"trackId":track,"scene":0,"notes":notes}),
+            None,
+        ));
+        let stored = read();
+        assert_eq!(stored.as_array().unwrap().len(), 4096);
+        assert_eq!(stored[0]["start"], 0.);
+        assert_eq!(stored[0]["velocity"], 1.);
+        assert_eq!(stored[4095]["start"], 4095.);
+        // Expanding defaults makes the same number of notes exceed the wire budget.
+        let body = json!({"jsonrpc":"2.0","id":17,"method":"tools/call",
+            "params":{"name":"set_session_notes","arguments":{"trackId":track,"scene":0,"notes":stored}}}).to_string();
+        assert!(body.len() > 256 * 1024);
+        assert_eq!(client.send(&client.0.to_string(), "", "/", &body).0, 413);
+        assert_eq!(read(), stored);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(read(), json!([]));
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        assert_eq!(read(), stored);
+    });
+}
+
+#[test]
 fn dense_controller_replacement_keeps_other_channels_and_normalizes_clip_beats() {
     let old = json!({"ctl":128,"channel":0,"beats":(0..9000).collect::<Vec<_>>(),
         "values":vec![0.5;9000],"curves":vec![0.25;9000],"tag":"recorded"});
