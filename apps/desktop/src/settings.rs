@@ -31,6 +31,8 @@ pub enum Shortcut {
     Open,
     Save,
     SaveAs,
+    #[serde(rename = "file.saveVersion")]
+    SaveVersionWithNote,
     Export,
     Quit,
     #[serde(rename = "view.openMenu")]
@@ -214,6 +216,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         SaveAs,
         "Save as…",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S),
+    ),
+    (
+        SaveVersionWithNote,
+        "Save version with note…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::S),
     ),
     (
         Export,
@@ -772,6 +779,9 @@ impl Language {
             "Save" => "保存",
             "Save as…" => "別名で保存…",
             "Save version as…" => "版を付けて保存…",
+            "Save version with note…" => "メモ付きで版を保存…",
+            "Save version" => "版を保存",
+            "What changed in this version?" => "この版で何を変更しましたか？",
             "Version history…" => "版履歴…",
             "Export audio…" => "音声を書き出す…",
             "Crash recovery…" => "作業を復元…",
@@ -1791,6 +1801,7 @@ impl Preferences {
         for id in [
             Save,
             SaveAs,
+            SaveVersionWithNote,
             Consolidate,
             Record,
             RetryTake,
