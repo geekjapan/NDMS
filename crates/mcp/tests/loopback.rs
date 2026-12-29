@@ -36,6 +36,8 @@ mod midi_profiles;
 mod mosaic_import;
 #[path = "loopback/mosaic_profile.rs"]
 mod mosaic_profile;
+#[path = "loopback/owner_edits.rs"]
+mod owner_edits;
 #[path = "loopback/prepared_samples.rs"]
 mod prepared_samples;
 

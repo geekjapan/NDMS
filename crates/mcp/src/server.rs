@@ -91,6 +91,8 @@ struct Pending {
     host_version: u64,
     observed: Option<Stamp>,
     claimed: Arc<AtomicBool>,
+    /// The revision that the owner started the call from.
+    accepted: Arc<OnceLock<Option<Stamp>>>,
     reply: oneshot::Sender<Value>,
 }
 
@@ -1458,6 +1460,19 @@ impl McpServer {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
+                // Nota runs tools on its UI thread, so an edit that the owner makes before a
+                // call's turn never refuses the call. A call that names no revision acts on the
+                // project as it is now, and its review shows this revision. It stays bound to
+                // the project that was open when it arrived.
+                let now = session.stamp();
+                if let Some(seen) = &mut pending.observed
+                    && seen.generation == now.generation
+                {
+                    *seen = now;
+                }
+                let _ = pending
+                    .accepted
+                    .set(pending.call.expected.or(pending.observed));
                 if recording == Recording::Session {
                     self.review_take_stop(&mut pending.call.target);
                 }
@@ -2045,9 +2060,9 @@ async fn queue_call(
         let host = &catalogs.host;
         ("stop", host.version, host.enabled("stop"))
     });
-    let expected = call.expected.or(observed);
     let (reply, mut response) = oneshot::channel();
     let claimed = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(OnceLock::new());
     if state
         .queue
         .try_send(Pending {
@@ -2056,6 +2071,7 @@ async fn queue_call(
             host_version,
             observed,
             claimed: claimed.clone(),
+            accepted: accepted.clone(),
             reply,
         })
         .is_err()
@@ -2067,7 +2083,7 @@ async fn queue_call(
     }
     if claimed.swap(true, Ordering::AcqRel) {
         if let Some((tool, version, approval)) = host.or(take_stop.filter(|stop| stop.2)) {
-            return wait_for_host(&state, id, response, tool, version, expected, approval).await;
+            return wait_for_host(&state, id, response, tool, version, &accepted, approval).await;
         }
         return timeout(STANDARD_FINISH_DEADLINE, response)
             .await
@@ -2084,7 +2100,7 @@ async fn wait_for_host(
     mut response: oneshot::Receiver<Value>,
     tool: &'static str,
     version: u64,
-    observed: Option<Stamp>,
+    accepted: &OnceLock<Option<Stamp>>,
     approval: bool,
 ) -> Value {
     let limit = if approval {
@@ -2102,7 +2118,8 @@ async fn wait_for_host(
             _ = check.tick() => {
                 let current = *state.stamp.lock().expect("MCP stamp lock");
                 let catalogs = state.catalogs.lock().expect("MCP catalog lock");
-                if catalogs.host.version != version || !catalogs.host.enabled(tool) || current != observed {
+                let edited = accepted.get().is_some_and(|accepted| current != *accepted);
+                if catalogs.host.version != version || !catalogs.host.enabled(tool) || edited {
                     if let Ok(value) = response.try_recv() {
                         return value;
                     }
