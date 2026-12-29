@@ -169,7 +169,7 @@ pub(crate) fn edit(
             if !allowed(t) {
                 return Err(SessionError::InvalidEdit("not a mixer target"));
             }
-            let (kind, track) = t.address();
+            let (kind, track) = t.address().expect("a plain mixer target");
             let track = track
                 .map(|t| candidate.track_index(t))
                 .transpose()?

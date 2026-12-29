@@ -10,8 +10,8 @@ use crate::edit::Candidate;
 use crate::session_slots::scene_count;
 use crate::{ProjectSession, SessionError, TrackId};
 
-const SLOT: u64 = 25;
-const SCENE: u64 = 26;
+pub(crate) const SLOT: i64 = 25;
+pub(crate) const SCENE: i64 = 26;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum LaunchTarget {
@@ -118,7 +118,7 @@ impl ProjectSession {
                 if scene >= count {
                     return None;
                 }
-                let target = match row["Kind"].as_u64()? {
+                let target = match row["Kind"].as_i64()? {
                     SLOT => {
                         let index = row_index(row, "TrackIndex")?;
                         let node = manifest["tracks"].get(index)?;
@@ -163,7 +163,7 @@ pub(crate) fn edit(
     }
     let matches_target = |row: &Value| {
         global(row)
-            && row["Kind"].as_u64() == Some(kind)
+            && row["Kind"].as_i64() == Some(kind)
             && row_index(row, "ParamIndex") == Some(scene)
             && (kind == SCENE || row_index(row, "TrackIndex") == track)
     };
@@ -246,6 +246,6 @@ pub(crate) fn row_index(row: &Value, field: &str) -> Option<usize> {
     usize::try_from(row[field].as_u64()?).ok()
 }
 
-fn launchable_track(track: &Value) -> bool {
+pub(crate) fn launchable_track(track: &Value) -> bool {
     matches!(track["type"].as_u64().unwrap_or_default(), 0 | 1 | 3)
 }

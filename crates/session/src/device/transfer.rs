@@ -332,7 +332,7 @@ pub(super) fn transfer(
 
     let moved = match source {
         Some(source) if !copy => midi_learn::take_device_rows(edit, source)?,
-        _ => Vec::new(),
+        _ => midi_learn::DeviceRows::default(),
     };
     let id = if copy {
         DeviceId::new()
@@ -364,7 +364,7 @@ pub(super) fn transfer(
     if index != target_count {
         remap_bus(edit, destination, kind, &mapping)?;
     } else if let LinkOwner::Track(track) = destination
-        && !edit.document.midi_map_rows().is_empty()
+        && edit.has_controller_rows()
     {
         edit.sync_track_sidecars()?;
         midi_learn::remap_devices(edit.document.to_mut(), track, kind, &mapping)?;
@@ -375,7 +375,7 @@ pub(super) fn transfer(
         for row in &mut nested {
             clear_self_key(row, "source", "part", track);
         }
-    } else if !moved.is_empty() {
+    } else if moved.has_learned() {
         return Err(SessionError::InvalidEdit(
             "Master cannot host rack MIDI mappings",
         ));
