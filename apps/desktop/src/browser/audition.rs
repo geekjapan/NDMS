@@ -1011,6 +1011,14 @@ mod tests {
         theme::install_offscreen(&ctx, false);
         let mut browser = BrowserState::default();
         let mut session = ProjectSession::new(ProjectDocument::new());
+        for bpm in [109., 139.] {
+            session
+                .apply(session.stamp(), &[Command::SetTempo { bpm }])
+                .unwrap();
+        }
+        let after = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        let before = session.document().manifest().clone();
         let stamp = session.stamp();
         let generation = stamp.generation;
         browser.sync_preset_preview_generation(generation);
@@ -1071,7 +1079,12 @@ mod tests {
         assert_eq!(playing.start_fraction, 0.5);
         assert!(matches!(playing.state, State::Ready(ref ready) if Arc::ptr_eq(&pcm, ready)));
         assert_eq!(session.stamp(), stamp);
-        assert!(!session.can_undo() && !session.can_redo());
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.can_undo() && session.can_redo());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
     }
 
     #[test]

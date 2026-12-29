@@ -4770,8 +4770,13 @@ mod tests {
                 .render(24_000, 257)
                 .unwrap();
             assert!(rendered.frames.iter().any(|s| s[0].abs() > 0.001), "{case}");
+            let inserted = session.document().manifest().clone();
             session.undo(session.stamp()).unwrap();
             assert!(session.document().sample_files().next().is_none());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &inserted);
+            assert_eq!(session.document().sample_files().count(), 1);
+            session.undo(session.stamp()).unwrap();
         }
     }
 
