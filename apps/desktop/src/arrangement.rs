@@ -37,6 +37,7 @@ mod copy_drag;
 mod move_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
 mod loop_brace;
+mod loop_outline;
 mod meter_track;
 mod sections;
 pub(crate) use sections::ArrangementCommand;
@@ -3358,7 +3359,6 @@ impl Arrangement {
             return;
         }
         let authored = clip_document(session, track, index);
-        let waveform_area = waveform_rect(rect);
         let adsr_frame = clip_adsr_frame(rect, length);
         let canvas = themed(CANVAS);
         let mut tone = track_color(track.color);
@@ -3393,36 +3393,54 @@ impl Arrangement {
                 tone,
             )
         };
-        let corner = ui.visuals().widgets.inactive.corner_radius.nw;
-        painter.rect_filled(rect, corner, body);
-        painter.rect_stroke(
-            rect,
-            corner,
-            Stroke::new(if selected { 1.5 } else { 1.0 }, outline),
-            StrokeKind::Inside,
-        );
+        let stroke = Stroke::new(if selected { 1.5 } else { 1.0 }, outline);
+        let loop_region = midi_loop(authored);
+        let joints = loop_region.and_then(|region| {
+            loop_outline::LoopOutline::visible(rect, lane, scale, start_beat, length, region)
+        });
         let band = Rect::from_min_max(
             rect.min + vec2(1.0, 1.0),
             pos2(rect.right() - 1.0, rect.top() + 17.0),
         );
-        painter.rect_filled(
-            band,
-            egui::CornerRadius {
-                nw: corner.saturating_sub(1),
-                ne: corner.saturating_sub(1),
-                sw: 0,
-                se: 0,
-            },
-            title_fill,
-        );
-        title(
-            painter.clone(),
-            pos2(band.left() + 5.0, band.center().y),
-            &clip.title,
-            band.width() - 10.0,
-            10.0,
-            contrast_ink(title_fill),
-        );
+        let painter = if let Some(joints) = &joints {
+            joints.paint(&painter, body, title_fill, stroke)
+        } else {
+            let corner = ui.visuals().widgets.inactive.corner_radius.nw;
+            painter.rect_filled(rect, corner, body);
+            painter.rect_stroke(rect, corner, stroke, StrokeKind::Inside);
+            painter.rect_filled(
+                band,
+                egui::CornerRadius {
+                    nw: corner.saturating_sub(1),
+                    ne: corner.saturating_sub(1),
+                    sw: 0,
+                    se: 0,
+                },
+                title_fill,
+            );
+            painter
+        };
+        let compact_loop = joints.is_some() && rect.height() <= 30.;
+        if !compact_loop {
+            let y = if joints.is_some() {
+                rect.top() + 11.
+            } else {
+                band.center().y
+            };
+            title(
+                painter.clone(),
+                pos2(band.left() + 5.0, y),
+                &clip.title,
+                band.width() - 10.0,
+                10.0,
+                contrast_ink(title_fill),
+            );
+        }
+        let waveform_area = if compact_loop {
+            rect.shrink2(vec2(2., 6.))
+        } else {
+            waveform_rect(rect)
+        };
         let inner = waveform_area.intersect(lane);
         if !inner.is_positive() {
             return;
@@ -3438,20 +3456,12 @@ impl Arrangement {
                     .map(|note| note.pitch)
                     .fold(f32::NEG_INFINITY, f32::max);
                 let pitch_span = (high - low).max(6.0);
-                let loop_region = midi_loop(authored);
                 for part in occurrences(
                     loop_region,
                     length,
                     scale.beat(inner.left()) - start_beat,
                     scale.beat(inner.right()) - start_beat,
                 ) {
-                    if part.offset > 0.0 {
-                        painter.vline(
-                            scale.x(start_beat + part.offset),
-                            inner.y_range(),
-                            Stroke::new(1.0, tone.gamma_multiply(0.55)),
-                        );
-                    }
                     for note in notes {
                         let start = note.start.max(part.begin);
                         let end = note.end.min(part.end);
