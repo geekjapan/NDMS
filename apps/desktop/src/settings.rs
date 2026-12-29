@@ -1811,6 +1811,14 @@ impl Preferences {
         self.performance_midi_input_priority.iter().copied()
     }
 
+    pub(crate) fn midi_devices(&self) -> Option<&ndms_io::MidiInventory> {
+        self.midi_inventory
+            .as_deref()?
+            .as_ref()
+            .ok()
+            .filter(|i| i.error.is_none())
+    }
+
     fn connected_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
         self.selected_midi_ports().filter(|&id| {
             self.midi_inventory.as_deref().is_none_or(|result| {

@@ -386,7 +386,8 @@ fn performance_kind(
 
 impl Desktop {
     pub(crate) fn performance_midi_input(&mut self, ctx: &Context) {
-        self.settings.poll_midi_inventory(ctx, false);
+        self.settings
+            .poll_midi_inventory(ctx, self.mcp.host.needs_midi_inventory());
         self.poll_performance_midi(ctx, Subscription::open_musical);
     }
 
