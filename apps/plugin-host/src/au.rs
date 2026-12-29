@@ -349,7 +349,6 @@ impl Drop for Instance {
 }
 
 pub struct Unit {
-    // Notify the observer before disposing the AU, including on IPC disconnect.
     workgroup: Option<workgroup::Workgroup>,
     gestures: Option<Gestures>,
     instance: Instance,
@@ -816,26 +815,13 @@ impl Unit {
                 .each_mut()
                 .map(|samples| samples.as_mut_ptr()),
         }));
-        let mut flags = AudioUnitRenderActionFlags::empty();
-        let result = (|| {
-            for event in midi {
-                let [message, data1, data2] = event.data.map(u32::from);
-                status("MusicDeviceMIDIEvent", unsafe {
-                    MusicDeviceMIDIEvent(self.instance.0, message, data1, data2, event.frame_offset)
-                })?;
-            }
-            // AUv2 pulls input synchronously within AudioUnitRender.
-            status("AudioUnitRender", unsafe {
-                AudioUnitRender(
-                    self.instance.0,
-                    &mut flags,
-                    NonNull::from(&mut time),
-                    0,
-                    FRAMES,
-                    NonNull::from(&mut buffers).cast(),
-                )
-            })
-        })();
+        let result = workgroup::render(
+            self.workgroup.as_mut(),
+            self.instance.0,
+            &mut time,
+            &mut buffers,
+            midi,
+        );
         self.context.call.set(None);
         result?;
         if buffers.count != 2
@@ -925,11 +911,8 @@ impl crate::backend::PluginBackend for Unit {
     fn info(&self) -> &PluginInfo {
         &self.info
     }
-    fn set_audio_workgroup(&mut self, device_uid: Option<&str>) {
-        self.workgroup = None;
-        if let Some(uid) = device_uid {
-            self.workgroup = workgroup::Workgroup::attach(&self.instance, uid);
-        }
+    fn set_audio_workgroup(&mut self, device_uid: Option<String>) {
+        workgroup::Workgroup::update(&mut self.workgroup, device_uid);
     }
     fn set_transport(&mut self, transport: Option<PluginTransport>) {
         self.transport = transport;

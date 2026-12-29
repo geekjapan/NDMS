@@ -3,7 +3,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/au/workgroup.m");
+    println!("cargo:rerun-if-changed=src/au/workgroup.c");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -33,13 +33,7 @@ fn main() {
     }
     assert!(
         clang
-            .args([
-                "-fblocks",
-                "-fno-objc-arc",
-                "-c",
-                "src/au/workgroup.m",
-                "-o"
-            ])
+            .args(["-c", "src/au/workgroup.c", "-o"])
             .arg(&object)
             .status()
             .expect("macOS workgroups require clang")

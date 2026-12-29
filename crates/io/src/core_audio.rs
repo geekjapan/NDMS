@@ -560,7 +560,7 @@ pub(crate) struct Stream {
 
 impl Stream {
     pub(crate) fn supports_au_workgroup(&self) -> bool {
-        objc2::available!(macos = 12.0) && self.output.has_workgroup()
+        self.output.has_workgroup()
     }
 
     pub(crate) fn problem(&self) -> Option<OutputProblem> {

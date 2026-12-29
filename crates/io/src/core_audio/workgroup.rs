@@ -66,7 +66,7 @@ impl Drop for Group {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires macOS 12+ and a stereo default output supporting audio workgroups"]
+#[ignore = "requires macOS 11+ and a stereo default output supporting audio workgroups"]
 fn native_worker_joins_the_silent_output_and_host_detaches_on_close() {
     use crate::{Output, audio};
     use ndms_project::ProjectDocument;
