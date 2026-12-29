@@ -374,7 +374,7 @@ fn draw(
         painter.hline(
             rect.x_range(),
             egui::lerp(plot.y_range(), step as f32 * 0.25),
-            Stroke::new(1.0, theme::color(theme::GRID)),
+            Stroke::new(1.0, theme::role("VizGrid")),
         );
     }
     let mut ratios = mine
