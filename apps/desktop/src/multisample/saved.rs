@@ -134,7 +134,7 @@ pub(crate) fn list(sources: &Sources, cancelled: &dyn Fn() -> bool) -> Vec<Saved
 
 impl Saved {
     /// Reads the preset again with its samples. The zones of a sample that is gone or damaged are
-    /// left out and counted.
+    /// left out.
     pub(crate) fn prepare(
         &self,
         sources: &Sources,
@@ -197,7 +197,7 @@ impl Sources {
                 .samples
                 .as_ref()
                 .ok_or("Choose a sample folder in the browser first.")?
-                .join(relative),
+                .join(relative.split('/').collect::<PathBuf>()),
             None => PathBuf::from(&reference),
         };
         if !path.is_absolute() {
