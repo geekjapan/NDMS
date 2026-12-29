@@ -88,6 +88,10 @@ pub struct HostedInstrumentAddress {
 }
 
 pub trait HostedInstrument: Send + std::any::Any {
+    fn bind_macro_parameter(&mut self, _index: u32) -> bool {
+        false
+    }
+    fn set_macro_parameter(&mut self, _index: u32, _value: f32) {}
     fn identifier(&self) -> &str;
     fn process(
         &mut self,
