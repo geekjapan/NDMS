@@ -623,10 +623,30 @@ pub(super) fn edit(
 
 #[test]
 fn f2204_twin_uses_the_instrument_voice_count_for_either_part() {
+    use ndms_engine::{LiveMidiKind, MidiWireEvent};
+    let mut synth = ndms_instruments::Instrument::prepare(
+        &ndms_project::ProjectDocument::new(),
+        &json!({"type":1, "instrument":{"kind":18}}),
+        48000,
+    )
+    .unwrap();
+    let notes = [48, 55, 60, 64, 67].map(|pitch| MidiWireEvent {
+        frame_offset: 0,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind: LiveMidiKind::NoteOn {
+            note_id: u64::from(pitch),
+            pitch,
+            velocity: 0.75,
+        },
+    });
+    synth.process(&mut [[0.; 2]; 256], &notes);
+    assert_eq!(synth.active_voices(), Some(5));
     let values = ndms_instruments::parameter_values(18, None).unwrap();
     for part in [TwinPart::Lower, TwinPart::Upper] {
         let idle = readouts(part, &values, &[], None).unwrap();
-        let sounding = readouts(part, &values, &[], Some(5)).unwrap();
+        let sounding = readouts(part, &values, &[], synth.active_voices()).unwrap();
         assert_eq!(idle["activeVoices"], 0);
         assert_eq!(sounding["activeVoices"], 5);
         assert_eq!(sounding["voices"], 12);
