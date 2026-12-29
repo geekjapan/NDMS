@@ -313,7 +313,7 @@ pub(super) fn changes(
                     .ok_or_else(|| error("expected a finite number"))?;
                 if matches!(scale, Scale::Position) && duration <= 0. {
                     return Err(error(
-                        "requires owner-shared sample metadata for an approved sample load",
+                        "requires owner-shared sample metadata for this prepared sample",
                     ));
                 }
                 changes.insert(id, scale.normalized(value, duration));

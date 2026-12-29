@@ -83,6 +83,8 @@ fn prepared_sample_sharing_is_scoped_to_the_owner_selected_track_and_audio() {
     server
         .share_prepared_sample(&session, sampler, true)
         .unwrap();
+    // Withdrawing the separate sample catalog does not withdraw an explicit track grant.
+    server.set_sample_catalog(None).unwrap();
     server
         .set_sample_load_publication(session.stamp(), true, &[])
         .unwrap();
