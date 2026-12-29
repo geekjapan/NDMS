@@ -394,10 +394,10 @@ impl Devices {
             ui.label(secondary(error.to_string()));
         }
         if let Some(Err(error)) = inventory {
-            ui.label(RichText::new(error).color(DANGER));
+            ui.label(RichText::new(error).color(crate::theme::role("Danger")));
         }
         if let Some(error) = &playback.error {
-            ui.label(RichText::new(error).color(DANGER));
+            ui.label(RichText::new(error).color(crate::theme::role("Danger")));
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
         if let Some(GraphRequest {
@@ -406,7 +406,7 @@ impl Devices {
         }) = &playback.pending
             && let OutputMode::WasapiSharedFallback(reason) = &route.mode
         {
-            ui.label(RichText::new(reason).color(WARNING));
+            ui.label(RichText::new(reason).color(crate::theme::role("Warning")));
             ui.label(secondary("Connecting WASAPI shared output."));
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
