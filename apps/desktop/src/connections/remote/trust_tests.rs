@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use eframe::egui;
 use ndms_remote::{Access, TrustedDevice};
 use serde_json::{Value, json};
 
@@ -16,7 +17,7 @@ use super::{
     restart_tests::{Fixture, REMOTE, connect},
     trust::Store,
 };
-use crate::{Desktop, Transition};
+use crate::{Desktop, Transition, theme::ColorMode};
 
 /// A phone's WebSocket. Text frames only, which is all the client sends.
 struct Phone(TcpStream);
@@ -77,6 +78,16 @@ impl Phone {
         }
     }
 
+    /// The next articulation list with its rows.
+    fn articulations(&mut self) -> Value {
+        loop {
+            let packet = self.receive();
+            if packet["t"] == "art" && packet["items"].is_array() {
+                return packet["items"].clone();
+            }
+        }
+    }
+
     /// The first `welcome` or `denied`.
     fn answer(&mut self) -> Value {
         loop {
@@ -94,10 +105,14 @@ fn address(app: &Desktop) -> SocketAddr {
 
 /// Pair a new phone with the code on the desktop.
 fn pair(app: &mut Desktop) -> (Phone, String, String) {
+    pair_as(app, "Synthetic phone")
+}
+
+fn pair_as(app: &mut Desktop, name: &str) -> (Phone, String, String) {
     app.remote.handle(Intent::NewCode).unwrap();
     let code = app.remote.hub.active_pairing_code().unwrap();
     let mut phone = Phone::open(address(app));
-    phone.send(json!({"t":"pair","v":1,"code":code.as_str(),"name":"Synthetic phone"}));
+    phone.send(json!({"t":"pair","v":1,"code":code.as_str(),"name":name}));
     let welcome = phone.answer();
     let text = |key: &str| welcome[key].as_str().unwrap().to_owned();
     (phone, text("id"), text("token"))
@@ -134,6 +149,7 @@ impl Paired {
         let state = fixture.root.path().join("state");
         let mut app = fixture.launch_with_state(Some(&state));
         assert!(!state.join("remote").exists());
+        app.remote.listen.port.clear();
         fixture.click(&mut app, REMOTE, "Start on this computer");
         let (_phone, id, token) = pair(&mut app);
         fixture.quit(app);
@@ -459,6 +475,7 @@ fn f0772_a_second_ndms_cannot_bring_back_a_revoked_phone() {
     let mut first = paired.launch();
     let fixture = Fixture::new();
     let mut second = fixture.launch_with_state(Some(&paired.state));
+    second.remote.listen.port.clear();
     fixture.click(&mut second, REMOTE, "Start on this computer");
     assert_eq!(hello(&second, &paired.token).1["why"], "forgotten");
     let (_phone, _, token) = pair(&mut second);
@@ -510,4 +527,199 @@ fn f0772_an_automatic_port_is_used_again_so_the_phone_finds_its_page() {
     assert_ne!(address(&app), before);
     drop(held);
     paired.fixture.quit(app);
+}
+
+/// Every text drawn inside `area`, as the eye sees it.
+fn drawn(fixture: &Fixture, app: &mut Desktop, area: egui::Rect) -> Vec<String> {
+    let output = fixture.frame(app, None);
+    output
+        .shapes
+        .iter()
+        .filter_map(|paint| match &paint.shape {
+            egui::Shape::Text(text) if area.contains(text.visual_bounding_rect().center()) => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The track header's area and its spoken description.
+fn header(fixture: &Fixture, app: &mut Desktop) -> (egui::Rect, Option<String>) {
+    let lane = fixture
+        .nodes(app)
+        .into_iter()
+        .find(|(_, node)| node.label() == Some("Synthetic"))
+        .expect("the track header")
+        .1;
+    (rect(&lane), lane.description().map(str::to_owned))
+}
+
+fn rect(node: &egui::accesskit::Node) -> egui::Rect {
+    let area = node.bounds().unwrap();
+    egui::Rect::from_min_max(
+        egui::pos2(area.x0 as f32, area.y0 as f32),
+        egui::pos2(area.x1 as f32, area.y1 as f32),
+    )
+}
+
+/// Nota MainWindow.Remote.cs 36 and ArrangementView.cs 2409: the players take the place of the
+/// track's type for as long as a phone plays it.
+#[test]
+fn f0772_a_track_header_names_the_phones_that_play_it() {
+    let fixture = Fixture::new();
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (area, description) = header(&fixture, &mut app);
+    let alone = drawn(&fixture, &mut app, area);
+    assert!(alone.iter().any(|text| text == "Audio"), "{alone:?}");
+    assert_eq!(description, None);
+
+    let (first, ..) = pair_as(&mut app, "Aki's iPhone");
+    let (second, ..) = pair_as(&mut app, "Workshop tablet");
+    for height in ["Standard", "Large", "Compact"] {
+        let (area, _) = header(&fixture, &mut app);
+        let at = area.left_top() + egui::vec2(60.0, 8.0);
+        for event in [
+            egui::Event::PointerMoved(at),
+            button(at, true),
+            button(at, false),
+        ] {
+            fixture.frame(&mut app, Some(event));
+        }
+        fixture.press(&mut app, height);
+        fixture.frame(&mut app, Some(egui::Event::PointerGone));
+        let (area, description) = header(&fixture, &mut app);
+        let names = drawn(&fixture, &mut app, area);
+        assert!(
+            names.iter().any(|text| text == "Aki, Workshop"),
+            "{height}: {names:?}"
+        );
+        assert!(names.iter().any(|text| text == "Synthetic"), "{height}");
+        assert!(!names.iter().any(|text| text == "Audio"), "{height}");
+        assert_eq!(
+            description.as_deref(),
+            Some("Played from a phone by Aki, Workshop"),
+            "{height}"
+        );
+    }
+
+    drop(first);
+    fixture.until(&mut app, "one player", |app| {
+        app.remote.hub.active_clients().len() == 1
+    });
+    let (area, description) = header(&fixture, &mut app);
+    assert!(drawn(&fixture, &mut app, area).contains(&"Workshop".to_owned()));
+    assert_eq!(
+        description.as_deref(),
+        Some("Played from a phone by Workshop")
+    );
+    drop(second);
+    fixture.click(&mut app, REMOTE, "Stop Remote");
+    assert_eq!(header(&fixture, &mut app).1, None);
+    assert!(!app.dirty());
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Point 241, Nota RemoteHub.Articulations.cs 66: a phone shows the colours the piano roll shows.
+#[test]
+fn f0772_articulation_swatches_follow_the_desktops_theme() {
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({"formatVersion":39,"tracks":[{
+        "type":1,"name":"Strings","articulationMap":{
+            "format":"nota-articulation-map","version":1,"id":"strings","name":"Strings",
+            "defaultArticulationId":1,
+            "articulations":[{"id":1,"name":"Long"},{"id":2,"name":"Own","colorArgb":0x80336699u32}]
+        }
+    }]}));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, id, _) = pair(&mut app);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    phone.send(json!({"t":"sub","s":"CC"}));
+    let mut seen = Vec::new();
+    for mode in [ColorMode::Dark, ColorMode::Light] {
+        app.settings.current.appearance.color_mode = mode;
+        app.settings.apply_stored_appearance(&fixture.ctx);
+        for _ in 0..20 {
+            fixture.frame(&mut app, None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rows = phone.articulations();
+        let [r, g, b, _] =
+            crate::theme::track_color(crate::theme::track_palette::SHADES).to_array();
+        assert_eq!(
+            rows[0]["color"],
+            format!("#{r:02X}{g:02X}{b:02X}"),
+            "{mode:?}"
+        );
+        assert_eq!(rows[1]["color"], "#33669980", "{mode:?}");
+        seen.push(rows[0]["color"].clone());
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
+/// Nota MainWindow.Remote.cs 58-80 and 283: the top bar shows how many phones are connected, and
+/// the status line says when one of them undid an edit.
+#[test]
+fn f0772_the_top_bar_counts_phones_and_names_their_undo() {
+    let fixture = Fixture::new();
+    let mut app = fixture.launch_with_state(None);
+    let button = |app: &mut Desktop| {
+        let (_, node) = fixture
+            .nodes(app)
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Remote Control…"))
+            .expect("the Remote button");
+        let area = rect(&node);
+        (
+            node.description().map(str::to_owned),
+            drawn(&fixture, app, area),
+        )
+    };
+    let (state, text) = button(&mut app);
+    assert_eq!(state, None);
+    assert!(!text.iter().any(|text| text == "0"), "{text:?}");
+
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (state, text) = button(&mut app);
+    assert_eq!(
+        state.as_deref(),
+        Some("Remote is on. Open it to pair a phone.")
+    );
+    assert!(text.iter().any(|text| text == "0"), "{text:?}");
+
+    let (mut phone, id, _) = pair(&mut app);
+    let (_other, ..) = pair(&mut app);
+    let (state, text) = button(&mut app);
+    assert_eq!(state.as_deref(), Some("2 phones connected"));
+    assert!(text.iter().any(|text| text == "2"), "{text:?}");
+
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    phone.send(json!({"t":"vol","id":track,"v":0.4,"ph":2}));
+    fixture.until(&mut app, "the phone's edit", Desktop::dirty);
+    phone.send(json!({"t":"undo"}));
+    fixture.until(&mut app, "the phone's undo", |app| {
+        app.notice
+            .as_ref()
+            .is_some_and(|notice| !notice.error && notice.message == "Undone from a phone")
+    });
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.can_redo() && !session.can_undo());
 }

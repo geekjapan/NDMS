@@ -786,10 +786,9 @@ impl Desktop {
         app.playback.load_custom_approvals(storage);
         app.articulation.load(storage);
         app.palette_usage = palette::Usage::load(storage);
-        if let Some(listener) = &preferences.mcp_listener {
-            app.mcp.port = listener.port;
-            app.mcp.toolsets.clone_from(&listener.toolsets);
-        }
+        let mcp = preferences.mcp_listener.clone().unwrap_or_default();
+        app.mcp.port = mcp.port;
+        app.mcp.toolsets = mcp.toolsets;
         app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
@@ -2429,23 +2428,41 @@ impl Desktop {
         }
     }
 
+    /// Start the MCP server, or move the running one to the port in the settings.
     fn start_mcp(&mut self, ctx: &Context) {
-        if self.workspace.is_none() || self.mcp.server.is_some() {
+        if self.workspace.is_none() {
             return;
         }
         let port = self.mcp.port;
+        let running = self.mcp.server.as_ref().map(|server| server.local_addr());
+        if running.is_some_and(|address| port == 0 || port == address.port()) {
+            return;
+        }
         let toolsets = self.mcp.toolsets.clone();
-        if let Ok(bound) = self.listen_mcp(port, &toolsets, ctx) {
-            self.status("Local MCP server running");
-            self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
-                port,
-                toolsets,
-                keep_on: Some(bound),
-            });
+        match self.listen_mcp(port, &toolsets, ctx) {
+            Ok(bound) => {
+                self.status(if running.is_some() {
+                    "Local MCP server moved to the new port"
+                } else {
+                    "Local MCP server running"
+                });
+                self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
+                    port,
+                    toolsets,
+                    keep_on: Some(bound),
+                });
+            }
+            Err(message) => {
+                if let Some(address) = running.filter(|_| self.mcp.server.is_some()) {
+                    self.mcp.error = Some(format!("{message} MCP is still on at {address}."));
+                }
+            }
         }
     }
 
     /// Open the MCP listener and return its port. A failure is also shown in the MCP settings.
+    /// A server that runs already closes once the new port is open, and access given to its
+    /// clients ends with it.
     fn listen_mcp(&mut self, port: u16, toolsets: &str, ctx: &Context) -> Result<u16, String> {
         let started = Toolsets::parse(toolsets)
             .and_then(|toolsets| McpServer::start_with_toolsets(port, toolsets));
@@ -2459,6 +2476,9 @@ impl Desktop {
             }
         };
         let bound = server.local_addr().port();
+        if self.mcp.server.is_some() {
+            self.stop_mcp();
+        }
         server.enable_transport_commands(self.mcp.allow_transport);
         self.mcp.error = None;
         self.mcp.server = Some(server);
@@ -5142,6 +5162,17 @@ impl Desktop {
             }
             HostAction::Play if !self.playback.playing => self.dispatch(Action::PlayStop, ctx),
             HostAction::Stop => self.dispatch(Action::Stop, ctx),
+            HostAction::Undone => {
+                // As the desktop's own Undo does.
+                self.assistant.cancel_turn();
+                self.status(
+                    self.settings
+                        .preview()
+                        .ui_language()
+                        .text("Undone from a phone")
+                        .to_owned(),
+                );
+            }
             HostAction::Seek { beat } => self.dispatch(Action::Seek(beat), ctx),
             HostAction::Tempo { .. }
             | HostAction::Loop { .. }
@@ -6608,7 +6639,8 @@ mod tests {
         let mut app = reopen();
         assert!(app.settings.current.classic);
         assert!(app.mcp.server.is_none());
-        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (0, "core"));
+        // Nota Settings.cs 192 starts with 3900.
+        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (3900, "core"));
 
         let fixed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
             .local_addr()?

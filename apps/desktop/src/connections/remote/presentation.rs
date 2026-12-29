@@ -214,6 +214,9 @@ impl Presentation {
                 .map(|track| (track.id, css(theme::track_color(track.color))))
                 .collect();
             hub.set_track_colors(stamp, colors);
+            hub.set_articulation_palette(std::array::from_fn(|base| {
+                css(theme::track_color(base * theme::track_palette::SHADES))
+            }));
         }
         let recording = take
             .as_ref()

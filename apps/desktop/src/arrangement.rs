@@ -182,6 +182,8 @@ pub struct Arrangement {
     pub(crate) track_headers: TrackHeadersSide,
     pub(crate) freeze_availability: crate::freeze::Availability,
     pub(crate) can_transcribe: bool,
+    /// Who plays each track from a phone.
+    pub(crate) players: std::collections::BTreeMap<TrackId, Vec<String>>,
     clipboard: Vec<ClipClipboard>,
     range_clipboard: bool,
     clipboard_error: Option<&'static str>,
@@ -250,6 +252,7 @@ impl Default for Arrangement {
             track_headers: TrackHeadersSide::default(),
             freeze_availability: Default::default(),
             can_transcribe: false,
+            players: std::collections::BTreeMap::new(),
             clipboard: Vec::new(),
             range_clipboard: false,
             clipboard_error: None,
@@ -2410,8 +2413,22 @@ impl Arrangement {
             }
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
-        let response = if let Some(status) = live_status {
-            let description = format!("{} · {status}", track_menu.language.text("Live freeze"));
+        let players = self.players.get(&track.id).map(|names| names.join(", "));
+        let description = [
+            live_status
+                .map(|status| format!("{} · {status}", track_menu.language.text("Live freeze"))),
+            players.as_ref().map(|names| {
+                track_menu
+                    .language
+                    .text("Played from a phone by {names}")
+                    .replace("{names}", names)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+        let response = if !description.is_empty() {
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_description(description.as_str());
             });
@@ -2754,6 +2771,20 @@ impl Arrangement {
             crate::mixer::group_link::linked_mark(&mut badge, &track.title);
             name_x += 18.;
         }
+        // Nota ArrangementView.cs 2407-2409: who plays the track takes the place of its type. A row
+        // without a type line shows it after the name, which gives way first as in NameTagPanel.
+        let type_line = !compact && !show_picker;
+        if let Some(names) = players.as_deref().filter(|_| !type_line) {
+            const NAME: f32 = 14.0;
+            let pill = player_pill(
+                &painter.with_clip_rect(target),
+                Align2::RIGHT_CENTER,
+                pos2(title_right - 3.0, rect.top() + title_y),
+                title_right - name_x - 3.0 - NAME,
+                names,
+            );
+            title_right -= pill + 3.0;
+        }
         let indent =
             (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
         title(
@@ -2795,7 +2826,20 @@ impl Arrangement {
                 picker.width(),
                 crate::editor::LaneKind::Parameter,
             );
-        } else if !compact {
+        } else if let Some(names) = players.as_deref().filter(|_| type_line) {
+            let right = if group_link.is_some() {
+                link_left
+            } else {
+                target.right()
+            };
+            player_pill(
+                &painter.with_clip_rect(target),
+                Align2::LEFT_CENTER,
+                rect.left_top() + vec2(title_x, 43.0),
+                right - rect.left() - title_x - 3.0,
+                names,
+            );
+        } else if type_line {
             title(
                 painter.with_clip_rect(target),
                 rect.left_top() + vec2(title_x, 43.0),
@@ -4597,6 +4641,33 @@ pub fn title(painter: Painter, position: Pos2, label: &str, width: f32, size: f3
     layout.wrap.break_anywhere = true;
     let galley = painter.layout_job(layout);
     painter.galley(position - vec2(0.0, galley.size().y / 2.0), galley, color);
+}
+
+/// Nota ArrangementView.cs 3232-3253 `PlayerTag`: a phone outline and the players' names in a
+/// pill. Returns its width, or zero when `room` cannot hold a readable part of a name.
+fn player_pill(painter: &Painter, align: Align2, at: Pos2, room: f32, names: &str) -> f32 {
+    let ink = themed(INK);
+    let mut layout = egui::text::LayoutJob::simple_singleline(names.into(), display(10.0), ink);
+    layout.wrap.max_width = 70.0_f32.min(room - 22.0);
+    layout.wrap.max_rows = 1;
+    layout.wrap.break_anywhere = true;
+    if layout.wrap.max_width < 14.0 {
+        return 0.0;
+    }
+    let galley = painter.layout_job(layout);
+    let pill = align.anchor_size(at, vec2(galley.size().x + 22.0, 16.0));
+    painter.rect(
+        pill,
+        radius(RadiusStep::Group, 5),
+        role_color("TrackOff", themed(WELL)),
+        Stroke::new(1.0, role_color("BorderStrong", themed(SUBTLE))),
+        StrokeKind::Inside,
+    );
+    let phone = Rect::from_center_size(pos2(pill.left() + 9.0, pill.center().y), vec2(6.0, 9.0));
+    painter.rect_stroke(phone, 1.0, Stroke::new(1.0, ink), StrokeKind::Inside);
+    let text = pos2(pill.left() + 16.0, pill.center().y - galley.size().y / 2.0);
+    painter.galley(text, galley, ink);
+    pill.width()
 }
 
 pub fn state_button(label: &'static str, active: bool, tone: Color32) -> Button<'static> {

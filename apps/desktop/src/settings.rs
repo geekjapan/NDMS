@@ -1961,6 +1961,13 @@ impl Language {
             }
             "Remote Control · Running" => "リモート操作 · 実行中",
             "Remote Control…" => "リモート操作…",
+            "Undone from a phone" => "スマートフォンから元に戻しました",
+            "Remote is on. Open it to pair a phone." => {
+                "リモートは有効です。開いてスマートフォンを登録してください。"
+            }
+            "1 phone connected" => "スマートフォン 1 台が接続中",
+            "{count} phones connected" => "スマートフォン {count} 台が接続中",
+            "Played from a phone by {names}" => "スマートフォンで演奏中: {names}",
             "Cancelling…" => "キャンセル中…",
             "Freeze track" => "トラックをフリーズ",
             "Freeze {count} tracks" => "{count} トラックをフリーズ",
@@ -2161,14 +2168,36 @@ pub(crate) struct McpListenerPreferences {
     pub(crate) keep_on: Option<u16>,
 }
 
+impl Default for McpListenerPreferences {
+    /// The port and the closed state of Nota `Settings.McpPort`.
+    fn default() -> Self {
+        Self {
+            port: 3900,
+            toolsets: "core".into(),
+            keep_on: None,
+        }
+    }
+}
+
 /// Remote on this computer. Private network access is approved for each start, so it is not kept.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct RemoteListenerPreferences {
     pub(crate) port: u16,
     pub(crate) keep_on: Option<u16>,
     /// The port in use at the last start, tried first when `port` is zero.
     pub(crate) last: Option<u16>,
+}
+
+impl Default for RemoteListenerPreferences {
+    /// The port and the closed state of Nota `Settings.RemotePort`.
+    fn default() -> Self {
+        Self {
+            port: 7788,
+            keep_on: None,
+            last: None,
+        }
+    }
 }
 
 impl RemoteListenerPreferences {
