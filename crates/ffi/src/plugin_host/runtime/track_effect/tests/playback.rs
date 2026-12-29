@@ -159,7 +159,7 @@ fn track_effect_pending_failed_and_revoked_play_dry_while_ready_plays_wet() {
             NotaResult::Ok
         );
         assert_eq!(nota_engine_plugin_loads_wait(e, 5_000), 0);
-        let wet = output(e, 128);
+        let wet = output(e, 64);
         assert!(
             wet.iter()
                 .flatten()
