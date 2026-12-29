@@ -185,6 +185,21 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
     session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
 
+    // The phone writes these without a step (RemoteHub.Apply.cs:134-136).
+    for packet in [
+        json!({"t":"mute","id":track,"on":true}),
+        json!({"t":"solo","id":track,"on":true}),
+        json!({"t":"met","on":true}),
+        json!({"t":"loopRange","on":true,"v":4.0,"v2":8.0}),
+    ] {
+        let stamp = session.stamp();
+        first.send(packet.clone());
+        first.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        assert_ne!(session.stamp(), stamp, "{packet}");
+        assert!(!session.can_undo() && session.can_redo(), "{packet}");
+    }
+
     first.send(json!({"t":"pan","id":track,"ph":2,"v":0.8}));
     first.received();
     assert!(hub.set_access(device, Access::PlayNotes));

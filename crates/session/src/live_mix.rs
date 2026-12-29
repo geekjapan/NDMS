@@ -25,6 +25,9 @@ pub(super) enum LiveMix {
     Tempo,
     Meter,
     Loop,
+    Metronome,
+    Monitor(TrackId),
+    LaunchQuant,
 }
 
 /// A control a listener can keep or temporarily override. Mute and solo share state.
@@ -52,13 +55,21 @@ impl LiveMix {
         if let [Command::SetSend { track, bus, .. }] = *commands {
             return Some(vec![Self::Send(track, bus)]);
         }
-        let mutes = commands.iter().map(|command| match *command {
+        let switches = commands.iter().map(|command| match *command {
             Command::SetMute { track, .. } | Command::SetSolo { track, .. } => {
                 Some(Self::Mute(track))
             }
+            // Nota keeps these outside the edited graph (EngineTransport.cpp:191-208,
+            // EngineSession.cpp:183-184, EngineRecordingInputs.cpp:231).
+            Command::SetMetronome { .. } => Some(Self::Metronome),
+            Command::SetLoop { .. } => Some(Self::Loop),
+            Command::SetSessionLaunchQuant { .. } => Some(Self::LaunchQuant),
+            Command::SetInputMonitor { track, .. } => Some(Self::Monitor(track)),
             _ => None,
         });
-        mutes.collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())
+        switches
+            .collect::<Option<Vec<_>>>()
+            .filter(|v| !v.is_empty())
     }
 
     fn listener(command: &Command) -> Option<Self> {
@@ -87,6 +98,9 @@ impl LiveMix {
             Self::Tempo => &["bpm"],
             Self::Meter => &["timeSigNumerator", "timeSigDenominator"],
             Self::Loop => &["loopOn", "loopStart", "loopEnd"],
+            Self::Metronome => &["metronomeOn"],
+            Self::Monitor(_) => &["monitor"],
+            Self::LaunchQuant => &["launchQuant"],
             Self::Send(..) => &[],
         }
     }
@@ -98,8 +112,11 @@ impl LiveMix {
             | Self::Volume(track)
             | Self::Pan(track)
             | Self::Name(track)
-            | Self::Color(track) => track,
-            Self::Tempo | Self::Meter | Self::Loop => return Ok(None),
+            | Self::Color(track)
+            | Self::Monitor(track) => track,
+            Self::Tempo | Self::Meter | Self::Loop | Self::Metronome | Self::LaunchQuant => {
+                return Ok(None);
+            }
         };
         snapshot
             .ids
@@ -112,8 +129,16 @@ impl LiveMix {
         let manifest = snapshot.document.manifest();
         Ok(match self.owner(snapshot)? {
             Some(index) => &manifest["tracks"][index],
-            None => &manifest["transport"],
+            None => &manifest[self.section()],
         })
+    }
+
+    /// The project section of a control no track owns.
+    fn section(self) -> &'static str {
+        match self {
+            Self::LaunchQuant => "session",
+            _ => "transport",
+        }
     }
 
     fn unchanged(self, before: &Snapshot, other: &Snapshot) -> bool {
@@ -385,7 +410,7 @@ impl Snapshot {
             }
             let target = match index {
                 Some(i) => &mut manifest["tracks"][i],
-                None => &mut manifest["transport"],
+                None => &mut manifest[control.section()],
             };
             match (control, index) {
                 (LiveMix::Send(_, bus), Some(index)) => {
@@ -398,6 +423,10 @@ impl Snapshot {
                     }
                 }
                 _ => {
+                    // A project without this section gets it from the first change.
+                    if index.is_none() && target.is_null() {
+                        *target = json!({});
+                    }
                     let target = crate::edit::object(target, "live control owner")?;
                     for &key in control.fields() {
                         if let Some(value) = row.get(key) {

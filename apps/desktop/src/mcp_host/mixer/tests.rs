@@ -551,10 +551,14 @@ fn f2248_monitor_control_requires_separate_local_and_mcp_grants_and_follows_undo
         );
         std::thread::sleep(Duration::from_millis(6));
     }
-    for (name, expected) in [("undo", false), ("redo", true)] {
-        assert_eq!(result(&call(&mut app, &ctx, name, json!({}), |_| {})), true);
+    // Monitoring is not an undo step (EngineRecordingInputs.cpp:231).
+    for name in ["undo", "redo"] {
+        assert_eq!(
+            result(&call(&mut app, &ctx, name, json!({}), |_| {})),
+            false
+        );
         app.recording_tick(&ctx);
-        assert_eq!(read(&mut app), expected);
+        assert_eq!(read(&mut app), true);
     }
     assert!(
         result(&call(

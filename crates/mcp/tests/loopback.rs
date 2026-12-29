@@ -2168,10 +2168,11 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
             client.tool("get_master_meter", json!({}), None)["result"]["isError"],
             true
         );
-        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        // Monitoring is not an undo step (EngineRecordingInputs.cpp:231).
+        assert_eq!(result(&client.tool("undo", json!({}), None)), false);
         assert_eq!(
             result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
-            false
+            true
         );
     });
     server.enable_monitor_control(false);
@@ -4914,9 +4915,32 @@ fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
             );
             assert_eq!(read(), expected);
         }
+        // A live level is not an undo step (TrackTools.cs:77-78), so Undo takes back the bus.
+        let tracks = || {
+            call("get_overview", json!({}))["tracks"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let with_bus = tracks();
         assert_eq!(call("undo", json!({})), true);
-        assert_eq!(read(), 0.);
+        assert_eq!(tracks(), with_bus - 1);
+        for (name, args) in [
+            ("set_track_mute", json!({"trackId":track,"mute":true})),
+            ("set_track_solo", json!({"trackId":track,"solo":true})),
+            ("set_track_solo", json!({"trackId":track,"solo":false})),
+            ("set_track_mute", json!({"trackId":track,"mute":false})),
+            ("set_metronome", json!({"enabled":true})),
+            (
+                "set_loop",
+                json!({"enabled":true,"startBeat":4.0,"endBeat":8.0}),
+            ),
+            ("set_launch_quant", json!({"beats":1.0})),
+        ] {
+            assert_eq!(call(name, args), Value::Null, "{name}");
+        }
         assert_eq!(call("redo", json!({})), true);
+        assert_eq!((tracks(), read()), (with_bus, json!(0.25)));
         for invalid in [
             json!({"returnBus":7,"level":0.5}),
             json!({"returnBus":0,"level":"1"}),

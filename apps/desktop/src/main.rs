@@ -1972,19 +1972,55 @@ impl Desktop {
         self.edit_with_routing(ctx, false, edit);
     }
 
+    /// Say what Undo or Redo did (MainWindow.Menu.cs:55-73).
+    pub(crate) fn report_history_step(&mut self, redo: bool, stepped: bool) {
+        // A step can succeed and still leave a problem to show.
+        if stepped && self.notice.as_ref().is_some_and(|notice| notice.error) {
+            return;
+        }
+        self.status(
+            self.settings
+                .current
+                .ui_language()
+                .text(match (redo, stepped) {
+                    (false, true) => "Undo",
+                    (false, false) => "Nothing to undo",
+                    (true, true) => "Redo",
+                    (true, false) => "Nothing to redo",
+                }),
+        );
+    }
+
     /// Undo or redo, then show the devices that the step carried to another track.
-    fn step_history(
-        &mut self,
-        ctx: &Context,
-        step: impl FnOnce(
-            &mut ProjectSession,
-        ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
-    ) {
-        let before = self
+    fn step_history(&mut self, ctx: &Context, redo: bool) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let session = &workspace.session;
+        if !(if redo {
+            session.can_redo()
+        } else {
+            session.can_undo()
+        }) {
+            self.report_history_step(redo, false);
+            return;
+        }
+        let stamp = session.stamp();
+        let before = Some(self.device_editor.before_history_step(session));
+        self.edit(ctx, |session| {
+            if redo {
+                session.redo(stamp)
+            } else {
+                session.undo(stamp)
+            }
+        });
+        if self
             .workspace
             .as_ref()
-            .map(|workspace| self.device_editor.before_history_step(&workspace.session));
-        self.edit(ctx, step);
+            .is_some_and(|workspace| workspace.session.stamp() != stamp)
+        {
+            self.report_history_step(redo, true);
+        }
         if let Some(before) = before
             && let Some(workspace) = &mut self.workspace
             && let Some(track) = self
@@ -4390,13 +4426,7 @@ impl Desktop {
                         return;
                     }
                 }
-                if self
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|ws| ws.session.can_undo())
-                {
-                    self.step_history(ctx, |session| session.undo(session.stamp()));
-                }
+                self.step_history(ctx, false);
             }
             Action::Redo => {
                 self.assistant.cancel_turn();
@@ -4404,13 +4434,7 @@ impl Desktop {
                     self.status("Finish the automation recording before redoing a project edit.");
                     return;
                 }
-                if self
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|ws| ws.session.can_redo())
-                {
-                    self.step_history(ctx, |session| session.redo(session.stamp()));
-                }
+                self.step_history(ctx, true);
             }
             Action::AddTrack(stamp, add) => {
                 let Some(workspace) = &self.workspace else {
@@ -6794,6 +6818,30 @@ mod tests {
             r#"{"formatVersion":39,"tracks":[{"type":0,"name":"Original","volume":0.5}],"transport":{"bpm":120}}"#,
         )?;
         Ok(path)
+    }
+
+    #[test]
+    fn f2418_undo_and_redo_say_what_they_did() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.replace(project_template::new(), &ctx);
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        let mut after = |action| {
+            app.dispatch(action, &ctx);
+            app.notice
+                .as_ref()
+                .map(|notice| (notice.message.clone(), notice.error))
+        };
+        let said = |message: &str| Some((message.to_owned(), false));
+        assert_eq!(after(Action::Undo), said("Nothing to undo"));
+        assert_eq!(after(Action::Redo), said("Nothing to redo"));
+        after(Action::Commands(vec![Command::SetVolume {
+            track,
+            value: 0.25,
+        }]));
+        assert_eq!(after(Action::Undo), said("Undo"));
+        assert_eq!(after(Action::Redo), said("Redo"));
+        assert_eq!(after(Action::Redo), said("Nothing to redo"));
     }
 
     #[test]

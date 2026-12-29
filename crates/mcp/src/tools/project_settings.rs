@@ -100,7 +100,14 @@ pub(super) fn edit(
         },
         _ => return Err("Unsupported project setting".into()),
     };
-    session.apply(stamp, &[command]).map_err(session_error)?;
+    match command {
+        // The transport keeps these through Undo (EngineTransport.cpp:191-208).
+        Command::SetLoop { .. } | Command::SetMetronome { .. } => {
+            session.apply_manual(stamp, &[command])
+        }
+        _ => session.apply(stamp, &[command]),
+    }
+    .map_err(session_error)?;
     match name {
         "set_sections"
         | "move_section"

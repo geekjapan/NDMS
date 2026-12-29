@@ -1832,7 +1832,7 @@ impl Core {
                 let mut next = transport.clone();
                 next.set_loop(on.then_some(range.clone())).ok()?;
                 session
-                    .apply(
+                    .apply_manual(
                         session.stamp(),
                         &[Command::SetLoop {
                             enabled: on,
@@ -1850,7 +1850,7 @@ impl Core {
             }
             A::Met { on } => {
                 session
-                    .apply(session.stamp(), &[Command::SetMetronome { enabled: on }])
+                    .apply_manual(session.stamp(), &[Command::SetMetronome { enabled: on }])
                     .ok()?;
                 transport.set_metronome(on);
                 self.flags.metronome = on;
@@ -2094,6 +2094,7 @@ impl TransportFlags {
     }
 }
 
+/// The phone writes the live track without an undo step (RemoteHub.Apply.cs:134-136).
 fn apply_edit(session: &mut ProjectSession, command: Command) {
-    let _ = session.apply(session.stamp(), &[command]);
+    let _ = session.apply_manual(session.stamp(), &[command]);
 }

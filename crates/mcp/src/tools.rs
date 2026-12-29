@@ -891,7 +891,7 @@ static TOOLS: &[Tool] = &[
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
     tool!("set_automation_points", ["arrangement"], Change, "Replace one automation lane in one undo step. Equal-beat points form a jump in input order. Tempo allows 4096 distinct beats including beat zero.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
     tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
-    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1.", "trackId":"integer", "returnBus":"integer", "level":"number"),
+    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1. Not an undo step.", "trackId":"integer", "returnBus":"integer", "level":"number"),
     tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),
     tool!(
         "get_overview",
@@ -1524,6 +1524,14 @@ pub(crate) fn edit(
         "set_tempo" => {
             session
                 .apply_with_manual_tempo(expected, &[project_command(name, args)?])
+                .map_err(session_error)?;
+            Ok(Value::Null)
+        }
+        // Live levels and switches, not undo steps (TrackTools.cs:57-78).
+        "set_track_mute" | "set_track_solo" | "set_track_arm" | "set_track_monitor"
+        | "set_send" => {
+            session
+                .apply_manual(expected, &[project_command(name, args)?])
                 .map_err(session_error)?;
             Ok(Value::Null)
         }
