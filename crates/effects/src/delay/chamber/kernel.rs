@@ -2,13 +2,14 @@
 // Partition layout adapted from Nota's ChamberKernel at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod fft;
+
 use crate::Frame;
+use fft::RealFft;
+use num_complex::Complex32 as Bin;
 use std::f32::consts::FRAC_1_SQRT_2;
-use std::f64::consts::TAU;
 
 use super::super::Ring;
-
-type Bin = [f32; 2];
 
 #[derive(Clone, Copy)]
 pub(super) struct Path {
@@ -104,7 +105,7 @@ impl Kernel {
                 continue;
             }
             stage.input.copy_from_slice(&previous.input);
-            let bins = stage.hop + 1;
+            let bins = stage.hop;
             for age in 0..stage.parts.min(previous.parts) {
                 let src = (previous.position + previous.parts - age) % previous.parts;
                 let dst = stage.position - age;
@@ -169,88 +170,44 @@ impl Kernel {
     }
 }
 
-struct Fft {
-    twiddle: Vec<Bin>,
-    reverse: Vec<usize>,
-}
-
-impl Fft {
-    fn new(size: usize) -> Self {
-        let shift = usize::BITS - size.ilog2();
-        Self {
-            twiddle: (0..size / 2)
-                .map(|index| {
-                    let (sine, cosine) = (-TAU * index as f64 / size as f64).sin_cos();
-                    [cosine as f32, sine as f32]
-                })
-                .collect(),
-            reverse: (0..size)
-                .map(|index| index.reverse_bits() >> shift)
-                .collect(),
-        }
-    }
-
-    fn transform(&self, values: &mut [Bin], inverse: bool) {
-        for (i, &j) in self.reverse.iter().enumerate() {
-            if j > i {
-                values.swap(i, j);
-            }
-        }
-        let mut span = 2;
-        while span <= values.len() {
-            let step = values.len() / span;
-            let half = span / 2;
-            for chunk in values.chunks_exact_mut(span) {
-                let (low, high) = chunk.split_at_mut(half);
-                for (i, (even, odd)) in low.iter_mut().zip(high).enumerate() {
-                    let [c, s] = self.twiddle[i * step];
-                    let s = if inverse { -s } else { s };
-                    let [re, im] = *odd;
-                    let yr = c.mul_add(re, -s * im);
-                    let yi = c.mul_add(im, s * re);
-                    *odd = [even[0] - yr, even[1] - yi];
-                    *even = [even[0] + yr, even[1] + yi];
-                }
-            }
-            span *= 2;
-        }
-    }
-}
-
 struct Stage {
     hop: usize,
     parts: usize,
     channels: usize,
     fill: usize,
     position: usize,
-    fft: Fft,
+    fft: RealFft,
     kernel: Vec<Vec<Bin>>,
     history: [Vec<Bin>; 2],
     live: [Vec<bool>; 2],
     input: Vec<Frame>,
     output: Vec<Frame>,
     overlap: Vec<Frame>,
-    scratch: Vec<Bin>,
+    time: Vec<f32>,
+    sum: Vec<Bin>,
 }
 
 impl Stage {
     fn new(hop: usize, impulse: &[Vec<f32>], start: usize, end: usize, mono: bool) -> Self {
         let parts = (end - start).div_ceil(hop);
-        let bins = hop + 1;
-        let fft = Fft::new(2 * hop);
-        let mut scratch = vec![[0.0; 2]; 2 * hop];
+        let bins = hop;
+        let mut fft = RealFft::new(2 * hop);
+        let mut time = vec![0.0; 2 * hop];
         let scale = 1.0 / (2 * hop) as f32;
         let kernel = impulse
             .iter()
             .map(|impulse| {
-                let mut spectra = Vec::with_capacity(parts * bins);
-                for partition in impulse[start..end].chunks(hop) {
-                    scratch.fill([0.0; 2]);
-                    for (bin, &sample) in scratch.iter_mut().zip(partition) {
-                        bin[0] = sample * scale;
+                let mut spectra = vec![Bin::default(); parts * bins];
+                for (output, partition) in spectra
+                    .chunks_exact_mut(bins)
+                    .zip(impulse[start..end].chunks(hop))
+                {
+                    time[..partition.len()].copy_from_slice(partition);
+                    time[partition.len()..].fill(0.0);
+                    fft.forward(&time, output);
+                    for bin in output {
+                        *bin *= scale;
                     }
-                    fft.transform(&mut scratch, false);
-                    spectra.extend_from_slice(&scratch[..bins]);
                 }
                 spectra
             })
@@ -263,12 +220,13 @@ impl Stage {
             position: parts - 1,
             fft,
             kernel,
-            history: std::array::from_fn(|_| vec![[0.0; 2]; parts * bins]),
+            history: std::array::from_fn(|_| vec![Bin::default(); parts * bins]),
             live: std::array::from_fn(|_| vec![false; parts]),
             input: vec![[0.0; 2]; hop],
             output: vec![[0.0; 2]; hop],
             overlap: vec![[0.0; 2]; hop],
-            scratch,
+            time,
+            sum: vec![Bin::default(); bins],
         }
     }
 
@@ -292,25 +250,25 @@ impl Stage {
     }
 
     fn push_spectrum(&mut self) {
-        let bins = self.hop + 1;
+        let bins = self.hop;
         self.position = (self.position + 1) % self.parts;
         let range = self.position * bins..(self.position + 1) * bins;
         for channel in 0..self.channels {
             let active = self.input.iter().any(|sample| sample[channel] != 0.0);
             self.live[channel][self.position] = active;
             if active {
-                for (bin, sample) in self.scratch[..self.hop].iter_mut().zip(&self.input) {
-                    *bin = [sample[channel], 0.0];
+                for (value, sample) in self.time.iter_mut().zip(&self.input) {
+                    *value = sample[channel];
                 }
-                self.scratch[self.hop..].fill([0.0; 2]);
-                self.fft.transform(&mut self.scratch, false);
-                self.history[channel][range.clone()].copy_from_slice(&self.scratch[..bins]);
+                self.time[self.hop..].fill(0.0);
+                self.fft
+                    .forward(&self.time, &mut self.history[channel][range.clone()]);
             }
         }
     }
 
     fn compute(&mut self, paths: &[Path], shared: Option<&Self>) {
-        let bins = self.hop + 1;
+        let bins = self.hop;
         let (position, live, spectra) = if let Some(stage) = shared {
             debug_assert_eq!(stage.fill, 0);
             (stage.position, &stage.live, &stage.history)
@@ -320,19 +278,14 @@ impl Stage {
         };
         for channel in 0..2 {
             let mut active = false;
-            self.scratch[..bins].fill([0.0; 2]);
+            self.sum.fill(Bin::default());
             for path in paths.iter().filter(|path| path.output == channel) {
                 let mut index = position;
                 for kernel in self.kernel[path.impulse].chunks_exact(bins) {
                     if live[path.input][index] {
                         active = true;
                         let history = &spectra[path.input][index * bins..(index + 1) * bins];
-                        for ((acc, &[xr, xi]), &[hr, hi]) in
-                            self.scratch.iter_mut().zip(history).zip(kernel)
-                        {
-                            acc[0] += xr * hr - xi * hi;
-                            acc[1] += xr * hi + xi * hr;
-                        }
+                        fft::accumulate(&mut self.sum, history, kernel);
                     }
                     index = if index == 0 {
                         self.parts - 1
@@ -342,15 +295,11 @@ impl Stage {
                 }
             }
             if active {
-                for i in 1..self.hop {
-                    let [re, im] = self.scratch[i];
-                    self.scratch[2 * self.hop - i] = [re, -im];
-                }
-                self.fft.transform(&mut self.scratch, true);
+                self.fft.inverse(&self.sum, &mut self.time);
                 for (i, (out, overlap)) in self.output.iter_mut().zip(&mut self.overlap).enumerate()
                 {
-                    out[channel] = self.scratch[i][0] + overlap[channel];
-                    overlap[channel] = self.scratch[i + self.hop][0];
+                    out[channel] = self.time[i] + overlap[channel];
+                    overlap[channel] = self.time[i + self.hop];
                 }
             } else {
                 for (out, overlap) in self.output.iter_mut().zip(&mut self.overlap) {
