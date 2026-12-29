@@ -586,6 +586,8 @@ fn scan(
                 if descriptors.is_empty() {
                     return Err(if expected.is_some() {
                         "The selected binary does not supply the plug-in saved in this project."
+                    } else if binary.format() == BinaryFormat::Au {
+                        "No supported Audio Unit was found in the selected bundle."
                     } else {
                         "No VST plug-in was found in the selected binary."
                     }

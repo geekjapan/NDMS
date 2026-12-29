@@ -180,3 +180,47 @@ fn f1684_settings_require_confirmation_and_apply_and_persist_or_roll_back_visibi
         Format::Vst3
     );
 }
+
+#[test]
+fn f1666_au_visibility_and_slot_follow_the_complete_component_id() {
+    use ndms_session::DeviceKind;
+    let effect = "au:aufx:GAIN:Demo".parse().unwrap();
+    let synth = "au:aumu:GAIN:Demo".parse().unwrap();
+    let catalog = [
+        descriptor(effect, "Demo Gain", "Demo", false),
+        descriptor(synth, "Demo Note", "Demo", true),
+    ];
+    for (plugin, role) in catalog
+        .iter()
+        .zip([DeviceKind::Audio, DeviceKind::Instrument])
+    {
+        assert_eq!(
+            plugin_stage(plugin),
+            cfg!(target_os = "macos").then_some(role)
+        );
+        let mut wrong = plugin.clone();
+        wrong.instrument = !wrong.instrument;
+        assert_eq!(plugin_stage(&wrong), None);
+    }
+    let mut settings = Settings::default();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    settings.open();
+    frame(&ctx, &mut settings, &catalog, None);
+    click(&ctx, &mut settings, &catalog, "Plug-ins");
+    click(
+        &ctx,
+        &mut settings,
+        &catalog,
+        "Demo Gain · AU · Demo · Effect",
+    );
+    assert!(!settings.preview().plugin_visibility.enabled(effect));
+    assert!(settings.current.plugin_visibility.enabled(effect));
+    click(&ctx, &mut settings, &catalog, "Apply");
+    let mut profile = Store::default();
+    eframe::set_value(&mut profile, "preferences", &settings.current);
+    let loaded = Preferences::load(Some(&profile));
+    assert!(!loaded.plugin_visibility.enabled(effect));
+    assert!(loaded.plugin_visibility.enabled(synth));
+}
