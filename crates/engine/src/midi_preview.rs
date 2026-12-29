@@ -204,10 +204,12 @@ impl MidiPreview {
         })
     }
 
-    /// Stage one edited lane. The parameter is the editor slot, including for named instruments.
+    /// Stage one edited lane. The parameter is the editor slot, including for named instruments,
+    /// or the native number of a hosted plug-in parameter.
     pub fn prepare_device_automation(
         document: &ProjectDocument,
         sample_rate: f64,
+        manual_tempo: Option<f64>,
         node: NodeId,
         index: usize,
         parameter: usize,
@@ -220,8 +222,37 @@ impl MidiPreview {
             .as_u64()
             .and_then(|v| usize::try_from(v).ok());
         let kind = lane["target"].as_i64();
+        let tracks = manifest["tracks"].as_array().map_or(0, Vec::len);
         if lane["suppressRead"] == true || (kind != Some(3) && lane["paramIndex"] != parameter) {
             return Err(invalid());
+        }
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if kind == Some(3)
+            && lane["chain"].is_null()
+            && let Some(plugin) = hosted_plugin(owner, slot)
+        {
+            let number = lane["pluginParamId"]
+                .as_str()
+                .and_then(|id| plugin.automation_parameter_number(id))
+                .filter(|&number| usize::try_from(number) == Ok(parameter))
+                .ok_or_else(invalid)?;
+            let tempo = match manual_tempo {
+                Some(bpm) => TempoMap::constant(bpm)?,
+                None => TempoMap::from_manifest(manifest)?,
+            };
+            let curve = lane_curve(lane).ok_or_else(invalid)?;
+            return Ok(Self {
+                edit: PreviewEdit::Hosted {
+                    insert: EffectId { node, slot },
+                    parameter: number,
+                    curve: crate::hosted::automation::TimedCurve::new(curve, &tempo, sample_rate),
+                },
+                sample_rate,
+                tracks,
+            });
         }
         let target = match (node, kind, slot) {
             (_, Some(2), Some(slot)) => DeviceTarget::Insert(
@@ -281,59 +312,7 @@ impl MidiPreview {
         Ok(Self {
             edit: PreviewEdit::Device { target, curve },
             sample_rate,
-            tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
-        })
-    }
-
-    /// Stage one edited lane of a hosted plug-in outside a rack.
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
-    pub fn prepare_hosted_automation(
-        document: &ProjectDocument,
-        sample_rate: f64,
-        manual_tempo: Option<f64>,
-        insert: EffectId,
-        index: usize,
-    ) -> Result<Self, RenderError> {
-        let manifest = document.manifest();
-        let owner = owner_row(manifest, insert.node);
-        let device = match insert.slot {
-            Some(slot) => &owner["devices"][slot],
-            None => &owner["instrument"],
-        };
-        let lane = &owner["automation"][index];
-        let invalid = || RenderError::InvalidSetting("Invalid plug-in automation preview".into());
-        if lane["target"].as_i64() != Some(3)
-            || lane["suppressRead"] == true
-            || !lane["chain"].is_null()
-            || lane["deviceIndex"].as_i64().unwrap_or(-1)
-                != insert.slot.map_or(-1, |slot| slot as i64)
-        {
-            return Err(invalid());
-        }
-        let plugin: ndms_plugins::PluginId = device["pluginId"]
-            .as_str()
-            .and_then(|id| id.parse().ok())
-            .ok_or_else(invalid)?;
-        let parameter = lane["pluginParamId"]
-            .as_str()
-            .and_then(|id| plugin.automation_parameter_number(id))
-            .ok_or_else(invalid)?;
-        let tempo = match manual_tempo {
-            Some(bpm) => TempoMap::constant(bpm)?,
-            None => TempoMap::from_manifest(manifest)?,
-        };
-        let curve = lane_curve(lane).ok_or_else(invalid)?;
-        Ok(Self {
-            edit: PreviewEdit::Hosted {
-                insert,
-                parameter,
-                curve: crate::hosted::automation::TimedCurve::new(curve, &tempo, sample_rate),
-            },
-            sample_rate,
-            tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
+            tracks,
         })
     }
 
@@ -449,6 +428,20 @@ fn owner_row(manifest: &serde_json::Value, node: NodeId) -> &serde_json::Value {
         NodeId::Track(track) => &manifest["tracks"][track],
         NodeId::Master => &manifest["master"],
     }
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn hosted_plugin(owner: &serde_json::Value, slot: Option<usize>) -> Option<ndms_plugins::PluginId> {
+    let (device, kind) = match slot {
+        Some(slot) => (&owner["devices"][slot], "builtinKind"),
+        None => (&owner["instrument"], "kind"),
+    };
+    (device[kind] == -1)
+        .then(|| device["pluginId"].as_str()?.parse().ok())
+        .flatten()
 }
 
 fn lane_curve(lane: &serde_json::Value) -> Option<Automation> {

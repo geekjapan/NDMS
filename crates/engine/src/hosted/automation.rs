@@ -338,7 +338,7 @@ mod tests {
                 {"beat":step + 1e-5,"value":0.75}
             ]));
             let mut preview =
-                MidiPreview::prepare_hosted_automation(&edited, f64::from(RATE), None, insert, 0)
+                MidiPreview::prepare_device_automation(&edited, f64::from(RATE), None, node, 0, 41)
                     .unwrap();
             assert!(renderer.swap_midi_preview(&mut preview));
             renderer.process(&mut [[0.; 2]; 2 * BLOCK_FRAMES]);

@@ -113,6 +113,7 @@ fn rolling_device_preview_uses_the_prepared_midi_stage_and_named_instrument() {
         let mut preview = MidiPreview::prepare_device_automation(
             &changed,
             48_000.,
+            None,
             NodeId::Track(0),
             index,
             parameter,
@@ -317,6 +318,7 @@ fn stopped_keys_hear_each_lane_at_the_parked_playhead() {
         let mut preview = ndms_engine::MidiPreview::prepare_device_automation(
             &edited,
             48_000.,
+            None,
             ndms_engine::NodeId::Track(0),
             0,
             parameter,

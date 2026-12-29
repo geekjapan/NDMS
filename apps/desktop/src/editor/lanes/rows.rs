@@ -1273,6 +1273,8 @@ impl ArrangementLanes {
                 AutomationTarget::Device { .. }
                     | AutomationTarget::MasterDevice { .. }
                     | AutomationTarget::RackCustom { .. }
+                    | AutomationTarget::RackMidi { .. }
+                    | AutomationTarget::HostedDevice { .. }
             )
         {
             let node = owner.track.map_or(ndms_engine::NodeId::Master, |track| {

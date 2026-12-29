@@ -6,6 +6,10 @@ use ndms_engine::Renderer;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
 use std::time::{Duration, Instant};
 
+mod keys;
+#[cfg(target_os = "linux")]
+mod plugins;
+
 struct Player {
     preview: PianoPreview,
     control: Control,
@@ -259,7 +263,42 @@ fn f1014_horizontal_point_moves_follow_the_latest_beat_and_cancel_on_return() {
 }
 
 #[test]
-fn f1014_stop_and_project_replacement_discard_device_edits_in_flight() {
+fn f1014_a_lane_drag_is_heard_over_a_playing_session_slot() {
+    let mut track = signal();
+    track["devices"] = json!([utility()]);
+    track["automation"] = json!([{"target":2,"deviceIndex":0,"paramIndex":7,"points":[
+        {"beat":4.,"value":0.},{"beat":64.,"value":0.}]}]);
+    track["sessionSlots"] = json!([{"scene":0,"lengthBeats":8,"loop":true,
+        "audio":{"sample":"samples/test.wav","startBeat":0,"lengthFrames":192000}}]);
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([track]);
+    manifest["session"]["launchQuant"] = json!(0.01);
+    let (_dir, mut ui, canvas) = show(manifest, "Signal automation · Invert L");
+    let mut player = Player::new(ui.session(), 1.);
+    let stamp = player.control.snapshot().stamp;
+    player.control.queue_slot(stamp, 0, 0).unwrap();
+    for _ in 0..40 {
+        player.audio.process(&mut [[0.; 2]; 128]);
+    }
+    assert!(player.control.snapshot().session_slots_active);
+    assert!(player.sample() > 0.1);
+    let (start, end) = (at(canvas, 4., 0.), at(canvas, 4., 1.));
+    press(&mut ui, start, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    player.hear(&ui, true);
+    assert!(player.control.snapshot().session_slots_active);
+    ui.frame(
+        vec![key(egui::Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(!player.update(&ui));
+    assert!(player.sample() > 0.1);
+    release(&mut ui, end, Modifiers::NONE);
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
+fn f1014_stop_keeps_and_project_replacement_discards_device_edits_in_flight() {
     let (_dir, mut ui, canvas) = panel(0.);
     let mut player = Player::new(ui.session(), 5.);
     let start = at(canvas, 4., 0.);
@@ -274,7 +313,9 @@ fn f1014_stop_and_project_replacement_discard_device_edits_in_flight() {
     player.update(&ui);
     player.control.play();
     player.audio.process(&mut [[0.; 2]; 256]);
-    assert!(player.sample() > 0.1);
+    // Nota writes the held point into the engine lane (ArrangementView.Automation.cs:478-516),
+    // which it reads on every block, stopped or not (RenderMainAudio.cpp:71-74).
+    assert!(player.sample() < -0.1);
     assert!(player.update(&ui));
     let (_next_dir, next, _) = panel(0.);
     let mut next_player = Player::new(next.session(), 5.);
