@@ -638,8 +638,8 @@ pub(super) fn renderer(
             duration = duration.max(end);
         }
     }
+    let tail = effects.tail_frames();
     if duration > 0 {
-        let tail = effects.tail_frames();
         duration = if tail == u64::MAX || duration == u64::MAX {
             // Frozen effects and held arpeggios remain renderable in bounded blocks. Default-range export
             // still rejects an unbounded timeline.
@@ -675,6 +675,7 @@ pub(super) fn renderer(
         audio_units,
         bypass_fade_track: None,
         duration,
+        insert_tail: tail.saturating_add(output_latency as u64),
         tracks: prepared,
         silent_monitor_inputs: Vec::new(),
         hardware_monitor_routes: Vec::new(),

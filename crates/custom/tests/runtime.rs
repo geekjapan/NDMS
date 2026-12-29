@@ -334,6 +334,47 @@ fn polyphonic_voice_process_matches_native_and_releases() {
 }
 
 #[test]
+fn f2392_a_released_voice_rings_until_it_has_been_silent_for_50_ms() {
+    // CustomInstrumentDsp.cpp:278-286 has no longest release.
+    const LOW: u32 = 8_000;
+    let bytes = compile(
+        r#"export default device({
+            kind: "instrument", voices: 1,
+            voice: { process() {
+                const y = adsr(note.gate, 1, 1, 1, 24000) * 0.5;
+                return [y, y];
+            } }
+        });"#,
+    )
+    .unwrap();
+    let mut instance = load(&bytes).prepare(LOW, BLOCK).unwrap();
+    let mut block = [[0.0; 2]; BLOCK];
+    let on = [midi(true, 0, 60, 127, 1)];
+    instance
+        .process_instrument(&mut block, &on, context(0))
+        .unwrap();
+    let mut loud = 0;
+    let mut frame = 0;
+    let off = [midi(false, 0, 60, 0, 1)];
+    while instance.active_voices() != 0 {
+        let events = if frame == 0 { &off[..] } else { &[] };
+        realtime(|| instance.process_instrument(&mut block, events, context(frame + BLOCK)))
+            .unwrap();
+        if let Some(last) = block.iter().rposition(|out| out[0].abs() >= 1e-5) {
+            loud = frame + last;
+        }
+        frame += BLOCK;
+        assert!(frame < 60 * LOW as usize, "the voice never ended");
+    }
+    assert!(
+        loud > 11 * LOW as usize,
+        "the release stopped after {loud} frames"
+    );
+    let quiet = LOW as usize / 20;
+    assert!((loud + quiet..=loud + quiet + BLOCK).contains(&frame));
+}
+
+#[test]
 fn custom_instrument_64_voice_limit_reuses_released_then_oldest_voices() {
     let bytes = ndms_custom::compiler::compile(
         r#"export default device({

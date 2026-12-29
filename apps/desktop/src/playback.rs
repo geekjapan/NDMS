@@ -169,6 +169,7 @@ struct GraphBindings {
     target: GraphStamp,
     change: GraphChange,
     duration: u64,
+    insert_tail: u64,
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
@@ -966,6 +967,8 @@ pub struct Playback {
     snapshot: Option<Snapshot>,
     graph_target: Option<GraphStamp>,
     render_extent: Option<(GraphStamp, u64)>,
+    insert_tail: u64,
+    custom_ring: Option<u64>,
     studio_requests: HashMap<SessionRequestId, Option<StudioRequest>>,
     pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
@@ -3046,6 +3049,7 @@ impl Playback {
         self.held_mix.clear();
         self.hosted_workers = bindings.workers;
         self.render_extent = Some((target, bindings.duration));
+        self.insert_tail = bindings.insert_tail;
         self.disk_observer = bindings.disk_observer;
         if self.hybrid_observer.is_some()
             && let Some(counters) = &self.lookahead
@@ -3259,6 +3263,7 @@ impl Playback {
         };
         let cv_monitors = cv_monitors::CvMonitors::observe(&renderer, session);
         let duration = renderer.duration_frames();
+        let insert_tail = renderer.insert_tail_frames();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
@@ -3298,6 +3303,7 @@ impl Playback {
                         target,
                         change,
                         duration,
+                        insert_tail,
                         workers,
                         disk_observer,
                         hybrid_observer,
@@ -3417,6 +3423,7 @@ impl Playback {
                         self.listener_graph = ListenerGraph::default();
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
+                        self.insert_tail = insert_tail;
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
@@ -3719,9 +3726,20 @@ impl Playback {
                     || tempo.beat_to_frame(end_beat, sample_rate),
                     |(_, duration)| duration,
                 );
+            // A Custom voice rings until it falls silent, however long that takes, and the
+            // inserts ring after it (CustomInstrumentDsp.cpp:278-286).
+            let ring = position.saturating_add(self.insert_tail);
+            let sounding = self.custom_permissions.has_active_voices();
+            if sounding {
+                self.custom_ring = Some(ring);
+            } else if self.custom_ring.is_some_and(|last| ring < last) {
+                self.custom_ring = None;
+            }
+            let end_frame = end_frame.max(self.custom_ring.unwrap_or(0));
             if !self.arrangement_bus_recording
                 && !self.slot_recording_started_transport
                 && !session_active
+                && !sounding
                 && end_frame > 0
                 && position >= end_frame
             {

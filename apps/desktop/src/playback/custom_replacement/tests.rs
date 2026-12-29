@@ -31,6 +31,10 @@ impl Player {
     }
 
     fn with_earlier_effect(stage: DeviceKind, earlier_effect: bool) -> Self {
+        Self::with_voice(stage, earlier_effect, VOICE_OLD)
+    }
+
+    fn with_voice(stage: DeviceKind, earlier_effect: bool, voice: &str) -> Self {
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, Vec::new());
@@ -59,7 +63,7 @@ impl Player {
             source: source.into(),
             samples: Vec::new(),
         };
-        let mut commands = vec![insert(DeviceKind::Instrument, VOICE_OLD)];
+        let mut commands = vec![insert(DeviceKind::Instrument, voice)];
         if stage == DeviceKind::Audio {
             if earlier_effect {
                 commands.push(insert(
@@ -271,6 +275,40 @@ fn f2356_desktop_live_replacement_reviews_and_crossfades_effect_as_one_undo() {
             .reviewed_custom_source(player.session(), player.device.id)
             .is_none()
     );
+}
+
+#[test]
+fn f2392_playback_waits_for_a_release_longer_than_ten_seconds() {
+    // Nota ends a released voice only after 50 ms of silence (CustomInstrumentDsp.cpp:278-286).
+    let mut player = Player::with_voice(
+        DeviceKind::Instrument,
+        false,
+        "export default device({ kind: 'instrument', voice: { process() {
+            const y = adsr(note.gate, 1, 1, 1, 24000) * 0.5;
+            return [y, y];
+        } } });",
+    );
+    let mut block = vec![[0.0; 2]; 4096];
+    let mut loud = 0;
+    let mut position = 0;
+    loop {
+        block.fill([0.0; 2]);
+        player.audio.process(&mut block);
+        if let Some(last) = block.iter().rposition(|frame| frame[0].abs() >= 1e-5) {
+            loud = position + last;
+        }
+        position += block.len();
+        player.app.tick(&player.ctx);
+        if !player.app.playback.playing {
+            break;
+        }
+        assert!(position < 40 * RATE as usize, "playback never stopped");
+    }
+    assert!(
+        loud > 12 * RATE as usize,
+        "the release was cut after {loud} frames"
+    );
+    assert!(position - loud < RATE as usize / 4);
 }
 
 #[test]

@@ -108,7 +108,6 @@ struct Voice {
     note: Option<Note>,
     memory: VoiceMemory,
     quiet: usize,
-    released: usize,
 }
 
 struct Instrument {
@@ -133,7 +132,6 @@ impl Instrument {
                     note: None,
                     memory: VoiceMemory::new(image),
                     quiet: 0,
-                    released: 0,
                 })
                 .collect(),
             age: 0,
@@ -207,7 +205,6 @@ impl Instrument {
                 voice.memory.reset(image);
                 voice.note = Some(note);
                 voice.quiet = 0;
-                voice.released = 0;
                 if let Some(entry) = image.entry(Role::VoiceOn) {
                     signal.event = note.fields();
                     let mut budget = CALL_BUDGET;
@@ -398,6 +395,8 @@ impl Instance {
         self.program.latency_frames()
     }
 
+    /// The release that a host plans for. A voice rings on until it falls silent, so a live
+    /// host also waits while [`Self::active_voices`] is not zero.
     pub fn tail_frames(&self) -> u64 {
         match self.kind() {
             Kind::Instrument => (self.rate * 10.0).ceil() as u64,
@@ -837,7 +836,6 @@ impl Instance {
             &mut budget,
         )?;
         let quiet_frames = (self.rate / 20.0).max(1.0) as usize;
-        let release_frames = (self.rate * 10.0).ceil() as usize;
         let mut events = instrument_events(events).peekable();
         let mut index = 0;
         while index < frames {
@@ -884,8 +882,7 @@ impl Instance {
                     if note.release {
                         let quiet = samples[0].abs().max(samples[1].abs()) < 1e-5;
                         voice.quiet = if quiet { voice.quiet + 1 } else { 0 };
-                        voice.released += 1;
-                        if voice.quiet >= quiet_frames || voice.released >= release_frames {
+                        if voice.quiet >= quiet_frames {
                             voice.note = None;
                             break;
                         }
