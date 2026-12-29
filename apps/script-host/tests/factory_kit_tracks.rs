@@ -14,9 +14,7 @@ use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
 use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, review_bundle_script};
-use ndms_session::{
-    Command, DeviceKind, FactoryKitDestination, ProjectSession, SessionError, rendered_factory_kit,
-};
+use ndms_session::{Command, DeviceKind, ProjectSession, SessionError, rendered_factory_kit};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -272,13 +270,19 @@ fn published_tools_and_listeners_do_not_offer_factory_kit_changes() {
 fn removing_new_kits_releases_only_their_resources_in_the_committed_batch() {
     let host = host();
     let mut session = ProjectSession::new(ProjectDocument::new());
-    let prior = session
-        .prepare_factory_kit(session.stamp(), FactoryKitDestination::NewRhythm)
-        .unwrap()
-        .prepare("volta", || false)
+    // Seed the earlier edit through the same private preparation path. Preparing
+    // a UI kit here publishes to the process-wide cache observed by other tests.
+    let cancel = Cancellation::default();
+    let seed =
+        "tool({can:'change', run() { return nota.add_rhythm_kit_track({kitId:'volta'}); }});";
+    let cache = rendered_factory_kit();
+    host.approve(Fingerprint::of(seed).unwrap());
+    let prior = host
+        .execute(host.prepare(&session, seed, json!({})).unwrap(), &cancel)
         .unwrap();
-    let prior_track = prior.track;
-    prior.commit(&mut session).unwrap();
+    host.commit(&mut session, prior, &cancel).unwrap();
+    let prior_track = session.track_id(0).unwrap();
+    assert_eq!(rendered_factory_kit(), cache);
     let stamp = session.stamp();
     let before = session.document().manifest().clone();
     let grants = |session: &ProjectSession| {
@@ -310,7 +314,6 @@ fn removing_new_kits_releases_only_their_resources_in_the_committed_batch() {
             nota.set_tempo({bpm:112});
         }});
     "#;
-    let cancel = Cancellation::default();
     host.approve(Fingerprint::of(source).unwrap());
     let staged = host
         .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
