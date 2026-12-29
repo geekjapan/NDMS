@@ -67,13 +67,18 @@ enum Tab {
     Macros,
 }
 
+pub(super) struct Live<'a> {
+    pub scope: &'a [f32],
+    pub actions: Option<&'a ndms_effects::ActionSender>,
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    live: Option<(&[f32], f64, &[f32])>,
+    live: Live<'_>,
     dock: Option<DockControls>,
 ) -> Option<ChildAddress> {
     let state = match chain.session.rhythm_state(chain.track) {
@@ -98,9 +103,10 @@ pub(super) fn show(
             edit,
         })
     };
-    let scope = live
-        .map(|(scope, _, _)| scope)
-        .filter(|scope| scope.len() == 21);
+    let scope = (live.scope.len() == 21).then_some(live.scope);
+    let audition = live
+        .actions
+        .filter(|_| ndms_session::can_audition_rhythm(chain.node));
     let head = scope
         .and_then(|s| scope_index(s[0], STEPS))
         .zip(scope.and_then(|s| scope_index(s[1], BANK_NAMES.len())));
@@ -130,8 +136,15 @@ pub(super) fn show(
                         voice: index as u8,
                     },
                 );
-                if response.clicked() && usize::from(voice) != index {
-                    edit(RhythmEdit::SelectVoice { voice: index as u8 });
+                if response.clicked() {
+                    if let Some(actions) = audition
+                        && !actions.enqueue(8, index as i32, 0.8)
+                    {
+                        ui.label("Rhythm preview queue is busy");
+                    }
+                    if usize::from(voice) != index {
+                        edit(RhythmEdit::SelectVoice { voice: index as u8 });
+                    }
                 }
             }
         });

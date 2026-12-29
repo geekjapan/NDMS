@@ -74,7 +74,10 @@ impl Panel {
                         },
                         &params,
                         &mut commands,
-                        self.scope.as_ref().map(|s| (&s[..], 48_000.0, &[][..])),
+                        super::Live {
+                            scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
+                            actions: None,
+                        },
                         None,
                     );
                     assert!(ui.min_rect().right() <= right + 1.0);

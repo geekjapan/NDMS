@@ -474,7 +474,7 @@ impl DeviceMeters {
         (count >= 2).then_some((&scope[..count], reader.sample_playheads(index)?, self.rate))
     }
 
-    pub(crate) fn sampler_actions(
+    pub(crate) fn instrument_actions(
         &self,
         session: &ProjectSession,
         track: TrackId,

@@ -1780,7 +1780,7 @@ impl DeviceEditor {
                             sampler::Target::Track {
                                 live,
                                 actions: self.device_meters.as_ref().and_then(|meters| {
-                                    meters.sampler_actions(chain.session, chain.track)
+                                    meters.instrument_actions(chain.session, chain.track)
                                 }),
                             },
                         ),
@@ -1809,6 +1809,12 @@ impl DeviceEditor {
                         Some(2) => physical::show(ui, card, chain, &params, commands, live),
                         Some(9) => operator::show(ui, card, chain, &params, commands, live),
                         Some(rhythm::KIND) => {
+                            let live = rhythm::Live {
+                                scope: observed,
+                                actions: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.instrument_actions(chain.session, chain.track)
+                                }),
+                            };
                             if let Some(address) =
                                 rhythm::show(ui, card, chain, &params, commands, live, dock)
                             {
