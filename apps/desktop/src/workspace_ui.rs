@@ -428,6 +428,7 @@ impl Desktop {
             self.device_editor.close_window();
             self.right_dock(ctx, actions);
             self.welcome(ctx, actions);
+            self.welcome_edges(ctx, actions);
         }
         let focus = self
             .workspace
@@ -3188,6 +3189,40 @@ impl Desktop {
                     actions.push(Action::DismissWelcome);
                 }
             });
+    }
+
+    /// A press on the bars around the welcome screen closes it and does nothing else (Nota
+    /// MainWindow.Welcome.cs 66-80).
+    fn welcome_edges(&self, ctx: &Context, actions: &mut Vec<Action>) {
+        if !self.show_welcome
+            || self.modal.is_some()
+            || self.palette.is_some()
+            || self.settings.is_open()
+            || self.operation_modal_active()
+            || egui::Popup::is_any_open(ctx)
+        {
+            return;
+        }
+        let (screen, middle) = (ctx.content_rect(), ctx.available_rect());
+        let edges = [
+            Rect::from_min_max(screen.min, pos2(screen.right(), middle.top())),
+            Rect::from_min_max(pos2(screen.left(), middle.bottom()), screen.max),
+            Rect::from_x_y_ranges(screen.left()..=middle.left(), middle.y_range()),
+            Rect::from_x_y_ranges(middle.right()..=screen.right(), middle.y_range()),
+        ];
+        for (side, edge) in edges.into_iter().enumerate() {
+            if !edge.is_positive() {
+                continue;
+            }
+            let shade = egui::Area::new(egui::Id::new(("welcome-edge", side)))
+                .fixed_pos(edge.min)
+                .show(ctx, |ui| {
+                    ui.allocate_response(edge.size(), Sense::click_and_drag())
+                });
+            if shade.inner.contains_pointer() && ctx.input(|input| input.pointer.any_pressed()) {
+                actions.push(Action::DismissWelcome);
+            }
+        }
     }
 
     fn welcome_recent_projects(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
