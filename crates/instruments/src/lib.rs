@@ -323,6 +323,7 @@ register_instruments! {
 
 pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
+    saved_controls: Box<[f32]>,
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
     sleep_inhibition: Option<Arc<AtomicBool>>,
@@ -356,6 +357,7 @@ impl Instrument {
             .cloned();
         Self {
             device,
+            saved_controls: Box::default(),
             actions: None,
             pitch_wheel: None,
             sleep_inhibition: None,
@@ -471,7 +473,13 @@ impl Instrument {
             StateSource::Inline(state) => state,
         };
         let device = PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?;
-        Ok(Self::with_device(Some(device)))
+        let mut instrument = Self::with_device(Some(device));
+        if matches!(state_source, StateSource::Bundle) && supports_control_edits(registration.kind)
+        {
+            instrument.saved_controls =
+                parameter_values(registration.kind, state)?.into_boxed_slice();
+        }
+        Ok(instrument)
     }
 
     /// Renders ordered events for a single track. An event at the end of the block
@@ -625,10 +633,24 @@ impl Instrument {
     }
 
     /// Move voices while leaving both graphs' readback and action readers attached.
-    /// The caller must check both instruments and verify their prepared configurations match.
+    /// The caller must validate that only supported controls changed.
     pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
         if let (Some(device), Some(actions)) = (&mut previous.device, &mut previous.actions) {
             actions.drain(|action| device.apply_action(action));
+        }
+        // Repeated gestures may supersede a prepared graph before audio receives it.
+        // Compare against the graph actually playing and leave MIDI-driven values alone.
+        if let Some(device) = &mut previous.device {
+            for (index, (&next, &old)) in self
+                .saved_controls
+                .iter()
+                .zip(&previous.saved_controls)
+                .enumerate()
+            {
+                if next != old {
+                    device.set_live_parameter(index, next);
+                }
+            }
         }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
@@ -1002,6 +1024,34 @@ pub fn instrument_mod_fx_preview(
         loaded.as_deref()
     };
     twin::mod_fx_preview(state, part, side, output)
+}
+
+// Only float patches whose voice state can move without moving observer writers.
+fn supports_control_edits(kind: i32) -> bool {
+    matches!(kind, 0 | 2 | 5..=9 | 11 | 13..=16)
+}
+
+/// Validate the state portion of an otherwise identical track instrument on the control thread.
+pub fn compatible_control_edit(
+    kind: i32,
+    before: (&ProjectDocument, &Value),
+    after: (&ProjectDocument, &Value),
+) -> Result<bool, InstrumentError> {
+    if !supports_control_edits(kind) {
+        return Ok(false);
+    }
+    let old = load_state(before.0, before.1)?;
+    let next = load_state(after.0, after.1)?;
+    if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
+        return Ok(false);
+    }
+    let old = parameter_values(kind, old.as_deref())?;
+    let next = parameter_values(kind, next.as_deref())?;
+    Ok(old
+        .iter()
+        .zip(next)
+        .enumerate()
+        .all(|(index, (&a, b))| a == b || named_automation_parameter(kind, index).is_some()))
 }
 
 /// Resolves a project's instrument state and reads its normalized controls.

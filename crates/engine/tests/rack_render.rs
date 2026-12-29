@@ -844,3 +844,47 @@ fn automated_operator_release_is_audible_past_the_preset_tail() {
         assert_eq!(audio.frames.last(), Some(&[0.0; 2]));
     }
 }
+
+#[test]
+fn coalesced_operator_gesture_keeps_phase_and_note_off_across_graph_install() {
+    let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
+    let make = |state: &[u8], automation: Value| {
+        let (doc, reference) = ProjectDocument::new().with_plugin_state(state).unwrap();
+        let doc = doc.with_manifest(json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":1,"instrument":{"kind":9,"state":reference},"automation":automation,
+            "midiClips":[{"startBeat":0,"lengthBeats":0.25,"notes":[note(69,127,0,5000)]}]}]
+        })).unwrap();
+        Renderer::prepare(&doc, RATE).unwrap()
+    };
+    let mut old = make(init, json!([]));
+    let mut changed = *init;
+    changed[35 * 4..36 * 4].copy_from_slice(&0.15_f32.to_le_bytes());
+    changed[36 * 4..37 * 4].copy_from_slice(&0.87_f32.to_le_bytes());
+    let mut new = make(&changed, json!([]));
+    let step = |id: &str, from: f32, to: f32| {
+        json!({
+            "target":3,"deviceIndex":-1,"pluginParamId":id,"points":[
+                {"beat":0,"value":from}, {"beat":2048.0/FPB,"value":from},
+                {"beat":2048.0/FPB,"value":to}]
+        })
+    };
+    let mut reference = make(
+        init,
+        json!([step("filfreq", 0.85, 0.15), step("filreso", 0.1, 0.87)]),
+    );
+    let mut expected = vec![[0.0; 2]; 8192];
+    reference.process(&mut expected);
+    let mut actual = vec![[0.0; 2]; 8192];
+    HEAP_OPS.set(Some(0));
+    old.process(&mut actual[..2048]);
+    assert!(new.continue_routing_from(&mut old));
+    new.continue_session_wires(&mut old, true);
+    new.process(&mut actual[2048..]);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(expected[2048..5000].iter().any(|x| x[0].abs() > 0.001));
+    assert_eq!(expected.last(), Some(&[0.0; 2]));
+    for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        assert!((a[0] - b[0]).abs() < 2e-6, "frame {i}: {a:?} vs {b:?}");
+    }
+}

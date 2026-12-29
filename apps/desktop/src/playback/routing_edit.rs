@@ -110,6 +110,35 @@ impl RoutingEdit {
             })
     }
 
+    pub(crate) fn instrument_controls(&self, session: &ProjectSession) -> bool {
+        let before = self.document.manifest();
+        let after = session.document().manifest();
+        before != after
+            && self.same_tracks(session)
+            && same_except(before, after, &["tracks"])
+            && same_rows(&before["tracks"], &after["tracks"], |old, next| {
+                if old == next {
+                    return true;
+                }
+                if !same_except(old, next, &["instrument"]) || old["type"] != 1 {
+                    return false;
+                }
+                let (old, next) = (&old["instrument"], &next["instrument"]);
+                old["bypassed"] != true
+                    && same_except(old, next, &["state"])
+                    && crate::devices_editor::builtin_kind(DeviceKind::Instrument, old).is_some_and(
+                        |kind| {
+                            ndms_instruments::compatible_control_edit(
+                                kind,
+                                (&self.document, old),
+                                (session.document(), next),
+                            )
+                            .unwrap_or(false)
+                        },
+                    )
+            })
+    }
+
     pub(crate) fn resized_session_slot(&self, session: &ProjectSession) -> Option<(usize, usize)> {
         let before = self.document.manifest();
         let after = session.document().manifest();
