@@ -404,6 +404,10 @@ fn wait_for_peaks(
 ) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
+        let workspace = app.workspace.as_mut().unwrap();
+        if workspace.assets.poll() {
+            workspace.refresh();
+        }
         let output = frame(app, ctx, time, vec![]);
         if check(&output) {
             return;
@@ -433,7 +437,6 @@ fn f0904_zoomed_lanes_resolve_different_windows_of_one_wav_and_follow_scroll() {
         ]);
     });
     let w = app.workspace.as_mut().unwrap();
-    load_trim_waveform(w);
     let ink = |row: usize| track_color(w.song.tracks[row].color).gamma_multiply(140. / 255.);
     let (forward, reverse) = (ink(0), ink(1));
     w.arrangement.pixels_per_beat = 96000.;
@@ -498,6 +501,15 @@ fn f0904_reverse_trim_reveals_the_original_samples_in_preview_and_after_undo_red
     assert_eq!(saved["sourceOffsetFrames"], 95980.);
     assert_eq!(saved["lengthFrames"], 24020);
     assert_eq!(saved["reversed"], true);
+
+    // Rebuild the overview and detail from the saved asset with disk streaming.
+    let mut reopened = Workspace::new(restored, &ctx, true);
+    reopened.arrangement.show_time = false;
+    reopened.arrangement.pixels_per_beat = 96000.;
+    reopened.arrangement.first_beat = 3. - 320. / 96000.;
+    app.workspace = Some(reopened);
+    wait_for_peaks(&mut app, &ctx, 0.5, |o| has_separate_peaks(o, ink, x, 8.));
+    assert!(!session(&app).can_undo());
 }
 
 #[test]
