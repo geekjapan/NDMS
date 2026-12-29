@@ -169,14 +169,13 @@ fn f0157_modular_search_keeps_text_and_enter_local() {
     let mut ui = DesktopWindows::new();
     let (modular, _) = open(&mut ui, false);
     let target = ui.inspect(modular, |out| {
-        out.platform_output
-            .accesskit_update
-            .as_ref()
-            .unwrap()
-            .nodes
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        nodes
             .iter()
-            .find(|(_, node)| node.role() == egui::accesskit::Role::TextInput)
-            .unwrap()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput)
+            .filter_map(|(id, n)| Some((*id, n.bounds()?.y0)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("graph search above the device cards")
             .0
     });
     ui.frame(raw(
@@ -188,15 +187,30 @@ fn f0157_modular_search_keeps_text_and_enter_local() {
             data: None,
         })],
     ));
-    ui.frame(raw(modular, true, vec![Event::Text("Keys".into())]));
+    ui.frame(raw(
+        modular,
+        true,
+        vec![Event::Text("MissingDevice42".into())],
+    ));
     ui.inspect(modular, |out| {
         assert_eq!(
             out.platform_output.accesskit_update.as_ref().unwrap().focus,
             target
         );
-        control(out, "Keys");
+        let (_, field) = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == target)
+            .unwrap();
+        assert_eq!(field.value(), Some("MissingDevice42"));
+        control(out, "No matching nodes");
     });
-    assert!(observe(&mut ui, raw(modular, true, editing_keys())).is_empty());
+    let actions = observe(&mut ui, raw(modular, true, editing_keys()));
+    assert!(actions.is_empty(), "{actions:?}");
     assert_eq!(ui.app.playback.keyboard_pitches(), 0);
 }
 
@@ -553,4 +567,40 @@ fn f0317_modular_browser_drop_places_one_node_at_the_pointer_and_undo_redo_keeps
     ui.click(ROOT, "Routing graph");
     drag(&mut ui, from, to);
     assert_eq!(count(&ui), 2);
+}
+
+#[test]
+fn f0157_rebound_keys_change_automation_once_and_never_steal_viewport_focus() {
+    let mut ui = DesktopWindows::new();
+    let (modular, scope) = open(&mut ui, false);
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts":{"view.automation":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F4)},
+        "alternate_shortcuts":{"view.automation":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F6)},
+    })).unwrap();
+    let mode = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .automation_mode
+    };
+    for id in [ROOT, modular, scope] {
+        ui.shortcut(id, Key::A, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(!mode(&ui));
+        ui.frame(raw(id, true, vec![key(Key::F4, Modifiers::NONE)]));
+        assert!(mode(&ui));
+        if id != ROOT {
+            assert!(
+                !ui.root.viewport_output[&ROOT]
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::Focus))
+            );
+        }
+        ui.shortcut(id, Key::F4, Modifiers::NONE);
+        assert!(mode(&ui));
+        ui.shortcut(id, Key::F6, Modifiers::NONE);
+        assert!(!mode(&ui));
+    }
 }
