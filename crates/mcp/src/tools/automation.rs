@@ -226,8 +226,8 @@ pub(crate) fn add_instrument_lane(
         let grant = granted
             .and_then(|grant| grant.hosted(session, Some(track), None))
             .ok_or("Hosted instrument parameter automation requires its plugin host")?;
-        let (target, index) =
-            granted_lane(grant, node, None, &args["paramId"]).ok_or("Unknown hosted parameter ID")?;
+        let (target, index) = granted_lane(grant, node, None, &args["paramId"])
+            .ok_or("Unknown hosted parameter ID")?;
         return insert_lane(target, index, session, stamp);
     }
     let kind = instrument_kind(node).ok_or("The track has no editable built-in instrument")?;

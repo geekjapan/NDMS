@@ -147,17 +147,30 @@ fn f2215_every_built_in_rack_child_lane_takes_points_by_index() {
         ],
         json!([lane(2, 0, 0, 0, 0, None)]),
     );
-    for (track, count) in [(Some(0), 4), (Some(1), 2), (Some(2), 1), (Some(3), 1), (None, 1)] {
+    for (track, count) in [
+        (Some(0), 4),
+        (Some(1), 2),
+        (Some(2), 1),
+        (Some(3), 1),
+        (None, 1),
+    ] {
         let id = track.map(|track| session.track_id(track).unwrap());
         let ranges = session.rack_lane_ranges(id, &mut RackReadBudget::default());
-        assert_eq!(ranges.keys().copied().collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
+        assert_eq!(
+            ranges.keys().copied().collect::<Vec<_>>(),
+            (0..count).collect::<Vec<_>>()
+        );
         for index in 0..count {
             let before = session.document().manifest().clone();
             let mut expected = owner(&session, track)["automation"].clone();
             session
                 .apply(
                     session.stamp(),
-                    &[write(id, index, &[(4., 1.), (0., 0.), (2., 0.25), (2., 0.75)])],
+                    &[write(
+                        id,
+                        index,
+                        &[(4., 1.), (0., 0.), (2., 0.25), (2., 0.75)],
+                    )],
                 )
                 .unwrap();
             expected[index]["points"] = json!([
@@ -173,7 +186,10 @@ fn f2215_every_built_in_rack_child_lane_takes_points_by_index() {
             session
                 .apply(session.stamp(), &[write(id, index, &[])])
                 .unwrap();
-            assert_eq!(owner(&session, track)["automation"][index]["points"], json!([]));
+            assert_eq!(
+                owner(&session, track)["automation"][index]["points"],
+                json!([])
+            );
         }
     }
 }
@@ -240,7 +256,13 @@ fn f2215_the_engine_prepares_the_written_lanes() {
         ],
         json!([lane(2, 0, 0, 0, 0, None)]),
     );
-    let lanes = [(Some(0), 3), (Some(1), 1), (Some(2), 1), (Some(3), 1), (None, 1)];
+    let lanes = [
+        (Some(0), 3),
+        (Some(1), 1),
+        (Some(2), 1),
+        (Some(3), 1),
+        (None, 1),
+    ];
     let commands: Vec<_> = lanes
         .into_iter()
         .flat_map(|(track, count)| (0..count).map(move |index| (track, index)))

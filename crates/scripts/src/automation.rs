@@ -623,9 +623,7 @@ pub(crate) fn rack_lane_commands(
 
 mod editing {
     use crate::project_view::ProjectView;
-    use ndms_session::{
-        MAX_BUILTIN_AUTOMATION_POINTS, SessionError, sorted_lane_points,
-    };
+    use ndms_session::{MAX_BUILTIN_AUTOMATION_POINTS, SessionError, sorted_lane_points};
     use serde_json::json;
 
     use super::*;

@@ -437,13 +437,6 @@ fn duplicating_or_removing_outer_chains_updates_nested_drum_addresses() {
             .collect::<Vec<_>>(),
         [-100000, -100001]
     );
-    // An edit of the pads moves the lanes inside that rack alone.
-    let pads = [Some(0), Some(2), Some(3), Some(1)];
-    remap_chains(&mut manifest, owner, -100000, &pads).unwrap();
-    assert_eq!(lanes(&manifest), [[-100000, 1, 0]]);
-    let pads = [Some(0), None, Some(1), Some(2)];
-    remap_chains(&mut manifest, owner, -100000, &pads).unwrap();
-    assert_eq!(lanes(&manifest), [[0; 3]; 0]);
     let cc = nested_cc_routes(bus).unwrap();
     assert_eq!(
         cc.iter().map(|route| route.dest_device).collect::<Vec<_>>(),
@@ -451,4 +444,11 @@ fn duplicating_or_removing_outer_chains_updates_nested_drum_addresses() {
     );
     assert!(bus["midiEffects"][0]["ccDestChain"].is_null());
     assert_eq!(bus["midiEffects"][0]["ccDestParam"], -1);
+    // An edit of the pads moves the lanes inside that rack alone.
+    let pads = [Some(0), Some(2), Some(3), Some(1)];
+    remap_chains(&mut manifest, owner, -100000, &pads).unwrap();
+    assert_eq!(lanes(&manifest), [[-100000, 1, 0]]);
+    let pads = [Some(0), None, Some(1), Some(2)];
+    remap_chains(&mut manifest, owner, -100000, &pads).unwrap();
+    assert_eq!(lanes(&manifest), [[0; 3]; 0]);
 }

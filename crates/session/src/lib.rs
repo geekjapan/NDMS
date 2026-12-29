@@ -15,8 +15,7 @@ pub use controller_overrides::{ControllerOverride, ControllerTarget};
 mod curves;
 pub use curves::builtin::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
-    automation_tempo_at, builtin_instrument_parameter_index,
-    sorted_lane_points,
+    automation_tempo_at, builtin_instrument_parameter_index, sorted_lane_points,
 };
 use curves::overrides::ManualTarget;
 pub use curves::{ParameterCheckpoint, RecordedParameters};

@@ -580,7 +580,10 @@ fn f2215_scripts_read_write_and_remove_lanes_of_devices_in_racks() {
             "last":[[1,"plugin_param",-1,-1,4],[3,"device_param",-1,0,0],[4,"volume",-1,-1,0]],
         })
     );
-    let mut expected = before["tracks"][0]["automation"].as_array().unwrap().clone();
+    let mut expected = before["tracks"][0]["automation"]
+        .as_array()
+        .unwrap()
+        .clone();
     expected.remove(0);
     expected[1]["points"] = json!([
         {"beat":0.0,"value":0.0,"curve":0.0},{"beat":2.0,"value":0.25,"curve":0.0},

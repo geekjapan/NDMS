@@ -176,8 +176,7 @@ fn f1659_a_chain_with_a_plugin_is_copied_without_its_approval() {
         .with_plugin_state(&state.encode().unwrap())
         .unwrap();
     let mut manifest = document.manifest().clone();
-    manifest["tracks"] =
-        json!([{"type":0, "devices":[{"builtinKind":5, "state":reference}]}]);
+    manifest["tracks"] = json!([{"type":0, "devices":[{"builtinKind":5, "state":reference}]}]);
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let track = session.track_id(0).unwrap();
     let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();

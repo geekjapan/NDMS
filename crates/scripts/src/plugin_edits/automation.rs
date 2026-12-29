@@ -128,7 +128,9 @@ impl Publication {
                 .ok_or("the owner has not shared this instrument's parameters")?;
             let parameter = shared_parameter(instrument.plugin, &instrument.parameters, param_id)
                 .ok_or("unknown instrument parameter id")?;
-            let (index, added) = project.automation.stage_hosted(*track_id, None, parameter)?;
+            let (index, added) = project
+                .automation
+                .stage_hosted(*track_id, None, parameter)?;
             let target = added.then_some(AutomationTarget::HostedDevice {
                 device: instrument.device,
                 plugin: instrument.plugin,
@@ -154,7 +156,9 @@ impl Publication {
         let Some(parameter) = shared_parameter(effect.plugin, &effect.parameters, param_id) else {
             return Ok(None);
         };
-        let (index, added) = project.automation.stage_hosted(track, Some(slot), parameter)?;
+        let (index, added) = project
+            .automation
+            .stage_hosted(track, Some(slot), parameter)?;
         let target = added.then_some(AutomationTarget::HostedEffect {
             effect: effect.effect,
             plugin: effect.plugin,

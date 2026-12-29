@@ -6,9 +6,9 @@ pub(crate) mod overrides;
 mod rack_lanes;
 mod rack_midi;
 mod recording;
-use rack_midi::RackMidiLane;
 pub(crate) use rack_lanes::replace_points as replace_lane_points;
 pub use rack_lanes::saved_lane_address;
+use rack_midi::RackMidiLane;
 pub use recording::{ParameterCheckpoint, RecordedParameters};
 
 use serde_json::{Value, json};

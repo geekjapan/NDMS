@@ -570,17 +570,15 @@ impl Call {
                                 "move_device_to_track" | "group_devices" | "ungroup_rack"
                             ) =>
                     {
-                        let plugins = self
-                            .transfer_catalog
-                            .as_ref()
-                            .filter(|grant| {
-                                published
-                                    .host
-                                    .plugins
-                                    .as_ref()
-                                    .is_some_and(|current| std::sync::Arc::ptr_eq(grant, current))
-                            })
-                            .map(AsRef::as_ref);
+                        let plugins =
+                            self.transfer_catalog
+                                .as_ref()
+                                .filter(|grant| {
+                                    published.host.plugins.as_ref().is_some_and(|current| {
+                                        std::sync::Arc::ptr_eq(grant, current)
+                                    })
+                                })
+                                .map(AsRef::as_ref);
                         let args = &self.arguments;
                         match tool.name {
                             "move_device_to_track" => {

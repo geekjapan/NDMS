@@ -600,7 +600,11 @@ fn f1647_approved_grouping_takes_plugins_and_custom_audio_and_ends_their_approva
         assert_eq!(chain.effects[0].plugin_id, plugin.to_string());
         assert_eq!(chain.effects[0].payload.bytes(), Some(&[0, 156, 9, 0][..]));
         assert_eq!(
-            chain.effects.iter().map(|fx| fx.bypassed).collect::<Vec<_>>(),
+            chain
+                .effects
+                .iter()
+                .map(|fx| fx.bypassed)
+                .collect::<Vec<_>>(),
             [false, true, true]
         );
         assert_ne!(rack, old);
@@ -624,7 +628,13 @@ fn f1647_approved_grouping_takes_plugins_and_custom_audio_and_ends_their_approva
             .unwrap();
         assert_eq!(result.restored, 3);
         let row = node(&session);
-        for field in ["pluginId", "pluginName", "bypassed", "state", "sidechainSource"] {
+        for field in [
+            "pluginId",
+            "pluginName",
+            "bypassed",
+            "state",
+            "sidechainSource",
+        ] {
             assert_eq!(row["devices"][0][field], devices[0][field], "{field}");
         }
         assert_eq!(row["devices"][1], devices[1]);
@@ -644,8 +654,18 @@ fn f1647_approved_grouping_takes_plugins_and_custom_audio_and_ends_their_approva
 #[test]
 fn f1647_approved_grouping_keeps_the_pinned_refusals() {
     for (row, midi, instrument, effects) in [
-        (json!({"type":1,"instrument":{"kind":20}}), (0, 0), true, (0, 0)),
-        (json!({"type":1,"midiEffects":[{"kind":7}]}), (0, 1), false, (0, 0)),
+        (
+            json!({"type":1,"instrument":{"kind":20}}),
+            (0, 0),
+            true,
+            (0, 0),
+        ),
+        (
+            json!({"type":1,"midiEffects":[{"kind":7}]}),
+            (0, 1),
+            false,
+            (0, 0),
+        ),
         (
             json!({"type":0,"devices":[{"builtinKind":4},{"builtinKind":5}]}),
             (0, 0),

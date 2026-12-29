@@ -48,10 +48,8 @@ fn host(track: Option<usize>, owner: &Value, address: Address) -> Option<Locatio
     };
     let index = address.index;
     match track {
-        None => {
-            (kind == DeviceKind::Audio && index < items(&owner["devices"]).len())
-                .then_some(Location::Master(index))
-        }
+        None => (kind == DeviceKind::Audio && index < items(&owner["devices"]).len())
+            .then_some(Location::Master(index)),
         Some(track) => {
             let exists = match kind {
                 DeviceKind::Audio => index < items(&owner["devices"]).len(),

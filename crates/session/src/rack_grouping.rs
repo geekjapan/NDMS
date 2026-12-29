@@ -147,11 +147,12 @@ impl Candidate<'_> {
         let owner = self.rack_owner(track, scope)?;
         let plan = grouping::plan_group(&self.manifest, owner, midi, instrument, effects)?;
         let node = bus(&self.manifest, owner);
-        let effects = &crate::identity::items(&node["devices"])
-            [plan.effects.first..plan.effects.end()];
-        let mut plugins = effects.iter().map(|row| (row, DeviceKind::Audio)).chain(
-            instrument.then_some((&node["instrument"], DeviceKind::Instrument)),
-        );
+        let effects =
+            &crate::identity::items(&node["devices"])[plan.effects.first..plan.effects.end()];
+        let mut plugins = effects
+            .iter()
+            .map(|row| (row, DeviceKind::Audio))
+            .chain(instrument.then_some((&node["instrument"], DeviceKind::Instrument)));
         match scope {
             Scope::Builtins
                 if effects.iter().any(unavailable_effect)
@@ -304,8 +305,7 @@ impl Candidate<'_> {
             match scope {
                 Scope::Builtins
                     if children.any(|(child, kind)| {
-                        !child.plugin_id.is_empty()
-                            || kind == DeviceKind::Audio && child.kind == 28
+                        !child.plugin_id.is_empty() || kind == DeviceKind::Audio && child.kind == 28
                     }) =>
                 {
                     return Err(SessionError::InvalidEdit(

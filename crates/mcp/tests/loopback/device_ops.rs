@@ -511,14 +511,15 @@ fn f1647_plugins_group_and_ungroup_only_with_project_edits_and_a_current_catalog
         "trackId":track,"midiFirst":0,"midiCount":1,"withInstrument":true,"fxFirst":0,"fxCount":2
     });
     let ungroup = json!({"trackId":track,"chain":"instrument"});
-    let refuse = |server: &mut McpServer, session: &mut ProjectSession, name: &str, args: &Value| {
-        let stamp = session.stamp();
-        owner(server, session, |client| {
-            let reply = client.tool(name, args.clone(), None);
-            assert_eq!(reply["result"]["isError"], true, "{reply}");
-        });
-        assert_eq!(session.stamp(), stamp);
-    };
+    let refuse =
+        |server: &mut McpServer, session: &mut ProjectSession, name: &str, args: &Value| {
+            let stamp = session.stamp();
+            owner(server, session, |client| {
+                let reply = client.tool(name, args.clone(), None);
+                assert_eq!(reply["result"]["isError"], true, "{reply}");
+            });
+            assert_eq!(session.stamp(), stamp);
+        };
     let denied = [
         (vec![(FX, false), (SYNTH, true)], false),
         (vec![(FX, false)], true),

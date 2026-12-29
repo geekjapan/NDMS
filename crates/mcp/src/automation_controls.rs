@@ -179,11 +179,13 @@ impl ApprovedHostedAutomation {
     ) -> bool {
         let slot = slot.into();
         match self.owner {
-            Owner::Effect(effect) => session
-                .hosted_effect(effect, self.plugin)
-                .is_some_and(|(owner, index, node)| {
-                    owner == track && Some(index) == slot && node["bypassed"] != true
-                }),
+            Owner::Effect(effect) => {
+                session
+                    .hosted_effect(effect, self.plugin)
+                    .is_some_and(|(owner, index, node)| {
+                        owner == track && Some(index) == slot && node["bypassed"] != true
+                    })
+            }
             Owner::Instrument(device) => session
                 .hosted_automation_device(device, self.plugin)
                 .is_some_and(|(owner, index, node)| {

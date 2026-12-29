@@ -25,7 +25,10 @@ pub(crate) fn group(
             .group_approved_devices(
                 stamp,
                 track,
-                (integer(args, "midiFirst", -1)?, integer(args, "midiCount", 0)?),
+                (
+                    integer(args, "midiFirst", -1)?,
+                    integer(args, "midiCount", 0)?,
+                ),
                 args["withInstrument"] == true,
                 (integer(args, "fxFirst", -1)?, integer(args, "fxCount", 0)?),
                 permits,
@@ -87,33 +90,32 @@ pub(super) fn set_effect_rack_chain_instrument(
     let track = owner(args)?.unwrap_or(TrackId::MASTER);
     let kind = integer(args, "instrumentKind", -1)?;
     let chain = index(args, "chain")?;
-        let Some(rack) = super::rack::Target::resolve(session, track, DeviceKind::Audio, args)?
-        else {
-            return Ok(json!(false));
-        };
-        let Ok(root) = session.rack_state(rack.root) else {
-            return Ok(json!(false));
-        };
-        let Ok(state) = rack.select(&root) else {
-            return Ok(json!(false));
-        };
-        if state.kind == RackKind::Midi
-            || state.chains.get(chain).is_none()
-            || matches!(kind, 3 | 4 | 19 | 20)
-            || !ndms_instruments::REGISTRATIONS
-                .iter()
-                .any(|instrument| instrument.kind == kind)
-        {
-            return Ok(json!(false));
-        }
-        session
-            .apply(
-                stamp,
-                &[rack.command(RackEdit::SetChainInstrument {
-                    chain,
-                    instrument_kind: kind,
-                })],
-            )
-            .map_err(session_error)?;
-        Ok(json!(true))
+    let Some(rack) = super::rack::Target::resolve(session, track, DeviceKind::Audio, args)? else {
+        return Ok(json!(false));
+    };
+    let Ok(root) = session.rack_state(rack.root) else {
+        return Ok(json!(false));
+    };
+    let Ok(state) = rack.select(&root) else {
+        return Ok(json!(false));
+    };
+    if state.kind == RackKind::Midi
+        || state.chains.get(chain).is_none()
+        || matches!(kind, 3 | 4 | 19 | 20)
+        || !ndms_instruments::REGISTRATIONS
+            .iter()
+            .any(|instrument| instrument.kind == kind)
+    {
+        return Ok(json!(false));
+    }
+    session
+        .apply(
+            stamp,
+            &[rack.command(RackEdit::SetChainInstrument {
+                chain,
+                instrument_kind: kind,
+            })],
+        )
+        .map_err(session_error)?;
+    Ok(json!(true))
 }
