@@ -216,7 +216,7 @@ pub(super) struct Context<'a> {
     pub(super) address: ChildAddress,
     pub(super) chain: Chain<'a>,
     pub(super) parent: Card<'a>,
-    pub(super) rack: Option<(&'a ndms_racks::RackReadback, usize)>,
+    pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
 }
 
 pub(super) struct Editors<'a> {
@@ -296,7 +296,7 @@ impl Page {
             address,
             chain,
             parent,
-            rack,
+            meters,
             effect_request,
         }: Context<'_>,
         params: &[Parameter],
@@ -316,6 +316,7 @@ impl Page {
             slot: 0,
             value: &self.value,
         };
+        let rack = meters.and_then(|m| address.instrument_readback(chain, m));
         let mut edits = Vec::new();
         ui.push_id("child-gui", |ui| match self.stage {
             DeviceKind::Audio => {
@@ -342,18 +343,48 @@ impl Page {
                     };
                     effect_panel::View::RackChamber(destination, ir)
                 });
-                let request =
-                    effect_panel::show(ui, card, chain.session, params, &mut edits, None, view);
+                let utility = meters
+                    .filter(|_| self.builtin == 4 && parent.value["bypassed"] != true)
+                    .and_then(|m| {
+                        let (rack, index, slot) = address.rack_audio(parent)?;
+                        m.rack_utility(chain.session, chain.track, rack, index, slot)
+                    });
+                let request = effect_panel::show(
+                    ui,
+                    card,
+                    chain.session,
+                    params,
+                    &mut edits,
+                    utility.map(|(rate, observer, _)| (rate, observer)),
+                    view,
+                );
                 if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
-                    (destination, request)
+                    (destination, &request)
                 {
                     *effect_request = Some(crate::devices_editor::EffectTarget {
                         stamp: chain.session.stamp(),
                         track: chain.track,
                         device: parent.id,
                         slot: parent.slot,
-                        request: effect_panel::Request::LoadRackIr(destination, path),
+                        request: effect_panel::Request::LoadRackIr(destination, path.clone()),
                     });
+                }
+                if let Some(effect_panel::Request::DeviceAction(action)) = request
+                    && action.id == 1
+                    && let Some((_, _, actions)) = utility
+                {
+                    if !actions.enqueue(1, 0, 0.0) {
+                        ui.label(
+                            egui::RichText::new("Meter reset queue full")
+                                .color(theme::color(theme::WARNING)),
+                        );
+                    } else if card.value["params"][0].as_f64().unwrap_or_default() != 0.0 {
+                        edits.push(Command::SetDeviceParameter {
+                            device: id,
+                            index: 0,
+                            value: 0.0,
+                        });
+                    }
                 }
             }
             DeviceKind::Midi => {
@@ -870,6 +901,27 @@ impl ChildAddress {
                 },
             ));
         }
+    }
+
+    fn rack_audio(self, parent: Card<'_>) -> Option<(ndms_engine::RackAddress, usize, usize)> {
+        use ndms_engine::RackAddress;
+        let Self::Rack {
+            outer_chain,
+            chain,
+            stage: DeviceKind::Audio,
+            slot,
+        } = self
+        else {
+            return None;
+        };
+        let rack = match parent.stage {
+            DeviceKind::Audio => RackAddress::Audio(parent.slot),
+            DeviceKind::Instrument => {
+                outer_chain.map_or(RackAddress::Instrument, RackAddress::Drum)
+            }
+            DeviceKind::Midi => return None,
+        };
+        Some((rack, chain, slot))
     }
 
     fn rack_instrument(self) -> Option<(ndms_engine::RackAddress, usize)> {

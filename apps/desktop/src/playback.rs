@@ -449,7 +449,11 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: ndms_engine::NodeId::Track(session.track_index(track)?),
+            node: if track == TrackId::MASTER {
+                ndms_engine::NodeId::Master
+            } else {
+                ndms_engine::NodeId::Track(session.track_index(track)?)
+            },
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -549,6 +553,26 @@ impl DeviceMeters {
         chain: usize,
     ) -> Option<u32> {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
+    }
+
+    pub(crate) fn rack_utility(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        address: ndms_engine::RackAddress,
+        chain: usize,
+        slot: usize,
+    ) -> Option<(
+        f64,
+        &ndms_engine::EffectObserver,
+        &ndms_effects::ActionSender,
+    )> {
+        let rack = self.rack(session, track, address)?;
+        Some((
+            self.rate,
+            rack.effect(chain, slot)?,
+            rack.effect_actions(chain, slot)?,
+        ))
     }
 
     pub(crate) fn rack(

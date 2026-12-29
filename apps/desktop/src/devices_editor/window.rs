@@ -632,9 +632,7 @@ impl DeviceEditor {
                                         address,
                                         chain,
                                         parent: card,
-                                        rack: self.device_meters.as_ref().and_then(|meters| {
-                                            address.instrument_readback(chain, meters)
-                                        }),
+                                        meters: self.device_meters.as_ref(),
                                     },
                                     edits,
                                     child::Editors {

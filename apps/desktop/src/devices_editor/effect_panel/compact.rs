@@ -7,7 +7,7 @@ use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
     Panel, auto_filter, auto_shift, beat_repeat, chamber, color, compressor, crush, delay, eq3,
-    forge, levels, modulation, orbit, prism, reverb, utility, valve, vintage,
+    forge, levels, modulation, orbit, prism, reverb, strata, utility, valve, vintage,
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
@@ -30,6 +30,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         10 => auto_shift::small,
         11 => beat_repeat::small,
         14 => levels::small_ceiling,
+        15 => strata::small,
         18 => levels::small_level,
         12 => crush::small,
         27 => color::small,

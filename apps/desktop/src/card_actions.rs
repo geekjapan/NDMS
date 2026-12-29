@@ -445,6 +445,18 @@ impl Desktop {
             }
             return self.begin_chamber_ir(ctx, target.stamp, destination, slot, path);
         }
+        if let EffectRequest::MasterUtilityGain(gain) = target.request {
+            if target.track != ndms_session::TrackId::MASTER
+                || target.stamp != session.stamp()
+                || session.master_audio_device_id(target.slot) != Some(target.device)
+            {
+                return Err("The device changed. Select it again.".into());
+            }
+            self.edit(ctx, |session| {
+                session.set_master_utility_gain(target.stamp, target.device, gain)
+            });
+            return Ok(());
+        }
         let (track, kind) = target
             .resolve(session)
             .ok_or("The device changed. Select it again.")?;

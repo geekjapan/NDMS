@@ -89,7 +89,7 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
                 json!({"device":audio,"id":0,"intArg":2147483648_i64}),
                 json!({"device":audio,"id":1024}),
                 json!({"device":audio,"action":"restart"}),
-                json!({"device":{"track":0,"chain":"audio","index":1},"id":0}),
+                json!({"device":{"track":0,"chain":"audio","index":1},"id":2}),
                 json!({"device":midi,"id":0}),
                 json!({"device":{"track":track,"chain":"midi","index":1},"action":"restart"}),
                 json!({"device":{"track":track,"chain":"audio","index":1},"id":0}),
@@ -252,6 +252,15 @@ fn ceiling_and_level_targets_use_their_own_units_and_undo_in_single_batches() {
 
 #[test]
 fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
+    check_utility_match(false);
+}
+
+#[test]
+fn master_utility_match_uses_the_post_pan_measurement_and_commits_only_gain() {
+    check_utility_match(true);
+}
+
+fn check_utility_match(master: bool) {
     let audio = ndms_project::PreparedAudio::stage(
         std::sync::Arc::new(ndms_media::Audio {
             sample_rate: 48_000,
@@ -266,14 +275,30 @@ fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
         .unwrap();
     let mut manifest = document.manifest().clone();
     manifest["tracks"] = json!([{
-        "type":0, "audioClips":[{"sample":sample,"startBeat":0,"lengthFrames":96_000}],
-        "devices":[{"builtinKind":4,"params":[3,0,100,0,120,0,0,0,0,0,0,0,1,-6.0206,1,0,-1,0]}]
+        "type":0, "audioClips":[{"sample":sample,"startBeat":0,"lengthFrames":96_000}]
     }]);
+    let location = if master {
+        "/master/devices/0/params/0"
+    } else {
+        "/tracks/0/devices/0/params/0"
+    };
+    let bus = if master {
+        &mut manifest["master"]
+    } else {
+        &mut manifest["tracks"][0]
+    };
+    bus["devices"] =
+        json!([{"builtinKind":4,"params":[3,0,100,0,120,0,0,0,0,0,0,0,1,-6.0206,1,0,-1,0]}]);
+    let expected = if master { 9.0309 } else { 6.0206 };
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let original = session.document().manifest().clone();
     let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
     let before = session.stamp();
-    let track = session.track_id(0).unwrap();
+    let track = if master {
+        ndms_session::TrackId::MASTER
+    } else {
+        session.track_id(0).unwrap()
+    };
     let mut server =
         McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
     server.set_device_actions_generation(Some(before.generation));
@@ -298,7 +323,10 @@ fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
             let state = result(&matched);
             assert_eq!(state["identity"]["kind"], 4);
             assert!(
-                state["summary"].as_str().unwrap().contains("gain +6.0 dB"),
+                state["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("gain +{expected:.1} dB")),
                 "{state}"
             );
             assert_eq!(recent(&matched)["revision"], before.revision + 1);
@@ -307,12 +335,14 @@ fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
             let reset = run(1, recent(&matched));
             result(&reset);
             assert_eq!(recent(&reset), recent(&matched));
-            let raw = result(&client.tool(
-                "get_device_state",
-                json!({"device":device,"raw":true}),
-                None,
-            ));
-            assert!((raw["parameters"][0]["value"].as_f64().unwrap() - 6.0206).abs() < 0.001);
+            if !master {
+                let raw = result(&client.tool(
+                    "get_device_state",
+                    json!({"device":device,"raw":true}),
+                    None,
+                ));
+                assert!((raw["parameters"][0]["value"].as_f64().unwrap() - expected).abs() < 0.001);
+            }
         });
         let deadline = Instant::now() + TIMEOUT;
         while !runner.is_finished() && Instant::now() < deadline {
@@ -326,7 +356,7 @@ fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
                         unreachable!()
                     };
                     let DeviceActionTarget::Audio {
-                        track: Some(0),
+                        track,
                         slot: 0,
                         kind: 4,
                         action,
@@ -334,9 +364,10 @@ fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
                     else {
                         unreachable!()
                     };
+                    assert_eq!(track, (!master).then_some(0));
                     let command = BuiltinDeviceAction::Audio {
                         effect: EffectId {
-                            node: NodeId::Track(0),
+                            node: track.map_or(NodeId::Master, NodeId::Track),
                             slot: Some(0),
                         },
                         kind: 4,
@@ -363,10 +394,14 @@ fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
                         renderer
                             .process_track_tap(&mut output, 0, &mut tap)
                             .unwrap();
-                        assert!((tap[24_000][0] - 0.5).abs() < 0.001);
+                        let (insert, main) = if master {
+                            (0.25, 0.5)
+                        } else {
+                            (0.5, 0.5 * std::f32::consts::FRAC_1_SQRT_2)
+                        };
+                        assert!((tap[24_000][0] - insert).abs() < 0.001);
                         assert!(
-                            (output[24_000][0] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs()
-                                < 0.001,
+                            (output[24_000][0] - main).abs() < 0.001,
                             "{:?}",
                             output[24_000]
                         );
@@ -379,6 +414,11 @@ fn utility_match_uses_the_running_measurement_and_commits_only_gain() {
     });
     assert_eq!(requests, 3);
     let changed = session.document().manifest().clone();
+    let gain = changed.pointer(location).unwrap();
+    assert!((gain.as_f64().unwrap() - expected).abs() < 0.001);
+    let mut expected_manifest = original.clone();
+    *expected_manifest.pointer_mut(location).unwrap() = gain.clone();
+    assert_eq!(changed, expected_manifest);
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &original);
     session.redo(session.stamp()).unwrap();
