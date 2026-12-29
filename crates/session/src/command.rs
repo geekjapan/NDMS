@@ -821,6 +821,15 @@ pub enum Command {
         clip: ClipId,
         at_beat: f64,
     },
+    MakeAudioLoopOccurrenceUnique {
+        clip: ClipId,
+        at_beat: f64,
+    },
+    /// Names an arrangement clip. A Session slot is named by its slot settings.
+    SetClipName {
+        clip: ClipId,
+        name: String,
+    },
     #[serde(skip)]
     PasteClip {
         track: TrackId,
