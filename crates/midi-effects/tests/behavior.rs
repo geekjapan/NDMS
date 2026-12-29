@@ -652,3 +652,40 @@ fn synced_arp_and_length_cross_a_tempo_jump_and_ramp_at_the_mapped_samples() {
         );
     }
 }
+
+#[test]
+fn a_live_gate_waiting_for_release_cannot_hang_after_mode_or_trigger_changes() {
+    for (parameter, value) in [(2, 1.), (5, 1.), (9, 1.)] {
+        let mut chain = prepare(json!([{"kind":3,"params":[1,1,2,20,150]}]));
+        let on = note(0, true, 60, 100, 1);
+        assert_eq!(run(&mut chain, 0, 128, &[on]), [on]);
+        assert!(chain.set_parameter(0, parameter, value));
+        let events = run(&mut chain, 128, 110_000, &[note(4, false, 60, 0, 1)]);
+        assert_eq!(
+            events.first(),
+            Some(&note(4, false, 60, 0, 1)),
+            "parameter {parameter}"
+        );
+        let expected = if parameter == 5 { 3 } else { 1 };
+        assert_eq!(events.len(), expected);
+        assert!(matches!(
+            events.last().unwrap().kind,
+            MidiEventKind::NoteOff { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_zero_gate_arp_never_sorts_its_release_before_its_onset() {
+    let mut chain = prepare(json!([{"kind":0,"params":[5,1,8,0]}]));
+    let events = run(
+        &mut chain,
+        0,
+        128,
+        &[note(0, true, 60, 100, 1), note(50, false, 60, 0, 1)],
+    );
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].kind, MidiEventKind::NoteOn { .. }));
+    assert!(matches!(events[1].kind, MidiEventKind::NoteOff { .. }));
+    assert!(events[1].frame_offset > events[0].frame_offset);
+}

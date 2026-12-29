@@ -524,3 +524,21 @@ fn tempo_automation_keeps_delays_and_arp_lanes_aligned_across_loop_wraps() {
     match_pcm(&render(23, false), &reference);
     match_pcm(&render(379, true), &reference);
 }
+
+#[test]
+fn a_gate_after_automated_length_uses_the_generated_note_pair() {
+    let doc = ProjectDocument::new();
+    let effects = json!([{"kind":3,"params":[1,1,1,20]}, {"kind":3,"params":[1,1,2,20,150]}]);
+    let reference = fixture(&doc, effects.clone(), json!([]), 64);
+    let automated = fixture(&doc, effects, json!([constant_lane(3, 20.)]), 64);
+    let expected = render(&reference, 128);
+    let mut manual = fixture(&doc, json!([]), json!([]), 64).manifest().clone();
+    for note in manual["tracks"][0]["midiClips"][0]["notes"]
+        .as_array_mut()
+        .unwrap()
+    {
+        note["length"] = json!(0.06);
+    }
+    match_pcm(&expected, &render(&doc.with_manifest(manual).unwrap(), 128));
+    match_pcm(&render(&automated, 31), &expected);
+}
