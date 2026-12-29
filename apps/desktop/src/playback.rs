@@ -26,6 +26,8 @@ mod hosted_live;
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
+#[cfg(test)]
+use asio::startup_tests::host;
 #[cfg(any(
     target_os = "macos",
     all(
@@ -34,8 +36,6 @@ pub(crate) mod hosted_loading;
     )
 ))]
 pub(crate) use hosted_live::PlayingDevice;
-#[cfg(test)]
-use asio::startup_tests::host;
 mod listener;
 pub(crate) use listener::ListenerGraph;
 mod mapped_session;
