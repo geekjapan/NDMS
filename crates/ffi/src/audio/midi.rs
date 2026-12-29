@@ -125,6 +125,7 @@ struct Input {
 
 #[derive(Clone, Default)]
 struct Claims {
+    native_uid: Option<CString>,
     whole: bool,
     keys: HashSet<(u8, u8, u8)>,
 }
@@ -228,6 +229,11 @@ impl MidiState {
                     entry.data1 as u8
                 },
             ));
+        }
+        for row in &self.live_rows {
+            if row.source >= 0 {
+                claims[row.source as usize].native_uid = Some(row.uid.clone());
+            }
         }
         self.claims = claims;
         Ok(())
@@ -365,6 +371,7 @@ impl MidiState {
         let Ok(name) = CString::new(name) else {
             return -1;
         };
+        self.claims[source as usize] = Claims::default();
         self.ports.push(TestPort {
             source,
             name,
@@ -533,6 +540,14 @@ impl MidiState {
                 name: port.name.clone(),
                 output_uid,
             });
+        }
+        for row in &rows {
+            if row.source >= 0 {
+                let claim = &mut self.claims[row.source as usize];
+                if claim.native_uid.as_ref() != Some(&row.uid) {
+                    *claim = Claims::default();
+                }
+            }
         }
         self.live_rows = rows;
         self.live = live;
