@@ -441,7 +441,10 @@ pub(crate) fn apply(
             )?
         }
         RackEdit::SetMacro { index, value, name } => {
-            let changed = set_macro(rack, *index, *value, name.as_deref())?;
+            let mut changed = set_macro(rack, *index, *value, name.as_deref())?;
+            if value.is_some() {
+                changed |= mapping::follow_custom(&batch.document, &batch.manifest, rack, *index)?;
+            }
             if changed && value.is_some() {
                 ndms_racks::links::CvTarget::rack_macro(host).set_base(
                     &mut batch.manifest,
@@ -702,7 +705,15 @@ pub(crate) fn apply(
         RackEdit::SetMacroCurve { .. }
         | RackEdit::AddMapping { .. }
         | RackEdit::RemoveMapping { .. }
-        | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
+        | RackEdit::SetMapping { .. } => {
+            let (document, manifest) = (&batch.document, &batch.manifest);
+            let slots = |child: &_| crate::custom_rack_slots(document, manifest, child);
+            let (changed, moved) = mapping::apply(rack, edit, slots)?;
+            if let Some(index) = moved {
+                mapping::follow_custom(document, manifest, rack, index)?;
+            }
+            changed
+        }
     };
     if let device::Location::Track(pos) = position {
         grain::remap(batch, pos, host, edit, chain_remap.as_deref())?;

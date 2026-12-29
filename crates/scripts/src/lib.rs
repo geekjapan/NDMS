@@ -790,7 +790,8 @@ impl ScriptHost {
             {
                 racks.insert(public_id, rack);
                 rack_chains.insert(public_id, chains);
-                if let Some(layout) = rack_reads::capture(&state, &mut rack_budget.layout) {
+                if let Some(mut layout) = rack_reads::capture(&state, &mut rack_budget.layout) {
+                    layout.hide_local_names(session.document().manifest());
                     rack_layouts.insert(public_id, layout);
                     if rack == rack::RackKind::Instrument
                         && let Some(restoration) = rack_budget.capture(&state)

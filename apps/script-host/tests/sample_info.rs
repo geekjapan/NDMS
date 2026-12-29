@@ -1452,3 +1452,42 @@ fn master_chamber_load_replaces_the_ir_and_undo_restores_each_revision() {
     assert_eq!(session.document().staged_plugin_states().count(), 0);
     assert!(!session.can_undo());
 }
+
+#[test]
+fn f1621_scripts_read_a_numbered_label_for_a_pad_named_after_a_local_file() {
+    use ndms_session::{PadName, PadSample};
+
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([{"type":1,"instrument":{"kind":4}}])));
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let target = PreparedSampleTarget::RackInsert {
+        rack,
+        drum_pad: Some(38),
+    };
+    let edit = session
+        .prepare_sample_assignment(session.stamp(), target, 60, "Sample 3")
+        .unwrap()
+        .prepare_pads(vec![PadSample {
+            note: 38,
+            name: PadName::LocalFile("private-take".into()),
+            audio: audio(1, 48_000, 64),
+        }])
+        .unwrap();
+    session.commit_preview(edit).unwrap();
+    let names = run(
+        &host,
+        &mut session,
+        &format!(
+            "tool({{can:'read', run() {{ return [
+                nota.get_rack({{trackId:{0}}}).chains[0].name,
+                nota.list_sidechain_sources().sources[0].parts[0].name]; }}}});",
+            json!(track)
+        ),
+    );
+    assert_eq!(names, json!(["Sample 3", "Sample 3"]));
+    assert_eq!(
+        session.rack_state(rack).unwrap().chains[0].name,
+        "private-take"
+    );
+}

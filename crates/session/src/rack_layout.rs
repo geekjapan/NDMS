@@ -104,6 +104,37 @@ impl From<&RackState> for RackLayout {
     }
 }
 
+impl RackLayout {
+    /// Replace the names that a file on this device gave to a chain. MCP and scripts read
+    /// the numbered label instead.
+    pub fn hide_local_names(&mut self, manifest: &serde_json::Value) {
+        for chain in &mut self.chains {
+            if let Some(label) = shared_label(manifest, &chain.name, chain.trigger) {
+                chain.name = label;
+            }
+            if let Some(nested) = &mut chain.nested_drum {
+                nested.hide_local_names(manifest);
+            }
+        }
+    }
+}
+
+/// The label that stands in for a chain name taken from a file on this device.
+pub fn shared_label(manifest: &serde_json::Value, name: &str, trigger: i32) -> Option<String> {
+    ndms_project::is_local_name(manifest, name).then(|| sample_label(trigger))
+}
+
+/// Pads count from the first one, so that two pads read apart.
+pub fn sample_label(trigger: i32) -> String {
+    let first = i32::from(DRUM_BASE);
+    let ordinal = if (first..first + 64).contains(&trigger) {
+        trigger - first + 1
+    } else {
+        1
+    };
+    format!("Sample {ordinal}")
+}
+
 impl From<&Chain> for ChainLayout {
     fn from(chain: &Chain) -> Self {
         Self {

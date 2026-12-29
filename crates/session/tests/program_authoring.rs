@@ -1162,3 +1162,138 @@ fn f2356_ungroup_keeps_the_bypass_selected_inside_a_custom_rack() {
     session.undo(session.stamp()).unwrap();
     assert!(!session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
 }
+
+#[test]
+fn f1659_a_macro_drives_the_knobs_that_a_custom_effect_declares() {
+    use ndms_session::{RackEdit, RackMappingTarget};
+    // The knobs of a Custom effect are its slots, 0..1 (CustomAudioEffect.h:41-44).
+    let (mut session, rack) = rack_project();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let source = *rack_state(&session, rack, 1).source_fingerprint();
+    let replace = edit(RackEdit::SetCustomSource {
+        chain: 0,
+        slot: 1,
+        expected: Some(source),
+        source: AUDIO.into(),
+    });
+    apply(&mut session, &[replace]);
+    let authored = rack_state(&session, rack, 1);
+    let sibling = rack_state(&session, rack, 0);
+    let value = |session: &ProjectSession, id: u32| {
+        let state = rack_state(session, rack, 1);
+        let found = state.values().iter().find(|(key, _)| *key == id);
+        found.map(|(_, value)| *value)
+    };
+    // Mappings name slots, and the saved state names ids.
+    let [first, second] = [0, 1].map(|parameter| {
+        let normalized = 0.125;
+        let probe = edit(RackEdit::SetCustomParameter {
+            chain: 0,
+            slot: 1,
+            parameter,
+            normalized,
+        });
+        apply(&mut session, &[probe]);
+        let state = rack_state(&session, rack, 1);
+        session.undo(session.stamp()).unwrap();
+        state.values().iter().find(|v| v.1 == normalized).unwrap().0
+    });
+    assert_ne!(first, second);
+    let map = |parameter, min, max| {
+        edit(RackEdit::AddMapping {
+            macro_index: 0,
+            target: RackMappingTarget::Audio {
+                chain: 0,
+                slot: 1,
+                parameter,
+            },
+            min,
+            max,
+        })
+    };
+    let before = session.rack_state(rack).unwrap();
+    let layout = session.custom_rack_layout(rack);
+    for parameter in [2, 63, 64, usize::MAX] {
+        let stamp = session.stamp();
+        assert!(session.apply(stamp, &[map(parameter, 0., 1.)]).is_err());
+        assert_eq!(session.stamp(), stamp);
+    }
+
+    let turn = |value| {
+        edit(RackEdit::SetMacro {
+            index: 0,
+            value: Some(value),
+            name: None,
+        })
+    };
+    apply(&mut session, &[turn(0.25), map(0, 0., 1.), map(1, 1., 0.)]);
+    let mapped = session.rack_state(rack).unwrap();
+    assert_eq!(mapped.mappings.len(), 2);
+    let knobs = |session: &ProjectSession| [first, second].map(|id| value(session, id).unwrap());
+    assert_eq!(knobs(&session), [0.25, 0.75]);
+    apply(&mut session, &[turn(0.75)]);
+    assert_eq!(knobs(&session), [0.75, 0.25]);
+    // Nothing else moves, and an approval of this source stays valid.
+    assert_eq!(rack_state(&session, rack, 0), sibling);
+    assert_eq!(
+        rack_state(&session, rack, 1).source_fingerprint(),
+        authored.source_fingerprint()
+    );
+    assert_eq!(session.custom_rack_layout(rack), layout);
+
+    // An unmapped knob stays where the macro left it.
+    apply(
+        &mut session,
+        &[edit(RackEdit::RemoveMapping { index: 0 }), turn(0.)],
+    );
+    assert_eq!(knobs(&session), [0.75, 1.]);
+    for _ in 0..3 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
+
+#[test]
+fn f1659_a_macro_keeps_working_beside_a_custom_effect_without_a_source() {
+    use ndms_session::{RackEdit, RackMappingTarget};
+    let (mut session, rack) = rack_project();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let target = RackMappingTarget::Audio {
+        chain: 0,
+        slot: 0,
+        parameter: 0,
+    };
+    let map = |target| {
+        edit(RackEdit::AddMapping {
+            macro_index: 0,
+            target,
+            min: 0.,
+            max: 1.,
+        })
+    };
+    apply(
+        &mut session,
+        &[map(target), map(RackMappingTarget::Selector)],
+    );
+    let mut state = session.rack_state(rack).unwrap();
+    // As in a project whose program no longer decodes.
+    state.chains[0].effects[0].payload = ndms_racks::Payload::Bytes(vec![1, 2, 3]);
+    let (document, reference) = session
+        .document()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][0]["devices"][0]["state"] = json!(reference);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let edit = RackEdit::SetMacro {
+        index: 0,
+        value: Some(0.5),
+        name: None,
+    };
+    apply(&mut session, &[Command::EditRack { rack, edit }]);
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!((after.macro_values[0], after.selector), (0.5, 0.5));
+    assert_eq!(after.chains[0].effects[0], state.chains[0].effects[0]);
+}

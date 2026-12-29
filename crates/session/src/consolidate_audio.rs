@@ -349,7 +349,23 @@ impl ProjectSession {
                 .zip(self.track_index(*track)),
             _ => None,
         };
-        let mut assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
+        // The sample is called after its clip, or its track (ArrangementView.LaneControl.cs:937-951).
+        let track = &document.manifest()["tracks"][position.track];
+        let row = if position.session {
+            &track["sessionSlots"][position.index]["audio"]
+        } else {
+            &track["audioClips"][position.index]
+        };
+        let name = [&row["name"], &track["name"]]
+            .into_iter()
+            .filter_map(|name| name.as_str())
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .unwrap_or("Clip");
+        let label = target.sample_label();
+        let mut assignment = self
+            .prepare_sample_assignment(stamp, target, 60, &label)?
+            .with_pad_name(crate::PadName::Known(name.to_owned()));
         Ok(move || {
             let track = &document.manifest()["tracks"][position.track];
             let mut row = if position.session {

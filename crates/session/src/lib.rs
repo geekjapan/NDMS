@@ -62,7 +62,7 @@ pub use mosaic_authoring::{
 };
 mod note_journal;
 mod prepared_sample;
-pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
+pub use prepared_sample::{PadName, PadSample, PreparedSampleInfo, PreparedSampleTarget};
 mod program_authoring;
 mod properties;
 mod rack_edit;
@@ -118,7 +118,7 @@ pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
 pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
-pub use program_authoring::{ScriptAsset, ScriptAssetKind};
+pub use program_authoring::{ScriptAsset, ScriptAssetKind, custom_rack_slots};
 pub use properties::Section;
 pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
 pub use rack_edit::parse_rack_midi_note;
@@ -436,9 +436,29 @@ pub struct PreparedSampleAssignment {
     target: PreparedSampleTarget,
     root: u8,
     published_name: String,
+    pad_name: Option<PadName>,
 }
 
 impl PreparedSampleAssignment {
+    /// Name the Drum Rack pad after its sample. Other targets keep the published label.
+    pub fn with_pad_name(mut self, name: PadName) -> Self {
+        self.pad_name = Some(name);
+        self
+    }
+
+    /// Load a drop of several samples onto pads of the target's rack, as one edit.
+    pub fn prepare_pads(self, samples: Vec<PadSample>) -> Result<EditPreview, SessionError> {
+        let mut preview = self.snapshot.build_preview(
+            self.expected,
+            |candidate| prepared_sample::assign_pads(candidate, &self.target, &samples).map(drop),
+            false,
+        )?;
+        preview
+            .prepared_samples
+            .extend(samples.into_iter().map(|sample| sample.audio));
+        Ok(preview)
+    }
+
     /// Validate the staged WAV and build the complete, stamp-bound candidate.
     pub fn prepare(self, asset: PreparedAudio) -> Result<(EditPreview, TrackId), SessionError> {
         self.prepare_with_sampler_program(asset, None)
@@ -462,12 +482,13 @@ impl PreparedSampleAssignment {
                     }
                     _ => None,
                 };
-                track = Some(prepared_sample::assign(
+                track = Some(prepared_sample::assign_named(
                     candidate,
                     self.target,
                     asset.clone(),
                     self.root,
                     &self.published_name,
+                    self.pad_name.as_ref(),
                 )?);
                 if let Some(select) = select {
                     device::apply(candidate, &select)?;
@@ -798,6 +819,7 @@ impl ProjectSession {
             target,
             root,
             published_name: published_name.to_owned(),
+            pad_name: None,
         })
     }
 

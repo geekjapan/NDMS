@@ -792,7 +792,8 @@ fn rack_queries(
     let target = rack_target(session, args)?;
     let root = session.rack_state(target.root).map_err(session_error)?;
     let rack = target.select(&root)?;
-    let layout = RackLayout::from(rack);
+    let mut layout = RackLayout::from(rack);
+    layout.hide_local_names(session.document().manifest());
     let view = match name {
         "get_effect_rack" => RackLayoutView::Effect,
         "get_midi_rack" => RackLayoutView::Midi,
@@ -1675,11 +1676,18 @@ const RHYTHM_PART_NAMES: [&str; 8] = [
     "8 Perc",
 ];
 
-fn rack_chain_name(chain: &ndms_racks::Chain) -> &str {
+fn rack_chain_name(session: &ProjectSession, chain: &ndms_racks::Chain) -> String {
     if chain.name.is_empty() {
-        name_for(DeviceKind::Instrument, chain.instrument.kind).unwrap_or_default()
+        name_for(DeviceKind::Instrument, chain.instrument.kind)
+            .unwrap_or_default()
+            .to_owned()
     } else {
-        &chain.name
+        ndms_session::rack_layout::shared_label(
+            session.document().manifest(),
+            &chain.name,
+            chain.trigger,
+        )
+        .unwrap_or_else(|| chain.name.clone())
     }
 }
 
@@ -1697,7 +1705,7 @@ fn source_part_name(
         .ok()?;
     rack.chains
         .get(part)
-        .map(|chain| rack_chain_name(chain).to_owned())
+        .map(|chain| rack_chain_name(session, chain))
 }
 
 fn list_sidechain_sources(session: &ProjectSession) -> Result<Value, String> {
@@ -1732,9 +1740,9 @@ fn list_sidechain_sources(session: &ProjectSession) -> Result<Value, String> {
                     let rack = session.rack_state(device).map_err(session_error)?;
                     rack.chains
                         .iter()
-                        .map(rack_chain_name)
+                        .map(|chain| rack_chain_name(session, chain))
                         .enumerate()
-                        .map(part)
+                        .map(|(index, name)| part((index, &name)))
                         .collect()
                 }
                 _ => vec![],

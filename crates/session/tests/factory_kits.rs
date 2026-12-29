@@ -4,7 +4,8 @@ use std::{collections::BTreeSet, path::Path};
 
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    Command, DeviceKind, FactoryKitDestination, FactoryKitRecipe, ProjectSession, SessionError,
+    Command, DeviceKind, FactoryKitDestination, FactoryKitRecipe, ProjectSession, RackEdit,
+    RackMappingTarget, SessionError,
 };
 use serde_json::Value;
 
@@ -234,4 +235,100 @@ fn rhythm_kit_reloads_prune_superseded_state_and_voice_wavs() {
 #[test]
 fn drum_rack_kit_reloads_prune_superseded_state() {
     kit_reloads_keep_only_active_assets(false);
+}
+
+#[test]
+fn f1600_a_kit_on_a_rack_chain_replaces_only_its_instrument() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"instrument":{"kind":3}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RackEdit::AddChain {
+                    instrument_kind: Some(6),
+                }),
+                edit(RackEdit::SetChainName {
+                    chain: 0,
+                    name: "Layer".into(),
+                }),
+                edit(RackEdit::SetChainMix {
+                    chain: 0,
+                    volume: Some(0.5),
+                    pan: Some(-0.25),
+                    mute: None,
+                    solo: None,
+                    transpose: None,
+                }),
+                edit(RackEdit::AddChild {
+                    chain: 0,
+                    kind: DeviceKind::Midi,
+                    builtin_kind: 0,
+                }),
+                edit(RackEdit::AddMapping {
+                    macro_index: 2,
+                    target: RackMappingTarget::Instrument {
+                        chain: 0,
+                        parameter: 0,
+                    },
+                    min: 0.,
+                    max: 1.,
+                }),
+            ],
+        )
+        .unwrap();
+    let before = session.rack_state(rack).unwrap();
+    assert_eq!(before.mappings.len(), 1);
+    session
+        .prepare_rack_chain_factory_kit(session.stamp(), track, rack, Some(0))
+        .unwrap()
+        .prepare("kompakt", || false)
+        .unwrap()
+        .commit(&mut session)
+        .unwrap();
+    let after = session.rack_state(rack).unwrap();
+    let [chain] = &after.chains[..] else {
+        panic!("one chain")
+    };
+    let pads = chain.instrument.payload.rack().unwrap();
+    assert_eq!(pads.chains.len(), 16);
+    assert!(pads.chains.iter().all(|pad| pad.sampler.is_some()));
+    assert!(after.mappings.is_empty(), "the old instrument's macro goes");
+    let mut restored = chain.clone();
+    restored.instrument = before.chains[0].instrument.clone();
+    assert_eq!(restored, before.chains[0]);
+
+    session
+        .prepare_rack_chain_factory_kit(session.stamp(), track, rack, None)
+        .unwrap()
+        .prepare("kompakt", || false)
+        .unwrap()
+        .commit(&mut session)
+        .unwrap();
+    let appended = session.rack_state(rack).unwrap();
+    assert_eq!(appended.chains[0], after.chains[0]);
+    assert_eq!(appended.chains[1].instrument, after.chains[0].instrument);
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("Nested kit.nota");
+    ndms_storage::save_as(session.document(), &file).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&file).unwrap());
+    ndms_engine::Renderer::prepare(reopened.document(), 48_000).unwrap();
+    let saved = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(saved).unwrap(), appended);
+
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
 }

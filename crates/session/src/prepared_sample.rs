@@ -157,6 +157,94 @@ pub enum PreparedSampleTarget {
     },
 }
 
+/// What a Drum Rack pad is called after a sample lands on it (RackCardView.Drum.cs:794-797).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PadName {
+    /// Already part of the song or the factory library.
+    Known(String),
+    /// The stem of a file on this device. The song keeps it, and MCP and scripts read
+    /// the numbered label instead.
+    LocalFile(String),
+}
+
+impl PadName {
+    fn store(&self, manifest: &mut Value) -> Option<String> {
+        let (name, local) = match self {
+            Self::Known(name) => (name, false),
+            Self::LocalFile(name) => (name, true),
+        };
+        let valid = !name.is_empty() && name.len() <= 1024 && !name.contains('\0');
+        (valid && (!local || ndms_project::mark_local_name(manifest, name))).then(|| name.clone())
+    }
+}
+
+impl PreparedSampleTarget {
+    /// The label of the pad a drop on a Drum Rack goes to.
+    pub fn sample_label(&self) -> String {
+        let trigger = match *self {
+            Self::RackInsert {
+                drum_pad: Some(note),
+                ..
+            }
+            | Self::NestedDrumPad { note, .. } => i32::from(note),
+            _ => -1,
+        };
+        crate::rack_layout::sample_label(trigger)
+    }
+
+    /// The same drop on another pad of the same rack.
+    fn on_pad(&self, note: u8) -> Option<Self> {
+        match *self {
+            Self::RackInsert {
+                rack,
+                drum_pad: Some(_),
+            } => Some(Self::RackInsert {
+                rack,
+                drum_pad: Some(note),
+            }),
+            Self::NestedDrumPad {
+                rack, outer_chain, ..
+            } => Some(Self::NestedDrumPad {
+                rack,
+                outer_chain,
+                note,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// One sample of a drop that fills several pads.
+#[derive(Clone, Debug)]
+pub struct PadSample {
+    pub note: u8,
+    pub name: PadName,
+    pub audio: PreparedAudio,
+}
+
+pub(crate) fn assign_pads(
+    candidate: &mut Candidate<'_>,
+    target: &PreparedSampleTarget,
+    samples: &[PadSample],
+) -> Result<TrackId, SessionError> {
+    let mut track = None;
+    for sample in samples {
+        let target = target.on_pad(sample.note).ok_or(SessionError::InvalidEdit(
+            "several samples need a drum rack pad",
+        ))?;
+        let label = target.sample_label();
+        track = Some(assign_named(
+            candidate,
+            target,
+            sample.audio.clone(),
+            sample.note,
+            &label,
+            Some(&sample.name),
+        )?);
+    }
+    track.ok_or(SessionError::InvalidEdit("no samples to load"))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedSampleInfo {
@@ -333,6 +421,17 @@ pub(crate) fn assign(
     root: u8,
     name: &str,
 ) -> Result<TrackId, SessionError> {
+    assign_named(candidate, target, asset, root, name, None)
+}
+
+pub(crate) fn assign_named(
+    candidate: &mut Candidate<'_>,
+    target: PreparedSampleTarget,
+    asset: PreparedAudio,
+    root: u8,
+    name: &str,
+    pad_name: Option<&PadName>,
+) -> Result<TrackId, SessionError> {
     validate_name(name)?;
     if root > 127 || asset.audio().frames.len() > MAX_FRAMES {
         return Err(SessionError::InvalidEdit(
@@ -506,6 +605,10 @@ pub(crate) fn assign(
                         (RackKind::Instrument, None) => (-1, root),
                         _ => return Err(SessionError::InvalidEdit("invalid rack sample target")),
                     };
+                    let name = pad_name
+                        .filter(|_| destination.kind == RackKind::Drum)
+                        .and_then(|name| name.store(&mut candidate.manifest))
+                        .unwrap_or_else(|| name.to_owned());
                     let chain = if let Some(index) = destination
                         .chains
                         .iter()
@@ -518,7 +621,7 @@ pub(crate) fn assign(
                             outer,
                             index,
                         )?;
-                        destination.chains[index].name = name.to_owned();
+                        destination.chains[index].name = name;
                         index
                     } else {
                         let index = destination.chains.len();
@@ -526,7 +629,7 @@ pub(crate) fn assign(
                             return Err(SessionError::InvalidEdit("drum rack is full"));
                         }
                         destination.chains.push(Chain {
-                            name: name.to_owned(),
+                            name,
                             trigger,
                             instrument: Child {
                                 kind: 1,

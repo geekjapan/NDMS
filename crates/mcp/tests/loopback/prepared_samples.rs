@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ndms_project::PreparedAudio;
-use ndms_session::{PreparedSampleTarget, SampleInstrumentKind, TrackId};
+use ndms_session::{DeviceKind, PreparedSampleTarget, SampleInstrumentKind, TrackId};
 
 use super::*;
 
@@ -341,4 +341,78 @@ fn rack_sample_load_waits_for_approval_and_undoes_the_exact_chain() {
     assert_eq!(session.rack_state(device).unwrap(), original);
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.rack_state(device).unwrap(), stored);
+}
+
+#[test]
+fn f1621_a_pad_named_after_a_local_file_reads_as_a_numbered_sample() {
+    use ndms_session::{Command, PadName, PadSample, PreparedSampleTarget, RackEdit};
+
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Beat","instrument":{"kind":4}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let audio = PreparedAudio::stage(
+        Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 64],
+        }),
+        1,
+    )
+    .unwrap();
+    let sample = |note, name| PadSample {
+        note,
+        name,
+        audio: audio.clone(),
+    };
+    let target = PreparedSampleTarget::RackInsert {
+        rack,
+        drum_pad: Some(36),
+    };
+    let edit = session
+        .prepare_sample_assignment(session.stamp(), target, 60, "Sample 1")
+        .unwrap()
+        .prepare_pads(vec![
+            sample(36, PadName::Known("01 Kick".into())),
+            sample(37, PadName::LocalFile("private-take".into())),
+        ])
+        .unwrap();
+    session.commit_preview(edit).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+    let names = owner(&mut server, &mut session, move |client| {
+        let rack = client.tool("get_rack", json!({"trackId":track}), None);
+        let sources = client.tool("list_sidechain_sources", json!({}), None);
+        for reply in [&rack, &sources] {
+            assert!(!reply.to_string().contains("private-take"), "{reply}");
+        }
+        (result(&rack), result(&sources))
+    });
+    assert_eq!(names.0["chains"][0]["name"], "01 Kick");
+    assert_eq!(names.0["chains"][1]["name"], "Sample 2");
+    assert!(names.1.to_string().contains("Sample 2"));
+
+    // A name the user types afterwards reads as typed.
+    session
+        .apply(
+            session.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::SetChainName {
+                    chain: 1,
+                    name: "Snare".into(),
+                },
+            }],
+        )
+        .unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+    let rack = owner(&mut server, &mut session, move |client| {
+        result(&client.tool("get_rack", json!({"trackId":track}), None))
+    });
+    assert_eq!(rack["chains"][1]["name"], "Snare");
 }
