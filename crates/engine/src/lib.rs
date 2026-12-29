@@ -798,7 +798,7 @@ impl Renderer {
         ),
         emit: impl SessionObserver,
     ) {
-        self.process_segments(output, cue, observers, emit, false, (None, false));
+        self.process_segments(output, cue, observers, emit, None, (None, false));
     }
 
     fn process_segments(
@@ -810,15 +810,16 @@ impl Renderer {
             impl FnMut(NodeId, u64, &[Frame]),
         ),
         mut emit: impl SessionObserver,
-        preview: bool,
+        preview_position: Option<u64>,
         (mut monitor, offline): (Option<&mut MonitorSource<'_>>, bool),
     ) {
+        let preview = preview_position.is_some();
         if !preview {
             self.preview_frame = None;
             self.mixer.hold_automation_at(None);
         }
         self.custom_fault = false;
-        self.effects.set_render_mode(preview, offline);
+        self.effects.set_render_mode(preview_position, offline);
         if !output.is_empty()
             && let Some(track) = self.bypass_fade_track.take()
             && let TrackSource::Instrument(source) = &mut self.tracks[track]
@@ -2304,7 +2305,7 @@ impl Renderer {
             Some(cue),
             (|_, _, _| {}, emit_meter),
             emit_session,
-            true,
+            Some(position),
             (Some(&mut monitor), true),
         );
         self.position = position;
@@ -2329,7 +2330,7 @@ impl Renderer {
                 cue,
                 (tap, emit_meter),
                 emit_session,
-                false,
+                None,
                 (monitor, true),
             );
             return self.check_fault();
@@ -2357,7 +2358,7 @@ impl Renderer {
                 block_cue,
                 (&mut tap, &mut emit_meter),
                 &mut emit_session,
-                false,
+                None,
                 (monitor.as_deref_mut(), true),
             );
             self.check_fault()?;

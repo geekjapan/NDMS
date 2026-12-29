@@ -892,17 +892,17 @@ impl Renderer {
     }
 
     fn needs_stopped_idle_render(&self) -> bool {
-        self.tracks.iter().enumerate().any(|(track, source)| {
-            let TrackSource::Instrument(source) = source else {
-                return false;
-            };
-            self.effects.needs_stopped_idle_render(track)
-                || match &source.instrument {
+        self.effects.needs_stopped_idle_render(&self.tracks)
+            || self.tracks.iter().any(|source| {
+                let TrackSource::Instrument(source) = source else {
+                    return false;
+                };
+                match &source.instrument {
                     TrackInstrument::Leaf(instrument) => instrument.needs_stopped_idle_render(),
                     TrackInstrument::Rack(rack, _) => rack.needs_stopped_idle_render(),
                     _ => false,
                 }
-        })
+            })
     }
 
     pub fn has_live_preview(&self) -> bool {
@@ -948,7 +948,7 @@ impl Renderer {
             cue.as_deref_mut(),
             (|_, _, _| {}, |_, _, _| {}),
             |_| {},
-            true,
+            Some(transport_frame),
             (monitor, false),
         );
         if !audible {

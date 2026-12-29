@@ -86,13 +86,31 @@ fn stopped_chamber_finishes_at_the_parked_position_on_audio_tracks_and_master() 
             {"beat":0,"value":0.375},{"beat":0.01,"value":0.375},{"beat":0.01,"value":0}
         ]}]
     });
+    let mut rack = strip.clone();
+    rack["devices"][0] = json!({"builtinKind":5,"state":"plugin-states/rack.bin"});
+    rack["automation"][0]["chain"] = json!(0);
+    rack["automation"][0]["slot"] = json!(0);
     for manifest in [
         json!({"formatVersion":39,"tracks":[strip]}),
         json!({"formatVersion":39,"tracks":[],"master":strip}),
+        json!({"formatVersion":39,"tracks":[rack]}),
+        json!({"formatVersion":39,"tracks":[],"master":rack}),
     ] {
-        let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let (dir, doc) = bundle(manifest, &[]);
+        write_rack(
+            &dir,
+            vec![ndms_racks::Child {
+                kind: 20,
+                ..Default::default()
+            }],
+        );
         let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
-        let observer = renderer.observe_effects().remove(0).observer.unwrap();
+        let effects = renderer.observe_effects();
+        let racks = renderer.observe_racks();
+        let observer = match racks.first() {
+            Some(rack) => rack.readback.effect(0, 0).unwrap(),
+            None => effects[0].observer.as_ref().unwrap(),
+        };
         let mut block = [[0.0; 2]; 128];
         renderer.process(&mut block);
         renderer.stop_with_session_changes(128, |_| {});

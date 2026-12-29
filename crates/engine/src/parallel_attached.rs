@@ -373,7 +373,7 @@ impl Renderer {
             cue,
             (|_, _, _| {}, emit_meter),
             emit_session,
-            false,
+            None,
             (monitor, false),
         );
         self.check_fault()

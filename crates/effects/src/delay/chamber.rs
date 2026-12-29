@@ -666,7 +666,7 @@ impl Processor for Chamber {
         Some(self.convolution.layers())
     }
 
-    fn needs_stopped_idle_render(&self) -> bool {
+    fn has_pending_update(&self) -> bool {
         self.convolution.pending() || self.convolution.count() > 1
     }
 

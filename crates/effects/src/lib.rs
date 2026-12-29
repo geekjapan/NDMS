@@ -251,6 +251,11 @@ pub trait Processor: Send + std::any::Any {
 
     /// Whether an idle stopped instrument should keep running this insert.
     fn needs_stopped_idle_render(&self) -> bool {
+        self.has_pending_update()
+    }
+
+    /// A finite update that must complete even on a silent audio or master strip.
+    fn has_pending_update(&self) -> bool {
         false
     }
 
@@ -611,6 +616,12 @@ impl Effect {
         self.processor
             .as_deref()
             .is_some_and(Processor::needs_stopped_idle_render)
+    }
+
+    pub fn has_pending_update(&self) -> bool {
+        self.processor
+            .as_deref()
+            .is_some_and(Processor::has_pending_update)
     }
 
     pub fn supports_parameter(&self, index: u32) -> bool {
