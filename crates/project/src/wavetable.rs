@@ -15,6 +15,28 @@ const RATE: u32 = 44100;
 const CLM: &[u8] = b"<!>2048 00000000 wavetable (Nota)";
 
 impl ProjectDocument {
+    /// A history restore can keep a live track that was imported after the checkpoint.
+    pub fn inherit_staged_wavetables(&mut self, source: &Self, instrument: &serde_json::Value) {
+        let Some(entries) = instrument["wavetables"].as_array() else {
+            return;
+        };
+        for entry in entries {
+            let Some(reference) = entry["sample"].as_str() else {
+                continue;
+            };
+            let path = std::path::Path::new(reference);
+            if self.staged_wav(path).is_none()
+                && let Some(grant) = source.sample_files.iter().find(|grant| {
+                    grant.path == path
+                        && grant.private_directory.is_some()
+                        && grant.import.is_some()
+                })
+            {
+                self.sample_files.push(grant.clone());
+            }
+        }
+    }
+
     /// Keep an exact private WAV grant with this revision until the bundle writer adopts it.
     pub fn stage_wavetable(&mut self, pcm_le: &[u8]) -> Result<String, ProjectError> {
         if pcm_le.is_empty()

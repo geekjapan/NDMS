@@ -2246,6 +2246,9 @@ impl Engine {
                     }
                 }
                 inherit_staged_states(&live_row, &self.document, &mut snapshot.document);
+                snapshot
+                    .document
+                    .inherit_staged_wavetables(&self.document, &live_row["instrument"]);
                 *preserved = live_row;
                 track.mute_before_solo = self.tracks[current].mute_before_solo;
             } else if restore_flat_audio {
