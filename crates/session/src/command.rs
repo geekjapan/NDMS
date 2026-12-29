@@ -1007,6 +1007,11 @@ pub enum Command {
         clip: ClipId,
         reversed: bool,
     },
+    /// Without warp this also changes the speed, and so the length on the timeline.
+    SetClipPitch {
+        clip: ClipId,
+        semitones: f64,
+    },
     SetClipActive {
         clip: ClipId,
         active: bool,

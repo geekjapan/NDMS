@@ -885,6 +885,7 @@ impl<'a> Candidate<'a> {
             FlattenAudioTakes { track } => takes::flatten(self, *track)?,
             SetClipGain { .. }
             | SetClipReversed { .. }
+            | SetClipPitch { .. }
             | SetClipActive { .. }
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
@@ -1411,6 +1412,7 @@ impl<'a> Candidate<'a> {
                     | SetControllerPoint { .. }
                     | SetClipGain { .. }
                     | SetClipReversed { .. }
+                    | SetClipPitch { .. }
                     | SetAudioClipTrim { .. }
                     | SetClipEnvelope { .. }
                     | SetAudioClipAdsr { .. }

@@ -40,6 +40,16 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 object(clip, "audio clip")?.insert("reversed".into(), json!(reversed));
             }
         }
+        SetClipPitch { clip, semitones } => {
+            validate_number(
+                *semitones,
+                -48.,
+                48.,
+                "clip pitch must be from -48 to 48 semitones",
+            )?;
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            set_number(edit.clip_mut(pos)?, "pitchSemitones", *semitones, 0.)?;
+        }
         SetClipActive { clip, active } => {
             let pos = edit.clip_position(*clip)?;
             let clip = edit.clip_mut(pos)?;

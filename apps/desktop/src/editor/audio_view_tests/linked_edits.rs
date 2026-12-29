@@ -100,6 +100,73 @@ fn f0909_reverse_keeps_the_take_and_retained_clock_through_history_and_reopen() 
 }
 
 #[test]
+fn f0909_pitch_steps_change_the_speed_of_plain_clips_and_only_the_pitch_of_warped_ones() {
+    for warped in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        // A 480 Hz tone for one second.
+        let frames: Vec<_> = (0..48_000)
+            .map(|i| [(i as f32 * std::f32::consts::TAU / 100.).sin() * 0.5; 2])
+            .collect();
+        let mut clip = json!({"sample":SAMPLE,"startBeat":0,"lengthFrames":48_000,
+            "pitchSemitones":11.4});
+        if warped {
+            clip["warpEnabled"] = json!(1);
+            clip["warpMode"] = json!(3);
+            clip["warpBeats"] = json!(2);
+            clip["warpMarkers"] = json!([{"beat":0,"src":0},{"beat":2,"src":48_000}]);
+        }
+        let mut view = EnvelopeView::new();
+        view.editor.clip_panel.audio.pick(Section::Playback);
+        view.assets = assets(frames.clone());
+        let track = json!({"type":0,"audioClips":[clip]});
+        let mut session = project(&temp.path().join("tone.nota"), track, frames.clone());
+        let original = session.document().manifest().clone();
+        let (screen, _) = view.draw(&session, 0, 0., vec![]);
+        // The step starts at the rounded value.
+        let (_, edits) = view.click(&session, 0, 0., &screen, "Raise pitch");
+        assert!(matches!(
+            edits[..],
+            [Command::SetClipPitch { semitones: 12., .. }]
+        ));
+        session.apply(session.stamp(), &edits).unwrap();
+        let audio = render(session.document());
+        let crossings = |range: std::ops::Range<usize>| {
+            (audio[range].windows(2))
+                .filter(|pair| pair[0][0] < 0. && pair[1][0] >= 0.)
+                .count()
+        };
+        // 960 Hz over a quarter second.
+        assert!(crossings(6_000..18_000).abs_diff(240) <= 1);
+        let tail = if warped { 239..=241 } else { 0..=0 };
+        assert!(tail.contains(&crossings(30_000..42_000)));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+
+        let clip = view.selection.clip.unwrap();
+        for bad in [-48.5, 49., f64::NAN] {
+            let edit = [Command::SetClipPitch {
+                clip,
+                semitones: bad,
+            }];
+            assert!(session.apply(session.stamp(), &edit).is_err());
+        }
+        let edit = [Command::SetClipPitch {
+            clip,
+            semitones: 48.,
+        }];
+        session.apply(session.stamp(), &edit).unwrap();
+        let (screen, _) = view.draw(&session, 0, 0., vec![]);
+        let (screen, edits) = view.click(&session, 0, 0., &screen, "Raise pitch");
+        assert!(edits.is_empty());
+        let (_, edits) = view.click(&session, 0, 0., &screen, "Lower pitch");
+        assert!(matches!(
+            edits[..],
+            [Command::SetClipPitch { semitones: 47., .. }]
+        ));
+    }
+}
+
+#[test]
 fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() {
     for (warped, retained) in [(false, false), (true, false), (false, true), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
