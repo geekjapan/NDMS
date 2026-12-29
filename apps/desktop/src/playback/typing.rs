@@ -79,6 +79,7 @@ pub(super) struct Typing {
     volt_bend: VoltBendPreview,
     keys: Option<[Option<Key>; PIANO_KEYS]>,
     holds: [[Option<u8>; PIANO_KEYS]; 3],
+    key_events: Vec<MidiEventKind>,
     detached_viewport: Option<ViewportId>,
     octave: i8,
     velocity: u8,
@@ -94,6 +95,7 @@ impl Default for Typing {
             volt_bend: VoltBendPreview::default(),
             keys: None,
             holds: [[None; PIANO_KEYS]; 3],
+            key_events: Vec::new(),
             detached_viewport: None,
             octave: 0,
             velocity: 100,
@@ -245,6 +247,7 @@ impl Typing {
                 && pitch != CONTROL
                 && !self.pitch_held(pitch)
             {
+                self.key_events.push(self.note_kind(None, pitch, false));
                 self.send(control, None, pitch, false, None)?;
             }
             return Ok(());
@@ -272,7 +275,9 @@ impl Typing {
             note => {
                 let pitch = (60 + self.octave * 12 + note as i8) as u8;
                 if !self.pitch_held(pitch) {
-                    self.send(control, None, pitch, true, None)?;
+                    self.key_events.push(self.note_kind(None, pitch, true));
+                    self.holds[hand][step] = Some(pitch);
+                    return self.send(control, None, pitch, true, None);
                 }
                 pitch
             }
@@ -339,7 +344,8 @@ impl Desktop {
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
             && self.after_export.is_none();
-        let keyboard_available = available && !self.recording.busy();
+        let editing = available && !self.recording.busy();
+        let keyboard_available = editing || available && self.recording.accepts_live_input();
         let gamepad_enabled = !self.exit_approved && self.settings.current.gamepad_input_enabled();
         let take = self
             .recording
@@ -357,7 +363,7 @@ impl Desktop {
             (keyboard_available || gamepad_available) && self.playback.studio_ready(&w.session)
         });
         let piano_preview = ready
-            .filter(|_| keyboard_available && self.export.is_none())
+            .filter(|_| editing && self.export.is_none())
             .and_then(|w| {
                 if self.arrangement_visible()
                     && let Some(preview) = w.arrangement.automation_preview(w.session.stamp())
@@ -453,7 +459,7 @@ impl Desktop {
         );
         if let Err(error) = typing.audition(
             output.control.as_deref_mut(),
-            ready.filter(|_| keyboard_available).and(audition),
+            ready.filter(|_| editing).and(audition),
         ) {
             self.playback.error = Some(format!("Note audition was dropped. {error}"));
         }
@@ -461,7 +467,7 @@ impl Desktop {
             ctx,
             output.control.as_deref_mut(),
             self.workspace.as_ref().map(|workspace| &workspace.session),
-            keyboard_available && ready.is_some(),
+            editing && ready.is_some(),
         );
         let claims = keys.map(|key| key.map(typing_key_token));
         let editor = self.device_editor.editor_input(
@@ -506,6 +512,26 @@ impl Desktop {
                 }
             }
         }
+        if !typing.key_events.is_empty()
+            && self.recording.accepts_live_input()
+            && let Some(workspace) = &self.workspace
+        {
+            for track in armed_tracks(&workspace.session) {
+                for &kind in &typing.key_events {
+                    self.recording.record_virtual_midi(
+                        now,
+                        MidiEvent {
+                            track,
+                            frame_offset: 0,
+                            role: 0,
+                            channel: 0,
+                            kind,
+                        },
+                    );
+                }
+            }
+        }
+        typing.key_events.clear();
         typing.gamepad_events(
             &mut output,
             receiving,

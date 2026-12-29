@@ -350,6 +350,15 @@ impl RecordingState {
             )
     }
 
+    pub(crate) fn accepts_live_input(&self) -> bool {
+        matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping())
+            || self
+                .joined_slots
+                .iter()
+                .filter_map(slot::Joined::capture)
+                .any(|capture| !capture.stopping())
+    }
+
     pub(crate) fn can_retry_take(&self) -> bool {
         self.joined_slots.is_empty()
             && self.joining_slot.is_none()
@@ -1357,6 +1366,7 @@ impl RecordingState {
         let mut physical_armed = false;
         let mut disabled_armed = false;
         let mut midi_armed = false;
+        let mut virtual_input = false;
         let mut error = None;
         for track in &workspace.song.tracks {
             if !matches!(track.kind, "Audio" | "MIDI") {
@@ -1418,6 +1428,7 @@ impl RecordingState {
                         }
                     } else if armed {
                         midi_armed = true;
+                        virtual_input |= ndms_session::MidiInputRouting::from_track(data).channels_for(None) & 1 != 0;
                     }
                 });
                 draw_saved_takes(ui, track.id, data, actions);
@@ -1425,11 +1436,11 @@ impl RecordingState {
         }
 
         ui.separator();
-        if midi_armed {
+        if virtual_input {
             ui.label(secondary(if gamepad {
-                "Gamepad notes are recorded on armed MIDI tracks with All inputs and channel 1 enabled."
+                "Computer keyboard and gamepad notes record on armed MIDI tracks with All inputs and channel 1 enabled."
             } else {
-                "With audio connected, play armed MIDI tracks from the computer keyboard before recording. See Settings for the note keys."
+                "Play the computer keyboard to record on armed MIDI tracks with All inputs and channel 1 enabled. See Settings for the note keys."
             }));
         }
         if physical_armed {
@@ -1496,7 +1507,8 @@ impl RecordingState {
             ))
         {
             Some("Native MIDI recording is unavailable on this platform.")
-        } else if midi_armed && preferences.approved_midi_ports().next().is_none() && !gamepad {
+        } else if midi_armed && preferences.approved_midi_ports().next().is_none() && !virtual_input
+        {
             Some("Select a MIDI source.")
         } else {
             error.or_else(|| {
@@ -1596,8 +1608,8 @@ impl RecordingState {
         if preferences.gamepad_input_enabled() {
             ui.label(tr("Gamepad input enabled"));
         }
-        if has_physical_midi || preferences.gamepad_input_enabled() {
-            ui.horizontal_wrapped(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if has_physical_midi {
                 egui::ComboBox::from_id_salt("record_midi_channel")
                     .selected_text(if self.settings.midi_channel == 0 {
                         "All MIDI channels".into()
@@ -1618,18 +1630,18 @@ impl RecordingState {
                             );
                         }
                     });
-                egui::ComboBox::from_id_salt("record_midi_mode")
-                    .selected_text(if self.settings.midi_replace {
-                        "Replace"
-                    } else {
-                        "Overdub"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
-                        ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
-                    });
-            });
-        }
+            }
+            egui::ComboBox::from_id_salt("record_midi_mode")
+                .selected_text(if self.settings.midi_replace {
+                    "Replace"
+                } else {
+                    "Overdub"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
+                    ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
+                });
+        });
     }
 
     fn draw_review(ui: &mut Ui, review: &Review, actions: &mut Vec<Action>) {
