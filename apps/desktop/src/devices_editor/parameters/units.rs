@@ -112,7 +112,7 @@ impl Quantity {
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }
 
-    pub(super) fn snap(self, value: f64) -> f64 {
+    pub(in crate::devices_editor) fn snap(self, value: f64) -> f64 {
         match self {
             Self::Division => (value * 12.).round() / 12.,
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),

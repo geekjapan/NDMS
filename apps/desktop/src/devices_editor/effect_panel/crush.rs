@@ -6,7 +6,8 @@ use std::f64::consts::TAU;
 
 use eframe::egui::{self, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 
-use super::{Panel, fraction, frequency, tabs};
+use super::{Panel, fraction, frequency, physical::Dial, tabs};
+use crate::devices_editor::parameters::graph_entry::option_clicked;
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
 
 const BITS: usize = 0;
@@ -32,11 +33,23 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         drive: normalized(panel, DRIVE),
         mode,
     };
-    match tabs(ui, &["Quantiser", "Spectrum", "Transfer"]) {
+    let tab = tabs(ui, &["Quantiser", "Spectrum", "Transfer"]);
+    match tab {
         1 => spectrum(ui, panel, settings),
         2 => transfer(ui, panel, settings),
         _ => quantiser(ui, panel, settings),
     }
+    panel.dials(
+        ui,
+        &[
+            Dial::new(BITS, "Bits").highlight(tab == 0),
+            Dial::new(RATE, "Rate").highlight(tab != 2),
+            Dial::new(FILTER, "Post filter").highlight(tab == 1),
+            Dial::new(DRIVE, "Drive").highlight(tab == 2),
+            Dial::new(7, "Dry/Wet"),
+            Dial::new(9, "Output"),
+        ],
+    );
 }
 
 struct Settings {
@@ -92,11 +105,14 @@ fn post_filter(control: f64) -> f64 {
 }
 
 fn quantiser(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
-    let Some(plot) = panel.plot(ui, 116.0, "Drag ↔ rate · ↕ bits · double-click to reset")
-    else {
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag ↔ rate · ↕ bits · Option-click to type · Double-click to reset",
+    ) else {
         return;
     };
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
         let delta = g.at - g.start;
         let bits = normalized(panel, BITS) - f64::from(delta.y / (plot.rect.height() * 1.6));
         let rate =
@@ -111,6 +127,8 @@ fn quantiser(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
         settings.bits.exp2()
     } as f32;
     wave(ui, plot.rect.shrink(4.0), &settings, 100.0, 0.8, levels);
+    let center = plot.rect.center();
+    panel.graph_fields(ui, &plot, [(BITS, center), (RATE, center)], Some(0));
     ui.label(format!(
         "{:.1} bit · {:.0} Hz · {:.1} samples/hold",
         settings.bits,
@@ -160,7 +178,7 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
     let Some(plot) = panel.plot(
         ui,
         116.0,
-        "Drag the Nyquist or post filter line · double-click to reset",
+        "Drag the Nyquist or post filter line · Option-click to type · Double-click to reset",
     ) else {
         return;
     };
@@ -168,24 +186,28 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
     let x = |hz| egui::lerp(rect.x_range(), fraction(hz) as f32);
     let mut nyquist = settings.rate * 0.5;
     let mut filter = post_filter(normalized(panel, FILTER));
-    if let Some(g) = plot.gesture {
-        let near = (g.start.x - x(nyquist)).abs();
-        let other = (g.start.x - x(filter)).abs();
-        if (g.reset || g.start != g.at) && near.min(other) <= 6.0 {
-            let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
-            let filter_hit = if (near - other).abs() < 0.5 {
-                g.start.y > rect.center().y
-            } else {
-                other < near
-            };
-            if filter_hit {
-                filter = post_filter(panel.edit(g, FILTER, (hz / 200.0).log10() / 2.0));
-            } else {
-                let scale = (panel.rate * 0.48 / 500.0).ln();
-                if scale != 0.0 {
-                    nyquist = 0.5
-                        * reduced_rate(panel.rate, panel.edit(g, RATE, (hz / 250.0).ln() / scale));
-                }
+    let edges = [x(nyquist), x(filter)];
+    let hit = |at: egui::Pos2| {
+        let [near, other] = edges.map(|edge| (at.x - edge).abs());
+        let filter_hit = if (near - other).abs() < 0.5 {
+            at.y > rect.center().y
+        } else {
+            other < near
+        };
+        (near.min(other) <= 6.0).then_some(usize::from(filter_hit))
+    };
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response))
+        && (g.reset || g.start != g.at)
+        && let Some(slot) = hit(g.start)
+    {
+        let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
+        if slot == 1 {
+            filter = post_filter(panel.edit(g, FILTER, (hz / 200.0).log10() / 2.0));
+        } else {
+            let scale = (panel.rate * 0.48 / 500.0).ln();
+            if scale != 0.0 {
+                nyquist =
+                    0.5 * reduced_rate(panel.rate, panel.edit(g, RATE, (hz / 250.0).ln() / scale));
             }
         }
     }
@@ -222,6 +244,15 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
         ui.label(RichText::new(format!("Nyquist {nyquist:.0} Hz")).color(AMBER));
         ui.label(RichText::new(format!("Post filter {filter:.0} Hz")).color(SOLO));
     });
+    panel.graph_fields(
+        ui,
+        &plot,
+        [
+            (RATE, egui::pos2(edges[0], rect.top() + 5.0)),
+            (FILTER, egui::pos2(edges[1], rect.bottom() - 5.0)),
+        ],
+        plot.response.interact_pointer_pos().and_then(hit),
+    );
 }
 
 fn spectrum_scope(scope: &[f32]) -> Option<(&[f32], &[f32])> {
@@ -264,10 +295,14 @@ fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
 }
 
 fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
-    let Some(plot) = panel.plot(ui, 116.0, "Drag ↕ drive · double-click to reset") else {
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag ↕ drive · Option-click to type · Double-click to reset",
+    ) else {
         return;
     };
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
         let drive = settings.drive + f64::from((g.start.y - g.at.y) / (plot.rect.height() * 1.4));
         settings.drive = panel.edit(g, DRIVE, drive);
     }
@@ -303,6 +338,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
         settings.drive_db(),
         levels
     ));
+    panel.graph_fields(ui, &plot, [(DRIVE, rect.center())], Some(0));
     let (_, wave_rect) = ui.allocate_space(egui::vec2(ui.available_width(), 58.0));
     if ui.is_rect_visible(wave_rect) && wave_rect.width() >= 16.0 {
         wave(ui, wave_rect.shrink(4.0), &settings, 200.0, 1.0, levels);

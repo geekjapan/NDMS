@@ -150,6 +150,116 @@ pub(super) fn drag(
 }
 
 #[test]
+fn crush_dial_and_spectrum_handle_support_unit_edits_and_stale_cancel() {
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let render = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let open = |song: &ProjectSession, pos| {
+        assert!(
+            render(song, click(pos, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+        render(song, vec![]);
+        assert!(ctx.wants_keyboard_input());
+    };
+    let first = render(&song, vec![]).0;
+    let title = editor::text_position(&first.shapes, "Bits");
+    let bit = editor::text_position(&first.shapes, "13.7 bit");
+    let knob = title.lerp(bit, 0.5);
+    let edits = drag(&ctx, &song, knob, knob - egui::vec2(0., 35.));
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter{index:0, value, ..}] if (*value-0.8).abs()<1e-6),
+        "{edits:?}"
+    );
+    open(&song, knob);
+    render(&song, vec![Event::Text("8 bit".into())]);
+    song.apply(song.stamp(), &edits).unwrap();
+    assert!(
+        render(&song, key(egui::Key::Enter, Modifiers::NONE))
+            .1
+            .is_empty()
+    );
+    let spectrum = editor::text_position(&first.shapes, "Spectrum");
+    render(
+        &song,
+        click(spectrum, PointerButton::Primary, Modifiers::NONE),
+    );
+    let view = render(&song, vec![]).0;
+    let bounds = plot(&view).shrink(5.0);
+    let filter = egui::pos2(
+        egui::lerp(bounds.x_range(), fraction(200.0 * 100f64.powf(0.85)) as f32),
+        bounds.center().y,
+    );
+    open(&song, filter);
+    render(&song, vec![Event::Text("2 kHz".into())]);
+    let edits = render(&song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index:6, value,.. }] if (*value-0.5).abs()<1e-6),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    editor::text_position(&render(&song, vec![]).0.shapes, "Post filter 2000 Hz");
+    let transfer = editor::text_position(&view.shapes, "Transfer");
+    render(
+        &song,
+        click(transfer, PointerButton::Primary, Modifiers::NONE),
+    );
+    open(&song, plot(&render(&song, vec![]).0).center());
+    render(&song, vec![Event::Text("6 dB".into())]);
+    let edits = render(&song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index:10, value,.. }] if (*value-0.5).abs()<1e-6),
+        "{edits:?}"
+    );
+}
+
+#[test]
+fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let before = song.document().manifest().clone();
+    let at = plot(&frame(&ctx, &song, vec![]).0).center();
+    assert!(
+        frame(
+            &ctx,
+            &song,
+            click(at, PointerButton::Primary, Modifiers::ALT)
+        )
+        .1
+        .is_empty()
+    );
+    for (text, index, expected, end) in [
+        ("12 bit", 0, 11.0 / 23.0, egui::Key::Tab),
+        ("8 kHz", 1, 16f64.ln() / 46.08f64.ln(), egui::Key::Enter),
+    ] {
+        frame(&ctx, &song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "{text}");
+        frame(&ctx, &song, vec![Event::Text(text.into())]);
+        let edits = frame(&ctx, &song, key(end, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index: actual,value,..}]
+            if *actual == index && (*value-expected).abs() < 1e-6),
+            "{text} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+    song.redo(song.stamp()).unwrap();
+    song.redo(song.stamp()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crush.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    editor::text_position(
+        &frame(&ctx, &reopened, vec![]).0.shapes,
+        "12.0 bit · 8000 Hz · 6.0 samples/hold",
+    );
+}
+
+#[test]
 fn crush_and_shifter_general_fields_type_units_tab_and_preserve_raw_values() {
     use crate::devices_editor::{Chain, parameters::parameter_groups};
     use crate::settings::Language;
