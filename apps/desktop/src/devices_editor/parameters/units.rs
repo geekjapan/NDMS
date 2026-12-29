@@ -30,6 +30,8 @@ pub(in crate::devices_editor) enum Quantity {
     SignedHz,
     GateFloor,
     DelayGain { dry: bool },
+    DelayCut(f64, f64, bool),
+    DelayHold,
     VelocityCurve,
     AboveRatio,
     BelowRatio,
@@ -94,9 +96,9 @@ impl Quantity {
             (3, 9) => Log(0.05, 8., "Hz", 2),
             (3, 13 | 14) => DelayGain { dry: index == 14 },
             (3, 20) => Linear(0., 200., "%", 0),
-            (3, 21) => Log(30., 500., "Hz", 0),
-            (3, 16) => Log(20., 2000., "Hz", 0),
-            (3, 17) => Log(200., 20000., "Hz", 0),
+            (3, 21) => DelayCut(30., 500., false),
+            (3, 16) => DelayCut(20., 2000., false),
+            (3, 17) => DelayCut(200., 20000., true),
             (26, 2) => Log(2000., 20000., "Hz", 0),
             (20, 7 | 8) => Linear(0., 100., "%", 1),
             (20, 16) => Log(0.2, 20., "s", 2),
@@ -233,6 +235,17 @@ impl Quantity {
                     std::cmp::Ordering::Less => format!("{amount} soft"),
                 };
             }
+            Self::DelayHold => return "HOLD".into(),
+            Self::DelayCut(lo, hi, off_high) => {
+                if (off_high && raw >= 0.999) || (!off_high && raw <= 0.001) {
+                    return "off".into();
+                }
+                let hz = lo * (hi / lo).powf(raw);
+                if hz >= 1000. {
+                    return format!("{:.1} kHz", hz / 1000.);
+                }
+                (hz, "Hz", 0)
+            }
             Self::DelayGain { dry } => {
                 let gain = 2. * if dry { raw * raw } else { raw };
                 if gain <= if dry { 1e-5 } else { 0.001 } {
@@ -316,6 +329,13 @@ impl Quantity {
                 }
                 return Some((0.5 + value / 200.).clamp(0., 1.));
             }
+            Self::DelayHold => return Self::Linear(0., 100., "%", 0).parse(text),
+            Self::DelayCut(lo, hi, off_high) => {
+                if text.trim().eq_ignore_ascii_case("off") {
+                    return Some(f64::from(off_high));
+                }
+                return Self::Log(lo, hi, "Hz", 0).parse(text);
+            }
             Self::GateFloor | Self::DelayGain { .. } => {
                 if matches!(
                     text.trim()
@@ -359,7 +379,9 @@ impl Quantity {
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::Compressor(_)
+            Self::DelayCut(..)
+            | Self::DelayHold
+            | Self::Compressor(_)
             | Self::VelocityCurve
             | Self::AboveRatio
             | Self::BelowRatio

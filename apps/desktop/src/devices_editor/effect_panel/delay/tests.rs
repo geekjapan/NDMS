@@ -533,3 +533,56 @@ fn delay_tabs_edit_stereo_and_loop_and_show_the_feedback_tail() {
     }
     assert_eq!(song.document().manifest(), &original);
 }
+
+#[test]
+fn delay_displays_bypass_limits_and_preserves_linked_divisions_and_gain_edits() {
+    use super::super::tests::{click, key, reopen};
+    use eframe::egui::{Modifiers, PointerButton};
+    let ctx = test_context();
+    let mut song = session(3);
+    let first = frame(&ctx, &song, vec![]).0;
+    text_position(&first.shapes, "off");
+    let pick = |song: &ProjectSession, text: &str| {
+        let at = text_position(&frame(&ctx, song, vec![]).0.shapes, text);
+        frame(
+            &ctx,
+            song,
+            click(at, PointerButton::Primary, Modifiers::NONE),
+        )
+        .1
+    };
+    let edits = pick(&song, "Link");
+    song.apply_manual(song.stamp(), &edits).unwrap();
+    let before = song.document().manifest().clone();
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "R time · linked");
+    assert!(pick(&song, "1/8").is_empty());
+    let edits = pick(&song, "1/4T");
+    assert!(
+        matches!(&edits[..],[Command::SetDeviceParameter{index:3,value,..}] if (*value-4./7.).abs()<1e-6),
+        "{edits:?}"
+    );
+    song.apply_manual(song.stamp(), &edits).unwrap();
+    let next = frame(&ctx, &song, vec![]).0;
+    let dry = text_position(&next.shapes, "Dry") + egui::vec2(0., 25.);
+    frame(
+        &ctx,
+        &song,
+        click(dry, PointerButton::Primary, Modifiers::ALT),
+    );
+    frame(&ctx, &song, vec![]);
+    frame(&ctx, &song, vec![Event::Text("-6 dB".into())]);
+    let edits = frame(&ctx, &song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..],[Command::SetDeviceParameter{index:14,value,..}] if (20.*(2.*value*value).log10()+6.).abs()<1e-4),
+        "{edits:?}"
+    );
+    song.apply_manual(song.stamp(), &edits).unwrap();
+    let saved = reopen(&song);
+    let raw = &saved.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert!((raw[3].as_f64().unwrap() - 4. / 7.).abs() < 1e-5);
+    assert!((raw[4].as_f64().unwrap() - 2. / 7.).abs() < 1e-5);
+    text_position(&frame(&ctx, &saved, vec![]).0.shapes, "-6.0 dB");
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+}

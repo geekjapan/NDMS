@@ -43,15 +43,7 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             );
         }
         if linked {
-            let time = if synced {
-                NAMES[division(panel.value(DIV_L))].to_owned()
-            } else {
-                format!("{:.1} ms", panel.value(TIME_L) * 2000.0)
-            };
-            cell(ui, |ui| {
-                ui.label("R time · linked");
-                ui.label(time);
-            });
+            linked_time(ui, panel);
         } else if synced {
             controls.choice(ui, panel, DIV_L + 1, "R time", &NAMES);
         } else {
@@ -64,8 +56,27 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                 1,
             );
         }
-        controls.number(ui, panel, FEEDBACK, ("Feedback %", "%"), PERCENT, 0);
+        if panel.value(FREEZE) >= 0.5 {
+            cell(ui, |ui| {
+                ui.label("Feedback");
+                ui.label("HOLD");
+            });
+        } else {
+            controls.number(ui, panel, FEEDBACK, ("Feedback %", "%"), PERCENT, 0);
+        }
         controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+    });
+}
+
+fn linked_time(ui: &mut Ui, panel: &Panel<'_>) {
+    let time = if panel.value(SYNC) >= 0.5 {
+        NAMES[division(panel.value(DIV_L))].to_owned()
+    } else {
+        format!("{:.1} ms", panel.value(TIME_L) * 2000.0)
+    };
+    cell(ui, |ui| {
+        ui.weak("R time · linked");
+        ui.weak(time);
     });
 }
 
@@ -105,13 +116,19 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             if panel.value(SYNC) >= 0.5 {
                 ui.horizontal_wrapped(|ui| {
                     controls.choice(ui, panel, DIV_L, "L time", &NAMES);
-                    if !linked {
+                    if linked {
+                        linked_time(ui, panel);
+                    } else {
                         controls.choice(ui, panel, DIV_L + 1, "R time", &NAMES);
                     }
                 });
                 panel.dials(ui, &[feedback]);
             } else if linked {
                 panel.dials(ui, &[Dial::new(TIME_L, "L time"), feedback]);
+                ui.weak(format!(
+                    "R time · linked · {:.1} ms",
+                    panel.value(TIME_L) * 2000.
+                ));
             } else {
                 panel.dials(
                     ui,
@@ -159,6 +176,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                         ui.label("Input muted");
                     }
                     ui.label(format!("Loop · {}", duration(left)));
+                    let low = panel.quantity(16).format(panel.value(16));
+                    let high = panel.quantity(17).format(panel.value(17));
+                    ui.label(format!("Repeats {low} — {high}"));
                 }
                 _ => {
                     ui.horizontal_wrapped(|ui| {
@@ -218,7 +238,9 @@ fn tap_tempo(ui: &mut Ui, panel: &mut Panel<'_>) {
     let button = ui
         .button("Tap tempo")
         .on_hover_text("Average taps 80–2000 ms apart");
-    let id = ui.id().with("delay-taps");
+    let id = ui
+        .id()
+        .with(("delay-taps", panel.stamp.generation, panel.card.id));
     let now = ui.input(|i| (i.time * 1_000_000.).round() / 1000.);
     let pressed = (button.is_pointer_button_down_on() || button.clicked())
         && ui.input(|i| i.pointer.primary_pressed())

@@ -36,8 +36,11 @@ impl Panel<'_> {
         );
     }
 
-    fn quantity(&self, index: usize) -> Quantity {
+    pub(super) fn quantity(&self, index: usize) -> Quantity {
         let kind = kind(self.card).unwrap();
+        if kind == 3 && index == 6 && self.value(11) >= 0.5 {
+            return Quantity::DelayHold;
+        }
         if kind == 20 {
             if matches!(index, 7 | 8)
                 && let Some(seconds) = self.scope.get(9).filter(|v| v.is_finite() && **v > 0.)
