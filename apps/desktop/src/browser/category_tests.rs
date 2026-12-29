@@ -330,3 +330,34 @@ fn f1748_every_category_nota_knows_reaches_its_chip() {
         }
     }
 }
+
+#[test]
+fn f1748_a_saved_device_is_listed_under_other() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let path = root.join("Fixture.notadevice");
+    let device = json!({
+        "format": "nota.device", "formatVersion": 1, "kind": "audioEffect",
+        "id": "cb188481-6179-457a-a53b-cd1c824961c0", "name": "Saved Fixture",
+        "source": "export default device({name:'Saved Fixture',process(l,r){return [l,r];}});",
+    });
+    std::fs::write(&path, device.to_string()).unwrap();
+    let unknown = PluginId::Vst3([1; 16]);
+    let mut rail = Rail::new(vec![plugin(unknown, "Mystery Box", false, Some("Fx"))]);
+    rail.height = 3000.0;
+    rail.browser.saved_devices.configure(Some(&root)).unwrap();
+    rail.browser.saved_devices.import(&path).unwrap();
+    assert!(rail.shows("Patch (1)"));
+    rail.press("Other");
+    assert!(rail.shows("Mystery Box"));
+    assert!(rail.shows("Patch (1)"));
+    rail.press("Custom");
+    assert!(!rail.shows("Patch (1)"));
+    assert!(rail.shows("Custom audio effect"));
+
+    // As in the original, only a plug-in brings up the Other chip.
+    rail.press("Custom");
+    rail.disable(&[unknown]);
+    assert!(rail.shows("Patch (1)"));
+    assert!(!rail.shows("Other"));
+}

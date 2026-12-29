@@ -834,7 +834,7 @@ impl State {
                     "{} {} Custom Patch",
                     entry.name, entry.description
                 ));
-                page.category.is_none_or(|category| category == "Custom")
+                page.category.is_none_or(|category| category == OTHER)
                     && self
                         .filter
                         .matches(&options.tags, &key, options.favorites.contains(&key))
