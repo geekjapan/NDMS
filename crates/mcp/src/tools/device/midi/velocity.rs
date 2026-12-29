@@ -66,10 +66,19 @@ fn read(p: &[f32], live: &Reading) -> Value {
     });
     let total = live.integer(24, 0);
     let first = 12 - total.clamp(0, 12) as usize;
-    let last=live.scope.chunks_exact(2).take(12).skip(first).map(|pair|
-        json!({"in":(pair[0]*127.).round_ties_even() as i32,"out":(pair[1]*127.).round_ties_even() as i32})
-    ).collect::<Vec<_>>();
-    json!({"mode":mode,"drive":(f64::from(drive)*100.).round_ties_even()/100.,
+    let last = live
+        .scope
+        .chunks_exact(2)
+        .take(12)
+        .skip(first)
+        .map(|pair| {
+            let units = |n: f32| (n * 127.).round_ties_even() as i32;
+            json!({"in": units(pair[0]), "out": units(pair[1])})
+        })
+        .collect::<Vec<_>>();
+    // MathF.Round rounds the single-precision product before conversion to JSON.
+    let drive = f64::from((drive * 100.).round_ties_even()) / 100.;
+    json!({"mode":mode,"drive":drive,
         "fixedValue":velocity(p[1]),"outLow":velocity(lo),"outHigh":velocity(hi),
         "randomOn":p[7]>=0.5,"randomAmount":(p[3].clamp(0.,1.)*64.).round_ties_even() as i32,
         "randomDirection":label(DIRECTIONS,p[6]),"curve":curve,"lastNotes":last,"notesShaped":total})

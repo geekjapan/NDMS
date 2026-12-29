@@ -142,6 +142,9 @@ fn velocity_units_curve_and_raw_edits_share_one_history_entry() {
         assert_eq!(raw(&next, 3), 1.);
         assert_eq!(next["readouts"]["outLow"], 126);
         assert_eq!(next["readouts"]["outHigh"], 127);
+        let midpoint = fx.edit(json!({"values":{"drive":1.015},"raw":[{"index":0,"value":1.015}]}));
+        assert_eq!(raw(&midpoint, 0), 1.015);
+        assert_eq!(midpoint["readouts"]["drive"], 1.02);
         for bad in [
             json!({"values":{"fixedValue":42,"mode":"missing"}}),
             json!({"values":{"fixedValue":42.5}}),
