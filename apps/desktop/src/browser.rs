@@ -1067,6 +1067,7 @@ impl BrowserState {
     /// Show Audio Effects with the keyboard in its search.
     pub(crate) fn find_audio_effect(&mut self) {
         self.select_tab(Tab::AudioEffects);
+        self.set_folded(false, true);
         self.devices.focus_search = true;
     }
 

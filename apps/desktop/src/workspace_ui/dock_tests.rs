@@ -328,6 +328,10 @@ fn f2112_the_browser_folds_to_its_rail_and_stays_folded_after_a_restart() {
         again.save_browser();
         again.app.browser.configure(Some(folder.path().into()));
         assert!(!again.app.browser.folded());
+        // The key after the last device needs the search (BrowserView.cs:426-432).
+        again.app.browser.set_folded(true, true);
+        again.app.browser.find_audio_effect();
+        assert_eq!(again.edge(BROWSER), wide);
     }
 }
 
