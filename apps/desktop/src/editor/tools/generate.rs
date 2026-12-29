@@ -18,16 +18,22 @@ const MAX_OUTPUT: usize = 16_384;
 const SCOPE_CLIP_LIST_HEIGHT: f32 = 80.0;
 const SCOPE_NOTE_LIST_HEIGHT: f32 = 100.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Existing(NoteId),
+    Added(Option<NoteId>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Note {
-    source: Option<NoteId>,
+    source: Source,
     values: SessionNote,
 }
 
 impl Note {
     fn fresh(pitch: i32, start: f64, length: f64, velocity: f64, articulation: u32) -> Self {
         Self {
-            source: None,
+            source: Source::Added(None),
             values: SessionNote {
                 pitch: pitch.clamp(0, 127) as u8,
                 start,
@@ -121,15 +127,22 @@ impl ToolContext {
         if self.scale.contains(pitch) {
             return pitch;
         }
-        (0..=127)
-            .filter(|&candidate| self.scale.contains(candidate))
-            .min_by_key(|&candidate| {
-                (
-                    (candidate - pitch).abs(),
-                    if prefer_up { -candidate } else { candidate },
-                )
-            })
-            .expect("scale contains MIDI pitches")
+        // Shape and Mirror Pitch can leave the MIDI range before the final clamp.
+        for distance in 1..=12 {
+            let up = pitch + distance;
+            let down = pitch - distance;
+            let up_ok = up <= 127 && self.scale.contains(up);
+            if prefer_up && up_ok {
+                return up;
+            }
+            if down >= 0 && self.scale.contains(down) {
+                return down;
+            }
+            if up_ok {
+                return up;
+            }
+        }
+        pitch
     }
 
     fn steps(self, rate: f64) -> usize {
@@ -202,12 +215,36 @@ impl Generate {
         self.preview = None;
     }
 
-    pub(in crate::editor) fn close(&mut self) {
+    pub(in crate::editor) fn hide(&mut self) {
         self.open = false;
+        self.scope = None;
+        self.cancel();
+    }
+
+    pub(in crate::editor) fn close(&mut self) {
+        self.hide();
         self.tool = None;
         self.note_scope_clip = None;
         self.whole_selection = false;
-        self.cancel();
+    }
+
+    fn max_seed(&self) -> i32 {
+        if self
+            .tool
+            .is_some_and(|i| catalog::TOOLS[i].name == "Randomize")
+        {
+            999
+        } else {
+            9998
+        }
+    }
+
+    fn select_tool(&mut self, index: usize) {
+        self.tool = Some(index);
+        self.scope = None;
+        if self.seed > self.max_seed() {
+            self.seed = 1;
+        }
     }
 
     pub(in crate::editor) fn open(&mut self) {
@@ -337,10 +374,11 @@ impl Generate {
                     for (index, tool) in catalog::TOOLS.iter().enumerate() {
                         if tool.generator == this.generator
                             && ui
-                                .selectable_value(&mut this.tool, Some(index), tool.name)
+                                .selectable_label(this.tool == Some(index), tool.name)
                                 .on_hover_text(tool.tooltip)
                                 .clicked()
                         {
+                            this.select_tool(index);
                             changed = true;
                             ui.close();
                         }
@@ -366,17 +404,7 @@ impl Generate {
                 changed |= this.scope_controls(ui, targets, selected);
             }
             ui.horizontal_wrapped(|ui| {
-                let max_seed = if this
-                    .tool
-                    .is_some_and(|index| catalog::TOOLS[index].name == "Randomize")
-                {
-                    999
-                } else {
-                    9998
-                };
-                if this.seed > max_seed {
-                    this.seed = 1;
-                }
+                let max_seed = this.max_seed();
                 let response = ui.add(
                     DragValue::new(&mut this.seed)
                         .range(0..=max_seed)
@@ -386,7 +414,7 @@ impl Generate {
                     .on_hover_text("Repeat a tool result with the same seed")
                     .changed();
                 if ui.button("New seed").clicked() {
-                    this.seed = this.seed % max_seed + 1;
+                    this.seed = random::reroll_seed(max_seed);
                     changed = true;
                 }
                 if ui.button("Reset").clicked()
@@ -527,6 +555,7 @@ impl Generate {
             }
         });
         if apply && let Some(Ok(preview)) = self.preview.take() {
+            selected.clear();
             out.extend(preview.edits);
         }
         changed && self.active()
@@ -667,22 +696,28 @@ fn build_preview(
     if roll.len() != ids.len() || roll.len() != data.len() {
         return Err("The clip notes could not be read.");
     }
-    let notes = roll
-        .iter()
-        .zip(ids)
-        .zip(data)
-        .map(|((note, &id), data)| Note {
-            source: Some(id),
-            values: SessionNote {
-                pitch: note.pitch as u8,
-                start: note.start,
-                length: data["length"].as_f64().unwrap_or(note.end - note.start),
-                velocity: number(&data["velocity"], 1.0),
-                articulation: data["articulation"].as_u64().unwrap_or(0) as u32,
-            },
-        });
-    let (input, keep): (Vec<_>, Vec<_>) =
-        notes.partition(|note| selected.is_empty() || selected.contains(&note.source.unwrap()));
+    let mut input = Vec::new();
+    let mut keep = Vec::new();
+    let mut replacements = BTreeMap::new();
+    for ((note, &id), data) in roll.iter().zip(ids).zip(data) {
+        let values = SessionNote {
+            pitch: note.pitch as u8,
+            start: note.start,
+            length: data["length"].as_f64().unwrap_or(note.end - note.start),
+            velocity: number(&data["velocity"], 1.0),
+            articulation: data["articulation"].as_u64().unwrap_or(0) as u32,
+        };
+        replacements.insert(id, (values, None));
+        let original = Note {
+            source: Source::Existing(id),
+            values,
+        };
+        if selected.is_empty() || selected.contains(&id) {
+            input.push(original);
+        } else {
+            keep.push(original);
+        }
+    }
     if input.len() > MAX_OUTPUT {
         return Err("Too many notes in the tool scope. Select a smaller passage.");
     }
@@ -695,44 +730,51 @@ fn build_preview(
     {
         return Err("Too many steps in the preview. Increase the step length or shorten the clip.");
     }
-    let mut produced = (tool.run)(input.clone(), settings, context);
+    if add {
+        keep.extend_from_slice(&input);
+        for note in &mut input {
+            if let Source::Existing(id) = note.source {
+                note.source = Source::Added(Some(id));
+            }
+        }
+    }
+    let mut produced = (tool.run)(input, settings, context);
     if produced.len() > MAX_OUTPUT {
         return Err("Too many notes in the preview. Select fewer notes or shorten the clip.");
     }
 
-    tidy(&mut produced, context.len);
-    let obstacles = keep.iter().chain(input.iter().filter(|_| add));
-    let produced = settle(produced, obstacles);
+    // A later hit can shorten a retained note, including one outside the selection.
+    // Nota sorts each tool's result before blending, except for Randomize.
+    match tool.name {
+        "Randomize" => {}
+        "Quantize" | "Span" | "Strum" | "Velocity Shaper" => tidy(&mut produced, context.len),
+        // For a whole-clip replacement the final settle already does this work.
+        _ if !keep.is_empty() => produced = settle(produced, context.len),
+        _ => {}
+    }
+    keep.extend(produced);
+    let merged = settle(keep, context.len);
     let mut result = ClipPreview {
         hide: BTreeSet::new(),
         visible: Vec::new(),
         command: None,
         before: roll.len(),
-        after: roll.len() - if add { 0 } else { input.len() } + produced.len(),
-    };
-    let mut replacements: BTreeMap<_, _> = if add {
-        BTreeMap::new()
-    } else {
-        input
-            .iter()
-            .map(|note| (note.source.unwrap(), (*note, None)))
-            .collect()
+        after: merged.len(),
     };
     let mut additions = Vec::new();
-    for note in produced {
-        if let Some(id) = note.source
-            && let Some((old, slot)) = replacements.get_mut(&id)
-            && slot.is_none()
-        {
-            *slot = Some(note.values);
-            if *old != note {
+    for note in merged {
+        match note.source {
+            Source::Existing(id) => {
+                let (old, slot) = replacements.get_mut(&id).expect("source note in clip");
+                *slot = Some(note.values);
+                if *old == note.values {
+                    continue;
+                }
                 result.hide.insert(id);
-                result.visible.push(note);
             }
-        } else {
-            additions.push((note.source, note.values));
-            result.visible.push(note);
+            Source::Added(from) => additions.push((from, note.values)),
         }
+        result.visible.push(note);
     }
     let changes: Vec<_> = replacements
         .into_iter()
@@ -740,7 +782,7 @@ fn build_preview(
             if value.is_none() {
                 result.hide.insert(id);
             }
-            (Some(old.values) != value).then_some((id, value))
+            (Some(old) != value).then_some((id, value))
         })
         .collect();
     if !changes.is_empty() || !additions.is_empty() {
@@ -753,12 +795,64 @@ fn build_preview(
     Ok(result)
 }
 
+// MidiToolUtil.Sorted uses List.Sort. Its ordering of equal keys determines
+// which velocity and duration survive a simultaneous same-pitch collision.
 fn sort(notes: &mut [Note]) {
-    notes.sort_by(|a, b| {
+    sort_by(notes, |a, b| {
         a.start
             .total_cmp(&b.start)
             .then_with(|| a.pitch.cmp(&b.pitch))
     });
+}
+
+fn sort_by(notes: &mut [Note], compare: impl Fn(&Note, &Note) -> std::cmp::Ordering + Copy) {
+    fn sort_range(
+        notes: &mut [Note],
+        depth: u32,
+        compare: impl Fn(&Note, &Note) -> std::cmp::Ordering + Copy,
+    ) {
+        if (notes.len() <= 16 && notes.len() != 3) || depth == 0 {
+            notes.sort_by(compare);
+            return;
+        }
+        let last = notes.len() - 1;
+        let mid = last / 2;
+        for (a, b) in [(0, mid), (0, last), (mid, last)] {
+            if compare(&notes[a], &notes[b]).is_gt() {
+                notes.swap(a, b);
+            }
+        }
+        if notes.len() == 3 {
+            return;
+        }
+
+        let pivot = notes[mid];
+        notes.swap(mid, last - 1);
+        let (mut left, mut right) = (0, last - 1);
+        loop {
+            left += 1;
+            while compare(&notes[left], &pivot).is_lt() {
+                left += 1;
+            }
+            right -= 1;
+            while compare(&pivot, &notes[right]).is_lt() {
+                right -= 1;
+            }
+            if left >= right {
+                break;
+            }
+            notes.swap(left, right);
+        }
+        notes.swap(left, last - 1);
+        sort_range(&mut notes[..left], depth - 1, compare);
+        sort_range(&mut notes[left + 1..], depth - 1, compare);
+    }
+
+    sort_range(
+        notes,
+        2 * (usize::BITS - notes.len().leading_zeros()),
+        compare,
+    );
 }
 
 fn chords(mut input: Vec<Note>) -> Vec<Vec<Note>> {
@@ -774,7 +868,7 @@ fn chords(mut input: Vec<Note>) -> Vec<Vec<Note>> {
         }
     }
     for group in &mut groups {
-        group.sort_by_key(|note| note.pitch);
+        sort_by(group, |a, b| a.pitch.cmp(&b.pitch));
     }
     groups
 }
@@ -785,46 +879,39 @@ fn tidy(notes: &mut Vec<Note>, clip_len: f64) {
         if note.start >= clip_len - 1e-9 {
             return false;
         }
-        note.length = note.length.max(TOOL_MIN_LENGTH).min(clip_len - note.start);
+        note.length = note.length.min(clip_len - note.start).max(TOOL_MIN_LENGTH);
         note.velocity = note.velocity.clamp(0.01, 1.0);
         true
     });
     sort(notes);
 }
 
-fn settle<'a>(notes: Vec<Note>, obstacles: impl Iterator<Item = &'a Note>) -> Vec<Note> {
-    let mut spans: [Vec<(f64, f64)>; 128] = std::array::from_fn(|_| Vec::new());
-    for note in obstacles {
-        spans[note.pitch as usize].push((note.start, note.end()));
+fn settle(mut notes: Vec<Note>, clip_len: f64) -> Vec<Note> {
+    tidy(&mut notes, clip_len);
+    // Deoverlap sorts again after Tidy. Only equal keys can change places.
+    if notes
+        .windows(2)
+        .any(|pair| pair[0].start == pair[1].start && pair[0].pitch == pair[1].pitch)
+    {
+        sort(&mut notes);
     }
-    for lane in &mut spans {
-        lane.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut end = f64::NEG_INFINITY;
-        for (_, stop) in lane {
-            end = end.max(*stop);
-            *stop = end;
-        }
-    }
-
     let mut out: Vec<Note> = Vec::with_capacity(notes.len());
     let mut previous = [None; 128];
-    for mut note in notes {
+    for note in notes {
         let pitch = note.pitch as usize;
-        let lane = &spans[pitch];
-        let next = lane.partition_point(|&(start, _)| start <= note.start + 1e-6);
-        if next > 0 && lane[next - 1].1 > note.start + 1e-6 {
-            continue;
-        }
-        if let Some(&(start, _)) = lane.get(next) {
-            note.length = note.length.min(start - note.start);
-        }
         if let Some(index) = previous[pitch] {
             let prior: &mut Note = &mut out[index];
             let gap = note.start - prior.start;
             if gap < 1e-6 {
+                // Reuse the retained note's identity and expression for the winning hit.
+                if matches!(prior.source, Source::Added(_))
+                    && matches!(note.source, Source::Existing(_))
+                {
+                    prior.source = note.source;
+                }
                 continue;
             }
-            prior.length = prior.length.min(gap);
+            prior.length = prior.length.min(gap.max(TOOL_MIN_LENGTH));
         }
         previous[pitch] = Some(out.len());
         out.push(note);
@@ -838,6 +925,9 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 
 fn bend(t: f64, tension: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
+    if tension.abs() < 1e-6 {
+        return t;
+    }
     let power = 1.0 + tension.abs() * 3.0;
     if tension >= 0.0 {
         t.powf(power)
@@ -878,8 +968,7 @@ impl Editor {
             let generate = &mut self.tools.generate;
             generate.open = true;
             generate.generator = false;
-            generate.tool = Some(index);
-            generate.scope = None;
+            generate.select_tool(index);
         }
     }
 
@@ -890,6 +979,13 @@ impl Editor {
         out: &mut Vec<Command>,
     ) -> bool {
         let target = clips.active.target;
+        let prefs = self.clip_panel;
+        let grid = STEPS[prefs.quantize_step.min(STEPS.len() - 1)].0
+            * if prefs.quantize_triplet {
+                2.0 / 3.0
+            } else {
+                1.0
+            };
         let targets: Vec<_> = std::iter::once(clips.active)
             .chain(
                 clips
@@ -905,7 +1001,7 @@ impl Editor {
                 clip: open.target,
                 context: ToolContext {
                     len: source_length(open.target),
-                    grid: self.edit_grid(open.target).step(open.target.clip.start),
+                    grid,
                     scale: self.scale,
                     bpm: open.target.song.tempo.bpm_at(open.target.clip.start),
                     seed: 1,
@@ -933,5 +1029,13 @@ impl Editor {
         self.note = self.note.filter(|note| self.selected_notes.contains(note));
         self.update_note_index(target);
         started
+    }
+}
+
+#[test]
+fn near_zero_tension_keeps_strum_and_warp_linear() {
+    for sign in [-1., 1.] {
+        assert_eq!(bend(0.5, sign * 5e-7), 0.5);
+        assert_ne!(bend(0.5, sign * 1e-6), 0.5);
     }
 }

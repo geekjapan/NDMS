@@ -3063,7 +3063,7 @@ impl Editor {
             },
         );
         if !generate_shown {
-            self.tools.generate.close();
+            self.tools.generate.hide();
         } else if !self.tools.generate.is_open() {
             panel.picked = Section::Notes;
             ui.ctx().request_repaint();

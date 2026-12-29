@@ -3,6 +3,7 @@
 use super::*;
 use eframe::egui::accesskit::{Action, ActionRequest, TreeUpdate};
 
+mod generate;
 mod multi_clip;
 mod multi_roll;
 mod pitch_expression;
@@ -246,7 +247,13 @@ impl Roll {
         let target = tree
             .nodes
             .iter()
-            .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+            .filter(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+            .min_by_key(|(_, node)| {
+                (
+                    node.label() != Some(label),
+                    !node.supports_action(Action::Click),
+                )
+            })
             .unwrap_or_else(|| {
                 panic!(
                     "missing {label}: {:?}",
@@ -894,8 +901,16 @@ fn every_generate_tool_edits_the_roll_through_apply_and_undo() {
             ),
             _ => unreachable!(),
         }
+        let applied = roll.session.document().manifest().clone();
         roll.undo();
         assert_eq!(roll.notes(0), original, "{tool}");
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &applied, "{tool}");
+        let dir = tempfile::tempdir().unwrap();
+        let saved =
+            ndms_storage::save_as(roll.session.document(), &dir.path().join("tool.nota")).unwrap();
+        let reopened = ProjectDocument::open(saved.root()).unwrap();
+        assert_eq!(reopened.manifest()["tracks"], applied["tracks"], "{tool}");
     }
 }
 
