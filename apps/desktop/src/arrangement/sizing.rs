@@ -495,7 +495,15 @@ impl Arrangement {
         if !reset && step.is_none() && !start_drag {
             return;
         }
-        let selected = self.header_selection(song, outline);
+        let selected = if track.kind == "Return" {
+            outline.rows[outline.regular_count..]
+                .iter()
+                .map(|&index| song.tracks[index].id)
+                .filter(|&id| self.headers.selected(id))
+                .collect()
+        } else {
+            self.header_selection(song, outline)
+        };
         let all = start_drag && track.kind != "Return" && ui.input(|input| input.modifiers.alt);
         let moving_edges = if all {
             outline.position(track) + 1

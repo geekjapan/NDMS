@@ -72,6 +72,53 @@ fn lane_seams_resize_tracks_and_returns_without_stealing_a_clip_drag() {
 }
 
 #[test]
+fn a_return_seam_resizes_the_selected_returns_only_and_resets_them_together() {
+    let mut ui = bare();
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":0,"name":"Channel"},
+        {"type":2,"name":"Room","returnIndex":0},
+        {"type":2,"name":"Echo","returnIndex":1},
+        {"type":2,"name":"Hall","returnIndex":2}
+    ]);
+    ui.app.workspace = Some(Workspace::new(
+        doc.with_manifest(manifest).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    let initial = ui.frame(vec![]);
+    click(
+        &mut ui,
+        widget(&initial, "Channel").center(),
+        Modifiers::NONE,
+    );
+    click(&mut ui, widget(&initial, "Room").center(), Modifiers::CTRL);
+    click(&mut ui, widget(&initial, "Echo").center(), Modifiers::SHIFT);
+    let from = lane(&initial, "Echo").center_bottom();
+    drag(&mut ui, from, from + vec2(0., 112.), Modifiers::ALT);
+    let tall = ui.frame(vec![]);
+    for name in ["Room", "Echo"] {
+        assert_eq!(lane(&tall, name).height(), 128.);
+    }
+    for _ in 0..40 {
+        ui.frame(vec![]);
+    }
+    let edge = lane(&tall, "Room").center_bottom();
+    click(&mut ui, edge, Modifiers::NONE);
+    click(&mut ui, edge, Modifiers::NONE);
+    let compact = ui.frame(vec![]);
+    for name in ["Room", "Echo"] {
+        assert_eq!(lane(&compact, name).height(), 30.);
+    }
+    for name in ["Channel", "Hall"] {
+        assert_eq!(lane(&tall, name).height(), 72.);
+        assert_eq!(lane(&compact, name).height(), 72.);
+    }
+    assert!(!ui.workspace().session.can_undo());
+}
+
+#[test]
 fn lane_seams_win_over_automation_and_time_mapping_and_persist_without_edits() {
     for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
         let mut ui = bare();
