@@ -576,188 +576,191 @@ fn f1775_reveal_requires_an_existing_canonical_directory_and_passes_literal_path
     }
 }
 
-#[test]
-fn f2085_defaults_suggest_picker_locations_without_registering_folders() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let documents = folder(&root, "書類");
-    let music = folder(&root, "Musik");
-    let projects = documents.join("NDMS Projects");
-    let samples = music.join("NDMS Samples");
-    let state = root.join("state");
-    let open = |tab| {
-        let mut browser = Browser::open(&state, tab);
-        assert!(
-            browser
-                .state
-                .library_locations
-                .set(super::super::user_dirs::Locations {
-                    projects: Some(projects.clone()),
-                    samples: Some(samples.clone()),
-                })
-                .is_ok()
-        );
-        browser.state.set_known_projects(std::iter::empty(), true);
-        browser
-    };
-
-    let mut browser = open(Tab::Settings);
-    let samples_label = format!("Default · {}", samples.display());
-    let projects_label = format!("Default · {}", projects.display());
-    assert!(has_label(&browser.frame(Vec::new()), &samples_label));
-    assert_eq!(
-        browser.state.audio_import_directory(),
-        Some(music.as_path())
-    );
-    let frame = browser.frame(Vec::new());
-    browser.click(&frame, "Projects", 0);
-    assert!(has_label(&browser.frame(Vec::new()), &projects_label));
-    assert_eq!(
-        browser.state.project_picker_directory(),
-        Some(documents.as_path())
-    );
-    assert!(!projects.exists());
-    assert!(!samples.exists());
-    assert!(!state.join("browser/settings.json").exists());
-
-    fs::create_dir(&projects).unwrap();
-    fs::create_dir(&samples).unwrap();
-    let unrelated_sample = samples.join("Unselected.mid");
-    fs::write(&unrelated_sample, []).unwrap();
-    let unrelated_project = projects.join("Unselected.nota");
-    ndms_storage::save_as(&ProjectDocument::new(), &unrelated_project).unwrap();
-    assert_eq!(
-        browser.state.project_picker_directory(),
-        Some(projects.as_path())
-    );
-    assert_eq!(
-        browser.state.audio_import_directory(),
-        Some(samples.as_path())
-    );
-    assert!(!browser.state.in_approved_folder(&unrelated_sample));
-    assert!(!browser.state.can_open_project(&unrelated_project, false));
-    assert!(!has_label(&browser.frame(Vec::new()), "Unselected"));
-
-    let custom_projects = folder(&root, "Selected projects");
-    let custom_samples = folder(&root, "Selected samples");
-    browser.state.set_projects_folder(&custom_projects).unwrap();
-    browser
-        .state
-        .approve_folder(&browser.ctx, &custom_samples)
-        .unwrap();
-    browser.frame(Vec::new());
-
-    let mut reopened = open(Tab::Projects);
-    let frame = reopened.frame(Vec::new());
-    assert_eq!(
-        reopened.state.project_picker_directory(),
-        Some(custom_projects.as_path())
-    );
-    assert_eq!(
-        reopened.state.audio_import_directory(),
-        Some(custom_samples.as_path())
-    );
-    reopened.click(&frame, "Clear", 0);
-    let frame = reopened.frame(Vec::new());
-    assert!(has_label(&frame, &projects_label));
-    assert_eq!(
-        reopened.state.project_picker_directory(),
-        Some(projects.as_path())
-    );
-    assert!(!reopened.state.can_open_project(&unrelated_project, false));
-
-    reopened.click(&frame, "Settings", 0);
-    let frame = reopened.frame(Vec::new());
-    reopened.click(&frame, "Remove from browser", 0);
-    let mut reopened = open(Tab::Settings);
-    assert!(has_label(&reopened.frame(Vec::new()), &samples_label));
-    assert_eq!(
-        reopened.state.project_picker_directory(),
-        Some(projects.as_path())
-    );
-    assert_eq!(
-        reopened.state.audio_import_directory(),
-        Some(samples.as_path())
-    );
-    assert!(!reopened.state.in_approved_folder(&unrelated_sample));
+struct Library {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    projects: PathBuf,
+    samples: PathBuf,
 }
 
-#[test]
-fn f2085_using_default_folders_requires_a_click_and_survives_restart() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let projects = folder(&folder(&root, "書類"), "NDMS Projects");
-    let project = projects.join("Demo.nota");
-    ndms_storage::save_as(&ProjectDocument::new(), &project).unwrap();
-    let music = folder(&root, "Relocated audio");
-    let samples = music.join("Musik/NDMS Samples");
-    #[cfg(unix)]
-    let suggested_samples = {
-        let alias = root.join("Known Music folder");
-        std::os::unix::fs::symlink(&music, &alias).unwrap();
-        alias.join("Musik/NDMS Samples")
-    };
-    #[cfg(not(unix))]
-    let suggested_samples = samples.clone();
-    let state = root.join("state");
-    let open = |tab| {
-        let mut browser = Browser::open(&state, tab);
-        assert!(
-            browser
-                .state
-                .library_locations
-                .set(super::super::user_dirs::Locations {
-                    projects: Some(projects.clone()),
-                    samples: Some(suggested_samples.clone()),
-                })
-                .is_ok()
-        );
+impl Library {
+    /// Synthetic Documents and Music folders, neither holding an NDMS folder yet.
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        Self {
+            projects: folder(&root, "書類").join("NDMS Projects"),
+            samples: folder(&root, "Musik").join("NDMS Samples"),
+            root,
+            _temp: temp,
+        }
+    }
+
+    fn open(&self, tab: Tab) -> Browser {
+        let mut browser = Browser::open(&self.root.join("state"), tab);
+        let locations = super::super::user_dirs::Locations {
+            projects: Some(self.projects.clone()),
+            samples: Some(self.samples.clone()),
+        };
+        assert!(browser.state.library_locations.set(locations).is_ok());
         browser.state.set_known_projects(std::iter::empty(), true);
         browser
-    };
+    }
 
-    let mut browser = open(Tab::Settings);
-    let frame = browser.frame(Vec::new());
-    assert!(!samples.exists());
-    assert!(!browser.state.can_open_project(&project, false));
-    assert!(!state.join("browser/settings.json").exists());
+    fn save_project(&self, folder: &Path, name: &str) -> PathBuf {
+        let path = folder.join(format!("{name}.nota"));
+        ndms_storage::save_as(&ProjectDocument::new(), &path).unwrap();
+        path
+    }
+}
 
-    browser.click(&frame, "Use default folder", 0);
-    browser.wait_for_scans();
-    assert!(samples.is_dir());
-    assert!(browser.state.in_approved_folder(&samples.join("Drum.wav")));
-    assert!(!browser.state.can_open_project(&project, false));
-    let frame = browser.frame(Vec::new());
-    assert!(!has_label(&frame, "Use default folder"));
-    browser.click(&frame, "Projects", 0);
-
-    let frame = browser.frame(Vec::new());
-    assert!(has_label(&frame, "Projects folder…"));
-    assert!(!has_label(&frame, "Demo"));
-    browser.click(&frame, "Use default folder", 0);
-    assert!(browser.state.can_open_project(&project, false));
+fn wait_for_label(browser: &mut Browser, label: &str) -> FullOutput {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let frame = browser.frame(Vec::new());
-        assert!(!has_label(&frame, "Use default folder"));
-        if has_label(&frame, "Demo") {
-            break;
+        if has_label(&frame, label) {
+            return frame;
         }
-        assert!(Instant::now() < deadline, "default project did not appear");
-        std::thread::sleep(Duration::from_millis(2));
+        assert!(Instant::now() < deadline, "{label} did not appear");
+        std::thread::yield_now();
     }
+}
 
-    let mut reopened = open(Tab::Projects);
-    assert!(reopened.state.can_open_project(&project, false));
-    assert_eq!(
-        reopened.state.preferences.default_folder.as_ref(),
-        Some(&samples)
-    );
-    assert!(reopened.state.in_approved_folder(&samples.join("Drum.wav")));
+#[test]
+fn f2085_first_start_creates_the_music_and_documents_folders_and_uses_them() {
+    let library = Library::new();
+    let (projects, samples) = (&library.projects, &library.samples);
+    let mut browser = library.open(Tab::Settings);
+    browser.wait_for_scans();
+    assert!(projects.is_dir() && samples.is_dir());
+    assert_eq!(browser.state.sample_pack_folder(), Some(samples));
+    assert!(browser.state.in_approved_folder(&samples.join("Drum.wav")));
+    assert_eq!(browser.state.audio_import_directory(), Some(&**samples));
+    assert_eq!(browser.state.project_picker_directory(), Some(&**projects));
+    let frame = browser.frame(Vec::new());
+    assert!(!has_label(&frame, "Use default folder"));
+
+    let project = library.save_project(projects, "Demo");
+    assert!(browser.state.can_open_project(&project, false));
+    browser.click(&frame, "Projects", 0);
+    let frame = wait_for_label(&mut browser, "Demo");
+    assert!(has_label(
+        &frame,
+        &format!("Default · {}", projects.display())
+    ));
+    assert!(!has_label(&frame, "Use default folder"));
+    assert!(!has_label(&frame, "Clear"));
+
+    // The next start keeps what the folders hold and brings back one that was deleted.
+    fs::remove_dir(samples).unwrap();
+    let mut reopened = library.open(Tab::Settings);
+    reopened.wait_for_scans();
+    assert_eq!(reopened.state.preferences.roots, [samples.clone()]);
+    assert!(samples.is_dir());
     assert!(!has_label(
         &reopened.frame(Vec::new()),
-        "Use default folder"
+        "NDMS Samples (Unavailable)"
     ));
+    assert!(reopened.state.can_open_project(&project, false));
+}
+
+#[test]
+fn f2085_chosen_folders_replace_the_defaults_and_one_sample_folder_always_stays() {
+    let library = Library::new();
+    let chosen_projects = folder(&library.root, "Selected projects");
+    let chosen_samples = folder(&library.root, "Selected samples");
+    let state = library.root.join("state");
+    let mut browser = Browser::open(&state, Tab::Settings);
+    browser.state.set_projects_folder(&chosen_projects).unwrap();
+    browser.drop_folders(&[&chosen_samples]);
+
+    let mut browser = library.open(Tab::Projects);
+    let frame = browser.frame(Vec::new());
+    assert!(
+        !library.samples.exists(),
+        "a chosen folder needs no default"
+    );
+    assert_eq!(
+        browser.state.project_picker_directory(),
+        Some(chosen_projects.as_path())
+    );
+    browser.click(&frame, "Clear", 0);
+    let project = library.save_project(&library.projects, "Demo");
+    browser.state.refresh_projects();
+    wait_for_label(&mut browser, "Demo");
+    assert_eq!(
+        browser.state.project_picker_directory(),
+        Some(library.projects.as_path())
+    );
+    assert!(browser.state.can_open_project(&project, false));
+
+    browser.state.select_tab(Tab::Settings);
+    let frame = browser.frame(Vec::new());
+    let remove = |frame: &FullOutput| {
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        tree.nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Remove from browser"))
+            .map(|(_, node)| node.is_disabled())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(remove(&frame), [true], "the last folder stays");
+    let last = Action::Remove(chosen_samples.clone());
+    browser.state.folder_action(&browser.ctx, last).unwrap();
+    assert_eq!(browser.state.preferences.roots, [chosen_samples.clone()]);
+
+    let second = folder(&library.root, "Second");
+    browser.drop_folders(&[&second]);
+    let frame = browser.frame(Vec::new());
+    assert_eq!(remove(&frame), [false, false]);
+    browser.click(&frame, "Remove from browser", 0);
+    assert_eq!(remove(&browser.frame(Vec::new())), [true]);
+    let reopened = library.open(Tab::Settings);
+    assert_eq!(reopened.state.sample_pack_folder(), Some(&second));
+    assert!(chosen_samples.is_dir() && !library.samples.exists());
+}
+
+#[test]
+fn f2085_a_default_folder_that_cannot_be_made_stays_an_offer_that_explains_why() {
+    let mut library = Library::new();
+    let blocked = library.root.join("Blocked");
+    fs::write(&blocked, b"a file, not a folder").unwrap();
+    library.projects = blocked.join("NDMS Projects");
+    library.samples = blocked.join("NDMS Samples");
+    let mut browser = library.open(Tab::Settings);
+    let frame = browser.frame(Vec::new());
+    assert!(
+        browser.state.notice.is_none(),
+        "starting up reports nothing"
+    );
+    assert!(browser.state.preferences.roots.is_empty());
+    assert!(!library.root.join("state/browser/settings.json").exists());
+    let mut offers = |browser: &mut Browser, frame: &FullOutput| {
+        let event = Browser::click_event(frame, "Use default folder", 0);
+        browser.render(RawInput {
+            events: vec![event],
+            ..Default::default()
+        });
+        let error = browser
+            .state
+            .pump(&browser.ctx, &mut browser.session, None, 0.0)
+            .unwrap_err();
+        assert!(
+            error.contains("Could not use the default folder"),
+            "{error}"
+        );
+    };
+    offers(&mut browser, &frame);
+    browser.state.select_tab(Tab::Projects);
+    let frame = browser.frame(Vec::new());
+    offers(&mut browser, &frame);
+
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    let frame = browser.frame(Vec::new());
+    browser.click(&frame, "Use default folder", 0);
+    assert!(library.projects.is_dir());
+    assert!(!has_label(&browser.frame(Vec::new()), "Use default folder"));
 }
 
 #[cfg(target_os = "linux")]
