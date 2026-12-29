@@ -728,6 +728,9 @@ pub(crate) struct Rhythm {
     pattern: Pattern,
     flashes: [f32; PADS],
     values: [f32; COUNT],
+    /// The latest played value of each control, heard while no editor holds it.
+    playing_values: [f32; COUNT],
+    held: [bool; COUNT],
     play_bank: usize,
     glue_coeffs: [f32; 3],
     glue_reduction: f32,
@@ -844,6 +847,8 @@ impl Rhythm {
             pattern,
             flashes: [0.0; PADS],
             values,
+            playing_values: values,
+            held: [false; COUNT],
             play_bank: (values[BANK] * 3.0).round() as usize,
             glue_coeffs,
             glue_reduction: 0.0,
@@ -913,7 +918,72 @@ impl Rhythm {
     }
 
     fn set_control(&mut self, index: usize, value: f32) {
-        if index >= COUNT || self.values[index] == value {
+        if index >= COUNT {
+            return;
+        }
+        self.playing_values[index] = value;
+        if !self.held[index] {
+            self.hear_control(index, value);
+        }
+    }
+
+    pub(crate) fn preview_parameter(&mut self, index: usize, value: Option<f32>) {
+        if index >= COUNT {
+            return;
+        }
+        if (MACRO..BANK).contains(&index) {
+            let slot = index - MACRO;
+            for i in 0..self.macros[slot].len() {
+                let mapping = self.macros[slot][i];
+                let value = value.map(|value| mapping.value(value));
+                match mapping.target {
+                    Target::Parameter(index) => self.hold_control(index, value),
+                    Target::Effect {
+                        pad,
+                        insert,
+                        parameter,
+                    } => {
+                        self.effects[pad][insert]
+                            .effect
+                            .preview_parameter(parameter, value);
+                    }
+                }
+            }
+        }
+        self.hold_control(index, value);
+    }
+
+    fn hold_control(&mut self, index: usize, value: Option<f32>) {
+        self.held[index] = value.is_some();
+        self.hear_control(index, value.unwrap_or(self.playing_values[index]));
+    }
+
+    pub(crate) fn visit_effects(&self, mut visit: impl FnMut(usize, usize, &Effect)) {
+        for (pad, chain) in self.effects.iter().enumerate() {
+            for insert in chain.iter().filter(|insert| !insert.bypassed) {
+                visit(pad, insert.slot, &insert.effect);
+            }
+        }
+    }
+
+    pub(crate) fn preview_effect(
+        &mut self,
+        pad: usize,
+        slot: usize,
+        parameter: u32,
+        value: Option<f32>,
+    ) {
+        if let Some(insert) = self
+            .effects
+            .get_mut(pad)
+            .and_then(|chain| chain.iter_mut().find(|insert| insert.slot == slot))
+        {
+            insert.effect.preview_parameter(parameter, value);
+        }
+    }
+
+    fn hear_control(&mut self, index: usize, value: f32) {
+        if self.values[index] == value {
             return;
         }
         self.values[index] = value;
@@ -1000,6 +1070,10 @@ impl VoiceEngine for Rhythm {
         Some(self)
     }
 
+    fn rhythm(&self) -> Option<&Rhythm> {
+        Some(self)
+    }
+
     fn can_continue_midi_routing(&self) -> bool {
         self.inserts_hand_over
             || self
@@ -1059,7 +1133,7 @@ impl VoiceEngine for Rhythm {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if (MACRO..BANK).contains(&index) {
             // A direct lane may have overwritten a target since the last piece.
-            self.values[index] = value;
+            self.set_control(index, value);
             let slot = index - MACRO;
             for i in 0..self.macros[slot].len() {
                 let mapping = self.macros[slot][i];

@@ -9,15 +9,18 @@ use std::{
 };
 
 use eframe::egui::{self, Ui};
+use ndms_engine::{RackAddress, RackControl};
 use ndms_project::ProjectDocument;
-use ndms_racks::RackKind;
+use ndms_racks::{HostedEffectAddress, RackKind};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RhythmEdit, Stamp};
 use serde_json::{Value, json};
 
 use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
-        aurora, device_name, grain, mosaic,
+        aurora, device_name,
+        effect_panel::preview::Audition,
+        grain, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
         registered_slug, sampler, twin,
     },
@@ -280,8 +283,9 @@ impl Page {
                     ..
                 } = context;
                 let params = self.generic.as_deref().unwrap_or(params);
+                let audition = address.audition(parent, chain);
                 ui.push_id(chain.session.stamp().revision, |ui| {
-                    parameter_groups(ui, params, None, |index, value| {
+                    parameter_groups(ui, params, None, Some(audition), |index, value| {
                         let values = vec![(index, value as f32)];
                         if matches!(self.panel, Some(NativePanel::Sampler(_))) {
                             address.write_sampler(parent, None, None, values, commands);
@@ -319,8 +323,7 @@ impl Page {
             operator, pendulum, pentad, physical, synth, twin, volt,
         };
 
-        // Rack slots have no track device ID. Session identities start at one.
-        let id: DeviceId = serde_json::from_value(json!(0)).expect("unassigned device ID");
+        let id = rack_child_device();
         let card = Card {
             id,
             stage: self.stage,
@@ -347,19 +350,24 @@ impl Page {
                     }
                     _ => None,
                 };
-                let mut view = destination.clone().map(|destination| {
-                    let ir = match &self.panel {
-                        Some(NativePanel::Chamber(ir)) => Some(ir.as_ref()),
-                        _ => None,
-                    };
-                    effect_panel::View::RackChamber(destination, ir)
-                });
-                if self.builtin == 15 && matches!(address, ChildAddress::Rack { .. }) {
-                    view = Some(effect_panel::View::RackStrata(match &self.panel {
-                        Some(NativePanel::Strata(saved)) => Some(saved),
-                        _ => None,
-                    }));
-                }
+                let audition = address.audition(parent, chain);
+                let view = match destination.clone() {
+                    Some(destination) => {
+                        let ir = match &self.panel {
+                            Some(NativePanel::Chamber(ir)) => Some(ir.as_ref()),
+                            _ => None,
+                        };
+                        effect_panel::View::RackChamber(destination, ir, audition)
+                    }
+                    None if self.builtin == 15 && matches!(address, ChildAddress::Rack { .. }) => {
+                        let saved = match &self.panel {
+                            Some(NativePanel::Strata(saved)) => Some(saved),
+                            _ => None,
+                        };
+                        effect_panel::View::RackStrata(saved, audition)
+                    }
+                    None => effect_panel::View::Child(audition),
+                };
                 let live = meters
                     .filter(|_| parent.value["bypassed"] != true && self.value["bypassed"] != true)
                     .and_then(|m| address.effect_readback(parent, chain, m));
@@ -381,7 +389,7 @@ impl Page {
                     params,
                     &mut edits,
                     live.map(|live| (live.rate, live.observer)),
-                    view,
+                    Some(view),
                 );
                 let file_request = match request {
                     Some(effect_panel::Request::LoadIr(path)) => {
@@ -641,6 +649,10 @@ impl Page {
                 }
             }
         });
+        let audition = address.audition(parent, chain);
+        for (index, value, released) in crate::record::parameters::take_touches_of(ui.ctx(), id) {
+            audition.number_touch(ui.ctx(), index, value, released);
+        }
         let mut values: Vec<(usize, f32)> = Vec::new();
         let mut set = |index, value| {
             if !address.supports_parameter(self.builtin, index) {
@@ -712,6 +724,36 @@ impl Page {
 }
 
 impl ChildAddress {
+    fn audition(self, parent: Card<'_>, context: Chain<'_>) -> Audition {
+        let Chain { session, track, .. } = context;
+        let (drum, chain, stage, slot) = match self {
+            Self::Rack {
+                outer_chain,
+                chain,
+                stage,
+                slot,
+            } => (outer_chain, chain, stage, slot),
+            Self::Rhythm { voice, index } => {
+                return Audition::rhythm_voice(session, track, voice, index);
+            }
+        };
+        let control = match stage {
+            DeviceKind::Audio => {
+                let child = HostedEffectAddress { drum, chain, slot };
+                return Audition::rack_child(session, track, parent.id, child);
+            }
+            DeviceKind::Instrument => RackControl::Instrument(chain),
+            DeviceKind::Midi => RackControl::Midi { chain, slot },
+        };
+        let rack = match (drum, parent.stage) {
+            (Some(outer), _) => RackAddress::Drum(outer),
+            (None, DeviceKind::Instrument) => RackAddress::Instrument,
+            (None, DeviceKind::Audio) => RackAddress::Audio(parent.slot),
+            (None, DeviceKind::Midi) => RackAddress::Midi(parent.slot),
+        };
+        Audition::rack_control(session, track, rack, control)
+    }
+
     fn instrument_chain(self, parent: RackKind) -> Option<(Option<usize>, usize)> {
         match self {
             Self::Rack {
@@ -750,7 +792,7 @@ impl ChildAddress {
         }
     }
 
-    fn resolve(self, parent: Card<'_>, context: Chain<'_>) -> Option<Page> {
+    pub(super) fn resolve(self, parent: Card<'_>, context: Chain<'_>) -> Option<Page> {
         let (stage, builtin, location, params, bypass, view, value, panel) = match self {
             Self::Rack {
                 outer_chain,
@@ -1168,6 +1210,11 @@ pub(in crate::devices_editor) fn rack_command(
         },
         None => Command::EditRack { rack, edit },
     }
+}
+
+/// Rack slots have no track device ID. Session identities start at one.
+pub(in crate::devices_editor) fn rack_child_device() -> DeviceId {
+    serde_json::from_value(json!(0)).expect("unassigned device ID")
 }
 
 fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {

@@ -22,7 +22,6 @@ mod wire;
 use wire::{ReleaseBook, WireState};
 
 const CAPACITY: usize = 4096;
-const MAX_ROUTES: usize = 32;
 const IDLE: Duration = Duration::from_millis(1);
 const RETRY: Duration = Duration::from_secs(1);
 const PRESENCE_INTERVAL: Duration = Duration::from_millis(250);
@@ -406,9 +405,6 @@ fn prepare_bindings(
         let channel = settings["channel"].as_u64().unwrap_or(1);
         if instrument["kind"].as_i64() != Some(19) || channel > 16 {
             continue;
-        }
-        if bindings.len() == MAX_ROUTES {
-            break;
         }
         let previous = previous
             .get(&id)

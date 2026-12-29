@@ -2,12 +2,14 @@
 
 use eframe::egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Shape};
 use ndms_effects::{Effect, EffectObserver};
+use ndms_engine::{EffectId, EffectTarget, NodeId};
 use ndms_session::{Command, DeviceKind, ProjectSession};
 
 use super::*;
 use crate::devices_editor::{
     effect_panel::{Card, Request, tests::session},
     parameters::{parameter_groups, parameters},
+    take_effect_previews,
     tests::{find_text_position, test_context, text_position},
 };
 
@@ -41,6 +43,24 @@ fn frame(
     observer: Option<&EffectObserver>,
     scope: &[f32],
 ) -> (FullOutput, Option<Request>) {
+    frame_in(
+        ctx,
+        session,
+        events,
+        observer,
+        scope,
+        egui::vec2(175.0, 440.0),
+    )
+}
+
+fn frame_in(
+    ctx: &Context,
+    session: &ProjectSession,
+    events: Vec<Event>,
+    observer: Option<&EffectObserver>,
+    scope: &[f32],
+    size: egui::Vec2,
+) -> (FullOutput, Option<Request>) {
     let track = session.track_id(0).unwrap();
     let stage = DeviceKind::Audio;
     let value = &session.document().manifest()["tracks"][0]["devices"][0];
@@ -49,7 +69,7 @@ fn frame(
     let mut request = None;
     let frame = ctx.run(
         RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(175.0, 440.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(ctx.input(|input| input.time) + 0.1),
             events,
             ..Default::default()
@@ -58,6 +78,9 @@ fn frame(
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut commands = Vec::new();
                 let mut panel = Panel {
+                    audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                        session, id,
+                    ),
                     ctx: ui.ctx().clone(),
                     card: Card {
                         id,
@@ -117,7 +140,7 @@ fn strata_named_loop_controls_survive_undo_redo_and_reload() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    parameter_groups(ui, &params, None, |index, value| {
+                    parameter_groups(ui, &params, None, None, |index, value| {
                         commands.push(Command::SetDeviceParameter {
                             device,
                             index,
@@ -659,7 +682,10 @@ fn rack_strata_shows_its_own_stored_loop_and_a_rhythm_voice_offers_no_recording(
         };
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let view = rack.map(super::super::View::RackStrata);
+                let view = rack.map(|saved| {
+                    let audition = super::super::preview::Audition::silent(&song);
+                    super::super::View::RackStrata(saved, audition)
+                });
                 request = super::super::show(ui, card, &song, &params, &mut vec![], None, view);
             });
         });
@@ -746,7 +772,22 @@ fn gain_drag_emits_once_for_the_original_take_and_mute_targets_one_layer() {
                 .1
                 .is_none()
         );
+        take_effect_previews(&ctx, &song);
         assert!(run(vec![Event::PointerMoved(end)]).1.is_none());
+        // StrataDeviceBody.cs:237-239 sends every step of the drag to the playing loop.
+        let held = take_effect_previews(&ctx, &song);
+        let [(target, layer, gain)] = held[..] else {
+            panic!("{held:?}")
+        };
+        assert_eq!(layer, ndms_effects::STRATA_LAYER_GAIN);
+        assert_eq!(
+            target,
+            EffectTarget::Insert(EffectId {
+                node: NodeId::Track(0),
+                slot: Some(0),
+            })
+        );
+        assert!((-24.0..-8.0).contains(&gain));
         if stale {
             let before = observer.strata_status().unwrap().take;
             assert!(effect.device_action(7, 1, -3.));
@@ -760,13 +801,114 @@ fn gain_drag_emits_once_for_the_original_take_and_mute_targets_one_layer() {
                 panic!("missing gain")
             };
             assert_eq!((change.id, change.index), (7, 0));
-            assert!(change.value < -8.);
+            assert_eq!(change.value, gain);
         }
+        take_effect_previews(&ctx, &song);
         assert!(run(vec![]).1.is_none());
+        assert!(take_effect_previews(&ctx, &song).is_empty());
     }
     let mute = text_position(&run(vec![]).0.shapes, "Mute");
     let Some(Request::DeviceAction(change)) = run(click(mute, PointerButton::Primary)).1 else {
         panic!("missing mute");
     };
     assert_eq!((change.id, change.index, change.value), (6, 0, 1.));
+}
+
+#[test]
+fn every_recorded_layer_holds_the_gain_its_release_saves() {
+    const COUNT: usize = 8;
+    let mut bytes = Vec::new();
+    for word in [1_i32, 32_000, 2, 1, COUNT as i32] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    for layer in 0..COUNT {
+        bytes.extend_from_slice(&(-(layer as f32)).to_le_bytes());
+        // A muted layer keeps its gain control.
+        for word in [i32::from(layer == 3), 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    for layer in 0..COUNT {
+        for sample in [0.25_f32, 0.125, -0.3, 0.1] {
+            bytes.extend_from_slice(&(sample / (layer + 1) as f32).to_le_bytes());
+        }
+    }
+    let ctx = test_context();
+    ctx.enable_accesskit();
+    let song = session(15);
+    let mut effect = Effect::prepare_with_state(
+        &song.document().manifest()["tracks"][0]["devices"][0],
+        Some(&bytes),
+        32_000,
+        128,
+    )
+    .unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let run = |events| {
+        let mut scope = [0.0; 35];
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        frame_in(
+            &ctx,
+            &song,
+            events,
+            Some(&observer),
+            &scope,
+            egui::vec2(175., 1400.),
+        )
+    };
+    let nodes = run(vec![])
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    for layer in 0..COUNT {
+        let label = format!("Layer {} gain", layer + 1);
+        let bounds = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label.as_str()))
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1
+            .bounds()
+            .unwrap();
+        let y = ((bounds.y0 + bounds.y1) / 2.) as f32;
+        let start = Pos2::new(bounds.x1 as f32 - 12., y);
+        let mut held = 0.;
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(
+            run(vec![Event::PointerMoved(start), pointer(start, true)])
+                .1
+                .is_none()
+        );
+        for x in [bounds.x0 as f32 + 40., bounds.x0 as f32 + 20.] {
+            take_effect_previews(&ctx, &song);
+            assert!(
+                run(vec![Event::PointerMoved(Pos2::new(x, y))]).1.is_none(),
+                "{label} saved while held"
+            );
+            let touches = take_effect_previews(&ctx, &song);
+            let [(_, index, gain)] = touches[..] else {
+                panic!("{label}: {touches:?}")
+            };
+            assert_eq!(
+                index,
+                ndms_effects::STRATA_LAYER_GAIN + layer as u32,
+                "{label}"
+            );
+            assert_ne!(gain, held);
+            held = gain;
+        }
+        let end = Pos2::new(bounds.x0 as f32 + 20., y);
+        let Some(Request::DeviceAction(change)) = run(vec![pointer(end, false)]).1 else {
+            panic!("{label} did not save")
+        };
+        assert_eq!((change.id, change.index), (7, layer as i32));
+        assert_eq!(change.value, held, "{label}");
+        take_effect_previews(&ctx, &song);
+    }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use eframe::egui::{self, Color32, Id, Painter, Rect, Shape, Stroke, Ui};
+use eframe::egui::{self, Color32, Id, Painter, Pos2, Rect, Shape, Stroke, Ui};
 
 use super::{
     CURVE, Controls, Linear, Log, PERCENT, Panel, choices, mark, message, note, on, read, sample,
@@ -113,6 +113,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
         });
     }
 }
+
+/// The press, the pointer and the peak that a dragged cursor snapped to.
+type Snap = (ndms_session::Stamp, Pos2, Pos2, f32);
 
 fn span_ms(panel: &Panel<'_>) -> f64 {
     8. * 0.02 * 1000_f64.powf(panel.value(15))
@@ -365,11 +368,25 @@ fn draw_triggered(
         });
         if let Some((cursor, positions)) = grabbed {
             let position = x_fraction(rect, g.at.x);
-            let position = if on(panel, 28) {
-                capture.map_or(position, |capture| snap(&capture.trace, position))
-            } else {
-                position
+            // LensViews.cs:350-363 snaps as the pointer moves. The running trace, and a release
+            // that does not move, leave the cursor on the peak it already holds.
+            let peak = id.with("snapped-cursor");
+            let position = match ui.data(|data| data.get_temp::<Snap>(peak)) {
+                _ if !on(panel, 28) => position,
+                Some((stamp, start, at, held))
+                    if (stamp, start, at) == (panel.stamp, g.start, g.at) =>
+                {
+                    held
+                }
+                _ => capture.map_or(position, |capture| snap(&capture.trace, position)),
             };
+            ui.data_mut(|data| {
+                if g.commit {
+                    data.remove::<Snap>(peak);
+                } else {
+                    data.insert_temp::<Snap>(peak, (panel.stamp, g.start, g.at, position));
+                }
+            });
             positions[cursor] = panel.edit(g, 26 + cursor, f64::from(position)) as f32;
         } else if (g.start.y - voltage_y(main, trigger, volts)).abs() <= 8.0 {
             let next = 0.5 + 2.0 * volts * (main.center().y - g.at.y) / main.height();

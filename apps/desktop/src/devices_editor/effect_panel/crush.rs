@@ -742,6 +742,11 @@ mod tests {
                         ui.data_mut(|data| data.insert_temp(ui.id().with("graph-tabs"), 1_usize));
                         let mut edits = vec![];
                         let mut panel = Panel {
+                            audition:
+                                crate::devices_editor::effect_panel::preview::Audition::insert(
+                                    &song,
+                                    song.device_id(track, stage, 0).unwrap(),
+                                ),
                             ctx: ui.ctx().clone(),
                             card: super::super::super::Card {
                                 id: song.device_id(track, stage, 0).unwrap(),

@@ -9,10 +9,11 @@ use ndms_racks::Payload;
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, object};
-use crate::identity::DevicePosition;
 use crate::{
     Command, CommandSnapshot, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError,
-    Stamp, device, rack_edit, rack_transactions,
+    Stamp,
+    device::{self, Location},
+    rack_edit, rack_transactions,
 };
 
 const STRATA: i32 = 15;
@@ -47,8 +48,8 @@ impl StrataTarget {
     fn read(self, candidate: &Candidate<'_>) -> Result<Option<Vec<u8>>, SessionError> {
         match self {
             Self::Insert(device) => {
-                let pos = insert(candidate, device)?;
-                read_state(&candidate.document, device::get(candidate, pos))
+                let location = insert(candidate, device)?;
+                read_state(&candidate.document, location.node(&candidate.manifest))
             }
             Self::Rack {
                 rack,
@@ -56,9 +57,9 @@ impl StrataTarget {
                 chain,
                 slot,
             } => {
-                let pos = device::Location::resolve(&candidate.ids, rack)?;
-                let row = pos.node(&candidate.manifest);
-                let mut state = rack_edit::read_at(&candidate.document, row, pos)?;
+                let location = Location::resolve(&candidate.ids, rack)?;
+                let row = location.node(&candidate.manifest);
+                let mut state = rack_edit::read_at(&candidate.document, row, location)?;
                 let child = rack_transactions::builtin_effect(
                     &mut state,
                     outer_chain,
@@ -82,8 +83,8 @@ impl StrataTarget {
     ) -> Result<(), SessionError> {
         match self {
             Self::Insert(device) => {
-                let pos = insert(candidate, device)?;
-                replace_state(candidate, pos, bytes)
+                let location = insert(candidate, device)?;
+                replace_state(candidate, location, bytes)
             }
             Self::Rack {
                 rack,
@@ -91,23 +92,23 @@ impl StrataTarget {
                 chain,
                 slot,
             } => {
-                let pos = device::Location::resolve(&candidate.ids, rack)?;
-                let row = pos.node(&candidate.manifest);
+                let location = Location::resolve(&candidate.ids, rack)?;
+                let row = location.node(&candidate.manifest);
                 let previous = row["state"].as_str().map(str::to_owned);
-                let mut state = rack_edit::read_at(&candidate.document, row, pos)?;
+                let mut state = rack_edit::read_at(&candidate.document, row, location)?;
                 rack_transactions::builtin_effect(&mut state, outer_chain, chain, slot, STRATA)?
                     .payload = Payload::Bytes(bytes.unwrap_or_default().to_vec());
                 candidate.state_prune_candidates.extend(previous);
-                rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)
+                rack_edit::stage_with_hosted(candidate, location, rack, &state, None)
             }
         }
     }
 }
 
-fn insert(candidate: &Candidate<'_>, device: DeviceId) -> Result<DevicePosition, SessionError> {
-    let pos = device::position(candidate, device)?;
-    require_strata(device::get(candidate, pos), pos.kind)?;
-    Ok(pos)
+fn insert(candidate: &Candidate<'_>, device: DeviceId) -> Result<Location, SessionError> {
+    let location = Location::resolve(&candidate.ids, device)?;
+    require_strata(location.node(&candidate.manifest), location.kind())?;
+    Ok(location)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,13 +193,9 @@ impl StrataStateInfo {
 impl ProjectSession {
     /// Reads the stored Strata blob by stable device ID, without decoding the PCM.
     pub fn strata_state(&self, device: DeviceId) -> Result<Option<Vec<u8>>, SessionError> {
-        let pos = self
-            .current
-            .ids
-            .device_position(device)
-            .ok_or(SessionError::UnknownDevice(device))?;
-        let node = device::node(self.document().manifest(), pos);
-        require_strata(node, pos.kind)?;
+        let location = Location::resolve(&self.current.ids, device)?;
+        let node = location.node(self.document().manifest());
+        require_strata(node, location.kind())?;
         read_state(self.document(), node)
     }
 
@@ -332,10 +329,10 @@ fn require_strata(node: &Value, kind: DeviceKind) -> Result<(), SessionError> {
 
 fn replace_state(
     candidate: &mut Candidate<'_>,
-    pos: DevicePosition,
+    location: Location,
     bytes: Option<&[u8]>,
 ) -> Result<(), SessionError> {
-    let node = device::get(candidate, pos);
+    let node = location.node(&candidate.manifest);
     if bytes.is_none() && (node["state"].is_null() || node["state"].as_str() == Some("")) {
         return Ok(());
     }
@@ -343,7 +340,7 @@ fn replace_state(
     let reference = bytes
         .map(|bytes| candidate.stage_tracked_state(bytes))
         .transpose()?;
-    let fields = object(device::get_mut(candidate, pos)?, "Strata effect")?;
+    let fields = object(location.get_mut(candidate)?, "Strata effect")?;
     if let Some(reference) = reference {
         fields.insert("state".into(), json!(reference));
     } else {

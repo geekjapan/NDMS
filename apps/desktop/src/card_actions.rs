@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use eframe::egui::Context;
+use ndms_engine::{EffectId, NodeId};
 use ndms_media::Audio;
 use ndms_project::PreparedAudio;
 use ndms_session::{
@@ -23,7 +24,7 @@ use crate::{
 pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;
-pub(super) use strata::Capture;
+pub(super) use strata::{Capture, Take as StrataTake};
 
 pub(super) struct Job {
     storing_loop: bool,
@@ -54,7 +55,7 @@ impl EffectTarget {
             .any(|stage| session.device_id(self.track, stage, self.slot) == Some(self.device))
     }
 
-    fn resolve(&self, session: &ProjectSession) -> Option<(usize, u32)> {
+    fn resolve(&self, session: &ProjectSession) -> Option<(EffectId, u32)> {
         let stage = if matches!(self.request, EffectRequest::LoadGrain(_)) {
             DeviceKind::Instrument
         } else {
@@ -65,15 +66,32 @@ impl EffectTarget {
         {
             return None;
         }
-        let index = session.track_index(self.track)?;
-        let track = &session.document().manifest()["tracks"][index];
-        let node = devices_editor::stage_values(track, stage).get(self.slot)?;
+        let owner = devices_editor::node_id(session, self.track)?;
+        let manifest = session.document().manifest();
+        let row = match owner {
+            NodeId::Track(index) => &manifest["tracks"][index],
+            NodeId::Master => &manifest["master"],
+        };
+        let node = devices_editor::stage_values(row, stage).get(self.slot)?;
         if node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {
             return None;
         }
         let kind = devices_editor::builtin_kind(stage, node)?;
-        Some((index, u32::try_from(kind).ok()?))
+        let effect = EffectId {
+            node: owner,
+            slot: Some(self.slot),
+        };
+        Some((effect, u32::try_from(kind).ok()?))
     }
+}
+
+fn insert_row(session: &ProjectSession, effect: EffectId) -> &serde_json::Value {
+    let manifest = session.document().manifest();
+    let owner = match effect.node {
+        NodeId::Track(index) => &manifest["tracks"][index],
+        NodeId::Master => &manifest["master"],
+    };
+    &owner["devices"][effect.slot.unwrap_or_default()]
 }
 
 fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
@@ -466,10 +484,8 @@ impl Desktop {
             if target.stamp != session.stamp() || !is_parent {
                 return Err("The rack changed. Select it again.".into());
             }
-            let node = match session.track_index(target.track) {
-                Some(index) => ndms_engine::NodeId::Track(index),
-                None => ndms_engine::NodeId::Master,
-            };
+            let node = devices_editor::node_id(session, target.track)
+                .ok_or("The rack changed. Select it again.")?;
             let slot = match rack {
                 ndms_engine::RackAddress::Audio(slot) => Some(slot),
                 _ => None,
@@ -477,7 +493,7 @@ impl Desktop {
             let place = strata::Place {
                 track: target.track,
                 target: strata,
-                effect: ndms_engine::EffectId { node, slot },
+                effect: EffectId { node, slot },
                 rack: Some(rack),
                 bypassed,
             };
@@ -495,30 +511,26 @@ impl Desktop {
             });
             return Ok(());
         }
-        let (track, kind) = target
+        let (effect, kind) = target
             .resolve(session)
             .ok_or("The device changed. Select it again.")?;
         if let EffectRequest::DeviceAction(action) = &target.request {
             if kind == 15 {
-                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
                 let place = strata::Place {
                     track: target.track,
                     target: target.device.into(),
-                    effect: ndms_engine::EffectId {
-                        node: ndms_engine::NodeId::Track(track),
-                        slot: Some(target.slot),
-                    },
+                    effect,
                     rack: None,
-                    bypassed: row["bypassed"] == true,
+                    bypassed: insert_row(session, effect)["bypassed"] == true,
                 };
                 return self.strata_action(ctx, target.stamp, place, *action);
             }
             self.playback
-                .submit_card_action(session, track, target.slot, kind, *action)
+                .submit_card_action(session, effect, kind, *action)
                 .map_err(str::to_owned)?;
             // Queue the meter reset against the current graph before editing Gain changes its stamp.
             if (kind, action.id) == (4, 1) {
-                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
+                let row = insert_row(session, effect);
                 if row["params"][0].as_f64().unwrap_or_default() == 0.0 {
                     return Ok(());
                 }
@@ -715,6 +727,9 @@ impl Desktop {
                                 change
                             };
                             self.revision_changed_for_graph(ctx, change);
+                        }
+                        if storing_loop {
+                            self.recording.strata_settled();
                         }
                         self.status(format!("Updated the {label}."));
                     }

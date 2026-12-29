@@ -1042,6 +1042,77 @@ mod capture {
     }
 
     #[test]
+    fn a_running_master_card_records_its_loop_and_resets_its_gain() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"instrument":{"kind":0},"midiClips":[
+                    {"startBeat":0,"lengthBeats":64,"notes":[
+                        {"pitch":60,"start":0,"length":32,"velocity":0.8}]}]}],
+                "master":{"devices":[
+                    {"builtinKind":15,"params":[100,0,1,0,0,0,0,0]},
+                    {"builtinKind":4,"params":[6,0,100,0,120,0,0]}]}
+            }))
+            .unwrap();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        wait(&mut app, &ctx, |a| {
+            ready(a) && a.playback.playing && a.playback.beat > 0.0
+        });
+        let request = |app: &Desktop, slot, id, value| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            EffectTarget {
+                stamp: session.stamp(),
+                track: ndms_session::TrackId::MASTER,
+                device: session.master_audio_device_id(slot).unwrap(),
+                slot,
+                request: EffectRequest::DeviceAction(ndms_effects::DeviceAction {
+                    id,
+                    index: 0,
+                    value,
+                }),
+            }
+        };
+        let status = |app: &Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let meters = app.playback.device_meters(session)?;
+            let master = ndms_session::TrackId::MASTER;
+            meters.effect(session, master, 0)?.1.strata_status()
+        };
+        let record = request(&app, 0, 0, 0.0);
+        app.card_request(&ctx, record).unwrap();
+        wait(&mut app, &ctx, |app| {
+            status(app).is_some_and(|s| s.recording)
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let close = request(&app, 0, 2, 0.0);
+        app.card_request(&ctx, close).unwrap();
+        wait(&mut app, &ctx, ready);
+        let gain = request(&app, 0, 7, -6.0);
+        app.card_request(&ctx, gain).unwrap();
+        wait(&mut app, &ctx, ready);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let strata = session.master_audio_device_id(0).unwrap();
+        let state = session.strata_state(strata).unwrap().unwrap();
+        let info =
+            ndms_session::StrataStateInfo::read(&mut state.as_slice(), state.len() as u64).unwrap();
+        assert_eq!(info.layers.len(), 1);
+        assert_eq!(info.layers[0].gain_db, -6.0);
+
+        let reset = request(&app, 1, 1, 0.0);
+        app.card_request(&ctx, reset).unwrap();
+        wait(&mut app, &ctx, ready);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let master = &session.document().manifest()["master"]["devices"];
+        assert_eq!(master[1]["params"][0], 0.0);
+    }
+
+    #[test]
     fn output_replaced_during_copy_reloads_the_committed_strata_loop() {
         let (mut app, ctx) = running();
         let record = strata_request(&app, 0, 0, 0.0);

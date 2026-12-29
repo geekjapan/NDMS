@@ -12,7 +12,11 @@ use ndms_instruments::{SamplerLoopMode, SamplerPlayback, SamplerProgram, Sampler
 use ndms_racks::EmbeddedSample;
 use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
 
-use super::{Card, Chain, envelope, filter_graph, parameters::Parameter, sample_selector};
+use super::{
+    Card, Chain, envelope, filter_graph,
+    parameters::{Parameter, child_touch, held_slider, instrument_control, record_touch},
+    sample_selector,
+};
 use crate::theme;
 
 mod modulation;
@@ -541,27 +545,21 @@ impl Controls<'_> {
 
     fn sliders(self, ui: &mut Ui, commands: &mut Vec<Command>, entries: &[(&str, usize)]) {
         for &(label, index) in entries {
-            let mut value = self.value(index);
-            let response = ui
+            let stamp = self.chain.session.stamp();
+            let (changed, response, touch) = ui
                 .scope(|ui| {
                     ui.spacing_mut().slider_width =
                         (ui.available_width() * 0.48).clamp(35.0, 100.0);
                     let label = ui.label(label);
-                    ui.add(egui::Slider::new(&mut value, 0.0..=1.0))
-                        .labelled_by(label.id)
+                    held_slider(ui, stamp, self.value(index), |ui, value| {
+                        ui.add(egui::Slider::new(value, 0.0..=1.0))
+                            .labelled_by(label.id)
+                    })
                 })
                 .inner;
-            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
-            if response.dragged() || response.drag_stopped() {
-                super::parameters::record_touch(
-                    ui,
-                    self.card,
-                    self.chain,
-                    index,
-                    Some((value, response.drag_stopped())),
-                );
-            }
-            if response.changed() {
+            instrument_control(ui, &response, self.card, self.chain, index);
+            record_touch(ui, self.card, self.chain, index, touch);
+            if let Some(value) = changed {
                 self.set(commands, index, value);
             }
         }
@@ -586,6 +584,16 @@ impl Controls<'_> {
         let mut current = (self.value(index) * steps).round() as usize;
         if choose(ui, label, &mut current, choices) {
             self.set(commands, index, current as f64 / steps);
+        }
+    }
+
+    /// Range and loop points held on the waveform or in a field.
+    fn hold_bounds(self, ui: &Ui, saved: Bounds, held: Bounds, frames: usize) {
+        for (i, &(_, index)) in MARKERS.iter().enumerate() {
+            if saved.0[i] != held.0[i] {
+                let value = held.0[i] as f64 / frames as f64;
+                child_touch(ui, self.card, self.chain, index, value);
+            }
         }
     }
 
@@ -691,6 +699,7 @@ fn sample_page(
         },
     ) {
         match change {
+            Change::Held(value) => controls.hold_bounds(ui, bounds, value, n),
             Change::Bounds(value) => next = value,
             Change::InsertCut(frame) => add_cut(program, bounds, frame),
             Change::Cut { index, frame } => edit_cut(program, bounds, index, frame),
@@ -732,6 +741,9 @@ fn sample_page(
         }
     });
     next = sample.window.range_fields(ui, next, n);
+    if let Some(held) = sample.window.draft {
+        controls.hold_bounds(ui, bounds, held, n);
+    }
     controls.flag(ui, commands, "Reverse", 6);
     next = slicing::show(ui, stamp, sample, program, bounds, next);
     controls.set_bounds(commands, bounds, next, n);

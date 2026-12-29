@@ -46,6 +46,14 @@ impl Place {
     }
 }
 
+/// Names one loop being recorded, so that an answer for it cannot reach a later loop.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Take {
+    target: StrataTarget,
+    request: Option<ndms_realtime::SessionRequestId>,
+    before: usize,
+}
+
 pub(crate) struct Capture {
     stamp: Stamp,
     place: Place,
@@ -61,6 +69,23 @@ pub(crate) struct Capture {
 impl Desktop {
     pub(crate) fn strata_busy(&self) -> bool {
         self.strata_capture.is_some() || self.card_job.as_ref().is_some_and(|job| job.storing_loop)
+    }
+
+    /// The loop being recorded, or `None` once only storing it remains.
+    pub(crate) fn strata_take(&self) -> Option<Take> {
+        let capture = self.strata_capture.as_ref()?;
+        let pending = capture
+            .request
+            .is_some_and(|request| self.playback.card_action_pending(request));
+        let open = || {
+            let status = capture.observer.strata_status();
+            status.is_none_or(|status| status.recording || status.queued)
+        };
+        (pending || open()).then_some(Take {
+            target: capture.place.target,
+            request: capture.request,
+            before: capture.before.take,
+        })
     }
 
     pub(super) fn strata_action(
@@ -135,26 +160,19 @@ impl Desktop {
         {
             return Err("This action is unavailable for the current layers.".into());
         }
-        let request = match (place.effect, place.rack) {
-            (
-                EffectId {
-                    node: ndms_engine::NodeId::Track(track),
-                    slot: Some(slot),
-                },
-                None,
-            ) => Some(
+        let request = if place.rack.is_none() {
+            Some(
                 self.playback
-                    .submit_card_action(session, track, slot, 15, action)?,
-            ),
-            _ => {
-                let sent = processor.actions.is_some_and(|actions| {
-                    actions.enqueue(action.id as i32, action.index, action.value)
-                });
-                if !sent {
-                    return Err("The device did not take the command.".into());
-                }
-                None
+                    .submit_card_action(session, place.effect, 15, action)?,
+            )
+        } else {
+            let sent = processor.actions.is_some_and(|actions| {
+                actions.enqueue(action.id as i32, action.index, action.value)
+            });
+            if !sent {
+                return Err("The device did not take the command.".into());
             }
+            None
         };
         if before.recording || self.strata_capture.is_some() || !matches!(action.id, 2 | 3) {
             self.strata_capture = Some(Capture {
@@ -201,6 +219,7 @@ impl Desktop {
             && !capture.before.recording
             && !capture.before.queued
         {
+            self.recording.strata_settled();
             return;
         }
         let status = capture.observer.strata_status();
