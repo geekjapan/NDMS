@@ -2364,6 +2364,131 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
 }
 
 #[test]
+fn f0904_reversed_split_gain_matches_both_views_and_the_rendered_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("samples")).unwrap();
+    let mut frames = vec![[0.5, -0.5]; 96_000];
+    frames[48_000..].fill([0.25, -0.25]);
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: frames.clone(),
+    }
+    .write_wav(&temp.path().join(SAMPLE))
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[
+        {"sample":SAMPLE,"startBeat":0,"lengthFrames":96000,"reversed":true}
+    ]}]);
+    std::fs::write(temp.path().join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(temp.path()).unwrap());
+    let track = session.track_id(0).unwrap();
+    let at = |s: &ProjectSession, i| s.clip_id(track, ndms_session::ClipKind::Audio, i).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SplitAudioClipAtBeat {
+                clip: at(&session, 0),
+                beat: 2.,
+                fade_at_cut: false,
+            }],
+        )
+        .unwrap();
+    let mut view = EnvelopeView::new();
+    view.assets = assets(frames);
+    let mut lane = Arrangement::default();
+    lane.pixels_per_beat = 100.;
+    let (out, _) = view.draw(&session, 1, 3., vec![]);
+    let anchor = wave_rect(&out).center();
+    view.draw(
+        &session,
+        1,
+        3.,
+        vec![Event::PointerMoved(anchor), Event::Zoom(4.)],
+    );
+
+    let mut measure = |session: &ProjectSession| {
+        let song = Song::read(session, &view.assets);
+        let ink = track_color(song.tracks[0].color).gamma_multiply(140. / 255.);
+        let (arrangement, _) = frame(&view.ctx, vec![], |ui| {
+            lane.show(
+                ui,
+                session,
+                &song,
+                &view.assets,
+                (3., false),
+                TrackMenu {
+                    language: Language::English,
+                    recent: &[],
+                },
+                &crate::mixer::CueOutput::Disabled,
+            )
+            .commands
+        });
+        let (editor, _) = view.draw(session, 1, 3., vec![]);
+        // The inner vertices sit half a pixel inside the peak outline.
+        let peaks = |output: &FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    let Shape::Mesh(mesh) = &s.shape else {
+                        return None;
+                    };
+                    let mid = s.clip_rect.center().y;
+                    let top = mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| v.color == ink && s.clip_rect.contains(v.pos))
+                        .map(|v| v.pos.y)
+                        .min_by(f32::total_cmp)?;
+                    Some(mid - top + 0.5)
+                })
+                .collect::<Vec<_>>()
+        };
+        let lanes = peaks(&arrangement);
+        let detail = peaks(&editor);
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(detail.len(), 1);
+        let pcm = ndms_engine::Renderer::prepare(session.document(), 48_000)
+            .unwrap()
+            .render(96_000, 128)
+            .unwrap()
+            .frames;
+        [
+            lanes[0],
+            lanes[1],
+            detail[0],
+            pcm[24_000][0],
+            pcm[72_000][0],
+        ]
+    };
+    let before = measure(&session);
+    assert!((before[1] / before[0] - 2.).abs() < 0.02, "{before:?}");
+    assert!((before[4] / before[3] - 2.).abs() < 0.02, "{before:?}");
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetClipGain {
+                clip: at(&session, 1),
+                gain: 0.25,
+            }],
+        )
+        .unwrap();
+    let after = measure(&session);
+    for (i, ratio) in [1., 0.25, 0.25, 1., 0.25].into_iter().enumerate() {
+        assert!(
+            (after[i] / before[i] - ratio).abs() < 0.02,
+            "{before:?} -> {after:?}"
+        );
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(measure(&session), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(measure(&session), after);
+}
+
+#[test]
 fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_directions() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("samples")).unwrap();
