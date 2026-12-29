@@ -89,6 +89,16 @@ fn f2392_polyphony_does_not_reduce_the_verified_voice_budget() {
     }
 }
 
+fn note_burst(voices: u8) -> Vec<ndms_midi::MidiEvent> {
+    [true, false]
+        .into_iter()
+        .flat_map(|on| {
+            (0..voices)
+                .map(move |i| midi(on, if on { 0 } else { 128 }, 32 + i, 127, u64::from(i) + 1))
+        })
+        .collect()
+}
+
 #[test]
 fn f2392_note_handlers_have_independent_call_budgets() {
     let bytes = compile(
@@ -100,16 +110,57 @@ fn f2392_note_handlers_have_independent_call_budgets() {
     )
     .unwrap();
     let mut dsp = load(&bytes).prepare(RATE, 256).unwrap();
-    let events: Vec<_> = [true, false]
-        .into_iter()
-        .flat_map(|on| {
-            (0..8).map(move |i| midi(on, if on { 0 } else { 128 }, 32 + i, 127, u64::from(i) + 1))
-        })
-        .collect();
+    let events = note_burst(8);
     let mut block = [[0.0; 2]; 256];
     realtime(|| dsp.process_instrument(&mut block, &events, context(0))).unwrap();
     assert_eq!(block[..128], [[0.8; 2]; 128]);
     assert_eq!(block[128..], [[0.0; 2]; 128]);
+}
+
+#[test]
+fn f2356_f2392_init_block_and_note_handlers_accept_exactly_65536_cost_units() {
+    let process = [
+        opcode(2, 0, 0, 0, 0),
+        opcode(8, 0, 0, 0, 0),
+        opcode(8, 0, 0, 0, 1),
+        opcode(45, 0, 0, 0, 0),
+    ];
+    for (kind, voices, role, handler) in [
+        (Kind::Audio, 0, 2, 0),
+        (Kind::Audio, 0, 2, 1),
+        (Kind::Instrument, 8, 9, 7),
+        (Kind::Instrument, 8, 9, 8),
+    ] {
+        // Load + LOOP + 256 * 255 additions + 253 additions + RET.
+        let add = opcode(55, 0, 0, 0, 0);
+        let mut ops = vec![opcode(2, 0, 0, 0, 0), opcode(44, 1, 0, 0, 0xff_0100)];
+        ops.extend([add; 255 + 253]);
+        ops.push(opcode(45, 0, 0, 0, 0));
+        let make = |code: &[_]| {
+            super::program_with_entries(
+                kind,
+                voices,
+                2,
+                &[0.125],
+                &[(role, &process), (handler, code)],
+            )
+        };
+        let mut dsp = load(&make(&ops)).prepare(RATE, 256).unwrap();
+        let mut block = [[0.0; 2]; 256];
+        if kind == Kind::Audio {
+            realtime(|| dsp.process_audio(&mut block, None, context(0))).unwrap();
+            assert_eq!(block, [[0.125; 2]; 256]);
+        } else {
+            let events = note_burst(voices);
+            realtime(|| dsp.process_instrument(&mut block, &events, context(0))).unwrap();
+            assert_eq!(block, [[1.0; 2]; 256]);
+        }
+        ops.insert(ops.len() - 1, add);
+        assert_eq!(
+            validate_bytes(&make(&ops)),
+            Err(Error::Limit("static instruction cost"))
+        );
+    }
 }
 
 #[test]

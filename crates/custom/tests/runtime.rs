@@ -86,6 +86,16 @@ fn program(
     constants: &[f64],
     ops: &[[u8; 8]],
 ) -> Vec<u8> {
+    program_with_entries(kind, voices, registers, constants, &[(role, ops)])
+}
+
+fn program_with_entries(
+    kind: Kind,
+    voices: u8,
+    registers: u16,
+    constants: &[f64],
+    entries: &[(u8, &[[u8; 8]])],
+) -> Vec<u8> {
     let mut bytes = Vec::from(*b"NCDP");
     bytes.extend_from_slice(&1_u16.to_le_bytes());
     bytes.extend_from_slice(&[kind as u8, 0, voices]);
@@ -95,14 +105,19 @@ fn program(
     for value in constants {
         constants_body.extend_from_slice(&value.to_le_bytes());
     }
-    let length = (ops.len() as u32).to_le_bytes();
-    let mut entry = vec![1, role];
-    entry.extend_from_slice(&registers.to_le_bytes());
-    entry.extend_from_slice(&0_u32.to_le_bytes());
-    entry.extend_from_slice(&length);
-    entry.extend_from_slice(&0_u32.to_le_bytes());
-    let mut code = length.to_vec();
-    code.extend(ops.iter().copied().flatten());
+    let mut entry = vec![entries.len() as u8];
+    let mut code = vec![0; 4];
+    let mut offset = 0_u32;
+    for &(role, ops) in entries {
+        entry.push(role);
+        entry.extend_from_slice(&registers.to_le_bytes());
+        entry.extend_from_slice(&offset.to_le_bytes());
+        entry.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&0_u32.to_le_bytes());
+        code.extend(ops.iter().copied().flatten());
+        offset += ops.len() as u32;
+    }
+    code[..4].copy_from_slice(&offset.to_le_bytes());
     let mut meta = vec![0; 32];
     meta.extend_from_slice(&1_u32.to_le_bytes());
     for (tag, body) in [
