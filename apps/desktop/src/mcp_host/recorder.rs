@@ -109,6 +109,7 @@ impl Desktop {
             request.finish(Err(HostRequestError::Unavailable), stamp);
         } else {
             let take = TakeGuard::for_request(self, &request);
+            request.begin_review();
             self.mcp.host.recorder.0 = Some(Pending { request, take });
         }
     }

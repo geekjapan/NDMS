@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub use ndms_session::SessionAction;
 use ndms_session::{Stamp, TrackId};
@@ -643,6 +646,28 @@ impl HostPublications {
     }
 }
 
+/// What the owner has done with a request so far, for the client that waits on it.
+#[derive(Default)]
+pub(crate) struct Progress {
+    reviewing: AtomicBool,
+    landing: AtomicBool,
+}
+
+impl Progress {
+    pub(crate) fn reviewing(&self) -> bool {
+        self.reviewing.load(Ordering::Acquire)
+    }
+
+    /// Whether a request made at `expected` still applies to the owner's project.
+    pub(crate) fn applies(&self, expected: Option<Stamp>, owner: Option<Stamp>) -> bool {
+        expected == owner
+            || self.landing.load(Ordering::Acquire)
+                && expected
+                    .zip(owner)
+                    .is_some_and(|(expected, owner)| expected.generation == owner.generation)
+    }
+}
+
 pub struct HostRequest {
     pub(crate) analysis: crate::server::AnalysisStart,
     pub(crate) rpc_id: Value,
@@ -652,10 +677,22 @@ pub struct HostRequest {
     pub(crate) version: u64,
     pub(crate) publications: Arc<Mutex<LocalCatalogs>>,
     pub(crate) owner_stamp: Arc<Mutex<Option<Stamp>>>,
+    pub(crate) progress: Arc<Progress>,
     pub(crate) reply: oneshot::Sender<Value>,
 }
 
 impl HostRequest {
+    /// Give the owner the full approval time, even for a tool that normally answers at once.
+    pub fn begin_review(&self) {
+        self.progress.reviewing.store(true, Ordering::Release);
+    }
+
+    /// The approved work now moves the project itself, one revision or several. Until
+    /// `finish_at`, only another project or a withdrawn grant cancels the request.
+    pub fn begin_landing(&self) {
+        self.progress.landing.store(true, Ordering::Release);
+    }
+
     pub fn action(&self) -> &HostAction {
         &self.action
     }
@@ -675,7 +712,7 @@ impl HostRequest {
         !self.reply.is_closed()
             && published.version == self.version
             && published.enabled(self.tool)
-            && owner_stamp == Some(self.stamp)
+            && self.progress.applies(Some(self.stamp), owner_stamp)
     }
 
     /// Answer approved work that may have moved the project to a newer revision.

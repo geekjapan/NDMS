@@ -286,3 +286,65 @@ fn f2195_a_reviewed_stop_outlasts_the_dispatch_deadline_and_ends_with_either_gra
         }
     });
 }
+
+#[test]
+fn f2195_a_landing_stop_outlasts_its_own_revisions_but_not_the_project() {
+    // The client only starts checking the project after the dispatch deadline.
+    thread::scope(|scope| {
+        for replaced in [false, true] {
+            scope.spawn(move || {
+                let mut session = ProjectSession::new(ProjectDocument::new());
+                let mut server = take_server(&mut session);
+                let before = session.stamp();
+                let mut held: Option<HostRequest> = None;
+                let started = Instant::now();
+                let mut landed = 0;
+                let reply = recorder::wait_for_call(
+                    &mut server,
+                    &mut session,
+                    |client| client.tool("stop", json!({}), None),
+                    |server, session| {
+                        server.poll_during_session_recording(
+                            session,
+                            TransportView::default(),
+                            |_, request| {
+                                request.begin_landing();
+                                held = Some(request);
+                            },
+                        );
+                        let step = Duration::from_millis(3300 + 300 * landed);
+                        if landed > 2 || started.elapsed() < step {
+                            return;
+                        }
+                        landed += 1;
+                        if replaced {
+                            *session = ProjectSession::new(ProjectDocument::new());
+                        } else if landed < 3 {
+                            session
+                                .apply(
+                                    session.stamp(),
+                                    &[Command::CreateTrack {
+                                        kind: TrackKind::Audio,
+                                        name: format!("Take {landed}"),
+                                    }],
+                                )
+                                .unwrap();
+                            assert!(!held.as_ref().unwrap().is_cancelled());
+                        } else {
+                            let request = held.take().unwrap();
+                            request.finish_at(Ok(HostOutcome::RecorderDone), session.stamp());
+                        }
+                    },
+                );
+                assert_eq!(reply["result"]["isError"], replaced, "{reply}");
+                assert_eq!(*recent(&reply), json!(session.stamp()));
+                if replaced {
+                    assert_ne!(session.stamp().generation, before.generation);
+                    assert!(held.unwrap().is_cancelled());
+                } else {
+                    assert_eq!(session.stamp().revision, before.revision + 2);
+                }
+            });
+        }
+    });
+}

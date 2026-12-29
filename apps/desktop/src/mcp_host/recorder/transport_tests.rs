@@ -7,9 +7,10 @@ use eframe::egui::{self, Context};
 use ndms_io::InputWriter;
 use ndms_mcp::HostRequestError;
 use ndms_project::ProjectDocument;
-use ndms_session::Command;
+use ndms_session::{Command, TrackId};
 use serde_json::{Value, json};
 use std::{
+    io::{Read, Write},
     path::Path,
     time::{Duration, Instant},
 };
@@ -24,7 +25,7 @@ fn start(ctx: &Context, root: &Path, document: ProjectDocument) -> Desktop {
     let mut app = Desktop::empty(Some(root), vec![]);
     app.workspace = Some(Workspace::new(document, ctx, false));
     app.mcp.port = 0;
-    app.mcp.toolsets = "core".into();
+    app.mcp.toolsets = "core,session".into();
     app.mcp.allow_transport = true;
     app.dispatch(Action::StartMcp, ctx);
     app.recording.use_test_recording_input(root);
@@ -86,11 +87,21 @@ fn reviewed_with(
     app: &mut Desktop,
     ctx: &Context,
     name: &str,
+    answer: impl FnMut(&mut Desktop),
+    tick: impl FnMut(&mut Desktop),
+) -> Value {
+    reviewed_args(app, ctx, (name, json!({})), answer, tick)
+}
+
+fn reviewed_args(
+    app: &mut Desktop,
+    ctx: &Context,
+    (name, args): (&str, Value),
     mut answer: impl FnMut(&mut Desktop),
     mut tick: impl FnMut(&mut Desktop),
 ) -> Value {
     let mut answered = false;
-    let reply = call(app, ctx, name, json!({}), |app| {
+    let reply = call(app, ctx, name, args, |app| {
         if !answered && under_review(app) {
             answer(app);
             answered = true;
@@ -468,11 +479,67 @@ fn play_note(app: &mut Desktop, ctx: &Context, pitch: u8) {
 fn midi_project() -> ProjectDocument {
     ProjectDocument::new()
         .with_manifest(json!({
-            "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
+            "formatVersion":39, "transport":{"bpm":120}, "sceneCount":3,
             "session":{"launchQuant":0},
-            "tracks":vec![json!({"type":1,"armed":true,"instrument":{"kind":0}}); 2]
+            "tracks":vec![json!({"type":1,"armed":true,"instrument":{"kind":0}}); 3]
         }))
         .unwrap()
+}
+
+/// Record one note into a slot on each of three tracks.
+fn roll_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3]) {
+    let (mut app, tracks) = roll_silent_slots(ctx, root);
+    play_note(&mut app, ctx, 61);
+    (app, tracks)
+}
+
+/// Record a slot on each of three tracks against the software output.
+fn roll_silent_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3]) {
+    let mut app = start(ctx, root, midi_project());
+    app.mcp.host.allow_recorder = true;
+    let session = &app.workspace.as_ref().unwrap().session;
+    let tracks = [0, 1, 2].map(|index| session.track_id(index).unwrap());
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    frames_until(&mut app, ctx, |app| {
+        app.playback
+            .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
+            .is_some()
+    });
+    for (scene, track) in tracks.into_iter().enumerate() {
+        app.recording_action(RecordingAction::RecordSlot { track, scene }, ctx);
+    }
+    assert_eq!(app.recording.active_take_journals().count(), 3);
+    frames_until(&mut app, ctx, |app| {
+        app.recording
+            .slot_indicators()
+            .all(|(_, _, pending)| !pending)
+    });
+    (app, tracks)
+}
+
+/// The pitch recorded into each track's only slot, or `None` for a track without one.
+fn slot_pitches(app: &Desktop) -> Vec<Option<u64>> {
+    manifest(app)["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(scene, track)| {
+            let slots = track["sessionSlots"].as_array()?;
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0]["scene"], scene);
+            slots[0]["notes"][0]["pitch"].as_u64()
+        })
+        .collect()
+}
+
+fn reply_stamp(reply: &Value) -> &Value {
+    &reply["result"]["_meta"]["ndms.dev/projectStamp"]
+}
+
+fn stamp(app: &Desktop) -> Value {
+    json!(app.workspace.as_ref().unwrap().session.stamp())
 }
 
 #[test]
@@ -480,32 +547,11 @@ fn f2195_stop_halts_playback_and_lands_every_session_slot_like_the_button() {
     let ctx = Context::default();
     for surface in ["screen", "mcp"] {
         let tmp = tempfile::tempdir().unwrap();
-        let document = midi_project();
-        let mut app = start(&ctx, tmp.path(), document.clone());
-        app.mcp.host.allow_recorder = true;
-        let session = &app.workspace.as_ref().unwrap().session;
-        let tracks = [0, 1].map(|index| session.track_id(index).unwrap());
-        app.playback.connect_recording_test_clock(session);
-        app.playback.play_recording_test_clock();
-        frames_until(&mut app, &ctx, |app| {
-            app.playback
-                .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
-                .is_some()
-        });
-        for (scene, track) in tracks.into_iter().enumerate() {
-            app.recording_action(RecordingAction::RecordSlot { track, scene }, &ctx);
-        }
-        assert_eq!(app.recording.active_take_journals().count(), 2);
-        frames_until(&mut app, &ctx, |app| {
-            app.recording
-                .slot_indicators()
-                .all(|(_, _, pending)| !pending)
-        });
-        play_note(&mut app, &ctx, 61);
+        let (mut app, _) = roll_slots(&ctx, tmp.path());
         if surface == "screen" {
             app.dispatch(Action::Stop, &ctx);
+            settle(&mut app, |app| frame(app, &ctx));
         } else {
-            let before = app.workspace.as_ref().unwrap().session.stamp();
             let reply = reviewed_with(
                 &mut app,
                 &ctx,
@@ -514,25 +560,296 @@ fn f2195_stop_halts_playback_and_lands_every_session_slot_like_the_button() {
                 |app| frame(app, &ctx),
             );
             assert!(result(&reply).is_null());
-            assert_ne!(
-                reply["result"]["_meta"]["ndms.dev/projectStamp"],
-                json!(before)
-            );
+            assert_eq!(*reply_stamp(&reply), stamp(&app));
+            assert!(!app.recording.capturing());
         }
-        settle(&mut app, |app| frame(app, &ctx));
         assert!(!app.playback.playing, "{surface}");
+        assert_eq!(slot_pitches(&app), [Some(61); 3], "{surface}");
         let landed = manifest(&app).clone();
-        for (scene, track) in landed["tracks"].as_array().unwrap().iter().enumerate() {
-            let slots = track["sessionSlots"].as_array().unwrap();
-            assert_eq!(slots.len(), 1, "{surface}");
-            assert_eq!(slots[0]["scene"], scene);
-            assert_eq!(slots[0]["notes"][0]["pitch"], 61);
-        }
         app.dispatch(Action::Undo, &ctx);
-        assert_eq!(manifest(&app), document.manifest(), "{surface}");
+        assert_eq!(manifest(&app), midi_project().manifest(), "{surface}");
         assert!(!app.workspace.as_ref().unwrap().session.can_undo());
         app.dispatch(Action::Redo, &ctx);
         assert_eq!(manifest(&app), &landed, "{surface}");
+    }
+}
+
+#[test]
+fn f2195_recording_stops_answer_once_every_take_they_end_is_in_the_project() {
+    let ctx = Context::default();
+    for tool in ["stop_session_record", "stop_session_record_slot"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, tracks) = roll_slots(&ctx, tmp.path());
+        let one = tool == "stop_session_record_slot";
+        let args = if one {
+            json!({"trackId":tracks[1]})
+        } else {
+            json!({})
+        };
+        let reply = reviewed_args(
+            &mut app,
+            &ctx,
+            (tool, args),
+            |app| choose(app, &ctx, "Approve stop"),
+            |app| frame(app, &ctx),
+        );
+        assert!(result(&reply).is_null());
+        assert_eq!(*reply_stamp(&reply), stamp(&app), "{tool}");
+        assert_eq!(app.recording.capturing(), one, "{tool}");
+        assert!(app.playback.playing, "{tool}");
+        let expected = if one {
+            [None, Some(61), None]
+        } else {
+            [Some(61); 3]
+        };
+        assert_eq!(slot_pitches(&app), expected, "{tool}");
+        app.dispatch(Action::Stop, &ctx);
+        settle(&mut app, |app| frame(app, &ctx));
+        assert_eq!(slot_pitches(&app), [Some(61); 3], "{tool}");
+    }
+}
+
+#[test]
+fn f2195_a_take_ended_on_screen_during_the_review_lands_once_and_outdates_the_request() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = start(&ctx, tmp.path(), hardware_project());
+    app.mcp.host.allow_recorder = true;
+    let mut input = roll_input(&mut app, &ctx);
+    push(&mut app, &ctx, &mut input, 0, [0.125; 2]);
+    let reply = reviewed_with(
+        &mut app,
+        &ctx,
+        "stop",
+        |app| {
+            app.dispatch(Action::Stop, &ctx);
+            settle(app, |app| app.recording_tick(&ctx));
+            let _ = ctx.run(Default::default(), |ctx| app.mcp_reviews(ctx));
+            assert!(!under_review(app));
+        },
+        |app| app.recording_tick(&ctx),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let landed = stamp(&app);
+    let clips = |app: &Desktop| manifest(app)["tracks"][0]["audioClips"].clone();
+    assert_eq!(clips(&app).as_array().unwrap().len(), 1);
+    // Nothing is left to approve, so the client's next Stop goes straight through.
+    let again = call(&mut app, &ctx, "stop", json!({}), |app| {
+        assert!(!under_review(app))
+    });
+    assert!(result(&again).is_null());
+    assert_eq!(*reply_stamp(&again), landed);
+    app.dispatch(Action::Undo, &ctx);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2195_closing_the_server_drops_a_review_but_never_a_take() {
+    let ctx = Context::default();
+    for approved in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = start(&ctx, tmp.path(), hardware_project());
+        app.mcp.host.allow_recorder = true;
+        let mut input = roll_input(&mut app, &ctx);
+        push(&mut app, &ctx, &mut input, 0, [0.125; 2]);
+        let take = journal(&app).unwrap().to_owned();
+        let address = app.mcp.server.as_ref().unwrap().local_addr();
+        app.sync_mcp_grants().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stop","arguments":{}}}"#;
+            write!(stream, "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut reply = String::new();
+            let _ = stream.read_to_string(&mut reply);
+            reply
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !under_review(&app) {
+            assert!(Instant::now() < deadline);
+            app.tick_mcp(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if approved {
+            choose(&mut app, &ctx, "Approve stop");
+        }
+        app.dispatch(Action::StopMcp, &ctx);
+        assert!(!client.join().unwrap().contains(r#""isError":false"#));
+        let _ = ctx.run(Default::default(), |ctx| app.mcp_reviews(ctx));
+        assert!(!under_review(&app));
+        if !approved {
+            assert_eq!(journal(&app), Some(take.as_path()));
+            assert!(app.recording.can_stop());
+            push(&mut app, &ctx, &mut input, 1024, [0.25; 2]);
+            app.dispatch(Action::Stop, &ctx);
+        }
+        settle(&mut app, |app| app.recording_tick(&ctx));
+        let clips = &manifest(&app)["tracks"][0]["audioClips"];
+        assert_eq!(clips.as_array().unwrap().len(), 1);
+        let frames = if approved { 1024 } else { 2048 };
+        assert_eq!(clips[0]["lengthFrames"], frames);
+    }
+}
+
+/// Connect the software output and record MIDI from the stopped transport.
+fn roll_midi(ctx: &Context, root: &Path) -> Desktop {
+    let mut app = start(ctx, root, midi_project());
+    app.mcp.host.allow_recorder = true;
+    let workspace = app.workspace.as_mut().unwrap();
+    workspace.assets.validation = Some(Ok(48_000 * 60));
+    app.playback
+        .prepare_test_output(ctx, &workspace.session, None)
+        .unwrap();
+    frames_until(&mut app, ctx, |app| !app.playback.preparing);
+    app.dispatch(Action::Recording(RecordingAction::Start), ctx);
+    frames_until(&mut app, ctx, |app| {
+        app.recording.can_retry_take() && app.playback.beat > 0.1
+    });
+    app
+}
+
+fn stop_loses_nothing(app: &mut Desktop, ctx: &Context) {
+    let before = stamp(app);
+    let reply = reviewed_with(
+        app,
+        ctx,
+        "stop",
+        |app| choose(app, ctx, "Approve stop"),
+        |app| frame(app, ctx),
+    );
+    assert!(result(&reply).is_null());
+    assert_eq!(*reply_stamp(&reply), before);
+    assert_eq!(stamp(app), before);
+    assert!(!app.recording.capturing() && !app.playback.playing);
+}
+
+#[test]
+fn f2195_stopping_an_audio_take_without_input_is_no_loss() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = start(&ctx, tmp.path(), hardware_project());
+    app.mcp.host.allow_recorder = true;
+    let _input = roll_input(&mut app, &ctx);
+    stop_loses_nothing(&mut app, &ctx);
+}
+
+#[test]
+fn f2195_stopping_slots_without_notes_is_no_loss() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = roll_silent_slots(&ctx, tmp.path());
+    stop_loses_nothing(&mut app, &ctx);
+}
+
+#[test]
+fn f2195_stopping_a_midi_take_without_notes_is_no_loss() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = roll_midi(&ctx, tmp.path());
+    stop_loses_nothing(&mut app, &ctx);
+}
+
+#[test]
+fn f2195_stop_reports_a_lost_midi_take_after_its_count_in() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = roll_midi(&ctx, tmp.path());
+    play_note(&mut app, &ctx, 64);
+    let before = stamp(&app);
+    std::fs::remove_dir_all(journal(&app).unwrap()).unwrap();
+    let reply = reviewed_with(
+        &mut app,
+        &ctx,
+        "stop",
+        |app| choose(app, &ctx, "Approve stop"),
+        |app| frame(app, &ctx),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(text(&reply), HostRequestError::TakeNotAdded.message());
+    assert_eq!(stamp(&app), before);
+}
+
+#[test]
+fn f2228_a_session_stop_gives_the_owner_time_to_read_the_review() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = roll_slots(&ctx, tmp.path());
+    app.mcp.host.launch = true;
+    let mut shown = None;
+    let reply = call(&mut app, &ctx, "stop_all_session", json!({}), |app| {
+        // Past the time an unreviewed Session command may take.
+        if under_review(app)
+            && shown.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(6500)
+        {
+            choose(app, &ctx, "Approve stop");
+        }
+        frame(app, &ctx);
+    });
+    assert!(shown.is_some());
+    assert!(result(&reply).is_null());
+    settle(&mut app, |app| frame(app, &ctx));
+    assert_eq!(slot_pitches(&app), [Some(61); 3]);
+}
+
+#[test]
+fn f2195_stop_reports_a_slot_that_was_lost_beside_one_that_landed() {
+    let ctx = Context::default();
+    for tool in ["stop", "stop_session_record"] {
+        for lost in 0..3 {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut app, _) = roll_slots(&ctx, tmp.path());
+            let journal = app.recording.active_take_journals().nth(lost).unwrap();
+            std::fs::remove_dir_all(journal).unwrap();
+            let reply = reviewed_with(
+                &mut app,
+                &ctx,
+                tool,
+                |app| choose(app, &ctx, "Approve stop"),
+                |app| frame(app, &ctx),
+            );
+            assert_eq!(reply["result"]["isError"], true, "{tool} {lost}: {reply}");
+            assert_eq!(text(&reply), HostRequestError::TakeNotAdded.message());
+            assert_eq!(*reply_stamp(&reply), stamp(&app));
+            let mut expected = [Some(61); 3];
+            expected[lost] = None;
+            assert_eq!(slot_pitches(&app), expected, "{tool}");
+        }
+    }
+}
+
+#[test]
+fn f2195_an_arm_button_pressed_during_the_take_does_not_answer_for_it() {
+    let ctx = Context::default();
+    for skipped in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut document = hardware_project().manifest().clone();
+        document["tracks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":1,"instrument":{"kind":0}}));
+        let document = ProjectDocument::new().with_manifest(document).unwrap();
+        let mut app = start(&ctx, tmp.path(), document);
+        app.mcp.host.allow_recorder = true;
+        let mut input = roll_input(&mut app, &ctx);
+        push(&mut app, &ctx, &mut input, 0, [0.125; 2]);
+        if skipped {
+            push(&mut app, &ctx, &mut input, 2048, [0.25; 2]);
+        }
+        let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+        let stamp_before = app.workspace.as_ref().unwrap().session.stamp();
+        app.dispatch(
+            Action::PanelCommands(stamp_before, vec![Command::SetArmed { track, value: true }]),
+            &ctx,
+        );
+        assert!(manifest(&app)["tracks"][1]["armed"].is_null());
+        let reply = reviewed(&mut app, &ctx, "stop", "Approve stop");
+        assert_eq!(reply["result"]["isError"], skipped, "{reply}");
+        if skipped {
+            assert_eq!(text(&reply), HostRequestError::TakeNotAdded.message());
+        }
+        assert_eq!(*reply_stamp(&reply), stamp(&app));
+        assert_eq!(manifest(&app)["tracks"][1]["armed"], true);
+        let clips = &manifest(&app)["tracks"][0]["audioClips"];
+        assert_eq!(clips.as_array().map_or(0, Vec::len), usize::from(!skipped));
     }
 }
 

@@ -72,7 +72,7 @@ pub(crate) struct RecordingState {
     slot_landings: Vec<slot::Landing>,
     mcp_authorization: Option<mcp::Authorization>,
     mcp_slots: Vec<TrackId>,
-    mcp_stop: Option<mcp::TakeStop>,
+    mcp_stops: Vec<mcp::TakeStop>,
     retry: Option<retry::Retry>,
     retired_slot_takes: Vec<retry::RetiredSlotTake>,
 }
@@ -111,29 +111,26 @@ impl Origin {
     fn prepare(
         &self,
         recording: &Recording,
-    ) -> Result<(ProjectDocument, ndms_session::RecordedPass), String> {
+    ) -> Result<(ProjectDocument, ndms_session::RecordedPass), RecordingError> {
         let writes = recording
             .selected_take()
             .and_then(|index| self.parameters.get(&index));
-        let candidate = if let Some(writes) = writes {
+        if let Some(writes) = writes {
             let (parameters, _) = self
                 .parameter_snapshot
-                .prepare_recorded_parameters(writes)
-                .map_err(|error| error.to_string())?;
+                .prepare_recorded_parameters(writes)?;
             recording.prepare_with_parameters(&parameters)
         } else {
             let snapshot = ProjectSession::new(self.document.clone());
             recording.prepare_for_adoption(&snapshot, snapshot.stamp())
-        };
-        candidate.map_err(|error| error.to_string())
+        }
     }
 
-    fn prepare_edit(&self, recording: &Recording) -> Result<PreparedTake, String> {
+    fn prepare_edit(&self, recording: &Recording) -> Result<PreparedTake, RecordingError> {
         let (document, pass) = self.prepare(recording)?;
-        let preview = self
-            .parameter_snapshot
-            .preview_recording(&document, &pass, recording.directory())
-            .map_err(|error| error.to_string())?;
+        let preview =
+            self.parameter_snapshot
+                .preview_recording(&document, &pass, recording.directory())?;
         Ok((preview, pass))
     }
 }
@@ -153,7 +150,10 @@ impl Review {
         destination: &Path,
         record_version: bool,
     ) -> Result<(ProjectDocument, ndms_session::RecordedPass), String> {
-        let (project, pass) = self.origin.prepare(&self.recording)?;
+        let (project, pass) = self
+            .origin
+            .prepare(&self.recording)
+            .map_err(|error| error.to_string())?;
         Ok((
             crate::files::save_copy(&project, destination, record_version)?,
             pass,
@@ -162,10 +162,21 @@ impl Review {
 }
 
 struct Finished {
-    prepared: Option<Result<PreparedTake, String>>,
+    prepared: Option<Result<PreparedTake, RecordingError>>,
     origin: Origin,
     recording: Result<Recording, RecordingError>,
     report: CaptureReport,
+}
+
+impl Finished {
+    /// True when the performer gave no input, not when input was lost on the way.
+    fn captured_nothing(&self) -> bool {
+        matches!(self.prepared, Some(Err(RecordingError::Empty)))
+            || self
+                .recording
+                .as_ref()
+                .is_ok_and(|take| take.takes().is_empty() && self.report.lossless(take))
+    }
 }
 
 struct Saved {
@@ -1045,9 +1056,9 @@ impl Desktop {
             });
             receive
         });
-        self.finish_mcp_stop();
         self.update_loop_preview(ctx);
         self.commit_recording_arms(ctx, None);
+        self.finish_mcp_stops();
     }
 
     fn recording_tick_with(
@@ -1233,6 +1244,8 @@ impl Desktop {
                         self.recording.clear_finished_slot_take();
                         return;
                     }
+                    let empty = finished.captured_nothing();
+                    let journal = journal.clone();
                     self.recording.phase = match finished.recording {
                         Ok(recording)
                             if finished.report.count_in_cancelled
@@ -1272,6 +1285,9 @@ impl Desktop {
                             if let Some(prepared) = finished.prepared {
                                 self.apply_take(ctx, &mut review, prepared);
                             }
+                            if review.applied.is_some() {
+                                self.recording.take_settled(&journal);
+                            }
                             Phase::Review(review)
                         }
                         Err(error) => {
@@ -1282,6 +1298,9 @@ impl Desktop {
                             Phase::Idle
                         }
                     };
+                    if empty {
+                        self.recording.take_settled(&journal);
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if let Some(retry) = self.recording.retry.take() {
@@ -1362,26 +1381,28 @@ impl Desktop {
         &mut self,
         ctx: &Context,
         review: &mut Review,
-        prepared: Result<PreparedTake, String>,
+        prepared: Result<PreparedTake, RecordingError>,
     ) {
-        let result = prepared.and_then(|(edit, pass)| {
-            let workspace = self
-                .workspace
-                .as_mut()
-                .ok_or("The original project is no longer open.")?;
-            let stamp = review
-                .origin
-                .parameter_snapshot
-                .commit_recording(&mut workspace.session, edit, review.applied)
-                .map_err(|error| error.to_string())?;
-            workspace.assets.refresh(workspace.session.document(), ctx);
-            workspace.refresh();
-            workspace
-                .arrangement
-                .select_recorded(&workspace.session, &workspace.song, &pass);
-            self.playback.update_graph(ctx, &workspace.session);
-            Ok(stamp)
-        });
+        let result = prepared
+            .map_err(|error| error.to_string())
+            .and_then(|(edit, pass)| {
+                let workspace = self
+                    .workspace
+                    .as_mut()
+                    .ok_or("The original project is no longer open.")?;
+                let stamp = review
+                    .origin
+                    .parameter_snapshot
+                    .commit_recording(&mut workspace.session, edit, review.applied)
+                    .map_err(|error| error.to_string())?;
+                workspace.assets.refresh(workspace.session.document(), ctx);
+                workspace.refresh();
+                workspace
+                    .arrangement
+                    .select_recorded(&workspace.session, &workspace.song, &pass);
+                self.playback.update_graph(ctx, &workspace.session);
+                Ok(stamp)
+            });
         self.recording.message = Some(match result {
             Ok(stamp) => {
                 review.applied = Some(stamp);

@@ -9,6 +9,7 @@ use std::{
 use eframe::egui::Context;
 use ndms_mcp::{HostOutcome, TakeRetryResult};
 use ndms_realtime::{SessionOutcome, SessionRequestId};
+use ndms_recording::RecordingError;
 use ndms_session::{SessionTakeFollow, SessionTakeKind, SessionTakePlan, Stamp, TrackId};
 
 use super::{
@@ -234,6 +235,41 @@ impl RecordingState {
 
     pub(crate) fn holds_transport(&self) -> bool {
         self.capturing() || !self.slot_landings.is_empty()
+    }
+
+    /// Journals on their way into the project, from one track's slot or the whole recording.
+    pub(super) fn unsettled_takes(&self, track: Option<TrackId>) -> Vec<PathBuf> {
+        if self.retry.is_some() {
+            return Vec::new(); // Retry already gave these takes up.
+        }
+        let first = match &self.phase {
+            Phase::Capturing(capture) => Some(capture.directory()),
+            Phase::Finishing(_, journal) => Some(journal.as_path()),
+            _ => None,
+        };
+        let slot = self.active_slot.as_ref().map(|slot| slot.plan.track);
+        first
+            .filter(|_| track.is_none() || track == slot)
+            .into_iter()
+            .chain(
+                self.joined_slots
+                    .iter()
+                    .filter(|slot| track.is_none_or(|track| track == slot.active.plan.track))
+                    .map(|slot| match &slot.phase {
+                        JoinPhase::Capturing(capture) => capture.directory(),
+                        JoinPhase::Finishing(_, journal) => journal,
+                    }),
+            )
+            .map(Path::to_owned)
+            .collect()
+    }
+
+    /// Whether this track's slot is still recording or on its way into the project.
+    pub(super) fn slot_unsettled(&self, track: TrackId) -> bool {
+        self.active_slot
+            .iter()
+            .chain(self.joined_slots.iter().map(|slot| &slot.active))
+            .any(|slot| slot.plan.track == track)
     }
 
     pub(crate) fn slot_take_in_progress(&self) -> bool {
@@ -976,6 +1012,7 @@ impl Desktop {
         journal: &std::path::Path,
     ) {
         if active.cancelled {
+            self.recording.take_settled(journal);
             self.recording.message =
                 Some("Session recording canceled. Its recovery journal was retained.".into());
             return;
@@ -1015,6 +1052,7 @@ impl Desktop {
                     active.plan.scene,
                 );
                 self.recording.previous_slot_landing = Some(stamp);
+                self.recording.take_settled(journal);
                 if let Some(primary) = &mut self.recording.active_slot {
                     primary.plan.stamp = stamp;
                 }
@@ -1039,6 +1077,9 @@ impl Desktop {
                 self.revision_changed_for_graph(ctx, crate::playback::GraphChange::SessionGates);
             }
             Err(error) => {
+                if matches!(error, RecordingError::Empty) {
+                    self.recording.take_settled(journal);
+                }
                 self.recording.message = Some(format!(
                     "Session take was not applied: {error}. Recovery journal: {}",
                     recording.directory().display(),

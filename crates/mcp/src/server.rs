@@ -23,6 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
+use crate::host_request::Progress;
 use crate::local_catalog::LocalCatalogs;
 use crate::protocol::{self, Call, Target};
 use crate::tools;
@@ -91,6 +92,7 @@ struct Pending {
     host_version: u64,
     observed: Option<Stamp>,
     claimed: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     reply: oneshot::Sender<Value>,
 }
 
@@ -1623,6 +1625,7 @@ impl McpServer {
                             version,
                             publications: self.catalogs.clone(),
                             owner_stamp: self.stamp.clone(),
+                            progress: pending.progress,
                             reply: pending.reply,
                         };
                         if request.is_cancelled() {
@@ -2048,6 +2051,7 @@ async fn queue_call(
     let expected = call.expected.or(observed);
     let (reply, mut response) = oneshot::channel();
     let claimed = Arc::new(AtomicBool::new(false));
+    let progress = Arc::<Progress>::default();
     if state
         .queue
         .try_send(Pending {
@@ -2056,6 +2060,7 @@ async fn queue_call(
             host_version,
             observed,
             claimed: claimed.clone(),
+            progress: progress.clone(),
             reply,
         })
         .is_err()
@@ -2067,7 +2072,14 @@ async fn queue_call(
     }
     if claimed.swap(true, Ordering::AcqRel) {
         if let Some((tool, version, approval)) = host.or(take_stop.filter(|stop| stop.2)) {
-            return wait_for_host(&state, id, response, tool, version, expected, approval).await;
+            let host = HostWait {
+                tool,
+                version,
+                observed: expected,
+                approval,
+                progress,
+            };
+            return wait_for_host(&state, id, response, host).await;
         }
         return timeout(STANDARD_FINISH_DEADLINE, response)
             .await
@@ -2078,14 +2090,25 @@ async fn queue_call(
     protocol::error(id, -32000, "Project owner timed out before dispatch")
 }
 
-async fn wait_for_host(
-    state: &HttpState,
-    id: Value,
-    mut response: oneshot::Receiver<Value>,
+struct HostWait {
     tool: &'static str,
     version: u64,
     observed: Option<Stamp>,
     approval: bool,
+    progress: Arc<Progress>,
+}
+
+async fn wait_for_host(
+    state: &HttpState,
+    id: Value,
+    mut response: oneshot::Receiver<Value>,
+    HostWait {
+        tool,
+        version,
+        observed,
+        mut approval,
+        progress,
+    }: HostWait,
 ) -> Value {
     let limit = if approval {
         APPROVAL_DEADLINE
@@ -2098,11 +2121,17 @@ async fn wait_for_host(
     loop {
         tokio::select! {
             result = &mut response => return result.unwrap_or_else(|_| protocol::error(id,-32000,"The project owner stopped")),
-            _ = &mut deadline => return protocol::error(id,-32000,"The project owner did not complete the request in time"),
+            _ = &mut deadline => {
+                if approval || !progress.reviewing() {
+                    return protocol::error(id,-32000,"The project owner did not complete the request in time");
+                }
+                approval = true;
+                deadline.set(state.analysis.deadline(APPROVAL_DEADLINE - DEADLINE, Duration::ZERO));
+            }
             _ = check.tick() => {
                 let current = *state.stamp.lock().expect("MCP stamp lock");
                 let catalogs = state.catalogs.lock().expect("MCP catalog lock");
-                if catalogs.host.version != version || !catalogs.host.enabled(tool) || current != observed {
+                if catalogs.host.version != version || !catalogs.host.enabled(tool) || !progress.applies(observed, current) {
                     if let Ok(value) = response.try_recv() {
                         return value;
                     }

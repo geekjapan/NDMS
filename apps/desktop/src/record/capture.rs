@@ -431,17 +431,21 @@ impl CaptureReport {
     // Incomplete takes are still available to review and save separately. In particular,
     // silence inserted for lost frames must never punch out existing audio automatically.
     fn can_apply(&self, take: &ndms_recording::Recording) -> bool {
-        let stats = take.stats();
-        self.problem.is_none()
+        self.lossless(take)
             && !self.count_in_cancelled
             && !self.rolling_cancelled
+            && !take.takes().is_empty()
+    }
+
+    pub(super) fn lossless(&self, take: &ndms_recording::Recording) -> bool {
+        let stats = take.stats();
+        self.problem.is_none()
             && self.bus_dropped == 0
             && self.device_lost == 0
             && stats.dropped_audio_frames == 0
             && stats.dropped_session_events == 0
             && self.parameter_recovery_note.is_none()
             && take.parameter_recovery_issue().is_none()
-            && !take.takes().is_empty()
             && take
                 .takes()
                 .iter()
