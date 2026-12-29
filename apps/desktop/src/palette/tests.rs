@@ -615,9 +615,7 @@ fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
     );
     assert!(!node(&nodes, "Fade at splits   ·   Arrangement").is_disabled());
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
-    assert!(
-        matches!(actions.as_slice(), [Action::PanelCommands(_, commands)] if commands.len() == 2)
-    );
+    assert_eq!(actions.len(), 1);
     for action in actions {
         app.dispatch(action, &ctx);
     }

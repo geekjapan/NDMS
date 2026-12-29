@@ -228,6 +228,46 @@ pub enum Shortcut {
     ToggleOverview,
     #[serde(rename = "view.clipNames")]
     ClipNames,
+    #[serde(rename = "grid.narrower")]
+    GridNarrower,
+    #[serde(rename = "grid.wider")]
+    GridWider,
+    #[serde(rename = "grid.triplets")]
+    GridTriplets,
+    #[serde(rename = "grid.snap")]
+    GridSnap,
+    #[serde(rename = "grid.adaptive")]
+    GridAdaptive,
+    #[serde(rename = "view.toggleSections")]
+    ToggleSections,
+    #[serde(rename = "edit.lockEnvelopes")]
+    LockEnvelopes,
+    #[serde(rename = "edit.resetSectionName")]
+    ResetSection,
+    #[serde(rename = "edit.moveSectionEarlier")]
+    EarlierSection,
+    #[serde(rename = "edit.moveSectionLater")]
+    LaterSection,
+    #[serde(rename = "edit.duplicateSectionWithContent")]
+    DuplicateSection,
+    #[serde(rename = "edit.deleteSectionWithContent")]
+    DeleteSection,
+    #[serde(rename = "transport.tapTempo")]
+    TapTempo,
+    #[serde(rename = "roll.trackMode")]
+    ClipTrackMode,
+    #[serde(rename = "roll.editSelected")]
+    EditSelected,
+    #[serde(rename = "edit.fadeSplits")]
+    FadeSplits,
+    #[serde(rename = "device.importSaved")]
+    ImportCustom,
+    #[serde(rename = "view.scripts")]
+    ShowScripts,
+    #[serde(rename = "device.focusNext")]
+    FocusNext,
+    #[serde(rename = "device.focusPrevious")]
+    FocusPrevious,
     UserTool([u8; 16]),
 }
 
@@ -386,6 +426,31 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         SettingsOpen,
         "Settings…",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma),
+    ),
+    (
+        GridNarrower,
+        "Narrow grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1),
+    ),
+    (
+        GridWider,
+        "Widen grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num2),
+    ),
+    (
+        GridTriplets,
+        "Triplets",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num3),
+    ),
+    (
+        GridSnap,
+        "Snap to grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num4),
+    ),
+    (
+        GridAdaptive,
+        "Adaptive grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num5),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
@@ -675,6 +740,24 @@ impl Language {
             "Clip names: Every clip" => "クリップ名：すべて",
             "Clip names: First in each run" => "クリップ名：連続部分の先頭",
             "Clip names: Named clips only" => "クリップ名：名前付きのみ",
+            "Narrow grid" => "グリッドを細かく",
+            "Widen grid" => "グリッドを粗く",
+            "Triplets" => "三連符",
+            "Snap to grid" => "グリッドにスナップ",
+            "Adaptive grid" => "自動グリッド",
+            "Toggle sections" => "セクション表示切替",
+            "Lock envelopes" => "エンベロープを固定",
+            "Reset section name" => "セクション名をリセット",
+            "Move section earlier" => "セクションを前へ",
+            "Move section later" => "セクションを後ろへ",
+            "Duplicate section with content" => "セクションを内容ごと複製",
+            "Delete section with content" => "セクションを内容ごと削除",
+            "Toggle clip editor track mode" => "トラックモード切替",
+            "Edit selected clips together" => "選択したクリップをまとめて編集",
+            "Fade at splits" => "分割点をフェード",
+            "Import custom device…" => "カスタムデバイスを読み込み",
+            "Focus next device" => "次のデバイスを選択",
+            "Focus previous device" => "前のデバイスを選択",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
@@ -2053,6 +2136,11 @@ impl Preferences {
             InsertScene,
             StopTrack,
             SettingsOpen,
+            GridNarrower,
+            GridWider,
+            GridTriplets,
+            GridSnap,
+            GridAdaptive,
         ] {
             if let Some(binding) = prefs.slot_binding(id, Slot::Primary)
                 && !prefs.shortcuts.contains_key(&id)
@@ -4220,7 +4308,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                ctx.input_mut(|input| prefs.clip_grid.shortcut(input));
+                ctx.input_mut(|input| prefs.clip_grid.shortcut(input, &Preferences::default()));
             },
         );
         prefs.phrase_bars = PhraseBars::Sixteen;

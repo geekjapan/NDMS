@@ -398,6 +398,7 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
+    Grid(edit_grid::GridTarget, settings::Shortcut),
     WindowCommand(settings::Shortcut),
     OpenPaletteSettings(settings::Page, egui::ViewportId),
     ShowWorkspaceView(View),
@@ -3394,6 +3395,7 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
+            Action::Grid(target, id) => self.settings.current.grid_mut(target).apply(id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
@@ -5399,7 +5401,11 @@ impl Desktop {
         {
             ctx.input_mut(|input| {
                 if input.focused {
-                    self.settings.current.grid_mut(target).shortcut(input);
+                    for id in edit_grid::GRID_KEYS {
+                        if self.settings.current.consume(input, id) {
+                            self.settings.current.grid_mut(target).apply(id);
+                        }
+                    }
                 }
             });
         }

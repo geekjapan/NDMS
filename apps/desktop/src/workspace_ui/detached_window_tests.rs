@@ -1615,16 +1615,18 @@ fn f1880_detached_palette_draws_and_dispatches_once_in_its_source_window() {
         ));
         assert!(palette_drawn(&ui, source));
         ui.frame(raw(source, true, vec![Event::Text("envelopes".into())]));
+        let before = control(&ui.root, "Automation").1.toggled();
         let mut toggles = 0;
         ui.frame_with(
             raw(source, true, vec![key(Key::Enter, Modifiers::NONE)]),
             |app, action, ctx| {
-                toggles += usize::from(matches!(action, Action::ToggleAutomationMode));
+                toggles += usize::from(matches!(action, Action::RunPaletteCommand(crate::settings::Shortcut::AutomationMode, _, host) if host == source));
                 app.dispatch(action, ctx);
             },
         );
         ui.idle(source);
         assert_eq!(toggles, 1);
+        assert_ne!(control(&ui.root, "Automation").1.toggled(), before);
         assert!(!palette_drawn(&ui, source));
         ui.inspect(source, |output| {
             assert_eq!(

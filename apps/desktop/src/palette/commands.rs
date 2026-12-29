@@ -19,6 +19,28 @@ pub(crate) type Item = (
 
 #[rustfmt::skip]
 pub(crate) const CATALOG: &[Item] = &[
+    (GridNarrower, "Narrow grid", "Grid", "grid.narrower", "finer smaller snap グリッドを細かく"),
+    (GridWider, "Widen grid", "Grid", "grid.wider", "coarser larger snap グリッドを粗く"),
+    (GridTriplets, "Triplets", "Grid", "grid.triplets", "triplet 1/8T swing 三連符"),
+    (GridSnap, "Snap to grid", "Grid", "grid.snap", "magnet free グリッドにスナップ"),
+    (GridAdaptive, "Adaptive grid", "Grid", "grid.adaptive", "auto zoom fixed 自動グリッド"),
+    (ToggleSections, "Toggle sections", "View", "view.toggleSections", "markers locators セクション表示切替"),
+    (AutomationMode, "Toggle automation mode", "View", "view.automation", "envelopes lanes オートメーションモード"),
+    (LockEnvelopes, "Lock envelopes", "Edit", "edit.lockEnvelopes", "automation pin エンベロープを固定"),
+    (ResetSection, "Reset section name", "Edit", "edit.resetSectionName", "default automatic rename section at playhead セクション名をリセット"),
+    (EarlierSection, "Move section earlier", "Edit", "edit.moveSectionEarlier", "rearrange reorder section content left before previous at playhead セクションを前へ"),
+    (LaterSection, "Move section later", "Edit", "edit.moveSectionLater", "rearrange reorder section content right after next at playhead セクションを後ろへ"),
+    (DuplicateSection, "Duplicate section with content", "Edit", "edit.duplicateSectionWithContent", "copy repeat section clips automation ripple at playhead セクションを内容ごと複製"),
+    (DeleteSection, "Delete section with content", "Edit", "edit.deleteSectionWithContent", "remove cut section clips automation ripple close gap at playhead セクションを内容ごと削除"),
+    (TapTempo, "Tap tempo", "Transport", "transport.tapTempo", "bpm beat tap タップテンポ"),
+    (RetryTake, "Discard and retry take", "Transport", "transport.retryTake", "undo restart retry discard take again redo record over punch 録音をやり直す"),
+    (ClipTrackMode, "Toggle clip editor track mode", "Piano roll", "roll.trackMode", "track mode whole track all clips every clip piano roll トラックモード切替"),
+    (EditSelected, "Edit selected clips together", "Piano roll", "roll.editSelected", "multi clip several open piano roll 選択したクリップをまとめて編集"),
+    (FadeSplits, "Fade at splits", "Arrangement", "edit.fadeSplits", "crossfade declick 分割点をフェード"),
+    (ImportCustom, "Import custom device…", "Devices", "device.importSaved", "custom device patch import share file カスタムデバイスを読み込み"),
+    (ShowScripts, "Show scripts", "View", "view.scripts", "code javascript tools user tool automate スクリプトを表示"),
+    (FocusNext, "Focus next device", "Devices", "device.focusNext", " 次のデバイスを選択"),
+    (FocusPrevious, "Focus previous device", "Devices", "device.focusPrevious", " 前のデバイスを選択"),
     (ToggleOverview, "Arrangement overview", "View", "view.toggleOverview", "minimap アレンジ概観"),
     (ClipNames, "Cycle clip names", "View", "view.clipNames", "labels クリップ名の表示切替"),
     (New, "New project", "File", "file.new", "create blank empty 新規プロジェクト"),
@@ -137,7 +159,7 @@ impl Desktop {
         if self.recording.busy()
             && !matches!(
                 id,
-                Stop | Play | PlayPause | Record | Metronome | LoopRecordMode
+                Stop | Play | PlayPause | Record | Metronome | LoopRecordMode | RetryTake
             )
         {
             return Err("Finish recording before running this command.");
@@ -156,6 +178,67 @@ impl Desktop {
             };
         }
         Ok(match id {
+            GridNarrower | GridWider | GridTriplets | GridSnap | GridAdaptive => {
+                let target = self
+                    .grid_target(ctx)
+                    .ok_or("Open Arrangement or a clip editor first.")?;
+                Action::Grid(target, id)
+            }
+            TapTempo if self.can_tap_tempo() => Action::TapTempo(ctx.input(|input| input.time)),
+            TapTempo => return Err("Finish the current tempo edit first."),
+            RetryTake if self.recording.can_retry_take() => {
+                Action::Recording(RecordingAction::RetryTake)
+            }
+            RetryTake => return Err("Start recording first."),
+            AutomationMode => Action::ToggleAutomationMode,
+            ClipTrackMode if self.view == View::Arrangement => Action::ToggleClipTrackMode,
+            EditSelected
+                if self.view == View::Arrangement
+                    && Editor::palette_target(session, &workspace.song, arrangement.selection)
+                        .is_some()
+                    && !arrangement
+                        .additional_midi_selections(session, &workspace.song)
+                        .is_empty() =>
+            {
+                Action::ShowSelectionDetail(crate::arrangement::SelectionDetail::OpenSelectedMidi)
+            }
+            EditSelected => return Err("Select at least two MIDI clips first."),
+            ClipTrackMode => return Err("Open Arrangement first."),
+            FadeSplits => {
+                let commands = arrangement.fade_selected_splits(session, &workspace.song);
+                if self.view != View::Arrangement || commands.is_empty() {
+                    return Err("Select adjoining audio clips first.");
+                }
+                Action::PanelCommands(stamp, commands)
+            }
+            ImportCustom
+                if self.browser.saved_devices.available() && !self.device_editing_blocked() =>
+            {
+                Action::ImportCustomDevice
+            }
+            ImportCustom => return Err("The custom device library is unavailable."),
+            ShowScripts if !self.scripts_visible => Action::OpenScripts,
+            ShowScripts => Action::WindowCommand(id),
+            FocusNext | FocusPrevious if workspace.selected_track().is_some() => {
+                Action::WindowCommand(id)
+            }
+            FocusNext | FocusPrevious => return Err("Select a track first."),
+            ToggleSections | LockEnvelopes | ResetSection | EarlierSection | LaterSection
+            | DuplicateSection | DeleteSection => {
+                use crate::arrangement::ArrangementCommand as Section;
+                if id != LockEnvelopes && self.view != View::Arrangement {
+                    return Err("Open Arrangement first.");
+                }
+                Action::ArrangementCommand(match id {
+                    ToggleSections => Section::ToggleSections,
+                    LockEnvelopes => Section::LockEnvelopes,
+                    ResetSection => Section::ResetName,
+                    EarlierSection => Section::Earlier,
+                    LaterSection => Section::Later,
+                    DuplicateSection => Section::Duplicate,
+                    _ => Section::Delete,
+                })
+            }
             New => Action::Transition(Transition::New),
             Open => Action::OpenPicker,
             Save => Action::Save,
@@ -293,6 +376,13 @@ impl Shortcut {
                 | SaveAs
                 | Export
                 | Quit
+                | RetryTake
+                | AutomationMode
+                | GridNarrower
+                | GridWider
+                | GridTriplets
+                | GridSnap
+                | GridAdaptive
                 | Fullscreen
                 | ToggleAssistant
                 | MaximizeClip

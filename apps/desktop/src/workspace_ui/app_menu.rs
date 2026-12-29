@@ -225,10 +225,10 @@ impl Desktop {
     ) {
         let (_, name, ..) = id.info().expect("menu command");
         let tr = self.settings.preview().translation();
-        let title = tr.text(if id == Shortcut::ClipNames {
-            self.settings.current.arrangement_clip_names.label()
-        } else {
-            name
+        let title = tr.text(match id {
+            Shortcut::ClipNames => self.settings.current.arrangement_clip_names.label(),
+            Shortcut::ToggleSections => "Sections",
+            _ => name,
         });
         let key = self.settings.current.label(ui.ctx(), id);
         let action = self.command_action(id, ui.ctx(), ViewportId::ROOT);
@@ -360,13 +360,12 @@ impl Desktop {
                     actions,
                 );
                 self.command_menu(ui, ClipNames, None, actions);
-                let mut sections = self.settings.current.arrangement_show_sections;
-                if ui.checkbox(&mut sections, tr("Sections")).changed() {
-                    actions.push(Action::ArrangementCommand(
-                        crate::arrangement::ArrangementCommand::ToggleSections,
-                    ));
-                    ui.close();
-                }
+                self.command_menu(
+                    ui,
+                    ToggleSections,
+                    Some(self.settings.current.arrangement_show_sections),
+                    actions,
+                );
                 self.command_menu(
                     ui,
                     ToggleMeterTrack,
@@ -564,14 +563,12 @@ impl Desktop {
                 self.command_menu(ui, Shortcut::InsertScene, None, actions);
                 if self.view == View::Arrangement && !self.clip_maximized {
                     ui.separator();
-                    let mut locked = workspace.session.automation_locked();
-                    if ui.checkbox(&mut locked, tr("Lock envelopes")).changed() {
-                        actions.push(Action::PanelCommands(
-                            workspace.session.stamp(),
-                            vec![Command::SetAutomationLock { enabled: locked }],
-                        ));
-                        ui.close();
-                    }
+                    self.command_menu(
+                        ui,
+                        Shortcut::LockEnvelopes,
+                        Some(workspace.session.automation_locked()),
+                        actions,
+                    );
                     for (label, action) in [
                         ("Cut clip", Cut),
                         ("Copy clip", Copy),
@@ -602,6 +599,14 @@ impl Desktop {
                 ui.separator();
                 if let Some((target, grid)) = &mut grid {
                     ui.menu_button(tr("Grid"), |ui| {
+                        for id in [
+                            Shortcut::GridNarrower,
+                            Shortcut::GridWider,
+                            Shortcut::GridAdaptive,
+                        ] {
+                            self.command_menu(ui, id, None, actions);
+                        }
+                        ui.separator();
                         grid.menu(ui, *target == GridTarget::Clip);
                     });
                 }
@@ -656,6 +661,10 @@ impl Desktop {
         let docked = self.detail_docked();
         let prefs = &mut self.settings.current;
         match id {
+            ShowScripts => self.toggle_scripts_dock(ctx),
+            FocusNext | FocusPrevious => {
+                self.step_device(ctx, if id == FocusNext { 1 } else { -1 })
+            }
             ShowMixer => {
                 self.show_mixer = !self.show_mixer || !self.detached && self.clip_maximized;
                 if self.show_mixer && !self.detached {

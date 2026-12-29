@@ -237,17 +237,8 @@ pub(crate) const MODULAR_NODES: [(&str, &str); 7] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaletteCommand {
-    TapTempo,
-    RetryTake,
-    ToggleAutomationMode,
-    ToggleClipTrackMode,
-    EditSelectedClips,
-    FadeAtSplits,
-    ShowScripts,
-    ImportCustomDevice,
     Envelope(EnvelopeCommand),
     Standard(Shortcut),
-    Arrangement(crate::arrangement::ArrangementCommand),
 }
 
 pub(crate) struct Contents<'a> {
@@ -767,97 +758,6 @@ impl Desktop {
         } else {
             Vec::new()
         };
-        let arrangement = self.view == crate::View::Arrangement;
-        let midi_selection = Editor::palette_target(
-            &workspace.session,
-            &workspace.song,
-            workspace.arrangement.selection,
-        )
-        .is_some();
-        let commands = [
-            ResultItem::Command {
-                command: PaletteCommand::TapTempo,
-                category: tr("Transport"),
-                name: tr("Tap tempo"),
-                aliases: "Tap tempo bpm beat tap",
-                enabled: self.can_tap_tempo(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::RetryTake,
-                category: tr("Transport"),
-                name: tr("Discard and retry take"),
-                aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
-                enabled: self.recording.can_retry_take(),
-                disabled_reason: None,
-                shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ToggleAutomationMode,
-                name: tr("Toggle automation mode"),
-                category: tr("View"),
-                aliases: "Toggle automation mode envelopes lanes",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: self.settings.current.label(ctx, Shortcut::AutomationMode),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ToggleClipTrackMode,
-                name: tr("Toggle clip editor track mode"),
-                category: tr("Piano roll"),
-                aliases: "Track mode whole track all clips every clip piano roll",
-                enabled: arrangement,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::EditSelectedClips,
-                name: tr("Edit selected clips together"),
-                category: tr("Piano roll"),
-                aliases: "Multi clip editing arrangement selected MIDI clips",
-                enabled: arrangement
-                    && midi_selection
-                    && !workspace
-                        .arrangement
-                        .additional_midi_selections(&workspace.session, &workspace.song)
-                        .is_empty(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::FadeAtSplits,
-                category: tr("Arrangement"),
-                name: tr("Fade at splits"),
-                aliases: "fade crossfade declick",
-                enabled: arrangement
-                    && can_edit
-                    && !workspace
-                        .arrangement
-                        .fade_selected_splits(&workspace.session, &workspace.song)
-                        .is_empty(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ImportCustomDevice,
-                category: tr("Devices"),
-                name: tr("Import custom device…"),
-                aliases: "Import custom DSP notadevice patch saved device library",
-                enabled: can_insert && self.browser.saved_devices.available(),
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::ShowScripts,
-                category: tr("View"),
-                name: tr("Show scripts"),
-                aliases: "Show scripts scripting panel dock",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-        ];
         let envelope = self.envelope_context().filter(|context| {
             self.palette
                 .as_ref()
@@ -883,18 +783,6 @@ impl Desktop {
         let session_commands = SessionStep::ALL.map(|(_, shortcut, name, aliases)| {
             standard_item((shortcut, name, "Session", "", aliases))
         });
-        let arrangement_commands =
-            crate::arrangement::ArrangementCommand::ALL.map(|(command, name, category)| {
-                ResultItem::Command {
-                    command: PaletteCommand::Arrangement(command),
-                    category: tr(category),
-                    name: tr(name),
-                    aliases: "arrangement",
-                    enabled: can_edit,
-                    disabled_reason: None,
-                    shortcut: String::new(),
-                }
-            });
         let envelope_commands =
             EnvelopeCommand::ALL.map(|(command, name, aliases)| ResultItem::Command {
                 command: PaletteCommand::Envelope(command),
@@ -920,10 +808,7 @@ impl Desktop {
             plugins,
             user_presets,
             tools,
-            commands: commands
-                .into_iter()
-                .chain(standard_commands)
-                .chain(arrangement_commands)
+            commands: standard_commands
                 .chain(session_commands)
                 .chain(envelope_commands)
                 .filter(|item| {
@@ -1398,7 +1283,9 @@ impl Palette {
             .iter()
             .take_while(|hit| matches!(hit.0, search::Group::Recent(_)))
             .count();
-        hits.truncate(60);
+        if prefix != Some('>') {
+            hits.truncate(60);
+        }
         let results = hits.iter().map(|hit| &hit.4);
 
         if hits.is_empty() {
@@ -1598,31 +1485,15 @@ impl Palette {
                 project.session.stamp(),
                 ui.ctx().viewport_id(),
             )),
-            ResultItem::Command { command, .. } => {
-                usage.record(UsageKey::Command(*command), true);
-                Some(match command {
-                    PaletteCommand::Standard(_) => unreachable!(),
-                    PaletteCommand::Arrangement(command) => Action::ArrangementCommand(*command),
-                    PaletteCommand::Envelope(command) => {
-                        Action::AudioEnvelopeCommand(self.envelope_target?, *command)
-                    }
-                    PaletteCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
-                    PaletteCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
-                    PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
-                    PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
-                    PaletteCommand::ShowScripts => Action::OpenScripts,
-                    PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
-                    PaletteCommand::FadeAtSplits => {
-                        let workspace = workspace?;
-                        let commands = workspace
-                            .arrangement
-                            .fade_selected_splits(&workspace.session, &workspace.song);
-                        Action::PanelCommands(workspace.session.stamp(), commands)
-                    }
-                    PaletteCommand::EditSelectedClips => Action::ShowSelectionDetail(
-                        crate::arrangement::SelectionDetail::OpenSelectedMidi,
-                    ),
-                })
+            ResultItem::Command {
+                command: PaletteCommand::Envelope(command),
+                ..
+            } => {
+                usage.record(UsageKey::Command(PaletteCommand::Envelope(*command)), true);
+                Some(Action::AudioEnvelopeCommand(
+                    self.envelope_target?,
+                    *command,
+                ))
             }
             ResultItem::Track { id, .. } => Some(Action::NavigatePaletteTrack(
                 self.generation,

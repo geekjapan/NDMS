@@ -133,3 +133,49 @@ fn f1946_overview_and_clip_names_cycle_and_survive_reopening() {
     assert!(overview(&mut app));
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
 }
+
+#[test]
+fn f1880_grid_keys_and_palette_use_the_same_setting_and_remapped_keys_replace_defaults() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let modifiers = Modifiers::COMMAND | Modifiers::ALT;
+    let chord = egui::KeyboardShortcut::new(modifiers, Key::K);
+    app.settings.current =
+        serde_json::from_value(json!({"shortcuts": {"grid.snap":chord}})).unwrap();
+    let snap = |app: &Desktop| app.settings.current.arrangement_grid.snap;
+    assert!(snap(&app));
+    run(&mut app, &ctx, "grid.snap");
+    assert!(!snap(&app));
+    frame(&mut app, &ctx, vec![key(Key::Num4, Modifiers::COMMAND)]);
+    assert!(!snap(&app));
+    frame(&mut app, &ctx, vec![key(Key::K, modifiers)]);
+    assert!(snap(&app));
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f1880_section_commands_recheck_the_project_before_changing_automation_lock() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let locked = |app: &Desktop| app.workspace.as_ref().unwrap().session.automation_locked();
+    let initial = locked(&app);
+    open(&mut app, &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">edit.lockEnvelopes".into())],
+    );
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(actions.len(), 1);
+    app.dispatch(Action::ToggleMetronome, &ctx);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert_eq!(locked(&app), initial);
+    run(&mut app, &ctx, "edit.lockEnvelopes");
+    assert_ne!(locked(&app), initial);
+    run(&mut app, &ctx, "undo");
+    assert_eq!(locked(&app), initial);
+    run(&mut app, &ctx, "redo");
+    assert_ne!(locked(&app), initial);
+}

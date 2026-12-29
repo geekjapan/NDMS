@@ -1988,7 +1988,9 @@ impl Desktop {
             && detached_keys::edits(ctx, window_shortcuts, &mut window_actions)
             && workspace.editor.grid_available
         {
-            ctx.input_mut(|input| workspace.editor.grid_settings.shortcut(input));
+            if let Some(prefs) = window_shortcuts {
+                ctx.input_mut(|input| workspace.editor.grid_settings.shortcut(input, prefs));
+            }
         }
         if can_toggle_devices {
             self.settings.current.detached_clip_show_devices = show_devices;
