@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::midi_monitor::{rack_learn, session_launch::Edge};
-use egui::{Event, FullOutput, Modifiers, PointerButton};
+use egui::{Event, FullOutput, Modifiers, PointerButton, Rect};
 use ndms_racks::{Chain, RackKind, RackState};
 use ndms_session::{DeviceId, DeviceKind, LaunchTarget, RackEdit};
 
@@ -518,4 +518,132 @@ fn the_menu_stays_closed_without_an_active_controller() {
     bench.c.input = None;
     let menu = bench.open();
     assert_eq!(menu.len(), 1, "{menu:?}");
+}
+
+type Shown = (String, Rect);
+
+/// The mixer, the rack cards and the transport open the menu on their own controls.
+#[test]
+fn the_controls_on_screen_open_the_controller_menu() {
+    let (mut app, ctx) =
+        crate::midi_monitor::keylab_for_test(json!({"formatVersion":39,"tracks":[]}));
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let workspace = crate::Workspace::new(racks().document().clone(), &ctx, false);
+    let track = workspace.session.track_id(1).unwrap();
+    let generation = workspace.session.stamp().generation;
+    let device = rack(&workspace.session, DeviceKind::Audio);
+    app.midi_monitor
+        .plug_for_test(&workspace.session, "KL Essential 61 mk3 MIDI", &[]);
+    app.workspace = Some(workspace);
+    app.show_mixer = true;
+    let open = crate::Action::OpenMixerDevices(generation, track, Some(device));
+    app.dispatch(open, &ctx);
+    let mut frame = |events: Vec<Event>| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        ctx.begin_pass(egui::RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1800., 1400.),
+            )),
+            ..Default::default()
+        });
+        app.device_editor.refresh(session, Some(track));
+        app.midi_monitor.prepare_hosted_card(&ctx, Some(session));
+        app.draw(&ctx, &mut Vec::new());
+        let nodes = ctx.end_pass().platform_output.accesskit_update;
+        let row = |node: egui::accesskit::Node| {
+            let label = node.label().or_else(|| node.value())?.to_owned();
+            let b = node.bounds()?;
+            let [min, max] =
+                [(b.x0, b.y0), (b.x1, b.y1)].map(|(x, y)| egui::pos2(x as f32, y as f32));
+            Some((label, Rect::from_min_max(min, max)))
+        };
+        let nodes = nodes.unwrap().nodes.into_iter();
+        nodes.filter_map(|(_, node)| row(node)).collect::<Vec<_>>()
+    };
+    // The rack card is taller than the device panel, so scroll to each control on it.
+    let dock = Rect::from_min_max(egui::pos2(0., 1110.), egui::pos2(1800., 1370.));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut reveal =
+        |frame: &mut dyn FnMut(Vec<Event>) -> Vec<Shown>, name: &str, on_card: bool| {
+            let mut last = None;
+            loop {
+                let shown = frame(vec![]);
+                assert!(std::time::Instant::now() < deadline, "missing {name}");
+                let named = |row: &&Shown| row.0 == name && (!on_card || row.1.min.y > dock.min.y);
+                // A caption shares the name of the field at its right.
+                let rows = shown.iter().filter(named).map(|row| row.1);
+                let field = rows.max_by(|a, b| a.min.x.total_cmp(&b.min.x));
+                let at = field.map(|bounds| bounds.center());
+                match at {
+                    Some(at) if on_card && !dock.contains(at) => {
+                        frame(vec![
+                            Event::PointerMoved(dock.center()),
+                            Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0., -60.),
+                                modifiers: Modifiers::NONE,
+                            },
+                        ]);
+                    }
+                    Some(at) if last == Some(at) => return at,
+                    _ => last = at,
+                }
+            }
+        };
+    let press = |frame: &mut dyn FnMut(Vec<Event>) -> Vec<Shown>, pos, button| {
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+    };
+    // The transport lists the entry below MIDI Learn. The others open it directly.
+    let opened = |shown: &[Shown]| {
+        let entry = |row: &Shown| ["Bind to ⏵", "Controller ⏵"].contains(&row.0.as_str());
+        shown.iter().any(entry)
+    };
+    // Each group opens the sections that hold its controls.
+    for (sections, on_card, controls) in [
+        (
+            &[][..],
+            false,
+            &["Mute Keys", "Solo Drums", "Stop", "Record"][..],
+        ),
+        (&["Rack settings"], true, &["Rack gain", "M", "S"]),
+        (
+            &["Low", "Chain settings"],
+            true,
+            &["Chain gain", "Mute chain"],
+        ),
+    ] {
+        for section in sections {
+            let at = reveal(&mut frame, section, true);
+            press(&mut frame, at, PointerButton::Primary);
+        }
+        for name in controls {
+            let at = reveal(&mut frame, name, on_card);
+            let shown = frame(vec![]);
+            assert!(!opened(&shown));
+            press(&mut frame, at, PointerButton::Secondary);
+            let menu = frame(vec![]);
+            assert!(
+                opened(&menu),
+                "{name}: {:?}",
+                menu.iter()
+                    .map(|row| &row.0)
+                    .filter(|label| !shown.iter().any(|row| row.0 == **label))
+                    .collect::<Vec<_>>()
+            );
+            egui::Popup::close_all(&ctx);
+        }
+    }
 }
