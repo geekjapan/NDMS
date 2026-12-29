@@ -191,11 +191,20 @@ impl Playback {
         self.output_click = storage
             .and_then(|storage| eframe::get_value(storage, CLICK_STORAGE_KEY))
             .unwrap_or_default();
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        {
+            self.preferred = asio::Preference::load(storage);
+            if let Some(driver) = &self.preferred.asio {
+                self.route = driver.settings().into();
+            }
+        }
     }
 
     pub(crate) fn save_output_pairs(&self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, STORAGE_KEY, &self.output_pairs);
         eframe::set_value(storage, CLICK_STORAGE_KEY, &self.output_click);
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        self.preferred.save(storage);
     }
 
     pub(crate) fn set_output_pairs(&mut self, device: String, pairs: OutputPairs) -> bool {

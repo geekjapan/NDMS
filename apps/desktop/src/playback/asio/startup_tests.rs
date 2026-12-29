@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::{Desktop, settings::Preferences, startup};
+
+/// Scripted drivers and default output. No test reaches a registry, driver or sound card.
+pub(super) mod host {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    pub(super) struct Script {
+        pub(super) installed: Vec<AsioDriver>,
+        pub(super) start_failure: Option<&'static str>,
+        pub(super) default_missing: bool,
+        /// Driver ID, input pair, Main pair, and Cue pair of every attempt.
+        pub(super) opened: Vec<(String, u16, ChannelPair, Option<ChannelPair>)>,
+        pub(super) defaults_opened: usize,
+    }
+
+    thread_local! {
+        static SCRIPT: RefCell<Script> = RefCell::default();
+    }
+
+    pub(super) fn script<T>(edit: impl FnOnce(&mut Script) -> T) -> T {
+        SCRIPT.with_borrow_mut(edit)
+    }
+
+    pub(in crate::playback::asio) fn drivers() -> Result<Vec<AsioDriver>, IoError> {
+        Ok(script(|script| script.installed.clone()))
+    }
+
+    pub(in crate::playback::asio) fn open(
+        driver: &str,
+        input_pair: u16,
+        settings: &mut OutputSettings,
+    ) -> Result<OutputNegotiation, IoError> {
+        script(|script| {
+            script
+                .opened
+                .push((driver.into(), input_pair, settings.pair, settings.cue_pair));
+            match script.start_failure {
+                Some(detail) => Err(start_error(detail)),
+                None => Ok(Output::negotiate_silent()),
+            }
+        })
+    }
+
+    pub(in crate::playback::asio) fn default_output(
+        _: &Playback,
+        _: &mut OutputRoute,
+    ) -> (Option<String>, Result<OutputNegotiation, IoError>) {
+        let negotiation = script(|script| {
+            script.defaults_opened += 1;
+            if script.default_missing {
+                Err(IoError::NoDefaultOutput)
+            } else {
+                Ok(Output::negotiate_silent())
+            }
+        });
+        (None, negotiation)
+    }
+}
+
+use host::script;
+
+#[derive(Clone, Default)]
+struct Profile(BTreeMap<String, String>);
+
+impl eframe::Storage for Profile {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn flush(&mut self) {}
+}
+
+const ID: &str = "{0A5D0000-0000-0000-0000-000000000001}";
+const DEVICE: &str = "asio:{0A5D0000-0000-0000-0000-000000000001}";
+
+fn driver(id: &str, key: &str) -> AsioDriver {
+    AsioDriver {
+        id: id.into(),
+        key: key.into(),
+        name: format!("{key} ASIO"),
+    }
+}
+
+fn synthetic() -> AsioDriver {
+    driver(ID, "Synthetic")
+}
+
+fn selection() -> Selection {
+    Selection {
+        driver: synthetic(),
+        input_pair: 2,
+        output_pair: 4,
+    }
+}
+
+/// One user's profile across several launches.
+struct Launches {
+    ctx: Context,
+    root: tempfile::TempDir,
+    storage: Profile,
+}
+
+impl Launches {
+    fn new() -> Self {
+        script(|script| {
+            *script = host::Script {
+                installed: vec![synthetic()],
+                ..Default::default()
+            }
+        });
+        Self {
+            ctx: Context::default(),
+            root: tempfile::tempdir().unwrap(),
+            storage: Profile::default(),
+        }
+    }
+
+    /// A profile that saved the synthetic driver, with nothing opened since.
+    fn with_saved_driver() -> Self {
+        let mut launches = Self::new();
+        let mut app = launches.start();
+        launches.connect(&mut app);
+        launches.close(app);
+        script(|script| script.opened.clear());
+        launches
+    }
+
+    fn start(&self) -> Desktop {
+        self.start_with(Preferences::default())
+    }
+
+    fn start_with(&self, preferences: Preferences) -> Desktop {
+        let mut app = Desktop::initialize_preferences(
+            &self.ctx,
+            Some(self.root.path()),
+            preferences,
+            Some(&self.storage),
+        );
+        // Linux otherwise looks for a sound card when a silent output starts playing.
+        #[cfg(target_os = "linux")]
+        {
+            app.playback.test_silent_route = true;
+        }
+        app.finish_startup(
+            startup::Prepared::read(vec![], None),
+            Some(self.root.path().into()),
+            &self.ctx,
+        );
+        self.settle(&mut app);
+        app
+    }
+
+    fn connect(&self, app: &mut Desktop) {
+        let workspace = app.workspace.as_ref().unwrap();
+        app.playback
+            .connect_asio(&self.ctx, &workspace.session, selection())
+            .unwrap();
+        self.settle(app);
+    }
+
+    /// Run frames until no output is opening and the current one has produced audio.
+    fn settle(&self, app: &mut Desktop) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.tick(&self.ctx);
+            if !app.playback.preparing && !app.playback.asio_start.starting() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the output did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn close(&mut self, mut app: Desktop) {
+        eframe::App::save(&mut app, &mut self.storage);
+    }
+
+    fn record(&self) -> std::path::PathBuf {
+        self.root.path().join("asio-start")
+    }
+}
+
+fn opened() -> Vec<String> {
+    script(|script| script.opened.iter().map(|open| open.0.clone()).collect())
+}
+
+fn route(app: &Desktop) -> Option<&str> {
+    app.playback.route.settings.device_id.as_deref()
+}
+
+fn notice(app: &Desktop) -> &str {
+    app.notice
+        .as_ref()
+        .map_or("", |notice| notice.message.as_str())
+}
+
+fn play(app: &mut Desktop, ctx: &Context) -> Result<(), String> {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let tempo = session.playback_tempo().unwrap();
+    app.playback.play(ctx, session, &tempo, 0.0)
+}
+
+fn fail(app: &mut Desktop, ctx: &Context, problem: OutputProblem, recording: bool) {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let tempo = session.playback_tempo().unwrap();
+    let snapshot = app.playback.output.as_mut().unwrap().snapshot();
+    app.playback.handle_asio_failure(
+        ctx,
+        session,
+        &tempo,
+        Failure {
+            problem: Some(problem),
+            rate_changed: false,
+        },
+        snapshot,
+        recording,
+    );
+}
+
+#[test]
+fn f0035_launch_reopens_the_saved_driver_with_its_pairs() {
+    let mut launches = Launches::new();
+    let mut app = launches.start();
+    launches.connect(&mut app);
+    let cue = ChannelPair { left: 6, right: 7 };
+    let pairs = OutputPairs {
+        main: ChannelPair { left: 8, right: 9 },
+        cue: Some(cue),
+    };
+    app.playback.output_pairs.insert(DEVICE.into(), pairs);
+    launches.close(app);
+    script(|script| script.opened.clear());
+
+    let app = launches.start();
+    script(|script| {
+        assert_eq!(
+            script.opened,
+            [(ID.into(), 2, ChannelPair { left: 8, right: 9 }, Some(cue))]
+        );
+        assert_eq!(script.defaults_opened, 0);
+    });
+    assert_eq!(route(&app), Some(DEVICE));
+    assert!(app.playback.output.is_some());
+    assert!(!app.playback.playing);
+    assert!(app.playback.asio_recovery.is_some());
+    assert_eq!(notice(&app), "");
+    let workspace = app.workspace.as_ref().unwrap();
+    assert!(!workspace.session.can_undo());
+    assert!(!app.dirty());
+}
+
+#[test]
+fn f0035_profile_without_a_driver_opens_nothing_at_launch() {
+    let mut launches = Launches::new();
+    let app = launches.start();
+    assert!(app.playback.output.is_none());
+    launches.close(app);
+
+    // An older profile has pairs for a driver but never recorded a choice of device.
+    let mut app = launches.start();
+    app.playback
+        .output_pairs
+        .insert(DEVICE.into(), OutputPairs::default());
+    launches.close(app);
+    let app = launches.start();
+    assert!(app.playback.output.is_none());
+
+    let empty = r#"(asio:Some((id:"",name:"",input_pair:0,output_pair:0)))"#;
+    launches
+        .storage
+        .0
+        .insert("audio_output_device".into(), empty.into());
+    let app = launches.start();
+    assert!(app.playback.output.is_none());
+    assert!(!launches.record().exists());
+    script(|script| assert_eq!((script.opened.len(), script.defaults_opened), (0, 0)));
+}
+
+#[test]
+fn f0035_driver_that_cannot_start_is_tried_once_per_launch() {
+    let mut launches = Launches::with_saved_driver();
+    script(|script| script.start_failure = Some("Synthetic refusal"));
+    let mut app = launches.start();
+    assert_eq!(opened(), [ID]);
+    assert_eq!(route(&app), None);
+    assert!(app.playback.output.is_some());
+    assert!(notice(&app).contains("Synthetic ASIO"), "{}", notice(&app));
+    assert!(notice(&app).contains("Synthetic refusal"));
+    assert!(notice(&app).contains("Using the WASAPI default output."));
+
+    // Playing, new frames and another project stay on the default output.
+    app.notice = None;
+    play(&mut app, &launches.ctx).unwrap();
+    launches.settle(&mut app);
+    app.replace(crate::project_template::new(), &launches.ctx);
+    launches.settle(&mut app);
+    assert_eq!(opened(), [ID]);
+    assert_eq!(notice(&app), "");
+    launches.close(app);
+
+    script(|script| script.start_failure = None);
+    let app = launches.start();
+    assert_eq!(opened(), [ID, ID]);
+    assert_eq!(route(&app), Some(DEVICE));
+}
+
+#[test]
+fn f0035_missing_driver_keeps_the_choice_and_can_end_in_silence() {
+    let mut launches = Launches::with_saved_driver();
+    script(|script| {
+        script.installed = vec![driver("{OTHER}", "Other")];
+        script.default_missing = true;
+    });
+    let app = launches.start();
+    assert!(opened().is_empty());
+    assert!(app.playback.output.as_ref().unwrap().config().is_silent());
+    assert!(app.playback.asio_fallback.as_ref().unwrap().silent);
+    assert!(
+        notice(&app).contains("Synthetic failed"),
+        "{}",
+        notice(&app)
+    );
+    assert!(notice(&app).contains("The driver is not installed"));
+    assert!(notice(&app).contains("Playback is silent."));
+    launches.close(app);
+
+    script(|script| script.installed = vec![synthetic()]);
+    let app = launches.start();
+    assert_eq!(route(&app), Some(DEVICE));
+    assert_eq!(opened(), [ID]);
+}
+
+#[test]
+fn f0035_start_that_ended_the_process_waits_for_an_explicit_connection() {
+    let mut launches = Launches::with_saved_driver();
+    assert_eq!(std::fs::read(launches.record()).unwrap(), b"");
+    std::fs::write(launches.record(), ID).unwrap();
+
+    for _ in 0..2 {
+        let app = launches.start();
+        assert!(opened().is_empty());
+        assert_eq!(route(&app), None);
+        assert!(notice(&app).contains("NDMS stopped while starting it"));
+        launches.close(app);
+        assert_eq!(std::fs::read_to_string(launches.record()).unwrap(), ID);
+    }
+
+    let mut app = launches.start();
+    launches.connect(&mut app);
+    assert_eq!(route(&app), Some(DEVICE));
+    launches.close(app);
+    assert_eq!(std::fs::read(launches.record()).unwrap(), b"");
+    let app = launches.start();
+    assert_eq!(route(&app), Some(DEVICE));
+    assert_eq!(opened(), [ID, ID]);
+}
+
+#[test]
+fn f0035_start_is_recorded_until_audio_runs() {
+    let launches = Launches::with_saved_driver();
+    let mut app = Desktop::initialize_preferences(
+        &launches.ctx,
+        Some(launches.root.path()),
+        Preferences::default(),
+        Some(&launches.storage),
+    );
+    app.finish_startup(
+        startup::Prepared::read(vec![], None),
+        Some(launches.root.path().into()),
+        &launches.ctx,
+    );
+    assert!(opened().is_empty());
+    app.tick(&launches.ctx);
+    assert_eq!(opened(), [ID]);
+    // Windows refuses to read a locked file, so this checks only its length.
+    let length = || std::fs::metadata(launches.record()).unwrap().len();
+    assert_eq!(length(), ID.len() as u64);
+
+    // A second window does not start a driver while this one is starting it.
+    let mut second = StartGuard::new(launches.root.path());
+    let error = second.resume(ID).unwrap_err().to_string();
+    assert!(error.contains("Another NDMS window"), "{error}");
+    launches.settle(&mut app);
+    assert_eq!(length(), 0);
+    second.resume(ID).unwrap();
+}
+
+#[test]
+fn f0035_unwritable_record_stops_only_the_automatic_start() {
+    let launches = Launches::with_saved_driver();
+    std::fs::remove_file(launches.record()).unwrap();
+    std::fs::create_dir(launches.record()).unwrap();
+    let mut app = launches.start();
+    assert!(opened().is_empty());
+    assert_eq!(route(&app), None);
+    launches.connect(&mut app);
+    assert_eq!(opened(), [ID]);
+    assert_eq!(route(&app), Some(DEVICE));
+}
+
+#[test]
+fn f0035_updated_driver_keeps_its_settings_under_the_new_class_id() {
+    let mut launches = Launches::with_saved_driver();
+    let mut app = launches.start();
+    let pairs = OutputPairs {
+        main: ChannelPair { left: 8, right: 9 },
+        cue: None,
+    };
+    app.playback.output_pairs.insert(DEVICE.into(), pairs);
+    app.playback
+        .set_click_output(DEVICE.into(), ClickOutput::default());
+    launches.close(app);
+    script(|script| {
+        script.opened.clear();
+        script.installed = vec![driver("{NEW}", "Synthetic")];
+    });
+    let mut preferences = Preferences::default();
+    preferences
+        .audio_input_setups
+        .insert(DEVICE.into(), Default::default());
+
+    let app = launches.start_with(preferences);
+    assert_eq!(opened(), ["{NEW}"]);
+    assert_eq!(route(&app), Some("asio:{NEW}"));
+    let keys = |device: &str| {
+        (
+            app.playback.output_pairs.contains_key(device),
+            app.playback.output_click.contains_key(device),
+            app.settings.current.audio_input_setups.contains_key(device),
+        )
+    };
+    assert_eq!(keys(DEVICE), (false, false, false));
+    assert_eq!(keys("asio:{NEW}"), (true, true, true));
+    assert_eq!(app.playback.output_pairs["asio:{NEW}"], pairs);
+}
+
+#[test]
+fn f0035_project_replacement_and_play_reopen_the_driver() {
+    let launches = Launches::with_saved_driver();
+    let mut app = launches.start();
+    app.replace(crate::project_template::new(), &launches.ctx);
+    launches.settle(&mut app);
+    assert_eq!(opened(), [ID, ID]);
+    assert_eq!(route(&app), Some(DEVICE));
+
+    app.playback.disconnect_output();
+    app.playback.beat = 3.0;
+    play(&mut app, &launches.ctx).unwrap();
+    launches.settle(&mut app);
+    assert_eq!(opened(), [ID, ID, ID]);
+    assert_eq!(route(&app), Some(DEVICE));
+    assert!(app.playback.playing);
+    assert!(app.playback.beat >= 3.0, "{}", app.playback.beat);
+}
+
+#[test]
+fn f0035_driver_resets_reopen_until_they_repeat_without_pause() {
+    let launches = Launches::with_saved_driver();
+    let mut app = launches.start();
+    for reset in 1..=8 {
+        fail(&mut app, &launches.ctx, OutputProblem::DeviceChanged, false);
+        launches.settle(&mut app);
+        assert_eq!(opened().len(), 1 + reset);
+        assert_eq!(route(&app), Some(DEVICE));
+    }
+
+    let start = Instant::now();
+    let mut resets = Resets::default();
+    assert!((0..8).all(|n| resets.allow(start + Duration::from_millis(n * 100))));
+    assert!(!resets.allow(start + Duration::from_millis(800)));
+    assert!(resets.allow(start + Duration::from_secs(4)));
+
+    while app.playback.asio_resets.allow(Instant::now()) {}
+    fail(&mut app, &launches.ctx, OutputProblem::DeviceChanged, false);
+    launches.settle(&mut app);
+    assert_eq!(opened().len(), 9);
+    assert_eq!(route(&app), None);
+    assert!(notice(&app).contains("keeps asking for a reset"));
+    assert!(app.playback.preferred.asio.is_some());
+}
+
+#[test]
+fn f0035_failure_during_a_take_waits_for_the_next_play() {
+    let launches = Launches::with_saved_driver();
+    let mut app = launches.start();
+    fail(&mut app, &launches.ctx, OutputProblem::DeviceChanged, true);
+    launches.settle(&mut app);
+    assert_eq!(opened(), [ID]);
+    assert!(app.playback.output.is_none());
+
+    play(&mut app, &launches.ctx).unwrap();
+    launches.settle(&mut app);
+    assert_eq!(opened(), [ID, ID]);
+    assert!(app.playback.playing);
+}
+
+#[test]
+fn f0035_saved_choice_follows_explicit_connections_only() {
+    let saved = |storage: &Profile| Preference::load(Some(storage)).asio;
+    let mut launches = Launches::with_saved_driver();
+    assert_eq!(saved(&launches.storage), Some(Driver::from(&selection())));
+
+    script(|script| script.start_failure = Some("Synthetic refusal"));
+    let app = launches.start();
+    launches.close(app);
+    assert_eq!(saved(&launches.storage), Some(Driver::from(&selection())));
+
+    let mut playback = Playback::default();
+    playback.load_output_pairs(Some(&launches.storage));
+    playback.preferred.asio = None;
+    playback.save_output_pairs(&mut launches.storage);
+    assert_eq!(saved(&launches.storage), None);
+
+    let wide = r#"(asio:Some((id:"x",input_pair:65535,output_pair:65535)))"#;
+    launches
+        .storage
+        .0
+        .insert("audio_output_device".into(), wide.into());
+    let wide = saved(&launches.storage).unwrap();
+    assert_eq!((wide.input_pair, wide.output_pair), (1023, 1023));
+    assert_eq!(wide.settings().pair.right, 1024);
+}
+
+#[test]
+fn f0035_records_only_its_own_driver() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("asio-start");
+    std::fs::write(&path, "{OTHER}").unwrap();
+    let mut guard = StartGuard::new(root.path());
+    guard.resume(ID).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), ID.len() as u64);
+    drop(guard);
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+}

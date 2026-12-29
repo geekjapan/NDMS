@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(all(windows, target_pointer_width = "64"))]
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod asio;
 mod automation;
 mod custom_replacement;
@@ -85,7 +85,7 @@ use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
 use crate::theme::*;
 
-#[cfg(all(windows, target_pointer_width = "64"))]
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 pub(crate) use asio::Selection as AsioSelection;
 pub(crate) use routing_edit::RoutingEdit;
 
@@ -850,9 +850,17 @@ pub struct Playback {
     route: OutputRoute,
     output_pairs: BTreeMap<String, OutputPairs>,
     output_click: BTreeMap<String, ClickOutput>,
-    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    preferred: asio::Preference,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_start: asio::StartGuard,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_resets: asio::Resets,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_resume: bool,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_fallback: Option<asio::Fallback>,
-    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_recovery: Option<AsioSelection>,
     pending: Option<GraphRequest>,
     hosted_install: Option<(ndms_realtime::HostedAttachReceipt, GraphBindings)>,
@@ -1817,22 +1825,32 @@ impl Playback {
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         {
             self.asio_fallback = None;
             self.asio_recovery = None;
+        }
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
                 self.release_output();
             }
             if route.mode.is_exclusive() {
-                return self.connect_wasapi_exclusive(ctx, session, route);
+                self.connect_wasapi_exclusive(ctx, session, route)?;
+                self.preferred.asio = None;
+                return Ok(());
             }
         }
         self.selecting_mapped_output = true;
         let result = self.connect_at(ctx, session, route, None, false);
         if result.is_err() {
             self.selecting_mapped_output = false;
+        } else {
+            #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+            {
+                self.preferred.asio = None;
+            }
         }
         result
     }
@@ -2264,6 +2282,10 @@ impl Playback {
             return self.prepare_open(ctx, session, plan, native, route, Some(self.beat));
         }
         if needs_reconnect || self.external_midi.graph_dirty {
+            #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+            if asio_id(&self.route.settings).is_some() {
+                return self.resume_asio(ctx, session, Some(self.beat));
+            }
             self.connect_at(ctx, session, self.route.clone(), Some(self.beat), false)?;
             if self.preparing {
                 return Ok(());
@@ -2405,7 +2427,7 @@ impl Playback {
 
     fn disconnect_output(&mut self) {
         self.external_midi = Default::default();
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         {
             self.asio_fallback = None;
             self.asio_recovery = None;
@@ -3060,7 +3082,7 @@ impl Playback {
                 start_at,
             } => {
                 let negotiation = *negotiation;
-                #[cfg(all(windows, target_pointer_width = "64"))]
+                #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                 let asio_driver =
                     asio_id(&route.settings).map(|_| negotiation.config().device_name.clone());
                 let master = stereo_master.expect("new output has a Master stereo meter");
@@ -3115,7 +3137,7 @@ impl Playback {
                             }
                             return;
                         }
-                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if let Some(driver) = &asio_driver
                             && asio::can_fallback(&error)
                         {
@@ -3126,7 +3148,7 @@ impl Playback {
                             }
                             return;
                         }
-                        #[cfg(all(windows, target_pointer_width = "64"))]
+                        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                         if asio_driver.is_none()
                             && self
                                 .asio_fallback
@@ -3174,6 +3196,8 @@ impl Playback {
             recording.transport || recording.strata || self.arrangement_bus_recording;
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         self.poll_graph(ctx, session, tempo, hold_hosted_attach);
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        self.poll_asio_start(ctx, session);
         if self.hosted_install.is_none()
             && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
         {
@@ -4444,6 +4468,8 @@ impl Devices {
     pub fn open(&mut self) {
         self.visible = true;
         self.refresh();
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        self.asio.refresh();
     }
 
     fn refresh(&mut self) {
@@ -4719,7 +4745,7 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
 }
 
 #[test]
-fn playback_with_a_previous_asio_selection_requires_explicit_reconnect() {
+fn asio_route_without_a_saved_driver_requires_an_explicit_connection() {
     let session = ProjectSession::new(ProjectDocument::new());
     let tempo = session.playback_tempo().unwrap();
     let mut playback = Playback {
