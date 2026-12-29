@@ -177,6 +177,14 @@ impl Grants {
     }
 
     #[cfg(test)]
+    pub(crate) fn allow_script_simulation_for_test(&mut self, enabled: bool) {
+        self.synthetic_test_mode = enabled;
+        self.share = enabled;
+        self.change = enabled;
+        self.simulate = enabled;
+    }
+
+    #[cfg(test)]
     pub(crate) fn allow_script_reload_for_test(&mut self) {
         self.set_script_controls(true, false, true);
     }

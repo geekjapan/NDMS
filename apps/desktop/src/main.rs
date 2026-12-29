@@ -3307,6 +3307,9 @@ impl Desktop {
                     return;
                 }
                 self.sync_script_views();
+                if self.resolve_script_host(&action, ctx, confirmation_allowed) {
+                    return;
+                }
                 if let Some(workspace) = &mut self.workspace
                     && self.scripts.resolve_theme(
                         &action,

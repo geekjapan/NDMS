@@ -331,6 +331,7 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
 impl Desktop {
     pub(super) fn stop_mcp(&mut self) {
         {
+            self.scripts.clear_host_tools();
             self.scripts.clear_mcp_publication();
             self.scripts.clear_mcp_source_share();
             self.scripts.revoke_mcp_draft();
