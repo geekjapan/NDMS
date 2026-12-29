@@ -114,9 +114,6 @@ impl Shared {
             }
             let result = build(&parameters(key), rate, user.clone());
             earliest = Instant::now() + Duration::from_millis(25);
-            if self.requested.load(Acquire) != key {
-                continue;
-            }
             let Ok(next) = result else {
                 self.failed.store(key, Release);
                 continue;
@@ -233,7 +230,9 @@ impl Convolution {
         let Some(mut next) = self.shared.ready.take() else {
             return false;
         };
-        if next.key != self.shared.requested.load(Acquire) || next.key == self.current.key {
+        // A moving lane can advance many times during one build. Use the completed
+        // step unless the edit was cancelled or this kernel is already installed.
+        if next.key == self.current.key || !self.pending() {
             self.shared.retire(next);
             return false;
         }
