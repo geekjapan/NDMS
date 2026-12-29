@@ -61,8 +61,13 @@ impl RackReadback {
         Some(self.0.voices.get(chain)?.sampler_position())
     }
 
-    pub fn sampler_lfo(&self, chain: usize) -> Option<ndms_instruments::LfoPlayback> {
-        self.0.voices.get(chain)?.sampler_lfo()
+    pub fn lfo_playback(
+        &self,
+        chain: usize,
+        part: usize,
+        lfo: usize,
+    ) -> Option<ndms_instruments::LfoPlayback> {
+        self.0.voices.get(chain)?.lfo_playback(part, lfo)
     }
 
     /// Readback from the addressed MIDI effect instance.

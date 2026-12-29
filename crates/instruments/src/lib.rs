@@ -309,8 +309,9 @@ pub(crate) trait VoiceEngine: Send {
     fn part_output(&self, _: usize, _: bool) -> Option<&[[f32; 2]]> {
         None
     }
-    fn supports_lfo_preview(&self) -> bool {
-        false
+    /// LFOs with a live position, three to a part.
+    fn lfo_count(&self) -> usize {
+        0
     }
     fn lfo_playback(&self, _: usize, _: usize) -> Option<LfoPlayback> {
         None
@@ -982,16 +983,6 @@ impl Instrument {
 
     pub fn part_output(&self, part: usize, pre: bool) -> Option<&[[f32; 2]]> {
         self.device.as_ref()?.part_output(part, pre)
-    }
-
-    pub fn supports_lfo_preview(&self) -> bool {
-        self.device
-            .as_ref()
-            .is_some_and(|device| device.supports_lfo_preview())
-    }
-
-    pub fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {
-        self.device.as_ref()?.lfo_playback(part, lfo)
     }
 
     pub fn active_voices(&self) -> Option<usize> {

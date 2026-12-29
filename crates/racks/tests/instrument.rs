@@ -138,14 +138,14 @@ fn sampler_lfo_is_local_to_the_sounding_rack_pad() {
     let mut frames = [[0.; 2]; 128];
     let hit = [note(0, 37, 100)];
     no_allocations(|| rack.process(&mut frames, &hit, context(0)));
-    assert_eq!(meters.sampler_lfo(0).unwrap().phase, -1.);
-    let live = meters.sampler_lfo(1).unwrap();
+    assert_eq!(meters.lfo_playback(0, 0, 0).unwrap().phase, -1.);
+    let live = meters.lfo_playback(1, 0, 0).unwrap();
     assert!(live.phase > 0.);
     assert!((live.value - (std::f32::consts::TAU * live.phase).sin()).abs() < 1e-6);
     for block in 1..=4 {
         no_allocations(|| rack.process(&mut frames, &[], context(128 * block)));
     }
-    assert_eq!(meters.sampler_lfo(1).unwrap().phase, -1.);
+    assert_eq!(meters.lfo_playback(1, 0, 0).unwrap().phase, -1.);
 }
 
 #[test]

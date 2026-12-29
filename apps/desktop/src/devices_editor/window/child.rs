@@ -456,7 +456,8 @@ impl Page {
                                 sampler::Target::Rack {
                                     sample,
                                     scope,
-                                    lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
+                                    lfo: rack
+                                        .and_then(|(rack, chain)| rack.lfo_playback(chain, 0, 0)),
                                     actions,
                                     position: rack
                                         .and_then(|(rack, chain)| rack.sampler_position(chain)),
