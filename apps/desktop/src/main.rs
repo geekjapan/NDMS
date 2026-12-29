@@ -1827,6 +1827,33 @@ impl Desktop {
         self.edit_with_routing(ctx, false, edit);
     }
 
+    /// Undo or redo, then show the devices that the step carried to another track.
+    fn step_history(
+        &mut self,
+        ctx: &Context,
+        step: impl FnOnce(
+            &mut ProjectSession,
+        ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
+    ) {
+        let before = self
+            .workspace
+            .as_ref()
+            .map(|workspace| self.device_editor.before_history_step(&workspace.session));
+        self.edit(ctx, step);
+        if let Some(before) = before
+            && let Some(workspace) = &mut self.workspace
+            && let Some(track) = self
+                .device_editor
+                .follow_history_step(&workspace.session, before)
+        {
+            if track == TrackId::MASTER {
+                workspace.arrangement.select_master();
+            } else if workspace.selected_track() != Some(track) {
+                workspace.arrangement.select(track);
+            }
+        }
+    }
+
     fn browser_device_drop(
         &mut self,
         ctx: &Context,
@@ -1927,16 +1954,16 @@ impl Desktop {
         };
         let mut inserted = None;
         let mut accepted = false;
-        let mut drops_arp_link = false;
+        let transfer = self.workspace.as_ref().and_then(|workspace| {
+            self.device_editor
+                .begin_transfer(&workspace.session, commands)
+        });
         self.edit(ctx, |session| {
-            let previous = destination.map(|_| session.device_order().collect::<std::collections::BTreeSet<_>>());
-            drops_arp_link = commands
-                .iter()
-                .all(|command| matches!(command, Command::MoveDeviceToTrack { .. } | Command::TransferDeviceCard { .. }))
-                && commands.iter().any(|command| {
-                    matches!(*command, Command::MoveDeviceToTrack { device, .. } | Command::TransferDeviceCard { device, .. }
-                        if session.arp_cc_transfer_target(device).is_some())
-                });
+            let previous = destination.map(|_| {
+                session
+                    .device_order()
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
             let stamp = stamp.unwrap_or_else(|| session.stamp());
             let result = if manual {
                 session.apply_manual(stamp, commands)
@@ -1980,8 +2007,15 @@ impl Desktop {
             self.show_devices_detail();
             ctx.request_repaint();
         }
-        if accepted && drops_arp_link && self.notice.is_none() {
-            self.status("Arp CC assignments to effects on the original track were cleared.");
+        if accepted
+            && let Some(transfer) = transfer
+            && let Some(workspace) = &self.workspace
+            && let Some(message) = self
+                .device_editor
+                .finish_transfer(&workspace.session, transfer)
+            && self.notice.is_none()
+        {
+            self.status(message);
         }
         accepted
     }
@@ -4157,7 +4191,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|ws| ws.session.can_undo())
                 {
-                    self.edit(ctx, |session| session.undo(session.stamp()));
+                    self.step_history(ctx, |session| session.undo(session.stamp()));
                 }
             }
             Action::Redo => {
@@ -4171,7 +4205,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|ws| ws.session.can_redo())
                 {
-                    self.edit(ctx, |session| session.redo(session.stamp()));
+                    self.step_history(ctx, |session| session.redo(session.stamp()));
                 }
             }
             Action::AddTrack(stamp, add) => {

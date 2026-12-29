@@ -61,6 +61,7 @@ pub(crate) struct Candidate<'a> {
     pub(crate) automation_overrides: Option<&'a HashSet<ManualTarget>>,
     pub(crate) automation_resumes: HashSet<ManualTarget>,
     pub(crate) kept_device_automation: bool,
+    pub(crate) device_transfer: Option<crate::DeviceTransferResult>,
 }
 
 impl<'a> Candidate<'a> {
@@ -84,6 +85,7 @@ impl<'a> Candidate<'a> {
             automation_overrides: None,
             automation_resumes: HashSet::new(),
             kept_device_automation: false,
+            device_transfer: None,
         }
     }
 

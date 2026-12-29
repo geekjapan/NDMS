@@ -20,7 +20,7 @@ pub use instrument::replace_instrument_row;
 pub mod preset;
 pub(crate) mod rhythm;
 mod transfer;
-pub use transfer::{DeviceTransferResult, effect_uses_sidechain};
+pub use transfer::{CutLinks, DeviceTransferResult};
 
 const MIDI_RACK_BASE: i64 = -1000;
 const DRUM_RACK_BASE: i64 = -100_000;

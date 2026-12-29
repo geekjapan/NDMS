@@ -103,7 +103,7 @@ pub use device::rhythm::{
     ScriptRhythmPattern, can_audition_rhythm,
 };
 pub use device::{
-    DeviceTransferResult, automation_targets_instrument_slot, effect_uses_sidechain, preset,
+    CutLinks, DeviceTransferResult, automation_targets_instrument_slot, preset,
     pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
@@ -297,6 +297,7 @@ pub struct ProjectSession {
     manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
+    device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
 }
 
@@ -411,6 +412,7 @@ pub struct EditPreview {
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
     kept_device_automation: bool,
+    device_transfer: Option<DeviceTransferResult>,
     automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
     local_audio_backing: Option<Arc<StagedAudioBacking>>,
@@ -573,6 +575,7 @@ impl ProjectSession {
             manual_automation: Default::default(),
             last_controller_edit: None,
             kept_device_automation_at: None,
+            device_transfer_at: None,
             velocity_wheel: None,
         }
     }
@@ -1224,6 +1227,9 @@ impl ProjectSession {
         self.prune_manual_automation();
         self.stamp.revision = revision;
         self.kept_device_automation_at = preview.kept_device_automation.then_some(self.stamp);
+        self.device_transfer_at = preview
+            .device_transfer
+            .map(|transfer| (self.stamp, transfer));
         Ok(self.stamp)
     }
 
@@ -1586,6 +1592,7 @@ impl Snapshot {
         let mut prepared_samples = Vec::new();
         let mut automation_resumes = std::collections::HashSet::new();
         let mut kept_device_automation = false;
+        let mut device_transfer = None;
         let snapshot = if empty {
             self.clone()
         } else {
@@ -1595,6 +1602,7 @@ impl Snapshot {
             prepared_samples = std::mem::take(&mut candidate.prepared_samples);
             automation_resumes = std::mem::take(&mut candidate.automation_resumes);
             kept_device_automation = candidate.kept_device_automation;
+            device_transfer = candidate.device_transfer;
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
@@ -1619,6 +1627,7 @@ impl Snapshot {
             piano_folds: HashMap::new(),
             record_history: true,
             kept_device_automation,
+            device_transfer,
             automation_resumes,
             prepared_samples,
             local_audio_backing: None,

@@ -1572,9 +1572,14 @@ pub(crate) fn transfer_device(
             },
         )
         .map_err(session_error)?;
+    // As in Nota, sourceTrackRemoved stands for every link that went with the track.
+    let links_dropped = [result.device, result.replaced]
+        .iter()
+        .any(|cut| cut.cv + cut.cc > 0);
     Ok(
-        json!({"index":insert,"sidechainCleared":result.sidechain_cleared,
-        "linksDropped":result.links_dropped,"sourceTrackRemoved":result.source_track_removed}),
+        json!({"index":insert,"sidechainCleared":result.device.sidechains > 0,
+        "linksDropped":links_dropped,
+        "sourceTrackRemoved":result.source_track_removed}),
     )
 }
 
