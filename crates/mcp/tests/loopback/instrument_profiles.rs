@@ -387,18 +387,22 @@ fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_but_not_an_edit() 
     renderer.process(&mut [[0.; 2]; 24_000]);
 
     let mut server = McpServer::start(0).unwrap();
-    server
-        .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
-            stamp,
-            sample_rate: 48_000,
-            xruns: 0,
-            cpu_load: None,
-        }))
-        .unwrap();
-    server.set_instrument_reader(stamp, true, move |_, id| {
-        let graph_track = tracks.iter().position(|track| *track == id)?;
-        running.instrument_scope(graph_track).cloned()
-    });
+    let publish = |server: &mut McpServer, stamp| {
+        server
+            .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
+                stamp,
+                sample_rate: 48_000,
+                xruns: 0,
+                cpu_load: None,
+            }))
+            .unwrap();
+        let running = running.clone();
+        server.set_instrument_reader(stamp, true, move |_, id| {
+            let graph_track = tracks.iter().position(|track| *track == id)?;
+            running.instrument_scope(graph_track).cloned()
+        });
+    };
+    publish(&mut server, stamp);
     owner(&mut server, &mut session, |client| {
         let call = |tool: &str, track: usize, mut args: Value| {
             args["device"] = json!({"track":tracks[track],"chain":"instrument"});
@@ -415,10 +419,27 @@ fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_but_not_an_edit() 
             assert_eq!(twin["activeVoices"], 2, "{part}");
         }
 
+        // Nota answers an edit with a normal read of the running device
+        // (DeviceInterfaceTools.cs:127-155), so the values below stay the ones just read.
         let edited = call("set_device_params", 0, json!({"values":{"hold":true}}));
-        assert_eq!(edited["live"], false);
-        assert_eq!(edited["activeVoices"], 0);
+        assert_eq!(edited["live"], true);
+        assert_eq!(edited["activeVoices"], pendulum["activeVoices"]);
+        assert_eq!(edited["heldChord"], pendulum["heldChord"]);
+        assert_eq!(edited["balls"], pendulum["balls"]);
+        assert_ne!(edited["summary"], pendulum["summary"]);
         assert_eq!(call("get_device_state", 0, json!({}))["live"], false);
+    });
+
+    publish(&mut server, session.stamp());
+    owner(&mut server, &mut session, |client| {
+        let edited = result(&client.tool(
+            "set_device_params",
+            json!({"device":{"track":tracks[1],"chain":"instrument"},
+                "raw":[{"id":"voices","value":0.5}]}),
+            None,
+        ));
+        assert_eq!(edited["readouts"]["voices"], 8);
+        assert_eq!(edited["readouts"]["activeVoices"], 2);
     });
 }
 
@@ -479,14 +500,15 @@ fn f2204_physical_live_values_come_from_the_struck_bodies_at_the_output_rate() {
                 assert_eq!(live[bank][0], first);
                 assert_eq!(live[bank][1], second);
             }
-            // An edit's reply describes the staged patch, which nothing has struck yet.
+            // An edit's reply pairs the new patch with the bodies still ringing, as in Nota
+            // (DeviceInterfaceTools.cs:127-155).
             let edited = call(
                 "set_device_params",
                 json!({"raw":[{"id":"r1type","value":1}]}),
             );
             assert_eq!(edited["res1Type"], "Pipe");
-            assert_eq!(edited["activeVoices"], 0);
-            assert_eq!(edited["res1"], json!([]));
+            assert_eq!(edited["activeVoices"], 2);
+            assert_eq!(edited["res1"], live["res1"]);
         });
     }
 }

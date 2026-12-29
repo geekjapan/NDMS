@@ -254,7 +254,9 @@ impl Pendulum {
         if speed > 1e-6 {
             values[SWING_AT] = (cycle / speed / self.rate) as f32;
         }
-        for (index, ball) in self.balls[..self.controls.ball_count].iter().enumerate() {
+        // Balls beyond the count rest where they are, so a reader that has just staged more of
+        // them finds their place (PendulumSynth.cpp:454-476).
+        for (index, ball) in self.balls.iter().enumerate() {
             values[SINCE_AT + index] = (ball.frames_since_note as f64 / self.rate) as f32;
             let spread = self.ball_spread(index);
             let rate = self.controls.rate_multiplier * spread;
@@ -279,7 +281,8 @@ impl Pendulum {
                 distance / (increment.abs() * self.rate)
             };
             // A released chord can leave the ball on a degree that no longer exists.
-            let playing = ball.last_degree.is_some_and(|d| d < self.held_count);
+            let playing = index < self.controls.ball_count
+                && ball.last_degree.is_some_and(|d| d < self.held_count);
             let at = BALL_AT + index * BALL_WIDTH;
             values[at..at + BALL_WIDTH].copy_from_slice(&[
                 phase as f32,

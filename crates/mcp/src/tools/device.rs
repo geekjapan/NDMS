@@ -293,6 +293,12 @@ impl Resolved<'_> {
         (scope.read(&mut values) == N).then_some(values)
     }
 
+    /// Slots 4 and 5 count the sounding voices of the lower and upper parts.
+    fn twin_voices(&self) -> Option<usize> {
+        let scope = self.read_instrument_scope::<TWIN_SCOPE_VALUES>()?;
+        Some((scope[4] + scope[5]) as usize)
+    }
+
     fn identity(&self) -> Value {
         let mut identity = identity(self.address.chain, self.kind, self.node["name"].as_str());
         if self.has_eq3_profile() {
@@ -427,7 +433,8 @@ impl Resolved<'_> {
                         let values = program
                             .parameters()
                             .map_err(|_| "Twin parameters could not be read")?;
-                        twin::readouts(ndms_session::twin::TwinPart::Lower, &values, &routes, None)?
+                        let part = ndms_session::twin::TwinPart::Lower;
+                        twin::readouts(part, &values, &routes, self.twin_voices())?
                     }
                 };
             }
@@ -1039,10 +1046,7 @@ pub(super) fn query(
                         .then(|| instrument_raw(resolved.kind, &values))
                         .transpose()?;
                     let mut view = state(resolved.identity(), parameters, transport.playing);
-                    // Slots 4 and 5 count the sounding voices of the lower and upper parts.
-                    let voices = resolved
-                        .read_instrument_scope::<TWIN_SCOPE_VALUES>()
-                        .map(|scope| (scope[4] + scope[5]) as usize);
+                    let voices = resolved.twin_voices();
                     view["readouts"] = twin::readouts(part, &values, &routes, voices)?;
                     return Ok(view);
                 }
@@ -1197,7 +1201,9 @@ pub(crate) fn edit_parameters(
     host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let target = resolve_arg(args, session)?.observe_midi(session, host.midi_effects.as_ref());
+    let target = resolve_arg(args, session)?
+        .observe_midi(session, host.midi_effects.as_ref())
+        .observe_instrument(session, transport, host.instruments.as_ref());
     if !eq8::supports(&target)
         && midi::profile(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
@@ -1289,11 +1295,12 @@ pub(crate) fn edit_parameters(
     } else {
         &chain[target.address.index as usize]
     };
-    // The active renderer predates this preview and cannot describe its notes.
+    // The active renderer predates this preview and cannot describe its notes. An instrument
+    // keeps sounding through the edit, so the reply shows it as Nota's does
+    // (DeviceInterfaceTools.cs:153).
     let staged = Resolved {
         node,
         midi_observer: None,
-        instrument_scope: None,
         ..target
     };
     let raw = !staged.has_eq3_profile()
