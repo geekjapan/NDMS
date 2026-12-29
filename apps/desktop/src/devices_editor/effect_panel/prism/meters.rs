@@ -5,7 +5,7 @@
 use eframe::egui::{self, Align2, Rect, Sense, Stroke, StrokeKind, Ui};
 
 use super::{Bands, Controls, NAMES, Panel, colors};
-use crate::theme::{AMBER, INK, MUTED, WELL, color as themed, numeric, role};
+use crate::theme::{AMBER, INK, color as themed, numeric, role};
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, bands: &mut Bands) {
     let active = bands.active();
@@ -28,7 +28,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
             Align2::RIGHT_CENTER,
             label,
             numeric(9.),
-            themed(MUTED),
+            role("TextDisabled"), // PrismDeviceBody.cs:453
         );
     }
     for (i, peak) in peaks.iter_mut().enumerate() {
@@ -46,9 +46,15 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
             bands.selected = i;
         }
         let color = colors()[i];
+        // PrismDeviceBody.cs:443
+        let value = if bands.selected == i {
+            role("TextPrimary")
+        } else {
+            color
+        };
         let x = col.center().x;
         let bar = Rect::from_center_size(egui::pos2(x, y(6.)), egui::vec2(14., 60.));
-        p.rect_filled(bar, 2, themed(WELL));
+        p.rect_filled(bar, 2, role("Groove")); // PrismViews.cs:487
         if on && solo == i + 1 {
             p.rect_stroke(
                 bar.expand(1.),
@@ -64,7 +70,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
                 Align2::CENTER_CENTER,
                 "—",
                 numeric(10.),
-                themed(MUTED),
+                value,
             );
             continue;
         };
@@ -86,7 +92,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
             p.rect_filled(
                 Rect::from_x_y_ranges(bar.x_range(), y(12. - boost)..=y(12.)),
                 1,
-                color.gamma_multiply(0.55),
+                color.gamma_multiply_u8(0x70), // PrismViews.cs:491
             );
         }
         if hold && peak.0 > 0.05 {
@@ -105,7 +111,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
                 Align2::CENTER_CENTER,
                 label,
                 numeric(10.),
-                color,
+                value,
             );
         }
     }

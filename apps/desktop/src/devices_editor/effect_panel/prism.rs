@@ -8,7 +8,7 @@ use super::compact::{Controls, PERCENT, Scale, WIDE, card_columns, number_row};
 use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::devices_editor::parameters::units::Quantity;
-use crate::theme::{AMBER, color as themed, role};
+use crate::theme::role;
 
 const NAMES: [&str; 3] = ["Low", "Mid", "High"];
 const GAP: f64 = 0.0335;
@@ -282,9 +282,15 @@ fn settings(
             .get(16)
             .filter(|&&v| v > 0.05 && panel.value(8) >= 0.5)
         {
-            ui.colored_label(themed(AMBER), format!("−0.3 dBFS · {clip:.1} dB"));
+            // PrismDeviceBody.cs:568
+            ui.colored_label(role("Warning"), format!("−0.3 dBFS · {clip:.1} dB"));
         } else {
-            ui.label("−0.3 dBFS");
+            let ink = if panel.value(8) >= 0.5 {
+                "TextPrimary"
+            } else {
+                "TextTertiary"
+            };
+            ui.colored_label(role(ink), "−0.3 dBFS");
         }
     } else {
         controls.segments(ui, panel, 5, "Detector", &["Peak", "RMS"]);
@@ -377,9 +383,11 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| rect.contains(pos).then(|| hit(pos.x, cross)).flatten());
+    let mut dragged = None;
     if let Some(g) = plot.drag(ui) {
         if let Some(index) = hit(g.start.x, cross) {
-            hot = Some(index);
+            dragged = Some(index);
+            hot = dragged;
             if g.reset || g.at != g.start {
                 let next = f64::from((g.at.x - rect.left()) / rect.width());
                 let next = match (index, count) {
@@ -409,7 +417,8 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     };
     for (i, span) in edges.windows(2).enumerate() {
         let id = first + i;
-        let color = colors()[id].gamma_multiply(if id == *band { 0.16 } else { 0.08 });
+        // PrismViews.cs:188
+        let color = colors()[id].gamma_multiply_u8(if id == *band { 0x22 } else { 0x14 });
         p.rect_filled(
             Rect::from_x_y_ranges(x(span[0])..=x(span[1]), rect.y_range()),
             0.0,
@@ -459,7 +468,8 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     }
     for (i, &value) in cross[..count - 1].iter().enumerate() {
         let active = hot == Some(i);
-        let tint = if active {
+        // PrismViews.cs:230
+        let tint = if dragged == Some(i) {
             role("Accent")
         } else {
             colors()[i + 1]
@@ -574,10 +584,12 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, height: f32) {
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| plot.rect.contains(pos).then(|| hit(pos, &curve)).flatten());
+    let mut dragged = None;
     if let Some(g) = plot.drag(ui)
         && let Some(index) = hit(g.start, &curve)
     {
-        hot = Some(index);
+        dragged = Some(index);
+        hot = dragged;
         let (offset, span, travel) = if index == 0 {
             (0, 60.0, 160.0)
         } else {
@@ -628,12 +640,14 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, height: f32) {
     }
     for index in 0..2 {
         let pos = curve.handle(rect, index);
-        let tint = if hot == Some(index) {
+        let tint = if dragged == Some(index) {
             role("Accent")
         } else if index == 0 {
             role("TextPrimary")
-        } else {
+        } else if curve.below {
             role("TextSecondary")
+        } else {
+            role("TextDisabled")
         };
         if index == 0 || curve.below || hot == Some(index) {
             p.circle_filled(pos, 3.6, tint);
@@ -644,9 +658,13 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, height: f32) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Above {:.1} dB", curve.threshold[0]));
         if curve.below {
-            ui.label(format!("Below {:.1} dB", curve.threshold[1]));
+            // PrismViews.cs:392
+            ui.colored_label(
+                role("TextSecondary"),
+                format!("Below {:.1} dB", curve.threshold[1]),
+            );
         } else {
-            ui.label("Below off");
+            ui.colored_label(role("TextDisabled"), "Below off");
         }
     });
     let [above, below] = [0, 1].map(|i| curve.handle(rect, i));
