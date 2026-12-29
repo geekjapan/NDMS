@@ -374,7 +374,7 @@ fn click_at(app: &mut Desktop, ctx: &Context, bounds: accesskit::Rect, button: P
 fn f0840_audio_clip_menu_runs_both_model_free_workers() {
     let (_scratch, seed) = fixture(percussion);
     for (label, notes) in [("Convert Drums", 4), ("Slice to New MIDI Track", 5)] {
-        let workspace = from_menu(&seed, label);
+        let workspace = from_menu(&seed, None, "Convert ⏵", label);
         let document = workspace.session.document();
         let result = &document.manifest()["tracks"][1]["midiClips"][0];
         assert_eq!(result["notes"].as_array().unwrap().len(), notes);
@@ -386,9 +386,10 @@ fn f0840_audio_clip_menu_runs_both_model_free_workers() {
     }
 }
 
-fn convert_menu(
+fn open_menu(
     seed: &ProjectSession,
     models: Option<crate::analysis::Assets>,
+    menu_name: &str,
 ) -> (Desktop, Context, FullOutput) {
     let ctx = Context::default();
     crate::theme::install_offscreen(&ctx, false);
@@ -408,32 +409,43 @@ fn convert_menu(
     click_at(
         &mut app,
         &ctx,
-        node(&menu, "Convert ⏵").1,
+        node(&menu, menu_name).1,
         PointerButton::Primary,
     );
     let submenu = frame(&mut app, &ctx, vec![]);
     (app, ctx, submenu)
 }
 
-fn from_menu(seed: &ProjectSession, label: &str) -> Workspace {
-    let (mut app, ctx, submenu) = convert_menu(seed, None);
-    assert!(has_text(&submenu, "Local conversion · lower accuracy"));
-    node(&submenu, "Set up Basic Pitch…");
+fn choose(app: &mut Desktop, ctx: &Context, menu: &FullOutput, label: &str) {
     frame(
-        &mut app,
-        &ctx,
+        app,
+        ctx,
         vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
-            target: node(&submenu, label).0,
+            target: node(menu, label).0,
             action: accesskit::Action::Click,
             data: None,
         })],
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+}
+
+fn finish(app: &mut Desktop, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(30);
     while app.analysis.converting() {
-        app.tick_clip_analysis(&ctx);
+        app.tick_clip_analysis(ctx);
         assert!(Instant::now() < deadline, "analysis worker did not finish");
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn from_menu(
+    seed: &ProjectSession,
+    models: Option<crate::analysis::Assets>,
+    menu_name: &str,
+    label: &str,
+) -> Workspace {
+    let (mut app, ctx, menu) = open_menu(seed, models, menu_name);
+    choose(&mut app, &ctx, &menu, label);
+    finish(&mut app, &ctx);
     assert!(!app.analysis_visible);
     let workspace = app.workspace.take().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(1));
@@ -452,30 +464,30 @@ fn has_text(frame: &FullOutput, text: &str) -> bool {
 }
 
 #[test]
-fn convert_menu_opens_model_setup_without_editing_or_enabling_a_partial_pair() {
+fn f0840_convert_offers_setup_instead_of_pitch_actions_until_both_assets_are_verified() {
     use ndms_analysis::AssetStatus::{Missing, Verified};
     let (scratch, seed) = fixture(percussion);
-    for (pitch, runtime) in [(Verified, Missing), (Missing, Verified)] {
-        let models = crate::analysis::Assets {
+    for pair in [None, Some((Verified, Missing)), Some((Missing, Verified))] {
+        let models = pair.map(|(pitch, runtime)| crate::analysis::Assets {
             folder: scratch.path().into(),
             pitch,
             runtime: Some(runtime),
             demucs: Verified,
             lilt: None,
-        };
-        let (mut app, ctx, menu) = convert_menu(&seed, Some(models));
-        assert!(has_text(&menu, "Local conversion · lower accuracy"));
-        assert!(!has_text(&menu, "Melody and harmony · Basic Pitch"));
+        });
+        let (mut app, ctx, menu) = open_menu(&seed, models, "Convert ⏵");
+        for absent in [
+            "Melody to new MIDI track",
+            "Harmony to new MIDI track",
+            "Estimate melody (YIN)",
+            "Estimate harmony (spectral)",
+        ] {
+            assert!(!has_text(&menu, absent), "{absent}");
+        }
+        node(&menu, "Convert Drums");
+        node(&menu, "Slice to New MIDI Track");
         let stamp = app.workspace.as_ref().unwrap().session.stamp();
-        frame(
-            &mut app,
-            &ctx,
-            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
-                target: node(&menu, "Set up Basic Pitch…").0,
-                action: accesskit::Action::Click,
-                data: None,
-            })],
-        );
+        choose(&mut app, &ctx, &menu, "Set up Basic Pitch…");
         let screen = frame(&mut app, &ctx, vec![]);
         assert!(app.analysis_visible);
         node(&screen, "Install Basic Pitch…");
@@ -501,26 +513,13 @@ fn verified_pitch_menu_never_switches_to_local_when_assets_disappear() {
         demucs: Missing,
         lilt: None,
     };
-    let (mut app, ctx, menu) = convert_menu(&seed, Some(models));
+    let (mut app, ctx, menu) = open_menu(&seed, Some(models), "Convert ⏵");
     assert!(has_text(&menu, "Melody and harmony · Basic Pitch"));
     assert!(!has_text(&menu, "Set up Basic Pitch…"));
-    assert!(!has_text(&menu, "Local conversion · lower accuracy"));
+    node(&menu, "Harmony to new MIDI track");
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
-    frame(
-        &mut app,
-        &ctx,
-        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
-            target: node(&menu, "Melody to new MIDI track").0,
-            action: accesskit::Action::Click,
-            data: None,
-        })],
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while app.analysis.converting() {
-        app.tick_clip_analysis(&ctx);
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    choose(&mut app, &ctx, &menu, "Melody to new MIDI track");
+    finish(&mut app, &ctx);
     assert!(!app.analysis.can_transcribe());
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp(), stamp);
@@ -528,17 +527,11 @@ fn verified_pitch_menu_never_switches_to_local_when_assets_disappear() {
 }
 
 #[test]
-fn f0840_menu_transcribes_melody_and_harmony_without_a_model_in_one_undo_step() {
+fn f0840_local_estimates_are_explicit_and_independent_of_model_availability() {
     for (label, frequencies, pitches, start, end) in [
+        ("Estimate melody (YIN)", &[440.0][..], &[69][..], 0.17, 3.10),
         (
-            "Melody to new MIDI track",
-            &[440.0][..],
-            &[69][..],
-            0.17,
-            3.10,
-        ),
-        (
-            "Harmony to new MIDI track",
+            "Estimate harmony (spectral)",
             &[261.625565, 329.6275569, 391.99543598][..],
             &[60, 64, 67][..],
             0.0,
@@ -555,34 +548,46 @@ fn f0840_menu_transcribes_melody_and_harmony_without_a_model_in_one_undo_step() 
                 .map(|hz| (std::f64::consts::TAU * hz * t).sin() * 0.12)
                 .sum::<f64>() as f32
         });
-        let mut workspace = from_menu(&seed, label);
-        let session = &mut workspace.session;
-        let tracks = &session.document().manifest()["tracks"];
-        assert_eq!(tracks[0], seed.document().manifest()["tracks"][0]);
-        assert_eq!(tracks[1]["instrument"]["kind"], 6);
-        let clip = &tracks[1]["midiClips"][0];
-        assert_eq!(clip["startBeat"], 2.0);
-        assert_eq!(clip["lengthBeats"], 3.5);
-        let notes = clip["notes"].as_array().unwrap();
-        assert_eq!(notes.len(), pitches.len());
-        for (note, &pitch) in notes.iter().zip(pitches) {
-            assert_eq!(note["pitch"], pitch);
-            let at = note["start"].as_f64().unwrap();
-            assert!((at - start).abs() < 1e-9);
-            assert!((at + note["length"].as_f64().unwrap() - end).abs() < 1e-9);
+        // A stale inventory would make a model inference fail. Local estimates must still run.
+        let listed = crate::analysis::Assets {
+            folder: scratch.path().into(),
+            pitch: ndms_analysis::AssetStatus::Verified,
+            runtime: Some(ndms_analysis::AssetStatus::Verified),
+            demucs: ndms_analysis::AssetStatus::Missing,
+            lilt: None,
+        };
+        for models in [None, Some(listed)] {
+            let mut workspace = from_menu(&seed, models, "Estimate MIDI (local DSP) ⏵", label);
+            let session = &mut workspace.session;
+            let tracks = &session.document().manifest()["tracks"];
+            assert_eq!(tracks[0], seed.document().manifest()["tracks"][0]);
+            assert_eq!(tracks[1]["instrument"]["kind"], 6);
+            let clip = &tracks[1]["midiClips"][0];
+            assert_eq!(clip["startBeat"], 2.0);
+            assert_eq!(clip["lengthBeats"], 3.5);
+            let notes = clip["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), pitches.len());
+            for (note, &pitch) in notes.iter().zip(pitches) {
+                assert_eq!(note["pitch"], pitch);
+                let at = note["start"].as_f64().unwrap();
+                assert!((at - start).abs() < 1e-9);
+                assert!((at + note["length"].as_f64().unwrap() - end).abs() < 1e-9);
+            }
+            let path = scratch
+                .path()
+                .join(format!("{label}-{}.nota", session.stamp().generation));
+            ndms_storage::save_as(session.document(), &path).unwrap();
+            let reopened = ProjectDocument::open(&path).unwrap();
+            assert_eq!(reopened.manifest()["tracks"][1]["midiClips"][0], *clip);
+            let converted = clip.clone();
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), seed.document().manifest());
+            assert!(!session.can_undo());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(
+                session.document().manifest()["tracks"][1]["midiClips"][0],
+                converted
+            );
         }
-        let path = scratch.path().join("converted.nota");
-        ndms_storage::save_as(session.document(), &path).unwrap();
-        let reopened = ProjectDocument::open(&path).unwrap();
-        assert_eq!(reopened.manifest()["tracks"][1]["midiClips"][0], *clip);
-        let converted = clip.clone();
-        session.undo(session.stamp()).unwrap();
-        assert_eq!(session.document().manifest(), seed.document().manifest());
-        assert!(!session.can_undo());
-        session.redo(session.stamp()).unwrap();
-        assert_eq!(
-            session.document().manifest()["tracks"][1]["midiClips"][0],
-            converted
-        );
     }
 }

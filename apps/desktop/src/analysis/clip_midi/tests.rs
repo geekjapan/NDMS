@@ -371,7 +371,7 @@ fn post_synthetic_result(panel: &mut AnalysisPanel, edit: AudioAnalysisEdit) -> 
     let (send, result) = mpsc::sync_channel(1);
     let cancellation = Arc::new(Cancellation::default());
     panel.worker = Some(Worker {
-        task: Task::Clip(ClipAnalysis::Midi(MidiMode::Harmony)),
+        task: Task::Clip(ClipAnalysis::BasicPitch(MidiMode::Harmony)),
         cancellation: cancellation.clone(),
         progress: Arc::new(Mutex::new(None)),
         result,
