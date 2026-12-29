@@ -69,6 +69,18 @@ impl Insert {
         }
     }
 
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn reported_latency(&self) -> usize {
+        match self {
+            Self::Rack(rack) => rack.reported_latency(),
+            Self::Hosted(hosted) => hosted.reported_latency(),
+            _ => self.latency_frames(),
+        }
+    }
+
     fn tail_frames(&self) -> u64 {
         match self {
             Self::OnWorker { .. } => unreachable!("tail prepared before dispatch"),
@@ -817,12 +829,15 @@ impl Effects {
     }
 
     pub(crate) fn latency(&self, id: EffectId) -> usize {
-        let Some(slot) = id.slot else { return 0 };
-        let strip = match id.node {
-            NodeId::Track(index) => &self.tracks[index],
-            NodeId::Master => &self.master,
-        };
-        strip[slot].as_ref().map_or(0, Insert::latency_frames)
+        self.insert(id).map_or(0, Insert::latency_frames)
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn reported_latency(&self, id: EffectId) -> usize {
+        self.insert(id).map_or(0, Insert::reported_latency)
     }
 
     pub(crate) fn strip_latency(&self, node: NodeId) -> usize {
@@ -1497,7 +1512,7 @@ fn effect_sidechain<'a>(
         None => key.frames,
     };
     Some(Sidechain {
-        frames: data.get(offset..end).unwrap_or_default(),
+        frames: crate::key_span(data, offset..end),
         gain_db: key.gain_db,
         mix: key.mix,
     })

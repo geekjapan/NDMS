@@ -477,7 +477,8 @@ pub(super) fn show(
             data.remove::<Gesture>(key);
         }
     });
-    correlation(ui, master.audible().map(|m| m.correlation));
+    // The bar rests at mono until the master plays (StereoMapView.cs:362-363).
+    correlation(ui, master.audible().map_or(1., |m| m.correlation));
     if stereo.is_some() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(32));
@@ -617,29 +618,24 @@ fn draw_grid(painter: &Painter, plot: Rect) {
     }
 }
 
-fn correlation(ui: &mut Ui, correlation: Option<f32>) {
-    let negative = correlation.is_some_and(|value| value < PHASE_ALARM);
+fn correlation(ui: &mut Ui, correlation: f32) {
+    let negative = correlation < PHASE_ALARM;
     let ink = if negative { DANGER } else { GREEN };
     ui.horizontal(|ui| {
-        let label = correlation.map_or_else(
-            || "Master correlation —".to_owned(),
-            |value| format!("Master correlation {value:+.2}"),
-        );
+        let label = format!("Master correlation {correlation:+.2}");
         ui.label(digits(label, 10.0).color(if negative { DANGER } else { MUTED }))
             .on_hover_text("Master phase correlation ranges from −1 to +1.");
         let (rail, _) =
             ui.allocate_exact_size(vec2(ui.available_width().min(180.0), 6.0), Sense::hover());
         let painter = ui.painter();
         painter.rect_filled(rail, 2.0, WELL);
-        if let Some(value) = correlation {
-            let mid = rail.center().x;
-            let x = mid + rail.width() * 0.5 * value.clamp(-1.0, 1.0);
-            painter.rect_filled(
-                Rect::from_x_y_ranges(mid.min(x)..=mid.max(x), rail.y_range()),
-                1.0,
-                ink,
-            );
-        }
+        let mid = rail.center().x;
+        let x = mid + rail.width() * 0.5 * correlation.clamp(-1.0, 1.0);
+        painter.rect_filled(
+            Rect::from_x_y_ranges(mid.min(x)..=mid.max(x), rail.y_range()),
+            1.0,
+            ink,
+        );
         painter.vline(rail.center().x, rail.y_range(), Stroke::new(1.0, SUBTLE));
     });
 }

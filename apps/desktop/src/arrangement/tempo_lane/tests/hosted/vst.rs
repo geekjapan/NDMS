@@ -4,7 +4,6 @@ use super::*;
 use ndms_plugins::{BinaryFormat, StagedBinary};
 use std::{
     path::Path,
-    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -101,7 +100,7 @@ fn f0988_vst3_instrument_picker_saves_and_plays_the_selected_lane() {
         let session = ui.session();
         let plan = ui.app.playback.hosted_plan(session).unwrap();
         let mut renderer = plan
-            .prepare_offline(session.document(), 48_000, &AtomicBool::new(false))
+            .prepare_offline(session.document(), 48_000, &Default::default())
             .unwrap();
         let mut tap = [[0.; 2]; 256];
         renderer

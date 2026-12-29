@@ -4,7 +4,7 @@
 use std::ops::RangeInclusive;
 
 use eframe::egui::{Event, Id, Key, PointerButton, Pos2, Response, Ui};
-use ndms_session::{AutomationTarget, Command, Stamp};
+use ndms_session::{AutomationBreakpoint as Breakpoint, AutomationTarget, Command, Stamp};
 
 use super::super::{AutomationChange, AutomationPreview};
 use super::{Lanes, Point, append_changes, lane_value};
@@ -34,6 +34,27 @@ impl AutomationLane {
     }
 }
 
+/// What a lane's parameter takes: its limits, the value an empty lane holds and its
+/// levels, held between points for a pedal.
+#[derive(Clone, Copy)]
+struct Space {
+    range: [f64; 2],
+    current: f64,
+    levels: u16,
+    held: bool,
+}
+
+impl From<AutomationLane> for Space {
+    fn from(lane: AutomationLane) -> Self {
+        Self {
+            range: lane.range,
+            current: lane.current,
+            levels: lane.levels,
+            held: lane.holds_between_points(),
+        }
+    }
+}
+
 pub(super) struct RangeGesture {
     widget: Id,
     stamp: Stamp,
@@ -43,29 +64,105 @@ pub(super) struct RangeGesture {
 
 enum GestureKind {
     Select { start: f64 },
-    Move(Box<RangeMove>),
+    Move(Box<RangeMove>, Option<AutomationPreview>),
     Cancelled,
 }
 
 struct RangeMove {
     line: RangeShift,
-    press: Pos2,
+    press_y: f32,
     last_y: f32,
     travel: f64,
     dragged: bool,
-    preview: Option<AutomationPreview>,
+}
+
+impl RangeMove {
+    fn new(points: &[Point], range: [f64; 2], space: Space, press_y: f32) -> Self {
+        Self {
+            line: RangeShift::new(points, range, space),
+            press_y,
+            last_y: press_y,
+            travel: 0.0,
+            dragged: false,
+        }
+    }
+
+    /// The shift for a pointer at `y`, where a pixel is worth `unit`. The travel adds up
+    /// step by step, so pressing or letting go of Shift never jumps.
+    fn drag(&mut self, y: f32, fine: bool, unit: f64) -> f64 {
+        if self.dragged || (y - self.press_y).abs() >= DRAG_DISTANCE {
+            self.dragged = true;
+            let scale = if fine { FINE } else { 1.0 };
+            self.travel += f64::from(self.last_y - y) * scale;
+            self.last_y = y;
+        }
+        self.line.clamp(self.travel * unit)
+    }
+}
+
+/// The selected range of the Tempo lane while it moves up or down. The row shows a part
+/// of what a tempo takes: the pointer measures that part, and the range stops at the
+/// limits (Nota ArrangementView.AutoRangeMove.cs:66-90,121-127).
+pub(crate) struct TempoRange {
+    drag: RangeMove,
+    shift: f64,
+}
+
+impl TempoRange {
+    pub(crate) fn new(
+        points: &[Breakpoint],
+        range: [f64; 2],
+        limits: [f64; 2],
+        current: f64,
+        press_y: f32,
+    ) -> Self {
+        let points: Vec<_> = points
+            .iter()
+            .map(|point| Point {
+                time: point.beat,
+                value: point.value,
+                curve: point.curve,
+            })
+            .collect();
+        let space = Space {
+            range: limits,
+            current,
+            levels: 0,
+            held: false,
+        };
+        Self {
+            drag: RangeMove::new(&points, range, space, press_y),
+            shift: 0.0,
+        }
+    }
+
+    pub(crate) fn drag(&mut self, y: f32, fine: bool, unit: f64) {
+        self.shift = self.drag.drag(y, fine, unit);
+    }
+
+    pub(crate) fn dragged(&self) -> bool {
+        self.drag.dragged
+    }
+
+    /// The moved points and the shift in words, or `None` while the range is in place.
+    pub(crate) fn moved(&self) -> Option<(Vec<Breakpoint>, String)> {
+        (self.shift != 0.0).then(|| {
+            let points = self.drag.line.shifted(self.shift).into_iter();
+            let points = points.map(|point| Breakpoint {
+                beat: point.time,
+                value: point.value,
+                curve: point.curve,
+            });
+            (points.collect(), self.drag.line.describe(self.shift))
+        })
+    }
 }
 
 pub(super) enum Interaction {
     Inactive,
     Handled,
     Selecting([f64; 2]),
-    /// The range was clicked and is gone.
-    Clicked(Pos2),
-    Preview {
-        points: Vec<Point>,
-        label: String,
-    },
+    Preview { points: Vec<Point>, label: String },
 }
 
 impl Lanes {
@@ -75,7 +172,7 @@ impl Lanes {
             .as_ref()
             .filter(|gesture| gesture.stamp == stamp)?;
         match &gesture.kind {
-            GestureKind::Move(drag) => drag.preview.as_ref(),
+            GestureKind::Move(_, preview) => preview.as_ref(),
             _ => None,
         }
     }
@@ -147,14 +244,8 @@ impl Lanes {
                 })
             } else if !keys.alt && on_band(press) {
                 self.automation_range.map(|range| {
-                    GestureKind::Move(Box::new(RangeMove {
-                        line: RangeShift::new(points, range, lane),
-                        press,
-                        last_y: press.y,
-                        travel: 0.0,
-                        dragged: false,
-                        preview: None,
-                    }))
+                    let drag = RangeMove::new(points, range, lane.into(), press.y);
+                    GestureKind::Move(Box::new(drag), None)
                 })
             } else {
                 None
@@ -182,25 +273,15 @@ impl Lanes {
                 Interaction::Selecting(range)
             }
             GestureKind::Cancelled => Interaction::Handled,
-            GestureKind::Move(drag) => {
-                if drag.dragged || (pointer.y - drag.press.y).abs() >= DRAG_DISTANCE {
-                    drag.dragged = true;
-                    let scale = if modifiers.shift { FINE } else { 1.0 };
-                    drag.travel += f64::from(drag.last_y - pointer.y) * scale;
-                    drag.last_y = pointer.y;
-                }
-                let width = lane.range[1] - lane.range[0];
-                let shift = drag
-                    .line
-                    .clamp(drag.travel / f64::from(height.max(1.0)) * width);
+            GestureKind::Move(drag, preview) => {
+                let unit = (lane.range[1] - lane.range[0]) / f64::from(height.max(1.0));
+                let shift = drag.drag(pointer.y, modifiers.shift, unit);
                 if shift == 0.0 {
-                    drag.preview = None;
+                    *preview = None;
                     if released && !drag.dragged {
                         self.automation_range = None;
-                        Interaction::Clicked(drag.press)
-                    } else {
-                        Interaction::Handled
                     }
+                    Interaction::Handled
                 } else {
                     let shifted = drag.line.shifted(shift);
                     if released {
@@ -208,17 +289,16 @@ impl Lanes {
                             self.range_gesture = None;
                             return Interaction::Handled;
                         }
-                    } else if drag
-                        .preview
+                    } else if preview
                         .as_ref()
                         .is_none_or(|preview| preview.change != AutomationChange::Range(shift))
                     {
                         let mut commands = Vec::new();
                         if !append_changes(lane.target, points, &shifted, &mut commands) {
-                            drag.preview = None;
+                            *preview = None;
                             return Interaction::Handled;
                         }
-                        drag.preview = Some(AutomationPreview {
+                        *preview = Some(AutomationPreview {
                             gesture: (gesture.widget, gesture.started),
                             change: AutomationChange::Range(shift),
                             target: lane.target,
@@ -243,26 +323,26 @@ impl Lanes {
 struct RangeShift {
     cut: Vec<Point>,
     inside: RangeInclusive<usize>,
-    lane: AutomationLane,
+    space: Space,
     lowest: f64,
     highest: f64,
 }
 
 impl RangeShift {
-    fn new(points: &[Point], [start, end]: [f64; 2], lane: AutomationLane) -> Self {
+    fn new(points: &[Point], [start, end]: [f64; 2], space: Space) -> Self {
         let mut cut = points.to_vec();
         for beat in [start - JUNCTION, start, end, end + JUNCTION] {
             if beat >= 0.0 {
-                cut_at(&mut cut, beat, lane);
+                cut_at(&mut cut, beat, space);
             }
         }
         let first = cut.partition_point(|p| p.time < start - JUNCTION / 2.0);
         let last = cut.partition_point(|p| p.time <= end + JUNCTION / 2.0) - 1;
-        let [min, max] = lane.range;
-        let step = (max - min) / f64::from(lane.levels.saturating_sub(1).max(1));
+        let [min, max] = space.range;
+        let step = (max - min) / f64::from(space.levels.saturating_sub(1).max(1));
         let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
         for p in &cut[first..=last] {
-            let value = if lane.levels >= 2 {
+            let value = if space.levels >= 2 {
                 min + ((p.value - min) / step).round() * step
             } else {
                 p.value
@@ -273,19 +353,19 @@ impl RangeShift {
         Self {
             cut,
             inside: first..=last,
-            lane,
+            space,
             lowest,
             highest,
         }
     }
 
     fn step(&self) -> Option<f64> {
-        (self.lane.levels >= 2)
-            .then(|| (self.lane.range[1] - self.lane.range[0]) / f64::from(self.lane.levels - 1))
+        (self.space.levels >= 2)
+            .then(|| (self.space.range[1] - self.space.range[0]) / f64::from(self.space.levels - 1))
     }
 
     fn clamp(&self, shift: f64) -> f64 {
-        let [min, max] = self.lane.range;
+        let [min, max] = self.space.range;
         let shift = shift.clamp((min - self.lowest).min(0.0), (max - self.highest).max(0.0));
         self.step()
             .map_or(shift, |step| (shift / step).round() * step)
@@ -301,13 +381,13 @@ impl RangeShift {
             };
             format!("{levels:+.0} {unit}")
         } else {
-            let [min, max] = self.lane.range;
+            let [min, max] = self.space.range;
             format!("{:+.0} %", 100.0 * shift / (max - min))
         }
     }
 
     fn shifted(&self, shift: f64) -> Vec<Point> {
-        let [min, max] = self.lane.range;
+        let [min, max] = self.space.range;
         let limit = if shift > 0.0 { max } else { min };
         let over = |value| {
             if shift > 0.0 {
@@ -323,10 +403,7 @@ impl RangeShift {
             if self.inside.contains(&i) {
                 let from = point.value + shift;
                 moved.value = from.clamp(min.min(point.value), max.max(point.value));
-                if self.lane.levels >= 2
-                    && !self.lane.holds_between_points()
-                    && i < *self.inside.end()
-                {
+                if self.space.levels >= 2 && !self.space.held && i < *self.inside.end() {
                     let next = self.cut[i + 1];
                     let to = next.value + shift;
                     // Clipping only the endpoints would change the beats where levels switch.
@@ -355,7 +432,7 @@ impl RangeShift {
     }
 }
 
-fn cut_at(points: &mut Vec<Point>, beat: f64, lane: AutomationLane) {
+fn cut_at(points: &mut Vec<Point>, beat: f64, space: Space) {
     let next = points.partition_point(|point| point.time < beat);
     if points[next..]
         .first()
@@ -366,9 +443,9 @@ fn cut_at(points: &mut Vec<Point>, beat: f64, lane: AutomationLane) {
     {
         return;
     }
-    let held = lane.holds_between_points();
+    let held = space.held;
     let value = if points.is_empty() {
-        lane.current
+        space.current
     } else if held {
         points[next.saturating_sub(1)].value
     } else {
@@ -425,7 +502,7 @@ mod tests {
             current: 0.0,
             levels: 4,
         };
-        let range = RangeShift::new(&original, [0.0, 4.0], space);
+        let range = RangeShift::new(&original, [0.0, 4.0], space.into());
         assert_eq!(range.clamp(0.1), 0.0);
         let shift = range.clamp(0.9);
         assert_eq!(shift, 1.0 / 3.0);
@@ -449,7 +526,7 @@ mod tests {
             current: 0.25,
             levels: 0,
         };
-        let range = RangeShift::new(&[], [1.0, 3.0], space);
+        let range = RangeShift::new(&[], [1.0, 3.0], space.into());
         let moved = range.shifted(range.clamp(-0.5));
         assert_eq!(lane_value(&moved, 0.5), 0.25);
         assert_eq!(lane_value(&moved, 2.0), -0.25);
