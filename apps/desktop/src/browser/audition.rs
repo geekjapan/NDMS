@@ -30,6 +30,8 @@ use input::Input;
 
 pub(super) use demo::{Demo, SampleInput};
 
+pub(super) const DEFAULT_RHYTHM_KIT: &str = "kompakt";
+
 #[derive(Clone, PartialEq)]
 pub(super) struct DevicePreview {
     pub(super) name: String,
@@ -134,7 +136,7 @@ impl DevicePreview {
             return None;
         }
         if kind == DeviceKind::Instrument && matches!(builtin_kind, 4 | 12) {
-            return Some(Self::kit(name, "kompakt", builtin_kind == 12));
+            return Some(Self::kit(name, DEFAULT_RHYTHM_KIT, builtin_kind == 12));
         }
         let defaults = kind.builtin_parameter_defaults(builtin_kind)?;
         let patch = PresetPatch::from_values(kind, builtin_kind, &defaults)?;
@@ -631,6 +633,27 @@ fn preset_phrase(
     preset_notes(patch, notes, bpm, cancelled)
 }
 
+// Control values from Nota PresetAudition.MidiHostPatch at ea4778c2.
+fn midi_host_patch() -> Option<PresetPatch> {
+    let controls = [
+        ("wave", 0.667),
+        ("attack", 0.0),
+        ("decay", 0.55),
+        ("sustain", 0.5),
+        ("release", 0.35),
+        ("cutoff", 0.7),
+        ("resonance", 0.1),
+        ("filenv", 0.4),
+        ("velamp", 0.8),
+        ("gain", 0.8),
+    ];
+    let named = controls
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    PresetPatch::factory(DeviceKind::Instrument, 0, &named, true)
+}
+
 fn preset_notes(
     patch: PresetPatch,
     notes: Vec<ndms_session::SessionNote>,
@@ -667,13 +690,23 @@ fn preset_notes(
                 index: 0,
             }],
         )?;
-        if patch
+        if cancelled.load(Relaxed) {
+            return Err("Audition cancelled.".into());
+        }
+        if patch.kind == DeviceKind::Midi {
+            session.apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::InPlace { track, index: 0 },
+                    patch: midi_host_patch().ok_or("MIDI preview sound unavailable.")?,
+                    tag: None,
+                }],
+            )?;
+        } else if patch
             .sampler()
             .is_none_or(|sampler| sampler.source.is_none())
         {
             prepare_instrument_source(&mut session, track, builtin_kind, cancelled)?;
-        } else if cancelled.load(Relaxed) {
-            return Err("Audition cancelled.".into());
         }
         session.apply(
             session.stamp(),
@@ -1507,6 +1540,7 @@ pub(super) struct Preferences {
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) selected: Option<egui::Id>,
+    pub(super) last_click: Option<(egui::Id, f64)>,
     pub(super) scroll: Option<egui::Id>,
     pub(super) generation: Option<u64>,
     pub(super) current: Option<Result<Plan, &'static str>>,
@@ -1535,6 +1569,7 @@ impl Panel {
 
     pub(super) fn reset_selection(&mut self) {
         self.selected = None;
+        self.last_click = None;
         self.scroll = None;
         self.current = None;
         self.next = None;

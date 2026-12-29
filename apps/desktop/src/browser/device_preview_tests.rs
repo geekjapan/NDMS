@@ -26,7 +26,11 @@ fn search_devices(ctx: &Context, desktop: &mut Desktop, query: &str) -> egui::Fu
 }
 
 fn prepared_audio(ctx: &Context, desktop: &mut Desktop) -> Vec<[f32; 2]> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_audio(ctx, desktop, Duration::from_secs(5))
+}
+
+fn wait_for_audio(ctx: &Context, desktop: &mut Desktop, timeout: Duration) -> Vec<[f32; 2]> {
+    let deadline = Instant::now() + timeout;
     let session = &mut desktop.workspace.as_mut().unwrap().session;
     let mut audio = None;
     while audio.is_none() {
@@ -552,4 +556,452 @@ fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
     assert!(first == audition(buttons[0].1, "Aurora"));
     let session = &desktop.workspace.as_ref().unwrap().session;
     assert!(!session.can_undo() && session.track_id(0).is_none());
+}
+
+fn editable_target(ctx: &Context, tab: Tab) -> Desktop {
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.browser_visible = true;
+    app.show_inspector = false;
+    app.browser.tab = tab;
+    app.workspace = Some(Workspace::new(ProjectDocument::new(), ctx, false));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Target".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetVolume { track, value: 0.25 }],
+        )
+        .unwrap();
+    session.undo(session.stamp()).unwrap();
+    session.mark_saved();
+    app.workspace.as_mut().unwrap().refresh();
+    app.dispatch(Action::SelectTrack(track), ctx);
+    app.playback.beat = 7.5;
+    app
+}
+
+fn row_click(ctx: &Context, app: &mut Desktop, pos: Pos2, alt: bool) {
+    desktop_draw(ctx, app, pointer(pos, egui::PointerButton::Primary, true));
+    desktop_draw(
+        ctx,
+        app,
+        vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers {
+                alt,
+                ..Default::default()
+            },
+        }],
+    );
+}
+
+fn press_key(ctx: &Context, app: &mut Desktop, key: egui::Key) {
+    for pressed in [true, false] {
+        desktop_draw(
+            ctx,
+            app,
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+}
+
+fn assert_stopped(ctx: &Context, app: &mut Desktop) {
+    let workspace = app.workspace.as_mut().unwrap();
+    let track = workspace.selected_track();
+    assert!(
+        !app.browser
+            .pump_with_audition(ctx, &mut workspace.session, track, 0.0, |_, _| {
+                panic!("unexpected preview")
+            })
+            .unwrap()
+    );
+    assert!(!app.playback.playing);
+    assert_eq!(app.playback.beat, 7.5);
+}
+
+#[test]
+fn f1817_selecting_an_editable_row_keeps_the_song_clean_until_double_click() {
+    for (tab, query, label, array, field, kind) in [
+        (
+            Tab::AudioEffects,
+            "Master Til",
+            "EQ-8",
+            "devices",
+            "builtinKind",
+            0,
+        ),
+        (
+            Tab::AudioEffects,
+            "Master Til",
+            "Master Tilt",
+            "devices",
+            "builtinKind",
+            0,
+        ),
+        (Tab::MidiEffects, "Ar", "Arp", "midiEffects", "kind", 0),
+    ] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, tab);
+        app.browser.preferences.preset_preview.auto = true;
+        search_devices(&ctx, &mut app, query);
+        let output = desktop_draw(&ctx, &mut app, vec![]);
+        let pos = text_position(&output, label).unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        row_click(&ctx, &mut app, pos, false);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().session.stamp(),
+            stamp,
+            "{label}"
+        );
+        prepared_audio(&ctx, &mut app);
+        let workspace = app.workspace.as_ref().unwrap();
+        let session = &workspace.session;
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(workspace.selected_track(), Some(track));
+        assert!(!session.is_dirty() && session.can_undo() && session.can_redo());
+        row_click(&ctx, &mut app, pos, false);
+        assert_stopped(&ctx, &mut app);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1, "{label}");
+        let after = session.document().manifest().clone();
+        let added = &after["tracks"][0][array];
+        assert_eq!(added.as_array().unwrap().len(), 1);
+        assert_eq!(added[0][field], kind);
+        if label == "Master Tilt" {
+            assert_eq!(
+                ndms_session::preset::state(session, track, ndms_session::DeviceKind::Audio, 0).id,
+                "eq/Master Tilt"
+            );
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1817_space_after_pointer_selection_only_toggles_the_preview() {
+    for (tab, query, label) in [
+        (Tab::Instruments, "Auror", "Aurora"),
+        (Tab::AudioEffects, "Master Til", "Master Tilt"),
+        (Tab::MidiEffects, "Ar", "Arp"),
+        (Tab::Instruments, "Kompak", "Kompakt"),
+    ] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, tab);
+        let output = search_devices(&ctx, &mut app, query);
+        let pos = text_position(&output, label).unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        row_click(&ctx, &mut app, pos, false);
+        assert_stopped(&ctx, &mut app);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().session.stamp(),
+            stamp,
+            "{label}"
+        );
+        press_key(&ctx, &mut app, egui::Key::Space);
+        prepared_audio(&ctx, &mut app);
+        press_key(&ctx, &mut app, egui::Key::Space);
+        assert_stopped(&ctx, &mut app);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.is_dirty() && session.can_undo() && session.can_redo());
+    }
+}
+
+#[test]
+fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
+    const KIT_TIMEOUT: Duration = Duration::from_secs(15);
+    let mut reference = ProjectSession::new(ProjectDocument::new());
+    reference
+        .prepare_factory_kit(
+            reference.stamp(),
+            ndms_session::FactoryKitDestination::NewRhythm,
+        )
+        .unwrap()
+        .prepare("kompakt", || false)
+        .unwrap()
+        .commit(&mut reference)
+        .unwrap();
+    let expected = reference
+        .rhythm_state(reference.track_id(0).unwrap())
+        .unwrap();
+    let voice_pcm = |doc: &ProjectDocument, index: usize, voice| {
+        ndms_instruments::render_rhythm_voice(doc, &doc.manifest()["tracks"][index], voice, 0.8)
+            .unwrap()
+            .frames
+    };
+    for alt in [false, true] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Instruments);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::ReplaceBuiltinInstrument { track, kind: 6 },
+                    Command::CreateMidiClip {
+                        track,
+                        start_beat: 3.,
+                        length_beats: 2.,
+                    },
+                    Command::InsertDevice {
+                        track,
+                        kind: ndms_session::DeviceKind::Audio,
+                        builtin_kind: 1,
+                        index: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        session.mark_saved();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        app.workspace.as_mut().unwrap().refresh();
+        app.browser.preferences.preset_preview.auto = true;
+        let output = search_devices(&ctx, &mut app, "Rhyth");
+        let pos = text_position(&output, "Rhythm").unwrap();
+        row_click(&ctx, &mut app, pos, false);
+        let preview = wait_for_audio(&ctx, &mut app, KIT_TIMEOUT);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        row_click(&ctx, &mut app, pos, alt);
+        assert_stopped(&ctx, &mut app);
+        let deadline = Instant::now() + KIT_TIMEOUT;
+        while app.workspace.as_ref().unwrap().session.stamp() == stamp {
+            let output = desktop_draw(&ctx, &mut app, vec![]);
+            if control(&output, "Replace", accesskit::Action::Click).is_some() {
+                assert!(!alt);
+                assert_eq!(
+                    app.workspace
+                        .as_ref()
+                        .unwrap()
+                        .session
+                        .document()
+                        .manifest(),
+                    &before
+                );
+                desktop_draw(&ctx, &mut app, vec![click(&output, "Replace")]);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Rhythm did not load: {:?}",
+                app.notice.as_ref().map(|n| &n.message)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let workspace = app.workspace.as_mut().unwrap();
+        let index = usize::from(alt);
+        let selected = workspace.selected_track().unwrap();
+        let session = &mut workspace.session;
+        assert_eq!(session.track_id(index), Some(selected));
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = session.document().manifest().clone();
+        let row = &after["tracks"][index];
+        if alt {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert_eq!(row["midiClips"][0]["lengthBeats"], 4.);
+        } else {
+            assert!(session.track_id(1).is_none());
+            assert_eq!(row["midiClips"], before["tracks"][0]["midiClips"]);
+            assert_eq!(row["devices"], before["tracks"][0]["devices"]);
+        }
+        let state = session.rhythm_state(selected).unwrap();
+        assert_eq!(state.factory_kit_id.as_deref(), Some("kompakt"));
+        assert_eq!(state.sample_sources, [true; 8]);
+        assert_eq!(state, expected);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.is_dirty());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let folder = tempfile::tempdir().unwrap();
+        let saved = folder.path().join("Kit.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        for voice in 0..8 {
+            let pcm = voice_pcm(reference.document(), 0, voice);
+            assert!(pcm.iter().flatten().any(|sample| sample.abs() > 0.001));
+            assert!(voice_pcm(&reopened, index, voice) == pcm, "voice {voice}");
+        }
+        key_click(&ctx, &mut app, "Preview Kompakt · Rhythm");
+        assert!(wait_for_audio(&ctx, &mut app, KIT_TIMEOUT) == preview);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "tests/preview_monitor.rs"]
+mod preview_monitor;
+
+#[test]
+fn f1817_confirming_a_factory_or_saved_patch_adds_a_sound_without_erasing_the_current_one() {
+    use ndms_session::{DeviceKind, preset};
+    for (tab, label, stage, kind, enter) in [
+        (
+            Tab::Instruments,
+            "Shimmer Arp",
+            DeviceKind::Instrument,
+            5,
+            false,
+        ),
+        (Tab::Presets, "User sound", DeviceKind::Instrument, 6, true),
+        (Tab::Presets, "User effect", DeviceKind::Audio, 0, false),
+    ] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, tab);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::ReplaceBuiltinInstrument { track, kind: 6 },
+                    Command::InsertDevice {
+                        track,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 0,
+                        index: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        session.mark_saved();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        if tab == Tab::Presets {
+            let (_, mut params) = preset::capture(session, track, stage, 0).unwrap();
+            params[0] = 0.25;
+            app.browser.preferences.presets.push(
+                serde_json::from_value(json!({
+                    "name":label, "family":format!("{stage:?}"), "kind":kind, "params":params
+                }))
+                .unwrap(),
+            );
+        }
+        app.workspace.as_mut().unwrap().refresh();
+        app.browser.preferences.preset_preview.auto = true;
+        if tab == Tab::Instruments {
+            search_devices(&ctx, &mut app, "Shimmer Ar");
+        }
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let pos = text_position(&frame, label).unwrap();
+        row_click(&ctx, &mut app, pos, false);
+        prepared_audio(&ctx, &mut app);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.is_dirty());
+        assert_eq!(session.document().manifest(), &before);
+        if enter {
+            press_key(&ctx, &mut app, egui::Key::Enter);
+        } else {
+            row_click(&ctx, &mut app, pos, false);
+        }
+        assert_stopped(&ctx, &mut app);
+        let workspace = app.workspace.as_mut().unwrap();
+        let session = &workspace.session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1, "{label}");
+        let after = session.document().manifest().clone();
+        let (destination, index) = if stage == DeviceKind::Instrument {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert_eq!(after["tracks"][1]["instrument"]["kind"], kind);
+            let new_track = session.track_id(1).unwrap();
+            assert_eq!(workspace.selected_track(), Some(new_track));
+            (new_track, 0)
+        } else {
+            assert_eq!(
+                after["tracks"][0]["devices"][0],
+                before["tracks"][0]["devices"][0]
+            );
+            (track, 1)
+        };
+        assert_eq!(
+            preset::state(session, destination, stage, index).name,
+            label
+        );
+        let session = &mut workspace.session;
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1817_dragging_a_preset_stops_its_preview_before_the_drop() {
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::AudioEffects);
+    app.browser.preferences.preset_preview.auto = true;
+    let output = search_devices(&ctx, &mut app, "Master Til");
+    let pos = text_position(&output, "Master Tilt").unwrap();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    row_click(&ctx, &mut app, pos, false);
+    prepared_audio(&ctx, &mut app);
+    desktop_draw(
+        &ctx,
+        &mut app,
+        pointer(pos, egui::PointerButton::Primary, true),
+    );
+    desktop_draw(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(pos + egui::vec2(30., 0.))],
+    );
+    assert!(egui::DragAndDrop::has_any_payload(&ctx));
+    assert_stopped(&ctx, &mut app);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+fn f1817_holding_space_does_not_retrigger_or_stop_the_preview() {
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::AudioEffects);
+    let output = search_devices(&ctx, &mut app, "Master Til");
+    let pos = text_position(&output, "Master Tilt").unwrap();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    row_click(&ctx, &mut app, pos, false);
+    let space = |pressed, repeat| Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: egui::Modifiers::NONE,
+    };
+    desktop_draw(&ctx, &mut app, vec![space(true, false)]);
+    prepared_audio(&ctx, &mut app);
+    desktop_draw(&ctx, &mut app, vec![space(true, true)]);
+    assert!(
+        !app.browser
+            .requests
+            .iter()
+            .any(|request| matches!(request, Request::DeviceAudition(..) | Request::StopAudition))
+    );
+    desktop_draw(&ctx, &mut app, vec![space(false, false)]);
+    press_key(&ctx, &mut app, egui::Key::Space);
+    assert_stopped(&ctx, &mut app);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }

@@ -2,12 +2,15 @@
 // Device drop placement follows Nota DeviceChainView.Drop.cs and DeviceInsertService.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::{Arc, OnceLock};
+
 use eframe::egui::{self, Context, Rect, Response, Ui};
 use ndms_plugins::PluginId;
 use ndms_racks::RackKind;
 use ndms_session::preset::{FactoryPreset, PresetPatch, PresetTarget};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
+    Command, DeviceId, DeviceKind, FactoryKitRecipe, PreparedFactoryKit, ProjectSession, RackEdit,
+    Stamp, TrackId, TrackKind,
 };
 use serde_json::Value;
 
@@ -20,6 +23,7 @@ type TaggedPatch = (PresetPatch, (String, String));
 #[derive(Clone)]
 pub(crate) enum Source {
     Builtin(DeviceKind, i32),
+    Rhythm(Arc<OnceLock<Result<PreparedFactoryKit, String>>>),
     Plugin(DeviceKind, PluginId, String),
     Factory(&'static FactoryPreset),
     User(PresetPatch, String),
@@ -48,7 +52,7 @@ impl Source {
             Self::Builtin(stage, _) | Self::Plugin(stage, _, _) => *stage,
             Self::Factory(preset) => preset.kind,
             Self::User(patch, _) => patch.kind,
-            Self::SavedInstrument(_) => DeviceKind::Instrument,
+            Self::SavedInstrument(_) | Self::Rhythm(_) => DeviceKind::Instrument,
         }
     }
 
@@ -62,6 +66,7 @@ impl Source {
     fn builtin(&self) -> Option<i32> {
         match self {
             Self::Builtin(_, kind) => Some(*kind),
+            Self::Rhythm(_) => Some(12),
             Self::Factory(preset) => Some(preset.builtin_kind),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Plugin(..) | Self::SavedInstrument(_) => None,
@@ -82,7 +87,7 @@ impl Source {
         Ok(Some(preset))
     }
 
-    fn insert(
+    pub(super) fn insert(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -182,6 +187,27 @@ impl Target {
         }
     }
 
+    pub(super) fn preset_activation(
+        browser: &super::BrowserTarget<'_>,
+        stage: DeviceKind,
+    ) -> Option<Self> {
+        if browser.blocked {
+            return None;
+        }
+        if stage == DeviceKind::Instrument {
+            return Some(Self::NewTrack {
+                beat: 0.,
+                after: None,
+            });
+        }
+        if browser.master_selected {
+            return (stage == DeviceKind::Audio).then_some(Self::Master);
+        }
+        let track = browser.selected_track?;
+        let node = unfrozen_track_node(browser.session, track)?;
+        (stage == DeviceKind::Audio || node["type"] == 1).then_some(Self::track(track))
+    }
+
     fn accepts(self, session: &ProjectSession, source: &Source) -> bool {
         let stage = source.stage();
         match self {
@@ -228,12 +254,42 @@ pub(crate) struct Plan {
 }
 
 impl Request {
-    fn queue(self, ctx: &Context) {
+    fn queue(mut self, ctx: &Context) {
+        if matches!(self.source, Source::Builtin(DeviceKind::Instrument, 12))
+            && matches!(self.target, Target::NewTrack { .. } | Target::Track { .. })
+        {
+            let kit = Arc::new(OnceLock::new());
+            let worker = Arc::clone(&kit);
+            let repaint = ctx.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("ndms-rhythm-insert".into())
+                .spawn(move || {
+                    let result = FactoryKitRecipe::find(super::audition::DEFAULT_RHYTHM_KIT)
+                        .ok_or_else(|| "Default Rhythm kit not found.".to_owned())
+                        .and_then(|recipe| {
+                            recipe
+                                .prepare(|| Arc::strong_count(&worker) == 1)
+                                .map_err(|error| error.to_string())
+                        });
+                    let _ = worker.set(result);
+                    repaint.request_repaint();
+                })
+            {
+                let _ = kit.set(Err(error.to_string()));
+            }
+            self.source = Source::Rhythm(kit);
+        }
         ctx.data_mut(|data| data.insert_temp(REQUEST.into(), Some(self)));
     }
 
     pub(crate) fn take(ctx: &Context) -> Option<Self> {
-        ctx.data_mut(|data| data.remove_temp::<Option<Self>>(REQUEST.into()).flatten())
+        ctx.data_mut(|data| {
+            let request = data.get_temp_mut_or_default::<Option<Self>>(REQUEST.into());
+            if let Source::Rhythm(kit) = &request.as_ref()?.source {
+                kit.get()?;
+            }
+            request.take()
+        })
     }
 
     pub(crate) fn plugin(&self) -> Option<PluginId> {
@@ -265,11 +321,13 @@ impl Request {
                 });
                 commands.push(self.source.insert(session, track, 0)?);
                 self.apply_preset(track, 0, &mut commands)?;
-                commands.push(Command::CreateMidiClip {
-                    track,
-                    start_beat: beat,
-                    length_beats: 4.0,
-                });
+                if !matches!(self.source, Source::Factory(_) | Source::User(..)) {
+                    commands.push(Command::CreateMidiClip {
+                        track,
+                        start_beat: beat,
+                        length_beats: 4.0,
+                    });
+                }
                 if let Some(after) = after {
                     let index = session
                         .track_index(after)
@@ -443,7 +501,12 @@ impl Request {
         index: usize,
         commands: &mut Vec<Command>,
     ) -> Result<(), String> {
-        if let Some((patch, tag)) = self.source.patch()? {
+        if let Source::Rhythm(kit) = &self.source {
+            commands.push(Command::LoadFactoryKit {
+                track,
+                kit: kit.get().ok_or("Rhythm kit is still loading.")?.clone()?,
+            });
+        } else if let Some((patch, tag)) = self.source.patch()? {
             commands.push(Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace { track, index },
                 patch,
@@ -781,6 +844,33 @@ mod tests {
     use ndms_project::ProjectDocument;
 
     use super::*;
+
+    #[test]
+    fn f1814_delayed_rhythm_preparation_cannot_edit_a_newer_revision() {
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let target = Target::NewTrack {
+            beat: 0.,
+            after: None,
+        };
+        Source::Builtin(DeviceKind::Instrument, 12).queue(&ctx, session.stamp(), target);
+        session
+            .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let request = loop {
+            if let Some(request) = Request::take(&ctx) {
+                break request;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(request.plan(&session).is_err());
+        assert!(session.track_id(0).is_none());
+        assert!(Request::take(&ctx).is_none());
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+    }
 
     #[test]
     fn applying_a_grain_preset_to_a_new_drum_pad_is_one_edit() {
