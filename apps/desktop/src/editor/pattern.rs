@@ -98,7 +98,8 @@ pub(super) struct Pattern {
     held_row: Option<RowTarget>,
     row_menu: Option<RowMenu>,
     pub(super) audition: Option<(usize, u8)>,
-    solo_restore: Option<BTreeSet<NoteId>>,
+    solo_restore: Option<MutedStarts>,
+    last_scale: Option<ndms_session::PatternScale>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +122,22 @@ struct Hit {
     beat: f64,
     velocity: f64,
     muted: bool,
+}
+
+// A hit repainted at the same start while soloing gets a fresh NoteId.
+type MutedStarts = BTreeSet<(u8, u64)>;
+
+impl Hit {
+    fn position(&self, pitch: u8) -> (u8, u64) {
+        (
+            pitch,
+            if self.beat == 0. {
+                0
+            } else {
+                self.beat.to_bits()
+            },
+        )
+    }
 }
 
 fn soloed_pitch(hits: &BTreeMap<u8, Vec<Hit>>) -> Option<u8> {
@@ -305,6 +322,7 @@ impl Pattern {
     pub(super) fn change_clip(&mut self) {
         *self = Self {
             seeds: std::mem::take(&mut self.seeds),
+            last_scale: self.last_scale,
             ..Self::default()
         };
     }
@@ -468,7 +486,7 @@ impl Pattern {
             .data_mut(|d| d.get_persisted::<bool>(height_id))
             .unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
-            layout.header(ui, &hits, out);
+            layout.header(ui, &hits, &mut self.last_scale, out);
             let can_clear = rows.iter().any(|row| hits.contains_key(&row.pitch));
             if ui
                 .add_enabled(can_clear, Button::new("Clear pattern"))
@@ -984,11 +1002,10 @@ fn row_buttons(
     hits: &BTreeMap<u8, Vec<Hit>>,
     muted: bool,
     soloed: Option<u8>,
-    solo_restore: &mut Option<BTreeSet<NoteId>>,
+    solo_restore: &mut Option<MutedStarts>,
     out: &mut Vec<Command>,
 ) {
     let row = hits.get(&pitch).map_or(&[][..], Vec::as_slice);
-    let any_other = hits.keys().any(|&p| p != pitch);
     let solo = soloed == Some(pitch);
     let set_mute = |hit: &Hit, mute| {
         (hit.muted != mute).then_some(Command::SetNoteMute {
@@ -1006,24 +1023,29 @@ fn row_buttons(
         out.extend(row.iter().filter_map(|hit| set_mute(hit, !muted)));
     }
     if ui
-        .add_enabled(any_other && !row.is_empty(), label("S").selected(solo))
+        .add_enabled(!row.is_empty(), label("S").selected(solo))
         .on_hover_text(format!("Solo {}", note_name(pitch)))
         .clicked()
     {
         if solo {
             let previous = solo_restore.take().unwrap_or_default();
-            out.extend(
-                hits.values()
-                    .flatten()
-                    .filter_map(|hit| set_mute(hit, previous.contains(&hit.id))),
-            );
+            for (&p, notes) in hits {
+                out.extend(
+                    notes
+                        .iter()
+                        .filter_map(|hit| set_mute(hit, previous.contains(&hit.position(p)))),
+                );
+            }
         } else {
             if soloed.is_none() || solo_restore.is_none() {
                 *solo_restore = Some(
-                    hits.values()
-                        .flatten()
-                        .filter(|hit| hit.muted)
-                        .map(|hit| hit.id)
+                    hits.iter()
+                        .flat_map(|(&p, notes)| {
+                            notes
+                                .iter()
+                                .filter(|hit| hit.muted)
+                                .map(move |hit| hit.position(p))
+                        })
                         .collect(),
                 );
             }

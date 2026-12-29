@@ -675,6 +675,7 @@ impl Editor {
             self.target = None;
             self.clip_mode_target = None;
             self.multi_clip = MultiClip::default();
+            self.pattern = pattern::Pattern::default();
             self.follow_end = 0.0;
             self.follow_origin = None;
         }

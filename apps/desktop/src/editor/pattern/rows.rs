@@ -106,7 +106,13 @@ impl Rows {
         );
     }
 
-    pub fn header(&self, ui: &mut Ui, hits: &BTreeMap<u8, Vec<Hit>>, out: &mut Vec<Command>) {
+    pub fn header(
+        &self,
+        ui: &mut Ui,
+        hits: &BTreeMap<u8, Vec<Hit>>,
+        last_scale: &mut Option<PatternScale>,
+        out: &mut Vec<Command>,
+    ) {
         let unmapped: Vec<_> = hits.keys().copied().filter(|&p| !self.used(p)).collect();
         if !self.pads {
             let start = self.all.last().map_or(36, |row| (row.pitch + 1) % 128);
@@ -124,7 +130,10 @@ impl Rows {
                 );
             }
             let mut enabled = self.scale.is_some();
-            let mut scale = self.scale.unwrap_or(PatternScale { root: 0, mode: 0 });
+            let mut scale = self
+                .scale
+                .or(*last_scale)
+                .unwrap_or(PatternScale { root: 0, mode: 0 });
             ui.toggle_value(&mut enabled, "Scale");
             if enabled {
                 let mut root = usize::from(scale.root);
@@ -144,6 +153,9 @@ impl Rows {
                 };
             }
             if enabled.then_some(scale) != self.scale {
+                if enabled {
+                    *last_scale = Some(scale);
+                }
                 self.edit(PatternRowEdit::SetScale(enabled.then_some(scale)), out);
             }
         }
