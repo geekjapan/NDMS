@@ -774,3 +774,78 @@ fn f2372_record_take_over_resume_and_save_custom_slots() {
         );
     }
 }
+
+#[test]
+fn f2372_master_edits_preserve_rack_lane_ids_and_external_state_on_disk() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::{AutomationPoint, AutomationTarget};
+
+    let mut session = new_session();
+    let id = insert(&mut session, DeviceKind::Audio, 28);
+    apply(
+        &mut session,
+        &[Command::SetCustomDeviceSource {
+            device: id,
+            source: AUDIO.into(),
+        }],
+    );
+    let mut manifest = session.document().manifest().clone();
+    let device = manifest["tracks"][0]["devices"][0].clone();
+    let bytes = authored_state(session.document(), &device).to_bytes();
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            kind: 28,
+            payload: Payload::Bytes(bytes.clone()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let blob = rack.encode().unwrap();
+    let (doc, path) = session.document().with_plugin_state(&blob).unwrap();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":5,"state":path}]);
+    let lanes = json!([{"target":2,"deviceIndex":0,"chain":0,"slot":0,"chainUid":1234,
+        "paramIndex":1,"points":[{"beat":0,"value":0.125}],"future":{"keep":42}}]);
+    manifest["tracks"][0]["automation"] = lanes.clone();
+    manifest["master"]["devices"] = json!([device]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    apply(
+        &mut session,
+        &[Command::SetAutomationPoint {
+            target: AutomationTarget::MasterDevice { index: 0, param: 1 },
+            beat: 1.,
+            point: Some(AutomationPoint {
+                value: 0.625,
+                curve: 0.,
+            }),
+        }],
+    );
+    let after = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("master.nota");
+    ndms_storage::save_as(session.document(), &out).unwrap();
+    let saved = ProjectDocument::open(&out).unwrap();
+    let root = saved.manifest();
+    let master = &root["master"];
+    let lane = &master["automation"][0];
+    assert_eq!(lane["target"], 2);
+    assert_eq!(lane["deviceIndex"], 0);
+    assert_eq!(lane["paramIndex"], 1);
+    assert_eq!(lane["points"][0]["value"], 0.625);
+    assert_eq!(
+        authored_state(&saved, &master["devices"][0]).to_bytes(),
+        bytes
+    );
+    let owner = &root["tracks"][0];
+    assert_eq!(owner["automation"], lanes);
+    let state = owner["devices"][0]["state"].as_str().unwrap();
+    assert_eq!(
+        fs::read(saved.resolve_bundle_file(state).unwrap()).unwrap(),
+        blob
+    );
+}
