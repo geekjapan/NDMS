@@ -163,6 +163,41 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn sampler_scrollbar_pans_zooms_and_resets_without_editing_slices() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.sliced = true;
+    program.set_cuts(vec![2400]);
+    h.set_program(program);
+    let (wave, shapes) = h.waveform();
+    let stamp = h.session.stamp();
+    assert!(
+        h.click(card_test::text_position(&shapes, "Zoom in"))
+            .is_empty()
+    );
+    let start = wave.center_bottom() - egui::vec2(0., 5.);
+    let end = start
+        + egui::vec2(
+            (wave.width() - 12.) * 0.125,
+            -std::f32::consts::LN_2 / 0.012,
+        );
+    for events in [
+        vec![Event::PointerMoved(start), button(start, true)],
+        vec![Event::PointerMoved(end)],
+        vec![button(end, false)],
+    ] {
+        assert!(h.frame(events).1.is_empty());
+    }
+    card_test::text_position(&h.waveform().1, "0.050–0.075 s");
+    let left = wave.left_bottom() + egui::vec2(7., -5.);
+    assert!(h.click(left).is_empty());
+    card_test::text_position(&h.waveform().1, "0.000–0.025 s");
+    assert!(h.double_click(start).is_empty());
+    card_test::text_position(&h.waveform().1, "0.000–0.100 s");
+    assert_eq!(h.session.stamp(), stamp);
+}
+
+#[test]
 fn sampler_waveform_middle_drag_zooms_and_pans_without_edits() {
     let mut h = Harness::new();
     let stamp = h.session.stamp();
