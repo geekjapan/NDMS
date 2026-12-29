@@ -3,6 +3,7 @@
 Type=Application
 Name=NDMS
 Exec=ndms-desktop
+StartupWMClass=ndms.desktop
 Icon=ndms
 Terminal=false
 Categories=AudioVideo;Audio;AudioVideoEditing;

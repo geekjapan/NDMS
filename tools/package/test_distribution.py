@@ -55,6 +55,8 @@ class DistributionTest(unittest.TestCase):
             }).encode()}),
         ):
             checksum = self.cache_crate(name, entries)
+            if name == "missing":
+                self.missing_checksum = checksum
             lock.append(f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nsource = "{CRATES_IO}"\n'
                         f'checksum = "{checksum}"')
         self.lock = ("\n\n".join(lock) + "\n").encode()
@@ -145,14 +147,90 @@ class DistributionTest(unittest.TestCase):
         override.start()
         self.addCleanup(override.stop)
 
-    def check(self, digest=None):
+    def check(self, digest=None, *, tag=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", [
             "check_distribution.py", self.target, str(self.stage),
             digest or sha256(self.manifest), str(self.repo),
+            *(("--check-local", tag) if tag is not None else ()),
         ]), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = main()
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_local_check_rejects_prebuilt_and_incomplete_source_packages(self):
+        code, stdout, stderr = self.check(tag="v1.2.3")
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("binary_build_source", json.loads(stdout)["local_check"]["issues"])
+        self.build_source_stage()
+        code, stdout, stderr = self.check(tag="v1.2.3")
+        self.assertEqual(code, 1, stderr)
+        issues = json.loads(stdout)["local_check"]["issues"]
+        self.assertNotIn("binary_build_source", issues)
+        self.assertIn("cargo_notices_missing", issues)
+        self.assertIn("font_candidates_absent_from_desktop", issues)
+        self.assertIn("bundled_skill_assets_absent_from_desktop", issues)
+        self.assertIn("docs/release-notes/1.2.3.ja.md", issues)
+
+    def prepare_local_release(self):
+        notes = {"CHANGELOG.md": b"Change history",
+                 "docs/release-notes/1.2.3.en.md": b"English release notes",
+                 "docs/release-notes/1.2.3.ja.md": b"Japanese release notes"}
+        for name, data in notes.items():
+            self.write(name, data)
+        self.write("packaging/linux/io.github.geekjapan.ndms.desktop",
+                   b"[Desktop Entry]\nType=Application\nName=NDMS\nExec=ndms-desktop\nIcon=ndms\n"
+                   b"StartupWMClass=ndms.desktop\nTerminal=false\n")
+        checksum = self.cache_crate("missing", {"LICENSE": b"Fixture license"})
+        self.lock = self.lock.replace(self.missing_checksum.encode(), checksum.encode())
+        self.write("Cargo.lock", self.lock)
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        subprocess.run(["git", "-c", f"core.hooksPath={os.devnull}", "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false",
+                        "commit", "-qm", "Complete release"], cwd=self.repo, check=True)
+        with (self.root / "binaries/ndms-desktop").open("ab") as desktop:
+            desktop.write(b' | '.join([
+                *notes.values(), b"Documentation absent from this binary.", b"ndms.desktop",
+                b"apps/desktop/fonts/GeistMono-SemiBold.ttf",
+                b"https://api.github.com/repos/geekjapan/NDMS/releases/latest",
+                b"https://github.com/geekjapan/NDMS/releases/tag/",
+            ]))
+
+    def test_local_check_separates_packaged_bytes_from_publication(self):
+        self.prepare_local_release()
+        self.build_source_stage()
+        for invalid in ("1.2.3", "v1.2.4", "v1.2.3-rc"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.check(tag=invalid)[0], 1)
+        code, stdout, stderr = self.check(tag="v1.2.3")
+        self.assertEqual(code, 0, stderr)
+        report = json.loads(stdout)
+        self.assertEqual(report["local_check"]["status"], "PASS")
+        self.assertEqual(report["status"], "UNRESOLVED")
+        self.assertIn("published_update_destination", report["unresolved"]["distribution_evidence_missing"])
+        self.assertIn("cargo_notices_requiring_review", report["unresolved"])
+        self.assertEqual(self.check()[0], 2)
+
+    def test_local_check_detects_missing_embedded_documents_and_update_address(self):
+        self.prepare_local_release()
+        desktop = self.root / "binaries/ndms-desktop"
+        desktop.write_bytes(desktop.read_bytes().replace(b"Japanese release notes", b"")
+                            .replace(b"/releases/latest", b"/other"))
+        self.build_source_stage()
+        code, stdout, stderr = self.check(tag="v1.2.3")
+        self.assertEqual(code, 1, stderr)
+        issues = json.loads(stdout)["local_check"]["issues"]
+        self.assertIn("docs/release-notes/1.2.3.ja.md", issues)
+        self.assertIn("update_api", issues)
+
+    def test_uncatalogued_skill_cannot_disappear_from_the_check(self):
+        self.write("crates/mcp/resources/skills/plugin/new.md", b"Not listed in the desktop catalog.")
+        stage = self.root / "orphan" / self.stage.name
+        stage_package(self.target, self.root / "binaries", stage)
+        self.stage = stage
+        self.manifest = layout(stage, self.kind)[1] / MANIFEST
+        code, _, stderr = self.check(tag="v1.2.3")
+        self.assertEqual(code, 1)
+        self.assertIn("plugin/new.md", stderr)
 
     def test_reports_embedded_bytes_missing_evidence_and_local_update_target(self):
         code, stdout, stderr = self.check()
