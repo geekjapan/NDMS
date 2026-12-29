@@ -2070,7 +2070,7 @@ impl Renderer {
                             0,
                             rack.grouped_midi_chain_mut(),
                         );
-                        rack.continue_grouped_instrument(old)
+                        rack.continue_grouped_instrument(old, old_chain.held_pitches_at(midi_first))
                     }
                     _ => false,
                 }

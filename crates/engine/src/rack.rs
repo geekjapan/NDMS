@@ -595,6 +595,11 @@ impl TrackMidi {
         }
     }
 
+    pub(crate) fn held_pitches_at(&self, index: usize) -> u128 {
+        self.leaf_at(index)
+            .map_or(0, |(chain, slot)| chain.held_pitches_at(slot))
+    }
+
     pub(crate) fn continue_grouped(
         &mut self,
         old: &mut Self,

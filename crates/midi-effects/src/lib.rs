@@ -546,6 +546,17 @@ impl MidiChain {
         self.held.as_ref()?.get(boundary)?.single_notes_by_pitch()
     }
 
+    /// Pitches whose releases may still cross a boundary. All pitches qualify if it was not fully tracked.
+    pub fn held_pitches_at(&self, boundary: usize) -> u128 {
+        match self.held.as_ref().and_then(|held| held.get(boundary)) {
+            Some(held) if !held.overflow => held
+                .notes
+                .iter()
+                .fold(0, |mask, note| mask | 1 << note.pitch.min(127)),
+            _ => u128::MAX,
+        }
+    }
+
     /// Reuse playback state for an unchanged chain, retaining its prepared observers.
     pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
         for slot in 0..self.devices.len() {

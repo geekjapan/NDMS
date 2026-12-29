@@ -345,15 +345,16 @@ impl InstrumentRack {
     }
 
     /// Move the native voice state when the original instrument becomes the first rack chain.
-    pub fn continue_grouped_instrument(&mut self, previous: &mut Instrument) -> bool {
-        let Some(Source::Instrument(next)) = self
-            .branches
-            .first_mut()
-            .and_then(|branch| branch.source.as_mut())
-        else {
+    /// `held` lists the pitches already routed to it, whose releases must still arrive.
+    pub fn continue_grouped_instrument(&mut self, previous: &mut Instrument, held: u128) -> bool {
+        let Some(branch) = self.branches.first_mut() else {
+            return false;
+        };
+        let Some(Source::Instrument(next)) = &mut branch.source else {
             return false;
         };
         std::mem::swap(next, previous);
+        branch.routed_pitches = held;
         true
     }
 
