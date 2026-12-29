@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::Renderer;
+use ndms_racks::RackControl;
+
+use crate::{NodeId, RackAddress, Renderer};
 pub use ndms_effects::{ActionSender, EffectObserver};
 pub use ndms_mixer::EffectId;
 
@@ -10,6 +12,18 @@ pub enum EffectTarget {
     Rack {
         host: EffectId,
         child: ndms_racks::HostedEffectAddress,
+    },
+    /// A rack's own control, or a parameter of a chain's instrument or MIDI device.
+    RackControl {
+        node: NodeId,
+        rack: RackAddress,
+        control: RackControl,
+    },
+    /// An insert on one voice of a track's Rhythm instrument.
+    RhythmVoice {
+        track: usize,
+        voice: usize,
+        slot: usize,
     },
 }
 

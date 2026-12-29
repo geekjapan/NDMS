@@ -36,6 +36,7 @@ use crate::{HostedTelemetry, hosted::HostedProcessor};
 const SAMPLE_TOLERANCE: f64 = 1e-7;
 const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
+mod rack_touch;
 pub(crate) mod waves;
 
 enum Insert {
@@ -336,6 +337,18 @@ impl Effects {
                     && let Some(rack) = source.instrument.rack_mut(None)
                 {
                     rack.preview_parameter(child, parameter, value);
+                }
+            }
+            EffectTarget::RackControl {
+                node,
+                rack,
+                control,
+            } => self.touch_rack_control(tracks, (node, rack, control), parameter, value),
+            EffectTarget::RhythmVoice { track, voice, slot } => {
+                if let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
+                    && let crate::rack::TrackInstrument::Leaf(leaf) = &mut source.instrument
+                {
+                    leaf.preview_rhythm_effect(voice, slot, parameter, value);
                 }
             }
         }
@@ -699,6 +712,7 @@ impl Effects {
                 });
             }
         }
+        Self::register_rack_controls(sources, &tracks, &master, &mut parameter_previews);
         let active_parameter_previews = Vec::with_capacity(parameter_previews.len());
         Ok(Self {
             tracks,

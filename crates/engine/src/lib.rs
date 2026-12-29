@@ -114,7 +114,7 @@ pub const MAX_MASTER_VOLUME: f64 = 4.0;
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress};
+pub use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress, RackControl};
 
 #[cfg(any(
     unix,

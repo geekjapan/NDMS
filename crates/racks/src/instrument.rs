@@ -915,6 +915,14 @@ impl InstrumentRack {
         }
     }
 
+    pub fn visit_nested_drums(&self, mut visit: impl FnMut(usize, &InstrumentRack)) {
+        for (index, branch) in self.branches.iter().enumerate() {
+            if let Some(Source::Drum(nested)) = &branch.source {
+                visit(index, nested);
+            }
+        }
+    }
+
     pub fn nested_drum(&self, outer: usize) -> Option<&InstrumentRack> {
         match self.branches.get(outer)?.source.as_ref()? {
             Source::Drum(rack) => Some(rack),
