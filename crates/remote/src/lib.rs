@@ -513,11 +513,21 @@ impl RemoteHub {
         let mut core = lock(&self.core);
         let changed = core.pairing.set_access(device_id, access);
         if changed && access == Access::PlayNotes {
-            for peer in core
-                .connections
-                .values_mut()
-                .filter(|peer| peer.device.as_deref() == Some(device_id))
+            let Core {
+                connections, queue, ..
+            } = &mut *core;
+            for (&connection, peer) in connections
+                .iter_mut()
+                .filter(|(_, peer)| peer.device.as_deref() == Some(device_id))
             {
+                // A later grant must not replay controls queued before the downgrade.
+                // Keep note releases and other commands available to play-only clients.
+                let before = queue.len();
+                queue.retain(|item| item.connection != connection ||
+                    !matches!(&item.action, QueuedAction::Command(action) if action.needs_control()));
+                if queue.len() != before {
+                    peer.send(json!({"t":"toast","msg":"Host permissions changed. Pending edits were canceled."}));
+                }
                 peer.gestures.clear();
                 peer.macro_gesture = None;
                 peer.control_gesture = None;

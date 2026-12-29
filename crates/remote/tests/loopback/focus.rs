@@ -358,6 +358,14 @@ fn paired_macro_navigation_is_one_way_per_change_and_preserves_the_live_page() {
     assert!(hub.set_access(id, Access::Control));
     phone.send(nav.clone());
     phone.received();
+    assert!(hub.set_access(id, Access::PlayNotes));
+    assert!(hub.set_access(id, Access::Control));
+    assert!(
+        tick(&mut hub).is_empty(),
+        "permission was withdrawn before processing this step"
+    );
+    phone.send(nav.clone());
+    phone.received();
     hub.suspend();
     phone.send(nav.clone());
     phone.received();
