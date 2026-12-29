@@ -610,3 +610,94 @@ fn f2356_unarmed_rack_drag_only_previews_the_matching_grant() {
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     }
 }
+
+#[test]
+fn f2356_rack_only_projects_export_the_selected_track_or_master_child() {
+    use ndms_session::{AutomationPoint, AutomationTarget};
+    let folder = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    for master in [false, true] {
+        let doc = with_rack();
+        let mut manifest = doc.manifest().clone();
+        let track = &mut manifest["tracks"][0];
+        let rack = track["devices"][1].take();
+        track["midiEffects"] = json!([]);
+        track["instrument"] = json!({"kind":0});
+        track["devices"] = json!([]);
+        track["automation"] = json!([]);
+        if master {
+            manifest["master"] = json!({"devices":[rack]});
+        } else {
+            track["devices"] = json!([rack]);
+        }
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(
+            doc.with_manifest(manifest).unwrap(),
+            &ctx,
+            false,
+        ));
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let stage = DeviceKind::Audio;
+        let (rack, owner) = if master {
+            (
+                session.master_audio_device_id(0).unwrap(),
+                RackOwner::Master(0),
+            )
+        } else {
+            let id = session.device_id(track, stage, 0).unwrap();
+            (id, RackOwner::Track(Device { track, id, stage }))
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetAutomationPoint {
+                    target: AutomationTarget::RackCustom {
+                        rack,
+                        control: SECOND,
+                    },
+                    beat: 0.,
+                    point: Some(AutomationPoint {
+                        value: 0.25,
+                        curve: 0.,
+                    }),
+                }],
+            )
+            .unwrap();
+        let stamp = session.stamp();
+        let target = Target::Rack {
+            owner,
+            outer_chain: None,
+            chain: 0,
+            slot: 1,
+        };
+        let review = Review::read(session, target).unwrap();
+        let dry = export(&app, &ctx, folder.path().join(format!("dry-{master}.wav")));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .apply_custom_action(session, CustomAction::Approve { stamp, review })
+            .unwrap();
+        assert!(
+            app.playback
+                .custom_permissions
+                .plan(session)
+                .unwrap()
+                .needed()
+        );
+        let wet = export(&app, &ctx, folder.path().join(format!("wet-{master}.wav")));
+        let peak = dry
+            .frames
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(peak > 0.001);
+        for (input, output) in dry.frames.iter().zip(&wet.frames) {
+            assert!(
+                (input[0] * 0.25 - output[0]).abs() < 1e-6,
+                "master={master} {} -> {}",
+                input[0],
+                output[0]
+            );
+        }
+    }
+}
