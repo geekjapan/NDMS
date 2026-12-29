@@ -1086,3 +1086,82 @@ fn f0495_velocity_stems_adjust_a_chord_reset_and_cancel() {
     roll.session.undo(roll.session.stamp()).unwrap();
     roll.undo();
 }
+
+#[test]
+fn f0495_double_click_hold_shapes_one_note_with_live_modifier_changes_and_escape() {
+    let mut roll = Roll::new();
+    let start = roll.at(1.5, 61);
+    let to = roll.at(2., 62);
+    let length = roll.at(2.5, 62);
+    let louder = length - vec2(0., 20.);
+    let down = |roll: &mut Roll| {
+        assert!(roll.click(start, Modifiers::NONE).is_empty());
+        assert!(
+            roll.button(start, PointerButton::Primary, true, Modifiers::NONE)
+                .is_empty()
+        );
+        assert!(roll.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        assert_eq!(roll.editor.take_roll_audition().unwrap().1, 62);
+        let (_, preview) = roll.editor.piano_preview(roll.session.stamp()).unwrap();
+        assert!(matches!(
+            preview,
+            [Command::CreateNote {
+                pitch: 62,
+                start: 2.,
+                ..
+            }]
+        ));
+    };
+    down(&mut roll);
+    roll.choose(Key::Escape);
+    assert!(
+        roll.button(to, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    assert!(!roll.session.can_undo());
+    roll.tick += 30;
+    down(&mut roll);
+    for (pos, modifiers) in [
+        (to, Modifiers::SHIFT),
+        (length, Modifiers::SHIFT),
+        (length, Modifiers::COMMAND),
+        (louder, Modifiers::COMMAND),
+    ] {
+        roll.tick += 1;
+        let _ = roll.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                time: Some(f64::from(roll.tick) / 60.),
+                modifiers,
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(
+                        roll.editor
+                            .show(
+                                ui,
+                                &roll.session,
+                                &Song::read(&roll.session, &roll.assets),
+                                &roll.assets,
+                                Some(roll.selection),
+                                0.
+                            )
+                            .is_empty()
+                    );
+                });
+            },
+        );
+    }
+    let edits = roll.button(louder, PointerButton::Primary, false, Modifiers::COMMAND);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0)[3]["pitch"], 62);
+    close(&roll.notes(0)[3]["start"], 2.);
+    close(&roll.notes(0)[3]["length"], 0.125 + 0.5);
+    close(&roll.notes(0)[3]["velocity"], 112. / 127.);
+    roll.undo();
+    assert_eq!(roll.notes(0).len(), 3);
+}

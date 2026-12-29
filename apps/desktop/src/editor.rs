@@ -16,6 +16,7 @@ mod note_menu;
 mod overwrite;
 mod pattern;
 mod pitch_expression;
+mod placing;
 mod playhead;
 mod scale;
 mod side_panel;
@@ -102,6 +103,8 @@ pub(crate) struct Editor {
     note_copy: Option<PendingNoteCopy>,
     duplicate_feedback: Option<&'static str>,
     note_press: Option<(Stamp, Modifiers)>,
+    held: Option<placing::Held>,
+    empty_click: Option<(Stamp, Pos2, f64)>,
     drag: Option<NoteDrag>,
     multi_clip: MultiClip,
     first: f64,
@@ -343,6 +346,8 @@ impl Editor {
         self.pattern.cancel();
         self.pitch_expression.lilt.cancel();
         self.note_press = None;
+        self.empty_click = None;
+        self.held = None;
         self.key_zoom = None;
         self.audition = None;
         self.roll_sound = None;
@@ -1181,7 +1186,7 @@ impl Editor {
     }
 
     fn dragging_notes(&self) -> bool {
-        self.drag.is_some() || self.multi_clip.dragging()
+        self.drag.is_some() || self.multi_clip.dragging() || self.held.is_some()
     }
 
     fn set_pitch_scroll(&mut self, grid: RollGeometry<'_>, scroll: f32) {
@@ -1484,7 +1489,10 @@ impl Editor {
             let had_key_zoom = self.key_zoom.take().is_some();
             let had_tool = self.tools.cancel();
             let had_multi_drag = self.multi_clip.cancel_drag();
+            let drawing = self.held.take().is_some();
+            self.empty_click = None;
             let had_gesture = self.drag.take().is_some()
+                || drawing
                 || self.note_press.is_some()
                 || had_tool
                 || had_multi_drag
@@ -1997,6 +2005,15 @@ impl Editor {
             }
         }
 
+        if !input_taken
+            && !cancelled
+            && !previewing
+            && self.tools.current(using_secondary) == tools::Tool::Select
+        {
+            input_taken = self.shape_drawing(&response, &body, clips, grid, out);
+        } else if self.held.take().is_some() {
+            self.multi_clip.cancel_drag();
+        }
         let handle_hover = response.hover_pos().filter(|p| {
             canvas.contains(*p)
                 && !cancelled
@@ -2679,7 +2696,7 @@ impl Editor {
     }
 
     fn select_grid_note(
-        &self,
+        &mut self,
         response: &egui::Response,
         clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
@@ -2695,6 +2712,13 @@ impl Editor {
             double
         };
         if !add {
+            if !self.single_click_adds_note {
+                self.empty_click = Some((
+                    clips.active.target.session.stamp(),
+                    pointer,
+                    response.ctx.input(|i| i.time),
+                ));
+            }
             return None;
         }
         self.note_at_grid_position(clips, grid, pointer)
