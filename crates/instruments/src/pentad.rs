@@ -334,7 +334,6 @@ impl Pentad {
                 if voice.gate {
                     voice.release();
                 }
-                voice.pending = None;
             }
             self.held = Held::default();
             self.released = None;
@@ -343,7 +342,6 @@ impl Pentad {
         let polyphony = [5, 10, 16][steps(self.parameter(Polyphony), 2.)];
         if self.polyphony != polyphony {
             for voice in &mut self.voices[polyphony..] {
-                voice.pending = None;
                 if voice.active && voice.fade == 0 {
                     voice.fade = next.fade;
                     voice.gate = false;
@@ -486,6 +484,16 @@ impl Pentad {
                     Some(low) if voice.active => voice.retune(low, self.control.glide < 1.0),
                     None if voice.gate => voice.release(),
                     _ => {}
+                }
+            }
+            // A note that waited through a change of mode may play outside the group. Nota
+            // leaves it on until its voice is stolen (Pentad.cpp:287-292).
+            for (index, voice) in self.voices.iter_mut().enumerate() {
+                if index >= group && voice.gate && voice.note.pitch == pitch {
+                    voice.release();
+                }
+                if voice.pending.is_some_and(|(note, _)| note.pitch == pitch) {
+                    voice.pending = None;
                 }
             }
         }
