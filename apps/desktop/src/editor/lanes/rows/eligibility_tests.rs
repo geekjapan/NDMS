@@ -133,7 +133,7 @@ fn shutter_saved_lane_stays_editable_after_retrig_is_enabled() {
 
 #[test]
 fn saved_lane_on_a_read_only_control_is_kept_but_not_offered() {
-    let mut session = shutter(
+    let session = shutter(
         true,
         json!([{
             "target":2, "deviceIndex":0, "paramIndex":27,
