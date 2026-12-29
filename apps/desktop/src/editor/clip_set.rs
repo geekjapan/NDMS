@@ -1485,7 +1485,7 @@ impl Editor {
             }
             return;
         };
-        if delete_pressed(ui) {
+        if shortcut_pressed(ui, Modifiers::NONE, Key::Backspace) {
             out.extend(
                 members
                     .iter()

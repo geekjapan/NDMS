@@ -76,10 +76,17 @@ fn key(scope: Scope, binding: KeyboardShortcut) -> egui::Id {
 
 pub(crate) fn install(ctx: &Context, prefs: &Preferences) {
     ctx.data_mut(|data| {
-        for &(id, _, _, scope, default) in ROWS {
+        for (id, scope, default) in ROWS
+            .iter()
+            .map(|&(id, _, _, scope, default)| (id, scope, default))
+            .chain(
+                [EditDuplicate, EditSelectAll, EditDelete]
+                    .map(|id| (id, Roll, id.clip_default().unwrap())),
+            )
+        {
             let key = key(scope, default);
             let bindings = prefs.bindings(id);
-            if bindings == [Some(default), None] {
+            if id != EditDelete && bindings == [Some(default), None] {
                 data.remove::<Bindings>(key);
             } else {
                 data.insert_temp(key, bindings);
@@ -96,7 +103,11 @@ pub(crate) fn bindings(
 ) -> Bindings {
     let default = KeyboardShortcut::new(modifiers, logical);
     ctx.data(|data| data.get_temp(key(scope, default)))
-        .unwrap_or([Some(default), None])
+        .unwrap_or([
+            Some(default),
+            (logical == Key::Backspace)
+                .then_some(KeyboardShortcut::new(Modifiers::NONE, Key::Delete)),
+        ])
 }
 
 pub(crate) fn label(ctx: &Context, modifiers: Modifiers, logical: Key) -> String {

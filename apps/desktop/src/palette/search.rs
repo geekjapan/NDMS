@@ -62,7 +62,7 @@ impl Palette {
         use super::{PaletteCommand::Standard, Shortcut::*, Suggestions::*};
         let priority = match self.suggestions {
             Session => &[LaunchScene, StopAll, InsertScene][..],
-            Arrangement => &[Consolidate][..],
+            Arrangement => &[EditDuplicate, EditSplit, Consolidate][..],
             NoTrack => &[NewInstrument, NewAudio][..],
             _ => &[],
         };

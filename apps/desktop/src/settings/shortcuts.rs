@@ -13,12 +13,18 @@ impl Slot {
 
     pub(super) fn default_binding(self, id: Shortcut) -> Option<KeyboardShortcut> {
         if self == Self::Primary {
+            if let Some(default) = id.clip_default() {
+                return Some(default);
+            }
             if let Some(row) = editor_keys::row(id) {
                 return Some(row.4);
             }
             return command_bindings()
                 .find(|(command, ..)| *command == id)
                 .map(|(_, _, binding)| binding);
+        }
+        if id == EditDelete {
+            return Some(KeyboardShortcut::new(Modifiers::NONE, Key::Delete));
         }
         if cfg!(target_os = "macos") {
             return None;
@@ -58,7 +64,7 @@ impl Preferences {
                 .copied()
                 .unwrap_or_else(|| {
                     // Older remapped browser actions explicitly opted out of the implicit fallback.
-                    if self.shortcuts.contains_key(&id) {
+                    if id != EditDelete && self.shortcuts.contains_key(&id) {
                         None
                     } else {
                         slot.default_binding(id)
@@ -211,6 +217,7 @@ impl Preferences {
                 (id, slot) != (other, other_slot)
                     && self.slot_binding(other, other_slot) == Some(binding)
                     && !editor_keys::distinct_scopes(id, other)
+                    && !clip_keys::separate(id, other)
                     && !(shares_loop_binding(id, other, binding)
                         && slot.default_binding(id) == Some(binding)
                         && other_slot.default_binding(other) == Some(binding))

@@ -8,6 +8,7 @@ use std::{
 };
 
 mod appearance;
+mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
@@ -343,6 +344,42 @@ pub enum Shortcut {
     EnvelopeMoveDown,
     #[serde(rename = "envelope.moveDownFine")]
     EnvelopeMoveDownFine,
+    #[serde(rename = "edit.duplicate")]
+    EditDuplicate,
+    #[serde(rename = "edit.split")]
+    EditSplit,
+    #[serde(rename = "edit.duplicateTime")]
+    EditDuplicateTime,
+    #[serde(rename = "edit.insertSilence")]
+    EditInsertSilence,
+    #[serde(rename = "edit.cut")]
+    EditCut,
+    #[serde(rename = "edit.copy")]
+    EditCopy,
+    #[serde(rename = "edit.paste")]
+    EditPaste,
+    #[serde(rename = "edit.pasteLinked")]
+    EditPasteLinked,
+    #[serde(rename = "edit.copyToOtherView")]
+    EditCopyAcross,
+    #[serde(rename = "edit.delete")]
+    EditDelete,
+    #[serde(rename = "edit.selectAll")]
+    EditSelectAll,
+    #[serde(rename = "edit.toggleClipActive")]
+    EditToggleActive,
+    #[serde(rename = "arr.nudgeLeft")]
+    NudgeLeft,
+    #[serde(rename = "arr.nudgeRight")]
+    NudgeRight,
+    #[serde(rename = "arr.nudgeFineLeft")]
+    NudgeFineLeft,
+    #[serde(rename = "arr.nudgeFineRight")]
+    NudgeFineRight,
+    #[serde(rename = "arr.moveToTrackUp")]
+    MoveToTrackUp,
+    #[serde(rename = "arr.moveToTrackDown")]
+    MoveToTrackDown,
     UserTool([u8; 16]),
 }
 
@@ -834,6 +871,20 @@ impl Language {
             "Import custom device…" => "カスタムデバイスを読み込み",
             "Focus next device" => "次のデバイスを選択",
             "Focus previous device" => "前のデバイスを選択",
+            "Duplicate clips" => "クリップを複製",
+            "Split at playhead" => "再生位置で分割",
+            "Duplicate time" => "時間を複製",
+            "Insert silence" => "無音を挿入",
+            "Copy clips to Session or Arrangement" => "セッションまたはアレンジへコピー",
+            "Delete clips" => "クリップを削除",
+            "Select all clips" => "すべてのクリップを選択",
+            "Activate or deactivate clips" => "クリップの有効切替",
+            "Nudge clips left" => "クリップを左へ",
+            "Nudge clips right" => "クリップを右へ",
+            "Nudge clips left finely" => "クリップを少し左へ",
+            "Nudge clips right finely" => "クリップを少し右へ",
+            "Move clips to track above" => "クリップを上のトラックへ",
+            "Move clips to track below" => "クリップを下のトラックへ",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
@@ -2220,6 +2271,7 @@ impl Preferences {
         ]
         .into_iter()
         .chain(editor_keys::ROWS.iter().map(|row| row.0))
+        .chain(clip_keys::KEYS.iter().map(|row| row.0))
         {
             if let Some(binding) = prefs.slot_binding(id, Slot::Primary)
                 && !prefs.shortcuts.contains_key(&id)
@@ -2233,7 +2285,9 @@ impl Preferences {
                             .filter_map(|(id, key)| Some((id, key.as_ref()?))),
                     )
                     .any(|(&other, &assigned)| {
-                        assigned == binding && !editor_keys::distinct_scopes(other, id)
+                        assigned == binding
+                            && !editor_keys::distinct_scopes(other, id)
+                            && !clip_keys::separate(other, id)
                     })
             {
                 prefs.cleared_shortcuts.insert(id);
@@ -2347,8 +2401,10 @@ impl Preferences {
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
     // Browser path editing handles its default first while the file list has focus.
-    matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
-        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
+    matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
+        || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
+            && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
 }
 
 fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -2369,7 +2425,7 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
     {
         return false;
     }
-    if editor_keys::row(command).is_some()
+    if (editor_keys::row(command).is_some() || command.clip_default().is_some())
         && !m.command
         && matches!(
             key,

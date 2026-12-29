@@ -39,8 +39,7 @@ use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, 
 use serde_json::Value;
 
 use crate::arrangement::{
-    Arrangement, Selection, audio_split_supported, clip_document, clip_id, delete_pressed,
-    midi_loop,
+    Arrangement, Selection, audio_split_supported, clip_document, clip_id, midi_loop,
 };
 use crate::edit_grid::{EditGrid, GridSettings, GridTarget, PhraseBars};
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
@@ -2298,7 +2297,7 @@ impl Editor {
             }
             if let Some(note) = self.note {
                 let original = &notes[self.note_index];
-                if delete_pressed(ui) {
+                if shortcut_pressed(ui, Modifiers::NONE, Key::Backspace) {
                     out.extend(
                         self.selected_notes
                             .iter()

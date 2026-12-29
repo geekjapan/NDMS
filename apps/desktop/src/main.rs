@@ -351,6 +351,7 @@ enum Action {
     OpenClipEditor,
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
+    ClipEdit(ndms_session::Stamp, arrangement::ClipEdit),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
@@ -2935,6 +2936,7 @@ impl Desktop {
                     | Action::ControlAutomation(..)
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
+                    | Action::ClipEdit(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
@@ -3235,6 +3237,27 @@ impl Desktop {
                 }
             }
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
+            Action::ClipEdit(stamp, edit) => {
+                if !self.arrangement_visible() || self.recording.busy() {
+                    return;
+                }
+                let Some(workspace) = &mut self.workspace else {
+                    return;
+                };
+                if workspace.session.stamp() != stamp {
+                    return;
+                }
+                match workspace.arrangement.edit_selection(
+                    &workspace.session,
+                    &workspace.song,
+                    self.playback.beat,
+                    edit,
+                ) {
+                    Ok(commands) if commands.is_empty() => ctx.request_repaint(),
+                    Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
+                    Err(reason) => self.status(reason),
+                }
+            }
             Action::ClipClipboard(action) => {
                 let Some(workspace) = &mut self.workspace else {
                     return;
@@ -5177,6 +5200,36 @@ impl Desktop {
                 .workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.arrangement.headers_focused(ctx));
+        let clip_focused = arrangement_visible
+            && !popup_open
+            && text_active.is_none()
+            && !self.exit_approved
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.arrangement.clip_edit_focused(ctx));
+        let clip_key = if clip_focused {
+            shortcuts.focused_clip_key(
+                ctx,
+                self.workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.arrangement.has_clip_or_range_selection()),
+            )
+        } else if self.view == View::Session
+            && !self.show_welcome
+            && !popup_open
+            && text_active.is_none()
+            && ctx.input_mut(|input| shortcuts.consume(input, EditCopyAcross))
+        {
+            Some(EditCopyAcross)
+        } else {
+            None
+        };
+        if let Some(id) = clip_key
+            && let Ok(action) = self.command_action(id, ctx, ctx.viewport_id())
+        {
+            actions.push(action);
+        }
         if self.scripts_visible && !self.show_welcome && !popup_open {
             if text_active.is_none() {
                 self.scripts.patch_graph_history_shortcuts(ctx);
@@ -5408,6 +5461,9 @@ impl Desktop {
                     }
                 }
             });
+        }
+        if clip_focused {
+            ctx.input_mut(|input| self.settings.current.discard_replaced_clip_keys(input));
         }
         if actions.len() > prior_actions
             && let Some(id) = text_active

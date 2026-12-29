@@ -601,6 +601,9 @@ fn clip_press(ui: &mut Harness, pos: Pos2, modifiers: Modifiers) {
     );
 }
 
+#[path = "command_key_tests.rs"]
+mod command_key_tests;
+
 #[test]
 fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
     let mut ui = Harness::new(48.);

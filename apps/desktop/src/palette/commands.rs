@@ -19,6 +19,24 @@ pub(crate) type Item = (
 
 #[rustfmt::skip]
 pub(crate) const CATALOG: &[Item] = &[
+    (EditDuplicate, "Duplicate clips", "Edit", "edit.duplicate", "copy clone クリップを複製"),
+    (EditSplit, "Split at playhead", "Edit", "edit.split", "cut slice 再生位置で分割"),
+    (EditDuplicateTime, "Duplicate time", "Edit", "edit.duplicateTime", "repeat range 時間を複製"),
+    (EditInsertSilence, "Insert silence", "Edit", "edit.insertSilence", "gap space 無音を挿入"),
+    (EditCut, "Cut clip", "Edit", "edit.cut", " クリップを切り取り"),
+    (EditCopy, "Copy clip", "Edit", "edit.copy", " クリップをコピー"),
+    (EditPaste, "Paste at playhead", "Edit", "edit.paste", " 再生位置に貼り付け"),
+    (EditPasteLinked, "Paste linked at playhead", "Edit", "edit.pasteLinked", " 再生位置にリンク貼り付け"),
+    (EditCopyAcross, "Copy clips to Session or Arrangement", "Edit", "edit.copyToOtherView", "transfer セッションまたはアレンジへコピー"),
+    (EditDelete, "Delete clips", "Edit", "edit.delete", "remove erase クリップを削除"),
+    (EditSelectAll, "Select all clips", "Edit", "edit.selectAll", "everything すべてのクリップを選択"),
+    (EditToggleActive, "Activate or deactivate clips", "Edit", "edit.toggleClipActive", "mute disable クリップの有効切替"),
+    (NudgeLeft, "Nudge clips left", "Edit", "arr.nudgeLeft", " クリップを左へ"),
+    (NudgeRight, "Nudge clips right", "Edit", "arr.nudgeRight", " クリップを右へ"),
+    (NudgeFineLeft, "Nudge clips left finely", "Edit", "arr.nudgeFineLeft", " クリップを少し左へ"),
+    (NudgeFineRight, "Nudge clips right finely", "Edit", "arr.nudgeFineRight", " クリップを少し右へ"),
+    (MoveToTrackUp, "Move clips to track above", "Edit", "arr.moveToTrackUp", " クリップを上のトラックへ"),
+    (MoveToTrackDown, "Move clips to track below", "Edit", "arr.moveToTrackDown", " クリップを下のトラックへ"),
     (GridNarrower, "Narrow grid", "Grid", "grid.narrower", "finer smaller snap グリッドを細かく"),
     (GridWider, "Widen grid", "Grid", "grid.wider", "coarser larger snap グリッドを粗く"),
     (GridTriplets, "Triplets", "Grid", "grid.triplets", "triplet 1/8T swing 三連符"),
@@ -178,6 +196,67 @@ impl Desktop {
             };
         }
         Ok(match id {
+            EditCopyAcross if self.view == View::Session => {
+                let (track, scene) = self
+                    .studio
+                    .selected_clip_slot(session)
+                    .ok_or("Select a Session clip first.")?;
+                Action::PanelCommands(
+                    stamp,
+                    vec![Command::SessionSlotToArrangement {
+                        track,
+                        scene,
+                        start_beat: self.playback.beat,
+                    }],
+                )
+            }
+            EditCut | EditCopy | EditPaste | EditPasteLinked => {
+                use crate::arrangement::ClipClipboardAction;
+                let action = match id {
+                    EditCut => ClipClipboardAction::Cut,
+                    EditCopy => ClipClipboardAction::Copy,
+                    EditPaste => ClipClipboardAction::Paste,
+                    _ => ClipClipboardAction::PasteLinked,
+                };
+                if !self.arrangement_visible() || !arrangement.clipboard_enabled(action) {
+                    return Err("Select an Arrangement target and copy a compatible clip first.");
+                }
+                Action::ClipClipboard(action)
+            }
+            EditDuplicate | EditSplit | EditDuplicateTime | EditInsertSilence | EditCopyAcross
+            | EditSelectAll | EditDelete | EditToggleActive | NudgeLeft | NudgeRight
+            | NudgeFineLeft | NudgeFineRight | MoveToTrackUp | MoveToTrackDown => {
+                use crate::arrangement::ClipEdit;
+                if !self.arrangement_visible() {
+                    return Err("Open Arrangement first.");
+                }
+                if id != EditSelectAll && !arrangement.has_clip_or_range_selection() {
+                    return Err("Select clips or a time range first.");
+                }
+                let range = arrangement.has_time_selection();
+                let edit = match id {
+                    EditDuplicate => ClipEdit::Duplicate,
+                    EditSplit => ClipEdit::Split,
+                    EditSelectAll => ClipEdit::SelectAll,
+                    EditDelete => ClipEdit::Delete,
+                    EditDuplicateTime if range => ClipEdit::DuplicateTime,
+                    EditInsertSilence if range => ClipEdit::InsertSilence,
+                    EditDuplicateTime | EditInsertSilence => {
+                        return Err("Select a time range first.");
+                    }
+                    _ if range => return Err("Select clips instead of a time range."),
+                    EditCopyAcross => ClipEdit::CopyToSession(None),
+                    EditToggleActive => ClipEdit::ToggleActive,
+                    MoveToTrackUp | MoveToTrackDown => ClipEdit::MoveTrack {
+                        down: id == MoveToTrackDown,
+                    },
+                    _ => ClipEdit::Nudge {
+                        right: matches!(id, NudgeRight | NudgeFineRight),
+                        fine: matches!(id, NudgeFineLeft | NudgeFineRight),
+                    },
+                };
+                Action::ClipEdit(stamp, edit)
+            }
             GridNarrower | GridWider | GridTriplets | GridSnap | GridAdaptive => {
                 let target = self
                     .grid_target(ctx)
@@ -369,36 +448,39 @@ impl Desktop {
 
 impl Shortcut {
     pub(crate) fn uses_command_key(self) -> bool {
-        !matches!(
-            self,
-            New | Open
-                | Save
-                | SaveAs
-                | Export
-                | Quit
-                | RetryTake
-                | AutomationMode
-                | GridNarrower
-                | GridWider
-                | GridTriplets
-                | GridSnap
-                | GridAdaptive
-                | Fullscreen
-                | ToggleAssistant
-                | MaximizeClip
-                | Undo
-                | Redo
-                | Consolidate
-                | GroupTracks
-                | UngroupTracks
-                | ShowPlayhead
-                | Play
-                | PlayPause
-                | Stop
-                | Record
-                | Metronome
-                | Loop
-                | LoopRecordMode
-        )
+        self.clip_default().is_none()
+            && !matches!(
+                self,
+                EditPasteLinked
+                    | New
+                    | Open
+                    | Save
+                    | SaveAs
+                    | Export
+                    | Quit
+                    | RetryTake
+                    | AutomationMode
+                    | GridNarrower
+                    | GridWider
+                    | GridTriplets
+                    | GridSnap
+                    | GridAdaptive
+                    | Fullscreen
+                    | ToggleAssistant
+                    | MaximizeClip
+                    | Undo
+                    | Redo
+                    | Consolidate
+                    | GroupTracks
+                    | UngroupTracks
+                    | ShowPlayhead
+                    | Play
+                    | PlayPause
+                    | Stop
+                    | Record
+                    | Metronome
+                    | Loop
+                    | LoopRecordMode
+            )
     }
 }

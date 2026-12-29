@@ -53,7 +53,10 @@ impl Harness {
             for action in std::mem::take(&mut self.actions) {
                 assert!(matches!(
                     action,
-                    Action::ToggleFullscreen | Action::WindowCommand(_) | Action::ToggleMetronome
+                    Action::ToggleFullscreen
+                        | Action::WindowCommand(_)
+                        | Action::ToggleMetronome
+                        | Action::ClipEdit(..)
                 ));
                 self.app.dispatch(action, ctx);
             }
@@ -370,5 +373,78 @@ fn f1946_collapsed_and_full_menus_run_mixer_and_transport_and_reflect_the_state(
         assert!(!manifest(&ui.app));
         ui.app.dispatch(Action::Redo, &ui.ctx);
         assert!(manifest(&ui.app));
+    }
+}
+
+#[test]
+fn f1946_both_edit_menus_show_the_changed_key_and_duplicate_the_selected_clip() {
+    for bar in [false, true] {
+        let mut ui = Harness::new();
+        let project = ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"midiClips":[{"startBeat":1,"lengthBeats":4,"notes":[{"pitch":60,"start":0.5,"length":1.}]}]}]
+        })).unwrap();
+        let mut ws = Workspace::new(project, &ui.ctx, false);
+        let before = ws.session.document().manifest().clone();
+        ws.arrangement.selection = Some(crate::arrangement::Selection {
+            track: ws.session.track_id(0).unwrap(),
+            clip: Some(0),
+        });
+        ui.app.workspace = Some(ws);
+        let chord = egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::K);
+        ui.app.settings.current =
+            serde_json::from_value(serde_json::json!({"shortcuts":{"edit.duplicate":chord}}))
+                .unwrap();
+        ui.app.settings.current.language = Language::English;
+        ui.app.settings.current.show_menu_bar = bar;
+        ui.app.show_welcome = false;
+        ui.idle();
+        if !bar {
+            ui.press(Key::F10);
+        }
+        let top = ui.idle();
+        ui.click(&top, "Edit");
+        let tree = ui.idle();
+        let label = |title, id| format!("{title} {}", ui.app.settings.current.label(&ui.ctx, id));
+        assert!(
+            labeled(&tree, &label("Insert silence", Shortcut::EditInsertSilence))
+                .unwrap()
+                .1
+                .is_disabled()
+        );
+        assert!(
+            !labeled(&tree, &label("Split at playhead", Shortcut::EditSplit))
+                .unwrap()
+                .1
+                .is_disabled()
+        );
+        ui.click(
+            &tree,
+            &format!("Duplicate clips {}", ui.ctx.format_shortcut(&chord)),
+        );
+        assert_eq!(
+            ui.app.workspace.as_ref().unwrap().song.tracks[0]
+                .clips
+                .len(),
+            2
+        );
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(
+            ui.app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(
+            ui.app.workspace.as_ref().unwrap().song.tracks[0]
+                .clips
+                .len(),
+            2
+        );
     }
 }

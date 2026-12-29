@@ -283,3 +283,127 @@ fn f1880_empty_session_palette_suggests_launch_before_global_actions() {
     assert!(top("Launch scene   ·") < top("Stop all clips   ·"));
     assert!(top("Stop all clips   ·") < top("Insert scene   ·"));
 }
+
+fn clip_project(ctx: &Context) -> Desktop {
+    let mut app = desktop(ctx);
+    let ws = app.workspace.as_mut().unwrap();
+    ws.arrangement.selection = Some(crate::arrangement::Selection {
+        track: ws.session.track_id(0).unwrap(),
+        clip: Some(0),
+    });
+    app
+}
+
+fn project(app: &Desktop) -> &Value {
+    app.workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+}
+
+fn clip_count(app: &Desktop) -> usize {
+    app.workspace.as_ref().unwrap().song.tracks[0].clips.len()
+}
+
+#[test]
+fn f1880_clip_actions_use_selection_and_playhead_and_round_trip_full_history() {
+    for (id, after) in [
+        ("edit.duplicate", 2),
+        ("edit.split", 2),
+        ("edit.cut", 0),
+        ("edit.delete", 0),
+        ("edit.toggleClipActive", 1),
+    ] {
+        let ctx = Context::default();
+        let mut app = clip_project(&ctx);
+        app.playback.beat = 2.;
+        let before = project(&app).clone();
+        run(&mut app, &ctx, id);
+        assert_eq!(clip_count(&app), after, "{id}");
+        let changed = project(&app).clone();
+        assert_ne!(changed, before, "{id}");
+        if id == "edit.split" {
+            assert_eq!(
+                app.workspace.as_ref().unwrap().song.tracks[0].clips[0].end,
+                2.
+            );
+        }
+        if id == "edit.toggleClipActive" {
+            assert!(!app.workspace.as_ref().unwrap().song.tracks[0].clips[0].active);
+        }
+        run(&mut app, &ctx, "edit.undo");
+        assert_eq!(project(&app), &before);
+        run(&mut app, &ctx, "edit.redo");
+        assert_eq!(project(&app), &changed);
+    }
+}
+
+#[test]
+fn f1880_palette_copy_paste_and_session_transfer_preserve_the_original() {
+    let ctx = Context::default();
+    let mut app = clip_project(&ctx);
+    let before = project(&app).clone();
+    run(&mut app, &ctx, "edit.copy");
+    assert_eq!(project(&app), &before);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    app.playback.beat = 6.;
+    run(&mut app, &ctx, "edit.paste");
+    assert_eq!(clip_count(&app), 2);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().song.tracks[0].clips[1].start,
+        6.
+    );
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &before);
+
+    let mut app = clip_project(&ctx);
+    run(&mut app, &ctx, "edit.copyToOtherView");
+    let ws = app.workspace.as_ref().unwrap();
+    let track = ws.session.track_id(0).unwrap();
+    let scene = (0..crate::studio::scene_count(&ws.session))
+        .find(|&scene| ws.session.session_clip_id(track, scene).is_some())
+        .unwrap();
+    let session_version = project(&app).clone();
+    app.view = View::Session;
+    app.studio
+        .select_slot_for_test(ws.session.stamp(), track, scene);
+    app.playback.beat = 8.;
+    run(&mut app, &ctx, "edit.copyToOtherView");
+    assert_eq!(clip_count(&app), 2);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().song.tracks[0].clips[1].start,
+        8.
+    );
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &session_version);
+    run(&mut app, &ctx, "edit.undo");
+    assert_eq!(project(&app), &before);
+}
+
+#[test]
+fn f1880_palette_split_rejects_an_outdated_document_and_silence_requires_a_range() {
+    let ctx = Context::default();
+    let mut app = clip_project(&ctx);
+    app.playback.beat = 2.;
+    open(&mut app, &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">edit.split".into())],
+    );
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(actions.len(), 1);
+    app.dispatch(Action::ToggleMetronome, &ctx);
+    let expected = project(&app).clone();
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert_eq!(project(&app), &expected);
+    assert_eq!(clip_count(&app), 1);
+    assert!(
+        app.command_action(Shortcut::EditInsertSilence, &ctx, egui::ViewportId::ROOT)
+            .is_err()
+    );
+}

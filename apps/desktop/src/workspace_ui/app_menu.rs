@@ -543,7 +543,7 @@ impl Desktop {
                 );
             });
             let edit = ui.menu_button(tr("Edit"), |ui| {
-                use crate::arrangement::ClipClipboardAction::*;
+                use Shortcut::*;
                 menu(
                     ui,
                     tr("Undo"),
@@ -560,41 +560,31 @@ impl Desktop {
                     Action::Redo,
                     actions,
                 );
-                self.command_menu(ui, Shortcut::InsertScene, None, actions);
+                self.command_menu(ui, EditDuplicate, None, actions);
+                self.command_menu(ui, InsertScene, None, actions);
+                self.command_menu(ui, EditCopyAcross, None, actions);
                 if self.view == View::Arrangement && !self.clip_maximized {
                     ui.separator();
+                    for id in [EditSplit, Consolidate, EditDuplicateTime, EditInsertSilence] {
+                        self.command_menu(ui, id, None, actions);
+                    }
                     self.command_menu(
                         ui,
                         Shortcut::LockEnvelopes,
                         Some(workspace.session.automation_locked()),
                         actions,
                     );
-                    for (label, action) in [
-                        ("Cut clip", Cut),
-                        ("Copy clip", Copy),
-                        ("Paste at playhead", Paste),
-                        ("Paste linked at playhead", PasteLinked),
+                    for id in [
+                        EditCut,
+                        EditCopy,
+                        EditPaste,
+                        EditPasteLinked,
+                        EditDelete,
+                        EditSelectAll,
+                        EditToggleActive,
                     ] {
-                        menu(
-                            ui,
-                            tr(label),
-                            "",
-                            !self.recording.capturing()
-                                && workspace.arrangement.clipboard_enabled(action),
-                            Action::ClipClipboard(action),
-                            actions,
-                        );
+                        self.command_menu(ui, id, None, actions);
                     }
-                    menu(
-                        ui,
-                        tr("Consolidate clips"),
-                        &self.settings.current.label(ctx, Shortcut::Consolidate),
-                        self.consolidation.is_none()
-                            && !self.recording.capturing()
-                            && workspace.arrangement.has_clip_or_range_selection(),
-                        Action::ConsolidateClips,
-                        actions,
-                    );
                 }
                 ui.separator();
                 if let Some((target, grid)) = &mut grid {
