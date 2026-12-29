@@ -360,6 +360,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_chamber_stays_schedulable_until_the_ir_is_installed() {
+        let mut effect =
+            crate::Effect::prepare(&serde_json::json!({"builtinKind":20}), 48_000, 128).unwrap();
+        let processor = effect.processor.as_deref().unwrap() as &dyn std::any::Any;
+        let chamber = processor.downcast_ref::<super::super::Chamber>().unwrap();
+        let shared = chamber.convolution.shared.clone();
+        let context = crate::ProcessContext {
+            start_frame: 0,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: false,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        };
+        let builder = shared.builder.lock().unwrap();
+        effect.set_parameter(6, 0.375);
+        for _ in 0..750 {
+            effect.process(&mut [[0.0; 2]; 128], context);
+            assert!(!effect.is_idle(), "the builder still has the requested IR");
+        }
+        assert!(effect.has_pending_update());
+        drop(builder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effect.is_idle() {
+            assert!(Instant::now() < deadline, "the silent insert never slept");
+            effect.process(&mut [[0.0; 2]; 128], context);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!effect.has_pending_update());
+        assert_eq!(
+            shared.installed.load(Acquire),
+            shared.requested.load(Acquire)
+        );
+    }
+
+    #[test]
     fn chamber_crossfade_matches_two_independent_histories_across_a_wrap() {
         let rate = 48_000.0;
         let mut rng = ir::Rng(317);

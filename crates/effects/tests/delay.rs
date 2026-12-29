@@ -300,6 +300,30 @@ fn wait_for_ir(effect: &mut Effect, observer: &ndms_effects::EffectObserver) -> 
 }
 
 #[test]
+fn chamber_waits_out_the_native_flight_after_freeze_and_wakes_on_input() {
+    let mut chamber = effect(20, 48_000, &[(11, 0.0), (20, 0.0), (24, 1.0)]);
+    let observer = chamber.enable_observation().unwrap();
+    // With zero predelay, Nota waits one large hop, half a second of FDN
+    // flight and another 16384 quiet frames. Only the next sample may sleep.
+    let mut silence = vec![[0.0; 2]; 1024 + 24_000 + 16_384];
+    for _ in 0..2 {
+        for block in silence.chunks_mut(128) {
+            chamber_block(&mut chamber, &observer, block);
+            assert!(!chamber.is_idle(), "a frozen tank went to sleep");
+        }
+    }
+    chamber.set_parameter(24, 0.0);
+    for block in silence.chunks_mut(128) {
+        chamber_block(&mut chamber, &observer, block);
+        assert!(!chamber.is_idle(), "slept before the quiet interval ended");
+    }
+    chamber_block(&mut chamber, &observer, &mut [[0.0; 2]]);
+    assert!(chamber.is_idle());
+    chamber_block(&mut chamber, &observer, &mut [[1.0, 0.0]]);
+    assert!(!chamber.is_idle());
+}
+
+#[test]
 fn chamber_live_ir_preserves_the_tail_and_retires_without_callback_heap_activity() {
     let state = user_ir();
     let changes = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
