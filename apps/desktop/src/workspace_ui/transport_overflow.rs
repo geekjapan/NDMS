@@ -340,7 +340,12 @@ impl Bar<'_> {
                 }
             }
             Group::Optional(Remote) => {
-                let _ = ui.add(remote_button(&translation, false, remote_label));
+                let _ = ui.add(remote_button(
+                    &translation,
+                    false,
+                    remote_label,
+                    self.app.remote.phones(),
+                ));
             }
             Group::Optional(Dsp) => {
                 ui.add(app.playback.dsp_meter_button());
@@ -883,12 +888,37 @@ impl Bar<'_> {
             }
             Remote => {
                 let label = tr("Remote Control…");
+                let phones = self.app.remote.phones();
+                let state = phones.map(|count| match count {
+                    0 => tr("Remote is on. Open it to pair a phone.").to_owned(),
+                    1 => tr("1 phone connected").to_owned(),
+                    _ => tr("{count} phones connected").replace("{count}", &count.to_string()),
+                });
                 let remote = ui
-                    .add(remote_button(&translation, menu_item, remote_label))
-                    .on_hover_text(label);
+                    .add(remote_button(&translation, menu_item, remote_label, phones))
+                    .on_hover_text(state.as_deref().unwrap_or(label));
                 remote.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, remote.enabled(), label)
                 });
+                if let Some(state) = &state {
+                    ctx.accesskit_node_builder(remote.id, |node| {
+                        node.set_description(state.as_str());
+                    });
+                }
+                if let Some(count) = phones.filter(|_| !menu_item) {
+                    let tone = if count == 0 {
+                        role_color("BorderStrong", color(SUBTLE))
+                    } else if self.app.remote.hears_a_phone() {
+                        color(AMBER)
+                    } else {
+                        color(GREEN)
+                    };
+                    ui.painter().circle_filled(
+                        remote.rect.right_top() + vec2(-5.0, 5.0),
+                        2.5,
+                        tone,
+                    );
+                }
                 if remote.clicked() {
                     actions.push(Action::OpenRemote);
                     if menu_item {
@@ -1038,14 +1068,24 @@ fn follow_label<'a>(workspace: &Workspace, translation: &'a Translation) -> &'a 
     })
 }
 
-fn remote_button(translation: &Translation, menu_item: bool, remote_label: bool) -> Button<'_> {
+/// `phones` is the number of connected phones while Remote is on, as on Nota's top bar.
+fn remote_button(
+    translation: &Translation,
+    menu_item: bool,
+    remote_label: bool,
+    phones: Option<usize>,
+) -> Button<'_> {
     if menu_item {
-        Button::new(translation.text("Remote Control…"))
-    } else if remote_label {
-        Button::new(("↗", translation.text("Remote")))
-    } else {
-        Button::new("↗")
+        return Button::new(translation.text("Remote Control…"));
     }
+    let mut atoms = egui::Atoms::new("↗");
+    if remote_label {
+        atoms.push_right(translation.text("Remote"));
+    }
+    if let Some(count) = phones {
+        atoms.push_right(digits(count.to_string(), 11.0));
+    }
+    Button::new(atoms).selected(phones.is_some())
 }
 
 fn master_volume(workspace: &Workspace) -> f64 {

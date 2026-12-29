@@ -143,7 +143,12 @@ impl Kit {
             .fold(2_166_136_261_u32, |hash, unit| {
                 (hash ^ u32::from(unit)).wrapping_mul(16_777_619)
             });
-        Some(renderer::render(pad, seed))
+        self.render_pad_with_seed(index, seed)
+    }
+
+    /// Render an indexed pad with a caller's noise seed instead of the kit's own.
+    pub fn render_pad_with_seed(&self, index: usize, seed: u32) -> Option<(Audio, u16)> {
+        Some(renderer::render(self.pads.get(index)?, seed))
     }
 }
 

@@ -11,7 +11,6 @@ use std::{
     path::Path,
     process::{Command, ExitStatus},
     ptr::{null, null_mut},
-    time::Instant,
 };
 
 use windows_sys::Win32::{
@@ -44,6 +43,7 @@ use windows_sys::Win32::{
     },
 };
 
+use super::Deadline;
 use crate::windows_support::{PrivateAttributes, checked, owned, random_name, wide};
 
 pub(super) struct Pipe {
@@ -89,7 +89,7 @@ impl Pipe {
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
     }
 
-    pub(super) fn deadline(&mut self, deadline: Instant) -> DeadlinePipe<'_> {
+    pub(super) fn deadline<'a>(&'a mut self, deadline: Deadline<'a>) -> DeadlinePipe<'a> {
         DeadlinePipe {
             pipe: self,
             deadline,
@@ -338,7 +338,7 @@ fn pipe_pair(parent_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
 
 pub(super) struct DeadlinePipe<'a> {
     pipe: &'a mut Pipe,
-    deadline: Instant,
+    deadline: Deadline<'a>,
 }
 
 impl DeadlinePipe<'_> {
@@ -347,10 +347,7 @@ impl DeadlinePipe<'_> {
         pipe: HANDLE,
         start: impl FnOnce(*mut OVERLAPPED) -> i32,
     ) -> io::Result<usize> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        self.deadline.remaining()?;
         let event = self.pipe.event.as_raw_handle();
         // SAFETY: one transfer at a time; no prior operation still uses this event.
         checked(unsafe { ResetEvent(event) })?;
@@ -364,20 +361,20 @@ impl DeadlinePipe<'_> {
             if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(error);
             }
-            let millis = self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .saturating_add(1)
-                .min(u128::from(u32::MAX - 1)) as u32;
-            // SAFETY: op and the transfer buffer remain valid while the local I/O is outstanding.
-            let wait = unsafe { WaitForSingleObject(event, millis) };
-            if wait != WAIT_OBJECT_0 {
-                let error = if wait == WAIT_TIMEOUT {
-                    io::ErrorKind::TimedOut.into()
-                } else {
-                    io::Error::last_os_error()
+            let waited = loop {
+                let millis = match self.deadline.remaining() {
+                    Ok(left) => left.as_millis().saturating_add(1),
+                    Err(error) => break Err(error),
                 };
+                let millis = millis.min(u128::from(u32::MAX - 1)) as u32;
+                // SAFETY: op and the transfer buffer remain valid while the local I/O is outstanding.
+                match unsafe { WaitForSingleObject(event, millis) } {
+                    WAIT_OBJECT_0 => break Ok(()),
+                    WAIT_TIMEOUT => {}
+                    _ => break Err(io::Error::last_os_error()),
+                }
+            };
+            if let Err(error) = waited {
                 // SAFETY: cancel this local pipe operation and reap its completion before
                 // letting the OS-visible op or the caller's buffer go out of scope.
                 unsafe {
@@ -433,7 +430,7 @@ impl Write for DeadlinePipe<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     #[ignore = "requires the synthetic Windows pipe peer executable"]
@@ -442,17 +439,21 @@ mod tests {
         let command = Command::new(fixture);
         let (mut pipe, child) = Pipe::launch(&command).unwrap();
         let budget = Duration::from_millis(200);
+        let limit = |start: Instant| Deadline {
+            at: Some(start + budget),
+            cancelled: None,
+        };
         let mut buffer = [0; 4];
         let start = Instant::now();
         let read = pipe
-            .deadline(start + budget)
+            .deadline(limit(start))
             .read_exact(&mut buffer)
             .unwrap_err();
         assert_eq!(read.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(5));
         let bytes = vec![0; 256 * 1024];
         let start = Instant::now();
-        let write = pipe.deadline(start + budget).write_all(&bytes).unwrap_err();
+        let write = pipe.deadline(limit(start)).write_all(&bytes).unwrap_err();
         assert_eq!(write.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(5));
         pipe.terminate();

@@ -277,7 +277,7 @@ impl LoopClock {
     pub fn bpm(&self, opening: &TempoMap, frame: u64) -> f64 {
         match self.epoch_at(frame).edit {
             Some(tempo) => tempo.bpm,
-            None => opening.bpm_at(self.beat(opening, frame)),
+            None => opening.clock_bpm(self.beat(opening, frame)),
         }
     }
 

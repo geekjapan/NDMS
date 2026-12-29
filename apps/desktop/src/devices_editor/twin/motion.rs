@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Motion sampling and record-arm actions follow TwinInstrumentCard.cs at ea4778c2.
 
-use std::sync::Arc;
-
 use super::{Controls, Live};
 use crate::{mixer, theme};
 use eframe::egui::{self, ComboBox, Id, Ui};
 use ndms_effects::ActionSender;
-use ndms_engine::TwinInput;
 use ndms_instruments::twin_authoring::{MotionLane, motion_target};
 use ndms_session::twin::{TwinEdit, TwinSequenceEdit as Edit};
 
@@ -15,7 +12,6 @@ use ndms_session::twin::{TwinEdit, TwinSequenceEdit as Edit};
 struct Recording {
     owner: Id,
     seen: bool,
-    input: Arc<TwinInput>,
     actions: ActionSender,
     lane: u8,
     last: Option<u8>,
@@ -50,14 +46,15 @@ pub(super) fn show(
     side: &str,
 ) -> Option<MotionLane> {
     let chain = controls.chain;
-    let lanes = chain.session.twin_motion_lanes(chain.track, pattern).ok()?;
+    let lanes = chain
+        .session
+        .twin_motion_lanes(controls.source, pattern)
+        .ok()?;
     let owner = ui.id().with(("motion", pattern));
     let mut lane = ui.data(|d| d.get_temp::<u8>(owner)).unwrap_or_default();
     let mut recording = ui.data_mut(|d| d.remove_temp::<Option<Recording>>(record_id()).flatten());
     let mut armed = recording.as_ref().is_some_and(|r| r.owner == owner);
-    let source = live
-        .reader
-        .and_then(|(track, r)| Some((r.twin_input(track)?, r.instrument_actions(track)?)));
+    let source = live.actions;
     let params = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|p| p.kind == super::KIND)?
@@ -121,10 +118,10 @@ pub(super) fn show(
     let current = &lanes[usize::from(lane)];
     let enabled = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
     armed &= enabled;
-    if armed && let Some((input, actions)) = source {
+    if armed && let Some(actions) = source {
         let changed = recording
             .as_ref()
-            .is_none_or(|r| r.owner != owner || !Arc::ptr_eq(&r.input, input));
+            .is_none_or(|r| r.owner != owner || !r.actions.same_queue(actions));
         let move_lane = recording.as_ref().is_some_and(|r| r.lane != lane);
         if changed && let Some(previous) = recording.take() {
             previous.actions.enqueue(14, -1, 0.);
@@ -133,7 +130,6 @@ pub(super) fn show(
             recording = Some(Recording {
                 owner,
                 seen: true,
-                input: input.clone(),
                 actions: actions.clone(),
                 lane,
                 last: playing,

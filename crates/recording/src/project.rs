@@ -751,14 +751,24 @@ impl Recording {
                         .find(|slot| slot["scene"].as_u64().unwrap_or(0) == scene as u64)
                 })
                 .ok_or(RecordingError::Data("Session slot"))?;
+            let launched = |beat| {
+                let beats_per_frame =
+                    timeline.map.clock_bpm(beat) / (60.0 * f64::from(timeline.rate));
+                crate::launch_beat(document.manifest(), track_index, beat, beats_per_frame)
+            };
             let placed_beat = |frame| {
-                if !project_loop && timeline.anchors.is_empty() {
+                launched(if !project_loop && timeline.anchors.is_empty() {
                     timeline.beat(take.start_frame + (frame - take.capture_start))
                 } else {
                     timeline.beat(frame)
-                }
+                })
             };
-            let lap_spans = timeline.played_laps(start..stop, launch, capture)?;
+            let lap_spans = (timeline.played_laps(start..stop, launch, capture)?.into_iter())
+                .map(|(mut span, frames)| {
+                    span.start_beat = launched(span.start_beat);
+                    span.end_beat = launched(span.end_beat);
+                    (span, frames)
+                });
             let wraps = if timeline.laps.is_some() {
                 &[]
             } else {
@@ -778,7 +788,7 @@ impl Recording {
             });
             let wrap_spans =
                 SessionWrap::captured_spans(wraps, launch..stop, start..stop, capture, |frame| {
-                    timeline.map.frame_to_beat(frame, timeline.rate)
+                    launched(timeline.map.frame_to_beat(frame, timeline.rate))
                 });
             let length = slot["lengthBeats"].as_f64().unwrap_or(4.0);
             let looping = slot["loop"].as_bool().unwrap_or(true);
@@ -997,7 +1007,7 @@ impl LeadIn {
         Self {
             frame,
             beat,
-            bpm: opening.bpm_at(beat),
+            bpm: opening.clock_bpm(beat),
             rate,
             edits: Vec::new(),
         }
@@ -1171,7 +1181,7 @@ impl Timeline {
             let beat = self.beat(start);
             let bpm = match &self.retimed {
                 Some(take) => take.opening_bpm,
-                None => self.map.bpm_at(beat),
+                None => self.map.clock_bpm(beat),
             };
             beat + offset as f64 * bpm / (60.0 * f64::from(self.rate))
         }
@@ -1205,7 +1215,7 @@ impl Timeline {
         }
         let begin = self.map.frame_to_beat(config.begin(), self.rate);
         self.retimed = Some(Retimed {
-            opening_bpm: self.map.bpm_at(begin),
+            opening_bpm: self.map.clock_bpm(begin),
             bpm: (!lane).then_some(bpm),
             held: last.held,
         });
@@ -1365,7 +1375,7 @@ impl Timeline {
                 opening_bpm: if let Some(lead) = &self.lead_in {
                     lead.bpm
                 } else if lane {
-                    self.map.bpm_at(self.map.frame_to_beat(start, self.rate))
+                    self.map.clock_bpm(self.map.frame_to_beat(start, self.rate))
                 } else {
                     first.bpm
                 },

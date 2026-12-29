@@ -699,6 +699,22 @@ fn an_edge_drag_trims_a_clip_that_a_tempo_mapping_kept() {
     }
 }
 
+// Nota plays this lane at 92.3 BPM with the playhead at beat 1.7, and measures the slot with
+// that (EngineSessionSlots.cpp:384, TempoMap.h:195).
+#[test]
+fn f0283_a_clip_copied_to_session_lasts_as_long_as_it_plays_at_the_playhead() {
+    let (_dir, mut ui) = rising_project(json!({}), None);
+    ui.app.dispatch(Action::Seek(1.7), &ui.ctx);
+    let p = bounds(control(&ui.frame(vec![]), "Long").1).center();
+    let before = ui.manifest().clone();
+    let menu = context_menu(&mut ui, p);
+    click_control(&mut ui, &menu, "Copy to Session");
+    let slot = &ui.manifest()["tracks"][0]["sessionSlots"][0];
+    let length = slot["lengthBeats"].as_f64().unwrap();
+    assert!((length - 3.077_508_912_651_1).abs() < 1e-9, "{length}");
+    ui.history_and_save(&before);
+}
+
 #[test]
 fn f0283_audio_menu_sends_gain_pitch_warp_and_envelope_in_one_saved_edit() {
     let (_dir, mut ui) = audio_project(|data| {
@@ -916,13 +932,16 @@ fn f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolat
 fn f0357_linked_track_marker_remains_visible_at_compact_height() {
     let mut ui = Harness::with_tracks(json!([
         {"type":3,"name":"Bus","editLink":true},
-        {"type":1,"name":"Part","groupId":0}
+        {"type":1,"name":"Part","groupId":0},
+        {"type":1,"name":"Double","groupId":0}
     ]));
     let w = ui.app.workspace.as_mut().unwrap();
     w.arrangement
         .sizing
         .set_heights(&[w.session.track_id(1).unwrap()], 42.);
     let frame = ui.frame(vec![]);
+    let lane = bounds(control(&frame, "Part arrangement lane").1);
+    // The mixer strip has the same mark, and the order of the nodes is not fixed.
     let marker = frame
         .platform_output
         .accesskit_update
@@ -930,18 +949,12 @@ fn f0357_linked_track_marker_remains_visible_at_compact_height() {
         .unwrap()
         .nodes
         .iter()
-        .find_map(|(_, node)| {
-            (node.value() == Some("Linked track Part") || node.label() == Some("Linked track Part"))
-                .then(|| bounds(node))
-        })
+        .filter(|(_, node)| [node.value(), node.label()].contains(&Some("Linked track Part")))
+        .map(|(_, node)| bounds(node))
+        .find(|mark| lane.y_range().contains(mark.center().y))
         .unwrap();
     assert!(marker.is_positive());
     assert!(paints_text(&frame, "🔗", marker));
-    assert!(
-        bounds(control(&frame, "Part arrangement lane").1)
-            .y_range()
-            .contains(marker.center().y)
-    );
 }
 
 #[test]

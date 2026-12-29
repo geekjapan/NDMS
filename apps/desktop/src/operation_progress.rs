@@ -116,7 +116,7 @@ impl Desktop {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 if decoding && ui.small_button(language.text("Cancel")).clicked() {
-                    self.browser.cancel_audio_import();
+                    self.browser.cancel_audio_import(ui.ctx());
                     ui.ctx().request_repaint();
                     return;
                 }

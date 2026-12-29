@@ -18,14 +18,39 @@ mod art;
 
 pub(crate) struct Project {
     pub(crate) path: PathBuf,
-    pub(crate) contents: Result<(ProjectDocument, Result<(), HistoryError>), ProjectError>,
+    pub(crate) contents: Result<Opened, ProjectError>,
+}
+
+pub(crate) struct Opened {
+    pub(crate) document: ProjectDocument,
+    /// Lets Save write back here while nobody else changes the project.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) working_copy: Option<ndms_history::WorkingCopy>,
+    pub(crate) history: Result<(), HistoryError>,
 }
 
 impl Project {
     pub(crate) fn read(path: PathBuf) -> Self {
-        let contents = ProjectDocument::open(&path).map(|document| {
-            let history = ndms_history::read_history(&path).map(|_| ());
-            (document, history)
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Ok((document, copy)) = path
+            .canonicalize()
+            .map_err(drop)
+            .and_then(|path| ndms_history::WorkingCopy::open(&path).map_err(drop))
+        {
+            return Self {
+                path,
+                contents: Ok(Opened {
+                    document,
+                    working_copy: Some(copy),
+                    history: Ok(()),
+                }),
+            };
+        }
+        let contents = ProjectDocument::open(&path).map(|document| Opened {
+            document,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            working_copy: None,
+            history: ndms_history::read_history(&path).map(|_| ()),
         });
         Self { path, contents }
     }

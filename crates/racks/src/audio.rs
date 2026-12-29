@@ -37,6 +37,7 @@ pub struct AudioRack {
     buffers: [Vec<Frame>; 3],
     dry_delay: Compensation,
     latency: usize,
+    reported: usize,
     tail: u64,
     sample_rate: f64,
     ramp_frames: usize,
@@ -129,6 +130,10 @@ impl Compensation {
     }
 }
 
+pub(crate) fn has_strata(devices: &[AudioChild]) -> bool {
+    devices.iter().any(AudioChild::is_strata)
+}
+
 /// Move a live built-in effect into an already prepared slot of the same processor.
 pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
     if current.id() == previous.id() && current.latency_frames() == previous.latency_frames() {
@@ -137,6 +142,11 @@ pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
 }
 
 impl AudioRack {
+    /// The latency without the time that plug-in workers add.
+    pub fn reported_latency(&self) -> usize {
+        self.reported
+    }
+
     pub fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         self.sample_rate == previous.sample_rate
             && self.mode == previous.mode
@@ -179,6 +189,33 @@ impl AudioRack {
                         std::mem::swap(next, old);
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn has_strata(&self) -> bool {
+        self.chains.iter().any(|chain| has_strata(&chain.devices))
+    }
+
+    /// See [`Effect::finish_capture`].
+    pub fn finish_captures(&mut self) {
+        for chain in &mut self.chains {
+            for child in &mut chain.devices {
+                if let AudioChild::Effect(effect) = child {
+                    effect.finish_capture();
+                }
+            }
+        }
+    }
+
+    /// Keep every running Strata loop when only the tempo changed. The loops move with their
+    /// readback and queued actions.
+    pub fn continue_strata_from(&mut self, previous: &mut Self) {
+        for (next, old) in self.chains.iter_mut().zip(&mut previous.chains) {
+            for (next, old) in next.devices.iter_mut().zip(&mut old.devices) {
+                if next.is_strata() && old.is_strata() {
+                    std::mem::swap(next, old);
                 }
             }
         }
@@ -326,6 +363,7 @@ impl AudioRack {
         }
         let any_solo = state.chains.iter().any(|chain| chain.solo);
         let mut latency = 0usize;
+        let mut reported = 0usize;
         let mut tail = 0u64;
         let mut timings = Vec::with_capacity(state.chains.len());
         let mut chains = Vec::with_capacity(state.chains.len());
@@ -357,16 +395,21 @@ impl AudioRack {
             let chain_latency = devices
                 .iter()
                 .fold(0usize, |sum, dev| sum.saturating_add(dev.latency()));
+            let chain_reported = devices.iter().fold(0usize, |sum, dev| {
+                sum.saturating_add(dev.reported_latency())
+            });
             let chain_tail = devices.iter().fold(chain_latency as u64, |sum, dev| {
                 sum.saturating_add(dev.tail())
             });
             if mode == Mode::Series {
                 if active {
                     latency = latency.saturating_add(chain_latency);
+                    reported = reported.saturating_add(chain_reported);
                     tail = tail.saturating_add(chain_tail);
                 }
             } else {
                 latency = latency.max(chain_latency);
+                reported = reported.max(chain_reported);
             }
             timings.push((chain_latency, chain_tail));
             chains.push(PreparedChain {
@@ -382,6 +425,7 @@ impl AudioRack {
         }
         if !state.pdc {
             latency = 0;
+            reported = 0;
         }
         if mode != Mode::Series {
             for (chain, (chain_latency, chain_tail)) in chains.iter_mut().zip(timings) {
@@ -431,6 +475,7 @@ impl AudioRack {
             buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
             dry_delay: Compensation::new(latency),
             latency,
+            reported,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
             readback: None,
             ramp_frames: 0,
@@ -773,7 +818,7 @@ impl AudioChild {
 
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
-            Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
+            Self::Effect(effect) => (effect.enable_observation(), effect.enable_nested_actions()),
             Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) | Self::Custom(_) => {
                 (None, None)
             }
@@ -836,6 +881,10 @@ impl AudioChild {
         Ok(Self::Effect(effect))
     }
 
+    fn is_strata(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.id() == Some("strata"))
+    }
+
     pub(crate) fn set_bar_numerator(&mut self, numerator: u32) {
         if let Self::Effect(effect) = self {
             effect.set_bar_numerator(numerator);
@@ -874,6 +923,14 @@ impl AudioChild {
             Self::Custom(effect) => effect.latency_frames(),
             Self::Effect(effect) => effect.latency_frames(),
             Self::Hosted(host) => host.latency_frames(),
+        }
+    }
+
+    /// The latency without the time that plug-in workers add.
+    pub(crate) fn reported_latency(&self) -> usize {
+        match self {
+            Self::Hosted(host) => host.latency_frames() - host.pipeline_frames(),
+            _ => self.latency(),
         }
     }
 

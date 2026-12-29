@@ -597,6 +597,11 @@ impl Desktop {
             actions.push(Action::ControlAutomation(stamp, request));
         }
         self.dialog(ctx, actions);
+        if self.device_editor.take_find_effect() {
+            self.browser_visible = true;
+            self.browser.find_audio_effect();
+            ctx.request_repaint();
+        }
         if let Some(focus) = self.device_editor.take_hosted_focus()
             && let Some(workspace) = &mut self.workspace
             && workspace
@@ -1101,6 +1106,7 @@ impl Desktop {
             Shortcut::UngroupTracks,
         ]
         .map(|shortcut| self.settings.current.label(ctx, shortcut));
+        workspace.arrangement.players = self.remote.players();
         let mut modular_palette = None;
         let mut view_area = Rect::NOTHING;
         egui::CentralPanel::default()
@@ -1587,6 +1593,8 @@ impl Desktop {
         }));
         let stamp = workspace.session.stamp();
         let plugins = self.device_editor.browser_plugin_catalog(stamp.generation);
+        self.browser
+            .list_unreviewed(self.settings.unreviewed_plugins(ctx, &plugins));
         let side = self.settings.preview().dock_placement.browser;
         self.browser.side = side;
         let edge = dock::Edge::Browser(side);
@@ -1658,6 +1666,17 @@ impl Desktop {
             .inner;
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(stamp, commands));
+        }
+        if let Some(id) = self.browser.take_plugin_review()
+            && let Some(format) = id.binary_format()
+            && let Some(path) = self.settings.unreviewed_file(id)
+        {
+            self.device_editor.select_discovered_plugin(
+                &workspace.session,
+                format,
+                path.to_owned(),
+            );
+            self.settings.open_plugins();
         }
         if let Some(insert) = self.browser.modular.insert.take() {
             actions.push(Action::AddBrowserModulator(insert));
@@ -2053,6 +2072,7 @@ impl Desktop {
                         .then_some(&self.settings.current),
                 );
                 workspace.editor.show_time = self.settings.current.transport_show_time;
+                workspace.editor.playhead = self.playback.beat;
                 workspace.editor.set_pattern_playing(self.playback.playing);
                 workspace.editor.grid_settings = self.settings.current.clip_grid;
                 workspace
@@ -2453,6 +2473,7 @@ impl Desktop {
                         beat: self.playback.beat,
                         master: self.playback.mixer_master_controls(&workspace.session),
                         cue: self.playback.cue_monitor(&workspace.session),
+                        main: self.playback.main_output(),
                     }),
                     mixer::CueOutput::read(&self.playback),
                 );
@@ -2556,6 +2577,7 @@ impl Desktop {
                                 beat: self.playback.beat,
                                 master: self.playback.mixer_master_controls(&workspace.session),
                                 cue: self.playback.cue_monitor(&workspace.session),
+                                main: self.playback.main_output(),
                             }),
                             mixer::CueOutput::read(&self.playback),
                         ),
@@ -3863,7 +3885,11 @@ impl Desktop {
                         let cancel = project_focus(ui, cancel);
                         let discard = ui.add(quiet_button(tr("Discard changes")));
                         let discard = project_focus(ui, discard);
-                        let save = ui.add(primary_button(tr("Save as…")));
+                        let save = ui.add(primary_button(tr(if self.saves_in_place() {
+                            "Save"
+                        } else {
+                            "Save as…"
+                        })));
                         let save = project_focus(ui, save);
                         if cancel.clicked() {
                             Some(Decision::Cancel)
@@ -3879,12 +3905,61 @@ impl Desktop {
                 });
                 match result.inner {
                     Some(Decision::Save) => {
-                        self.save_as(ctx, false, Some(transition), None);
+                        self.save_project(ctx, Some(transition), None);
                     }
                     Some(Decision::Discard) => self.perform(transition, ctx),
                     Some(Decision::Cancel) => {}
                     None if result.should_close() => {}
                     None => self.modal = Some(Modal::Changes(transition)),
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Modal::ReplaceProject {
+                project,
+                version,
+                transition,
+                note,
+            } => {
+                let result = egui::Modal::new("replace-project".into()).show(ctx, |ui| {
+                    ui.set_width(415.0);
+                    ui.label(strong(tr("Replace this project?"), 21.0));
+                    ui.label(project.root().display().to_string());
+                    ui.label(secondary(tr("Another project is here. It will stay complete in a copy beside the new one.")));
+                    ui.add_space(9.0);
+                    ui.horizontal(|ui| {
+                        let cancel = ui.add(quiet_button(tr("Cancel")));
+                        if ui.memory(|memory| memory.top_modal_layer() != Some(ui.layer_id())) {
+                            cancel.request_focus();
+                        }
+                        let cancel = project_focus(ui, cancel);
+                        let replace = ui.add(primary_button(tr("Replace")));
+                        let replace = project_focus(ui, replace);
+                        if cancel.clicked() {
+                            Some(false)
+                        } else {
+                            replace.clicked().then_some(true)
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) => {
+                        let destination = crate::SaveDestination::Replace { project, version };
+                        self.begin_project_save(ctx, destination, transition, note);
+                    }
+                    None if !result.should_close() => {
+                        self.modal = Some(Modal::ReplaceProject {
+                            project,
+                            version,
+                            transition,
+                            note,
+                        });
+                    }
+                    _ => {
+                        if let Some(transition) = transition {
+                            self.finish_save_transition(transition, false, ctx);
+                        }
+                    }
                 }
             }
             Modal::Rename {
@@ -4507,6 +4582,25 @@ impl crate::McpSettings {
                     .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
                 if ui.add(quiet_button("Copy endpoint")).clicked() {
                     ui.ctx().copy_text(endpoint.clone());
+                }
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label(secondary("Port"));
+                ui.add(
+                    egui::DragValue::new(&mut self.port)
+                        .range(1..=u16::MAX)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label.id);
+                let moves = can_start && self.port != 0 && self.port != server.local_addr().port();
+                if ui
+                    .add_enabled(moves, quiet_button("Change port"))
+                    .on_hover_text(
+                        "Clients need the new address. Optional access is granted again.",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::StartMcp);
                 }
             });
             ui.add_space(8.0);
