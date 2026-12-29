@@ -246,6 +246,7 @@ impl Resolved<'_> {
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
         } else if mosaic::supports(self) {
+            identity["name"] = json!(mosaic::SLUG);
             identity["profile"] = json!(mosaic::SLUG);
             identity["profileVersion"] = json!(1);
         } else if let Some(profile) = midi::profile(self) {

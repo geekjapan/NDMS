@@ -183,6 +183,7 @@ fn mosaic_empty_program_and_zone_options() {
         };
         let full = read(json!({"includeZones":true}));
         let state = result(&full);
+        assert_eq!(state["identity"]["name"], "nota-mosaic");
         assert_eq!(state["identity"]["profile"], "nota-mosaic");
         let reading = &state["readouts"];
         assert_eq!(reading["groups"], json!([]));
