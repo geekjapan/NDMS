@@ -397,7 +397,7 @@ impl Panel<'_> {
                 envelope::show(
                     ui,
                     self.card,
-                    self.chain.session.stamp(),
+                    self.chain,
                     self.params,
                     self.commands,
                     live.scope,

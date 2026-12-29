@@ -482,6 +482,8 @@ pub(crate) struct Mosaic {
     held: Held<16>,
     last_pitch: Option<u8>,
     last_strike: Option<(u8, f32)>,
+    loudest: Option<usize>,
+    envelope_trace: [f32; 2],
     clock: u64,
     strikes: u64,
     serial: u64,
@@ -552,6 +554,8 @@ impl Mosaic {
             held: Held::default(),
             last_pitch: None,
             last_strike: None,
+            loudest: None,
+            envelope_trace: [4., 0.],
             clock: 0,
             strikes: 0,
             serial: 0,
@@ -915,6 +919,8 @@ impl Mosaic {
     }
 
     fn all_notes_off(&mut self) {
+        self.loudest = None;
+        self.envelope_trace = [4., 0.];
         self.voices.fill(Voice::default());
         self.held = Held::default();
         self.cc64 = false;
@@ -1016,7 +1022,6 @@ impl VoiceEngine for Mosaic {
     }
 
     fn mosaic_scope(&self, out: &mut [f32; MOSAIC_SCOPE_VALUES]) {
-        let mut best: Option<&Voice> = None;
         let mut count = 0;
         let mut keys = [0_u16; 8];
         out[1] = self.settings.polyphony as f32;
@@ -1034,9 +1039,6 @@ impl VoiceEngine for Mosaic {
                 let pitch = usize::from(voice.pitch);
                 keys[pitch / 16] |= 1 << (pitch % 16);
             }
-            if best.is_none_or(|v| voice.peak * voice.env.level > v.peak * v.env.level) {
-                best = Some(voice);
-            }
             let state = if voice.release_zone || voice.kill > 0 || !(voice.held || voice.sustained)
             {
                 2
@@ -1053,8 +1055,9 @@ impl VoiceEngine for Mosaic {
         }
         out[7] = -1.0;
         out[9..14].fill(-1.0);
-        out[SCOPE_ENV] = Stage::Off as u8 as f32;
-        if let Some(voice) = best {
+        out[SCOPE_ENV..SCOPE_ENV + 2].copy_from_slice(&self.envelope_trace);
+        if let Some(index) = self.loudest {
+            let voice = &self.voices[index];
             let audio = self
                 .program
                 .readback
@@ -1072,10 +1075,6 @@ impl VoiceEngine for Mosaic {
                 out[11] = voice.cutoff as f32;
             }
             out[12] = voice.zone as f32;
-            if !voice.release_zone {
-                out[SCOPE_ENV] = voice.env.stage as u8 as f32;
-                out[SCOPE_ENV + 1] = voice.env.stage_progress(self.settings.envelope.sustain);
-            }
         }
         if let Some((pitch, velocity)) = self.last_strike {
             out[13] = pitch as f32;
@@ -1139,7 +1138,8 @@ impl VoiceEngine for Mosaic {
         let config = &self.settings;
         let sr = config.sample_rate;
         let expression_coefficient = expression_coeff(sr);
-        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+        let mut loudest: Option<(usize, f32)> = None;
+        for (slot, voice) in self.voices.iter_mut().enumerate().filter(|(_, v)| v.active) {
             let audio = self
                 .program
                 .readback
@@ -1252,7 +1252,18 @@ impl VoiceEngine for Mosaic {
                     }
                 }
             }
+            let level = voice.peak * voice.env.level;
+            if voice.active && loudest.is_none_or(|(_, best)| level > best) {
+                loudest = Some((slot, level));
+            }
         }
+        self.loudest = loudest.map(|(index, _)| index);
+        self.envelope_trace = self
+            .loudest
+            .filter(|&i| !self.voices[i].release_zone)
+            .map_or([4., 0.], |i| {
+                self.voices[i].env.trace(config.envelope.sustain)
+            });
         self.clock = self.clock.saturating_add(output.len() as u64);
     }
 

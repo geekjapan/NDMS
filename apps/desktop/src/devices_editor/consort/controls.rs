@@ -271,7 +271,7 @@ impl Controls<'_, '_> {
         crate::devices_editor::envelope::show(
             ui,
             self.card,
-            self.chain.session.stamp(),
+            self.chain,
             params,
             self.commands,
             scope,

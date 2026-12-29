@@ -24,6 +24,7 @@ const MOSAIC_PEAK: usize = 6;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
+    Physical([f32; 22]),
     Mosaic,
     Pendulum,
     Sampler([f32; 10]),
@@ -31,16 +32,8 @@ pub(crate) enum SynthScope {
     Bass([f32; 6]),
     Operator(f64),
     Twin([f32; TWIN_SCOPE_VALUES]),
-    Consort {
-        values: [f32; 29],
-        rate: f64,
-    },
-    Pentad {
-        polyphony: usize,
-        mix_peak: f32,
-        oversampling: usize,
-        rate: f64,
-    },
+    Consort { values: [f32; 29], rate: f64 },
+    Pentad { values: [f32; 28], rate: f64 },
     Rhythm([f32; RHYTHM_SCOPE_VALUES]),
     Aurora([f32; AURORA_SCOPE_VALUES]),
     Keys([f32; SCALAR_SCOPE_VALUES]),
@@ -56,7 +49,7 @@ impl SynthScope {
         [left, right]: Frame,
     ) {
         let mut consort;
-        let synth;
+        let mut pentad;
         let samples: &[f32] = match self {
             Self::Operator(_) => {
                 if let Some(readback) = &state.operator {
@@ -80,6 +73,7 @@ impl SynthScope {
                 }
                 return;
             }
+            Self::Physical(values) => values,
             Self::Mosaic => {
                 if let Some(snapshot) = &state.snapshot {
                     let mut values = [0.0; MOSAIC_SCOPE_VALUES];
@@ -99,23 +93,10 @@ impl SynthScope {
                 consort[1..4].copy_from_slice(&[active, left, right]);
                 &consort
             }
-            Self::Pentad {
-                polyphony,
-                mix_peak,
-                oversampling,
-                rate,
-            } => {
-                synth = [
-                    *polyphony as f32,
-                    active,
-                    left,
-                    right,
-                    *mix_peak,
-                    0.0,
-                    *oversampling as f32,
-                    *rate as f32,
-                ];
-                &synth
+            Self::Pentad { values, .. } => {
+                pentad = *values;
+                pentad[1] = active;
+                &pentad
             }
             Self::Sampler(values) => {
                 if let Some(lfo) = &state.sampler_lfo {
@@ -137,13 +118,23 @@ impl SynthScope {
             Self::EnvelopePair(values) => values,
             Self::Bass(values) => values,
         };
+        if let Some(snapshot) = &state.snapshot {
+            snapshot.publish(samples, 0.);
+            return;
+        }
         for (slot, value) in state.values.iter().zip(samples) {
             slot.store(value.to_bits(), Relaxed);
         }
     }
 }
 
+enum SnapshotFormat {
+    Direct,
+    Physical,
+}
+
 struct SnapshotScope {
+    format: SnapshotFormat,
     revision: AtomicU32,
     peak: AtomicU32,
     values: Box<[AtomicU32]>,
@@ -153,6 +144,7 @@ struct SnapshotScope {
 impl SnapshotScope {
     fn new(length: usize, peak_index: Option<usize>) -> Self {
         Self {
+            format: SnapshotFormat::Direct,
             revision: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             values: (0..length).map(|_| AtomicU32::new(0)).collect(),
@@ -172,6 +164,19 @@ impl SnapshotScope {
     }
 
     fn read(&self, output: &mut [f32]) -> usize {
+        match self.format {
+            SnapshotFormat::Direct => self.read_values(output),
+            SnapshotFormat::Physical => {
+                let mut values = [0.; 22];
+                if self.read_values(&mut values) != values.len() {
+                    return 0;
+                }
+                crate::physical::read_scope(values, output)
+            }
+        }
+    }
+
+    fn read_values(&self, output: &mut [f32]) -> usize {
         let count = output.len().min(self.values.len());
         for _ in 0..3 {
             let before = self.revision.load(SeqCst);
@@ -260,7 +265,8 @@ impl ScopeTiming {
     pub(crate) fn new(scope: SynthScope, device: &dyn VoiceEngine) -> Self {
         let (length, cpu) = match scope {
             SynthScope::Consort { rate, values } => (values.len(), Some((4, rate))),
-            SynthScope::Pentad { rate, .. } => (8, Some((5, rate))),
+            SynthScope::Physical(values) => (values.len(), None),
+            SynthScope::Pentad { rate, values } => (values.len(), Some((5, rate))),
             SynthScope::Keys(_) | SynthScope::Flux(_) => (SCALAR_SCOPE_VALUES, None),
             SynthScope::Rhythm(_) => (RHYTHM_SCOPE_VALUES, None),
             SynthScope::Aurora(_) => (AURORA_SCOPE_VALUES, None),
@@ -281,6 +287,10 @@ impl ScopeTiming {
             length,
             values: std::array::from_fn(|_| AtomicU32::new(0)),
             snapshot: match scope {
+                SynthScope::Physical(_) => Some(SnapshotScope {
+                    format: SnapshotFormat::Physical,
+                    ..SnapshotScope::new(length, None)
+                }),
                 SynthScope::Mosaic => Some(SnapshotScope::new(length, Some(MOSAIC_PEAK))),
                 SynthScope::Pendulum => Some(SnapshotScope::new(length, None)),
                 _ => None,
@@ -315,11 +325,13 @@ impl ScopeTiming {
             } else {
                 0.0
             };
-            let peaks = if self.timer.is_some()
-                || matches!(
-                    scope,
-                    SynthScope::Mosaic | SynthScope::Twin(_) | SynthScope::Sampler(_)
-                ) {
+            let peaks = if matches!(
+                scope,
+                SynthScope::Consort { .. }
+                    | SynthScope::Mosaic
+                    | SynthScope::Twin(_)
+                    | SynthScope::Sampler(_)
+            ) {
                 output.iter().fold([0.0_f32; 2], |[left, right], frame| {
                     [left.max(frame[0].abs()), right.max(frame[1].abs())]
                 })
@@ -370,7 +382,7 @@ mod tests {
             let mut scope = [f32::NAN; 20];
 
             synth.process(black_box(&mut audio), &[]);
-            assert_eq!(readback.read(&mut scope), if kind == 15 { 20 } else { 8 });
+            assert_eq!(readback.read(&mut scope), scope.len());
             assert_eq!(scope[cpu_slot], 0.0);
             assert_eq!(scope[cpu_slot + 2], 48_000.0);
             synth.process(black_box(&mut audio), &[]);

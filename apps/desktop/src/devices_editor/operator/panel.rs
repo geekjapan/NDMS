@@ -23,9 +23,20 @@ enum Tab {
     Filter,
 }
 
-pub(in crate::devices_editor) fn envelope_target(ui: &Ui) -> usize {
+fn selected_operator(ui: &Ui) -> usize {
     ui.data(|data| data.get_temp(ui.id().with("env-op")))
         .unwrap_or(3)
+}
+
+pub(in crate::devices_editor) fn envelope_target(ui: &mut Ui) -> usize {
+    let mut op = selected_operator(ui);
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in NAMES.iter().enumerate() {
+            ui.selectable_value(&mut op, i, *name);
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(ui.id().with("env-op"), op));
+    op
 }
 
 pub(in crate::devices_editor) struct Live<'a> {
@@ -461,28 +472,21 @@ impl Panel<'_> {
     }
 
     fn envelopes(&mut self, ui: &mut Ui) {
-        let mut op = envelope_target(ui);
-        ui.horizontal_wrapped(|ui| {
-            for (i, name) in NAMES.iter().enumerate() {
-                ui.selectable_value(&mut op, i, *name);
-            }
-            self.chips(ui, 50 + 3 * op, units::SHAPES);
-        });
-        ui.data_mut(|data| data.insert_temp(ui.id().with("env-op"), op));
+        envelope::show(
+            ui,
+            self.card,
+            self.chain,
+            self.params,
+            self.commands,
+            self.scope,
+        );
+        let op = selected_operator(ui);
         let target = ALGORITHMS[self.algorithm].0[op];
         ui.label(if target == OUT {
             "carrier → out".into()
         } else {
             format!("mod → {}", NAMES[target])
         });
-        envelope::show(
-            ui,
-            self.card,
-            self.chain.session.stamp(),
-            self.params,
-            self.commands,
-            self.scope,
-        );
         let base = 6 + op * 8;
         self.fields(
             ui,

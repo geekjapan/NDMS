@@ -749,9 +749,13 @@ impl Instrument {
             actions.drain(|action| old.apply_action(action));
         }
         old.set_live_parameter(index, value);
+        self.swap_voices(previous);
+        true
+    }
+
+    fn swap_voices(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
-        true
     }
 
     /// Whether the device has no observer writers that would follow its voice state.
@@ -789,8 +793,7 @@ impl Instrument {
                 }
             }
         }
-        std::mem::swap(&mut self.device, &mut previous.device);
-        std::mem::swap(&mut self.pedals, &mut previous.pedals);
+        self.swap_voices(previous);
     }
 
     /// Fill the next Aurora block with normalized bend values, one per frame.
@@ -909,6 +912,9 @@ impl Instrument {
         self.clear_seek_actions();
         if let Some(device) = &mut self.device {
             device.release_for_playback_seek();
+            if let Some(scope) = &mut self.scope {
+                scope.reset(device.as_ref());
+            }
         }
     }
 
