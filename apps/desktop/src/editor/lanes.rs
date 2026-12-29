@@ -64,6 +64,7 @@ struct Point {
     curve: f64,
 }
 
+#[derive(Clone)]
 pub(super) struct ExpressionPreview {
     pub(super) note: NoteId,
     field: &'static str,

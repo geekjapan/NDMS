@@ -9,11 +9,14 @@ use controller::gesture::Controls;
 use eframe::egui::{Event, Key, PointerButton, Response, Shape};
 use std::collections::BTreeSet;
 
+mod points;
 mod shapes;
 
 #[derive(Default)]
 pub(super) struct State {
     drag: Option<Drag>,
+    picked: points::Picks,
+    menu: Option<Stamp>,
 }
 
 struct Drag {
@@ -24,10 +27,12 @@ struct Drag {
 
 enum Mode {
     Move {
-        note: NoteId,
-        index: usize,
         start: Point,
     },
+    Box {
+        from: Pos2,
+    },
+    Erase(ExpressionPreviews),
     Draw {
         targets: Vec<(NoteId, f64)>,
         path: shapes::Path,
@@ -42,6 +47,12 @@ struct Span<'a> {
     onset: f64,
     first: f64,
     last: f64,
+}
+
+impl Span<'_> {
+    fn contains(self, beat: f64) -> bool {
+        self.first - 1e-9 <= beat && beat <= self.last + 1e-9
+    }
 }
 
 struct Lane<'a> {
@@ -101,10 +112,7 @@ impl<'a> Lane<'a> {
     }
 
     fn at(&self, beat: f64) -> impl Iterator<Item = Span<'a>> + '_ {
-        self.spans
-            .iter()
-            .copied()
-            .filter(move |s| s.first - 1e-9 <= beat && beat <= s.last + 1e-9)
+        self.spans.iter().copied().filter(move |s| s.contains(beat))
     }
 
     fn hit(&self, selected: &BTreeSet<NoteId>, pos: Pos2) -> Option<(Span<'a>, usize)> {
@@ -121,7 +129,7 @@ impl<'a> Lane<'a> {
                 .into_iter()
                 .enumerate()
             {
-                if !(span.first..=span.last).contains(&(span.onset + point.time)) {
+                if !span.contains(span.onset + point.time) {
                     continue;
                 }
                 let delta = self.screen(span, point) - pos;
@@ -208,13 +216,14 @@ impl<'a> Lane<'a> {
                 ));
                 for (index, &point) in points.iter().enumerate() {
                     let beat = span.onset + point.time;
-                    if !(span.first..=span.last).contains(&beat) {
+                    if !span.contains(beat) {
                         continue;
                     }
                     let p = self.screen(span, point);
                     line.push(p);
                     if selected {
-                        let hot = hover == Some((span.source, index));
+                        let hot = hover == Some((span.source, index))
+                            || editor.lanes.mpe.picked.contains(span.source, index);
                         let side = if hot { 7. } else { 5. };
                         painter.rect_filled(
                             Rect::from_center_size(p, vec2(side, side)),
@@ -237,6 +246,21 @@ impl<'a> Lane<'a> {
                 };
                 painter.add(Shape::line(line, stroke));
             }
+        }
+        if let Some(Drag {
+            mode: Mode::Box { from },
+            last,
+            ..
+        }) = &editor.lanes.mpe.drag
+        {
+            let rect = Rect::from_two_pos(*from, *last);
+            painter.rect_filled(rect, 0., AMBER.gamma_multiply(0.14));
+            painter.rect_stroke(
+                rect,
+                0.,
+                Stroke::new(1., AMBER),
+                eframe::egui::StrokeKind::Inside,
+            );
         }
         clips.paint_gaps(&painter, grid, self.area);
     }
@@ -271,25 +295,39 @@ impl<'a> Lane<'a> {
         controls: Controls<'_>,
     ) -> Option<Mode> {
         let start = self.point(pos);
-        if controls.tool == Tool::Select
-            && let Some((span, index)) = self.hit(&editor.selected_notes, pos)
-        {
-            return Some(Mode::Move {
-                note: span.note.id,
-                index,
-                start,
-            });
-        }
-        if !matches!(
-            controls.tool,
-            Tool::Draw | Tool::Paint | Tool::Line | Tool::Select
-        ) {
-            return None;
+        let picked = &mut editor.lanes.mpe.picked;
+        match controls.tool {
+            Tool::Split | Tool::Mute => return None,
+            Tool::Erase => {
+                picked.clear();
+                let mut erased = ExpressionPreviews::new();
+                self.erase(&mut erased, pos, pos);
+                return Some(Mode::Erase(erased));
+            }
+            Tool::Select => {
+                if let Some((span, index)) = self.hit(&editor.selected_notes, pos) {
+                    if !picked.contains(span.source, index) {
+                        if !modifiers.shift {
+                            picked.clear();
+                        }
+                        picked.pick(span, index, self.field);
+                    }
+                    return Some(Mode::Move { start });
+                }
+            }
+            _ => {}
         }
         let targets = self.targets(editor, clips, start.time, modifiers.shift);
-        if targets.is_empty() || controls.tool == Tool::Select && !modifiers.alt {
+        if targets.is_empty() {
             return None;
         }
+        if controls.tool == Tool::Select && !modifiers.alt {
+            if !modifiers.shift {
+                editor.lanes.mpe.picked.clear();
+            }
+            return Some(Mode::Box { from: pos });
+        }
+        editor.lanes.mpe.picked.clear();
         Some(Mode::Draw {
             targets: targets.into_iter().map(|s| (s.note.id, s.onset)).collect(),
             path: shapes::Path::begin(controls, start, modifiers.alt),
@@ -300,6 +338,7 @@ impl<'a> Lane<'a> {
     fn preview(
         &self,
         drag: &Drag,
+        editor: &mut Editor,
         clips: &ClipSet<'a>,
         released: bool,
     ) -> Option<ExpressionPreviews> {
@@ -317,23 +356,24 @@ impl<'a> Lane<'a> {
             );
         };
         match &drag.mode {
-            Mode::Move { note, index, start } => {
-                let note = clips.note(*note)?;
-                let mut points = expression_points(note.data(), self.field);
-                let old = *points.get(*index)?;
-                let new = Point {
-                    time: (old.time + (point.time - start.time))
-                        .clamp(0., note.data()["length"].as_f64()?.max(0.)),
-                    value: (old.value + (point.value - start.value))
-                        .clamp(self.range[0], self.range[1]),
+            Mode::Move { start } => {
+                let delta = Point {
+                    time: point.time - start.time,
+                    value: point.value - start.value,
                     curve: 0.,
                 };
-                if old != new {
-                    points[*index] = new;
-                    points.sort_by(|a, b| a.time.total_cmp(&b.time));
-                    update(note, points);
+                return editor
+                    .lanes
+                    .mpe
+                    .picked
+                    .move_points(clips, self, delta, released);
+            }
+            Mode::Box { from } => {
+                if released {
+                    self.pick_box(editor, Rect::from_two_pos(*from, drag.last));
                 }
             }
+            Mode::Erase(erased) => return Some(erased.clone()),
             Mode::Draw {
                 targets,
                 path,
@@ -377,12 +417,28 @@ impl<'a> Lane<'a> {
         let mut drag = editor.lanes.mpe.drag.take();
         let ctx = &response.ctx;
         if !response.enabled()
-            || response.lost_focus()
             || editor.tools.generate.active()
             || !ctx.memory(|m| m.is_above_modal_layer(response.layer_id))
             || ctx.input(|i| !i.focused || i.key_pressed(Key::Escape))
             || drag.as_ref().is_some_and(|d| d.stamp != stamp)
         {
+            return previews;
+        }
+        if drag.is_none() {
+            editor
+                .lanes
+                .mpe
+                .picked
+                .retain(clips, &editor.selected_notes, self.field);
+        }
+        if self.menu(editor, clips, response, out) || response.lost_focus() {
+            return previews;
+        }
+        if controls.tool != Tool::Erase
+            && crate::workspace_ui::pointer_double_click(response)
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            self.double_click(editor, clips, pos, out);
             return previews;
         }
         let primary = PointerButton::Primary;
@@ -428,8 +484,10 @@ impl<'a> Lane<'a> {
                     _ => continue,
                 };
                 if pos != drag.last {
-                    if let Mode::Draw { path, .. } = &mut drag.mode {
-                        path.sample(self.point(pos));
+                    match &mut drag.mode {
+                        Mode::Draw { path, .. } => path.sample(self.point(pos)),
+                        Mode::Erase(erased) => self.erase(erased, drag.last, pos),
+                        _ => {}
                     }
                     drag.last = pos;
                 }
@@ -442,7 +500,7 @@ impl<'a> Lane<'a> {
         if !released && !ctx.input(|i| i.pointer.primary_down() && i.pointer.has_pointer()) {
             return previews;
         }
-        let Some(previews) = self.preview(&drag, clips, released) else {
+        let Some(previews) = self.preview(&drag, editor, clips, released) else {
             return previews;
         };
         if released {
