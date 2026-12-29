@@ -394,6 +394,7 @@ impl Desktop {
                     self.workspace.is_some() && !self.show_welcome,
                     egui::Checkbox::new(&mut scripts, tr("Scripts")),
                 )
+                .on_hover_text(self.settings.current.label(ctx, Shortcut::ShowScripts))
                 .changed()
             {
                 self.toggle_scripts_dock(ctx);
@@ -595,15 +596,11 @@ impl Desktop {
                 ui.separator();
                 if let Some((target, grid)) = &mut grid {
                     ui.menu_button(tr("Grid"), |ui| {
-                        for id in [
-                            Shortcut::GridNarrower,
-                            Shortcut::GridWider,
-                            Shortcut::GridAdaptive,
-                        ] {
-                            self.command_menu(ui, id, None, actions);
+                        for id in crate::edit_grid::GRID_KEYS {
+                            self.command_menu(ui, id, grid.checked(id), actions);
                         }
                         ui.separator();
-                        grid.menu(ui, *target == GridTarget::Clip);
+                        grid.menu_steps(ui, *target == GridTarget::Clip);
                     });
                 }
                 menu(

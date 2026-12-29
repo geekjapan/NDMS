@@ -56,6 +56,7 @@ impl Harness {
                     Action::ToggleFullscreen
                         | Action::WindowCommand(_)
                         | Action::ToggleMetronome
+                        | Action::Grid(..)
                         | Action::ClipEdit(..)
                 ));
                 self.app.dispatch(action, ctx);
@@ -447,4 +448,35 @@ fn f1946_both_edit_menus_show_the_changed_key_and_duplicate_the_selected_clip() 
             2
         );
     }
+}
+
+#[test]
+fn f1946_grid_menu_shows_the_saved_binding_and_checks_the_actual_setting() {
+    let mut ui = Harness::new();
+    let key = egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::K);
+    ui.app.settings.current =
+        serde_json::from_value(serde_json::json!({"shortcuts":{"grid.snap":key}})).unwrap();
+    ui.app.settings.current.language = Language::English;
+    ui.app.settings.current.show_menu_bar = true;
+    ui.app.show_welcome = false;
+    let grid_menu = |ui: &mut Harness| {
+        let bar = ui.idle();
+        ui.click(&bar, "Edit");
+        let edit = ui.idle();
+        ui.click(&edit, "Grid");
+        ui.idle()
+    };
+    let grid = grid_menu(&mut ui);
+    let snap = format!("Snap to grid  {}", ui.ctx.format_shortcut(&key));
+    assert_eq!(
+        labeled(&grid, &snap).unwrap().1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    ui.click(&grid, &snap);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    let grid = grid_menu(&mut ui);
+    assert_eq!(
+        labeled(&grid, &snap).unwrap().1.toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
 }
