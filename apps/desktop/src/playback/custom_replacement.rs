@@ -306,3 +306,6 @@ fn replacement_playback_document(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod automation_tests;
