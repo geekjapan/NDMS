@@ -28,7 +28,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         8 => vintage::small,
         9 => orbit::small,
         11 => beat_repeat::small,
-        23 | 24 => modulation::small,
+        23..=25 => modulation::small,
         _ => return None,
     })
 }

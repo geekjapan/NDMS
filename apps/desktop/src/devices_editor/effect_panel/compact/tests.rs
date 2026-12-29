@@ -46,6 +46,7 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (11, 20, "Gate /16", 5, 7.0, 0.4375),
         (23, 9, "Delay ms", 1, 4.0, 40f64.log(80.)),
         (24, 10, "Center Hz", 1, 500.0, 0.5),
+        (25, 11, "Width %", 8, 163.0, 0.815),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();

@@ -6,7 +6,7 @@ use ndms_session::{Command, ProjectSession};
 
 use crate::devices_editor::{
     effect_panel::tests::{click, frame_in_viewport, key, reopen, session},
-    tests::{find_text_position, test_context, text_position},
+    tests::{find_text_position, test_context},
 };
 
 struct Editor {
@@ -29,7 +29,17 @@ impl Editor {
     }
 
     fn at(&self, label: &str) -> egui::Pos2 {
-        text_position(&self.draw(vec![]).0.shapes, label)
+        self.draw(vec![])
+            .0
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label:?}"))
     }
 
     fn absent(&self, label: &str) {
@@ -161,4 +171,37 @@ fn phaser_selects_each_stage_count_and_displays_the_octave_sweep() {
     editor.at("±1.5 oct");
     editor.press("Hz", 6, 0.);
     editor.at("2 Hz");
+}
+
+#[test]
+fn chorus_modes_lock_only_the_ignored_control_and_keep_its_setting() {
+    let mut editor = Editor::new(25);
+    editor.type_value("Offset", "45°", 4, 0.25);
+    editor.type_value("Width", "165%", 8, 0.825);
+    editor.type_value("Dry/wet", "39%", 10, 0.39);
+    editor.type_value("HPF", "200 Hz", 5, 0.5);
+    editor.type_value("Warmth", "73%", 9, 0.73);
+    editor.type_value("Feedback", "−45%", 7, 0.25);
+    editor.press("Sync", 2, 1.);
+    editor.press("1/8T", 3, 0.875);
+    let scope = editor.verify_sound_and_history(|ui| ui.press("Ensemble", 1, 0.5));
+    assert_eq!(
+        [scope[10], scope[19], scope[21], scope[22]],
+        [6., 3., 200., 165.]
+    );
+    editor.at("Offset · 3 × 120°");
+    editor.absent("45°");
+    editor.at("39%");
+    let scope = editor.verify_sound_and_history(|ui| ui.press("Vibrato", 1, 1.));
+    assert_eq!([scope[14], scope[19], scope[20]], [48000., 2., 2.]);
+    editor.at("Dry/wet · wet only");
+    editor.at("45°");
+    editor.absent("39%");
+    editor.verify_sound_and_history(|ui| ui.press("Classic", 1, 0.));
+    editor.at("39%");
+    editor.at("45°");
+    editor.at("73%");
+    let scope = editor.verify_sound_and_history(|ui| ui.type_value("HPF", "off", 5, 0.));
+    assert_eq!(scope[21], 0.);
+    editor.at("Off");
 }

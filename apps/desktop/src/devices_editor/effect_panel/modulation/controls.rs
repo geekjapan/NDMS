@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Adapted from Nota's FlangerDeviceBody and PhaserDeviceBody at ea4778c2.
+// Adapted from Nota's Flanger, Phaser and Chorus cards at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::super::{
@@ -217,6 +217,72 @@ pub(super) fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, compact: O
                 &controls,
                 vec![Dial::new(8, "Stereo"), Dial::new(4, "Dry/wet")],
             );
+        },
+    );
+}
+
+pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Controls>) {
+    let on = panel.card.value["bypassed"] != true;
+    let mode = selector(panel.value(1), 2);
+    let graph = |ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls| {
+        super::chorus(ui, panel, on);
+        controls.segments(ui, panel, 1, "Mode", &["Classic", "Ensemble", "Vibrato"]);
+    };
+    if let Some(controls) = compact {
+        graph(ui, panel, controls);
+        ui.horizontal_wrapped(|ui| {
+            CHORUS.small(ui, panel, controls);
+            controls.number(ui, panel, 6, ("Amount %", "%"), PERCENT, 0);
+            controls.number(ui, panel, 8, ("Width %", "%"), Scale::Linear(200., 0.), 0);
+            if mode == 2 {
+                ui.label("Dry/wet · wet only");
+            } else {
+                controls.number(ui, panel, 10, ("Dry/wet %", "%"), PERCENT, 0);
+            }
+        });
+        return;
+    }
+    let controls = Controls::new(panel);
+    sections(
+        ui,
+        panel,
+        |ui, panel| {
+            graph(ui, panel, &controls);
+            let mut dials = vec![Dial::new(6, "Amount")];
+            if mode != 1 {
+                dials.push(Dial::new(4, "Offset"));
+            }
+            CHORUS.large(ui, panel, &controls, dials);
+            if mode == 1 {
+                ui.label("Offset · 3 × 120°");
+            }
+        },
+        |ui, panel| {
+            let state = if !on {
+                "bypass"
+            } else if mode == 2 {
+                "wet only"
+            } else if ((panel.value(7) - 0.5) * 1.8).abs() >= 0.6 {
+                "resonant"
+            } else if mode == 1 {
+                "3 voices"
+            } else {
+                "2 voices"
+            };
+            ui.strong(format!("Voice · {state}"));
+            let mut dials = vec![
+                Dial::new(7, "Feedback"),
+                Dial::new(8, "Width"),
+                Dial::new(9, "Warmth"),
+                Dial::new(5, "HPF"),
+            ];
+            if mode != 2 {
+                dials.push(Dial::new(10, "Dry/wet"));
+            }
+            panel.dials(ui, &dials);
+            if mode == 2 {
+                ui.label("Dry/wet · wet only");
+            }
         },
     );
 }

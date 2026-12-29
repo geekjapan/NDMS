@@ -14,13 +14,17 @@ mod controls;
 const VOICE_INK: [Color32; 3] = [SOLO, AMBER, MUTED];
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    controls::sweep(ui, panel, kind(panel.card) == Some(24), Some(controls));
+    card(ui, panel, Some(controls));
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    card(ui, panel, None);
+}
+
+fn card(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Controls>) {
     match kind(panel.card) {
-        Some(kind @ (23 | 24)) => controls::sweep(ui, panel, kind == 24, None),
-        Some(25) => chorus(ui, panel, panel.card.value["bypassed"] != true),
+        Some(kind @ (23 | 24)) => controls::sweep(ui, panel, kind == 24, compact),
+        Some(25) => controls::chorus(ui, panel, compact),
         _ => (),
     }
 }
