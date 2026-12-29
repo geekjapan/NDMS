@@ -5,6 +5,8 @@ use crate::studio::StudioPlayback::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
+    /// This window or a paired remote, which may start playback themselves.
+    Screen,
     Midi,
     Gamepad(ndms_io::gamepad::PadId),
 }
@@ -71,7 +73,131 @@ pub(super) struct Pending {
     requests: Vec<(Source, StudioPlayback)>,
 }
 
+impl Pending {
+    fn push(&mut self, source: Source, action: StudioPlayback) -> Result<(), String> {
+        if self.requests.len() >= 128 {
+            return Err("Too many mapped launches while the audio graph is loading.".into());
+        }
+        self.requests.push((source, action));
+        Ok(())
+    }
+}
+
+fn launches(action: StudioPlayback) -> bool {
+    matches!(
+        action,
+        LaunchScene(_) | LaunchSlot { .. } | LaunchSlotWithVelocity { .. } | ToggleSlot { .. }
+    )
+}
+
+fn launched_slot(action: StudioPlayback) -> Option<(ndms_session::TrackId, usize)> {
+    match action {
+        LaunchSlot { track, scene }
+        | LaunchSlotWithVelocity { track, scene, .. }
+        | ToggleSlot { track, scene } => Some((track, scene)),
+        _ => None,
+    }
+}
+
 impl Playback {
+    /// Launch a Session clip, opening the audio output first when it is not running. The
+    /// original starts the Session clock from the launch alone (EngineSession.cpp:191-201).
+    pub(crate) fn launch_session(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        action: StudioPlayback,
+        ready: bool,
+    ) -> Result<(), String> {
+        let graph = stamp(session);
+        if self
+            .mapped_session
+            .as_ref()
+            .is_some_and(|pending| pending.graph != graph)
+        {
+            self.cancel_mapped_session();
+        }
+        if let ReleaseSlot { track, scene } = action
+            && self.withdraw_mapped_slot(Source::Screen, track, scene)
+        {
+            return Ok(());
+        }
+        let connected = self
+            .output
+            .as_ref()
+            .is_some_and(|output| !output.status().needs_reconnect);
+        if !launches(action) || connected && self.mapped_session.is_none() {
+            return self.studio_action(session, action);
+        }
+        if let Some(pending) = &mut self.mapped_session {
+            return pending.push(Source::Screen, action).map(|()| {
+                self.transport_changed();
+            });
+        }
+        if !ready {
+            return Err("The project is not ready to play.".into());
+        }
+        if !self.connecting_output() {
+            if self.route.mode.is_exclusive() {
+                return Err("Reconnect WASAPI exclusive output in Audio and MIDI devices.".into());
+            }
+            self.connect_at(
+                ctx,
+                session,
+                self.route.clone(),
+                None,
+                NativeConnection::Resume,
+            )?;
+        }
+        self.mapped_session = Some(Pending {
+            graph,
+            requests: vec![(Source::Screen, action)],
+        });
+        Ok(())
+    }
+
+    /// The launches waiting for the audio output, which the Session grid shows as queued.
+    pub(super) fn opening_session(&self, session: &ProjectSession) -> Option<StudioLaunch> {
+        let pending = self
+            .mapped_session
+            .as_ref()
+            .filter(|pending| pending.graph == stamp(session))?;
+        let mut slots = StudioSlots::default();
+        let mut pending_scene = None;
+        for &(_, request) in &pending.requests {
+            match request {
+                LaunchScene(scene) => pending_scene = Some(scene),
+                LaunchSlot { track, scene }
+                | LaunchSlotWithVelocity { track, scene, .. }
+                | ToggleSlot { track, scene } => {
+                    slots.pending.retain(|&(id, _)| id != track);
+                    slots.pending.push((track, scene));
+                }
+                _ => {}
+            }
+        }
+        let transport = &session.document().manifest()["transport"];
+        Some(StudioLaunch {
+            pending_scene,
+            slots: Some(slots),
+            audio_slots: true,
+            bpm: transport["bpm"].as_f64().unwrap_or(120.),
+            ..Default::default()
+        })
+    }
+
+    /// Only a person at this window may start playback that also plays external MIDI outputs.
+    pub(super) fn keep_screen_session_launches(&mut self) {
+        if let Some(pending) = &mut self.mapped_session {
+            pending
+                .requests
+                .retain(|(source, _)| *source == Source::Screen);
+            if pending.requests.is_empty() {
+                self.cancel_mapped_session();
+            }
+        }
+    }
+
     pub(crate) fn mapped_session_action(
         &mut self,
         ctx: &Context,
@@ -101,12 +227,9 @@ impl Playback {
             return self.studio_action(session, action);
         }
         if let Some(pending) = &mut self.mapped_session {
-            if pending.requests.len() >= 128 {
-                return Err("Too many mapped launches while the audio graph is loading.".into());
-            }
-            pending.requests.push((source, action));
-            self.transport_changed();
-            return Ok(());
+            return pending.push(source, action).map(|()| {
+                self.transport_changed();
+            });
         }
         if self.output.is_some() {
             return self.studio_action(session, action);
@@ -138,7 +261,15 @@ impl Playback {
         if self.mapped_session.take().is_none() {
             return false;
         }
-        if self.output.is_none() && self.connecting_output() {
+        // Opening the output for the Play button outlives the launches queued behind it.
+        if self.output.is_none()
+            && self.pending.as_ref().is_some_and(|job| {
+                matches!(
+                    job.destination,
+                    GraphDestination::Open { start_at: None, .. }
+                )
+            })
+        {
             self.pending = None;
             self.preparing = false;
             self.graph_target = None;
@@ -156,9 +287,10 @@ impl Playback {
             return false;
         };
         let before = pending.requests.len();
-        pending.requests.retain(|(owner, request)| {
-            *owner != source
-                || !matches!(*request, LaunchSlotWithVelocity { track: t, scene: s, .. } if t == track && s == scene)
+        pending.requests.retain(|&(owner, request)| {
+            owner != source
+                || matches!(request, ToggleSlot { .. })
+                || launched_slot(request) != Some((track, scene))
         });
         let removed = pending.requests.len() != before;
         if pending.requests.is_empty() {
@@ -169,9 +301,13 @@ impl Playback {
 
     pub(crate) fn retain_mapped_session_sources(&mut self, mut active: impl FnMut(Source) -> bool) {
         if let Some(pending) = &mut self.mapped_session {
-            pending.requests.retain(|(source, _)| active(*source));
-            if pending.requests.is_empty() || self.external_midi.enabled() {
+            pending
+                .requests
+                .retain(|(source, _)| *source == Source::Screen || active(*source));
+            if pending.requests.is_empty() {
                 self.cancel_mapped_session();
+            } else if self.external_midi.enabled() {
+                self.keep_screen_session_launches();
             }
         }
     }
@@ -188,22 +324,12 @@ impl Playback {
             .requests
             .retain(|(_, request)| !match (action, *request) {
                 (CancelScene(scene), LaunchScene(queued)) => scene == queued,
-                (
-                    CancelSlot { track, scene },
-                    LaunchSlotWithVelocity {
-                        track: queued_track,
-                        scene: queued_scene,
-                        ..
-                    }
-                    | ToggleSlot {
-                        track: queued_track,
-                        scene: queued_scene,
-                    },
-                ) => track == queued_track && scene == queued_scene,
-                (
-                    StopSlot(track),
-                    LaunchSlotWithVelocity { track: queued, .. } | ToggleSlot { track: queued, .. },
-                ) => track == queued,
+                (CancelSlot { track, scene }, request) => {
+                    launched_slot(request) == Some((track, scene))
+                }
+                (StopSlot(track) | ReturnTrack(track), request) => {
+                    launched_slot(request).is_some_and(|(queued, _)| queued == track)
+                }
                 _ => false,
             });
         let removed = pending.requests.len() != before;
@@ -214,11 +340,16 @@ impl Playback {
     }
 
     pub(crate) fn flush_mapped_session(&mut self, session: &ProjectSession) -> Result<(), String> {
+        if self.external_midi.enabled() {
+            self.keep_screen_session_launches();
+        }
         let Some(pending) = &self.mapped_session else {
             return Ok(());
         };
-        if pending.graph != stamp(session) || self.external_midi.enabled() {
+        if pending.graph != stamp(session) {
             self.cancel_mapped_session();
+        } else if self.connecting_output() {
+            return Ok(());
         } else if self
             .output
             .as_ref()

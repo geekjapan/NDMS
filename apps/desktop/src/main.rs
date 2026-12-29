@@ -3820,8 +3820,17 @@ impl Desktop {
                     studio::StudioPlayback::StopSlot(track) => self.stop_slot_capture(Some(track)),
                     _ => (),
                 }
+                let ready = self.export.is_none()
+                    && self.freeze.is_none()
+                    && (self.play_ready()
+                        || self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|workspace| workspace.assets.validation.is_none()));
                 if let Some(workspace) = &self.workspace
-                    && let Err(error) = self.playback.studio_action(&workspace.session, action)
+                    && let Err(error) =
+                        self.playback
+                            .launch_session(ctx, &workspace.session, action, ready)
                 {
                     self.error("Session playback request failed", error);
                 }

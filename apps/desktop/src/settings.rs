@@ -2481,6 +2481,15 @@ impl Language {
             "Follow off" => "フォロー無効",
             "Record · open" => "録音 · 長さ未指定",
             "Return to Arrangement" => "アレンジに戻る",
+            "Legato" => "レガート",
+            "Start at the position of the clip that was playing on this track." => {
+                "このトラックで再生中だったクリップの位置から始めます。"
+            }
+            "Velocity" => "ベロシティ",
+            "How far the launch velocity sets the clip's level, in percent." => {
+                "起動時のベロシティを音量に反映する割合です。"
+            }
+            "Return this track to the Arrangement" => "このトラックをアレンジに戻す",
             "Stop All" => "すべて停止",
             "Queue stops for all Session tracks." => "セッションの全トラックの停止を予約します。",
             "New scene" => "シーンを追加",

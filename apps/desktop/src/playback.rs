@@ -3136,7 +3136,7 @@ impl Playback {
             }
         }
         if self.external_midi.enabled() {
-            self.cancel_mapped_session();
+            self.keep_screen_session_launches();
         }
         let Some(job) = &self.pending else { return };
         if job.hosted_attach.is_some()
@@ -3791,6 +3791,9 @@ impl Playback {
         session: &ProjectSession,
         session_recording: bool,
     ) -> StudioRuntime {
+        let opening = self
+            .opening_session(session)
+            .filter(|_| !self.studio_ready(session));
         let launch = match self.snapshot.filter(|snap| {
             self.output.is_some() && !snap.faulted && !snap.closed && !snap.render_faulted
         }) {
@@ -3833,7 +3836,7 @@ impl Playback {
             }),
         };
         StudioRuntime {
-            launch,
+            launch: opening.map_or(launch, Ok),
             session_recording,
             connectable: self.output.is_none() && !self.preparing,
         }
@@ -4120,31 +4123,38 @@ impl Playback {
             return Err("Wait for a current audio graph before sending Session actions.".into());
         }
         let is_group = |index: usize| session.document().manifest()["tracks"][index]["type"] == 3;
-        let mut start_on_submit = matches!(action, StudioPlayback::LaunchScene(_));
+        // The original rolls the clock for every launch, even one that only stops its tracks
+        // (EngineSession.cpp:191-201). A group launches each of its tracks (SessionView.cs:468).
+        let start_on_submit = matches!(
+            action,
+            StudioPlayback::LaunchScene(_)
+                | StudioPlayback::LaunchSlot { .. }
+                | StudioPlayback::LaunchSlotWithVelocity { .. }
+                | StudioPlayback::ToggleSlot { .. }
+        );
         let request = match action {
             StudioPlayback::LaunchScene(scene) => control.queue_scene(expected, scene),
             StudioPlayback::LaunchSlot { track, scene }
-            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. } => {
+            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. }
+            | StudioPlayback::ToggleSlot { track, scene } => {
                 let index = map_track(track)?;
                 if is_group(index) {
                     control.queue_slot_group(expected, index, scene)
                 } else {
-                    start_on_submit = true;
-                    if let StudioPlayback::LaunchSlotWithVelocity { velocity, .. } = action {
-                        control.queue_slot_with_velocity(
-                            expected,
-                            index,
-                            scene,
-                            f32::from(velocity) / f32::from(u16::MAX),
-                        )
-                    } else {
-                        control.queue_slot(expected, index, scene)
+                    match action {
+                        StudioPlayback::LaunchSlotWithVelocity { velocity, .. } => control
+                            .queue_slot_with_velocity(
+                                expected,
+                                index,
+                                scene,
+                                f32::from(velocity) / f32::from(u16::MAX),
+                            ),
+                        StudioPlayback::ToggleSlot { .. } => {
+                            control.toggle_slot(expected, index, scene)
+                        }
+                        _ => control.queue_slot(expected, index, scene),
                     }
                 }
-            }
-            StudioPlayback::ToggleSlot { track, scene } => {
-                start_on_submit = true;
-                control.toggle_slot(expected, map_track(track)?, scene)
             }
             StudioPlayback::CancelScene(scene) => control.cancel_scene_if_pending(expected, scene),
             StudioPlayback::CancelSlot { track, scene } => {
@@ -4161,6 +4171,9 @@ impl Playback {
                 } else {
                     control.stop_slot(expected, index)
                 }
+            }
+            StudioPlayback::ReturnTrack(track) => {
+                control.return_track_to_arrangement(expected, map_track(track)?)
             }
             StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
         }

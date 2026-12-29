@@ -49,6 +49,7 @@ impl super::StudioState {
 const EDIT_WIDTH: f32 = 27.0;
 const EDIT_GAP: f32 = 4.0;
 const CUE_WIDTH: f32 = 22.0;
+const RETURN_WIDTH: f32 = 26.0;
 const MONITOR_WIDTH: f32 = 36.0;
 const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
@@ -113,6 +114,53 @@ struct ClipSlot {
     audio: bool,
     held: bool,
     length: f64,
+    legato: bool,
+    velocity_amount: f64,
+}
+
+impl ClipSlot {
+    /// Legato and velocity amount, one edit per click or drag (SessionView.Inspector.cs:255-262).
+    fn launch_options(&self, ui: &mut Ui, language: Language) -> Option<SessionSlotPatch> {
+        let mut settings = None;
+        let name = language.text("Legato");
+        let legato = ui.selectable_label(self.legato, name).on_hover_text(
+            language.text("Start at the position of the clip that was playing on this track."),
+        );
+        legato.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                legato.enabled(),
+                self.legato,
+                name,
+            )
+        });
+        if legato.clicked() {
+            settings = Some(SessionSlotPatch {
+                legato: Some(!self.legato),
+                ..Default::default()
+            });
+        }
+        let name = language.text("Velocity");
+        ui.label(theme::secondary(name));
+        let (percent, response) = crate::mixer::number_response(
+            ui,
+            self.velocity_amount * 100.,
+            0.0..=100.0,
+            0.5,
+            0,
+            name,
+        );
+        response.on_hover_text(
+            language.text("How far the launch velocity sets the clip's level, in percent."),
+        );
+        if let Some(percent) = percent {
+            settings = Some(SessionSlotPatch {
+                velocity_amount: Some(percent / 100.),
+                ..Default::default()
+            });
+        }
+        settings
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -227,6 +275,8 @@ impl SessionGrid {
                                 audio,
                                 held,
                                 length,
+                                legato: slot["legato"] == true,
+                                velocity_amount: slot["velocityAmount"].as_f64().unwrap_or(0.),
                             },
                         ))
                     })
@@ -603,6 +653,17 @@ impl SessionGrid {
                                 length_beats,
                             });
                         }
+                        ui.push_id((stamp.revision, track, scene, "launch"), |ui| {
+                            ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                                if let Some(settings) = slot.launch_options(ui, language) {
+                                    input.commands.push(Command::SetSessionSlot {
+                                        track,
+                                        scene,
+                                        settings,
+                                    });
+                                }
+                            });
+                        });
                     }
                     if ui
                         .add_enabled(
@@ -1052,10 +1113,11 @@ impl SessionGrid {
             track.name,
             scene + 1
         );
-        let can_play = live.is_some()
-            && controls
-                .launch
-                .is_some_and(|runtime| self.can_play_group(track, runtime));
+        let can_play = controls.runtime.opens_output() && filled > 0
+            || live.is_some()
+                && controls
+                    .launch
+                    .is_some_and(|runtime| self.can_play_group(track, runtime));
         let (response, learning) = launch_button(
             ui,
             width,
@@ -1133,9 +1195,10 @@ impl SessionGrid {
         ui: &mut Ui,
         scene: usize,
         stamp: Stamp,
-        launch: Option<&StudioLaunch>,
+        runtime: &StudioRuntime,
         input: &mut StudioInput,
     ) -> Response {
+        let launch = runtime.launch.as_ref().ok();
         let detail = self.scenes.get(&scene);
         let title = detail.map_or_else(
             || format!("Scene {}", scene + 1),
@@ -1149,7 +1212,8 @@ impl SessionGrid {
         let has_unsupported_audio =
             self.audio_scenes.contains(&scene) && launch.is_some_and(|launch| !launch.audio_slots);
         let scene_error = launch.and_then(|launch| launch.scene_error.as_deref());
-        let can_launch = launch.is_some_and(|launch| self.can_launch_scene(launch, scene));
+        let can_launch = runtime.opens_output()
+            || launch.is_some_and(|launch| self.can_launch_scene(launch, scene));
         let timing = detail
             .and_then(|scene| scene.tempo)
             .map(|tempo| format!(" · {tempo:.1} BPM"))
@@ -1167,7 +1231,7 @@ impl SessionGrid {
             "The current audio graph cannot launch this scene's audio clips.".to_owned()
         } else if let Some(error) = scene_error.filter(|_| !is_cancel) {
             error.to_owned()
-        } else if launch.is_none() {
+        } else if launch.is_none() && !can_launch {
             "Start playback and wait for the Session audio graph.".to_owned()
         } else {
             format!("{action} {title}")
@@ -1245,7 +1309,7 @@ impl GridControls<'_> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Scene(scene);
-            let launch = grid.show_scene(ui, scene, self.stamp, self.launch, self.input);
+            let launch = grid.show_scene(ui, scene, self.stamp, self.runtime, self.input);
             let edit = ui
                 .push_id((self.stamp.revision, scene), |ui| {
                     edit_button(ui, format!("Edit scene {}", scene + 1))
@@ -1476,7 +1540,8 @@ impl GridControls<'_> {
         let slots = launch.and_then(|launch| launch.slots.as_ref());
         let active = slots.map_or(&[][..], |slots| slots.active.as_slice());
         let key = shown_key(ui.ctx(), LaunchScene);
-        let can_launch = launch.is_some_and(|launch| grid.can_launch_scene(launch, scene));
+        let can_launch = self.runtime.opens_output()
+            || launch.is_some_and(|launch| grid.can_launch_scene(launch, scene));
         if menu::item(ui, Glyph::Play, tr("Launch scene"), can_launch, &key) {
             self.pick(target);
             self.input.playback = Some(StudioPlayback::LaunchScene(scene));
@@ -1553,10 +1618,11 @@ impl GridControls<'_> {
         let chip = theme::track_color(column.effective_color);
         menu::header(ui, &slot.title, Some(chip), &place);
 
-        let can_launch = live.is_some()
-            && self
-                .launch
-                .is_some_and(|launch| column.kind.playable(launch));
+        let can_launch = self.runtime.opens_output()
+            || live.is_some()
+                && self
+                    .launch
+                    .is_some_and(|launch| column.kind.playable(launch));
         if menu::item(ui, Glyph::Play, tr("Launch"), can_launch, "") {
             self.pick(target);
             self.input.playback = Some(StudioPlayback::LaunchSlot { track, scene });
@@ -1925,6 +1991,12 @@ impl GridControls<'_> {
                 } else {
                     width
                 };
+                let playing = self.playing_scene(track).is_some();
+                let width = if playing {
+                    width - RETURN_WIDTH - EDIT_GAP
+                } else {
+                    width
+                };
                 show_track(
                     ui,
                     track,
@@ -1934,6 +2006,9 @@ impl GridControls<'_> {
                     width,
                     (grid, self.stamp),
                 );
+                if playing {
+                    self.return_track(ui, track);
+                }
                 if with_stop {
                     self.cue_track(ui, track);
                     if track.kind == TrackKind::Return {
@@ -1948,6 +2023,37 @@ impl GridControls<'_> {
             self.take_kit_drop(ui, header.response.rect, Some(track.id));
         }
         self.track_device_drop(ui, header.response.rect, track.id, 0);
+    }
+
+    fn playing_scene(&self, track: &TrackColumn) -> Option<usize> {
+        let slots = self.launch?.slots.as_ref()?;
+        slot_at(&slots.active, track.id)
+    }
+
+    /// Shown while the track plays a clip instead of its Arrangement (SessionView.Grid.cs:279-298, 351-353).
+    fn return_track(&mut self, ui: &mut Ui, track: &TrackColumn) {
+        let name = self
+            .track_menu
+            .language
+            .text("Return this track to the Arrangement");
+        let response = ui
+            .add_sized(
+                [RETURN_WIDTH, 28.0],
+                Button::new(theme::secondary("ARR").size(9.0).color(theme::color(AMBER)))
+                    .stroke(Stroke::new(1.0, theme::color(AMBER)))
+                    .truncate(),
+            )
+            .on_hover_text(name);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                response.enabled(),
+                format!("{name} · {}", track.name),
+            )
+        });
+        if response.clicked() {
+            self.input.playback = Some(StudioPlayback::ReturnTrack(track.id));
+        }
     }
 
     fn cue_room(&self) -> f32 {
@@ -2272,20 +2378,21 @@ fn show_slot(
             );
         }
     };
+    let can_launch = live.is_some() || slot.is_some() && runtime.opens_output();
     let held_mode = slot.is_some_and(|slot| slot.held);
     let tooltip = if is_cancel {
         format!("Cancel {title} on {} in scene {}", track.name, scene + 1)
-    } else if held_mode && live.is_some() {
+    } else if held_mode && can_launch {
         format!("Hold {title} on {} in scene {}", track.name, scene + 1)
     } else if let Some(reason) = reason {
         reason.to_owned()
-    } else if launch.is_none() {
+    } else if launch.is_none() && !can_launch {
         format!(
             "{title} on {} in scene {} · Start playback and wait for the Session audio graph.",
             track.name,
             scene + 1
         )
-    } else if live.is_none() {
+    } else if !can_launch {
         "Individual clip launching is unavailable on the current playback graph.".to_owned()
     } else if slot.is_some() {
         format!("Launch {title} on {} in scene {}", track.name, scene + 1)
@@ -2311,7 +2418,7 @@ fn show_slot(
             format!("{title}{suffix}")
         },
         slot_state,
-        live.is_some() && (reason.is_none() || is_cancel),
+        can_launch && (reason.is_none() || is_cancel),
         &tooltip,
         (
             stamp,
@@ -2331,7 +2438,7 @@ fn show_slot(
     if learning {
         return response;
     }
-    if held_mode && live.is_some() && !is_cancel {
+    if held_mode && can_launch && !is_cancel {
         if !is_cancel
             && held.is_none()
             && let Some(source) = press_source(ui, &response)

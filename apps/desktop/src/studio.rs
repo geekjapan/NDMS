@@ -129,6 +129,8 @@ pub(crate) enum StudioPlayback {
         scene: usize,
     },
     StopAll,
+    /// Hand one track back to the Arrangement at once, leaving the other clips playing.
+    ReturnTrack(TrackId),
     ReturnToArrangement,
 }
 
@@ -136,6 +138,13 @@ pub(crate) struct StudioRuntime {
     pub(crate) launch: Result<StudioLaunch, String>,
     pub(crate) session_recording: bool,
     pub(crate) connectable: bool,
+}
+
+impl StudioRuntime {
+    /// Launching a clip here opens the audio output first.
+    fn opens_output(&self) -> bool {
+        self.connectable && self.launch.is_err()
+    }
 }
 
 #[derive(Default)]
@@ -652,7 +661,11 @@ impl StudioState {
                     scene,
                     settings,
                 },
-            ] if settings.color.is_some() || settings.follow_bypass.is_some() => {
+            ] if settings.color.is_some()
+                || settings.follow_bypass.is_some()
+                || settings.legato.is_some()
+                || settings.velocity_amount.is_some() =>
+            {
                 authoring::Target::Slot {
                     track: *track,
                     scene: *scene,
