@@ -360,3 +360,52 @@ fn invalid_same_beat_effect_points_preserve_the_last_playable_curve() {
     panel.double_click(at + vec2(0., 15.));
     assert_eq!(panel.ui.session().document().manifest(), &edited);
 }
+
+impl Panel {
+    fn drag(&mut self, from: Pos2, to: Pos2, modifiers: Modifiers) {
+        self.ui.time += 1.;
+        self.frame(vec![
+            Event::PointerMoved(from),
+            pointer(from, PointerButton::Primary, true, modifiers),
+        ]);
+        self.frame(vec![Event::PointerMoved(to)]);
+        self.frame(vec![pointer(to, PointerButton::Primary, false, modifiers)]);
+    }
+
+    fn lift_range(&mut self, at: Pos2) {
+        self.drag(at - vec2(60., 0.), at + vec2(60., 0.), Modifiers::SHIFT);
+        self.drag(at, at - vec2(0., 8.), Modifiers::NONE);
+    }
+}
+
+#[test]
+fn a_blank_range_needs_a_known_value_before_it_can_be_shifted() {
+    let mut panel = Panel::new();
+    panel.filter("Channel", "Gain");
+    panel.select("Gain · 11");
+    let at = panel.find("Channel automation · Gain");
+    panel.lift_range(at);
+    assert!(!panel.ui.session().can_undo());
+}
+
+#[test]
+fn a_long_parameter_list_is_filtered_past_the_viewport_and_escape_keeps_the_target() {
+    let mut panel = Panel::new();
+    panel.effects[0] = ApprovedHostedAutomation::new(
+        HostedEffect::Track(panel.device()),
+        PLUGIN,
+        "Test effect".into(),
+        48000,
+        true,
+        (0..1000).map(|id| (id, format!("Band {id}"))).collect(),
+    )
+    .unwrap();
+    let filtered = panel.filter("Channel", "BAND 998");
+    assert!(visible(&filtered, "Band 998 · 998"));
+    assert!(!visible(&filtered, "Band 1 · 1"));
+    panel.frame(vec![key(egui::Key::Escape, Modifiers::NONE)]);
+    let after = panel.frame(vec![]);
+    assert!(!visible(&after, "Filter parameters"));
+    assert!(visible(&after, "Channel automation · Volume"));
+    assert!(!panel.ui.session().can_undo());
+}

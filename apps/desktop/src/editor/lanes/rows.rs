@@ -46,6 +46,7 @@ pub(crate) struct ArrangementLanes {
 struct Row {
     parameter: Option<AutomationTarget>,
     hosted: Option<hosted::View>,
+    warning_until: f64,
     edit: Lanes,
     drag: Option<Drag>,
     bend_preview: Option<AutomationPreview>,
@@ -879,6 +880,7 @@ impl ArrangementLanes {
         let target = data.as_ref().map(|(control, _)| control.lane.target);
         if row.selection_target != target {
             row.clear_drag();
+            row.warning_until = 0.;
             row.edit.automation_range = None;
             row.selection_target = target;
         }
@@ -982,6 +984,15 @@ impl ArrangementLanes {
                 }
             }
         }
+        let current = match key {
+            Some(Address(3, slot, param)) => owner.card_at(slot).and_then(|card| {
+                card.readings
+                    .iter()
+                    .find(|entry| i64::from(entry.parameter) == param && entry.name == control.name)
+                    .map(|entry| entry.normalized)
+            }),
+            _ => Some(control.lane.current),
+        };
         row.graph(
             ui,
             response,
@@ -993,6 +1004,7 @@ impl ArrangementLanes {
             },
             grid,
             &points,
+            current,
             overridden.is_some(),
             out,
         );
@@ -1006,9 +1018,15 @@ impl ArrangementLanes {
             } else {
                 pending.map_or(&[][..], |preview| preview.commands.as_slice())
             };
+            let now = ui.input(|input| input.time);
             if !commands.is_empty() && !owner.accepts(slot as usize, commands) {
                 out.truncate(before);
                 row.clear_drag();
+                row.warning_until = now + 2.;
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(2));
+            }
+            if now < row.warning_until {
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
@@ -1049,12 +1067,20 @@ impl Row {
         plot: segment::Plot<'_>,
         grid: &EditGrid<'_>,
         points: &[Point],
+        current: Option<f64>,
         overridden: bool,
         out: &mut Vec<Command>,
     ) {
         self.bend_preview = None;
         let area = response.rect;
-        let segment::Plot { lane, rect, scale } = plot;
+        let segment::Plot {
+            mut lane,
+            rect,
+            scale,
+        } = plot;
+        if let Some(value) = current {
+            lane.current = value;
+        }
         if !rect.is_positive() {
             return;
         }
@@ -1091,7 +1117,10 @@ impl Row {
             )
         };
         let range = self.edit.automation_range;
-        let hot = |p| range.is_some_and(|span| band(span).contains(p));
+        let hot = |p| {
+            (!points.is_empty() || current.is_some())
+                && range.is_some_and(|span| band(span).contains(p))
+        };
         let near = |p| plot.point_at(points, p);
 
         let mut painter = ui.painter().with_clip_rect(area);
@@ -1261,7 +1290,7 @@ impl Row {
             &view,
             pos,
             [scale.beat(rect.left()), scale.beat(rect.right())],
-            (!matches!(lane.target, AutomationTarget::HostedEffect { .. })).then_some(lane.current),
+            current,
             CurveStyle {
                 lane: Some(lane),
                 highlighted,

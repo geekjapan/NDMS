@@ -59,7 +59,11 @@ impl Arrangement {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        if let Some(surface) = _editor.hosted_midi_surface(session) {
+        if let Some(surface) = _editor.hosted_midi_surface(session)
+            && self
+                .automation
+                .shows(self.automation_mode, Some(surface.device.track))
+        {
             self.lanes.prepare_card(session, surface);
         }
     }

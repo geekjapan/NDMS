@@ -105,3 +105,30 @@ fn card_rejects_stale_session_and_mismatched_binary_identity() {
         assert!(!visible(&panel.frame(vec![]), "Instrument · Fixture"));
     }
 }
+
+#[test]
+fn an_active_effect_can_start_a_range_at_its_own_approved_card_reading() {
+    let mut panel = Panel::new();
+    panel.card = Some(Fixture::new(panel.ui.session(), DeviceKind::Audio));
+    panel.effects[0] = ApprovedHostedAutomation::new(
+        HostedEffect::Track(panel.device()),
+        PLUGIN,
+        "Test effect".into(),
+        48000,
+        true,
+        vec![(0, "Tone".into())],
+    )
+    .unwrap();
+    panel.filter("Channel", "Tone");
+    panel.select("Tone · 0");
+    let at = panel.find("Channel automation · Tone");
+    panel.lift_range(at);
+    let manifest = panel.ui.session().document().manifest();
+    let points = manifest["tracks"][0]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    assert_eq!(points.len(), 4);
+    assert_eq!(points[0]["value"], 0.7);
+    assert!(points[1]["value"].as_f64().unwrap() > 0.7);
+    assert_eq!(points[3]["value"], 0.7);
+}
