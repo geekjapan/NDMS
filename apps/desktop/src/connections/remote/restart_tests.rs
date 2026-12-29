@@ -17,7 +17,7 @@ use crate::{
     settings::{Preferences, RemoteListenerPreferences},
 };
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 
 /// One file per key, as a stand-in for the desktop's saved state.
 struct Storage<'a>(&'a Path);
@@ -34,14 +34,14 @@ impl eframe::Storage for Storage<'_> {
     fn flush(&mut self) {}
 }
 
-struct Fixture {
-    root: tempfile::TempDir,
+pub(super) struct Fixture {
+    pub(super) root: tempfile::TempDir,
     project: PathBuf,
-    ctx: Context,
+    pub(super) ctx: Context,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("Synthetic.nota");
         std::fs::create_dir(&project).unwrap();
@@ -63,11 +63,16 @@ impl Fixture {
 
     /// Launch from the saved settings and draw the first frames.
     fn launch(&self) -> Desktop {
+        self.launch_with_state(None)
+    }
+
+    /// Launch with a folder for the state kept outside the preferences.
+    pub(super) fn launch_with_state(&self, state: Option<&Path>) -> Desktop {
         let mut app = Desktop::initialize(
             &self.ctx,
             vec![],
             Some(self.project.clone()),
-            None,
+            state.map(Path::to_owned),
             Preferences::load(Some(&Storage(self.root.path()))),
         );
         for _ in 0..3 {
@@ -77,7 +82,7 @@ impl Fixture {
     }
 
     /// Save and exit in the order eframe uses.
-    fn quit(&self, mut app: Desktop) {
+    pub(super) fn quit(&self, mut app: Desktop) {
         eframe::App::save(&mut app, &mut Storage(self.root.path()));
         eframe::App::on_exit(&mut app, None);
     }
@@ -86,7 +91,7 @@ impl Fixture {
         std::fs::write(self.root.path().join("preferences"), text).unwrap();
     }
 
-    fn frame(&self, app: &mut Desktop, event: Option<egui::Event>) -> egui::FullOutput {
+    pub(super) fn frame(&self, app: &mut Desktop, event: Option<egui::Event>) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -100,7 +105,7 @@ impl Fixture {
         })
     }
 
-    fn until(&self, app: &mut Desktop, what: &str, ready: impl Fn(&Desktop) -> bool) {
+    pub(super) fn until(&self, app: &mut Desktop, what: &str, ready: impl Fn(&Desktop) -> bool) {
         let deadline = Instant::now() + WAIT;
         while !ready(app) {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -138,7 +143,7 @@ impl Fixture {
     }
 
     /// Click a control on a Settings page, then close Settings.
-    fn click(&self, app: &mut Desktop, page: &str, label: &str) {
+    pub(super) fn click(&self, app: &mut Desktop, page: &str, label: &str) {
         app.settings.open();
         self.press(app, page);
         self.press(app, label);
@@ -146,7 +151,7 @@ impl Fixture {
     }
 
     /// Every label on a Settings page.
-    fn page(&self, app: &mut Desktop, page: &str) -> String {
+    pub(super) fn page(&self, app: &mut Desktop, page: &str) -> String {
         app.settings.open();
         self.press(app, page);
         let labels = self
@@ -185,7 +190,7 @@ fn mcp_head(address: SocketAddr, length: usize) -> String {
     )
 }
 
-fn connect(address: SocketAddr) -> TcpStream {
+pub(super) fn connect(address: SocketAddr) -> TcpStream {
     let stream = TcpStream::connect_timeout(&address, WAIT).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     stream
@@ -239,7 +244,7 @@ fn volume(app: &Desktop) -> Option<f64> {
 }
 
 const MCP: &str = "AI control (MCP)";
-const REMOTE: &str = "Remote";
+pub(super) const REMOTE: &str = "Remote";
 
 #[test]
 fn f2135_listeners_left_on_return_with_the_next_launch_and_stay_off_after_a_stop() {

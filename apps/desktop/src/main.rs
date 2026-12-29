@@ -790,7 +790,7 @@ impl Desktop {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
         }
-        app.remote.set_port(preferences.remote_listener.port);
+        app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
         app.settings.current = preferences;
@@ -890,7 +890,7 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
-            remote: connections::RemotePanel::default(),
+            remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
             listener_restore: None,
@@ -4881,6 +4881,7 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
+        self.remote.save_devices();
         let recording = self.recording.capturing();
         if !draining
             && (self.modal.is_some()
@@ -6002,6 +6003,7 @@ impl WindowApp for Desktop {
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
         let kept_listeners = self.settings.current.kept_listeners();
+        let remote_port = self.settings.current.remote_listener.last;
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -6176,7 +6178,8 @@ impl WindowApp for Desktop {
                 || self.settings.current.automatic_update_checks != automatic_checks
                 || self.settings.current.show_graphics_fps != showed_fps
                 // Saved now, so a crash cannot turn a stopped listener back on.
-                || self.settings.current.kept_listeners() != kept_listeners;
+                || self.settings.current.kept_listeners() != kept_listeners
+                || self.settings.current.remote_listener.last != remote_port;
             if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }

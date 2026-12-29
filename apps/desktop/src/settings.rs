@@ -2107,6 +2107,8 @@ pub(crate) struct McpListenerPreferences {
 pub(crate) struct RemoteListenerPreferences {
     pub(crate) port: u16,
     pub(crate) keep_on: Option<u16>,
+    /// The port in use at the last start, tried first when `port` is zero.
+    pub(crate) last: Option<u16>,
 }
 
 impl RemoteListenerPreferences {
@@ -2115,6 +2117,7 @@ impl RemoteListenerPreferences {
         Self {
             port,
             keep_on: address.ip().is_loopback().then_some(address.port()),
+            last: Some(address.port()),
         }
     }
 }

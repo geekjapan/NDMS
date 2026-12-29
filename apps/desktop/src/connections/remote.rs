@@ -2,16 +2,17 @@
 
 use std::{
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_remote::{
-    Access, ApprovedBinding, ArticulationSelection, Client, Device, HostCapabilities, LocalAddress,
+    Access, ApprovedBinding, ArticulationSelection, Client, HostCapabilities, LocalAddress,
     LocalAddressKind, LocalBinding, LocalInterfaces, PrivateNetwork, RemoteEvent, RemoteHub,
-    local_interfaces,
+    TRUST_LIFETIME, TrustedDevice, local_interfaces,
 };
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
@@ -35,6 +36,11 @@ mod presentation;
 mod qr;
 #[cfg(test)]
 mod restart_tests;
+mod trust;
+#[cfg(test)]
+mod trust_tests;
+
+const DAY: u64 = 24 * 60 * 60;
 
 pub(crate) struct RemoteSessionPresentation<'a> {
     pub(crate) selection: Option<SessionSelection>,
@@ -66,8 +72,10 @@ pub(crate) struct RemotePanel {
     error: Option<String>,
     drain: bool,
     listen: ListenSettings,
+    last_port: Option<u16>,
     network_interrupted: bool,
     presentation: presentation::Presentation,
+    trust: trust::Trust,
 }
 
 #[derive(Default)]
@@ -386,7 +394,7 @@ impl ListenSettings {
         }
         ui.label(theme::secondary(
             "It stays on for each project you open and starts with NDMS until you stop it. \
-             Clients pair again each time. Use a fixed port for a local USB forward.",
+             Use a fixed port for a local USB forward.",
         ));
         let private = ui.collapsing("Private network · unencrypted HTTP", |ui| {
             ui.colored_label(theme::DANGER, "Plaintext HTTP and WebSocket");
@@ -455,6 +463,16 @@ impl ListenSettings {
 }
 
 impl RemotePanel {
+    /// Paired devices are kept in `state_root`. Without one they are forgotten on exit.
+    pub(crate) fn new(state_root: Option<&Path>) -> Self {
+        let mut panel = Self {
+            trust: trust::Trust::new(state_root),
+            ..Self::default()
+        };
+        panel.trust.open(&panel.hub, false);
+        panel
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.hub.address().is_some()
     }
@@ -542,6 +560,11 @@ impl RemotePanel {
             self.hub.stop();
             self.drain = true;
         }
+        self.save_devices();
+    }
+
+    pub(crate) fn save_devices(&mut self) {
+        self.trust.save(&self.hub);
     }
 
     pub(crate) fn poll_network(&mut self) -> bool {
@@ -562,20 +585,27 @@ impl RemotePanel {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.save_devices();
         let choice = self.listen.address_choice;
         let port = std::mem::take(&mut self.listen.port);
+        let last_port = self.last_port;
+        let trust = std::mem::take(&mut self.trust);
         *self = Self::default();
         self.listen.address_choice = choice;
         self.listen.port = port;
+        self.last_port = last_port;
+        self.trust = trust;
+        self.trust.attach(&self.hub);
     }
 
-    /// Fill in the saved port. Zero leaves it automatic.
-    pub(crate) fn set_port(&mut self, port: u16) {
-        self.listen.port = if port == 0 {
+    /// Use the saved ports. Zero leaves the field automatic.
+    pub(crate) fn set_ports(&mut self, saved: RemoteListenerPreferences) {
+        self.listen.port = if saved.port == 0 {
             String::new()
         } else {
-            port.to_string()
+            saved.port.to_string()
         };
+        self.last_port = saved.last;
     }
 
     /// Start again on loopback if the user left Remote on.
@@ -583,9 +613,34 @@ impl RemotePanel {
         let Some(port) = saved.keep_on.filter(|_| !self.running()) else {
             return Ok(());
         };
-        let started = self.handle(Intent::StartLoopback(port));
+        // A phone that is refused forgets its pairing, so wait for an NDMS that is still closing.
+        let started = if self.trust.open(&self.hub, true) {
+            self.handle(Intent::StartLoopback(port))
+        } else {
+            Err("Another NDMS is using the saved clients.".into())
+        };
         self.error = started.as_ref().err().cloned();
         started
+    }
+
+    /// Start listening. An automatic port is the one used before if it is free, because a phone
+    /// keeps its pairing for that address and port.
+    fn listen(
+        &mut self,
+        port: u16,
+        start: impl Fn(&mut RemoteHub, u16) -> io::Result<SocketAddr>,
+    ) -> io::Result<()> {
+        self.trust.open(&self.hub, true);
+        let first = if port == 0 { self.last_port } else { None };
+        let address = match start(&mut self.hub, first.unwrap_or(port)) {
+            Err(error) if first.is_some() && error.kind() == io::ErrorKind::AddrInUse => {
+                start(&mut self.hub, port)
+            }
+            started => started,
+        }?;
+        self.last_port = Some(address.port());
+        self.network_interrupted = false;
+        Ok(())
     }
 
     pub(crate) fn show(
@@ -681,7 +736,17 @@ impl RemotePanel {
             ));
         }
         ui.label(theme::strong("Paired clients", 14.0));
-        let devices = self.hub.devices();
+        if self.trust.remembers() {
+            ui.label(theme::secondary(format!(
+                "Clients reconnect without a code until you revoke access or they stay away for {} \
+                 days.",
+                TRUST_LIFETIME.as_secs() / DAY
+            )));
+        }
+        if let Some(note) = self.trust.note() {
+            ui.colored_label(theme::DANGER, note);
+        }
+        let devices = self.hub.trusted();
         let clients = if self.running() {
             self.hub.active_clients()
         } else {
@@ -697,9 +762,11 @@ impl RemotePanel {
                 .id_salt("remote-clients")
                 .max_height(215.0)
                 .show(ui, |ui| {
-                    for device in devices {
-                        let client = clients.iter().find(|client| client.device.id == device.id);
-                        if let Some(intent) = device_row(ui, &device, client) {
+                    for trusted in devices {
+                        let client = clients
+                            .iter()
+                            .find(|client| client.device.id == trusted.device.id);
+                        if let Some(intent) = device_row(ui, &trusted, client) {
                             action = Some(intent);
                         }
                     }
@@ -755,25 +822,24 @@ impl RemotePanel {
         }
         match intent {
             Intent::StartLoopback(port) => {
-                self.hub.start(port).map_err(|error| {
+                self.listen(port, RemoteHub::start).map_err(|error| {
                     port_in_use(port, &error).unwrap_or_else(|| {
                         format!("Could not start Remote on loopback · {}.", error.kind())
                     })
                 })?;
-                self.network_interrupted = false;
             }
             Intent::StartPrivate(network, port, approved) => {
-                self.hub
-                    .start_private_with_binding(network, port, approved)
-                    .map_err(|error| {
-                        port_in_use(port, &error).unwrap_or_else(|| {
-                            format!(
-                                "Could not start Remote on the private network · {}.",
-                                error.kind()
-                            )
-                        })
-                    })?;
-                self.network_interrupted = false;
+                self.listen(port, |hub, port| {
+                    hub.start_private_with_binding(network.clone(), port, approved)
+                })
+                .map_err(|error| {
+                    port_in_use(port, &error).unwrap_or_else(|| {
+                        format!(
+                            "Could not start Remote on the private network · {}.",
+                            error.kind()
+                        )
+                    })
+                })?;
             }
             Intent::Stop => self.stop(),
             Intent::NewCode => {
@@ -813,6 +879,7 @@ impl RemotePanel {
                 }
             }
         }
+        self.save_devices();
         Ok(())
     }
 
@@ -840,7 +907,22 @@ impl RemotePanel {
     }
 }
 
-fn device_row(ui: &mut Ui, device: &Device, client: Option<&Client>) -> Option<Intent> {
+/// When a client that is away last connected, and where when that was not this computer.
+fn last_connected(trusted: &TrustedDevice) -> String {
+    let day = match trusted.unused_for().as_secs() / DAY {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        days => format!("{days} days ago"),
+    };
+    if trusted.address.is_loopback() {
+        format!("Last connected {day}")
+    } else {
+        format!("Last connected {day} at {}", trusted.address)
+    }
+}
+
+fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> Option<Intent> {
+    let device = &trusted.device;
     ui.push_id(&device.id, |ui| {
         theme::panel(theme::PANEL, 8, 4)
             .show(ui, |ui| {
@@ -851,6 +933,9 @@ fn device_row(ui: &mut Ui, device: &Device, client: Option<&Client>) -> Option<I
                         if active { theme::GREEN } else { theme::MUTED },
                         if active { "Connected" } else { "Disconnected" },
                     );
+                    if !active {
+                        ui.label(theme::secondary(last_connected(trusted)));
+                    }
                 });
                 ui.horizontal(|ui| {
                     let mut access = device.access;
