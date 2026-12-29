@@ -656,15 +656,17 @@ impl Processor for Shifter {
         } else {
             0.01 * 4000.0_f64.powf(f64::from(p[15])) / self.rate
         };
-        if sync
-            || self
-                .next_beat
-                .is_none_or(|beat| (context.beat - beat).abs() * spb > 2.0)
+        let playing = context.playing && context.beat.is_finite();
+        if playing
+            && (sync
+                || self
+                    .next_beat
+                    .is_none_or(|beat| (context.beat - beat).abs() * spb > 2.0))
         {
             self.cycles = inc * context.beat * spb;
             self.spin_cycles = self.cycles * (1.0 + lfo.spin);
         }
-        self.next_beat = Some(context.beat + frames.len() as f64 / spb);
+        self.next_beat = playing.then_some(context.beat + frames.len() as f64 / spb);
 
         let first = self.mode.is_none();
         let mode_changed = self.mode.is_some_and(|old| old != mode);
