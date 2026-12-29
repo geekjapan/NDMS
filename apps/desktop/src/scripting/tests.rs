@@ -1764,6 +1764,7 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
                 line: 141.try_into().unwrap(),
                 column: None,
                 message: "synthetic".into(),
+                log: Vec::new(),
             })))
             .unwrap();
         Pending {

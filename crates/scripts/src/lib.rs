@@ -166,6 +166,8 @@ pub struct SourceDiagnostic {
     pub line: std::num::NonZeroU32,
     pub column: Option<std::num::NonZeroU32>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<String>,
 }
 
 impl std::fmt::Display for SourceDiagnostic {
@@ -296,6 +298,19 @@ impl ScriptHost {
         source: String,
         cancel: &Cancellation,
     ) -> Result<CheckedJavaScript, ScriptError> {
+        self.check_javascript_with_source_diagnostics(source, cancel)
+            .map_err(|error| match error {
+                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.to_string()),
+                other => other,
+            })
+    }
+
+    /// Check the exact editor text without evaluating it or changing approval.
+    pub fn check_javascript_with_source_diagnostics(
+        &self,
+        source: String,
+        cancel: &Cancellation,
+    ) -> Result<CheckedJavaScript, ScriptError> {
         Fingerprint::of(&source)?;
         if cancel.is_cancelled() {
             return Err(ScriptError::Cancelled);
@@ -317,10 +332,7 @@ impl ScriptHost {
             }
         })?;
         let output = result.map_err(|failure| {
-            match failure.into_error(javascript_line_breaks(&request.source).count() + 1) {
-                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.to_string()),
-                error => error,
-            }
+            failure.into_error(javascript_line_breaks(&request.source).count() + 1)
         })?;
         if !output.result.is_null()
             || !output.edits.is_empty()
