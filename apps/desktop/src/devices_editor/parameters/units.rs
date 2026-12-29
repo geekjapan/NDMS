@@ -27,6 +27,7 @@ pub(in crate::devices_editor) enum Quantity {
     Compressor(usize),
     Native(&'static str, usize),
     Operator(super::super::operator::units::Scale),
+    Card(super::super::fields::Unit),
     Linear(f64, f64, &'static str, usize),
     Whole(f64, f64, &'static str),
     Log(f64, f64, &'static str, usize),
@@ -248,6 +249,7 @@ impl Quantity {
             Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
             Self::Native(u, p) => (raw, u, p),
             Self::Operator(scale) => return scale.format(raw),
+            Self::Card(unit) => return unit.format(raw),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Whole(lo, hi, u) => (lo + raw * (hi - lo), u, 0),
             Self::PhaserDepth => return format!("±{:.1} oct", raw * 3.),
@@ -405,6 +407,7 @@ impl Quantity {
                 "dB"
             }
             Self::Operator(scale) => return scale.parse(text),
+            Self::Card(unit) => return unit.parse(text),
             Self::SignedHz => "Hz",
             Self::Sixteenths { .. } => {
                 return Some((parse_parameter_quantity(text, "/16")?.round() / 16.).clamp(0., 1.));
@@ -437,6 +440,7 @@ impl Quantity {
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
             Self::Consort(_)
             | Self::Operator(_)
+            | Self::Card(_)
             | Self::Keys(_)
             | Self::DelayCut(..)
             | Self::DelayHold
@@ -465,6 +469,7 @@ impl Quantity {
             }
             Self::Sixteenths { .. } => (value * 16.).round() / 16.,
             Self::Operator(scale) => scale.snap(value),
+            Self::Card(unit) => unit.snap(value),
             Self::ChorusHpf => (value * 200.).round_ties_even() / 200.,
             Self::Whole(lo, hi, _) => ((lo + value * (hi - lo)).round_ties_even() - lo) / (hi - lo),
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),

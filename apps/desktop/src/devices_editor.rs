@@ -26,6 +26,7 @@ pub(crate) use effect_panel::{Request as EffectRequest, take_effect_previews};
 mod envelope;
 mod external_midi;
 pub(crate) mod factory_kits;
+mod fields;
 mod filter_graph;
 mod flux;
 mod grain;
@@ -1938,10 +1939,17 @@ impl DeviceEditor {
                             volt::show(ui, card, chain, &params, commands, live, volt_view);
                         }
                         Some(bass::KIND) => {
-                            let wheel = volt::wheel::Route::Track(chain.track, card.id);
-                            bass::show(ui, card, chain, &params, commands, observed, Some(wheel))
+                            let live = volt::Live {
+                                scope: observed,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                            };
+                            bass::show(ui, card, chain, &params, commands, live);
                         }
-                        Some(2) => physical::show(ui, card, chain, &params, commands, live),
+                        Some(physical::KIND) => {
+                            let rate = live.map_or(0., |(_, rate, _)| rate);
+                            physical::show(ui, card, chain, &params, commands, (observed, rate));
+                        }
                         Some(pentad::KIND) => pentad::show(
                             ui,
                             card,
@@ -2045,7 +2053,9 @@ impl DeviceEditor {
                         instrument_kind,
                         Some(
                             0 | 1
+                                | physical::KIND
                                 | aurora::KIND
+                                | bass::KIND
                                 | flux::KIND
                                 | volt::KIND
                                 | consort::KIND
@@ -2119,11 +2129,13 @@ impl DeviceEditor {
                         instrument_kind,
                         Some(
                             0 | 1
+                                | physical::KIND
                                 | grain::KIND
                                 | keys::KIND
                                 | pendulum::KIND
                                 | operator::KIND
                                 | aurora::KIND
+                                | bass::KIND
                                 | flux::KIND
                                 | volt::KIND
                                 | consort::KIND
