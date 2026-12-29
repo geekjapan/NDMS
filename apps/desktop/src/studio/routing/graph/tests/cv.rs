@@ -918,7 +918,9 @@ fn modular_cv_picker_reconnects_between_instrument_and_midi_effect() {
             .is_empty()
     );
     graph.frame(&session, vec![]);
-    let add = graph.click(&session, "Cutoff");
+    graph.frame(&session, vec![egui::Event::Text("filter 1 freq".into())]);
+    // VoltSynth's own name for the control (ModularView.Picker.cs:22-26).
+    let add = graph.click(&session, "Filter 1 Freq");
     assert_eq!(add.commands.len(), 1);
     session.apply(session.stamp(), &add.commands).unwrap();
     let volt = session.document().manifest().clone();
@@ -960,6 +962,47 @@ fn modular_cv_picker_reconnects_between_instrument_and_midi_effect() {
     for expected in [velocity, volt, original] {
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &expected);
+    }
+}
+
+#[test]
+fn modular_cv_picker_offers_arpeggiator_lanes_and_rack_macros_by_name() {
+    let mut state = ndms_racks::RackState::empty(ndms_racks::RackKind::Midi);
+    state.macro_names[2] = "Spread".into();
+    let (project, reference) = project(json!([]))
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1, "name":"Track", "modulators":[{"id":3,"kind":4}], "instrument":{"kind":0},
+        "midiEffects":[{"kind":0}, {"kind":6,"name":"Voices","state":reference}]
+    }]);
+    let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+    let mut graph = Surface::new(&session);
+    for (row, device, name, address) in [
+        (0, "Arpeggiator", "Vel 7", (0, 19)),
+        (1, "Voices", "Spread", (1, 2)),
+    ] {
+        assert!(
+            graph
+                .patch(
+                    &session,
+                    "Macro 3 · CV out",
+                    &format!("{device} · CV parameter input")
+                )
+                .is_empty()
+        );
+        graph.frame(&session, vec![]);
+        graph.frame(&session, vec![egui::Event::Text(name.to_lowercase())]);
+        let add = graph.click(&session, name);
+        assert_eq!(add.commands.len(), 1, "{device}");
+        session.apply(session.stamp(), &add.commands).unwrap();
+        let link = &session.document().manifest()["tracks"][0]["cvLinks"][row];
+        assert_eq!(
+            (&link["device"], &link["param"]),
+            (&json!(address.0), &json!(address.1))
+        );
+        graph.frame(&session, vec![]);
     }
 }
 

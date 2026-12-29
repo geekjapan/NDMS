@@ -127,7 +127,7 @@ pub(super) struct Node {
     pub(super) outputs: Vec<Jack>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Wire {
     pub(super) from: Port,
     pub(super) to: Port,

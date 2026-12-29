@@ -239,7 +239,7 @@ fn arpeggiator_automation_bounds_extend_the_offline_tail_and_hold_has_no_end() {
         Renderer::prepare(&long, 48_000).unwrap().duration_frames()
             > Renderer::prepare(&dry, 48_000).unwrap().duration_frames()
     );
-    // MidiArpeggiator.cpp keeps a latched chord playing and Nota sets no end for the song.
+    // Arpeggiator.cpp:158,184 keeps a latched chord playing and Nota sets no end for the song.
     let held = fixture(&doc, arp, automation(8, 1.0, false), 57);
     assert_eq!(
         Renderer::prepare(&held, 48_000).unwrap().duration_frames(),

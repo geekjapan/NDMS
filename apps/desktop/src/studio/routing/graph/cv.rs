@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashMap;
+
 use eframe::egui::{self, Ui};
 use ndms_session::{
-    Command, CvDevice, CvEdit, CvInput, CvOwner, CvParameter, CvRouteRef, CvRouteSource,
-    ProjectSession, TrackId,
+    Command, CvDevice, CvEdit, CvInput, CvOwner, CvParameter, CvParameterInfo, CvRouteRef,
+    CvRouteSource, ProjectSession, TrackId,
 };
 
 use super::model::{CvLink, Graph, Jack, Node, NodeId, Port};
@@ -64,6 +66,32 @@ pub(super) fn direct_parameter(
                 target: CvParameter { device, parameter },
             },
         })
+}
+
+/// ParamPickerModel.cs:135-147 numbers a blank name and tells equal names apart.
+fn entry_name(
+    name: &str,
+    index: usize,
+    seen: &mut HashMap<String, usize>,
+    language: Language,
+) -> String {
+    let name = match (name.trim(), language) {
+        ("", Language::English) => format!("Parameter {}", index + 1),
+        ("", Language::Japanese) => format!("パラメーター {}", index + 1),
+        (name, _) => name.to_owned(),
+    };
+    let key = name.to_lowercase();
+    let Some(&uses) = seen.get(&key) else {
+        seen.insert(key, 1);
+        return name;
+    };
+    let mut copy = uses + 1;
+    while seen.contains_key(&format!("{key} ({copy})")) {
+        copy += 1;
+    }
+    seen.insert(format!("{key} ({copy})"), 1);
+    seen.insert(key, copy);
+    format!("{name} ({copy})")
 }
 
 fn owner(track: Option<TrackId>) -> CvOwner {
@@ -225,7 +253,7 @@ impl Editor {
         &mut self,
         ui: &mut Ui,
         language: Language,
-        link: CvLink,
+        link: &CvLink,
         input: &mut StudioInput,
     ) {
         let route = CvRouteRef {
@@ -353,16 +381,21 @@ impl Editor {
                 }
                 let query = picker.query.trim().to_lowercase();
                 let mut parameters = Vec::new();
-                for (group, (device, _)) in picker.devices.iter().enumerate() {
-                    let append = |(parameter, info): (usize, ndms_effects::ParameterInfo)| {
-                        if query.is_empty() || info.name.to_lowercase().contains(&query) {
+                for (group, (device, title)) in picker.devices.iter().enumerate() {
+                    let titled = title
+                        .as_ref()
+                        .is_some_and(|title| title.to_lowercase().contains(&query));
+                    let mut seen = HashMap::new();
+                    let append = |(parameter, info): (usize, CvParameterInfo)| {
+                        let name = entry_name(&info.name, parameter, &mut seen, language);
+                        if query.is_empty() || titled || name.to_lowercase().contains(&query) {
                             parameters.push((
                                 group,
                                 CvParameter {
                                     device: *device,
                                     parameter,
                                 },
-                                info.name,
+                                name,
                             ));
                         }
                     };
@@ -400,7 +433,8 @@ impl Editor {
                     .max_height(240.0)
                     .show(ui, |ui| {
                         let mut previous = None;
-                        for (index, &(group, parameter, name)) in parameters.iter().enumerate() {
+                        for (index, (group, parameter, name)) in parameters.iter().enumerate() {
+                            let (group, parameter) = (*group, *parameter);
                             if previous.replace(group) != Some(group)
                                 && let Some(title) = &picker.devices[group].1
                             {
@@ -408,7 +442,7 @@ impl Editor {
                             }
                             let response = ui
                                 .push_id((group, parameter.parameter), |ui| {
-                                    ui.selectable_label(index == picker.selected, name)
+                                    ui.selectable_label(index == picker.selected, name.as_str())
                                 })
                                 .inner;
                             if index == picker.selected && previous_selection != picker.selected {
@@ -494,4 +528,15 @@ pub(super) fn inspect_input(
 
 fn push(input: &mut StudioInput, edit: CvEdit) {
     input.commands.push(Command::EditCv { edit });
+}
+
+#[test]
+fn the_picker_never_shows_a_blank_or_repeated_name() {
+    // ParamPickerModel.cs:139-140 gives this sequence.
+    let mut seen = HashMap::new();
+    let mut name = |raw, index| entry_name(raw, index, &mut seen, Language::English);
+    assert_eq!(name("Gain", 0), "Gain");
+    assert_eq!(name("gain ", 1), "gain (2)");
+    assert_eq!(name("Gain (2)", 2), "Gain (2) (2)");
+    assert_eq!(name(" ", 3), "Parameter 4");
 }

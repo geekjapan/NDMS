@@ -150,9 +150,12 @@ fn signal_filters_hide_ports_and_valid_cv_routes_remain_inspectable() {
     assert!(!canvas.has("Driven Gain · Audio in"));
     assert!(canvas.draws_wire(math, driven));
     assert!(canvas.click(&session, "MIDI").commands.is_empty());
-    assert!(!canvas.has("Transpose"));
+    // An Arpeggiator takes CV as every MIDI effect does (EngineCvTopology.cpp:73-76).
+    assert!(!canvas.has("Transpose · MIDI in"));
+    assert!(canvas.has("Transpose · CV parameter input"));
     assert!(canvas.has("Driven Gain · CV in"));
     assert!(canvas.click(&session, "CV").commands.is_empty());
+    assert!(!canvas.has("Transpose"));
     assert!(!canvas.has("Math 2"));
     assert!(!canvas.has("Driven Gain"));
     assert!(!canvas.draws_wire(math, driven));

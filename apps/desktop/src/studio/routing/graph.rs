@@ -913,7 +913,7 @@ impl Editor {
                                             graph.wires.iter().filter(|wire| wire.to == port)
                                         {
                                             let (Some(link), Some(source)) = (
-                                                wire.cv,
+                                                &wire.cv,
                                                 graph
                                                     .nodes
                                                     .iter()

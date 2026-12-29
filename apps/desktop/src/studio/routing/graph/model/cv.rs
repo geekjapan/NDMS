@@ -2,20 +2,20 @@
 // CV overview follows Nota ModularGlobalGraph.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use ndms_session::{CvDevice, CvLinkIdentity, CvOwner, DeviceKind, ProjectSession, TrackId};
 use serde_json::Value;
 
 use super::{Graph, Jack, Node, NodeId, Strip, Wire, array, index};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::studio::routing::graph) struct CvLink {
     pub(in crate::studio::routing::graph) owner: CvOwner,
     pub(in crate::studio::routing::graph) index: usize,
     pub(in crate::studio::routing::graph) identity: CvLinkIdentity,
     pub(in crate::studio::routing::graph) source: Option<&'static str>,
-    pub(in crate::studio::routing::graph) target: &'static str,
+    pub(in crate::studio::routing::graph) target: Cow<'static, str>,
     pub(in crate::studio::routing::graph) depth: f64,
     pub(in crate::studio::routing::graph) mode: u8,
 }
