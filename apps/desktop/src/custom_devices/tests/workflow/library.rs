@@ -119,6 +119,51 @@ fn f2402_card_saves_renames_uses_saved_version_and_preserves_undo() {
     assert_eq!(project_source(&editor), SECOND);
 }
 
+/// CustomDeviceService.Library.cs:69-88: the new name keeps the permission of the text
+/// it came from, and text that was not allowed still waits.
+#[test]
+fn f2402_save_as_keeps_the_sound_of_an_approved_device_only() {
+    let audio = DeviceKind::Audio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Source.nota");
+    super::super::project_with_effect(&path, FIRST);
+    for approve in [true, false] {
+        let shelf = root.join(format!("library-{approve}"));
+        fs::create_dir(&shelf).unwrap();
+        let mut editor = Editor::open(&path);
+        editor
+            .app
+            .browser
+            .saved_devices
+            .configure(Some(&shelf))
+            .unwrap();
+        editor.click("Custom Audio Effect");
+        editor.click("Inspect saved source");
+        if approve {
+            editor.click("Approve this version");
+            editor.frame(vec![]);
+        }
+        editor.click("Save as…");
+        editor.replace_text("Renamed");
+        editor.click("Save copy");
+        editor.frame(vec![]);
+        let source = Review::read(editor.session(), device(editor.session(), audio))
+            .unwrap()
+            .source
+            .clone();
+        assert!(source.contains("Renamed"));
+        assert_eq!(editor.approved(audio, 0), approve);
+        // The same text from anywhere else needs its own approval.
+        let reopened = root.join(format!("Reopened-{approve}.nota"));
+        assert!(editor.app.save_to(&editor.ctx, &reopened, false));
+        assert!(!Editor::open(&reopened).approved(audio, 0));
+        // The saved copy goes back to the text that was approved here.
+        editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+        assert_eq!(editor.approved(audio, 0), approve);
+    }
+}
+
 #[test]
 fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
     let dir = tempfile::tempdir().unwrap();
@@ -1303,12 +1348,17 @@ fn f2402_save_as_keeps_approvals_separate_across_undo_redo_and_reopen() {
     editor.replace_text("Copy");
     editor.click("Save copy");
     editor.frame(vec![]);
-    assert!(!editor.approved(audio, 0));
+    // Nota allows the renamed text when the old text was allowed
+    // (CustomDeviceService.Library.cs:69-88).
+    assert!(editor.approved(audio, 0));
     assert!(!editor.app.playback.save_custom_approvals(&mut storage));
     editor.app.dispatch(crate::Action::Undo, &editor.ctx);
     assert!(editor.approved(audio, 0));
     editor.app.dispatch(crate::Action::Redo, &editor.ctx);
-    assert!(!editor.approved(audio, 0));
+    assert!(editor.approved(audio, 0));
+    let unremembered = root.join("Unremembered.nota");
+    assert!(editor.app.save_to(&editor.ctx, &unremembered, false));
+    assert!(!Editor::open_with_storage(&unremembered, Some(&storage)).approved(audio, 0));
     editor.frame(vec![]);
     editor.click("Approve and remember on this computer");
     editor.frame(vec![]);

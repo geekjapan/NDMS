@@ -3101,6 +3101,29 @@ impl Desktop {
             self.begin_custom_sample(ctx, stamp, device.id, slot, source)?;
             return Ok(None);
         }
+        if let Action::ClearSample {
+            stamp,
+            device,
+            slot,
+        } = action
+        {
+            let clear = ndms_session::Command::SetCustomDeviceSample {
+                device: device.id,
+                slot,
+                wav: None,
+            };
+            let preview = session
+                .preview(stamp, std::slice::from_ref(&clear))
+                .map_err(|error| error.to_string())?;
+            self.playback.cover_own_custom_edit(
+                session,
+                device.id,
+                preview.document(),
+                custom_devices::OwnEdit::Samples,
+            );
+            self.dispatch(crate::Action::Commands(vec![clear]), ctx);
+            return Ok(None);
+        }
         if let Action::Export {
             stamp,
             device,
@@ -3126,6 +3149,7 @@ impl Desktop {
         } = action
         {
             let used = matches!(intent, Card::UseSaved);
+            let renames = matches!(intent, Card::SaveAs(_));
             let preview = self.browser.saved_devices.apply_card(
                 session,
                 stamp,
@@ -3136,6 +3160,14 @@ impl Desktop {
             )?;
             let library = self.browser.saved_devices.card(&review)?;
             if let Some(preview) = preview {
+                if renames {
+                    self.playback.cover_own_custom_edit(
+                        session,
+                        device.id,
+                        preview.document(),
+                        custom_devices::OwnEdit::Rename,
+                    );
+                }
                 let mut accepted = false;
                 self.edit(ctx, |session| {
                     let result = session.commit_preview(preview);

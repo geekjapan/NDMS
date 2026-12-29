@@ -477,6 +477,7 @@ fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants
         .find(|pos| (pos.y - bound.y).abs() < 5.0)
         .unwrap();
     editor.click_at(remove);
+    editor.frame(vec![]);
     editor.verify(true, false);
     editor.approve_all();
     editor.verify(true, true);

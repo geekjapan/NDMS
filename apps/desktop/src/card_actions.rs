@@ -29,6 +29,7 @@ pub(super) use strata::Capture;
 pub(super) struct Job {
     storing_loop: bool,
     rack_sample: Option<PreparedSampleTarget>,
+    custom_sample: Option<ndms_session::DeviceId>,
     result: Receiver<Result<Completed, String>>,
 }
 
@@ -174,6 +175,7 @@ impl Desktop {
             result,
             storing_loop,
             rack_sample: None,
+            custom_sample: None,
         });
         Ok(())
     }
@@ -275,6 +277,9 @@ impl Desktop {
                 edit: Box::new(edit),
             })
         })?;
+        if let Some(job) = &mut self.card_job {
+            job.custom_sample = Some(device);
+        }
         self.status("Preparing the instrument sample…");
         Ok(())
     }
@@ -600,10 +605,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let (storing_loop, rack_sample) = self
-            .card_job
-            .take()
-            .map_or((false, None), |job| (job.storing_loop, job.rack_sample));
+        let (storing_loop, rack_sample, custom_sample) =
+            self.card_job.take().map_or((false, None, None), |job| {
+                (job.storing_loop, job.rack_sample, job.custom_sample)
+            });
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -653,6 +658,14 @@ impl Desktop {
                 let previous = rack_sample.map(|_| workspace.session.document_identity());
                 let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
                     .then(|| crate::RoutingEdit::before(&workspace.session));
+                if let Some(device) = custom_sample {
+                    self.playback.cover_own_custom_edit(
+                        &workspace.session,
+                        device,
+                        edit.document(),
+                        crate::custom_devices::OwnEdit::Samples,
+                    );
+                }
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
                         if let Some(previous) = previous {

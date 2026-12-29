@@ -177,6 +177,141 @@ fn f2392_missing_wav_keeps_the_other_slot_audible_and_can_be_repaired() {
     assert_eq!(reopened.render(), expected);
 }
 
+fn level_wav(level: f32) -> Vec<u8> {
+    let mut wav = mono_wav();
+    for frame in [44, 48] {
+        wav[frame..frame + 4].copy_from_slice(&level.to_le_bytes());
+    }
+    wav
+}
+
+/// Nota trusts a source, so its samples come and go without a new approval
+/// (CustomDeviceService.cs:408-450). NDMS keeps the approval only for the edit
+/// that the user makes on the device itself.
+#[test]
+fn f2392_loading_and_removing_a_sample_keeps_the_approval() {
+    let kind = DeviceKind::Instrument;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("source.nota");
+    project(&path);
+    let wav = root.join("half.wav");
+    std::fs::write(&wav, level_wav(0.5)).unwrap();
+    let mut editor = Editor::open(&path);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let full = editor.render();
+    assert_ne!(full, [[0.0; 2]; 128]);
+    let half = full.map(|frame| frame.map(|v| v * 0.5));
+    let silent = [[0.0; 2]; 128];
+    editor.click("Sample slots");
+    pick(&mut editor, &wav);
+    finish(&mut editor);
+    assert!(editor.approved(kind, 0), "loading a sample");
+    assert_eq!(editor.render(), half);
+    editor.frame(vec![]);
+    editor.frame(vec![]);
+    let shapes = editor.frame(vec![]);
+    let bound = super::text_positions(&shapes, "Slot 1 · Bound")
+        .next()
+        .unwrap();
+    let remove = super::text_positions(&shapes, "Remove")
+        .find(|pos| (pos.y - bound.y).abs() < 5.0)
+        .unwrap();
+    editor.click_at(remove);
+    editor.frame(vec![]);
+    assert!(editor.approved(kind, 0), "removing a sample");
+    assert_eq!(editor.render(), silent);
+    // Undo and redo move between versions that this approval already covered.
+    for (action, sound) in [
+        (crate::Action::Undo, half),
+        (crate::Action::Undo, full),
+        (crate::Action::Redo, half),
+        (crate::Action::Redo, silent),
+    ] {
+        editor.app.dispatch(action, &editor.ctx);
+        assert!(editor.approved(kind, 0));
+        assert_eq!(editor.render(), sound);
+    }
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    editor.frame(vec![]);
+    editor.click("Revoke approval");
+    editor.frame(vec![]);
+    assert!(!editor.approved(kind, 0));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert!(
+        !editor.approved(kind, 0),
+        "a revoked approval stays revoked"
+    );
+    assert_eq!(editor.render(), silent);
+}
+
+#[test]
+fn f2392_a_sample_edit_never_creates_an_approval() {
+    let kind = DeviceKind::Instrument;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("source.nota");
+    project(&path);
+    let wav = root.join("half.wav");
+    std::fs::write(&wav, level_wav(0.5)).unwrap();
+    let store = super::MemoryStorage::default();
+
+    // A source that nobody has approved stays silent with its new sample.
+    let mut unknown = Editor::open_with_storage(&path, Some(&store));
+    unknown.click("Custom Instrument");
+    unknown.click("Inspect saved source");
+    unknown.click("Sample slots");
+    pick(&mut unknown, &wav);
+    finish(&mut unknown);
+    assert!(!unknown.approved(kind, 0));
+    assert_eq!(unknown.render(), [[0.0; 2]; 128]);
+
+    // An edit that comes from elsewhere is not the user's edit on this device.
+    let mut editor = Editor::open_with_storage(&path, Some(&store));
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve and remember on this computer");
+    editor.frame(vec![]);
+    let id = device(editor.session(), kind).id;
+    let outside = |wav| {
+        crate::Action::Commands(vec![ndms_session::Command::SetCustomDeviceSample {
+            device: id,
+            slot: 0,
+            wav,
+        }])
+    };
+    editor
+        .app
+        .dispatch(outside(Some(level_wav(0.25))), &editor.ctx);
+    assert!(!editor.approved(kind, 0));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert!(editor.approved(kind, 0), "the remembered version");
+
+    // The kept approval covers this open project only. Another session asks again,
+    // and so does a bundle whose files were rewritten after it was saved.
+    editor.frame(vec![]);
+    editor.click("Sample slots");
+    pick(&mut editor, &wav);
+    finish(&mut editor);
+    assert!(editor.approved(kind, 0));
+    let mut store = store;
+    eframe::App::save(&mut editor.app, &mut store);
+    let saved = root.join("saved.nota");
+    assert!(editor.app.save_to(&editor.ctx, &saved, false));
+    assert!(editor.approved(kind, 0));
+    let mut reopened = Editor::open_with_storage(&saved, Some(&store));
+    assert!(!reopened.approved(kind, 0));
+    assert_eq!(reopened.render(), [[0.0; 2]; 128]);
+    let sample = format!("custom/samples/{}.wav", ProgramDigest::of(&level_wav(0.5)));
+    std::fs::write(saved.join(sample), level_wav(0.75)).unwrap();
+    let mut rewritten = Editor::open_with_storage(&saved, Some(&store));
+    assert!(!rewritten.approved(kind, 0));
+    assert_eq!(rewritten.render(), [[0.0; 2]; 128]);
+}
+
 #[test]
 fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
     use crate::browser::{BrowserAudio, kit_samples};
@@ -353,7 +488,8 @@ fn f2392_picking_a_long_wav_is_one_edit_and_a_stale_job_cannot_replace_the_newer
     assert_eq!(editor.session().stamp(), expected);
     finish(&mut editor);
     assert_eq!(editor.session().stamp().revision, expected.revision + 1);
-    assert!(!editor.approved(DeviceKind::Instrument, 0));
+    // Nota trusts the source whatever its samples are (CustomDeviceService.cs:408-450).
+    assert!(editor.approved(DeviceKind::Instrument, 0));
     let kind = DeviceKind::Instrument;
     let source =
         crate::custom_devices::Review::read(editor.session(), device(editor.session(), kind))

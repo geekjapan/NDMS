@@ -1717,6 +1717,18 @@ impl Playback {
         Ok(Some(notice))
     }
 
+    /// See [`custom_devices::Approvals::cover_own_edit`].
+    pub(crate) fn cover_own_custom_edit(
+        &mut self,
+        session: &ProjectSession,
+        device: ndms_session::DeviceId,
+        after: &ProjectDocument,
+        edit: custom_devices::OwnEdit,
+    ) {
+        self.custom_permissions
+            .cover_own_edit(session, device, after, edit);
+    }
+
     pub(crate) fn load_custom_approvals(&mut self, storage: Option<&dyn eframe::Storage>) {
         self.custom_permissions.load(storage);
     }

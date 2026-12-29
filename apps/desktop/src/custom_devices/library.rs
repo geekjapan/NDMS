@@ -688,6 +688,13 @@ fn differs(entry: &Entry, review: &Review, source: ProgramDigest) -> bool {
         })
 }
 
+/// Whether `renamed` is `source` with only its device name changed by [`rename_source`].
+pub(super) fn is_renamed(source: &str, renamed: &str) -> bool {
+    package::name(renamed)
+        .and_then(|name| rename_source(source, &name))
+        .is_ok_and(|expected| expected == renamed)
+}
+
 fn rename_source(source: &str, name: &str) -> Result<String, String> {
     if ndms_session::device_patch::DevicePatch::looks_like(source) {
         let mut patch: serde_json::Value =

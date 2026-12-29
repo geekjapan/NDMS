@@ -20,7 +20,7 @@ pub(crate) use review_targets::{
 };
 pub(crate) use source_share::ReviewedAudioSource;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -92,6 +92,11 @@ pub(crate) enum Action {
         device: Device,
         slot: u8,
         source: crate::browser::AudioDrop,
+    },
+    ClearSample {
+        stamp: Stamp,
+        device: Device,
+        slot: u8,
     },
     Export {
         stamp: Stamp,
@@ -186,9 +191,21 @@ struct BundleIdentity {
     samples: Option<[[u8; 32]; 8]>,
 }
 
+/// An edit that the user makes on an approved device in this app.
+#[derive(Clone, Copy)]
+pub(crate) enum OwnEdit {
+    Samples,
+    Rename,
+}
+
 struct Consent {
     instance: u64,
     key: Key,
+    /// The versions of this device that the approval covers: the reviewed one and those
+    /// that an [`OwnEdit`] made from it. Undo and redo move between them.
+    covered: BTreeSet<Key>,
+    /// The revision at which an own edit may bring back a sample that was missing.
+    reloads: Option<Stamp>,
     review: Arc<Review>,
     program: Program,
     token: Option<Approval>,
@@ -396,26 +413,90 @@ impl Approvals {
     }
 
     pub(crate) fn refresh(&mut self, session: &ProjectSession) {
+        let now = session.stamp();
+        let mut lapsed = Vec::new();
         self.active.retain(|_, grant| {
             if !grant.review.matches(session) {
+                if grant.covered.len() > 1 && grant.review.generation == now.generation {
+                    lapsed.push((grant.review.target, std::mem::take(&mut grant.covered)));
+                }
                 return false;
             }
-            if grant.source_stamp != session.stamp() {
+            if grant.source_stamp != now {
                 if grant.review.needs_sample_reload(|i| {
                     matches!(
                         bundle::sample_info(session.document(), grant.review.samples[i]),
                         bundle::SampleInfo::Missing
                     )
                 }) {
+                    if grant.reloads.is_some_and(|stamp| {
+                        stamp.generation == now.generation && stamp.revision + 1 == now.revision
+                    }) {
+                        lapsed.push((grant.review.target, std::mem::take(&mut grant.covered)));
+                    }
                     return false;
                 }
                 grant.revoke_tail();
-                grant.source_stamp = session.stamp();
+                grant.source_stamp = now;
                 grant.source_lease = Arc::new(());
             }
             true
         });
+        for (target, covered) in lapsed {
+            if let Ok(review) = Review::read(session, target)
+                && let Ok(key) = review.key()
+                && covered.contains(&key)
+                && self.activate(session, review, key).is_ok()
+                && let Some(grant) = self.active.get_mut(&target.key())
+            {
+                grant.covered = covered;
+            }
+        }
         self.restore(session);
+    }
+
+    /// Let the approval of `device` also cover `after`, the previewed result of an edit
+    /// that the user makes on it in this app. Nota trusts a source whatever its samples
+    /// are, and allows the text that Save as renames (CustomDeviceService.cs:408-450,
+    /// CustomDeviceService.Library.cs:69-88). The approval covers that exact version and
+    /// ends with the open project.
+    pub(crate) fn cover_own_edit(
+        &mut self,
+        session: &ProjectSession,
+        device: DeviceId,
+        after: &ProjectDocument,
+        edit: OwnEdit,
+    ) {
+        let Some(grant) = self.active.get_mut(&GrantKey::Track(device)) else {
+            return;
+        };
+        let before = &grant.review;
+        if grant.source_stamp != session.stamp() || !before.matches(session) {
+            return;
+        }
+        let Some((position, _)) = resolve(session, before.target) else {
+            return;
+        };
+        let row = position.get(after.manifest());
+        let Ok(stored) = bundle::read(after, row) else {
+            return;
+        };
+        let kind = grant.program.kind();
+        let review = Review::from_bundle(session, after, before.target, row, stored, kind);
+        let own = match edit {
+            OwnEdit::Samples => {
+                review.identity.source == before.identity.source
+                    && review.identity.program == before.identity.program
+            }
+            OwnEdit::Rename => {
+                review.identity.samples == before.identity.samples
+                    && library::is_renamed(&before.source, &review.source)
+            }
+        };
+        if own && let Ok(key) = review.key() {
+            grant.covered.insert(key);
+            grant.reloads = Some(session.stamp());
+        }
     }
 
     pub(crate) fn apply(
@@ -427,6 +508,7 @@ impl Approvals {
             Action::Inspect { stamp, .. }
             | Action::Export { stamp, .. }
             | Action::LoadSample { stamp, .. }
+            | Action::ClearSample { stamp, .. }
             | Action::Library { stamp, .. }
             | Action::Approve { stamp, .. }
             | Action::Remember { stamp, .. }
@@ -457,7 +539,9 @@ impl Approvals {
                 })
             }
             Action::Export { .. } => Err("Export through the device editor.".into()),
-            Action::LoadSample { .. } => Err("Load the sample through the device editor.".into()),
+            Action::LoadSample { .. } | Action::ClearSample { .. } => {
+                Err("Change the sample through the device editor.".into())
+            }
             Action::Library { .. } => Err("Use the local device library.".into()),
             Action::Approve { review, .. } | Action::Remember { review, .. } => {
                 if !review.matches(session) {
@@ -603,6 +687,8 @@ impl Approvals {
         Ok(Consent {
             instance,
             key,
+            covered: BTreeSet::from([key]),
+            reloads: None,
             review,
             program,
             token: Some(token),

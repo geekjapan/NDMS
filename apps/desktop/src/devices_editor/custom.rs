@@ -818,11 +818,8 @@ impl Inspector {
                                 self.file_request = Some((stamp, device, Asset::Sample(slot)));
                             }
                             if !empty && ui.button("Remove").clicked() {
-                                commands.push(Command::SetCustomDeviceSample {
-                                    device: device.id,
-                                    slot,
-                                    wav: None,
-                                });
+                                self.request = Some(Action::ClearSample { stamp, device, slot });
+                                ui.ctx().request_repaint();
                             }
                         });
                         if declared.is_some()
