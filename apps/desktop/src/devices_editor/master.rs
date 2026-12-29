@@ -35,6 +35,24 @@ impl DeviceEditor {
                 });
             }
         });
+        if self.master_only_body(ui, card, chain) {
+            return;
+        }
+        let layout = CardLayout {
+            xl: size == xl::Size::Xl,
+            ..CardLayout::default()
+        };
+        self.card_body(ui, card, chain, commands, layout);
+    }
+
+    /// Plug-ins and custom effects on the Master keep their own approval. Reports whether the
+    /// card is one of them.
+    pub(super) fn master_only_body(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+    ) -> bool {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -44,16 +62,9 @@ impl DeviceEditor {
         ))]
         if super::is_plugin(card) {
             self.plugins.show_master_parameters(ui, chain.session, card);
-            return;
+            return true;
         }
-        if crate::custom_devices::kind(card.stage, card.value).is_some() {
-            // The approval window reviews and runs the Master's custom effects.
-            return;
-        }
-        let layout = CardLayout {
-            xl: size == xl::Size::Xl,
-            ..CardLayout::default()
-        };
-        self.card_body(ui, card, chain, commands, layout);
+        // The approval window reviews and runs the Master's custom effects.
+        crate::custom_devices::kind(card.stage, card.value).is_some()
     }
 }

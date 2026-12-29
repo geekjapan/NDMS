@@ -132,8 +132,9 @@ impl ProjectSession {
     ) -> Result<i32, SessionError> {
         let owner = owner.into();
         let track = owner.track_index(&self.current.ids)?;
-        let row = super::channel(self.document().manifest(), track).ok_or(MISSING)?;
-        let id = items(&row["modulators"])
+        let row = super::channel(self.document().manifest(), track);
+        let id = row
+            .map_or(&[][..], |row| items(&row["modulators"]))
             .iter()
             .filter_map(|row| integer(row, "id", -1).and_then(|id| i32::try_from(id).ok()))
             .max()

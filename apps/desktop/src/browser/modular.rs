@@ -58,13 +58,16 @@ impl Browser {
         menu: impl FnOnce(&mut Ui),
     ) {
         let session = target.session;
-        let track = target.selected_track.filter(|track| {
-            !target.master_selected
-                && session.track_index(*track).is_some_and(|index| {
+        let track = if target.master_selected {
+            Some(TrackId::MASTER)
+        } else {
+            target.selected_track.filter(|track| {
+                session.track_index(*track).is_some_and(|index| {
                     let frozen = &session.document().manifest()["tracks"][index]["frozenState"];
                     frozen.is_null() || frozen == ""
                 })
-        });
+            })
+        };
 
         ui.label(strong("Modular nodes", 14.0));
         let (count, search) = results::search(

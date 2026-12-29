@@ -67,6 +67,13 @@ pub(in crate::studio) struct Editor {
     palette_node: Option<(NodeId, Option<Pos2>)>,
 }
 
+fn select(node: &Node, input: &mut StudioInput) {
+    match node.track() {
+        Some(TrackId::MASTER) => input.select_master = true,
+        track => input.select_track = track,
+    }
+}
+
 // Nota ModularView.IslandNode counts one source and one output per track.
 fn track_summary(strip: &Strip<'_>, language: Language) -> String {
     use crate::song::array;
@@ -153,7 +160,7 @@ impl Editor {
         self.summaries = false;
         self.signals.cv = true;
         self.selected_paths = false;
-        let node = NodeId::Modulator(Some(track), id);
+        let node = NodeId::Modulator((track != TrackId::MASTER).then_some(track), id);
         self.palette_node = Some((node, position));
         self.front = Some(node);
     }
@@ -274,7 +281,7 @@ impl Editor {
         let mut scroll_to = self.reveal.take().filter(|id| {
             graph.nodes.iter().any(|node| {
                 node.id == *id
-                    && scope.is_none_or(|track| node.owner == Some(track))
+                    && scope.is_none_or(|track| node.track() == Some(track))
                     && self.signals.shows_node(node)
             })
         });
@@ -325,7 +332,7 @@ impl Editor {
                 {
                     self.focused = Some(node.id);
                     scroll_to = Some(node.id);
-                    input.select_track = node.owner;
+                    select(node, input);
                 }
             }
             if self.no_match {
@@ -370,7 +377,10 @@ impl Editor {
             .filter(|(id, _)| graph.nodes.iter().any(|node| node.id == *id));
         let mut nodes: Vec<_> = if let Some(track) = scope {
             layout.track_nodes(
-                graph.nodes.iter().filter(|node| node.owner == Some(track)),
+                graph
+                    .nodes
+                    .iter()
+                    .filter(|node| node.track() == Some(track)),
                 graph,
             )
         } else {
@@ -580,10 +590,8 @@ impl Editor {
                         continue;
                     }
                     let device = scope.and_then(|track| {
-                        let NodeId::Device(id) = node.id else {
-                            return None;
-                        };
-                        Some((track, id, graph.devices.get(&id)?))
+                        let (id, controls) = graph.controls(node.id)?;
+                        Some((track, id, controls))
                     });
                     let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
                     let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
@@ -622,7 +630,7 @@ impl Editor {
 
                     let painter = ui.painter();
                     let active = focused.map_or_else(
-                        || selected.is_some() && node.owner == selected,
+                        || selected.is_some() && node.track() == selected,
                         |id| id == node.id,
                     );
                     painter.rect_filled(rect, 6.0, theme::PANEL);
@@ -679,7 +687,7 @@ impl Editor {
 
                     if header_response.clicked() {
                         self.focused = Some(node.id);
-                        input.select_track = node.owner;
+                        select(node, input);
                     }
                     let moved = header_response.drag_delta();
                     let resized = grip_response.drag_delta();
@@ -1162,10 +1170,10 @@ impl Editor {
                 origin
             });
         if let Some(source) = locate {
-            if scope.is_some() && source.owner.is_none() {
+            if scope.is_some() && source.track().is_none() {
                 self.view = View::Global;
             }
-            input.select_track = source.owner;
+            select(source, input);
             self.reveal = Some(source.id);
             self.patch = None;
             ui.ctx().request_repaint();

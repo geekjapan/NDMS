@@ -35,7 +35,7 @@ impl Surface {
         self.frame(session, vec![key]).commands
     }
 
-    fn shows(&self, name: &str) -> bool {
+    pub(super) fn shows(&self, name: &str) -> bool {
         self.tree
             .nodes
             .iter()

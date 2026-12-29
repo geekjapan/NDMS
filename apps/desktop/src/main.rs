@@ -228,6 +228,15 @@ impl Workspace {
         self.arrangement.selection.map(|selection| selection.track)
     }
 
+    /// Modular also opens the Master, as Nota does (ModularView.cs:444).
+    fn modular_track(&self) -> Option<TrackId> {
+        if self.arrangement.master_selected {
+            Some(TrackId::MASTER)
+        } else {
+            self.selected_track()
+        }
+    }
+
     fn playable(&self) -> bool {
         matches!(self.assets.validation, Some(Ok(frames)) if frames > 0)
     }
@@ -3894,8 +3903,7 @@ impl Desktop {
                     || self.recording.busy()
                     || self.pending_project_save.is_some()
                     || !self.workspace.as_ref().is_some_and(|workspace| {
-                        !workspace.arrangement.master_selected
-                            && workspace.selected_track() == Some(insert.track)
+                        workspace.modular_track() == Some(insert.track)
                             && workspace.session.stamp() == insert.stamp
                     })
                 {
@@ -5804,7 +5812,7 @@ impl Desktop {
                 && let Some(ws) = &self.workspace
                 && let Some(commands) =
                     self.studio
-                        .modular_shortcut(ctx, shortcuts, &ws.session, ws.selected_track())
+                        .modular_shortcut(ctx, shortcuts, &ws.session, ws.modular_track())
             {
                 if !commands.is_empty() {
                     actions.push(Action::PanelCommands(ws.session.stamp(), commands));

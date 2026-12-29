@@ -219,3 +219,21 @@ fn master_has_modulators_too() {
         json!([])
     );
 }
+
+#[test]
+fn a_song_without_a_master_entry_takes_a_master_modulator() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest.as_object_mut().unwrap().remove("master");
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let id = session
+        .add_modulator(session.stamp(), ndms_session::TrackId::MASTER, 0)
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["master"]["modulators"],
+        json!([{"id": id, "kind": 0}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(*session.document().manifest(), before);
+}

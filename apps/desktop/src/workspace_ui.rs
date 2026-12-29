@@ -1205,7 +1205,7 @@ impl Desktop {
                         self.studio.show_modular(
                             ui,
                             &workspace.session,
-                            workspace.selected_track(),
+                            workspace.modular_track(),
                             self.playback.cue_output().as_deref(),
                             language,
                             crate::studio::ModularCards {

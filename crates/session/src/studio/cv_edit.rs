@@ -646,6 +646,10 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
     match action {
         CvEdit::AddModulator { owner, id, kind } => {
             let track = owner.track_index(&edit.ids)?;
+            // An old song may lack the entry of the Master.
+            if track.is_none() && edit.manifest["master"].is_null() {
+                edit.manifest["master"] = json!({});
+            }
             let row = channel_mut(&mut edit.manifest, track)?;
             if id < 0 || kind > 6 || (!row["frozenState"].is_null() && row["frozenState"] != "") {
                 return Err(SessionError::InvalidEdit(

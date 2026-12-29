@@ -26,7 +26,12 @@ fn track_diagram(session: &ProjectSession) -> Surface {
 }
 
 impl Surface {
-    fn enter(&mut self, session: &ProjectSession, name: &str, value: f64) -> Vec<Command> {
+    pub(super) fn enter(
+        &mut self,
+        session: &ProjectSession,
+        name: &str,
+        value: f64,
+    ) -> Vec<Command> {
         let request = accesskit::ActionRequest {
             action: accesskit::Action::SetValue,
             target: self.node(name).0,

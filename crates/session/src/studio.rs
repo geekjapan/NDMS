@@ -26,7 +26,11 @@ pub enum CvOwner {
 
 impl From<TrackId> for CvOwner {
     fn from(track: TrackId) -> Self {
-        Self::Track { track }
+        if track == TrackId::MASTER {
+            Self::Master
+        } else {
+            Self::Track { track }
+        }
     }
 }
 

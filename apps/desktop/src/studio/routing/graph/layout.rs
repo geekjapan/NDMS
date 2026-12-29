@@ -74,9 +74,7 @@ impl Layout {
             .map(|node| {
                 let row = row(node);
                 let mut placement = Placement::default_for(node, row);
-                if let NodeId::Device(id) = node.id
-                    && let Some(device) = graph.devices.get(&id)
-                {
+                if let Some((_, device)) = graph.controls(node.id) {
                     placement.size = card_dimensions(self.card_size(node.id, device.has_small));
                 }
                 if node.scope.is_none()

@@ -33,18 +33,14 @@ impl crate::studio::StudioState {
             editor.fit = true;
             return Some(Vec::new());
         }
-        let NodeId::Device(device) = editor.focused? else {
-            return None;
-        };
-        let node = graph
-            .nodes
-            .iter()
-            .find(|node| node.id == NodeId::Device(device))?;
-        if !editor.signals.shows_node(node) || editor.scope.is_some() && editor.scope != node.owner
+        let focused = editor.focused?;
+        let (device, controls) = graph.controls(focused)?;
+        let node = graph.nodes.iter().find(|node| node.id == focused)?;
+        if !editor.signals.shows_node(node)
+            || editor.scope.is_some() && editor.scope != node.track()
         {
             return None;
         }
-        let controls = graph.devices.get(&device)?;
         ctx.input_mut(|i| prefs.consume(i, Shortcut::ModularBypass))
             .then(|| controls.toggle_bypass(device).into_iter().collect())
     }
