@@ -661,6 +661,7 @@ impl Processor for Eq {
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
+        self.quiet_frames = 0;
         let index = index as usize;
         let value = clamp_parameter(index, value);
         if self.params[index] != value {
@@ -669,7 +670,6 @@ impl Processor for Eq {
             }
             self.params[index] = value;
             self.dirty = true;
-            self.quiet_frames = 0;
             if let Some(meter) = &self.meter {
                 meter.controls(
                     self.params[59],
