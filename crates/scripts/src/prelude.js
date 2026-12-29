@@ -76,6 +76,9 @@
       nota[name] = args => reference(name, args ?? {});
     }
   }
+  if (reads.some(([name]) => name === 'controller_sent')) {
+    nota.controller_sent = args => stage('controller_sent', args, checkNumber);
+  }
   if (reads.some(([name]) => name === 'preview_theme')) {
     nota.preview_theme = args => stage('preview_theme', args, checkNumber);
   }

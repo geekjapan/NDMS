@@ -23,6 +23,7 @@ mod appearance;
 mod authoring;
 mod code_editor;
 mod event_watch;
+mod host_tools;
 mod library;
 mod midi_runs;
 mod project_trust;
@@ -55,6 +56,7 @@ pub(crate) struct ScriptPanel {
     pending_approval: Option<PendingApproval>,
     pending: Option<Pending>,
     confirmation: Option<RunConfirmation>,
+    host_job: Option<host_tools::Running>,
     watch: Option<event_watch::EventWatch>,
     feedback: Option<Result<Completion, String>>,
     draft: Option<authoring::Draft>,
@@ -218,6 +220,7 @@ struct Review {
     share_source: bool,
     share_versions: Option<Arc<()>>,
     appearance: appearance::Access,
+    host_tools: host_tools::Access,
     share_samples: Option<Arc<SamplePublication>>,
     sample_import: Option<samples::Selection>,
     mosaic_import: Option<crate::mcp_host::mosaic_import::Selection>,
@@ -572,6 +575,7 @@ impl Review {
             share_source: false,
             share_versions: None,
             appearance: appearance::Access::default(),
+            host_tools: host_tools::Access::default(),
             share_samples: None,
             sample_import: None,
             mosaic_import: None,
@@ -720,6 +724,7 @@ impl Review {
         self.share_source = false;
         self.share_versions = None;
         self.appearance = appearance::Access::default();
+        self.host_tools = host_tools::Access::default();
         self.share_samples = None;
         self.sample_import = None;
         self.mosaic_import = None;
@@ -1404,6 +1409,7 @@ impl ScriptPanel {
     }
 
     pub(crate) fn suspend_for_capture(&mut self, keep_recorder: bool) {
+        self.clear_host_tools();
         self.project_trust.close();
         self.stop_event_watch();
         if !keep_recorder
@@ -1453,6 +1459,7 @@ impl ScriptPanel {
     }
 
     pub(crate) fn revoke_review(&mut self) {
+        self.clear_host_tools();
         if self.awaiting_recorder() {
             self.feedback = None;
         }
@@ -1792,6 +1799,7 @@ impl ScriptPanel {
                         );
                     });
                 }
+                review.host_tools.controls(ui, mcp_server, session.stamp());
                 let publication = mcp_server.and_then(McpServer::script_sample_publication);
                 if review.bundle.kind() == BundleScriptKind::JavaScript {
                     ui.add_enabled_ui(enabled && !busy && review.mosaic_import.is_none(), |ui| {
@@ -1917,6 +1925,8 @@ impl ScriptPanel {
                     let (message, button) = crate::mcp_host::appearance::prompt(request);
                     ui.strong(message);
                     [button, "Cancel"]
+                } else if let Some((name, args)) = confirmation.staged.host_request() {
+                    host_tools::prompt(ui, name, args)
                 } else if let Some(action) = confirmation.staged.midi_controller_action() {
                     use ndms_scripts::MidiControllerAction::*;
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2236,6 +2246,15 @@ impl ScriptPanel {
                 });
             });
         }
+        if self.host_job.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Waiting for the local host…");
+                if ui.button("Cancel request").clicked() {
+                    intent = Some(Intent::Cancel);
+                }
+            });
+        }
         if self.pending.is_some() {
             ui.horizontal(|ui| {
                 if let Some(pending) = &self.pending
@@ -2530,6 +2549,9 @@ impl ScriptPanel {
             Intent::StartWatch => self.start_event_watch(session)?,
             Intent::StopWatch => self.stop_event_watch(),
             Intent::Cancel => {
+                if self.host_job.take().is_some() {
+                    return Err("Script host request cancelled.".into());
+                }
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
                 }
@@ -2827,7 +2849,10 @@ impl ScriptPanel {
                 .and_then(|run| run.with_transport(session, transport))
                 .map_err(|error| error.to_string())?;
                 let run = if can_history {
-                    run.with_history_actions(session)
+                    review
+                        .host_tools
+                        .attach(run)
+                        .and_then(|run| run.with_history_actions(session))
                         .map_err(|error| error.to_string())?
                 } else {
                     run
@@ -2964,6 +2989,7 @@ impl ScriptPanel {
 
     fn busy(&self) -> bool {
         self.pending_approval.is_some()
+            || self.host_job.is_some()
             || self.pending.is_some()
             || self.confirmation.is_some()
             || self.preparing_voice()
@@ -3002,7 +3028,7 @@ impl ScriptPanel {
             &ProjectSession,
             &ScriptControllerRun,
             &ndms_scripts::MidiControllerAction,
-        ) -> Result<(), ScriptError>,
+        ) -> Result<Value, ScriptError>,
     ) {
         let Intent::ResolveEdits { id, confirm: true } = action.intent else {
             return;
@@ -3030,7 +3056,7 @@ impl ScriptPanel {
                 .as_ref()
                 .ok_or("Script approval was revoked.")?;
             let outcome = host
-                .commit_midi_controller_action(
+                .commit_midi_controller_with_result(
                     session,
                     staged,
                     &run.cancel,
@@ -3193,6 +3219,7 @@ impl ScriptPanel {
         devices: &mut crate::devices_editor::DeviceEditor,
     ) -> bool {
         self.sync_project(session);
+        self.poll_host(session, ctx);
         self.poll_approval(session, ctx);
         self.poll_project_approval(session, ctx);
         if let Some(Ok(completion)) = &mut self.feedback
@@ -3340,6 +3367,7 @@ impl ScriptPanel {
                 } else if staged.history_action().is_some()
                     || staged.transport_action().is_some()
                     || staged.midi_controller_action().is_some()
+                    || staged.host_request().is_some()
                     || staged.mosaic_destination().is_some()
                     || staged.theme_action().is_some()
                     || !staged.destructive_operations().is_empty()

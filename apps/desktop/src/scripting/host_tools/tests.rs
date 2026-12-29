@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::{Action, Desktop, Workspace};
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+fn dispatch(app: &mut Desktop, ctx: &Context, intent: Intent) {
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.dispatch(Action::Script(ScriptAction { stamp, intent }), ctx);
+}
+
+fn setup(ctx: &Context, doc: ProjectDocument) -> Desktop {
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(doc, ctx, false));
+    app.show_welcome = false;
+    app.scripts_visible = true;
+    app.mcp.server = Some(McpServer::start(0).unwrap());
+    app.tick_mcp(ctx);
+    dispatch(&mut app, ctx, Intent::Review(0));
+    dispatch(&mut app, ctx, Intent::Approve);
+    super::super::tests::wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        ctx,
+    );
+    app
+}
+
+fn grant(app: &mut Desktop, name: &'static str) {
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let (version, names) = app.mcp.server.as_ref().unwrap().script_host_tools(stamp);
+    assert!(names.contains(&name), "{names:?}");
+    app.scripts
+        .review
+        .as_mut()
+        .unwrap()
+        .host_tools
+        .set(version, name, true);
+}
+
+fn run(app: &mut Desktop, ctx: &Context, arguments: Value) -> Option<u64> {
+    app.scripts.review.as_mut().unwrap().arguments = arguments.to_string();
+    dispatch(app, ctx, Intent::Run);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.scripts.pending.is_some() {
+        assert!(Instant::now() < deadline);
+        app.scripts
+            .poll(&mut app.workspace.as_mut().unwrap().session, ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.scripts
+        .confirmation
+        .as_ref()
+        .map(|confirmation| confirmation.id)
+}
+
+fn result(app: &Desktop) -> &Value {
+    &app.scripts
+        .feedback
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .outcome
+        .result
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_virtual_ports_require_permission_review_and_drain_only_on_confirmation() {
+    let (_root, _, project) = super::super::tests::fixture(
+        br#"tool({can:'change', params:{send:yesNo(false)}, run({send}){
+        if (send) return nota.controller_inject({portName:'Synthetic',bytes:'B0 07 7F'});
+        return nota.controller_sent({portName:'Synthetic'});
+    }});"#,
+    );
+    let ctx = Context::default();
+    let mut manifest = project.document().manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"volume":0.5,"instrument":{"kind":0}}]);
+    let mut app = setup(
+        &ctx,
+        project.document().clone().with_manifest(manifest).unwrap(),
+    );
+    let send = json!({"send":true});
+    let receive = json!({"send":false});
+    let has_port = |app: &Desktop| app.midi_monitor.has_test_port("test:Synthetic");
+    assert!(run(&mut app, &ctx, send.clone()).is_none());
+    assert!(!has_port(&app));
+    app.mcp
+        .host
+        .controllers
+        .allow_script_simulation_for_test(true);
+    app.tick_mcp(&ctx);
+    assert!(run(&mut app, &ctx, send.clone()).is_none());
+    grant(&mut app, "controller_inject");
+    let id = run(&mut app, &ctx, send.clone()).unwrap();
+    assert!(!has_port(&app));
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: false });
+    assert!(!has_port(&app));
+    let id = run(&mut app, &ctx, send.clone()).unwrap();
+    app.mcp
+        .host
+        .controllers
+        .allow_script_simulation_for_test(false);
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert!(!has_port(&app));
+    app.mcp
+        .host
+        .controllers
+        .allow_script_simulation_for_test(true);
+    app.tick_mcp(&ctx);
+    grant(&mut app, "controller_inject");
+    let id = run(&mut app, &ctx, send).unwrap();
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(result(&app), "test:Synthetic");
+    assert!(has_port(&app));
+    app.poll_midi_controller(&ctx);
+    app.poll_midi_controller(&ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let volume =
+        |session: &ProjectSession| session.document().manifest()["tracks"][0]["volume"].clone();
+    assert_eq!(volume(session), 1.5);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(volume(session), 0.5);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(volume(session), 1.5);
+    app.tick_mcp(&ctx);
+    assert!(run(&mut app, &ctx, receive.clone()).is_none());
+    grant(&mut app, "controller_sent");
+    for confirm in [false, true] {
+        let id = run(&mut app, &ctx, receive.clone()).unwrap();
+        dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm });
+    }
+    assert!(
+        result(&app).as_str().unwrap().contains("B0 07 7F"),
+        "{}",
+        result(&app)
+    );
+    let id = run(&mut app, &ctx, receive).unwrap();
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(result(&app), "");
+}
+
+fn audio_project(source: &[u8]) -> (tempfile::TempDir, Context, Desktop) {
+    let mut frames = vec![[0.0; 2]; 12_000];
+    frames[257] = [0.25, -0.5];
+    project_with_frames(source, frames)
+}
+
+fn project_with_frames(
+    source: &[u8],
+    frames: Vec<[f32; 2]>,
+) -> (tempfile::TempDir, Context, Desktop) {
+    let (root, _, project) = super::super::tests::fixture(source);
+    let bundle = project.document().root();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav(&bundle.join("pulse.wav"))
+    .unwrap();
+    let mut manifest = project.document().manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":0,"name":"Pulse","volume":1.0,"audioClips":[{"sample":"pulse.wav","startBeat":0.25,"active":true}]},
+        {"type":0,"name":"Silent","volume":1.0}
+    ]);
+    manifest["transport"] = json!({"bpm":120});
+    std::fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let app = setup(&ctx, ProjectDocument::open(bundle).unwrap());
+    (root, ctx, app)
+}
+
+fn host_button(app: &mut Desktop, ctx: &Context, label: &str) {
+    use egui::accesskit::{ActionRequest, NodeId, Role};
+    let mut frame = |click: Option<NodeId>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                events: click
+                    .map(|target| {
+                        egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: egui::accesskit::Action::Click,
+                            target,
+                            data: None,
+                        })
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            |ctx| app.mcp_reviews(ctx),
+        )
+    };
+    frame(None);
+    let nodes = frame(None).platform_output.accesskit_update.unwrap().nodes;
+    let target = nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+        .unwrap_or_else(|| panic!("Missing host button {label}"))
+        .0;
+    frame(Some(target));
+}
+
+fn submit(app: &mut Desktop, ctx: &Context, args: Value) {
+    let id = run(app, ctx, args).unwrap_or_else(|| {
+        panic!(
+            "Missing confirmation: {:?}",
+            app.scripts.feedback.as_ref().and_then(|r| r.as_ref().err())
+        )
+    });
+    dispatch(app, ctx, Intent::ResolveEdits { id, confirm: true });
+    assert!(
+        app.scripts.host_job.is_some(),
+        "{:?}",
+        app.scripts.feedback.as_ref().and_then(|r| r.as_ref().err())
+    );
+    assert!(app.scripts.feedback.is_none());
+}
+
+fn finish_export(app: &mut Desktop, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.export.is_some() {
+        assert!(Instant::now() < deadline);
+        app.tick_export(ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.scripts
+        .poll_host(&app.workspace.as_ref().unwrap().session, ctx);
+    assert!(app.scripts.host_job.is_none());
+}
+
+const EXPORT: &[u8] =
+    br#"tool({can:'destroy',params:{stems:yesNo(false),long:yesNo(false)},run({stems,long}){
+    const totalBeats=long ? 2048 : 0.25;
+    if(stems) return nota.export_stems({folder:'Hint',totalBeats,startBeat:0.25});
+    return nota.export_master({path:'Hint.wav',totalBeats,startBeat:0.25});
+}});"#;
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_export_uses_owner_destinations_and_only_reports_written_audio() {
+    let (root, ctx, mut app) = audio_project(EXPORT);
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.mcp.host.allow_script_export_for_test();
+    app.tick_mcp(&ctx);
+    grant(&mut app, "export_master");
+    grant(&mut app, "export_stems");
+    let mix = root.path().join("chosen.wav");
+    let stems = root.path().join("chosen-folder");
+    for (is_stems, destination) in [(false, &mix), (true, &stems)] {
+        let args = json!({"stems":is_stems});
+        submit(&mut app, &ctx, args.clone());
+        assert!(!destination.exists());
+        host_button(&mut app, &ctx, "Decline");
+        finish_export(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert!(!destination.exists());
+        submit(&mut app, &ctx, args);
+        app.playback.playing = true;
+        crate::files::TEST_DESTINATION.set(Some(destination.clone()));
+        host_button(&mut app, &ctx, "Choose destination…");
+        assert!(app.export.is_some());
+        assert!(!app.playback.playing);
+        assert!(app.scripts.feedback.is_none());
+        finish_export(&mut app, &ctx);
+        if is_stems {
+            assert_eq!(result(&app), 2);
+        } else {
+            assert_eq!(result(&app), "export-1");
+        }
+    }
+    let audio = ndms_media::Audio::read(&mix).unwrap();
+    assert_eq!(audio.frames.len(), 6000);
+    assert!(audio.frames[257][0] > 0.0 && audio.frames[257][1] < 0.0);
+    let files = std::fs::read_dir(&stems)
+        .unwrap()
+        .map(|e| ndms_media::Audio::read(&e.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|file| file.frames == audio.frames));
+    assert!(files.iter().any(|file| file.frames == vec![[0.0; 2]; 6000]));
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!(!root.path().join("Hint.wav").exists());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_export_protects_existing_data_and_cancels_active_writes() {
+    for stems in [false, true] {
+        let (root, ctx, mut app) = audio_project(EXPORT);
+        app.mcp.host.allow_script_export_for_test();
+        app.tick_mcp(&ctx);
+        grant(
+            &mut app,
+            if stems {
+                "export_stems"
+            } else {
+                "export_master"
+            },
+        );
+        let path = root.path().join("cancelled.wav");
+        submit(&mut app, &ctx, json!({"stems":stems,"long":true}));
+        crate::files::TEST_DESTINATION.set(Some(path.clone()));
+        host_button(&mut app, &ctx, "Choose destination…");
+        assert!(app.export.is_some());
+        dispatch(&mut app, &ctx, Intent::Cancel);
+        app.sync_mcp_grants().unwrap();
+        finish_export(&mut app, &ctx);
+        assert!(!path.exists());
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        let target = root.path().join("existing.wav");
+        let sentinel = if stems {
+            std::fs::create_dir(&target).unwrap();
+            target.join("keep")
+        } else {
+            target.clone()
+        };
+        std::fs::write(&sentinel, b"owner data").unwrap();
+        submit(&mut app, &ctx, json!({"stems":stems}));
+        crate::files::TEST_DESTINATION.set(Some(target));
+        host_button(&mut app, &ctx, "Choose destination…");
+        finish_export(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"owner data");
+    }
+}
+
+const ANALYZE: &[u8] = br#"tool({can:'change',params:{operation:{type:'text'}},run({operation}){
+    const trackId=nota.get_overview().tracks[0].id, clipIndex=0;
+    if(operation==='stems') return nota.separate_stems({trackId,clipIndex});
+    return nota.convert_audio_to_midi({trackId,clipIndex,mode:operation});
+}});"#;
+
+fn share_models(app: &mut Desktop, ctx: &Context) {
+    app.analysis
+        .share_script_fixture_models(app.mcp.server.as_mut().unwrap());
+    app.tick_mcp(ctx);
+    grant(app, "separate_stems");
+    grant(app, "convert_audio_to_midi");
+}
+
+fn finish_analysis(app: &mut Desktop, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.scripts.host_job.is_some() || app.analysis.converting() {
+        assert!(Instant::now() < deadline);
+        app.tick_mcp(ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.tick_mcp(ctx);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_analyze_local_clip_reviews_receipts_undo_redo_and_reopen() {
+    for (operation, button) in [
+        ("melody", "Transcribe melody"),
+        ("harmony", "Transcribe harmony"),
+        ("stems", "Separate stems"),
+    ] {
+        let (root, ctx, mut app) = audio_project(ANALYZE);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let original = session.document().manifest().clone();
+        let input = session.document().resolve_sample("pulse.wav").unwrap();
+        let before = std::fs::read(&input).unwrap();
+        let args = json!({"operation":operation});
+        assert!(run(&mut app, &ctx, args.clone()).is_none());
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        share_models(&mut app, &ctx);
+        submit(&mut app, &ctx, args.clone());
+        host_button(&mut app, &ctx, "Decline");
+        finish_analysis(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &original
+        );
+        submit(&mut app, &ctx, args);
+        host_button(&mut app, &ctx, button);
+        assert!(app.analysis.converting());
+        assert!(app.scripts.feedback.is_none());
+        finish_analysis(&mut app, &ctx);
+        let receipt = result(&app).clone();
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let changed = session.document().manifest().clone();
+        let tracks = &changed["tracks"];
+        if operation == "stems" {
+            assert_eq!(tracks[0]["audioClips"][0]["active"], false);
+            assert_eq!(receipt["groupTrackId"], json!(session.track_id(1).unwrap()));
+            for (n, name) in ["Drums", "Bass", "Other", "Vocals"].iter().enumerate() {
+                assert_eq!(
+                    receipt["stemTrackIds"][n],
+                    json!(session.track_id(n + 2).unwrap())
+                );
+                assert_eq!(tracks[n + 2]["name"], *name);
+                assert_eq!(tracks[n + 2]["audioClips"][0]["startBeat"], 0.25);
+            }
+        } else {
+            let clip = &tracks[2]["midiClips"][0];
+            let expected = if operation == "melody" { 1 } else { 2 };
+            assert_eq!(
+                receipt,
+                json!({"trackId":session.track_id(2).unwrap(),"clipIndex":0,"notes":expected})
+            );
+            assert_eq!(tracks[2]["instrument"]["kind"], 6);
+            assert_eq!(clip["startBeat"], 0.25);
+            assert_eq!(clip["notes"].as_array().unwrap().len(), expected);
+            assert_eq!(clip["notes"][0]["pitch"], 69);
+            assert_eq!(tracks[0]["audioClips"][0]["active"], true);
+        }
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+        assert_eq!(session.document().manifest(), &original);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &changed);
+        let path = root.path().join("saved.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        if operation == "stems" {
+            for n in 2..6 {
+                let sample = reopened.manifest()["tracks"][n]["audioClips"][0]["sample"]
+                    .as_str()
+                    .unwrap();
+                let file = reopened.resolve_sample(sample).unwrap();
+                assert!(file.starts_with(path.canonicalize().unwrap()));
+                let stem = ndms_media::Audio::read(&file).unwrap();
+                assert_eq!(stem.frames.len(), 12000);
+                assert!(stem.frames.iter().any(|frame| frame[0] != 0.0));
+            }
+        } else {
+            assert_eq!(
+                reopened.manifest()["tracks"][2]["midiClips"],
+                tracks[2]["midiClips"]
+            );
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), before);
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_analyze_cancel_and_revoke_cannot_commit_late_results() {
+    for (operation, button) in [
+        ("harmony", "Transcribe harmony"),
+        ("stems", "Separate stems"),
+    ] {
+        for cancel in [Some(Intent::Cancel), Some(Intent::Revoke), None] {
+            let (root, ctx, mut app) = audio_project(ANALYZE);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let original = session.document().manifest().clone();
+            share_models(&mut app, &ctx);
+            submit(&mut app, &ctx, json!({"operation":operation}));
+            host_button(&mut app, &ctx, button);
+            assert!(app.analysis.converting());
+            if let Some(cancel) = cancel {
+                dispatch(&mut app, &ctx, cancel);
+            } else {
+                let access = &mut app.scripts.review.as_mut().unwrap().host_tools;
+                let name = if operation == "stems" {
+                    "separate_stems"
+                } else {
+                    "convert_audio_to_midi"
+                };
+                access.set(access.version, name, false);
+            }
+            finish_analysis(&mut app, &ctx);
+            assert!(!matches!(app.scripts.feedback, Some(Ok(_))));
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(session.stamp(), stamp);
+            assert!(!session.can_undo());
+            assert_eq!(session.document().manifest(), &original);
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            assert_eq!(
+                std::fs::read_dir(session.document().root())
+                    .unwrap()
+                    .count(),
+                3
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_analyze_silence_and_overlong_input_cannot_report_success() {
+    for (frames, button, operation) in [
+        (12_000, "Transcribe melody", "melody"),
+        (30 * 48_000 + 1, "Transcribe harmony", "harmony"),
+        (30 * 48_000 + 1, "Separate stems", "stems"),
+    ] {
+        let mut data = vec![[0.0; 2]; frames];
+        if frames > 12_000 {
+            data[257] = [0.25, -0.5];
+        }
+        let (_root, ctx, mut app) = project_with_frames(ANALYZE, data);
+        let original = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone();
+        share_models(&mut app, &ctx);
+        submit(&mut app, &ctx, json!({"operation":operation}));
+        host_button(&mut app, &ctx, button);
+        finish_analysis(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!session.can_undo());
+        assert_eq!(session.document().manifest(), &original);
+    }
+}

@@ -271,3 +271,50 @@ fn warped_audio_analysis_uses_the_same_play_window_as_the_arrangement() {
         assert_eq!(audio.frames.len(), pcm.frames.len());
     }
 }
+
+// NUL cannot name an actual asset folder. Only inference is replaced in this fixture.
+pub(in crate::analysis) const SCRIPT_FIXTURE: &str = "\0script-analysis";
+
+impl AnalysisPanel {
+    pub(crate) fn share_script_fixture_models(&mut self, server: &mut McpServer) {
+        use ndms_analysis::AssetStatus::Verified;
+        self.assets = Some(jobs::Assets {
+            folder: SCRIPT_FIXTURE.into(),
+            runtime: Some(Verified),
+            pitch: Verified,
+            demucs: Verified,
+            lilt: None,
+        });
+        self.share_models(server).unwrap();
+        self.sharing.analysis_requests = true;
+    }
+}
+
+pub(in crate::analysis) fn synthetic_output(model: Model, audio: &Audio) -> Output {
+    match model {
+        Model::HtDemucs => {
+            Output::Stems(crate::analysis::clip_stems::tests::synthetic_stems(audio))
+        }
+        Model::BasicPitch => {
+            let notes = if audio.frames.iter().any(|frame| frame[0] != 0.) {
+                vec![
+                    Note {
+                        start_seconds: 0.,
+                        end_seconds: 0.15,
+                        midi: 69,
+                        amplitude: 0.8,
+                    },
+                    Note {
+                        start_seconds: 0.04,
+                        end_seconds: 0.15,
+                        midi: 72,
+                        amplitude: 0.4,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            Output::Midi(notes)
+        }
+    }
+}

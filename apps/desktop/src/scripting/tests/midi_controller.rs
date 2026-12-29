@@ -130,7 +130,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
                 |session, scope, action| {
                     grants
                         .confirm_script_controller(monitor, session, scope, action)
-                        .map(|_| ())
+                        .map(|_| Value::Null)
                 },
             );
         } else {
@@ -552,7 +552,9 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     let (_directory, _, original) = fixture(
-        br#"tool({can:"change", params:{armed:yesNo(false),step:yesNo(false)}, run({armed,step}) {
+        br#"tool({can:"change", params:{armed:yesNo(false),step:yesNo(false),profile:yesNo(false),reload:yesNo(false)}, run({armed,step,profile,reload}) {
+            if(profile) return nota.set_controller({portUid:nota.list_controllers()[0].portUid,profileId:"midi-mixer",pickup:false});
+            if(reload) return nota.reload_controller_profiles();
             if (step) return nota.step_controller_device({direction:1});
             return nota.set_midi_learn({armed});
         }});"#,
@@ -607,7 +609,12 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
         app.scripts
             .confirmation
             .as_ref()
-            .expect("controller confirmation")
+            .unwrap_or_else(|| {
+                panic!(
+                    "controller confirmation: {:?}",
+                    app.scripts.feedback.as_ref().and_then(|r| r.as_ref().err())
+                )
+            })
             .id
     };
     let request = |app: &mut crate::Desktop, armed| {
@@ -685,5 +692,67 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     confirm(&mut app, id);
     assert!(app.scripts.feedback.as_ref().unwrap().is_ok());
     assert_eq!(focused(&mut app), "audio");
+    let receipt = |app: &crate::Desktop| {
+        app.scripts
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result
+            .clone()
+    };
+    assert_eq!(receipt(&app), Value::Null);
+
+    let file = _directory.path().join("private-profile.json");
+    let write_profile = |name| {
+        std::fs::write(
+            &file,
+            json!({
+                "format":1,"id":"local.result","name":name,"protocol":"generic",
+                "match":{"portNames":["^synthetic$"]},
+                "controls":[{"role":"fader","index":1,"message":"cc","channel":1,"number":22}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_profile("Before");
+    app.midi_monitor.select_profile_files(vec![file.clone()]);
+    app.mcp.server = Some(McpServer::start(0).unwrap());
+    app.tick_mcp(&ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.mcp.host.controllers.set_script_controls_fixture(
+        &app.midi_monitor,
+        session,
+        true,
+        true,
+        false,
+    );
+    app.mcp.host.controllers.allow_script_reload_for_test();
+    app.tick_mcp(&ctx);
+    let id = stage(&mut app, json!({"profile":true}));
+    confirm(&mut app, id);
+    let selected = receipt(&app);
+    assert_eq!(selected["portUid"], uid);
+    assert_eq!(selected["profileId"], "midi-mixer");
+    assert_eq!(selected["pickup"], false);
+    let id = stage(&mut app, json!({"step":true}));
+    confirm(&mut app, id);
+    assert_eq!(receipt(&app)["section"], focused(&mut app));
+    assert_eq!(focused(&mut app), "audio");
+    write_profile("After");
+    let id = stage(&mut app, json!({"reload":true}));
+    confirm(&mut app, id);
+    let profiles = receipt(&app);
+    assert_eq!(profiles["warnings"], json!([]));
+    let rows = profiles["profiles"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["id"] == "local.result" && row["name"] == "After")
+    );
+    assert!(rows.iter().all(|row| row["source"] == ""));
+    assert!(!profiles.to_string().contains("private-profile"));
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }

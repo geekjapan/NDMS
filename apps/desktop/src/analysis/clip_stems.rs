@@ -112,4 +112,4 @@ fn prepare_clip_stems(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

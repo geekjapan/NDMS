@@ -463,3 +463,60 @@ fn reload_requires_separate_permission_and_returns_no_file_information() {
     assert_eq!(outcome.result, json!([null, "undefined"]));
     assert_eq!(session.stamp(), stamp);
 }
+
+#[test]
+fn confirmed_focus_comes_from_the_owner_only_for_a_current_shared_input() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let lease = Arc::new(());
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:'change',run(){
+        nota.step_controller_device({direction:1});
+        return {section:'unconfirmed'};
+    }});"#;
+    let stamp = session.stamp();
+    let state = json!({"section":"audio"});
+    for shared in [false, true] {
+        let run = prepare(&host, &session, source);
+        let run = if shared { share_mappings(run) } else { run };
+        let run = run
+            .with_midi_controller_controls(
+                stamp,
+                UID.into(),
+                false,
+                Some(1),
+                Arc::downgrade(&lease),
+            )
+            .unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        let result = host
+            .commit_midi_controller_with_result(&mut session, staged, &cancel, &mut |_, action| {
+                assert!(matches!(
+                    action,
+                    MidiControllerAction::StepDevice { direction: 1, .. }
+                ));
+                Ok(state.clone())
+            })
+            .unwrap();
+        assert_eq!(
+            result.result,
+            if shared { state.clone() } else { json!(null) }
+        );
+    }
+    let shared = Arc::new(AtomicBool::new(true));
+    let current = shared.clone();
+    let run = prepare(&host, &session, source)
+        .with_shared_live(json!({"controller":{"devices":[],"controllers":[],"profiles":{},"activity":[],"focus":{},"mappings":[]}}).to_string(),
+        move |_| current.load(Ordering::Relaxed)).unwrap()
+        .with_midi_controller_controls(stamp, UID.into(), false, Some(0), Arc::downgrade(&lease)).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    shared.store(false, Ordering::Relaxed);
+    assert!(
+        host.commit_midi_controller_with_result(&mut session, staged, &cancel, &mut |_, _| panic!(
+            "read permission revoked"
+        ))
+        .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+}

@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::Desktop;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct Access {
+    version: u64,
+    names: Vec<&'static str>,
+    lease: Arc<()>,
+}
+
+impl Access {
+    fn set(&mut self, version: u64, name: &'static str, enabled: bool) {
+        if version != self.version {
+            self.names.clear();
+            self.version = version;
+        }
+        self.names.retain(|&current| current != name);
+        if enabled {
+            self.names.push(name);
+        }
+        self.lease = Arc::new(());
+    }
+
+    fn revoke(&mut self) {
+        if !self.names.is_empty() {
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut Ui, server: Option<&McpServer>, stamp: Stamp) {
+        let (version, names) = server
+            .map(|server| server.script_host_tools(stamp))
+            .unwrap_or_default();
+        if self.version != version || names.is_empty() {
+            self.revoke();
+        }
+        if !names.is_empty() {
+            ui.collapsing("Local host permissions", |ui| {
+                ui.label("Review one request per Run. The console shows the result after completion. Closing Scripts ends access.");
+                for name in names {
+                    let label = match name {
+                        "controller_inject" => "Send MIDI to a virtual test port",
+                        "controller_sent" => "Read and clear virtual test port feedback",
+                        "export_master" => "Request a master export to a new file",
+                        "export_stems" => "Request a stem export to a new folder",
+                        "convert_audio_to_midi" => "Request local audio to MIDI conversion",
+                        "separate_stems" => "Request local stem separation",
+                        _ => continue,
+                    };
+                    let mut enabled = self.names.contains(&name);
+                    if ui.checkbox(&mut enabled, label).changed() {
+                        self.set(version, name, enabled);
+                    }
+                }
+            });
+        }
+    }
+
+    pub(super) fn attach(&self, run: ScriptRun) -> Result<ScriptRun, ScriptError> {
+        if self.names.is_empty() {
+            return Ok(run);
+        }
+        run.with_host_tools(&self.names, Arc::downgrade(&self.lease))
+    }
+}
+
+pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2] {
+    if matches!(name, "export_master" | "export_stems") {
+        ui.strong(if name == "export_master" {
+            "Review a master export?"
+        } else {
+            "Review a stem export?"
+        });
+        ui.label("Choose a new destination in the next dialog. Export stops playback. The script console receives only a receipt or file count.");
+        ui.monospace(args.to_string());
+        return ["Review export", "Cancel"];
+    }
+    if matches!(name, "convert_audio_to_midi" | "separate_stems") {
+        ui.strong(if name == "separate_stems" {
+            "Review stem separation?"
+        } else {
+            "Review audio to MIDI conversion?"
+        });
+        ui.label("Confirm the source clip in the next dialog. Only track IDs, clip index or note count appear in the console.");
+        ui.monospace(args.to_string());
+        return ["Review analysis", "Cancel"];
+    }
+    ui.strong(format!(
+        "Virtual test port · {}",
+        args["portName"].as_str().unwrap_or_default()
+    ));
+    if name == "controller_sent" {
+        ui.label("Read and clear all feedback since the last read?");
+        ["Read feedback", "Cancel"]
+    } else {
+        ui.label("Queue these MIDI messages? Controller mappings can edit the project.");
+        ui.monospace(args["bytes"].as_str().unwrap_or_default());
+        ["Send to test port", "Cancel"]
+    }
+}
+
+type Reply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
+
+pub(super) struct Running {
+    outcome: RunResult,
+    reply: Reply,
+    export: bool,
+    lease: Weak<()>,
+}
+
+impl ScriptPanel {
+    pub(crate) fn exporting(&self) -> bool {
+        self.host_job.as_ref().is_some_and(|job| job.export)
+    }
+
+    pub(crate) fn clear_host_tools(&mut self) {
+        if let Some(review) = self.review.as_mut() {
+            review.host_tools.revoke();
+        }
+        if self.host_job.take().is_some() {
+            self.feedback = Some(Err("Script host request cancelled.".into()));
+        }
+    }
+
+    pub(crate) fn poll_host(&mut self, session: &ProjectSession, ctx: &Context) {
+        let Some(mut job) = self.host_job.take() else {
+            return;
+        };
+        let stamp = session.stamp();
+        let current = job.lease.strong_count() != 0
+            && self.review.as_ref().is_some_and(|review| {
+                review
+                    .approval
+                    .as_ref()
+                    .is_some_and(|host| host.is_approved(job.outcome.fingerprint))
+                    && review.verify(session).is_ok()
+            });
+        let result = (job.reply)();
+        self.feedback = Some(match result {
+            Some(Err(error)) => Err(error),
+            Some(Ok((completed, value))) if current && completed == stamp => {
+                let edited = job.outcome.stamp != completed;
+                job.outcome.stamp = completed;
+                job.outcome.result = value;
+                Ok(Completion::run(job.outcome, edited))
+            }
+            None if current && stamp == job.outcome.stamp => {
+                self.host_job = Some(job);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            _ => Err("Script permission or project changed.".into()),
+        });
+        ctx.request_repaint();
+    }
+}
+
+impl Desktop {
+    pub(crate) fn resolve_script_host(
+        &mut self,
+        action: &ScriptAction,
+        ctx: &Context,
+        allowed: bool,
+    ) -> bool {
+        let Intent::ResolveEdits { id, confirm: true } = action.intent else {
+            return false;
+        };
+        let Some(RunConfirmation { run, staged, .. }) = self
+            .scripts
+            .confirmation
+            .take_if(|pending| pending.id == id && pending.staged.host_request().is_some())
+        else {
+            return false;
+        };
+        let result = (|| -> Result<_, String> {
+            if !allowed
+                || self.strata_busy()
+                || self.parameter_recording_pending()
+                || self.settings.is_open()
+            {
+                return Err("The host is busy. Run the script again.".into());
+            }
+            self.sync_mcp_grants().map_err(|e| e.to_string())?;
+            let workspace = self.workspace.as_mut().ok_or("Project closed.")?;
+            let session = &mut workspace.session;
+            if action.stamp != session.stamp() || run.stamp != action.stamp {
+                return Err("The project changed. Run the script again.".into());
+            }
+            let review = self.scripts.verified_review(session)?;
+            let host = review
+                .approval
+                .as_ref()
+                .ok_or("Script approval was revoked.")?;
+            let server = self.mcp.server.as_ref().ok_or("Local host disconnected.")?;
+            let (name, args) = staged.host_request().expect("matched host request");
+            let (request, reply) = server.script_host_request(
+                action.stamp,
+                review.host_tools.version,
+                name,
+                args.clone(),
+            )?;
+            let outcome = host
+                .authorize_host_request(session, staged, &run.cancel)
+                .map_err(|e| e.to_string())?;
+            let lease = Arc::downgrade(&review.host_tools.lease);
+            self.scripts.host_job = Some(Running {
+                outcome,
+                export: matches!(request.action(), ndms_mcp::HostAction::Export(_)),
+                reply,
+                lease,
+            });
+            Ok(request)
+        })();
+        match result {
+            Ok(request) => {
+                self.route_mcp_request(ctx, request);
+                if let Some(workspace) = &self.workspace {
+                    self.scripts.poll_host(&workspace.session, ctx);
+                }
+            }
+            Err(error) => self.scripts.feedback = Some(Err(error)),
+        }
+        ctx.request_repaint();
+        true
+    }
+}

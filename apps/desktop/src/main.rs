@@ -2030,6 +2030,18 @@ impl Desktop {
         {
             return Ok(false);
         }
+        if request.is_some() && self.scripts.exporting() {
+            self.scripts.poll_host(&workspace.session, ctx);
+            if !self.scripts.exporting()
+                || self.parameter_recording_pending()
+                || self.tempo_recording.write_armed()
+            {
+                return Ok(false);
+            }
+            if self.playback.playing {
+                self.playback.stop();
+            }
+        }
         let document = workspace
             .session
             .playback_document()
@@ -2124,6 +2136,9 @@ impl Desktop {
     fn tick_mcp(&mut self, ctx: &Context) {
         if self.pending_project_save.is_some() {
             return;
+        }
+        if let Some(workspace) = &self.workspace {
+            self.scripts.poll_host(&workspace.session, ctx);
         }
         if let Err(error) = self.sync_mcp_grants() {
             self.stop_mcp();
@@ -3396,6 +3411,9 @@ impl Desktop {
                     return;
                 }
                 self.sync_script_views();
+                if self.resolve_script_host(&action, ctx, confirmation_allowed) {
+                    return;
+                }
                 if let Some(workspace) = &mut self.workspace
                     && self.scripts.resolve_theme(
                         &action,
@@ -3420,14 +3438,13 @@ impl Desktop {
                             ctx,
                             controller_allowed,
                             |session, scope, request| {
-                                if let Some(direction) =
+                                let focus = if let Some(direction) =
                                     self.mcp.host.controllers.confirm_script_controller(
                                         &mut self.midi_monitor,
                                         session,
                                         scope,
                                         request,
-                                    )?
-                                {
+                                    )? {
                                     let current = track.and_then(|track| {
                                         self.device_editor.hardware_focus_name(session, track)
                                     });
@@ -3438,13 +3455,20 @@ impl Desktop {
                                             "Controller focus changed before confirmation",
                                         ));
                                     }
-                                    self.device_editor.controller_focus(
+                                    Some(self.device_editor.controller_focus(
                                         session,
                                         track,
                                         Some(direction),
-                                    );
-                                }
-                                Ok(())
+                                    ))
+                                } else {
+                                    None
+                                };
+                                Ok(self.mcp.host.controllers.script_controller_result(
+                                    &mut self.midi_monitor,
+                                    session,
+                                    request,
+                                    focus,
+                                ))
                             },
                         );
                     }

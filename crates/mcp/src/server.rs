@@ -34,6 +34,8 @@ use crate::{
     TransportCommand, TransportView, UserTool, UserToolInvocation,
 };
 
+mod script_requests;
+
 const DEADLINE: Duration = Duration::from_secs(3);
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(120);
 const STANDARD_FINISH_DEADLINE: Duration = Duration::from_secs(7);

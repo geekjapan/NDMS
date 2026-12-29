@@ -123,6 +123,8 @@ pub(crate) struct Output {
     pub midi_controller: Option<crate::MidiControllerAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_action: Option<crate::theme::Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_request: Option<crate::host_tools::Request>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.

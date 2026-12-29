@@ -82,7 +82,7 @@ fn source(session: &ProjectSession) -> AudioClipAnalysis {
         .unwrap()
 }
 
-fn synthetic_stems(input: &Audio) -> Stems {
+pub(in crate::analysis) fn synthetic_stems(input: &Audio) -> Stems {
     let rate = input.sample_rate as f64 / f64::from(MODEL_RATE);
     let frames = (input.frames.len() as f64 / rate).round_ties_even() as usize;
     Stems {

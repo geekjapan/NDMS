@@ -85,6 +85,11 @@ pub(super) struct Grants {
 }
 
 impl Grants {
+    #[cfg(test)]
+    pub(crate) fn allow_script_export_for_test(&mut self) {
+        self.allow_export = true;
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -331,6 +336,7 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
 impl Desktop {
     pub(super) fn stop_mcp(&mut self) {
         {
+            self.scripts.clear_host_tools();
             self.scripts.clear_mcp_publication();
             self.scripts.clear_mcp_source_share();
             self.scripts.revoke_mcp_draft();

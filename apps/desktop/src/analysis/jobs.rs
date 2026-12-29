@@ -184,6 +184,11 @@ pub(super) fn run_model(
     folder: &Path,
     job: &mut Job<'_>,
 ) -> Result<Output, AnalysisError> {
+    #[cfg(test)]
+    if folder == Path::new(super::mcp::tests::SCRIPT_FIXTURE) {
+        job.cancellation.check()?;
+        return Ok(super::mcp::tests::synthetic_output(model, audio));
+    }
     let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
     let runtime = OnnxRuntime::load_pinned(&pinned_file(folder, runtime)?, job)?;
     let mut session = runtime.open_pinned(model, &pinned_file(folder, model.pin())?, 1, job)?;

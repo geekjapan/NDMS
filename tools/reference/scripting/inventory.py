@@ -112,7 +112,8 @@ def ndms_api(root):
             ".chain(SESSION_OPERATIONS.iter().filter(|_| can_control)) "
             ".chain( crate::playback::RECORDER_OPERATIONS .iter() .filter(|_| can_record), ) "
             ".chain( crate::controller::CHANGE_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
-            ".chain( crate::theme::CHANGE_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .chain(local_kits) "
+            ".chain( crate::theme::CHANGE_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) "
+            ".chain( crate::host_tools::CHANGE_OPERATIONS .iter() .filter(|(name, _)| host_available(name)), ) .chain(local_kits) "
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(instrument) .chain(imports) "
             ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) "
             ".chain(can_annotate.then_some(&annotation)) .chain(can_copy.then_some(&crate::project_history::SAVE_OPERATION)) "
@@ -153,7 +154,8 @@ def ndms_api(root):
             '&& (name != "reload_controller_profiles" || can_reload_profiles) };',
             "let destructive: Vec<_> = DESTROY_OPERATIONS .iter() .chain(can_copy.then_some(&crate::project_history::SWITCH_OPERATION)) "
             ".chain( crate::controller::DESTROY_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
-            ".chain( crate::theme::DESTROY_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .collect();",
+            ".chain( crate::theme::DESTROY_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) "
+            ".chain( crate::host_tools::DESTROY_OPERATIONS .iter() .filter(|(name, _)| host_available(name)), ) .collect();",
             "serialize(&(edits, reads, destructive, user_operations))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
             '"get_theme" => theme_file_available',
@@ -178,7 +180,26 @@ def ndms_api(root):
     require(" ".join(controller.split()), '("clear_midi_mappings", &[])', '("remove_midi_mapping", &["index"])')
     if set(midi_destroys) != {"clear_midi_mappings", "remove_midi_mapping"}:
         raise ValueError("unexpected destructive controller operations")
-    changes = unique([*changes, *midi_changes])
+    host = (source / "host_tools.rs").read_text(encoding="utf-8")
+    host_reads = rust_entries(host, "READ_OPERATIONS")
+    host_changes = rust_entries(host, "CHANGE_OPERATIONS")
+    host_destroys = rust_entries(host, "DESTROY_OPERATIONS")
+    if (host_reads != {"controller_sent"}
+            or host_changes != {"controller_inject", "convert_audio_to_midi", "separate_stems"}
+            or host_destroys != {"export_master", "export_stems"}):
+        raise ValueError("unexpected reviewed host operations")
+    require(" ".join(worker.split()),
+            "let host_available = move |name: &str| direct && offered.iter().any(|operation| operation == name);",
+            "(crate::host_tools::access(&name).is_some() && !host_available(&name))",
+            ".chain( crate::host_tools::READ_OPERATIONS .iter() .filter(|(name, _)| host_available(name)), )",
+            "ndms_mcp::McpServer::bind_script_host_arguments(&operation, &mut arguments)",
+            "state.host_request = Some(request);")
+    require(" ".join(prelude.split()),
+            "if (reads.some(([name]) => name === 'controller_sent')) { "
+            "nota.controller_sent = args => stage('controller_sent', args, checkNumber); }")
+    changes = unique([*changes, *midi_changes, *host_changes])
+    reads = unique([*reads, *host_reads])
+    destroys = unique([*destroys, *host_destroys])
     destroys = unique([*destroys, *midi_destroys])
     kits = rust_entries((source / "factory_kits.rs").read_text(encoding="utf-8"), "OPERATIONS")
     require(wire, ".chain(crate::live::READ_OPERATIONS)")
@@ -289,6 +310,12 @@ def ndms_api(root):
     entries["preview_file"]["requires"] += " for the selected shared sample"
     for name in session:
         entries[name]["source"] = "crates/scripts/src/playback.rs"
+    for name in host_reads | host_changes | host_destroys:
+        permission = ("virtual test port permission" if name.startswith("controller_") else
+                      "a declared destroy tool and owner-selected destination" if name in host_destroys else
+                      "approved local model and clip analysis permission")
+        entries[name].update(source="crates/scripts/src/host_tools.rs",
+                             requires=f"direct local run with {permission} and owner confirmation")
     for name in (*midi_changes, *midi_destroys):
         permission = "separate removal permission" if name in destroys else "controller permission"
         if name == "reload_controller_profiles":
