@@ -173,3 +173,68 @@ fn source_replacement_restores_asset_pitch_controls_and_rendered_audio_on_undo()
     session.redo(session.stamp()).unwrap();
     assert_eq!(audition(&session), after);
 }
+
+fn with_legacy_params(params: serde_json::Value) -> ProjectSession {
+    let mut manifest = session().document().manifest().clone();
+    manifest["tracks"][0]["instrument"]["sampler"] =
+        json!({"params":params,"extension":{"future":123}});
+    ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap())
+}
+
+#[test]
+fn legacy_sampler_values_do_not_override_a_loaded_grain_preset() {
+    let mut legacy = with_legacy_params(json!([0.13, 0.8, 0.0, 1.0, 0.0, 0.0]));
+    let before = legacy.document().manifest().clone();
+    let mut fresh = session();
+    apply(&mut legacy, "grain/Glitch Spray");
+    apply(&mut fresh, "grain/Glitch Spray");
+    let a = audition(&legacy);
+    let b = audition(&fresh);
+    assert!(
+        a == b,
+        "legacy parameters still override the preset in the renderer"
+    );
+    let sampler = &legacy.document().manifest()["tracks"][0]["instrument"]["sampler"];
+    assert_eq!(sampler["extension"]["future"], 123);
+    legacy.undo(legacy.stamp()).unwrap();
+    assert_eq!(legacy.document().manifest(), &before);
+    legacy.redo(legacy.stamp()).unwrap();
+    assert!(audition(&legacy) == b);
+}
+
+#[test]
+fn partial_grain_load_preserves_untouched_legacy_values_and_rejects_invalid_data() {
+    let preset = factory_catalog()
+        .iter()
+        .find(|p| p.id == "grain/Glitch Spray")
+        .unwrap();
+    for (valid, values) in [
+        (true, json!([0.12, 0.87, 0.0])),
+        (false, json!([0.5, "malformed"])),
+    ] {
+        let mut legacy = with_legacy_params(values);
+        let before = legacy.document().manifest().clone();
+        let track = legacy.track_id(0).unwrap();
+        let result = legacy.apply(
+            legacy.stamp(),
+            &[Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace { track, index: 0 },
+                patch: preset.patch(false).unwrap(),
+                tag: None,
+            }],
+        );
+        if valid {
+            result.unwrap();
+            let doc = legacy.document();
+            let params = ndms_instruments::read_parameter_values(
+                doc,
+                &doc.manifest()["tracks"][0]["instrument"],
+            )
+            .unwrap();
+            assert_eq!(&params[..3], &[0.12, 0.87, 0.6]);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(legacy.document().manifest(), &before);
+        }
+    }
+}

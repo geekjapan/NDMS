@@ -326,7 +326,14 @@ fn current_values(
         DeviceKind::Instrument if builtin == 1 && node["state"].is_null() => Ok(
             ndms_instruments::sampler_parameter_values(&node["sampler"])?,
         ),
-        DeviceKind::Instrument => Ok(ndms_instruments::read_parameter_values(document, node)?),
+        DeviceKind::Instrument => {
+            let mut params = ndms_instruments::read_parameter_values(document, node)?;
+            if builtin == 10 {
+                let legacy = grain::legacy_parameters(node, params.len())?;
+                params[..legacy.len()].copy_from_slice(&legacy);
+            }
+            Ok(params)
+        }
         DeviceKind::Midi => Ok(ndms_midi_effects::parameter_values(node)?),
         DeviceKind::Audio => {
             let mut values = defaults(kind, builtin).ok_or(UNSUPPORTED)?;
@@ -591,9 +598,15 @@ pub(super) fn apply(
     } else if kind == DeviceKind::Instrument && builtin != 1 {
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(builtin, original.as_deref())?;
+        let legacy = if builtin == 10 {
+            grain::legacy_parameters(get(edit, pos), current.len())?
+        } else {
+            Vec::new()
+        };
         let mut edited = None;
         for (index, (&before, &value)) in current.iter().zip(&patch.values).enumerate() {
-            if let Some(value) = value.filter(|&value| before != value) {
+            let requested = value.or_else(|| legacy.get(index).copied());
+            if let Some(value) = requested.filter(|&value| before != value) {
                 edited = Some(ndms_instruments::with_parameter_value(
                     builtin,
                     edited.as_deref().or(original.as_deref()),
@@ -604,6 +617,9 @@ pub(super) fn apply(
         }
         if let Some(edited) = edited {
             set_native_state(edit, pos, &edited)?;
+        }
+        if !legacy.is_empty() {
+            object(&mut get_mut(edit, pos)?["sampler"], "sampler")?.remove("params");
         }
     } else {
         for (index, value) in patch.values.iter().enumerate() {

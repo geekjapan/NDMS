@@ -437,3 +437,28 @@ impl Modal {
         y
     }
 }
+
+// GrainSynth still reads the legacy inline prefix after the native state.
+// Keep that precedence for capture and fold it into the first preset edit.
+pub(super) fn legacy_parameters(
+    instrument: &serde_json::Value,
+    count: usize,
+) -> Result<Vec<f32>, SessionError> {
+    let values = &instrument["sampler"]["params"];
+    if values.is_null() {
+        return Ok(Vec::new());
+    }
+    let invalid = SessionError::MalformedField("sampler.params");
+    let values = values
+        .as_array()
+        .filter(|values| values.len() <= count)
+        .ok_or(invalid)?;
+    values
+        .iter()
+        .map(|v| {
+            v.as_f64()
+                .map(|x| x.clamp(0.0, 1.0) as f32)
+                .ok_or(SessionError::MalformedField("sampler.params"))
+        })
+        .collect()
+}
