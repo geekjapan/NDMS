@@ -42,6 +42,11 @@ fn capture_midi_channels(
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+pub(super) use midi::set_input_frame;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1207,6 +1212,19 @@ impl Capture {
             },
             stream.midi,
         )
+    }
+
+    /// Block until the writer has placed a rolling take that the callback has started.
+    #[cfg(test)]
+    pub(super) fn wait_for_placement(&self) {
+        if let Some(rolling) = &self.rolling
+            && rolling.timing.plan.clock.rolling_anchor().is_some()
+        {
+            // Each flush is one round of the writer, which places the take at the start of it.
+            while !self.recorder.rolling_ready() && !self.recorder.writer_failed() {
+                let _ = self.recorder.flush();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -3056,7 +3074,7 @@ mod tests {
     #[test]
     fn arrangement_rolling_record_retry_and_stop_preserve_playback_and_land_callback_takes() {
         use crate::Action;
-        use crate::record::{Phase, RecordingAction, Saved};
+        use crate::record::{Phase, RecordingAction, Saved, stepped::SteppedClock};
         use eframe::egui::Context;
         use ndms_media::Audio;
         use ndms_project::ProjectDocument;
@@ -3084,35 +3102,28 @@ mod tests {
         app.workspace = Some(crate::Workspace::new(document, &ctx, false));
         app.recording.recovery_root = Some(tmp.path().to_owned());
         app.recording.settings.count_in_bars = 4;
-        let session = &app.workspace.as_ref().unwrap().session;
-        app.playback.connect_recording_test_clock(session);
+        let mut clock = SteppedClock::connect(&mut app);
         app.playback.seek(0.5);
         app.playback.play_recording_test_clock();
-
-        let until = Instant::now() + Duration::from_secs(2);
-        let before = loop {
-            let (_, frame) = app.playback.input_clock().unwrap();
-            if frame > 12_000 {
-                break frame;
-            }
-            assert!(Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(1));
-        };
+        clock.run_until(&mut app, "playback from beat 0.5", |app| {
+            app.playback.input_clock().unwrap().1 > 12_000
+        });
+        let before = app.playback.input_clock().unwrap().1;
         app.recording_action(RecordingAction::Start, &ctx);
         assert!(!app.playback.slot_count_pending());
-        let (start, first_journal) = loop {
+        clock.run_until(&mut app, "the rolling take", |app| {
             app.recording_tick(&ctx);
             let Phase::Capturing(capture) = &app.recording.phase else {
                 panic!("expected a rolling take: {:?}", app.recording.message);
             };
-            if capture.arrangement_beat().is_some() && capture.now >= capture.span.start + 1024 {
-                assert!(capture.rolling());
-                break (capture.span.start, capture.directory().to_owned());
-            }
-            assert!(Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(1));
+            capture.arrangement_beat().is_some() && capture.now >= capture.span.start + 1024
+        });
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            unreachable!();
         };
-        assert!(start >= before);
+        assert!(capture.rolling());
+        assert!(capture.span.start >= before);
+        let first_journal = capture.directory().to_owned();
         let before_manifest = app
             .workspace
             .as_ref()
@@ -3127,18 +3138,17 @@ mod tests {
             &ctx,
         );
         app.recording_action(RecordingAction::RetryTake, &ctx);
-        let start = loop {
+        clock.run_until(&mut app, "the restarted take", |app| {
             app.recording_tick(&ctx);
-            if let Phase::Capturing(capture) = &app.recording.phase
-                && capture.directory() != first_journal
-                && capture.arrangement_beat().is_some()
-                && capture.now >= capture.span.start + 1024
-            {
-                break capture.span.start;
-            }
-            assert!(Instant::now() < until, "{:?}", app.recording.message);
-            std::thread::sleep(Duration::from_millis(1));
+            matches!(&app.recording.phase, Phase::Capturing(capture)
+                if capture.directory() != first_journal
+                    && capture.arrangement_beat().is_some()
+                    && capture.now >= capture.span.start + 1024)
+        });
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            unreachable!();
         };
+        let start = capture.span.start;
         assert_eq!(start, 12_000);
         assert!(app.playback.playing);
         assert!(!app.playback.slot_count_pending());
@@ -3149,10 +3159,10 @@ mod tests {
             &ctx,
         );
         app.recording_action(RecordingAction::Stop, &ctx);
-        while app.recording.capturing() && Instant::now() < until {
+        clock.run_until(&mut app, "the finished take", |app| {
             app.recording_tick(&ctx);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            !app.recording.capturing()
+        });
         let Phase::Review(review) = &app.recording.phase else {
             panic!("rolling take didn't finish: {:?}", app.recording.message);
         };
@@ -3179,8 +3189,9 @@ mod tests {
         renderer.process(&mut expected);
         assert!(expected.iter().any(|frame| *frame != [0.0; 2]));
         assert_eq!(audio.frames, expected);
+        let end = take.start_frame + take.frame_count;
         // Wait for the output to acknowledge the newly recorded revision.
-        let after = loop {
+        clock.run_until(&mut app, "the recorded revision", |app| {
             let workspace = app.workspace.as_mut().unwrap();
             app.playback.tick(
                 &ctx,
@@ -3190,14 +3201,11 @@ mod tests {
                 Default::default(),
                 |_| {},
             );
-            if let Some((_, frame)) = app.playback.input_clock() {
-                break frame;
-            }
-            assert!(Instant::now() < until, "{:?}", app.playback.error);
-            std::thread::sleep(Duration::from_millis(1));
-        };
+            app.playback.input_clock().is_some()
+        });
+        let after = app.playback.input_clock().unwrap().1;
         assert!(app.playback.playing);
-        assert!(after >= take.start_frame + take.frame_count);
+        assert!(after >= end);
         let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
             unreachable!();
         };
@@ -3857,11 +3865,8 @@ mod tests {
         assert_eq!(physical.push(stamp.generation, start + 32, &tail), 7);
         app.recording_tick(&ctx);
         assert!(!matches!(app.recording.phase, Phase::Capturing(_)));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while app.recording.capturing() && Instant::now() < deadline {
-            app.recording_tick(&ctx);
-            std::thread::yield_now();
-        }
+        app.recording.wait_for_writers();
+        app.recording_tick(&ctx);
         let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
             panic!("expected mixed take: {:?}", app.recording.message);
         };
@@ -4832,7 +4837,7 @@ mod tests {
 
     #[test]
     fn f0876_normal_recording_captures_late_launch_and_project_loop_laps() {
-        use crate::record::{Phase, RecordingAction};
+        use crate::record::{Phase, RecordingAction, stepped::SteppedClock};
         use crate::studio::StudioPlayback;
         use crate::{Action, Desktop, Workspace};
         use eframe::egui::Context;
@@ -4871,20 +4876,10 @@ mod tests {
             app.recording.settings.gamepad = true;
             let session = &app.workspace.as_ref().unwrap().session;
             let track = session.track_id(0).unwrap();
-            app.playback.connect_recording_test_clock(session);
-            let deadline = Instant::now() + Duration::from_secs(4);
-            let wait = || {
-                assert!(Instant::now() < deadline, "silent callback stalled");
-                std::thread::sleep(Duration::from_millis(1));
-            };
-            while app.playback.slot_start_clock(session).is_none() {
-                wait();
-            }
+            let mut clock = SteppedClock::connect(&mut app);
             if !start_stopped {
                 app.playback.play_recording_test_clock();
-                while app.playback.slot_recording_clock(session).is_none() {
-                    wait();
-                }
+                clock.step(&mut app);
             }
             app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
             assert!(
@@ -4894,25 +4889,18 @@ mod tests {
             );
             if delay_launch {
                 assert!(app.playback.playing);
-                loop {
+                clock.run_until(&mut app, "beat 0.25", |app| {
                     app.recording_tick(&ctx);
                     assert!(app.recording.session_capture());
-                    let session = &app.workspace.as_ref().unwrap().session;
-                    if app
-                        .playback
-                        .slot_recording_clock(session)
-                        .is_some_and(|s| s.position >= 6_000)
-                    {
-                        break;
-                    }
-                    wait();
-                }
+                    app.playback.input_clock().unwrap().1 >= 6_000
+                });
             }
             app.dispatch(
                 Action::Studio(StudioPlayback::LaunchSlot { track, scene: 0 }),
                 &ctx,
             );
-            let earlier_start = loop {
+            let mut earlier_start = None;
+            clock.run_until(&mut app, "the launched clip", |app| {
                 app.recording_tick(&ctx);
                 let clips = app
                     .recording
@@ -4924,7 +4912,8 @@ mod tests {
                     }) {
                         let earlier = clips.iter().find(|clip| clip.span.end_beat == 2.0).unwrap();
                         assert!((later.span.phase - (2.0 - earlier.span.start_beat)).abs() < 1e-6);
-                        break Some(earlier.span.start_beat);
+                        earlier_start = Some(earlier.span.start_beat);
+                        return true;
                     }
                 } else if let Some(clip) = clips
                     .iter()
@@ -4933,17 +4922,19 @@ mod tests {
                     if delay_launch {
                         assert!(clip.span.start_beat >= 0.25);
                     }
-                    break None;
+                    return true;
                 }
-                wait();
-            };
+                false
+            });
             app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-            while app.recording.capturing() {
+            // The gamepad was silent past the stop frame.
+            let sampled = ndms_io::midi_host_time() + 60_000_000_000;
+            clock.run_until(&mut app, "the finished take", |app| {
                 app.recording
-                    .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
+                    .record_gamepad_notes(sampled, Vec::new(), false);
                 app.recording_tick(&ctx);
-                wait();
-            }
+                !app.recording.capturing()
+            });
             let Phase::Review(review) = &app.recording.phase else {
                 panic!("expected take review: {:?}", app.recording.message);
             };

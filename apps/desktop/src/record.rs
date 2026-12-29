@@ -11,6 +11,8 @@ mod retry;
 pub(crate) use capture::{hardware_channels, midi_source_uid};
 pub(crate) mod parameters;
 mod slot;
+#[cfg(test)]
+pub(crate) mod stepped;
 pub(crate) mod tempo;
 pub(crate) use slot::RemoteSlotTake;
 
@@ -1093,7 +1095,7 @@ impl Desktop {
             }
         }
         self.poll_session_capture();
-        self.poll_slot_recording();
+        self.poll_slot_recording(open_slot);
         let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
