@@ -181,7 +181,8 @@ pub(crate) struct HostedApproval {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BinarySelection {
     pub(crate) stamp: Stamp,
-    pub(crate) track: TrackId,
+    /// The track that asked. Only a review on the settings page has none.
+    pub(crate) track: Option<TrackId>,
     pub(crate) format: ndms_plugins::BinaryFormat,
     pub(crate) expected: Option<ndms_plugins::PluginId>,
     pub(crate) from_settings: bool,
@@ -768,7 +769,7 @@ impl DeviceEditor {
         false
     }
 
-    pub(crate) fn can_review_discovered_plugins(&self, session: &ProjectSession) -> bool {
+    pub(crate) fn can_review_discovered_plugins(&self) -> bool {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -776,7 +777,7 @@ impl DeviceEditor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        return session.track_id(0).is_some() && self.plugins.can_review_discovered_plugins();
+        return self.plugins.can_review_discovered_plugins();
         #[allow(unreachable_code)]
         false
     }
@@ -800,7 +801,6 @@ impl DeviceEditor {
     pub(crate) fn review_discovered_plugins(
         &mut self,
         ui: &mut egui::Ui,
-        session: &ProjectSession,
         lang: crate::settings::Language,
         roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
         log_dir: Option<std::path::PathBuf>,
@@ -814,7 +814,7 @@ impl DeviceEditor {
         ))]
         return self
             .plugins
-            .review_discovered_plugins(ui, session, lang, roots, log_dir);
+            .review_discovered_plugins(ui, lang, roots, log_dir);
         #[allow(unreachable_code)]
         None
     }
