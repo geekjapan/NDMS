@@ -119,11 +119,15 @@ impl Typing {
         mut control: Option<&mut Control>,
         ready: Option<&ndms_session::ProjectSession>,
         keys: [Option<Key>; PIANO_KEYS],
-    ) {
+        keep_held: bool,
+    ) -> bool {
         let target = ready.map(stamp);
         if target != self.stamp || self.keys != Some(keys) {
-            for hand in [LOCAL, EDITOR, DETACHED] {
-                self.release(control.as_deref_mut(), hand);
+            let continuing = keep_held && self.keys == Some(keys);
+            if !continuing {
+                for hand in [LOCAL, EDITOR, DETACHED] {
+                    self.release(control.as_deref_mut(), hand);
+                }
             }
             let _ = self.audition(control, None);
             self.keys = Some(keys);
@@ -132,7 +136,9 @@ impl Typing {
             if let Some(w) = ready {
                 self.armed.extend(armed_tracks(w));
             }
+            return continuing && target.is_some();
         }
+        false
     }
 
     fn change_arms(&mut self, control: Option<&mut Control>, next: Vec<usize>) {
@@ -372,7 +378,9 @@ impl Desktop {
             && !self.settings.is_open()
             && self.after_export.is_none();
         let editing = available && !self.recording.busy();
-        let keyboard_available = editing || available && self.recording.accepts_live_input();
+        let taking_keys =
+            available && (self.recording.preparing_arm() || self.recording.accepts_live_input());
+        let keyboard_available = editing || taking_keys;
         let gamepad_enabled = !self.exit_approved && self.settings.current.gamepad_input_enabled();
         let take = self
             .recording
@@ -479,10 +487,11 @@ impl Desktop {
         let sampled_at = poll.sampled_at;
         let receiving =
             typing.gamepad_bind(&mut output, route, typing.keys != Some(keys), &poll, now);
-        typing.bind(
+        let restore_keys = typing.bind(
             output.control.as_deref_mut(),
             ready.map(|w| &w.session),
             keys,
+            taking_keys,
         );
         if let Some(workspace) = ready
             && let Some(pending) = self.recording.pending_arms(&workspace.session)
@@ -496,6 +505,17 @@ impl Desktop {
                     .unwrap_or(armed)
             });
             typing.change_arms(output.control.as_deref_mut(), tracks.collect());
+        }
+        if restore_keys
+            && let (Some(control), Some(graph)) = (output.control.as_deref_mut(), typing.stamp)
+        {
+            for (&pitch, &(_, kind)) in &typing.presses {
+                if typing.keyboard_pitch_held(pitch)
+                    && let Err(error) = Typing::send_note(control, graph, &typing.armed, kind)
+                {
+                    self.playback.error = Some(format!("Keyboard note was dropped. {error}"));
+                }
+            }
         }
         if let Err(error) = typing.audition(
             output.control.as_deref_mut(),
@@ -692,6 +712,7 @@ mod tests {
             Some(&mut control),
             Some(&session),
             Preferences::default().piano_keys(),
+            false,
         );
         (typing, session, control, audio)
     }
@@ -742,7 +763,7 @@ mod tests {
             .audition(Some(&mut control), Some((0, 72, 1.0)))
             .unwrap();
         let keys = typing.keys.unwrap();
-        typing.bind(Some(&mut control), None, keys);
+        typing.bind(Some(&mut control), None, keys, false);
         assert!(peak(&mut audio, 1300) < 1e-6);
         assert!(!control.snapshot().playing);
         assert_eq!(control.snapshot().position, 0);
@@ -807,7 +828,7 @@ mod tests {
         typing.key(Some(&mut control), EDITOR, 12, true).unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
         keys[12] = Some(Key::R);
-        typing.bind(Some(&mut control), Some(&session), keys);
+        typing.bind(Some(&mut control), Some(&session), keys, false);
         assert!(peak(&mut audio, 1300) < 1e-6);
         for _ in 0..20 {
             for step in [13, 15] {
@@ -838,7 +859,7 @@ mod tests {
         control
             .enqueue_live_midi(stamp(&session), &vec![filler; LIVE_MIDI_CAPACITY])
             .unwrap();
-        typing.bind(Some(&mut control), None, keys);
+        typing.bind(Some(&mut control), None, keys, false);
         assert!(typing.armed.is_empty());
         assert_eq!(peak(&mut audio, 1), 0.);
         assert_eq!(control.pressed_pitches(stamp(&session), 1), 0);

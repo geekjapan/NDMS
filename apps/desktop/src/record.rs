@@ -354,6 +354,10 @@ impl RecordingState {
             )
     }
 
+    pub(crate) fn preparing_arm(&self) -> bool {
+        matches!(self.phase, Phase::Preparing(..))
+    }
+
     pub(crate) fn accepts_live_input(&self) -> bool {
         matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping())
             || self
