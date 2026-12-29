@@ -145,24 +145,65 @@ button.note.lit:not(.held) { background: var(--track-value, var(--accent)); colo
 .keys-piano .keys-black { position: absolute; top: 0; z-index: 1; height: 58%; min-height: 0; padding: 0; background: var(--sunken); }
 .keys-piano button.lit::after { position: absolute; inset: auto 0 0; height: 5px; background: var(--keys-track-color); content: ''; pointer-events: none; }
 .keys-grid { display: grid; grid-auto-rows: minmax(44px, 1fr); gap: .35rem; }
-.keys-grid button { padding-inline: .05rem; }
+.keys-grid button { padding-inline: .05rem; font-size: 12px; }
 .keys-grid button.lit { border-color: var(--keys-track-color); box-shadow: inset 0 0 0 1px var(--keys-track-color); }
 .keys-grid .keys-tonic { font-weight: 650; background: var(--panel); }
-.keys-chord { display: grid; place-content: center; justify-items: center; gap: .1rem; min-height: 3.25rem; }
-.keys-chord span { font-size: .8rem; }
+.keys-chord { display: grid; place-content: center; justify-items: center; gap: 4px; min-height: 3.25rem; }
+.keys-chord:not(.held):not(:active) span { color: var(--muted); }
+.keys-chord strong { font-size: 20px; font-weight: 600; }
+.keys-chord > * { pointer-events: none; }
 .keys-play button.held, .keys-play button:not(:disabled):active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-.keys-hint { margin-top: .45rem; font-size: .8rem; color: var(--muted); }
+.keys-hint { margin-top: .45rem; font-size: 11px; color: var(--muted); }
 .macro-display { display: block; width: 100%; height: auto; margin: .65rem 0; padding: .4rem; background: var(--sunken); border: 1px solid var(--border); border-radius: var(--radius-field); }
 .macro-nav, .macro-bar { flex-wrap: wrap; justify-content: flex-start; }
+.macro-nav { gap: .35rem; }
 .macro-nav select { flex: 1 1 8rem; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+.macro-steps { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; gap: .25rem; flex: 1 1 14rem; min-width: 0; }
+.macro-steps button { padding: 0; font-size: 1.5rem; line-height: 1; }
+.macro-steps strong { text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .macro-bank { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .35rem; }
-.macro-row { display: grid; grid-template-rows: 1fr auto; justify-items: center; border-top: 1px solid var(--border); padding: .5rem .15rem; min-width: 0; text-align: center; }
+.macro-row { display: grid; grid-template-rows: 1fr auto; justify-items: center; border-top: 1px solid var(--border); padding: .3rem .15rem; min-width: 0; text-align: center; }
 .macro-row label { display: grid; align-content: space-between; width: 100%; min-width: 0; overflow-wrap: anywhere; font-size: .85rem; }
-.macro-row input { width: 100%; min-height: 44px; margin: 0; }
+.macro-dial {
+  --sweep: 0deg;
+  touch-action: none;
+  cursor: ns-resize;
+  position: relative;
+  justify-self: center;
+  width: clamp(44px, 100%, 3.25rem);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  margin-top: .25rem;
+  background: conic-gradient(from 225deg, var(--track-value, var(--accent)) var(--sweep), var(--border) 0 270deg, transparent 0);
+}
+.macro-dial::before, .macro-dial::after { content: ''; position: absolute; pointer-events: none; }
+.macro-dial::before { inset: 4px; border-radius: 50%; background: var(--raised); border: 2px solid var(--sunken); }
+.macro-dial::after { left: calc(50% - 1px); width: 2px; top: 20%; height: 30%; background: var(--ink); transform-origin: bottom; transform: rotate(calc(var(--sweep) - 135deg)); }
+.macro-dial:has(input:disabled) { opacity: .55; cursor: default; }
+.macro-dial:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.macro-dial input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; pointer-events: none; }
 .macro-row output { max-width: 100%; overflow-wrap: anywhere; font-size: .85rem; }
 
 @media (orientation: landscape) {
   .macro-bank { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(3.5rem, 1fr); overflow-x: auto; padding: .2rem; }
+}
+
+@media (orientation: landscape) and (min-width: 730px) {
+  #surface:has(> .macro-display:not([hidden])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(6.5rem, 17%) auto;
+    grid-template-areas: "led track track" "led device device" "led page actions" "knobs knobs knobs";
+    gap: .3rem .45rem;
+  }
+  .macro-display { grid-area: led; align-self: center; max-height: 40dvh; object-fit: contain; margin: 0; }
+  .macro-bank { grid-area: knobs; }
+  #surface:has(> .macro-display:not([hidden])) .macro-nav { display: contents; }
+  .macro-nav .macro-steps:first-child { grid-area: track; }
+  .macro-nav .macro-steps:nth-child(2) { grid-area: device; }
+  .macro-nav > select { grid-area: page; }
+  .macro-bar { grid-area: actions; flex-wrap: nowrap; margin: 0; gap: .25rem; }
+  .macro-bar h2 { display: none; }
+  .macro-nav select, .macro-bar button { font-size: .8rem; padding-inline: .35rem; }
 }
 
 #macro-fullscreen[open] {
@@ -275,7 +316,7 @@ button[data-track-group][aria-expanded="true"]::before { content: '▾ '; }
   color: var(--track-value-ink, var(--ink));
 }
 .macro-row output { justify-self: center; }
-.xy-axis input, .macro-row input { accent-color: var(--track-value, var(--accent)); }
+.xy-axis input { accent-color: var(--track-value, var(--accent)); }
 .xy-modes { grid-template-columns: repeat(2, 1fr); }
 .cc-modes, .art-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; margin-bottom: .6rem; }
 .cc-bank { display: flex; gap: .5rem; overflow-x: auto; padding: .2rem; }
@@ -357,6 +398,8 @@ footer { justify-content: space-between; }
 
 @media (orientation: landscape) and (max-height: 599px) {
   #tabs button { min-height: clamp(36px, calc((100dvh - 92px) / 7), 44px); }
+  .macro-dial { width: 44px; }
+  .macro-row { padding-block: .15rem; }
   .macro-row label { font-size: 9.5px; }
   .macro-row output { font-size: 10.5px; }
   .pads-bar h2 { display: none; }

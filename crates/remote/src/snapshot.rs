@@ -57,6 +57,7 @@ pub(crate) struct Catalog {
 
 #[derive(Clone)]
 struct Track {
+    engine_index: usize,
     id: TrackId,
     kind: &'static str,
     row: Value,
@@ -75,11 +76,11 @@ impl Catalog {
             .min(MAX_SCENES as u64) as usize;
         let sources = manifest["tracks"].as_array().map_or(&[][..], Vec::as_slice);
         let mut groups = group_members(session, sources);
-        let tracks = sources
-            .iter()
-            .take(MAX_TRACKS)
-            .enumerate()
-            .filter_map(|(index, source)| {
+        let visible = &sources[..sources.len().min(MAX_TRACKS)];
+        let tracks = display_order(visible)
+            .into_iter()
+            .filter_map(|index| {
+                let source = &visible[index];
                 let id = session.track_id(index)?;
                 let kind = match source["type"].as_i64().unwrap_or(0) {
                     1 if matches!(source["instrument"]["kind"].as_i64(), Some(4 | 12)) => "drum",
@@ -88,10 +89,7 @@ impl Catalog {
                     3 => "group",
                     _ => "audio",
                 };
-                let group = source["groupId"]
-                    .as_u64()
-                    .and_then(|group| usize::try_from(group).ok())
-                    .and_then(|group| session.track_id(group));
+                let group = parent_group(visible, source).and_then(|i| session.track_id(i));
                 let name = text(&source["name"], &format!("Track {}", index + 1));
                 let device = text(
                     &source["instrument"]["name"],
@@ -137,6 +135,7 @@ impl Catalog {
                     json!({"id":id,"c":slots})
                 };
                 Some(Track {
+                    engine_index: index,
                     id,
                     kind,
                     row,
@@ -165,8 +164,8 @@ impl Catalog {
 
     fn refresh_display_levels(&mut self, meters: Option<&Meters>, stamp: Stamp) {
         let meters = meters.filter(|meters| meters.stamp == stamp && self.stamp == Some(stamp));
-        for (index, track) in self.tracks.iter_mut().enumerate() {
-            let Some(pair) = meters.and_then(|meters| meters.tracks.get(index)) else {
+        for track in &mut self.tracks {
+            let Some(pair) = meters.and_then(|meters| meters.tracks.get(track.engine_index)) else {
                 track.display_level = 0.0;
                 continue;
             };
@@ -222,10 +221,18 @@ impl Catalog {
         &self,
         current: Option<TrackId>,
         follow: Option<TrackId>,
+        macros: bool,
     ) -> Option<TrackId> {
+        let selectable = |&id: &TrackId| {
+            if macros {
+                self.macro_track(id)
+            } else {
+                self.playable(id)
+            }
+        };
         follow
-            .filter(|&id| self.playable(id))
-            .or_else(|| current.filter(|&id| self.playable(id)))
+            .filter(selectable)
+            .or_else(|| current.filter(selectable))
             .or_else(|| {
                 self.tracks
                     .iter()
@@ -244,18 +251,63 @@ impl Catalog {
         matches!(track.kind, "inst" | "drum" | "audio")
     }
 
-    pub(crate) fn step_track(&self, track: Option<TrackId>, direction: i32) -> Option<TrackId> {
-        let tracks: Vec<_> = self
+    pub(crate) fn macro_track(&self, id: TrackId) -> bool {
+        self.tracks
+            .iter()
+            .any(|row| row.id == id && row.kind != "return")
+    }
+
+    pub(crate) fn step_track(&self, track: TrackId, direction: i32) -> Option<TrackId> {
+        if direction == 0 {
+            return None;
+        }
+        let current = self
             .tracks
             .iter()
-            .filter(|track| Self::plays(track))
-            .collect();
-        let current = tracks.iter().position(|entry| Some(entry.id) == track)?;
-        tracks
-            .get(current.saturating_add_signed(direction.signum() as isize))
-            .map(|entry| entry.id)
-            .or(track)
+            .position(|row| row.id == track && row.kind != "return")?;
+        let next = current.checked_add_signed(direction.signum() as isize)?;
+        self.tracks
+            .get(next)
+            .filter(|row| row.kind != "return")
+            .map(|row| row.id)
     }
+}
+
+fn parent_group(tracks: &[Value], row: &Value) -> Option<usize> {
+    let parent = usize::try_from(row["groupId"].as_u64()?).ok()?;
+    (tracks.get(parent)?["type"] == 3).then_some(parent)
+}
+
+// RemoteHub.State.DisplayOrder: roots first, then any unreachable cycles, then returns.
+fn display_order(tracks: &[Value]) -> Vec<usize> {
+    let mut children = vec![Vec::new(); tracks.len()];
+    let mut roots = Vec::new();
+    let mut returns = Vec::new();
+    for (index, row) in tracks.iter().enumerate() {
+        if row["type"] == 2 {
+            returns.push(index);
+        } else if let Some(parent) = parent_group(tracks, row) {
+            children[parent].push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+    let mut order = Vec::with_capacity(tracks.len());
+    let mut seen = vec![false; tracks.len()];
+    let mut stack = Vec::new();
+    for start in roots.into_iter().chain(0..tracks.len()) {
+        stack.push(start);
+        while let Some(index) = stack.pop() {
+            if seen[index] || tracks[index]["type"] == 2 {
+                continue;
+            }
+            seen[index] = true;
+            order.push(index);
+            stack.extend(children[index].iter().rev().copied());
+        }
+    }
+    order.extend(returns);
+    order
 }
 
 // A group command applies to all its playable descendants. If the wire limit
@@ -283,13 +335,7 @@ fn group_members(
             .flatten();
         let mut child = track;
         for _ in 0..tracks.len() {
-            let Some(parent) = child["groupId"]
-                .as_u64()
-                .and_then(|id| usize::try_from(id).ok())
-            else {
-                break;
-            };
-            let Some(parent_track) = tracks.get(parent).filter(|track| track["type"] == 3) else {
+            let Some(parent) = parent_group(tracks, child) else {
                 break;
             };
             if let Some((members, complete)) = groups.get_mut(&parent) {
@@ -302,7 +348,7 @@ fn group_members(
                     *complete = false;
                 }
             }
-            child = parent_track;
+            child = &tracks[parent];
         }
     }
     groups
@@ -451,7 +497,10 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
     if let Some(meters) = &core.meters
         && meters.stamp == session.stamp()
     {
-        for (row, pair) in mixer_rows.iter_mut().zip(&meters.tracks) {
+        for (row, track) in mixer_rows.iter_mut().zip(&core.catalog.tracks) {
+            let Some(pair) = meters.tracks.get(track.engine_index) else {
+                continue;
+            };
             row[6] = json!(meter_position(pair[0]));
             row[7] = json!(meter_position(pair[1]));
         }
@@ -474,7 +523,9 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             let Some(touch) = touch else { continue };
             match target {
                 Fader::Volume(id) | Fader::Pan(id) => {
-                    let Some(row) = session.track_index(id).and_then(|i| mixer_rows.get_mut(i))
+                    let Some(row) = mixer_rows
+                        .iter_mut()
+                        .find(|row| row[0].as_u64() == Some(id.into()))
                     else {
                         continue;
                     };
@@ -546,6 +597,12 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         .as_mut()
         .and_then(|ses| ses["tr"].as_array_mut())
     {
+        rows.sort_by_cached_key(|row| {
+            slots
+                .iter()
+                .position(|slot| slot["id"] == row["id"])
+                .unwrap_or(usize::MAX)
+        });
         for row in rows {
             if let Some(group) = slots
                 .iter()
@@ -712,6 +769,7 @@ mod tests {
             core.connections.insert(
                 1,
                 Peer {
+                    via: "wifi",
                     device: Some(device.id),
                     selection: Default::default(),
                     held: Default::default(),

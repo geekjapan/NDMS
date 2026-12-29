@@ -6,6 +6,7 @@
 mod articulations;
 mod controls;
 mod focus;
+mod host;
 mod listener_policy;
 mod local_address;
 mod network;
@@ -142,6 +143,18 @@ pub enum HostAction {
         device: Option<usize>,
         page: Option<usize>,
     },
+    SelectTrack {
+        track: TrackId,
+    },
+    FocusDevice {
+        track: TrackId,
+        device: DeviceId,
+    },
+    SetDevicePage {
+        track: TrackId,
+        device: DeviceId,
+        page: usize,
+    },
     Navigate {
         track: TrackId,
         direction: i32,
@@ -223,6 +236,7 @@ struct TransportFlags {
 }
 
 struct Peer {
+    via: &'static str,
     device: Option<String>,
     selection: ClientSettings,
     held: BTreeMap<u8, HeldNote>,
@@ -379,6 +393,7 @@ impl RemoteHub {
             ));
         }
         self.stopping = None;
+        self.name = host::computer_name();
         // The listener cannot authorize a WebSocket until the previous grants are cleared.
         let mut core = lock(&self.core);
         let private = policy.is_private();
@@ -430,6 +445,10 @@ impl RemoteHub {
 
     pub fn address(&self) -> Option<SocketAddr> {
         self.server.as_ref().map(|server| server.address)
+    }
+
+    pub fn host_name(&self) -> &str {
+        &self.name
     }
 
     pub fn is_private(&self) -> bool {
@@ -494,11 +513,21 @@ impl RemoteHub {
         let mut core = lock(&self.core);
         let changed = core.pairing.set_access(device_id, access);
         if changed && access == Access::PlayNotes {
-            for peer in core
-                .connections
-                .values_mut()
-                .filter(|peer| peer.device.as_deref() == Some(device_id))
+            let Core {
+                connections, queue, ..
+            } = &mut *core;
+            for (&connection, peer) in connections
+                .iter_mut()
+                .filter(|(_, peer)| peer.device.as_deref() == Some(device_id))
             {
+                // A later grant must not replay controls queued before the downgrade.
+                // Keep note releases and other commands available to play-only clients.
+                let before = queue.len();
+                queue.retain(|item| item.connection != connection ||
+                    !matches!(&item.action, QueuedAction::Command(action) if action.needs_control()));
+                if queue.len() != before {
+                    peer.send(json!({"t":"toast","msg":"Host permissions changed. Pending edits were canceled."}));
+                }
                 peer.gestures.clear();
                 peer.macro_gesture = None;
                 peer.control_gesture = None;
@@ -677,6 +706,29 @@ impl RemoteHub {
                 readbacks: BTreeMap::new(),
             };
         }
+    }
+
+    /// Parameter indices in the order shown on each Macros page, for hardware input and feedback.
+    pub fn parameter_pages(&self, track: TrackId, device: DeviceId) -> Option<Vec<Vec<usize>>> {
+        let core = lock(&self.core);
+        let row = core
+            .controls
+            .on_track(Some(track))?
+            .devices
+            .iter()
+            .find(|d| d.id() == Some(device))?;
+        row.pages
+            .iter()
+            .map(|page| {
+                page.knobs
+                    .iter()
+                    .map(|knob| match knob.binding {
+                        ControlBinding::DeviceParameter { parameter, .. } => Some(parameter),
+                        ControlBinding::RackMacro { .. } => None,
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// Render a selected Macros page directly from the host catalog.
@@ -1034,7 +1086,7 @@ impl Core {
         peer.device = Some(device.id.clone());
         peer.selection = client;
         peer.selection.screen = clean_screen(&peer.selection.screen);
-        let mut welcome = json!({"t":"welcome","v":VERSION,"id":device.id,"name":device.name,"host":host,"conn":connection,"via":"wifi"});
+        let mut welcome = json!({"t":"welcome","v":VERSION,"id":device.id,"name":device.name,"host":host,"conn":connection,"via":peer.via});
         if let Some(token) = token {
             welcome["token"] = json!(token);
         }
@@ -1118,6 +1170,7 @@ impl Core {
                     .follow
                     .then_some(self.selected_track)
                     .flatten(),
+                peer.selection.screen == "Macros",
             );
             let clear_pedals = closed
                 || project_changed
@@ -1231,7 +1284,10 @@ impl Core {
             events.retain(|event| {
                 !matches!(
                     event.action,
-                    HostAction::Scene { .. }
+                    HostAction::SelectTrack { .. }
+                        | HostAction::FocusDevice { .. }
+                        | HostAction::SetDevicePage { .. }
+                        | HostAction::Scene { .. }
                         | HostAction::Launch { .. }
                         | HostAction::StopSlot { .. }
                         | HostAction::StopAll
@@ -1318,6 +1374,15 @@ impl Core {
         use Action as A;
         let track = peer.selection.track;
         let generation = self.generation;
+        // A new controller focus sampled on this tick supersedes the phone's old screen.
+        if peer.selection.follow_controller
+            && matches!(action, A::Nav { .. } | A::Mac { .. })
+            && let Some(focus) = self.macro_focus(session.stamp())
+            && Some(focus) != peer.followed_focus
+        {
+            peer.control_gesture = None;
+            return None;
+        }
         match action {
             A::Track { id } if self.catalog.playable(id) => {
                 if track != Some(id) {
@@ -1330,9 +1395,11 @@ impl Core {
             }
             A::Follow { on } => {
                 peer.selection.follow = on;
-                peer.selection.track = self
-                    .catalog
-                    .choose_track(track, on.then_some(self.selected_track).flatten());
+                peer.selection.track = self.catalog.choose_track(
+                    track,
+                    on.then_some(self.selected_track).flatten(),
+                    peer.selection.screen == "Macros",
+                );
                 if peer.selection.track != track {
                     peer.articulations.revoke();
                     peer.control_gesture = None;
@@ -1397,7 +1464,7 @@ impl Core {
                 }),
             A::Name { s } => self.pairing.rename(&device.id, &s),
             A::On { p, v } if p <= 127 => {
-                let track = track?;
+                let track = track.filter(|&id| self.catalog.playable(id))?;
                 if peer.held.len() >= MAX_HELD || peer.held.contains_key(&p) {
                     return None;
                 }
@@ -1434,6 +1501,7 @@ impl Core {
                 cc,
                 value,
             } if Some(id) == track
+                && self.catalog.playable(id)
                 && (1..=16).contains(&channel)
                 && value <= 127
                 && !matches!(cc, 6 | 38 | 96..=101 | 120..=255) =>
@@ -1692,32 +1760,29 @@ impl Core {
                     });
                 }
             }
-            A::Nav { s, i }
-                if matches!(
-                    s.as_str(),
-                    "track" | "device" | "page" | "deviceAt" | "pageAt"
-                ) && (-1..=127).contains(&i) =>
+            A::Nav {
+                s,
+                i,
+                id,
+                di,
+                pg,
+                rev,
+            } if matches!(
+                s.as_str(),
+                "track" | "device" | "page" | "deviceAt" | "pageAt"
+            ) && (-1..=127).contains(&i) =>
             {
-                if self.controls.stamp.is_some() {
-                    if self.controls.stamp != Some(session.stamp())
-                        || peer.selection.screen != "Macros"
-                    {
+                if peer.selection.screen != "Macros"
+                    || id.is_some_and(|id| Some(id) != track)
+                    || rev.is_some_and(|rev| rev != session.stamp().revision)
+                {
+                    return None;
+                }
+                if let Some(stamp) = self.controls.stamp {
+                    if stamp != session.stamp() {
                         return None;
                     }
-                    if s == "track" {
-                        peer.selection.track = self.catalog.step_track(track, i);
-                        peer.selection.follow = false;
-                        peer.control_cursor = controls::Cursor::default();
-                    } else if let Some(surface) = self.controls.on_track(track) {
-                        peer.control_cursor = peer.control_cursor.choose(
-                            surface,
-                            &s,
-                            i,
-                            peer.selection.macro_pages != 0,
-                        );
-                    }
-                    peer.control_gesture = None;
-                    return None;
+                    return self.navigate(peer, session, &s, i, (di, pg));
                 }
                 return Some(HostAction::Navigate {
                     track: track?,

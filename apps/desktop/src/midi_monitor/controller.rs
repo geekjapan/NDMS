@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -48,6 +49,11 @@ pub(super) struct ScriptLearn {
     pub pending: Option<(rack_learn::Pick, u64)>,
 }
 
+pub(super) struct RemotePages {
+    pub device: ndms_session::DeviceId,
+    pub pages: Vec<Vec<usize>>,
+}
+
 #[derive(Default)]
 pub(super) struct Controller {
     pub(super) preferences: Preferences,
@@ -61,6 +67,7 @@ pub(super) struct Controller {
     minilab_pair: bool,
     minilab_movement: Option<minilab::Movement>,
     device_knobs: Vec<surface::DeviceKnob>,
+    pub(super) remote_pages: Option<Arc<RemotePages>>,
     pub(super) surface_track_order: Vec<TrackId>,
     pub(super) suppress_mirrored_faders: bool,
     pub(super) profile_action: Option<(ProfileAction, u64)>,
@@ -491,7 +498,10 @@ impl Controller {
             self.surface.reset_pickup();
         }
         self.rematch_profile(catalog);
-        let pages = self.device_knobs.len().div_ceil(8);
+        let pages = self.remote_pages.as_ref().map_or_else(
+            || self.device_knobs.len().div_ceil(8),
+            |layout| layout.pages.len(),
+        );
         if self.needs_device_knobs() && pages > 1 {
             self.profile.surface_page = self.profile.surface_page.min(pages - 1);
             egui::ComboBox::from_id_salt("hardware-surface-page")
@@ -514,6 +524,14 @@ impl Controller {
     }
 
     pub(super) fn set_device_knobs(&mut self, knobs: Vec<surface::DeviceKnob>) {
+        // Mixer modes intentionally pass an empty list. Check the device on return.
+        if let Some(layout) = &self.remote_pages
+            && self.needs_device_knobs()
+            && !layout.matches(&knobs)
+        {
+            self.remote_pages = None;
+            self.profile.surface_page = 0;
+        }
         self.surface.observe_knobs(&knobs);
         self.device_knobs = knobs;
     }
@@ -521,8 +539,12 @@ impl Controller {
     pub(super) fn device_knob_page<'a>(
         &self,
         knobs: &'a [surface::DeviceKnob],
-    ) -> &'a [surface::DeviceKnob] {
-        knob_page(self.profile.surface_page, knobs)
+    ) -> Cow<'a, [surface::DeviceKnob]> {
+        knob_page(
+            self.profile.surface_page,
+            knobs,
+            self.remote_pages.as_deref(),
+        )
     }
 
     pub(super) fn needs_device_knobs(&self) -> bool {
@@ -1156,6 +1178,7 @@ impl Controller {
         self.close_profile_editor();
         self.input_head = None;
         self.profile = Runtime::default();
+        self.remote_pages = None;
         self.restore_owner_profile();
         self.surface.clear_gestures();
         self.stop_feedback();
@@ -1238,6 +1261,7 @@ impl Controller {
             self.mapping_edit = None;
             self.launch_holds.clear();
             self.profile.reset();
+            self.remote_pages = None;
             self.activity.clear();
             self.clear_profile_activity();
             if let Some(feedback) = &mut self.feedback {
@@ -1489,7 +1513,11 @@ impl Controller {
                     .release(routing, |_, _| true, &mut edits.launches);
             }
         }
-        let page = knob_page(self.profile.surface_page, &self.device_knobs);
+        let page = knob_page(
+            self.profile.surface_page,
+            &self.device_knobs,
+            self.remote_pages.as_deref(),
+        );
         let mut disconnected = false;
         let mut drained = false;
         let source = self.preferences.source.clone();
@@ -1639,7 +1667,7 @@ impl Controller {
                                     (session, selected, &self.surface_track_order),
                                     (enabled, mapping),
                                     self.feedback.as_mut().map(|feedback| &mut feedback.surface),
-                                    page,
+                                    &page,
                                     self.suppress_mirrored_faders,
                                     &mut edits,
                                     |track, parameter| {
@@ -2188,9 +2216,26 @@ impl SentFeedback {
     }
 }
 
-fn knob_page(page: usize, knobs: &[surface::DeviceKnob]) -> &[surface::DeviceKnob] {
+impl RemotePages {
+    fn matches(&self, knobs: &[surface::DeviceKnob]) -> bool {
+        matches!(knobs.first(), Some(surface::DeviceKnob::Local { device, .. }) if *device == self.device)
+    }
+}
+
+fn knob_page<'a>(
+    page: usize,
+    knobs: &'a [surface::DeviceKnob],
+    layout: Option<&RemotePages>,
+) -> Cow<'a, [surface::DeviceKnob]> {
+    if let Some(layout) = layout.filter(|layout| layout.matches(knobs)) {
+        // A missing control must never shift a different parameter under a physical knob.
+        let controls = layout.pages.get(page).into_iter().flatten().map_while(|parameter| {
+            knobs.iter().find(|knob| matches!(knob, surface::DeviceKnob::Local { index, .. } if index == parameter)).cloned()
+        }).collect();
+        return Cow::Owned(controls);
+    }
     let page = page.min(knobs.len().div_ceil(8).saturating_sub(1));
-    &knobs[page * 8..(page * 8 + 8).min(knobs.len())]
+    Cow::Borrowed(&knobs[page * 8..(page * 8 + 8).min(knobs.len())])
 }
 
 pub(super) fn unique_profile_port(source: &Port, devices: &[MidiPortInfo]) -> bool {

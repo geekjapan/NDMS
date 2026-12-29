@@ -6,7 +6,7 @@ use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::{Value, json};
 
 use crate::{
-    Core, RemoteEvent,
+    Core, HostAction, Peer, RemoteEvent,
     controls::{Catalog, Cursor},
 };
 
@@ -52,13 +52,7 @@ impl ControllerFocus {
             return None;
         };
         let devices = &controls.on_track(Some(*track))?.devices;
-        let device = devices.iter().position(|row| {
-            row.pages
-                .iter()
-                .flat_map(|page| &page.knobs)
-                .next()
-                .is_some_and(|knob| knob.binding.device() == *id)
-        })?;
+        let device = devices.iter().position(|row| row.id() == Some(*id))?;
         let page = (*page).min(devices[device].pages.len().saturating_sub(1));
         Some(Cursor { device, page })
     }
@@ -98,7 +92,10 @@ impl ControllerFocus {
                 let Some(index) = track.and_then(|track| session.track_index(track)) else {
                     return packet;
                 };
-                let Some(row) = tracks.get(index) else {
+                let Some(row) = tracks
+                    .iter()
+                    .find(|row| row["id"].as_u64() == track.map(u64::from))
+                else {
                     return packet;
                 };
                 packet["id"] = row["id"].clone();
@@ -132,15 +129,15 @@ impl ControllerFocus {
 }
 
 impl Core {
-    pub(crate) fn follow_controller(&mut self, stamp: Stamp, events: &mut Vec<RemoteEvent>) {
-        let target = self.focus.as_ref().and_then(|(at, focus)| {
+    pub(crate) fn macro_focus(&self, stamp: Stamp) -> Option<MacroFocus> {
+        self.focus.as_ref().and_then(|(at, focus)| {
             let KnobTarget::Device {
                 track: Some(track), ..
             } = focus.target
             else {
                 return None;
             };
-            if *at != stamp || !self.catalog.playable(track) {
+            if *at != stamp || !self.catalog.macro_track(track) {
                 return None;
             }
             let cursor = if self.controls.stamp == Some(stamp) {
@@ -149,7 +146,81 @@ impl Core {
                 None
             };
             Some(MacroFocus { track, cursor })
-        });
+        })
+    }
+
+    pub(crate) fn navigate(
+        &self,
+        peer: &mut Peer,
+        session: &ProjectSession,
+        kind: &str,
+        index: i32,
+        expected: (Option<usize>, Option<usize>),
+    ) -> Option<HostAction> {
+        let track = peer.selection.track?;
+        let surface = self.controls.on_track(Some(track));
+        let paged = peer.selection.macro_pages != 0;
+        let cursor = surface
+            .map(|row| peer.control_cursor.valid(row))
+            .unwrap_or_default();
+        if expected
+            .0
+            .is_some_and(|di| di != surface.map_or(0, |row| cursor.wire_index(row, paged)))
+            || (paged && expected.1.is_some_and(|pg| pg != cursor.page))
+        {
+            return None;
+        }
+        let follow = peer.selection.follow_controller;
+        let action = if kind == "track" {
+            let next = self.catalog.step_track(track, index)?;
+            peer.selection.track = Some(next);
+            peer.articulations.revoke();
+            if !follow {
+                peer.selection.follow = false;
+            }
+            // A step back onto the controller's current track inherits its live page.
+            let active = self
+                .macro_focus(session.stamp())
+                .filter(|f| follow && f.track == next);
+            peer.control_cursor = active.and_then(|f| f.cursor).unwrap_or_else(|| {
+                let instrument = session.device_id(next, DeviceKind::Instrument, 0);
+                let device = self
+                    .controls
+                    .on_track(Some(next))
+                    .and_then(|row| {
+                        row.devices
+                            .iter()
+                            .position(|d| instrument.is_some() && d.id() == instrument)
+                    })
+                    .unwrap_or_default();
+                Cursor { device, page: 0 }
+            });
+            HostAction::SelectTrack { track: next }
+        } else {
+            let surface = surface?;
+            let next = cursor.choose(surface, kind, index, paged);
+            if next == cursor {
+                return None;
+            }
+            let device = surface.devices.get(next.device)?.id()?;
+            peer.control_cursor = next;
+            if next.device != cursor.device {
+                HostAction::FocusDevice { track, device }
+            } else {
+                HostAction::SetDevicePage {
+                    track,
+                    device,
+                    page: next.page,
+                }
+            }
+        };
+        peer.control_gesture = None;
+        peer.macro_gesture = None;
+        follow.then_some(action)
+    }
+
+    pub(crate) fn follow_controller(&mut self, stamp: Stamp, events: &mut Vec<RemoteEvent>) {
+        let target = self.macro_focus(stamp);
         let mut releases = Vec::new();
         for (&connection, peer) in &mut self.connections {
             if peer.device.is_none()
@@ -171,7 +242,7 @@ impl Core {
                 peer.release_pedals(connection, stamp.generation, &mut releases, |_| true);
                 peer.articulations.revoke();
                 peer.selection.track = Some(track);
-            } else if cursor.is_none() {
+            } else if cursor.is_none() || Some(peer.control_cursor) == cursor {
                 continue;
             }
             peer.control_cursor = cursor.unwrap_or_default();

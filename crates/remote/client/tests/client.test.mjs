@@ -529,6 +529,8 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => held.size === 0, 'expressive key released');
     await page.getByRole('button', { name: 'Chords', exact: true }).click();
     const chord = page.locator('.keys-chord').first();
+    assert.deepEqual(await chord.evaluate(key => [...key.children].map(label => getComputedStyle(label).fontSize)),
+      ['12px', '20px']);
     const triad = (await chord.getAttribute('data-chord')).split(',').map(Number);
     assert.equal(triad.length, 3);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...await point(chord), id: 4 }] });
@@ -557,6 +559,15 @@ test('remote gestures follow one connection and one project generation', { timeo
     const full = page.getByRole('dialog');
     const device = page.getByLabel('Macro device');
     const macroPage = page.getByLabel('Macro page');
+    const macroStep = name => page.getByRole('button', { name, exact: true });
+    assert.ok(await macroStep('Previous track').isDisabled());
+    assert.ok(await macroStep('Previous device').isDisabled());
+    const beforeSteps = seen.length;
+    await macroStep('Next track').click();
+    await macroStep('Next device').click();
+    await until(() => seen.slice(beforeSteps).filter(({ t }) => t === 'nav').length === 2, 'step through tracks and devices');
+    assert.deepEqual(seen.slice(beforeSteps).filter(({ t }) => t === 'nav'),
+      ['track', 'device'].map(s => ({ t: 'nav', s, i: 1, id: 5, di: 0, pg: 0, rev: revision, g: generation })));
     const knobBoxes = () => page.getByRole('slider').evaluateAll(inputs => inputs.map(input => {
       const { x, y, width, height } = input.getBoundingClientRect();
       return { x, y, width, height };
@@ -576,7 +587,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(await page.locator('.macro-row label').first().evaluate(el => getComputedStyle(el).fontSize), '9.5px');
     assert.equal(new Set(landscape.map(box => box.y)).size, 1);
     assert.ok(landscape.every((box, i) => box.width >= 44 && box.height >= 44 && (!i || box.x > landscape[i - 1].x)));
-    assert.ok((await display.boundingBox()).width > portraitDisplayWidth);
+    const displayBox = await display.boundingBox();
+    const navBox = await device.boundingBox();
+    assert.ok(displayBox.width > portraitDisplayWidth);
+    assert.ok(displayBox.x + displayBox.width <= navBox.x);
+    assert.ok(landscape.every(box => box.y + box.height <= 375));
     assert.equal(await device.inputValue(), '0');
     assert.equal(await macroPage.inputValue(), '0');
     assert.equal(await knob.inputValue(), '0.4');
@@ -650,6 +665,20 @@ test('remote gestures follow one connection and one project generation', { timeo
     await pointer(knob, 'pointerdown', 5);
     await pointer(knob, 'pointerup', 5);
     await until(() => seen.slice(beforeRelease).some(({ t, ph, di, pg }) => t === 'mac' && ph === 2 && di === 0 && pg === 0), 'macro release includes device and page');
+
+    await knob.scrollIntoViewIfNeeded();
+    const start = await point(knob);
+    const beforeDrag = seen.length;
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...start, id: 5 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...start, y: start.y - 60, id: 5 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    const moves = () => seen.slice(beforeDrag).filter(({ t }) => t === 'mac');
+    await until(() => moves().some(({ ph }) => ph === 2), 'a vertical swipe finishes one macro gesture');
+    assert.deepEqual(moves().map(({ ph, v }) => [ph, v]), [[1, 0.4], [0, 0.7], [2, 0.7]]);
+    assert.equal(await knob.inputValue(), '0.7');
+    await knob.press('ArrowUp');
+    await until(() => moves().length >= 5, 'the dial remains keyboard accessible');
+    assert.deepEqual(moves().slice(3).map(({ ph, v }) => [ph, v]), [[1, 0.71], [2, 0.71]]);
 
     const staleKnob = await knob.elementHandle();
     const staleDevice = await page.getByLabel('Macro device').elementHandle();

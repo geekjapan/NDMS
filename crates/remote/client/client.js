@@ -605,7 +605,8 @@ function updateTransport(project) {
 function refresh() {
   const project = model.project;
   const current = track();
-  const items = (project?.tracks ?? []).filter(playable);
+  const items = (project?.tracks ?? []).filter(item => playable(item) ||
+    (model.screen === 'Macros' && item.id === current?.id));
   const key = JSON.stringify(items.map(({ id, name }) => [id, name]));
   if (trackKey !== key) {
     trackKey = key;
@@ -634,12 +635,14 @@ function refresh() {
   const shape = view === 'Mixer' ? [mixShape, Boolean(model.mix?.m), project.tracks, [...model.openGroups]] :
     view === 'Scenes' ? [sceneShape, model.scene?.n, scenesAcross(), [...model.openGroups],
       project.tracks.map(({ id, kind, grp, name, color }) => [id, kind, grp, name, color])] :
-    view === 'Macros' ? [macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
+    view === 'Macros' ? [current?.id, current?.name, project.tracks.map(({ id, kind }) => [id, kind]),
+      macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
     view === 'XY' ? [current?.id, xyShape(model.xy)] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
-    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), deviceForm()] :
+    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, effectiveKey(), deviceForm()] :
     [current?.id, current?.kind, current?.pads, model.pads.bank, deviceForm()];
-  const nextKey = JSON.stringify([view, shape, canControl()]);
+  // Keys remains playable at either access level. Preserve held pointers across host updates.
+  const nextKey = JSON.stringify([view, shape, view !== 'Keys' && canControl()]);
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
     if (view === 'Keys' || view === 'Pads') clearPresses(true);
@@ -881,6 +884,10 @@ function projectKey() {
   return validKey(key) ? { root: key.root, minor: key.minor } : null;
 }
 
+function effectiveKey() {
+  return model.keys.key ?? projectKey() ?? { root: 0, minor: false };
+}
+
 function restoreKeysPrefs() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(keysPrefsStorage)); } catch { /* Defaults suffice. */ }
@@ -909,8 +916,7 @@ function keyName(key) {
 
 function buildKeys() {
   const { mode, octave, expressive, key: override } = model.keys;
-  const project = projectKey();
-  const key = override ?? project ?? { root: 0, minor: false };
+  const key = effectiveKey();
   const form = deviceForm();
   const canExpress = track()?.mpe === true && mode !== 'Chords';
   const base = 12 * (octave + 1);
@@ -927,7 +933,7 @@ function buildKeys() {
   heading.append(modes);
   const chooser = node('select');
   chooser.setAttribute('aria-label', 'Key');
-  chooser.append(new Option(`${project ? 'Project' : 'Default'} · ${keyName(project ?? { root: 0, minor: false })}`, ''));
+  chooser.append(new Option('', ''));
   for (let i = 0; i < 24; i++) {
     const option = { root: i % 12, minor: i >= 12 };
     const selected = override?.root === option.root && override.minor === option.minor;
@@ -1368,15 +1374,22 @@ function makeRange(label, minimum, maximum, message) {
   input.type = 'range';
   input.min = minimum;
   input.max = maximum;
-  input.step = '.01';
+  const macro = message.t === 'mac';
+  input.step = macro ? 'any' : '.01';
   input.disabled = !canControl();
   const sendPhase = ph => !input.disabled && (message.t !== 'mac' || input.isConnected) &&
     edit({ ...message, v: Number(input.value), ph });
-  input.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || !sendPhase(1)) return;
-    gestures.set(event.pointerId, { input, sendPhase });
-  });
+  if (macro) {
+    bindMacroDial(holder, input, sendPhase);
+  } else {
+    holder.append(input);
+    input.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !sendPhase(1)) return;
+      gestures.set(event.pointerId, { input, sendPhase });
+    });
+  }
   input.addEventListener('input', () => {
+    if (macro) drawDial(input);
     const gesture = [...gestures.values()].find(gesture => gesture.input === input);
     if (gesture?.blocked) {
       updateSurface();
@@ -1386,8 +1399,40 @@ function makeRange(label, minimum, maximum, message) {
       sendPhase(2);
     }
   });
-  holder.append(input);
   return [holder, input];
+}
+
+function drawDial(input) {
+  input.parentElement.style.setProperty('--sweep', Number(input.value) * 270 + 'deg');
+}
+
+// Keep the native range for focus, keyboards and assistive technology. Pointer
+// motion is relative, so touching the knob never jumps to an absolute position.
+function bindMacroDial(holder, input, sendPhase) {
+  const dial = node('span', undefined, 'macro-dial');
+  dial.append(input);
+  holder.append(dial);
+  dial.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    if (gestures.size || !sendPhase(1)) return;
+    input.focus({ preventScroll: true });
+    if (event.isTrusted) dial.setPointerCapture(event.pointerId);
+    gestures.set(event.pointerId, { input, sendPhase, y: event.clientY, start: Number(input.value), last: -Infinity });
+  });
+  dial.addEventListener('pointermove', event => {
+    const drag = gestures.get(event.pointerId);
+    if (drag?.input !== input) return;
+    const value = drag.start + (drag.y - event.clientY) / 200;
+    input.value = Math.round(value * 10000) / 10000;
+    drawDial(input);
+    const now = performance.now();
+    if (now - drag.last >= 30) {
+      drag.last = now;
+      sendPhase(0);
+    }
+  });
+  dial.addEventListener('lostpointercapture', event => finishGesture(event.pointerId, true));
 }
 
 function finishGesture(pointer, release) {
@@ -2235,7 +2280,7 @@ function updateMacroFullscreenNavigation() {
 
 for (const [id, step] of [['macro-fullscreen-prev', -1], ['macro-fullscreen-next', 1]]) {
   byId(id).addEventListener('click', () => {
-    if (macroFullscreen.open && model.screen === 'Macros') edit({ t: 'nav', s: 'page', i: step });
+    if (macroFullscreen.open && model.screen === 'Macros') navigateMacros('page', step);
   });
 }
 macroFullscreen.addEventListener('close', () => {
@@ -2247,6 +2292,26 @@ macroFullscreen.addEventListener('close', () => {
 
 function restoreMacroFollow() {
   try { return localStorage.getItem(macroFollowStorage) !== 'false'; } catch { return true; }
+}
+
+function navigateMacros(s, i) {
+  const macro = macros();
+  if (!macro || model.screen !== 'Macros') return;
+  edit({ t: 'nav', s, i, id: macro.id, di: macro.di, pg: macro.pg ?? 0, rev: model.project.rev });
+}
+
+function macroSteps(kind, current, count, label) {
+  const row = node('div', undefined, 'macro-steps');
+  const arrow = step => {
+    const control = button(step < 0 ? '‹' : '›', () => {
+      if (control.isConnected) navigateMacros(kind, step);
+    });
+    control.disabled = !canControl() || !macros() || current < 0 || current + step < 0 || current + step >= count;
+    control.setAttribute('aria-label', (step < 0 ? 'Previous ' : 'Next ') + kind);
+    return control;
+  };
+  row.append(arrow(-1), label, arrow(1));
+  return row;
 }
 
 function buildMacros() {
@@ -2261,7 +2326,11 @@ function buildMacros() {
   follow.setAttribute('aria-label', 'Follow the controller');
   follow.setAttribute('aria-pressed', String(model.macroFollow));
   heading.append(node('h2', 'Macros'), follow);
-  surface.append(heading);
+  const row = node('div', undefined, 'section-bar macro-nav');
+  const order = model.project.tracks.filter(item => item.kind !== 'return');
+  row.append(macroSteps('track', order.findIndex(item => item.id === model.project.you),
+    order.length, node('strong', track()?.name ?? 'No track')));
+  surface.append(heading, row);
   const macro = macros();
   if (!macro || !macro.k.length) {
     surface.append(node('p', 'No macro controls on this track.', 'empty'));
@@ -2286,16 +2355,15 @@ function buildMacros() {
     open.disabled = true;
     heading.append(open);
   }
-  const row = node('div', undefined, 'section-bar macro-nav');
   const device = document.createElement('select');
   device.setAttribute('aria-label', 'Macro device');
   device.disabled = !canControl();
   for (const [index, name] of (macro.devs ?? []).entries()) device.add(new Option(name, index));
   device.value = macro.di;
   device.addEventListener('change', () => {
-    if (device.isConnected) edit({ t: 'nav', s: 'deviceAt', i: Number(device.value) });
+    if (device.isConnected) navigateMacros('deviceAt', Number(device.value));
   });
-  row.append(device);
+  row.append(macroSteps('device', macro.di, macro.devs?.length ?? 0, device));
   if (macro.pgs?.length) {
     const page = document.createElement('select');
     page.setAttribute('aria-label', 'Macro page');
@@ -2303,12 +2371,12 @@ function buildMacros() {
     for (const [index, name] of macro.pgs.entries()) page.add(new Option(name, index));
     page.value = macro.pg;
     page.addEventListener('change', () => {
-      if (page.isConnected) edit({ t: 'nav', s: 'pageAt', i: Number(page.value) });
+      if (page.isConnected) navigateMacros('pageAt', Number(page.value));
     });
     row.append(page);
   }
   const bank = node('div', undefined, 'macro-bank');
-  surface.append(row, display, bank);
+  surface.append(display, bank);
   for (const [i, knob] of macro.k.entries()) {
     if (!knob.n) continue;
     const row = node('div', undefined, 'macro-row');
@@ -2332,7 +2400,12 @@ function updateSurface(themeChanged = false) {
       surface.style.removeProperty('--track-value-ink');
     }
   }
-  if (model.screen === 'Mixer' && model.mix) {
+  if (model.screen === 'Keys' && midiTrack()) {
+    const project = projectKey();
+    const label = `${project ? 'Project' : 'Default'} · ${keyName(project ?? { root: 0, minor: false })}`;
+    const option = surface.querySelector('select')?.children[0];
+    if (option && option.textContent !== label) option.textContent = label;
+  } else if (model.screen === 'Mixer' && model.mix) {
     const master = byId('master-volume');
     if (master) {
       const [value, left, right, owner, connection] = model.mix.m;
@@ -2371,6 +2444,9 @@ function updateSurface(themeChanged = false) {
     for (const control of surface.querySelectorAll('[data-macro]')) {
       const knob = macro.k[Number(control.dataset.macro)];
       syncRange(control, knob.v);
+      drawDial(control);
+      if (knob.txt) control.setAttribute('aria-valuetext', knob.txt);
+      else control.removeAttribute('aria-valuetext');
       control.closest('.macro-row').querySelector('output').textContent = knob.txt ?? '';
     }
   }

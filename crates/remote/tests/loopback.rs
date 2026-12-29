@@ -147,6 +147,10 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
     let device = welcome["id"].as_str().unwrap();
     hub.tick(&mut session, &mut transport, |_| {});
     let project = first.until(|packet| packet["t"] == "proj");
+    assert!(!hub.host_name().is_empty());
+    assert_eq!(welcome["host"], hub.host_name());
+    assert_eq!(project["host"], welcome["host"]);
+    assert_eq!(welcome["via"], "wifi");
     assert_eq!(project["tracks"][0]["name"], "Synthetic");
     assert_eq!(project["you"], json!(track));
     assert_eq!(project["access"], "play");
@@ -1177,6 +1181,10 @@ fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
     hub.tick(&mut session, &mut transport, |_| {});
     assert_eq!(filter_params(&session), &json!([0.35, 0.6]));
     session.undo(session.stamp()).unwrap();
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(filter_params(&session), &json!([0.35, 0.6]));
+    session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
 
     present_controls(&hub, &session);
@@ -1283,7 +1291,7 @@ fn group_slot_wire_and_commands_target_only_current_playable_lanes() {
 
     let project = client.until(|p| p["t"] == "proj");
     assert_eq!(project["tracks"][1]["grp"], json!(group));
-    assert_eq!(project["tracks"][4]["grp"], json!(nested));
+    assert_eq!(project["tracks"][3]["grp"], json!(nested));
     let fallback = client.until(|p| p["t"] == "ses");
     assert!(fallback.get("ax").is_none());
     let rows = &fallback["tr"];

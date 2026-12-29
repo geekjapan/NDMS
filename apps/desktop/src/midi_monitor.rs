@@ -874,7 +874,7 @@ impl crate::Desktop {
                             == true,
                         position: (u64::from(bar), beat - meter.beat_at_bar(bar)),
                         levels: self.playback.mixer_meters(&workspace.session).0,
-                        knobs: page,
+                        knobs: &page,
                         master_volume: self
                             .playback
                             .mixer_master_controls(&workspace.session)
@@ -2108,7 +2108,7 @@ fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
     test,
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
-fn hardware_for_test(manifest: serde_json::Value) -> (crate::Desktop, Context) {
+pub(crate) fn hardware_for_test(manifest: serde_json::Value) -> (crate::Desktop, Context) {
     let (mut app, ctx) = keylab_for_test(manifest);
     let monitor = &mut app.midi_monitor;
     monitor.controller.preferences.source = Some(mapping::Port {
@@ -2127,7 +2127,7 @@ fn hardware_for_test(manifest: serde_json::Value) -> (crate::Desktop, Context) {
     test,
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
-fn poll_hardware_for_test(
+pub(crate) fn poll_hardware_for_test(
     app: &mut crate::Desktop,
     ctx: &Context,
     packets: &[[u8; 3]],

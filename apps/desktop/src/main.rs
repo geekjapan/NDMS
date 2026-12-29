@@ -4287,10 +4287,85 @@ impl Desktop {
         }
     }
 
+    fn remote_select_track(&mut self, ctx: &Context, track: ndms_session::TrackId) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        if workspace.session.track_index(track).is_none() {
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            self.midi_monitor.follow_remote_track(workspace, track);
+            if workspace.selected_track() != Some(track) {
+                let device = self
+                    .device_editor
+                    .hardware_focus_name(&workspace.session, track)
+                    .map(|(id, _)| id);
+                self.midi_monitor
+                    .set_remote_page(&self.remote, track, device, 0);
+            }
+        }
+        let scene = (self.view == View::Session).then(|| {
+            match self.studio.session_selection(&workspace.session) {
+                Some(
+                    studio::SessionSelection::Slot { scene, .. }
+                    | studio::SessionSelection::Scene(scene),
+                ) => scene,
+                None => 0,
+            }
+        });
+        self.dispatch(Action::SelectTrack(track), ctx);
+        if let Some(workspace) = &mut self.workspace {
+            workspace.arrangement.reveal_track(track);
+            if let Some(scene) = scene {
+                self.studio.set_session_selection(
+                    &workspace.session,
+                    studio::SessionSelection::Slot { track, scene },
+                );
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn remote_event(&mut self, ctx: &Context, action: ndms_remote::HostAction) {
         use ndms_remote::HostAction;
         use studio::StudioPlayback;
         match action {
+            HostAction::SelectTrack { track } => self.remote_select_track(ctx, track),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            HostAction::FocusDevice { track, device } => {
+                if let Some(workspace) = &self.workspace
+                    && self
+                        .device_editor
+                        .select_remote_device(&workspace.session, track, device)
+                {
+                    if workspace.selected_track() != Some(track) {
+                        self.remote_select_track(ctx, track);
+                    }
+                    self.midi_monitor
+                        .set_remote_page(&self.remote, track, Some(device), 0);
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            HostAction::SetDevicePage {
+                track,
+                device,
+                page,
+            } => {
+                if let Some(workspace) = &self.workspace
+                    && workspace.selected_track() == Some(track)
+                    && self
+                        .device_editor
+                        .hardware_focus_name(&workspace.session, track)
+                        .is_some_and(|(id, _)| id == device)
+                {
+                    self.midi_monitor
+                        .set_remote_page(&self.remote, track, Some(device), page);
+                    ctx.request_repaint();
+                }
+            }
             HostAction::Play if !self.playback.playing => self.dispatch(Action::PlayStop, ctx),
             HostAction::Stop => self.dispatch(Action::Stop, ctx),
             HostAction::Seek { beat } => self.dispatch(Action::Seek(beat), ctx),

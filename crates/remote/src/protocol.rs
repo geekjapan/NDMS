@@ -218,6 +218,10 @@ pub(crate) enum Action {
     Nav {
         s: String,
         i: i32,
+        id: Option<TrackId>,
+        di: Option<usize>,
+        pg: Option<usize>,
+        rev: Option<u64>,
     },
 }
 

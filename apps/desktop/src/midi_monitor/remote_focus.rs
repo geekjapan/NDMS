@@ -4,10 +4,64 @@
 use ndms_remote::{ControllerFocus, KnobTarget};
 use ndms_session::{ProjectSession, TrackId};
 
-use super::{Monitor, profiles::Mode};
+use super::{Controller, Monitor, profiles::Mode};
 use crate::devices_editor::DeviceEditor;
 
+impl Controller {
+    fn active_for_remote(&self) -> bool {
+        self.input_connected() && !self.listening_paused && self.profile.active.is_some()
+    }
+}
+
 impl Monitor {
+    pub(crate) fn follow_remote_track(&mut self, workspace: &crate::Workspace, track: TrackId) {
+        let Some(lead) = [&mut self.controller, &mut self.companion]
+            .into_iter()
+            .find(|c| c.active_for_remote() && c.profile.has_knobs())
+        else {
+            return;
+        };
+        let index = if lead.profile.protocol().is_some() {
+            crate::arrangement::Arrangement::hardware_surface_track_order(
+                &workspace.session,
+                &workspace.song,
+            )
+            .iter()
+            .position(|&id| id == track)
+        } else {
+            workspace.session.track_index(track)
+        };
+        if let Some(index) = index {
+            lead.profile.follow_track(index);
+        }
+    }
+
+    pub(crate) fn set_remote_page(
+        &mut self,
+        remote: &crate::connections::RemotePanel,
+        track: TrackId,
+        device: Option<ndms_session::DeviceId>,
+        page: usize,
+    ) {
+        let layout = device.and_then(|device| {
+            Some(std::sync::Arc::new(super::controller::RemotePages {
+                device,
+                pages: remote.parameter_pages(track, device)?,
+            }))
+        });
+        for controller in [&mut self.controller, &mut self.companion] {
+            if controller.active_for_remote()
+                && controller.profile.has_knobs()
+                && controller.profile.knob_mode() == Mode::Device
+            {
+                controller.remote_pages = layout.clone();
+                controller.profile.surface_page = page;
+                controller.profile.reset_pickup();
+                controller.surface.reset_pickup();
+            }
+        }
+    }
+
     pub(crate) fn remote_focus(
         &self,
         session: &ProjectSession,
@@ -16,7 +70,7 @@ impl Monitor {
     ) -> Option<ControllerFocus> {
         let active = [&self.controller, &self.companion]
             .into_iter()
-            .filter(|c| c.input_connected() && !c.listening_paused && c.profile.active.is_some());
+            .filter(|c| c.active_for_remote());
         let runtime = &active.clone().find(|c| c.profile.has_knobs())?.profile;
         let controller = match active.count() {
             1 => runtime.active.as_ref()?.name.clone(),
@@ -147,5 +201,154 @@ mod tests {
                 .unwrap();
             assert_eq!(focus.target, expected);
         }
+    }
+
+    #[test]
+    fn remote_navigation_keeps_the_session_row_and_moves_only_the_lead_bank() {
+        use crate::studio::SessionSelection;
+        use ndms_remote::HostAction;
+
+        let mut tracks = vec![json!({"type":0}); 12];
+        tracks[0] = json!({"type":2});
+        tracks[10]["devices"] = json!([{"builtinKind":4},{"builtinKind":7}]);
+        let (mut app, ctx) =
+            hardware_for_test(json!({"formatVersion":39,"sceneCount":4,"tracks":tracks}));
+        poll_hardware_for_test(&mut app, &ctx, &[[0x90, 24, 127]], false);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let target = session.track_id(10).unwrap();
+        let other = session.track_id(2).unwrap();
+        let first = session.device_id(target, DeviceKind::Audio, 0).unwrap();
+        let second = session.device_id(target, DeviceKind::Audio, 1).unwrap();
+        let stamp = session.stamp();
+        app.view = crate::View::Session;
+        app.studio.set_session_selection(
+            session,
+            SessionSelection::Slot {
+                track: other,
+                scene: 2,
+            },
+        );
+        let monitor = &mut app.midi_monitor;
+        monitor.companion.queue_timed_for_test(session, [], true);
+        monitor
+            .companion
+            .profile
+            .rematch(&monitor.profiles, "Synthetic HUI", true);
+        app.remote_event(&ctx, HostAction::SelectTrack { track: target });
+        let workspace = app.workspace.as_ref().unwrap();
+        let session = &workspace.session;
+        assert_eq!(workspace.selected_track(), Some(target));
+        assert_eq!(
+            app.studio.session_selection(session),
+            Some(SessionSelection::Slot {
+                track: target,
+                scene: 2
+            })
+        );
+        assert_eq!(app.midi_monitor.controller.profile.bank_origin(session), 2);
+        assert_eq!(app.midi_monitor.companion.profile.bank_origin(session), 0);
+        app.remote_event(
+            &ctx,
+            HostAction::FocusDevice {
+                track: target,
+                device: second,
+            },
+        );
+        let page = |device, page| HostAction::SetDevicePage {
+            track: target,
+            device,
+            page,
+        };
+        app.remote_event(&ctx, page(second, 1));
+        assert_eq!(app.midi_monitor.controller.profile.surface_page, 1);
+        assert_eq!(app.midi_monitor.companion.profile.surface_page, 1);
+        app.remote_event(&ctx, HostAction::SelectTrack { track: target });
+        app.remote_event(&ctx, page(first, 0));
+        app.remote_event(
+            &ctx,
+            HostAction::FocusDevice {
+                track: other,
+                device: second,
+            },
+        );
+        let workspace = app.workspace.as_ref().unwrap();
+        assert_eq!(workspace.selected_track(), Some(target));
+        assert_eq!(
+            app.device_editor.palette_anchor(&workspace.session, target),
+            Some(second)
+        );
+        assert_eq!(app.midi_monitor.controller.profile.surface_page, 1);
+        app.midi_monitor.companion.profile.set_mode(Mode::Pan);
+        app.remote_event(
+            &ctx,
+            HostAction::FocusDevice {
+                track: target,
+                device: first,
+            },
+        );
+        assert_eq!(app.midi_monitor.controller.profile.surface_page, 0);
+        assert_eq!(app.midi_monitor.companion.profile.surface_page, 1);
+        app.midi_monitor.controller.disconnect();
+        app.remote_event(&ctx, page(first, 1));
+        assert_eq!(app.midi_monitor.controller.profile.surface_page, 0);
+        app.remote_event(&ctx, HostAction::SelectTrack { track: target });
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(app.midi_monitor.companion.profile.bank_origin(session), 2);
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn the_first_mcu_knob_on_auto_filter_mod_edits_env_attack_and_undo_restores_it() {
+        use ndms_remote::HostAction;
+        let (mut app, ctx) = hardware_for_test(json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Synthetic","devices":[{"builtinKind":7,"params":[0.3,0.4,0,0,0,0.5,0.15,0.45,0]}]}
+        ]}));
+        poll_hardware_for_test(&mut app, &ctx, &[[0x90, 24, 127]], false);
+        let workspace = app.workspace.as_ref().unwrap();
+        let track = workspace.selected_track().unwrap();
+        let device = workspace
+            .session
+            .device_id(track, DeviceKind::Audio, 0)
+            .unwrap();
+        let before = workspace.session.document().manifest().clone();
+        app.remote.present(
+            workspace,
+            &app.playback,
+            &app.settings,
+            &ctx,
+            None,
+            crate::connections::RemoteSessionPresentation {
+                selection: None,
+                orientation: app.settings.current.session_grid,
+                take: None,
+            },
+        );
+        app.remote_event(
+            &ctx,
+            HostAction::SetDevicePage {
+                track,
+                device,
+                page: 1,
+            },
+        );
+        app.midi_monitor.controller.profile.set_mode(Mode::Pan);
+        poll_hardware_for_test(&mut app, &ctx, &[], false);
+        app.midi_monitor.controller.profile.set_mode(Mode::Device);
+        poll_hardware_for_test(&mut app, &ctx, &[], false);
+        assert_eq!(app.midi_monitor.controller.profile.surface_page, 1);
+        poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 16, 4]], false);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let after = session.document().manifest().clone();
+        let params = &after["tracks"][0]["devices"][0]["params"];
+        assert!(
+            params[6].as_f64().unwrap() > 0.15,
+            "Mod knob 1 must move Env Attack: {params}"
+        );
+        assert_eq!(params[8].as_f64(), Some(0.0));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
     }
 }

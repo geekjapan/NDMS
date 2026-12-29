@@ -77,6 +77,16 @@ pub struct ControlDevice {
     pub pages: Vec<ControlPage>,
 }
 
+impl ControlDevice {
+    pub(crate) fn id(&self) -> Option<DeviceId> {
+        self.pages
+            .iter()
+            .flat_map(|page| &page.knobs)
+            .next()
+            .map(|knob| knob.binding.device())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackControls {
     pub track: TrackId,
@@ -136,7 +146,7 @@ impl Cursor {
         controls.devices.get(self.device)?.pages.get(self.page)
     }
 
-    fn valid(self, controls: &TrackControls) -> Self {
+    pub(crate) fn valid(self, controls: &TrackControls) -> Self {
         if self.page(controls).is_some() {
             self
         } else {
@@ -152,6 +162,9 @@ impl Cursor {
         paged: bool,
     ) -> Self {
         let current = self.valid(controls);
+        if index < 0 && matches!(kind, "deviceAt" | "pageAt") {
+            return current;
+        }
         let value = match kind {
             "deviceAt" if !paged => controls
                 .devices
@@ -182,6 +195,9 @@ impl Cursor {
             },
             _ => current,
         };
+        if value.device == current.device && (kind == "device" || (kind == "deviceAt" && paged)) {
+            return current;
+        }
         if value.page(controls).is_some() {
             value
         } else {
@@ -189,7 +205,7 @@ impl Cursor {
         }
     }
 
-    fn wire_index(self, controls: &TrackControls, paged: bool) -> usize {
+    pub(crate) fn wire_index(self, controls: &TrackControls, paged: bool) -> usize {
         if paged {
             self.device
         } else {
