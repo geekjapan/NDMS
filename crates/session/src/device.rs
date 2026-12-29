@@ -52,14 +52,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if let Some((patch, tag)) = preset {
                 preset::apply_master(edit, *kind, &mut row, patch, tag)?;
             }
-            let master = object(&mut edit.manifest, "project")?
-                .entry("master")
-                .or_insert_with(|| json!({}));
-            if master.is_null() {
-                *master = json!({});
-            }
-            list(master, "devices")?.push(row);
-            edit.ids.master_audio_devices_mut().push(DeviceId::new());
+            append_master(edit, row)?;
         }
         MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
             let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
@@ -144,7 +137,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if let Location::Track(pos) = location
                 && kind == DeviceKind::Instrument
             {
-                require_unused_sidechain_part(&edit.manifest, pos.track)?;
+                instrument::retire_parts(&mut edit.manifest, pos.track);
                 remap(edit, pos.track, kind, &[None])?;
                 object(bus_mut(&mut edit.manifest, owner), "track")?
                     .insert("instrument".into(), json!({"kind":-2}));
@@ -272,12 +265,6 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         }
         SetDeviceBypass { device, bypassed } => {
             let location = Location::resolve(&edit.ids, *device)?;
-            if let Location::Track(pos) = location
-                && pos.kind == DeviceKind::Instrument
-                && *bypassed
-            {
-                require_unused_sidechain_part(&edit.manifest, pos.track)?;
-            }
             let node = location.get_mut(edit)?;
             let validate = location.kind() == DeviceKind::Instrument
                 && node["kind"].as_i64() == Some(11)
@@ -472,6 +459,20 @@ fn set_sample_root(
     }
     object(sampler, "sampler")?.insert("rootNote".into(), json!(root));
     Ok(())
+}
+
+/// Add an audio effect at the end of the Master chain.
+fn append_master(edit: &mut Candidate<'_>, row: Value) -> Result<Location, SessionError> {
+    let master = object(&mut edit.manifest, "project")?
+        .entry("master")
+        .or_insert_with(|| json!({}));
+    if master.is_null() {
+        *master = json!({});
+    }
+    list(master, "devices")?.push(row);
+    let devices = edit.ids.master_audio_devices_mut();
+    devices.push(DeviceId::new());
+    Ok(Location::Master(devices.len() - 1))
 }
 
 /// Master inserts have stable identities but no row in the track array.
@@ -1594,39 +1595,6 @@ pub(super) fn validate_sidechain_part(
     if !present {
         return Err(SessionError::InvalidEdit(
             "unknown instrument sidechain part",
-        ));
-    }
-    Ok(())
-}
-
-fn require_unused_sidechain_part(manifest: &Value, source: usize) -> Result<(), SessionError> {
-    let tracks = crate::identity::items(&manifest["tracks"]);
-    let uses_part = |listener: &Value| {
-        listener["sidechainSource"].as_u64() == Some(source as u64)
-            && listener["sidechainPart"].as_u64().is_some()
-    };
-    if tracks
-        .iter()
-        .map(|track| &track["instrument"])
-        .any(|instrument| instrument["kind"] == 11 && uses_part(instrument))
-    {
-        return Err(SessionError::InvalidEdit(
-            "instrument is a Flux sidechain part source",
-        ));
-    }
-    if tracks.iter().chain([&manifest["master"]]).any(|listener| {
-        crate::identity::items(&listener["devices"])
-            .iter()
-            .any(uses_part)
-            || crate::identity::items(&listener["nestedSidechains"])
-                .iter()
-                .any(|route| {
-                    route["source"].as_u64() == Some(source as u64)
-                        && route["part"].as_u64().is_some()
-                })
-    }) {
-        return Err(SessionError::InvalidEdit(
-            "instrument is an effect sidechain part source",
         ));
     }
     Ok(())

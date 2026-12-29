@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::borrow::Cow;
+
 use ndms_session::{AudioRegion, AudioSource, end_moved_timing, whole_frames};
 use serde_json::{Value, json};
 
 use crate::state::Engine;
-use crate::transport::{clock, placement::split_fade_beats};
+use crate::transport::placement::split_fade_beats;
 use crate::{NotaEngine, NotaResult, access, change};
 
 use super::media::{region, source_sample};
 use super::ranges::raise_fade;
-use super::warp::played_window;
+use super::warp::{keep_marked_region, played_window};
 use super::{AUDIO, ClipAddress, INVALID, MIDI, array_mut, field, finite, items, kind};
 
 const MIN_BEATS: f64 = 0.0001;
@@ -38,8 +40,26 @@ pub(crate) fn clip_end(engine: &Engine, kind: &str, clip: &Value) -> Option<f64>
     Some(engine.beat_at_seconds(engine.seconds_at_beat(start) + length / rate))
 }
 
-fn source_rate(clip: &Value, sample_rate: f64) -> f64 {
+/// Source frames that one second of an unwarped clip plays, with its pitch.
+pub(super) fn source_rate(clip: &Value, sample_rate: f64) -> f64 {
     sample_rate * (field(clip, "pitchSemitones", 0.0) / 12.0).exp2()
+}
+
+/// A clip that keeps its own timing, as the ordinary clip that sounds the same. A range copy cuts
+/// its pieces from this one (deliberately unlike audioSlice, ClipHelpers.h, which reads another
+/// position than the one heard).
+pub(super) fn heard_clip<'a>(
+    engine: &Engine,
+    kind: &str,
+    clip: &'a Value,
+) -> Result<Cow<'a, Value>, NotaResult> {
+    if kind != AUDIO || clip["retainedTiming"].is_null() {
+        return Ok(Cow::Borrowed(clip));
+    }
+    let frames = source_sample(engine, clip).ok_or(INVALID)?.frame_count();
+    ndms_session::on_project_clock(clip, frames, engine.tempo())
+        .map(Cow::Owned)
+        .map_err(|_| INVALID)
 }
 
 fn shaped_value(a: &Value, b: &Value, t: f64) -> f64 {
@@ -243,9 +263,8 @@ fn retained_slice(
                 })
             })
             .collect::<Result<Vec<_>, NotaResult>>()?;
-        let mut tempo = ndms_transport::TempoMap::from_points(&points).map_err(|_| INVALID)?;
-        tempo.prepare_playback();
-        let local = |seconds| clock::beat_at_seconds(&tempo, seconds) - original_start;
+        let tempo = ndms_transport::TempoMap::from_points(&points).map_err(|_| INVALID)?;
+        let local = |seconds| tempo.beat_at_seconds(seconds) - original_start;
         (local(seconds_start), local(seconds_end))
     };
     Ok(RetainedSlice {
@@ -403,7 +422,7 @@ fn slice(
             let dropped = if reverse { length - head - kept } else { head };
             result["sourceOffsetFrames"] = json!(offset + dropped);
             result["lengthFrames"] = json!(kept as i64);
-            result.as_object_mut().ok_or(INVALID)?.remove("warpMarkers");
+            keep_marked_region(clip, &mut result, sample);
         }
         if result["adsr"].is_object() {
             if from > EPS {
@@ -533,7 +552,8 @@ fn move_placement(
         }
     })?;
     e.clip_clipboard.last_move_kept_device_automation = kept;
-    Ok(())
+    super::takes::leave_joins(e, a.track)?;
+    super::takes::leave_joins(e, dest)
 }
 
 pub(super) fn device_layout_matches(a: &Value, b: &Value) -> bool {
@@ -739,6 +759,9 @@ pub extern "C" fn nota_clip_trim(
         let length = finite(length)?.max(MIN_BEATS);
         finite(start + length)?;
         let a = ClipAddress::resolve(e, track, clip)?;
+        if a.slot && a.kind == MIDI {
+            return Err(INVALID);
+        }
         let current = a.get(e);
         let mut result = current.clone();
         let previous = field(current, "startBeat", 0.0);
@@ -762,27 +785,32 @@ pub extern "C" fn nota_clip_trim(
                 reshape_midi_time(&mut result, -delta, 1.0);
             }
         } else {
-            if current["warpEnabled"].as_i64().unwrap_or(0) != 0 {
-                return Err(INVALID);
-            }
+            // A warped clip moves its source region too, while its own window decides what plays
+            // (ClipArrangementOps.cpp:473-497).
             let sample = source_sample(e, current).ok_or(INVALID)?;
             let (offset, span) = region(current, sample).ok_or(INVALID)?;
             let rate = source_rate(current, f64::from(sample.sample_rate()));
-            let change = (e.seconds_at_beat(start) - e.seconds_at_beat(previous)) * rate;
-            let frames =
-                ((e.seconds_at_beat(start + length) - e.seconds_at_beat(start)) * rate).round();
+            let clock = a.source_clock(e)?;
+            let frames_between = |from, to| (clock.seconds_at(to) - clock.seconds_at(from)) * rate;
+            let change = frames_between(previous, start);
+            let frames = frames_between(start, start + length).round().max(1.0);
             let total = sample.frame_count() as f64;
             let (offset, frames) = if current["reversed"].as_bool().unwrap_or(false) {
                 let boundary = (offset + span - change).clamp(1.0, total);
                 let first = (boundary - frames).max(0.0).min(boundary - 1.0);
                 (first, (boundary - first).round())
             } else {
-                let offset = (offset + change).clamp(0.0, total - 1.0);
-                let available = AudioRegion::frames_after(offset, sample.frame_count() as u64);
-                (offset, frames.clamp(1.0, available))
+                // The length may reach past the file: only what is there plays.
+                ((offset + change).clamp(0.0, total - 1.0), frames)
             };
             result["sourceOffsetFrames"] = json!(offset);
             result["lengthFrames"] = json!(frames as i64);
+            keep_marked_region(current, &mut result, sample);
+            end_moved_timing(current, &mut result);
+            return a.edit_warp(e, |clip| {
+                *clip = result;
+                Ok(())
+            });
         }
         if a.kind == MIDI {
             result["lengthBeats"] = json!(length);
@@ -931,14 +959,21 @@ pub extern "C" fn nota_clip_resize_audio(
                 offset,
                 frames: old_length,
             }
-            .resize(e.tempo(), &source, start, length);
+            .resize(&*a.source_clock(e)?, &source, start, length);
             result["startBeat"] = json!(region.start_beat);
             result["sourceOffsetFrames"] = json!(region.offset);
             result["lengthFrames"] = json!(region.frames as i64);
+            keep_marked_region(original, &mut result, sample);
         }
-        end_moved_timing(a.get(e), &mut result);
-        e.edit_manifest(|m| {
-            *a.content_mut(m)? = result;
+        end_moved_timing(original, &mut result);
+        if original["loop"].is_object() {
+            return e.edit_manifest(|m| {
+                *a.content_mut(m)? = result;
+                Ok(())
+            });
+        }
+        a.edit_warp(e, |clip| {
+            *clip = result;
             Ok(())
         })
     })
@@ -995,8 +1030,10 @@ pub extern "C" fn nota_clip_stretch_audio(
             }
             markers.last_mut().ok_or(INVALID)?["beat"] = json!(full);
         } else {
-            let last_frame = (offset + frames).min(sample.frame_count() as f64);
-            clip["warpMarkers"] = json!([{"src":offset,"beat":0.0},{"src":last_frame,"beat":full}]);
+            // Nota marks the region's own end, up to a frame past the file (stretchAudioClip,
+            // ClipArrangementOps.cpp:552).
+            clip["warpMarkers"] =
+                json!([{"src":offset,"beat":0.0},{"src":offset + frames,"beat":full}]);
         }
         if clip["warpMode"].is_null() {
             clip["warpMode"] = json!(3);

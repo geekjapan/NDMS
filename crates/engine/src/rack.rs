@@ -391,21 +391,6 @@ impl TrackInstrument {
         }
     }
 
-    pub(crate) fn supports_lfo_preview(&self) -> bool {
-        matches!(self, Self::Leaf(instrument) if instrument.supports_lfo_preview())
-    }
-
-    pub(crate) fn lfo_playback(
-        &self,
-        part: usize,
-        lfo: usize,
-    ) -> Option<ndms_instruments::LfoPlayback> {
-        match self {
-            Self::Leaf(instrument) => instrument.lfo_playback(part, lfo),
-            _ => None,
-        }
-    }
-
     pub(crate) fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
         match self {
             Self::Leaf(instrument) => instrument.sample_playheads(),
@@ -455,6 +440,18 @@ impl TrackInstrument {
             Self::Hosted(hosted) => hosted.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack, _) => rack.latency_frames(),
+        }
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn reported_latency(&self) -> usize {
+        match self {
+            Self::Hosted(hosted) => hosted.reported_latency(),
+            Self::Rack(rack, _) => rack.reported_latency(),
+            _ => self.latency_frames(),
         }
     }
 

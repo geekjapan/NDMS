@@ -25,7 +25,7 @@ pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
-pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_label};
+pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
@@ -33,6 +33,7 @@ pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
+pub(crate) use remote::PHONE_NOTES;
 #[cfg(test)]
 pub(crate) use remote::preview_mix;
 mod routing_edit;
@@ -415,11 +416,51 @@ pub(crate) struct DeviceMeters {
     effects: Arc<HashMap<ndms_engine::EffectId, ndms_engine::EffectObserver>>,
     racks: Arc<Vec<ndms_engine::RackObserver>>,
     midi_effects: Arc<HashMap<(usize, usize), ndms_engine::MidiEffectObserver>>,
+    rhythm: Arc<Vec<ndms_engine::RhythmObserver>>,
+}
+
+/// Readback and actions of one prepared effect inside a rack or a Rhythm voice.
+#[derive(Clone, Copy)]
+pub(crate) struct NestedEffect<'a> {
+    pub(crate) rate: f64,
+    pub(crate) observer: &'a ndms_engine::EffectObserver,
+    pub(crate) actions: Option<&'a ndms_effects::ActionSender>,
 }
 
 impl DeviceMeters {
     pub(crate) fn same_processors(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.effects, &other.effects)
+    }
+
+    /// Choose each rack's readback after an edit that moves live processors between graphs.
+    fn follow_racks(
+        &mut self,
+        previous: &Self,
+        choose: impl Fn(
+            &ndms_engine::RackObserver,
+            &ndms_racks::RackReadback,
+        ) -> ndms_racks::RackReadback,
+    ) {
+        let readback = |rack: &ndms_engine::RackObserver| {
+            let prior = previous
+                .racks
+                .iter()
+                .find(|prior| (prior.node, prior.address) == (rack.node, rack.address));
+            prior.map_or_else(
+                || rack.readback.clone(),
+                |prior| choose(rack, &prior.readback),
+            )
+        };
+        self.racks = Arc::new(
+            self.racks
+                .iter()
+                .map(|rack| ndms_engine::RackObserver {
+                    node: rack.node,
+                    address: rack.address,
+                    readback: readback(rack),
+                })
+                .collect(),
+        );
     }
 
     pub(super) fn observe(
@@ -438,6 +479,8 @@ impl DeviceMeters {
             .into_iter()
             .map(|effect| ((effect.track, effect.slot), effect.observer))
             .collect();
+        // Rhythm itself has an instrument reader, so its voices need no check below.
+        let rhythm = renderer.enable_rhythm_observers();
         Ok((reader.is_some()
             || !effects.is_empty()
             || !racks.is_empty()
@@ -450,6 +493,7 @@ impl DeviceMeters {
             effects: Arc::new(effects),
             racks: Arc::new(racks),
             midi_effects: Arc::new(midi_effects),
+            rhythm: Arc::new(rhythm),
         }))
     }
 
@@ -520,6 +564,11 @@ impl DeviceMeters {
         reader.lfo_playback(index, 0, 0)
     }
 
+    /// The sample rate of the observed graph.
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
+
     pub(crate) fn instrument_actions(
         &self,
         session: &ProjectSession,
@@ -582,17 +631,34 @@ impl DeviceMeters {
         address: ndms_engine::RackAddress,
         chain: usize,
         slot: usize,
-    ) -> Option<(
-        f64,
-        &ndms_engine::EffectObserver,
-        Option<&ndms_effects::ActionSender>,
-    )> {
+    ) -> Option<NestedEffect<'_>> {
         let rack = self.rack(session, track, address)?;
-        Some((
-            self.rate,
-            rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot),
-        ))
+        Some(NestedEffect {
+            rate: self.rate,
+            observer: rack.effect(chain, slot)?,
+            actions: rack.effect_actions(chain, slot),
+        })
+    }
+
+    pub(crate) fn rhythm_effect(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        voice: u8,
+        slot: u8,
+    ) -> Option<NestedEffect<'_>> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        let track = session.track_index(track)?;
+        let effect = self.rhythm.iter().find(|effect| {
+            (effect.track, effect.voice, effect.slot) == (track, voice.into(), slot.into())
+        })?;
+        Some(NestedEffect {
+            rate: self.rate,
+            observer: &effect.observer,
+            actions: effect.actions.as_ref(),
+        })
     }
 
     pub(crate) fn rack(
@@ -1297,7 +1363,7 @@ impl HostedPlan {
         &self,
         document: &ProjectDocument,
         rate: u32,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         self.prepare_hosted_offline(document, rate, cancelled, false)
     }
@@ -1306,7 +1372,7 @@ impl HostedPlan {
         &self,
         document: &ProjectDocument,
         rate: u32,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         self.prepare_hosted_offline(document, rate, cancelled, true)
     }
@@ -1315,7 +1381,7 @@ impl HostedPlan {
         &self,
         document: &ProjectDocument,
         rate: u32,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
         capture: bool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
@@ -1327,36 +1393,28 @@ impl HostedPlan {
                 return Err(ndms_export::ExportError::Cancelled);
             }
             let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
-            let mut host = match &binding.binary {
-                Some(binary) => {
-                    PluginHost::open_binary(&worker, binding.id, binary, rate, HOST_WAIT)
-                }
-                None => PluginHost::open(&worker, binding.id, rate, HOST_WAIT),
-            }
+            // A slow plug-in holds the render, as it does in Nota. Only a cancel stops the wait.
+            let mut host = PluginHost::open_for_render(
+                &worker,
+                binding.id,
+                binding.binary.as_ref(),
+                rate,
+                Arc::clone(cancelled),
+            )
             .map_err(|error| make_error(error.to_string()))?;
             if let Some(state) = initial_state(document, binding).map_err(make_error)? {
                 host.restore_state(&state)
                     .map_err(|error| make_error(error.to_string()))?;
             }
-            if capture {
-                // The general renderer treats the AU offline property as optional.
-                // A printed clip must not silently use a realtime-only Audio Unit.
-                if matches!(
-                    binding.id,
-                    PluginId::AppleLowPass | PluginId::AuInstrument { .. }
-                ) {
-                    host.set_offline(true)
-                        .map_err(|error| make_error(error.to_string()))?;
-                }
-                if let Some(address) = binding.rack_address()
-                    && address.slot.is_none() != host.info().instrument
-                {
-                    return Err(make_error(if address.slot.is_none() {
-                        "The selected rack plug-in cannot be used as an instrument.".into()
-                    } else {
-                        "The selected rack plug-in cannot be used as an effect.".into()
-                    }));
-                }
+            if capture
+                && let Some(address) = binding.rack_address()
+                && address.slot.is_none() != host.info().instrument
+            {
+                return Err(make_error(if address.slot.is_none() {
+                    "The selected rack plug-in cannot be used as an instrument.".into()
+                } else {
+                    "The selected rack plug-in cannot be used as an effect.".into()
+                }));
             }
             if let Some(address) = binding.rack_address() {
                 match address.slot {
@@ -3281,6 +3339,19 @@ impl Playback {
                         && next.rate == old.rate
                     {
                         next.effects = Arc::clone(&old.effects);
+                        let attached = hosted_attach.is_some();
+                        next.follow_racks(old, |live, prior| match live.address {
+                            ndms_engine::RackAddress::Audio(index)
+                                if attached
+                                    || renderer.continues_audio_rack(ndms_engine::EffectId {
+                                        node: live.node,
+                                        slot: Some(index),
+                                    }) =>
+                            {
+                                prior.clone()
+                            }
+                            _ => live.readback.clone(),
+                        });
                     }
                     if let GraphChange::StrataTempo { source, .. } = change
                         && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
@@ -3294,6 +3365,12 @@ impl Playback {
                                 *observer = previous.clone();
                             }
                         }
+                        next.follow_racks(old, |live, prior| match live.address {
+                            ndms_engine::RackAddress::Audio(_) => {
+                                live.readback.with_strata_from(prior)
+                            }
+                            _ => live.readback.clone(),
+                        });
                     }
                     let bindings = GraphBindings {
                         target,
@@ -3913,7 +3990,7 @@ impl Playback {
         }
         self.cv_monitors
             .as_ref()?
-            .active(session, self.snapshot?, tempo.bpm_at(self.beat))
+            .active(session, self.snapshot?, tempo.clock_bpm(self.beat))
     }
 
     pub(crate) fn mosaic_progress(
@@ -5904,7 +5981,7 @@ mod hosted_tests {
             },
         )?;
 
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let plan = playback.hosted_plan(&session)?;
         let mut offline = plan.prepare_offline(session.document(), 48_000, &cancel)?;
         let mut main = [[0.0; 2]; 192];
@@ -6074,7 +6151,7 @@ mod hosted_tests {
             };
             playback.set_rack_hosted(session, request, Some(binary.clone()))
         };
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let render = |session: &ProjectSession, playback: &Playback| {
             let plan = playback.hosted_plan(session).unwrap();
             if !plan.is_active() {
@@ -6240,7 +6317,7 @@ mod hosted_tests {
         }
         session.apply(session.stamp(), &commands)?;
 
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let peaks = |session: &ProjectSession| {
             let peak = |frames: &[[f32; 2]]| {
                 frames

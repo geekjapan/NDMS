@@ -299,6 +299,32 @@ fn renders_every_model_against_pinned_nota() {
 }
 
 #[test]
+fn a_caller_seed_replaces_the_kit_seed() {
+    // KitRenderer.Render(pad, 0x51 + note), as GrainSources.Drums calls it (GrainSources.cs:858).
+    let references = [
+        (36, 28146, [(47, 0.482830167), (701, -0.719272316)]),
+        (38, 16842, [(47, 0.552030444), (701, -0.319133282)]),
+        (42, 2495, [(47, -0.0488774069), (701, -0.0178187937)]),
+        (46, 20375, [(47, 0.0259343013), (701, 0.117891058)]),
+    ];
+    let kit = factory_kits().iter().find(|k| k.id == "kompakt").unwrap();
+    for (note, frames, points) in references {
+        let index = note as usize - 36;
+        let (audio, channels) = kit.render_pad_with_seed(index, 0x51 + note).unwrap();
+        assert_eq!((channels, audio.frames.len()), (1, frames), "{note}");
+        for (i, expected) in points {
+            let [l, r] = audio.frames[i];
+            assert_eq!(l, r);
+            assert!(
+                (f64::from(l) - expected).abs() <= 1e-6,
+                "{note} at frame {i}: {l} vs {expected}"
+            );
+        }
+    }
+    assert!(kit.render_pad_with_seed(16, 1).is_none());
+}
+
+#[test]
 fn repeats_seeded_noise_and_keeps_stereo_room() {
     let kit = factory_kits()
         .iter()

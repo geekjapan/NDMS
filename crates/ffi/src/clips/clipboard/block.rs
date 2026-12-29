@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::state::Engine;
 use crate::{NotaEngine, NotaResult, access, change};
 
-use super::super::arrangement::{overwrite, slice_clip};
+use super::super::arrangement::{heard_clip, overwrite, slice_clip};
 use super::super::ranges::selected_tracks;
 use super::super::valid_slice;
 use super::*;
@@ -110,6 +110,7 @@ fn capture_range(
         anchor.get_or_insert(id);
         let Ok(kind) = kind(row) else { continue };
         for (index, clip) in items(&row[kind]).iter().enumerate() {
+            let clip = &*heard_clip(engine, kind, clip)?;
             let left = field(clip, "startBeat", 0.).max(start);
             let right = checked_end(engine, kind, clip)?.min(end);
             if right <= left + EPSILON {

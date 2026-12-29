@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Clipboard placement and automation follow ClipClipboardOps.cpp at Nota ea4778c2.
 
-mod block;
+pub(super) mod block;
 mod placement;
 
 use std::path::{Path, PathBuf};

@@ -79,7 +79,8 @@ fn f1687_archive_types_follow_the_registry_names() {
         ("a.deb", Some(Format::Deb)),
         ("a.dmg", Some(Format::DiskImage)),
         ("a.pkg", Some(Format::Installer)),
-        ("a.tar.bz2", None),
+        ("a.tar.bz2", Some(Format::Tar)),
+        ("a.tar.zst", None),
         ("a.exe", None),
         ("zip", None),
     ] {

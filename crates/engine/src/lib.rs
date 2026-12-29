@@ -257,6 +257,7 @@ pub struct RhythmObserver {
     pub voice: usize,
     pub slot: usize,
     pub observer: ndms_effects::EffectObserver,
+    pub actions: Option<ndms_effects::ActionSender>,
 }
 
 /// An in-place control change to a leaf in a sample-aligned graph.
@@ -287,6 +288,11 @@ pub struct Renderer {
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     hosted_clock: Option<Arc<hosted::HostedClock>>,
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    tap_pipeline: Vec<usize>,
     #[cfg(unix)]
     audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     bypass_fade_track: Option<usize>,
@@ -945,10 +951,12 @@ impl Renderer {
         }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
         // Post-FX MIDI wires are produced once per span, before the mixer pulls sources.
-        let split_wires =
-            output.len() > MIX_FRAMES && self.midi.as_ref().is_some_and(MidiRender::has_routes);
+        // Instrument parts keep one span for the keys that read their previous block.
+        let split_spans = output.len() > MIX_FRAMES
+            && (self.mixer.loops_part_keys()
+                || self.midi.as_ref().is_some_and(MidiRender::has_routes));
         if self.modulation.is_none()
-            && !split_wires
+            && !split_spans
             && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
             && !self
                 .ahead
@@ -1284,6 +1292,9 @@ impl Renderer {
                     meter(node, start, frames);
                 }),
             );
+            let rendered = Tracks::new(tracks);
+            // SAFETY: every track has rendered this span and no worker holds one.
+            mixer.publish_part_keys(|part| unsafe { rendered.part(part) });
             if let Some(waves) = waves {
                 waves.finish(output.len());
             }
@@ -1397,12 +1408,13 @@ impl Renderer {
             if let TrackSource::Instrument(source) = source
                 && let rack::TrackInstrument::Leaf(instrument) = &mut source.instrument
             {
-                instrument.enable_rhythm_observation(|voice, slot, observer| {
+                instrument.enable_rhythm_effects(|voice, slot, observer, actions| {
                     observers.push(RhythmObserver {
                         track,
                         voice,
                         slot,
                         observer,
+                        actions,
                     });
                 });
             }
@@ -2676,9 +2688,7 @@ impl<'a> InstrumentKeys<'a> {
 
     pub fn span(self, offset: usize, end: usize) -> Self {
         Self {
-            direct: self
-                .direct
-                .map(|key| key.get(offset..end).unwrap_or_default()),
+            direct: self.direct.map(|key| key_span(key, offset..end)),
             ..self
         }
     }
@@ -2702,9 +2712,18 @@ impl<'a> InstrumentKeys<'a> {
             None => key.frames,
         };
         Some(ndms_effects::Sidechain {
-            frames: source.get(offset..offset + len).unwrap_or_default(),
+            frames: key_span(source, offset..offset + len),
             gain_db: key.gain_db,
             mix: key.mix,
         })
     }
+}
+
+/// One span of a key. A part that is gone, bypassed or muted has none and reads silence,
+/// because a detector without a full span listens to its own input instead
+/// (Nota RenderSessionAndMonitor.cpp:452-470).
+fn key_span(key: &[Frame], span: std::ops::Range<usize>) -> &[Frame] {
+    static SILENCE: [Frame; MIX_FRAMES] = [[0.0; 2]; MIX_FRAMES];
+    let len = span.len().min(MIX_FRAMES);
+    key.get(span).unwrap_or(&SILENCE[..len])
 }

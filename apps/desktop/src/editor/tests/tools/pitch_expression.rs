@@ -513,7 +513,7 @@ fn mpe_bend_and_pressure_are_drawn_in_note_time_and_semitones() {
                 Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(color)
                     && path.points.len() == expected.len()
                     && path.points.iter().zip(expected).all(|(actual, point)| actual.distance(point) < 0.1)
-                    && (color != BASE || shape.clip_rect == note)
+                    && (color != themed(BASE) || shape.clip_rect == note)
             )), "missing bend over note, selected = {selected}");
         }
         let shade = frame

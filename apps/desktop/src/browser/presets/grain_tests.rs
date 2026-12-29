@@ -43,10 +43,7 @@ fn capture(session: &mut ProjectSession, path: &Path) -> Result<Preset, String> 
         }),
         ..Default::default()
     };
-    let mut settings = Preferences::load(path)?;
-    assert_eq!(browser.pump(session, &mut settings.presets)?, (false, true));
-    settings.save(path)?;
-    let saved = Preferences::load(path)?.presets.pop().unwrap();
+    let saved = state_tests::save_capture(&mut browser, session, path)?;
     assert!(saved.mcp_publication().is_none());
     assert_eq!(
         saved.audition_patch().unwrap(),
