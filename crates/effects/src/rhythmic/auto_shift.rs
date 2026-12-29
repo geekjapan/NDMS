@@ -1370,6 +1370,49 @@ mod tests {
         );
     }
 
+    /// AutoShift.cpp 72 and 623: the key analysis fades over 16 bars of the numerator in
+    /// quarter beats, whatever the denominator.
+    #[test]
+    fn the_key_analysis_fades_by_the_numerator() {
+        let analyse = |beats_per_bar: f64, numerator: Option<u32>| {
+            let mut effect = crate::Effect::prepare(
+                &serde_json::json!({"builtinKind": 10, "params": &DEFAULTS[..]}),
+                48_000,
+                1024,
+            )
+            .unwrap();
+            let observer = effect.enable_observation().unwrap();
+            if let Some(numerator) = numerator {
+                effect.set_bar_numerator(numerator);
+            }
+            for block in 0..96 {
+                let hz = if block < 48 { 440.0 } else { 554.37 };
+                let start = block * 1024;
+                let mut input: [Frame; 1024] = std::array::from_fn(|i| {
+                    let phase = std::f64::consts::TAU * hz * (start + i) as f64 / 48_000.0;
+                    [(0.5 * phase.sin()) as f32; 2]
+                });
+                effect.process(
+                    &mut input,
+                    ProcessContext {
+                        start_frame: start as u64,
+                        beat: start as f64 / 24_000.0,
+                        bpm: 120.0,
+                        playing: true,
+                        beats_per_bar,
+                        sidechain: None,
+                    },
+                );
+            }
+            let mut scope = [0.0; 1196];
+            assert_eq!(observer.read_scope(&mut scope), 1196);
+            scope
+        };
+        let six_eight = analyse(3.0, Some(6));
+        assert_eq!(six_eight, analyse(6.0, None));
+        assert_ne!(six_eight, analyse(3.0, None));
+    }
+
     #[test]
     fn follow_and_midi_modes_switch_independently_without_a_restart() {
         let mut params = DEFAULTS;
