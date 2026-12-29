@@ -70,7 +70,11 @@ impl Translation {
     }
 
     pub(super) fn builtin_language(&self) -> Language {
-        self.builtin
+        if self.uses_japanese() {
+            Language::Japanese
+        } else {
+            Language::English
+        }
     }
 
     pub(crate) fn uses_japanese(&self) -> bool {
@@ -97,12 +101,24 @@ impl Translation {
 
 impl Packs {
     pub(super) fn is_empty(&self) -> bool {
-        self.installed.is_empty()
+        self.installed.is_empty() && self.selected.is_none()
+    }
+
+    pub(super) fn missing_code(&self) -> Option<&str> {
+        self.selected
+            .as_deref()
+            .filter(|code| !self.installed.contains_key(*code))
     }
 
     pub(super) fn translation(&self, builtin: Language) -> Translation {
         Translation {
-            builtin,
+            // The previous built-in choice is restored on removal. It must not
+            // influence an active pack or the fallback for a missing pack.
+            builtin: if self.selected.is_some() {
+                Language::English
+            } else {
+                builtin
+            },
             pack: self
                 .selected
                 .as_ref()
@@ -177,11 +193,7 @@ impl Packs {
     }
 
     pub(super) fn normalize(&mut self) {
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|code| !self.installed.contains_key(code))
-        {
+        if self.missing_code().is_some_and(|code| !valid_code(code)) {
             self.use_builtin();
         }
     }
@@ -215,9 +227,10 @@ impl Packs {
     ) {
         let tr = |label: &'static str| translation.text(label);
         let label = ui.label(tr("Language"));
-        let selected = match self.translation(*builtin).pack {
+        let current = self.translation(*builtin);
+        let selected = match &current.pack {
             Some(pack) => format!("{} ({})", pack.0.name, pack.0.code),
-            None => match builtin {
+            None => match current.builtin {
                 Language::English => "English".to_owned(),
                 Language::Japanese => "日本語".to_owned(),
             },
@@ -258,6 +271,12 @@ impl Packs {
                 .response
                 .labelled_by(label.id)
         });
+        if let Some(code) = self.missing_code() {
+            ui.small(format!(
+                "{code} · {}",
+                tr("Language not installed. Using English.")
+            ));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(editable, egui::Button::new(tr("Load file…")))
@@ -269,7 +288,7 @@ impl Packs {
             {
                 *error = self.import(&path).err();
             }
-            if self.selected.is_some()
+            if current.pack.is_some()
                 && ui
                     .add_enabled(editable, egui::Button::new(tr("Remove translation")))
                     .clicked()

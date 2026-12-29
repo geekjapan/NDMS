@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    cell::OnceCell,
     path::PathBuf,
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
-    time::SystemTime,
 };
 
+use chrono::Datelike;
 use eframe::egui::Context;
 use ndms_history::HistoryError;
 use ndms_project::{ProjectDocument, ProjectError};
@@ -47,7 +48,7 @@ impl Prepared {
 pub(crate) struct Launch {
     prepared: Receiver<Prepared>,
     pub(crate) state_root: Option<PathBuf>,
-    art: art::Art,
+    art: OnceCell<art::Art>,
 }
 
 impl Launch {
@@ -69,10 +70,7 @@ impl Launch {
         Ok(Self {
             prepared,
             state_root,
-            art: art::Art::new(
-                crate::workspace_ui::help::VERSION,
-                local_month_day(SystemTime::now()),
-            ),
+            art: OnceCell::new(),
         })
     }
 
@@ -87,7 +85,14 @@ impl Launch {
         window_chrome::MAIN_CHROME.show(ctx, title, title, language, || {
             window_chrome::mac_zoom(ctx);
         });
-        art::show(ctx, language, &self.art);
+        let art = self.art.get_or_init(|| {
+            let today = chrono::Local::now();
+            art::Art::new(
+                crate::workspace_ui::help::VERSION,
+                (today.month(), today.day()),
+            )
+        });
+        art::show(ctx, language, art);
     }
 }
 
@@ -99,25 +104,20 @@ pub(crate) fn restart_command(
 ) -> Command {
     let mut command = Command::new(exe);
     match settings {
-        crate::settings::Restart::Language if cli_safe_graphics => {
-            command.arg("--safe-graphics");
+        crate::settings::Restart::Language => {
+            command.env_remove("NOTA_UI_LANGUAGE");
+            if cli_safe_graphics {
+                command.arg("--safe-graphics");
+            }
         }
         crate::settings::Restart::Graphics => {
             command.env_remove("NDMS_SAFE_GRAPHICS");
         }
-        crate::settings::Restart::Language => {}
     }
     if let Some(project) = project {
         command.arg("--").arg(project);
     }
     command
-}
-
-fn local_month_day(now: SystemTime) -> Option<(u8, u8)> {
-    // shortcut: reuse the history date format, switch to a typed local date API if both formats evolve.
-    let date = ndms_history::format_project_modified_date(now)?;
-    let mut parts = date.split('/');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 #[cfg(test)]

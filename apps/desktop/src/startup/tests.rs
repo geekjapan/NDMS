@@ -31,7 +31,7 @@ fn f1926_startup_paints_progress_only_while_preparation_is_pending() {
     app.startup = Some(Launch {
         prepared,
         state_root: None,
-        art: art::Art::new(VERSION, Some((12, 28))),
+        art: OnceCell::new(),
     });
 
     let pending = frame(&ctx, &mut app, RawInput::default());
@@ -80,7 +80,7 @@ fn f2138_startup_progress_uses_the_requested_builtin_language() {
         app.startup = Some(Launch {
             prepared,
             state_root: None,
-            art: art::Art::new(VERSION, Some((12, 28))),
+            art: OnceCell::new(),
         });
 
         let output = frame(&ctx, &mut app, RawInput::default());
@@ -98,7 +98,7 @@ fn startup_accepts_the_quit_shortcut_before_the_workspace_is_ready() {
     app.startup = Some(Launch {
         prepared,
         state_root: None,
-        art: art::Art::new(VERSION, Some((12, 28))),
+        art: OnceCell::new(),
     });
     let input = RawInput {
         modifiers: egui::Modifiers::COMMAND,
@@ -127,7 +127,7 @@ fn startup_keeps_window_controls_and_honors_quit_while_preparing() {
     app.startup = Some(Launch {
         prepared,
         state_root: None,
-        art: art::Art::new(VERSION, None),
+        art: OnceCell::new(),
     });
     let mut tick = |events| {
         frame(
@@ -231,28 +231,43 @@ fn settings_restart_only_reopens_named_projects_and_leaves_safe_mode_on_graphics
                 [(std::ffi::OsStr::new("NDMS_SAFE_GRAPHICS"), None)]
             );
         } else {
-            assert!(environment.is_empty());
+            assert_eq!(
+                environment,
+                [(std::ffi::OsStr::new("NOTA_UI_LANGUAGE"), None)]
+            );
         }
     }
 }
 
-fn painted_art(version: &str, day: (u8, u8), light: bool) -> Vec<Shape> {
+fn splash(version: &str, day: (u32, u32), light: bool, size: egui::Vec2, dpi: f32) -> FullOutput {
     let ctx = Context::default();
+    ctx.enable_accesskit();
     let mut appearance = crate::theme::Appearance::default();
     if light {
         appearance.color_mode = crate::theme::ColorMode::Light;
     }
     crate::theme::apply_appearance(&ctx, false, appearance);
-    let art = art::Art::new(version, Some(day));
-    ctx.run(RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| art.paint(ui, vec2(230.0, 150.0)));
-    })
-    .shapes
-    .into_iter()
-    .filter_map(|shape| {
-        matches!(shape.shape, Shape::Mesh(_) | Shape::Path(_)).then_some(shape.shape)
-    })
-    .collect()
+    let art = art::Art::new(version, day);
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(dpi);
+    ctx.run(input, |ctx| art::show(ctx, Language::English, &art))
+}
+
+fn painted_art(version: &str, day: (u32, u32), light: bool) -> Vec<Shape> {
+    splash(version, day, light, vec2(420.0, 300.0), 1.0)
+        .shapes
+        .into_iter()
+        .filter_map(|shape| {
+            matches!(shape.shape, Shape::Mesh(_) | Shape::Path(_)).then_some(shape.shape)
+        })
+        .collect()
 }
 
 #[test]
@@ -267,7 +282,7 @@ fn f1926_art_varies_with_patch_palette_and_inclusive_holiday_dates() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(regular.len(), 37);
+    assert_eq!(only_paths(regular.clone()).len(), 24);
     assert_eq!(regular, painted_art("0.1.0", (12, 14), false));
     assert_eq!(regular, painted_art("0.1.0", (1, 11), false));
     let winter = painted_art("0.1.0", (12, 15), false);
@@ -280,4 +295,213 @@ fn f1926_art_varies_with_patch_palette_and_inclusive_holiday_dates() {
     let light = painted_art("0.1.0", (7, 20), true);
     assert_ne!(regular, light);
     assert_eq!(only_paths(regular), only_paths(light));
+}
+
+#[test]
+fn f1926_release_and_holiday_strokes_match_the_reference_cards() {
+    // First curve, one third along its samples, from SplashArtComposer at ea4778c2.
+    for (version, winter, count, point) in [
+        ("0.1.0", false, 24, pos2(188.2012, 257.0642)),
+        ("0.1.1", false, 30, pos2(252.054, 212.2096)),
+        ("0.1.2", false, 24, pos2(214.9267, 92.5752)),
+        ("0.1.3", false, 31, pos2(128.3476, 155.7749)),
+        ("0.1.4", false, 32, pos2(175.1263, 206.3343)),
+        ("0.1.5", false, 32, pos2(148.62, 142.91)),
+        ("0.1.6", false, 40, pos2(174.0429, 210.9422)),
+        ("0.1.7", false, 36, pos2(244.6615, 186.7495)),
+        ("dev🚀", false, 24, pos2(348.3495, 39.8479)),
+        ("0.64.1", true, 58, pos2(198.5631, 247.1359)),
+        ("0.1.1", true, 51, pos2(292.04, 52.1424)),
+        ("0.1.2", true, 114, pos2(52.5892, 27.6533)),
+        ("0.1.3", true, 276, pos2(206.1895, 102.2)),
+    ] {
+        let day = if winter { (1, 1) } else { (4, 30) };
+        let shapes = painted_art(version, day, false);
+        let paths: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::Path(path) => Some(&path.points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths.len(), count, "{version} {day:?}");
+        let curve = paths.iter().find(|p| p.len() > 2).unwrap();
+        assert!(
+            curve[curve.len() / 3].distance(point) < 0.001,
+            "{version} {day:?}"
+        );
+    }
+}
+
+#[test]
+fn f1926_centered_card_keeps_the_heading_and_progress_clear_of_the_art() {
+    use egui::accesskit::Role;
+    for (version, x, y, width) in [
+        ("0.1.0", 292.0, 150.0, 106.0),
+        ("0.1.1", 22.0, 150.0, 106.0),
+        ("0.1.2", 80.0, 252.0, 160.0),
+    ] {
+        for (size, dpi) in [(vec2(480.0, 360.0), 1.0), (vec2(940.0, 620.0), 2.0)] {
+            let output = splash(version, (12, 24), false, size, dpi);
+            let origin = (size - vec2(420.0, 300.0)) / 2.0;
+            let nodes = &output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes;
+            let bounds = |role, label| {
+                let node = nodes
+                    .iter()
+                    .map(|(_, n)| n)
+                    .find(|n| n.role() == role && n.label().or(n.value()) == Some(label))
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                let r = node.bounds().unwrap();
+                Rect::from_min_max(
+                    pos2(r.x0 as f32, r.y0 as f32),
+                    pos2(r.x1 as f32, r.y1 as f32),
+                )
+            };
+            let heading = bounds(Role::Heading, "NDMS");
+            let bar = bounds(Role::ProgressIndicator, "Preparing workspace…");
+            assert!(has_label(&output, &format!("v{version}")));
+            assert!((heading.left() - origin.x - x).abs() < 1.0);
+            assert!((bar.left() - heading.left()).abs() < 1.0);
+            assert!(heading.top() < origin.y + y && bar.top() > origin.y + y);
+            assert_eq!(bar.size(), vec2(width, 3.0));
+            for shape in output.shapes {
+                if let Shape::Path(path) = shape.shape {
+                    assert!(
+                        path.points
+                            .iter()
+                            .all(|p| !heading.contains(*p) && !bar.contains(*p))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn f1926_slope_halo_horizon_and_corner_fades_reach_the_panel_behind_the_text() {
+    // SplashGround + SplashFade.FallOff at ea4778c2, composited on the NDMS dark panel.
+    for (version, day, samples) in [
+        (
+            "0.1.0",
+            (6, 1),
+            [(40, 20, [61, 67, 63]), (30, 280, [53, 63, 68])],
+        ),
+        (
+            "0.1.0",
+            (1, 1),
+            [(180, 110, [54, 66, 75]), (80, 160, [62, 68, 62])],
+        ),
+        (
+            "0.1.1",
+            (6, 1),
+            [(410, 220, [68, 81, 84]), (150, 150, [31, 34, 38])],
+        ),
+        (
+            "0.1.2",
+            (1, 1),
+            [(210, 10, [80, 77, 74]), (210, 240, [31, 34, 38])],
+        ),
+        (
+            "0.1.3",
+            (1, 1),
+            [(10, 10, [63, 57, 65]), (410, 120, [60, 64, 55])],
+        ),
+    ] {
+        let shapes = painted_art(version, day, false);
+        let mesh = shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mesh.is_valid());
+        for (x, y, rgb) in samples {
+            let pos = pos2(x as f32, y as f32);
+            let nearest = mesh
+                .vertices
+                .iter()
+                .min_by(|a, b| a.pos.distance_sq(pos).total_cmp(&b.pos.distance_sq(pos)))
+                .unwrap();
+            assert!(nearest.pos.distance(pos) < 1.0, "{version} {day:?} {pos:?}");
+            assert_eq!(
+                nearest.color.to_array()[..3],
+                rgb,
+                "{version} {day:?} {pos:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn f1926_resize_and_retheme_while_loading_keeps_progress_visible() {
+    use crate::theme::{Appearance, ColorMode, apply_appearance};
+    use egui::accesskit::Role;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let art = art::Art::new("0.1.2", (12, 31));
+    let mut meshes = Vec::new();
+    for (size, color_mode) in [
+        (vec2(940.0, 620.0), ColorMode::Dark),
+        (vec2(310.0, 190.0), ColorMode::Light),
+        (vec2(350.0, 255.0), ColorMode::Light),
+        (vec2(940.0, 620.0), ColorMode::Light),
+    ] {
+        apply_appearance(
+            &ctx,
+            false,
+            Appearance {
+                color_mode,
+                text_step: 2,
+                ..Appearance::default()
+            },
+        );
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| art::show(ctx, Language::Japanese, &art),
+        );
+        let nodes = &output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let bar = nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::ProgressIndicator && n.label() == Some("作業画面を準備中…"))
+            .unwrap();
+        assert!(bar.numeric_value().is_none());
+        let bounds = bar.bounds().unwrap();
+        assert!(
+            bounds.y1 <= f64::from(size.y) && bounds.x1 <= f64::from(size.x),
+            "{size:?} {bounds:?}"
+        );
+        assert!(has_label(&output, "v0.1.2"));
+        assert!(has_label(&output, "NDMS"));
+        let mesh = output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => None,
+        });
+        if size.x < 320.0 {
+            assert!(mesh.is_none());
+        } else {
+            let mesh = mesh.unwrap();
+            assert!(mesh.vertices.iter().all(|v| screen.contains(v.pos)));
+            assert!(mesh.calc_bounds().center().distance(screen.center()) < 0.01);
+            if size.x == 940.0 {
+                meshes.push(mesh.clone());
+            }
+        }
+    }
+    assert_ne!(meshes[0], meshes[1]);
 }

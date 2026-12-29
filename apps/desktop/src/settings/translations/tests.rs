@@ -452,3 +452,107 @@ fn f2138_startup_accepts_an_extensionless_file_but_prefers_installed_codes() {
         assert_eq!(translation.unwrap().text("File"), label);
     }
 }
+
+fn language_page(settings: &mut Settings) -> Vec<String> {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    settings.open();
+    settings.page = Page::Language;
+    let frame = |settings: &mut Settings| {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            settings.show(ctx, true, &[], &[], None, |_, _, _| {});
+        })
+    };
+    frame(settings);
+    frame(settings)
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .filter_map(|(_, node)| node.value().or(node.label()).map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn f2138_missing_language_survives_saves_and_recovers_when_installed() {
+    let initial = Preferences {
+        language: Language::Japanese,
+        translations: Packs {
+            selected: Some("fr-ca".into()),
+            ..Default::default()
+        },
+        ..Preferences::default()
+    };
+    let mut store = Store::default();
+    eframe::set_value(&mut store, "preferences", &initial);
+    let mut settings = Settings {
+        current: Preferences::load(Some(&store)),
+        ..Default::default()
+    };
+    settings.remember_startup_translation();
+    assert_eq!(settings.current.translation().text("File"), "File");
+    assert_eq!(settings.current.ui_language(), Language::English);
+    let labels = language_page(&mut settings);
+    assert!(
+        labels
+            .iter()
+            .any(|text| text == "fr-ca · Language not installed. Using English.")
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|text| text == "Remove translation" || text == "Apply and restart")
+    );
+    eframe::set_value(&mut store, "preferences", &settings.current);
+    let mut recovered = Preferences::load(Some(&store));
+    recovered
+        .translations
+        .installed
+        .insert("fr-ca".into(), Pack::parse(FRENCH.as_bytes()).unwrap());
+    assert_eq!(recovered.translation().text("File"), "Fichier de test");
+}
+
+#[test]
+fn f2138_pack_fallback_follows_the_selection_instead_of_the_previous_builtin() {
+    let mut preferences = Preferences {
+        language: Language::Japanese,
+        ..Preferences::default()
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("fr-ca.json");
+    std::fs::write(&file, FRENCH).unwrap();
+    preferences.import_test_translation(&file);
+    assert_eq!(preferences.translation().text("File"), "Fichier de test");
+    assert_eq!(preferences.translation().text("Browser"), "Browser");
+    assert_eq!(preferences.ui_language(), Language::English);
+    preferences.translations.remove_selected();
+    assert_eq!(preferences.ui_language(), Language::Japanese);
+}
+
+#[test]
+fn f2138_restart_guidance_tracks_pending_language_until_relaunch() {
+    let mut settings = Settings::default();
+    settings.remember_startup_translation();
+    settings.current.language = Language::Japanese;
+    let labels = language_page(&mut settings);
+    assert!(labels.iter().any(|s| s == "適用して再起動"));
+    assert!(
+        labels
+            .iter()
+            .any(|s| s == "再起動すると、画面全体に言語の変更が反映されます。")
+    );
+    let mut store = Store::default();
+    eframe::set_value(&mut store, "preferences", &settings.current);
+    let mut relaunched = Settings {
+        current: Preferences::load(Some(&store)),
+        ..Default::default()
+    };
+    relaunched.remember_startup_translation();
+    let labels = language_page(&mut relaunched);
+    assert_eq!(relaunched.current.ui_language(), Language::Japanese);
+    assert!(!labels.iter().any(
+        |s| s == "適用して再起動" || s == "再起動すると、画面全体に言語の変更が反映されます。"
+    ));
+}
