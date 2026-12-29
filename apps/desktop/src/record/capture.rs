@@ -67,7 +67,7 @@ use super::{Finished, Origin, RECORDING_STOP_GRACE, parameters::Write};
 use crate::playback::{ArrangementCountIn, ArrangementRolling, Playback};
 use crate::settings::input_setup::channels_enabled;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
     pub(super) disabled_inputs: std::collections::BTreeSet<u16>,

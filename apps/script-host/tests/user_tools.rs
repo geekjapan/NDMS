@@ -2029,3 +2029,127 @@ fn theme_actions_are_direct_only_and_cannot_be_combined_with_user_tool_calls() {
         Ok(_) => panic!("theme request mixed with user tool invocation was not rejected"),
     }
 }
+
+#[test]
+fn script_recorder_operations_are_isolated_single_owner_requests() {
+    use ndms_scripts::{PlaybackAction, RecorderCommand, ScriptTransport};
+
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "sceneCount":2,
+                "tracks":[{"type":1,"armed":true,"instrument":{"kind":0}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let host = host();
+    let cases = [
+        (
+            "record_session_slot",
+            json!({"trackId":track,"scene":1}),
+            RecorderCommand::RecordSlot { track, scene: 1 },
+        ),
+        (
+            "record_session_scene",
+            json!({"scene":1}),
+            RecorderCommand::RecordScene { scene: 1 },
+        ),
+        (
+            "stop_session_record_slot",
+            json!({"trackId":track}),
+            RecorderCommand::StopSlot { track },
+        ),
+        ("stop_session_record", json!({}), RecorderCommand::Stop {}),
+        ("retry_take", json!({}), RecorderCommand::RetryTake {}),
+    ];
+    for (i, (name, args, action)) in cases.into_iter().enumerate() {
+        let source = format!(
+            "tool({{can:'change',run(){{if(nota.play || !nota.list().some(t=>t.name==='{name}')) throw Error('wrong scope');return nota.{name}({args});}}}});"
+        );
+        let bundle = put(&mut session, i + 1, ScriptAssetKind::Tool, &source);
+        host.approve(bundle.fingerprint());
+        let cancel = Cancellation::default();
+        let prepare =
+            |session: &ProjectSession| host.prepare_bundle(session, &bundle, json!({})).unwrap();
+        assert!(host.execute(prepare(&session), &cancel).is_err());
+        let stage = |session: &ProjectSession| {
+            host.execute(
+                prepare(session)
+                    .with_recorder_controls(session, 10)
+                    .unwrap(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let staged = stage(&session);
+        assert_eq!(
+            staged.transport_action(),
+            Some(PlaybackAction::Recorder(action))
+        );
+        assert!(host.commit(&mut session, staged, &cancel).is_err());
+        let staged = stage(&session);
+        let mut dispatched = false;
+        host.commit_transport_action(
+            &mut session,
+            staged,
+            &cancel,
+            10,
+            ScriptTransport::default(),
+            &mut |_, request| {
+                assert_eq!(request, PlaybackAction::Recorder(action));
+                dispatched = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(dispatched);
+    }
+
+    for (i, (access, script)) in [
+        ("read", "nota.retry_take({})".to_owned()),
+        (
+            "change",
+            "nota.stop_session_record({unexpected:1})".to_owned(),
+        ),
+        ("change", "nota.record_session_scene({scene:2})".to_owned()),
+        (
+            "change",
+            "nota.record_session_slot({trackId:0,scene:0})".to_owned(),
+        ),
+        ("change", "nota.retry_take([])".to_owned()),
+        (
+            "change",
+            "nota.retry_take({toJSON(){return []}})".to_owned(),
+        ),
+        (
+            "change",
+            "nota.retry_take({});nota.set_tempo({bpm:140})".to_owned(),
+        ),
+        (
+            "change",
+            "nota.stop_session_record({});nota.retry_take({})".to_owned(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bundle = put(
+            &mut session,
+            i + 6,
+            ScriptAssetKind::Tool,
+            &format!("tool({{can:'{access}',run(){{{script}}}}});"),
+        );
+        host.approve(bundle.fingerprint());
+        let run = host
+            .prepare_bundle(&session, &bundle, json!({}))
+            .unwrap()
+            .with_recorder_controls(&session, 10)
+            .unwrap();
+        assert!(
+            host.execute(run, &Cancellation::default()).is_err(),
+            "{script}"
+        );
+    }
+}

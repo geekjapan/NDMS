@@ -1275,41 +1275,62 @@ mod tests {
         assert_eq!(session.stamp(), stamp);
     }
 
-    #[test]
-    #[ignore = "requires sibling ndms-script-host"]
-    fn withdrawing_a_dependency_invalidates_patch_grants_and_open_review() {
-        let mut session = ProjectSession::new(ProjectDocument::new());
-        let mut panel = ScriptPanel::default();
-        dispatch(&mut panel, &mut session, Intent::New);
+    fn publish_dependent_tools(panel: &mut ScriptPanel, session: &mut ProjectSession) {
+        dispatch(panel, session, Intent::New);
         let asset = &mut panel.draft.as_mut().unwrap().asset;
         asset.name = "Origin".into();
         asset.kind = ScriptAssetKind::Tool;
         asset.source = "tool({name:'Origin',run(){return 1;}});".into();
-        assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        assert!(dispatch(panel, session, Intent::SaveDraft));
         for (index, name, target) in [(0, "First", "origin"), (1, "Second", "first")] {
-            approve_and_inspect(&mut panel, &mut session, index);
-            dispatch(&mut panel, &mut session, Intent::Publish);
-            dispatch(&mut panel, &mut session, Intent::KeepPublished);
+            approve_and_inspect(panel, session, index);
+            dispatch(panel, session, Intent::Publish);
+            dispatch(panel, session, Intent::KeepPublished);
             let source = json!({
                 "format":"nota.patch", "formatVersion":1, "kind":"tool", "meta":{"name":name},
                 "blocks":[{"id":"event","type":"event.run"},{"id":"call","type":format!("user.{target}")}],
                 "wires":[{"from":"event.fired","to":"call.run"}]
             }).to_string();
             panel
-                .stage_mcp_patch(&session, None, &source, "Synthetic")
+                .stage_mcp_patch(session, None, &source, "Synthetic")
                 .unwrap();
-            dispatch(&mut panel, &mut session, Intent::ReviewMcpDraft);
+            dispatch(panel, session, Intent::ReviewMcpDraft);
             let draft = panel.draft.as_ref().unwrap();
-            assert!(draft.command(&session, false, None).is_ok());
-            assert!(!dispatch(&mut panel, &mut session, Intent::SaveDraft));
+            assert!(draft.command(session, false, None).is_ok());
+            assert!(!dispatch(panel, session, Intent::SaveDraft));
             let published = panel.kept[index].clone();
-            dispatch(
-                &mut panel,
-                &mut session,
-                Intent::SetCallable(published, true),
-            );
-            assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+            dispatch(panel, session, Intent::SetCallable(published, true));
+            assert!(dispatch(panel, session, Intent::SaveDraft));
         }
+    }
+
+    #[test]
+    #[ignore = "requires sibling ndms-script-host"]
+    fn recorder_revocation_withdraws_the_kept_publication_and_callable_grant() {
+        let ctx = Context::default();
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.replace(ProjectDocument::new(), &ctx);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let panel = &mut app.scripts;
+        publish_dependent_tools(panel, session);
+        approve_and_inspect(panel, session, 0);
+        assert_eq!((panel.kept.len(), panel.script_calls.len()), (2, 2));
+        let action = ScriptAction {
+            stamp: session.stamp(),
+            intent: Intent::Revoke,
+        };
+        app.dispatch_active_recorder(&action, &ctx);
+        assert_eq!(app.scripts.kept.len(), 1);
+        assert!(app.scripts.script_calls.is_empty());
+        assert!(app.scripts.review.as_ref().unwrap().approval.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires sibling ndms-script-host"]
+    fn withdrawing_a_dependency_invalidates_patch_grants_and_open_review() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let mut panel = ScriptPanel::default();
+        publish_dependent_tools(&mut panel, &mut session);
         let origin = panel.kept[0].clone();
         let first = panel.kept[1].clone();
         let old_grant = Arc::downgrade(&panel.script_calls[1]);

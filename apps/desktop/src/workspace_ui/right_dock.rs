@@ -276,6 +276,7 @@ impl Desktop {
     }
 
     pub(super) fn right_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let recorder_allowed = self.script_recorder_interaction_available();
         let workspace = self.workspace.as_ref().filter(|_| !self.show_welcome);
         let scripts = self.scripts_visible && workspace.is_some();
         let assistant = self.assistant_visible();
@@ -343,6 +344,15 @@ impl Desktop {
                         tr("Scripts"),
                         tr("Close Scripts"),
                         |ui| {
+                            if self.recording.capturing() {
+                                if recorder_allowed
+                                    && let Some(action) =
+                                        self.scripts.show_active_recorder(ui, &workspace.session)
+                                {
+                                    actions.push(Action::Script(action));
+                                }
+                                return;
+                            }
                             show_saved_review(
                                 ui,
                                 workspace.session.stamp(),

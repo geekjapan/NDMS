@@ -471,3 +471,59 @@ fn save_retains_the_previous_tree_if_the_exchange_cannot_be_verified() {
         );
     }
 }
+
+#[test]
+fn reviewed_save_rechecks_the_live_history_before_publication() {
+    if let Some(dir) = std::env::var_os(TEMP) {
+        let dir = PathBuf::from(dir);
+        let doc = ProjectDocument::open(&dir.join("Work.nota")).unwrap();
+        let metadata = fs::metadata(doc.root()).unwrap();
+        let reviewed = versions::ReviewedHistory {
+            index: &read_history(doc.root()).unwrap(),
+            identity: (metadata.dev(), metadata.ino()),
+        };
+        let result = versions::save_version_pinned(
+            &change(&doc, 137),
+            &dir.join("copy.nota"),
+            None,
+            Some(reviewed),
+        );
+        assert!(matches!(result, Err(HistoryError::Changed(_))));
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let doc = initial(dir);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "working_copy::tests::reviewed_save_rechecks_the_live_history_before_publication",
+        ])
+        .env(STEP, "before-version")
+        .env(TEMP, dir)
+        .env(RESUME, "1")
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !dir.join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "save exited early");
+        assert!(start.elapsed() < Duration::from_secs(15), "save timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let index = read_history(doc.root()).unwrap();
+    let updated = versions::annotate_version(
+        doc.root(),
+        &index,
+        index.head.as_deref().unwrap(),
+        &VersionAnnotation {
+            label: None,
+            note: Some("Later review".into()),
+            starred: None,
+        },
+    )
+    .unwrap();
+    fs::write(dir.join("resume"), b"").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(!dir.join("copy.nota").exists());
+    assert_eq!(read_history(doc.root()).unwrap(), updated);
+}

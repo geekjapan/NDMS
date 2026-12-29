@@ -13,7 +13,7 @@
     return value;
   };
   for (const [operation, fields] of [...edits, ...destructive]) {
-    nota[operation] = args => stage(operation, fields.length === 0 || operation === 'back_to_arrangement' ? args ?? {} : args, checkNumber);
+    nota[operation] = args => stage(operation, fields.length === 0 || operation === 'back_to_arrangement' || operation === 'save_version' ? args ?? {} : args, checkNumber);
   }
   for (const [name] of userTools) {
     nota[name] = args => callUserTool(name, args ?? {}, checkNumber);

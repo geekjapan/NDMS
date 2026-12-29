@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SF2 and SFZ tool contracts adapted from Nota DAW Team and contributors (2026).
 
-use ndms_session::PreparedFactoryMosaicPreset;
+use std::sync::Arc;
+
+use ndms_session::{PreparedFactoryMosaicPreset, Stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,6 +17,37 @@ pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("import_sfz", &["path", "trackId", "controllers"]),
 ];
 
+pub(crate) const MULTISAMPLE_OPERATION: &str = "create_multisample";
+
+pub(crate) type MultisampleAccess = Arc<dyn Fn() -> bool + Send + Sync>;
+type CaptureMultisample =
+    dyn FnOnce(&dyn Fn() -> bool) -> Result<(String, Box<PrepareMultisample>), ScriptError> + Send;
+pub type PublishMultisamplePresets =
+    Box<dyn FnOnce() -> Result<Box<dyn FnOnce()>, ScriptError> + Send>;
+pub type PrepareMultisample = dyn FnOnce(
+        Value,
+        &dyn Fn() -> bool,
+    ) -> Result<
+        (
+            PreparedFactoryMosaicPreset,
+            Value,
+            Option<PublishMultisamplePresets>,
+        ),
+        ScriptError,
+    > + Send;
+
+pub(crate) struct MultisampleGrant {
+    pub access: MultisampleAccess,
+    pub capture: Box<CaptureMultisample>,
+}
+
+pub(crate) fn check_multisample(access: Option<&MultisampleAccess>) -> Result<(), ScriptError> {
+    if access.is_some_and(|current| !current()) {
+        return Err(ScriptError::Input("reviewed multisample access ended"));
+    }
+    Ok(())
+}
+
 type Prepared = (PreparedFactoryMosaicPreset, Value);
 type Prepare = dyn FnOnce(&dyn Fn() -> bool) -> Result<Prepared, ScriptError> + Send;
 
@@ -25,6 +58,35 @@ pub(crate) struct Grant {
 }
 
 impl ScriptRun {
+    /// Grant one reviewed sample collection. Only metadata is sent to the worker.
+    pub fn with_multisample_collection(
+        mut self,
+        stamp: Stamp,
+        access: impl Fn() -> bool + Send + Sync + 'static,
+        capture: impl FnOnce(
+            &dyn Fn() -> bool,
+        ) -> Result<(String, Box<PrepareMultisample>), ScriptError>
+        + Send
+        + 'static,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != stamp
+            || !matches!(self.request.mode, RunMode::Run)
+            || self.request.project.can_annotate_versions
+            || self.multisample.is_some()
+            || self.mosaic_import.is_some()
+            || !access()
+        {
+            return Err(ScriptError::Input(
+                "expected one current reviewed sample collection",
+            ));
+        }
+        self.multisample = Some(MultisampleGrant {
+            access: Arc::new(access),
+            capture: Box::new(capture),
+        });
+        Ok(self)
+    }
+
     /// Grant one owner-selected instrument. The converter and all open files stay in the owner.
     pub fn with_mosaic_import(
         mut self,
@@ -35,6 +97,7 @@ impl ScriptRun {
         if !matches!(self.request.mode, RunMode::Run)
             || self.request.project.can_annotate_versions
             || self.mosaic_import.is_some()
+            || self.multisample.is_some()
             || !OPERATIONS.iter().any(|(name, _)| *name == operation)
             || selection.len() > 2048
             || selection.chars().any(char::is_control)
@@ -68,6 +131,17 @@ impl Grant {
         cancelled: impl Fn() -> bool,
     ) -> Result<(PreparedFactoryMosaicPreset, String), ScriptError> {
         let (preset, report) = (self.prepare)(&cancelled)?;
+        project.mosaic_import = Some(Descriptor::from_preset(self.operation, &preset, report)?);
+        Ok((preset, self.selection))
+    }
+}
+
+impl Descriptor {
+    pub(crate) fn from_preset(
+        operation: &str,
+        preset: &PreparedFactoryMosaicPreset,
+        report: Value,
+    ) -> Result<Self, ScriptError> {
         if !report.is_object() {
             return Err(ScriptError::Input("invalid Mosaic import report"));
         }
@@ -86,19 +160,32 @@ impl Grant {
                 Ok::<_, ScriptError>((index, value))
             })
             .collect::<Result<_, _>>()?;
-        project.mosaic_import = Some(Descriptor {
-            operation: self.operation.to_owned(),
+        Ok(Self {
+            operation: operation.to_owned(),
             program,
             overrides,
             report,
-        });
-        Ok((preset, self.selection))
+        })
     }
 }
 
 impl Edit {
+    pub(crate) fn multisample_args(&self) -> Option<Value> {
+        if !matches!(self, Self::CreateMultisample { .. }) {
+            return None;
+        }
+        let mut args = serde_json::to_value(self).expect("serializable multisample edit");
+        args.as_object_mut()
+            .expect("multisample object")
+            .remove("operation");
+        Some(args)
+    }
+
     pub(crate) fn mosaic_import(&self) -> Option<(&'static str, &str, i64, Option<&str>)> {
         match self {
+            Self::CreateMultisample {
+                folder, track_id, ..
+            } => Some((MULTISAMPLE_OPERATION, folder, *track_id, None)),
             Self::ImportSf2 {
                 path,
                 track_id,

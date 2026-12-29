@@ -855,6 +855,8 @@ pub struct Playback {
     arrangement_bus_recording: bool,
     arrangement_play_anchor: f64,
     pub(crate) transport_epoch: u64,
+    // Unlike callback state, explicit commands do not advance as an owned stop settles.
+    pub(crate) transport_command_epoch: u64,
     #[cfg(all(test, target_os = "linux"))]
     test_silent_route: bool,
     slot_recording_started_transport: bool,
@@ -2156,6 +2158,7 @@ impl Playback {
 
     // The clock can advance while a script awaits approval. A new launch or route invalidates it.
     fn transport_changed(&mut self) {
+        self.transport_command_epoch = self.transport_command_epoch.wrapping_add(1);
         self.transport_epoch = self.transport_epoch.wrapping_add(1);
     }
 

@@ -1161,3 +1161,59 @@ fn f0100_removal_refuses_a_replaced_history_index() {
     assert_eq!(fs::read(other).unwrap(), bytes);
     assert!(index.is_symlink());
 }
+
+#[test]
+fn reviewed_version_copies_require_the_approved_history_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let doc = fixture(&source, 39);
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(&source).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    let old = read_history(&source).unwrap();
+    let old = ndms_history::ReviewedHistory {
+        index: &old,
+        #[cfg(unix)]
+        identity,
+    };
+    let version = commit_version(&source, Some("First")).unwrap().unwrap();
+    let dest = temp.path().join("copy.nota");
+    assert!(matches!(
+        ndms_history::save_version_pinned(&doc, &dest, None, Some(old)),
+        Err(HistoryError::Changed(_))
+    ));
+    assert!(!dest.exists());
+    assert!(matches!(
+        ndms_history::checkout_version_pinned(&source, &version.id, &dest, Some(old)),
+        Err(HistoryError::Changed(_))
+    ));
+    assert!(!dest.exists());
+    let reviewed = read_history(&source).unwrap();
+    let reviewed = ndms_history::ReviewedHistory {
+        index: &reviewed,
+        #[cfg(unix)]
+        identity,
+    };
+    #[cfg(unix)]
+    {
+        let replaced = ndms_history::ReviewedHistory {
+            identity: (identity.0, identity.1.wrapping_add(1)),
+            ..reviewed
+        };
+        assert!(matches!(
+            ndms_history::save_version_pinned(&doc, &dest, None, Some(replaced)),
+            Err(HistoryError::Changed(_))
+        ));
+        assert!(!dest.exists());
+        assert!(matches!(
+            ndms_history::checkout_version_pinned(&source, &version.id, &dest, Some(replaced)),
+            Err(HistoryError::Changed(_))
+        ));
+        assert!(!dest.exists());
+    }
+    ndms_history::checkout_version_pinned(&source, &version.id, &dest, Some(reviewed)).unwrap();
+    assert_eq!(read_history(&dest).unwrap().head, Some(version.id));
+}

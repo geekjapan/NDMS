@@ -86,7 +86,8 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(inventory["annotate_version"]["kind"], "change")
         self.assertIn("owner confirmation", inventory["annotate_version"]["requires"])
         self.assertNotIn("annotate_version", advertised)
-        for name in ("import_sfz", "import_sf2"):
+        self.assertIn("sample collection", inventory["create_multisample"]["requires"])
+        for name in ("import_sfz", "import_sf2", "create_multisample"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertEqual(inventory[name]["source"], "crates/scripts/src/mosaic/import.rs")
             self.assertIn("confirmation", inventory[name]["requires"])
@@ -143,6 +144,7 @@ class InventoryTest(unittest.TestCase):
             ("worker.rs", "user_preset_edits.then_some", "true.then_some"),
             ("worker.rs", "!user_preset_edits && name", "false && name"),
             ("worker.rs", "if tool_id.is_none() && state.borrow().local_run {", "if true {"),
+            ("worker.rs", "name != crate::mosaic::import::MULTISAMPLE_OPERATION || multisample", "true"),
             ("mosaic.rs", '"load_mosaic_preset"', '"replacement"'),
             ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),

@@ -23,7 +23,7 @@ mod midi;
 mod mixer;
 pub(crate) mod mosaic_import;
 #[cfg(unix)]
-mod mosaic_packs;
+pub(crate) mod mosaic_packs;
 mod multisample;
 mod plugins;
 mod presets;
@@ -386,16 +386,33 @@ impl Desktop {
     }
 
     pub(super) fn sync_script_views(&mut self) {
+        #[cfg(unix)]
+        self.scripts.sync_multisample_destination(
+            self.mcp
+                .server
+                .as_ref()
+                .filter(|server| {
+                    server.has_toolset("instruments") && self.script_confirmation_allowed()
+                })
+                .and_then(|_| self.mcp.host.mosaic.save_destination()),
+        );
         self.scripts.sync_theme_catalog(&self.settings);
         self.device_editor
             .clear_stale_device_draft(self.workspace.as_ref().map(|w| w.session.stamp()));
         // A grant can be withdrawn during drawing, after this frame's MCP poll.
         self.sync_mcp_midi_view();
         if let Some(server) = &mut self.mcp.server {
-            let project = self
+            let stamp = self
                 .workspace
                 .as_ref()
-                .map(|workspace| workspace.session.stamp().generation);
+                .map(|workspace| workspace.session.stamp());
+            if let Some(stamp) = stamp
+                && self.scripts.has_multisample_selection()
+                && self.analysis.sync_sample_loads(server, stamp).is_err()
+            {
+                let _ = server.set_sample_load_publication(stamp, false, &[]);
+            }
+            let project = stamp.map(|stamp| stamp.generation);
             self.mcp.host.sync_script_plugin_edits(server, project);
             // Revoking a worker does not change the document stamp.
             self.mcp.host.sync_automation_tools(
@@ -613,6 +630,10 @@ impl Desktop {
     }
 
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
+        #[cfg(unix)]
+        if self.scripts.take_generated_multisample() {
+            self.mcp.host.mosaic.refresh_generated(ctx);
+        }
         if self.pending_project_save.is_some() || self.review_mcp_history(ctx) {
             return;
         }

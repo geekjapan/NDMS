@@ -201,7 +201,7 @@ pub(super) struct StagedDirectory {
     directory: Directory,
     name: String,
     final_name: String,
-    files: Vec<(String, fs::Stat)>,
+    files: Vec<(String, std::fs::Metadata)>,
     keep: bool,
 }
 
@@ -237,9 +237,11 @@ impl StagedDirectory {
             FILE | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
             Mode::from_raw_mode(0o600),
         )?);
-        self.files.push((name, fs::fstat(&file)?));
+        self.files.push((name, file.metadata()?));
         write(&mut file)?;
-        file.sync_all()
+        file.sync_all()?;
+        self.files.last_mut().unwrap().1 = file.metadata()?;
+        Ok(())
     }
 
     pub(super) fn publish(&mut self) -> io::Result<()> {
@@ -247,6 +249,24 @@ impl StagedDirectory {
             || !self.parent.child(&self.name)?.same(&self.directory)
         {
             return Err(invalid());
+        }
+        // A script can wait for owner confirmation after the files have been written.
+        let mut remaining = self.files.len();
+        if self.directory.entries(&mut remaining)?.len() != self.files.len() {
+            return Err(invalid());
+        }
+        for (name, written) in &self.files {
+            let current = regular_file(&self.directory.0, name, written.len())?.metadata()?;
+            if current.dev() != written.dev()
+                || current.ino() != written.ino()
+                || current.len() != written.len()
+                || current.mtime() != written.mtime()
+                || current.mtime_nsec() != written.mtime_nsec()
+                || current.ctime() != written.ctime()
+                || current.ctime_nsec() != written.ctime_nsec()
+            {
+                return Err(invalid());
+            }
         }
         self.directory.0.sync_all()?;
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -284,9 +304,14 @@ impl Drop for StagedDirectory {
             return;
         }
         for (file, original) in &self.files {
-            if fs::statat(&self.directory.0, file, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| stat.st_dev == original.st_dev && stat.st_ino == original.st_ino)
-            {
+            // Rollback must not require read permission or exclusive access to the inode.
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "dev_t and ino_t widths vary by platform"
+            )]
+            if fs::statat(&self.directory.0, file, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                stat.st_dev as u64 == original.dev() && stat.st_ino as u64 == original.ino()
+            }) {
                 let _ = fs::unlinkat(&self.directory.0, file, AtFlags::empty());
             }
         }
@@ -342,4 +367,25 @@ fn rollback_keeps_a_replacement_file_in_a_published_collection() {
     drop(staged);
     assert_eq!(std::fs::read(root.join("Keys/C.wav")).unwrap(), b"owner");
     assert!(!root.join("Keys/D.wav").exists());
+}
+
+#[test]
+fn rollback_removes_only_our_links_even_if_read_permissions_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let parent = Arc::new(Directory::open(&root).unwrap());
+    let mut staged = StagedDirectory::create(parent, "Keys".to_owned()).unwrap();
+    let dir = root.join(&staged.name);
+    for name in ["C.wav", "D.wav"] {
+        staged
+            .write_new(name.to_owned(), |f| f.write_all(b"original"))
+            .unwrap();
+    }
+    std::fs::set_permissions(dir.join("C.wav"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::hard_link(dir.join("D.wav"), root.join("keep.wav")).unwrap();
+    assert!(staged.publish().is_err());
+    drop(staged);
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(root.join("keep.wav")).unwrap(), b"original");
 }

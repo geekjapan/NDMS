@@ -1123,11 +1123,7 @@ impl Desktop {
             Transition::Checkout { id, destination } => {
                 let Some(bundle) = self.path() else { return };
                 match ndms_history::checkout_version(bundle, &id, &destination) {
-                    Ok(document) => {
-                        self.replace(document, ctx);
-                        self.restore_custom_approvals();
-                        self.status(format!("Opened version as {}", files::title(&destination)));
-                    }
+                    Ok(document) => self.open_checked_out_version(ctx, document),
                     Err(error) => self.error("Could not open this version", error),
                 }
             }
@@ -1463,6 +1459,23 @@ impl Desktop {
             }
         };
         self.adopt_saved_copy(ctx, document, None)
+    }
+
+    fn open_checked_out_version(&mut self, ctx: &Context, document: ProjectDocument) {
+        let title = files::title(document.root());
+        self.replace(document, ctx);
+        self.restore_custom_approvals();
+        self.status(format!("Opened version as {title}"));
+    }
+
+    fn check_version_copy(&self) -> Result<(), &'static str> {
+        if self.device_editor.has_plugin_editor() {
+            return Err("Save the plug-in settings and close its editor before copying a version.");
+        }
+        if self.parameter_recording_pending() || self.strata_busy() {
+            return Err("Finish editing before copying a version.");
+        }
+        Ok(())
     }
 
     fn adopt_saved_copy(
@@ -3229,8 +3242,17 @@ impl Desktop {
                 }
             }
             Action::Script(action) => {
+                if self.recording.capturing() {
+                    if self.script_recorder_interaction_available() {
+                        self.dispatch_active_recorder(&action, ctx);
+                    }
+                    return;
+                }
                 use ndms_scripts::ScriptSessionSelection;
                 let confirmation_allowed = self.script_confirmation_allowed();
+                if !confirmation_allowed && self.scripts.discard_busy_multisample(&action) {
+                    return;
+                }
                 let confirming_history = self.scripts.confirming_history(&action);
                 if confirming_history {
                     if !confirmation_allowed
@@ -3241,6 +3263,14 @@ impl Desktop {
                         return;
                     }
                     self.assistant.cancel_turn();
+                }
+                if self.resolve_script_version_copy(
+                    &action,
+                    ctx,
+                    confirmation_allowed,
+                    files::choose_destination,
+                ) {
+                    return;
                 }
                 if let Some(workspace) = &mut self.workspace
                     && let Some(applied) = self.scripts.resolve_annotation(
@@ -3292,6 +3322,18 @@ impl Desktop {
                     }
                     return;
                 }
+                if let Some(ndms_scripts::PlaybackAction::Recorder(request)) =
+                    self.scripts.confirming_transport(&action)
+                {
+                    let allowed = self.script_confirmation_available()
+                        && self.script_playback_allowed(matches!(
+                            request,
+                            ndms_scripts::RecorderCommand::Stop {}
+                                | ndms_scripts::RecorderCommand::StopSlot { .. }
+                        ));
+                    self.resolve_script_recorder(&action, ctx, allowed);
+                    return;
+                }
                 if let Some(request) = self.scripts.confirming_transport(&action) {
                     let allowed = confirmation_allowed
                         && self.script_playback_allowed(matches!(
@@ -3301,6 +3343,9 @@ impl Desktop {
                     self.resolve_script_transport(&action, ctx, allowed);
                     return;
                 }
+                let recorder = (self.script_confirmation_available()
+                    && self.script_playback_allowed(true))
+                .then(|| self.script_recorder_snapshot());
                 if let Some(workspace) = &mut self.workspace {
                     let selected = (self.view == View::Session)
                         .then(|| self.studio.session_selection(&workspace.session))
@@ -3328,6 +3373,8 @@ impl Desktop {
                     let track = workspace.selected_track();
                     let before = (confirming_history && self.playback.has_graph())
                         .then(|| RoutingEdit::before(&workspace.session));
+                    self.scripts.record_version_history =
+                        self.settings.current.record_version_history;
                     if self.scripts.dispatch_local(
                         action,
                         &mut workspace.session,
@@ -3384,6 +3431,7 @@ impl Desktop {
                                     server.script_live_with_controllers(session, controllers)
                                 }),
                                 controls,
+                                recorder,
                             )
                         },
                     ) {
@@ -3987,11 +4035,10 @@ impl Desktop {
         if self.pending_project_save.is_some() {
             return None;
         }
-        if !self.scripts_visible
-            || self.modal.is_some()
-            || self.exit_approved
-            || self.recording.capturing()
-        {
+        if self.recording.capturing() {
+            self.scripts
+                .suspend_for_capture(self.script_recorder_interaction_available());
+        } else if !self.scripts_visible || self.modal.is_some() || self.exit_approved {
             self.scripts.suspend_interaction();
         }
         if self.modal.is_some()
@@ -4018,14 +4065,21 @@ impl Desktop {
     }
 
     fn script_confirmation_allowed(&self) -> bool {
+        !self.recording.busy() && self.script_confirmation_available()
+    }
+
+    fn script_confirmation_available(&self) -> bool {
         self.scripts_visible
             && !self.show_welcome
             && !self.clip_maximized
-            && !self.recording.busy()
             && self.pending_project_save.is_none()
             && self.modal.is_none()
             && !self.operation_modal_active()
             && !self.exit_approved
+    }
+
+    fn script_recorder_interaction_available(&self) -> bool {
+        self.script_confirmation_available() && self.script_playback_allowed(true)
     }
 
     fn script_playback_allowed(&self, stopping: bool) -> bool {
@@ -4041,6 +4095,10 @@ impl Desktop {
         // Browser actions can withdraw a preset without changing the project stamp.
         self.sync_script_views();
         self.poll_script_voice(ctx);
+        self.poll_script_recorder(ctx);
+        if self.recording.capturing() {
+            return;
+        }
         let (Some((previous, import)), Some(workspace)) = (browser, &mut self.workspace) else {
             return;
         };

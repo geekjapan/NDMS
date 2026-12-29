@@ -45,12 +45,18 @@ pub(crate) struct ProjectView {
     pub(crate) shared_versions: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) can_annotate_versions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) can_copy_versions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) draft_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) history_actions: Option<Vec<crate::HistoryAction>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) playback_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recorder_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) recorder_only: bool,
     #[serde(default)]
     pub(crate) queued_launches: crate::playback::QueuedLaunches,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +75,8 @@ pub(crate) struct ProjectView {
     pub(crate) sample_import: Option<crate::sample_info::import::Descriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mosaic_import: Option<crate::mosaic::import::Descriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) multisample: Option<String>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,
     pub(crate) automation: crate::automation::AutomationView,

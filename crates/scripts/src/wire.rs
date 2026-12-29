@@ -112,7 +112,7 @@ impl Failure {
 pub(crate) struct Output {
     pub edits: Vec<Edit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub annotation: Option<crate::VersionAnnotation>,
+    pub version_request: Option<crate::VersionRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<crate::tool_draft::Proposal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +176,19 @@ fn default_midi_channel() -> String {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    CreateMultisample {
+        folder: String,
+        #[serde(default = "default_true")]
+        dry_run: bool,
+        instrument: Option<String>,
+        #[serde(default = "negative_one")]
+        track_id: i64,
+        #[serde(default)]
+        save_presets: bool,
+        octave: Option<String>,
+        #[serde(default = "default_edge_stretch")]
+        edge_stretch: i64,
+    },
     ImportSf2 {
         path: String,
         #[serde(default = "negative_one")]
@@ -1180,6 +1193,14 @@ fn builtin_instrument_kind<'de, D: serde::Deserializer<'de>>(
     Ok(kind)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_edge_stretch() -> i64 {
+    12
+}
+
 fn negative_one() -> i64 {
     -1
 }
@@ -1196,6 +1217,18 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("preview_file", &["path"]),
     ("stop_preview", &[]),
     ("set_loop_record_mode", &["replace"]),
+    (
+        "create_multisample",
+        &[
+            "folder",
+            "dryRun",
+            "instrument",
+            "trackId",
+            "savePresets",
+            "octave",
+            "edgeStretch",
+        ],
+    ),
     ("undo", &[]),
     ("redo", &[]),
     ("create_midi_output_role", &["name"]),
@@ -1839,7 +1872,8 @@ impl Edit {
     pub(crate) fn requires_change_tool(&self) -> bool {
         matches!(
             self,
-            Self::ImportSf2 { .. }
+            Self::CreateMultisample { .. }
+                | Self::ImportSf2 { .. }
                 | Self::ImportSfz { .. }
                 | Self::LoadMosaicPreset { .. }
                 | Self::ApplyUserPreset { .. }
@@ -2141,7 +2175,10 @@ impl Edit {
             Self::AddPluginEffect { .. }
             | Self::AddPluginInstrument { .. }
             | Self::SetTrackInstrumentPlugin { .. } => unreachable!("handled catalog plug-in edit"),
-            Self::ImportSf2 { .. } | Self::ImportSfz { .. } | Self::LoadMosaicPreset { .. } => {
+            Self::CreateMultisample { .. }
+            | Self::ImportSf2 { .. }
+            | Self::ImportSfz { .. }
+            | Self::LoadMosaicPreset { .. } => {
                 unreachable!("handled factory Mosaic preset")
             }
             Self::ApplyUserPreset { .. }

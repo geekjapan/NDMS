@@ -10,7 +10,7 @@ use ndms_mcp::{
 use ndms_session::{ProjectSession, Stamp};
 
 mod directory;
-pub(super) mod generated;
+pub(crate) mod generated;
 
 mod library;
 

@@ -6,32 +6,50 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ndms_mcp::{
-    GeneratedMultisamplePreset, HostRequestError, MosaicPresetDocument, valid_mosaic_label,
+    GeneratedMultisamplePreset, HostRequestError, MosaicPresetDocument, generated_preset_reference,
+    valid_mosaic_label,
 };
 
 use super::Reviews;
 use super::directory::{Directory, StagedDirectory, invalid};
 
 #[derive(Clone)]
-pub(in crate::mcp_host) struct Destination {
+pub(crate) struct Destination {
     samples: Arc<Directory>,
     presets: Arc<Directory>,
 }
 
 impl Destination {
-    pub(in crate::mcp_host) fn samples_path(&self) -> &Path {
+    pub(crate) fn samples_path(&self) -> &Path {
         self.samples.path()
     }
 
-    pub(in crate::mcp_host) fn presets_path(&self) -> &Path {
+    pub(crate) fn presets_path(&self) -> &Path {
         self.presets.path()
     }
 
     pub(in crate::mcp_host) fn still_approved(&self, reviews: &Reviews) -> bool {
-        reviews.save_destination().is_some_and(|current| {
-            Arc::ptr_eq(&current.samples, &self.samples)
-                && Arc::ptr_eq(&current.presets, &self.presets)
-        })
+        reviews
+            .save_destination()
+            .is_some_and(|current| self.same(&current))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.samples, &other.samples) && Arc::ptr_eq(&self.presets, &other.presets)
+    }
+}
+
+#[cfg(test)]
+impl Destination {
+    pub(crate) fn synthetic(base: &Path) -> Self {
+        let base = base.canonicalize().unwrap();
+        for name in ["samples", "presets"] {
+            std::fs::create_dir(base.join(name)).unwrap();
+        }
+        Self {
+            samples: Arc::new(Directory::open(&base.join("samples")).unwrap()),
+            presets: Arc::new(Directory::open(&base.join("presets")).unwrap()),
+        }
     }
 }
 
@@ -51,10 +69,15 @@ impl Reviews {
     }
 }
 
-pub(in crate::mcp_host) struct GeneratedWrite {
+pub(crate) struct GeneratedWrite {
     samples: StagedDirectory,
     presets: StagedDirectory,
     receipts: Vec<String>,
+}
+
+pub(crate) fn collection_name() -> String {
+    let suffix = RandomState::new().hash_one(());
+    format!("Multisample {suffix:016x}")
 }
 
 impl GeneratedWrite {
@@ -63,16 +86,10 @@ impl GeneratedWrite {
         generated: &[GeneratedMultisamplePreset],
         cancelled: impl Fn() -> bool,
     ) -> io::Result<Self> {
-        let suffix = RandomState::new().hash_one(());
-        Self::stage_named(
-            destination,
-            generated,
-            &format!("Multisample {suffix:016x}"),
-            cancelled,
-        )
+        Self::stage_named(destination, generated, &collection_name(), cancelled)
     }
 
-    fn stage_named(
+    pub(crate) fn stage_named(
         destination: Destination,
         generated: &[GeneratedMultisamplePreset],
         collection: &str,
@@ -121,13 +138,14 @@ impl GeneratedWrite {
             };
             let document = MosaicPresetDocument::from_program(&name, &preset.program, &paths, &[])
                 .map_err(|_| invalid())?;
-            let file = format!("{:02}-{name}.notapreset", index + 1);
+            let reference = generated_preset_reference(collection, index, &preset.name);
+            let (_, file) = reference.split_once('/').ok_or_else(invalid)?;
             let bytes = serde_json::to_vec_pretty(&document).map_err(|_| invalid())?;
             preset_bytes_left = preset_bytes_left
                 .checked_sub(bytes.len() as u64)
                 .ok_or_else(invalid)?;
-            receipts.push(format!("{collection}/{file}"));
-            presets.write_new(file, |out| out.write_all(&bytes))?;
+            presets.write_new(file.to_owned(), |out| out.write_all(&bytes))?;
+            receipts.push(reference);
         }
         Ok(Self {
             samples,
@@ -136,9 +154,7 @@ impl GeneratedWrite {
         })
     }
 
-    pub(in crate::mcp_host) fn publish(
-        mut self,
-    ) -> Result<(Vec<String>, impl FnOnce()), HostRequestError> {
+    pub(crate) fn publish(mut self) -> Result<(Vec<String>, impl FnOnce()), HostRequestError> {
         self.samples
             .publish()
             .map_err(|_| HostRequestError::Failed)?;
@@ -164,14 +180,7 @@ mod tests {
         Vec<GeneratedMultisamplePreset>,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let base = root.path().canonicalize().unwrap();
-        for name in ["samples", "presets"] {
-            std::fs::create_dir(base.join(name)).unwrap();
-        }
-        let destination = Destination {
-            samples: Arc::new(Directory::open(&base.join("samples")).unwrap()),
-            presets: Arc::new(Directory::open(&base.join("presets")).unwrap()),
-        };
+        let destination = Destination::synthetic(root.path());
         let audio = Arc::new(Audio {
             sample_rate: 48_000,
             frames: vec![[0.25; 2]; 32],
@@ -212,6 +221,59 @@ mod tests {
             super::super::library::prepare_audio(Some(&destination.samples), &plan, || false)
                 .unwrap();
         assert_eq!(assets[0].audio().frames, presets[0].samples[0].audio.frames);
+    }
+
+    #[test]
+    fn mosaic_generated_presets_reindex_prefixed_long_names_without_changing_the_title() {
+        for len in [117, 118, 120] {
+            let (_temp, destination, mut presets) = fixture();
+            let name = format!("{}音", "a".repeat(len - 3));
+            presets[0].name = name.clone();
+            let staged =
+                GeneratedWrite::stage_named(destination.clone(), &presets, "Shelf", || false)
+                    .unwrap();
+            let (receipts, complete) = staged.publish().unwrap();
+            complete();
+            assert_eq!(receipts, [generated_preset_reference("Shelf", 0, &name)]);
+            let entries = super::super::library::list(&destination.presets).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].row.name, name);
+            let plan = entries[0].preset.plan().unwrap();
+            let files =
+                super::super::library::prepare_audio(Some(&destination.samples), &plan, || false)
+                    .unwrap();
+            assert_eq!(files[0].audio().frames, presets[0].samples[0].audio.frames);
+        }
+    }
+
+    #[test]
+    fn mosaic_generated_presets_recheck_staged_files_before_confirming() {
+        for change in ["missing", "replaced", "shorter", "extra"] {
+            let (_temp, destination, presets) = fixture();
+            let staged =
+                GeneratedWrite::stage_named(destination.clone(), &presets, "Check", || false)
+                    .unwrap();
+            let wav = destination
+                .samples
+                .path()
+                .join(".ndms-mosaic-Check Audio/01-01.wav");
+            match change {
+                "missing" => std::fs::remove_file(&wav).unwrap(),
+                "replaced" => {
+                    let replacement = destination.samples.path().join("replacement.wav");
+                    std::fs::copy(&wav, &replacement).unwrap();
+                    std::fs::rename(replacement, &wav).unwrap();
+                }
+                "shorter" => std::fs::write(&wav, b"modified").unwrap(),
+                _ => std::fs::write(wav.with_file_name("other.wav"), b"extra").unwrap(),
+            };
+            assert!(staged.publish().is_err(), "{change}");
+            assert!(destination.presets.child("Check").is_err());
+            assert!(destination.samples.child("Check Audio").is_err());
+            if change == "replaced" {
+                assert!(wav.is_file());
+            }
+        }
     }
 
     #[test]

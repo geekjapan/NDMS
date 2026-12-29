@@ -74,9 +74,37 @@ pub enum PlaybackAction {
         sample_id: u64,
     },
     StopPreview,
+    Recorder(RecorderCommand),
     SetLoopRecordMode {
         replace: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum RecorderCommand {
+    #[serde(rename = "record_session_slot")]
+    RecordSlot {
+        #[serde(rename = "trackId")]
+        track: TrackId,
+        scene: usize,
+    },
+    #[serde(rename = "record_session_scene")]
+    RecordScene {
+        scene: usize,
+    },
+    #[serde(rename = "stop_session_record_slot")]
+    StopSlot {
+        #[serde(rename = "trackId")]
+        track: TrackId,
+    },
+    #[serde(rename = "stop_session_record")]
+    Stop {},
+    RetryTake {},
 }
 
 impl PlaybackAction {
@@ -156,6 +184,18 @@ impl PlaybackAction {
                 .filter(|sample| sample.sample_id() == sample_id)
                 .map(|_| ())
                 .ok_or("sample audition requires the approved sample"),
+            Self::Recorder(action) => {
+                use RecorderCommand::*;
+                match action {
+                    RecordSlot { track: id, scene } => {
+                        track(id)?;
+                        arrangement.validate_scene(scene)
+                    }
+                    RecordScene { scene } => arrangement.validate_scene(scene),
+                    StopSlot { track: id } => track(id),
+                    Stop {} | RetryTake {} => Ok(()),
+                }
+            }
             Self::StopPreview | Self::SetLoopRecordMode { .. } => Ok(()),
             Self::Transport(TransportCommand::Seek { beat }) if !(0.0..=1e8).contains(&beat) => {
                 Err("invalid seek position")
@@ -186,6 +226,22 @@ impl PlaybackAction {
             }
         }
     }
+}
+
+#[cfg(feature = "worker")]
+pub(crate) const RECORDER_OPERATIONS: &[(&str, &[&str])] = &[
+    ("record_session_slot", &["trackId", "scene"]),
+    ("record_session_scene", &["scene"]),
+    ("stop_session_record_slot", &["trackId"]),
+    ("stop_session_record", &[]),
+    ("retry_take", &[]),
+];
+
+#[cfg(feature = "worker")]
+pub(crate) fn is_recorder_control(name: &str) -> bool {
+    RECORDER_OPERATIONS
+        .iter()
+        .any(|(operation, _)| *operation == name)
 }
 
 #[cfg(feature = "worker")]

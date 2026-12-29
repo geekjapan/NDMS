@@ -231,7 +231,7 @@ impl Desktop {
         let HostAction::ProjectHistory(action) = request.action() else {
             return false;
         };
-        if self.parameter_recording_pending()
+        if self.check_version_copy().is_err()
             && !matches!(action, ProjectHistoryAction::Annotate { .. })
         {
             request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -368,7 +368,7 @@ impl Desktop {
             if self.pending_project_save.is_some()
                 || self.recording.busy()
                 || self.export.is_some()
-                || (self.parameter_recording_pending()
+                || (self.check_version_copy().is_err()
                     && !matches!(action, ProjectHistoryAction::Annotate { .. }))
                 || !self.mcp.host.history.share
                 || !self.mcp.host.history.allow_requests
@@ -436,6 +436,11 @@ impl Desktop {
             }
 
             let destination = destination.ok_or(HostRequestError::Denied)?;
+            let pinned = ndms_history::ReviewedHistory {
+                index: expected,
+                #[cfg(unix)]
+                identity: reviewed.identity.ok_or(HostRequestError::StaleHistory)?,
+            };
             let save = matches!(action, ProjectHistoryAction::Save { .. });
             let document = match action {
                 ProjectHistoryAction::Save { .. }
@@ -443,10 +448,11 @@ impl Desktop {
                 {
                     return Err(HostRequestError::Unavailable);
                 }
-                ProjectHistoryAction::Save { note } => ndms_history::save_version(
+                ProjectHistoryAction::Save { note } => ndms_history::save_version_pinned(
                     workspace.session.document(),
                     destination,
                     note.as_deref(),
+                    Some(pinned),
                 ),
                 ProjectHistoryAction::Switch {
                     version_id,
@@ -455,7 +461,12 @@ impl Desktop {
                     if workspace.session.is_dirty() && !discard_unsaved {
                         return Err(HostRequestError::UnsavedChanges);
                     }
-                    ndms_history::checkout_version(path, &version_id, destination)
+                    ndms_history::checkout_version_pinned(
+                        path,
+                        &version_id,
+                        destination,
+                        Some(pinned),
+                    )
                 }
                 ProjectHistoryAction::Annotate { .. } => unreachable!(),
             }
@@ -471,8 +482,7 @@ impl Desktop {
                     return Err(HostRequestError::Failed);
                 }
             } else {
-                self.replace(document, ctx);
-                self.status(format!("Opened version as {}", files::title(destination)));
+                self.open_checked_out_version(ctx, document);
             }
             Ok((
                 receipt,

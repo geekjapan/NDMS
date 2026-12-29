@@ -23,7 +23,8 @@ pub(super) fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSess
         bundle.join("project.json"),
         json!({
             "formatVersion": 38,
-            "scripting": { "items": [{ "id": id, "file": file, "kind": "script", "name": "Synthetic" }] }
+            "scripting": { "items": [{ "id": id, "file": file, "kind": "script", "name": "Synthetic",
+                "fingerprint": ndms_catalog::sha256(source) }] }
         })
         .to_string(),
     )
@@ -448,6 +449,7 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
     let cancel = Cancellation::default();
     let (sender, result) = mpsc::channel();
     panel.pending = Some(Pending {
+        recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
         purpose: Purpose::Run,
@@ -455,6 +457,7 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         controller: None,
         mosaic_label: None,
+        multisample: None,
         sample: None,
     });
 
@@ -1489,6 +1492,7 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
                     server.script_appearance_publication(),
                     server.script_live_with_controllers(session, Some(readings)),
                     None,
+                    None,
                 )
             },
         );
@@ -1670,6 +1674,7 @@ fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
     let (_sender, result) = mpsc::channel();
     let cancel = Cancellation::default();
     panel.pending = Some(Pending {
+        recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
         purpose: Purpose::Midi(midi_runs::Active {
@@ -1680,6 +1685,7 @@ fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         controller: None,
         mosaic_label: None,
+        multisample: None,
         sample: None,
     });
 
@@ -1750,6 +1756,7 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             })))
             .unwrap();
         Pending {
+            recorder: None,
             stamp,
             cancel: Cancellation::default(),
             purpose: Purpose::Run,
@@ -1757,6 +1764,7 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             controller: None,
             mosaic_label: None,
+            multisample: None,
             sample: None,
         }
     };
@@ -1884,7 +1892,7 @@ tool({can:"change", run() {
         });
         let action = ScriptAction {
             stamp: session.stamp(),
-            intent: Intent::ResolveAnnotation {
+            intent: Intent::ResolveVersion {
                 id: pending.id,
                 confirm,
             },
@@ -1904,12 +1912,12 @@ tool({can:"change", run() {
             .result,
         "hidden"
     );
-    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    run(&mut panel, &mut session, Intent::RunWithVersionReview);
     assert_eq!(ndms_history::read_history(&path).unwrap(), baseline);
     assert_eq!(confirm(&mut panel, &mut session, false, None), Some(false));
     assert_eq!(ndms_history::read_history(&path).unwrap(), baseline);
 
-    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    run(&mut panel, &mut session, Intent::RunWithVersionReview);
     let current = ndms_history::annotate_version(
         &path,
         &baseline,
@@ -1923,7 +1931,7 @@ tool({can:"change", run() {
     assert_eq!(confirm(&mut panel, &mut session, true, None), Some(false));
     assert_eq!(ndms_history::read_history(&path).unwrap(), current);
 
-    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    run(&mut panel, &mut session, Intent::RunWithVersionReview);
     let edited = session
         .apply(session.stamp(), &[Command::SetTempo { bpm: 142.0 }])
         .unwrap();
@@ -1931,7 +1939,7 @@ tool({can:"change", run() {
     assert_eq!(ndms_history::read_history(&path).unwrap(), current);
     let stamp = session.undo(edited).unwrap();
 
-    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    run(&mut panel, &mut session, Intent::RunWithVersionReview);
     use crate::{Action, Desktop, Workspace};
     let mut desktop = Desktop::empty(None, Vec::new());
     let mut workspace = Workspace::new(session.document().clone(), &ctx, false);
@@ -1956,7 +1964,7 @@ tool({can:"change", run() {
     assert!(label_visible(&mut desktop, "fixture note"));
     let action = ScriptAction {
         stamp,
-        intent: Intent::ResolveAnnotation {
+        intent: Intent::ResolveVersion {
             id: desktop.scripts.confirmation.as_ref().unwrap().id,
             confirm: true,
         },
@@ -2079,6 +2087,7 @@ fn selected_plugin_state_is_only_readable_for_one_approved_local_run() {
                 (
                     None,
                     server.script_live_with_controllers(session, Some(readings)),
+                    None,
                     None,
                 )
             },
@@ -3381,4 +3390,516 @@ fn f2315_reviewed_mosaic_import_waits_for_confirmation_and_undoes_the_entire_run
             assert_eq!(session.document().manifest(), &after);
         }
     }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn script_recorder_confirms_and_dispatches_silent_session_takes() {
+    let (root, _, session) = fixture(
+        br#"
+        tool({can:'change',params:{op:text('record_session_scene')},run({op}){
+            if (op === 'try_edit') return nota.set_tempo({bpm:199});
+            const trackId=nota.get_overview().tracks[0].id;
+            const args=op==='record_session_slot'?{trackId,scene:1}
+                :op==='record_session_scene'?{scene:0}
+                :op==='stop_session_record_slot'?{trackId}:{};
+            return nota[op](args);
+        }});
+    "#,
+    );
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"armed":true,"instrument":{"kind":0}},
+        {"type":1,"armed":true,"instrument":{"kind":0}}
+    ]);
+    manifest["sceneCount"] = json!(2);
+    manifest["session"] = json!({"launchQuant":0});
+    let document = session.document().clone().with_manifest(manifest).unwrap();
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.scripts_visible = true;
+    app.show_welcome = false;
+    app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+    app.recording.use_test_recording_input(root.path());
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut app, Intent::Review(0));
+    dispatch(&mut app, Intent::Approve);
+    wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    let request = |app: &mut crate::Desktop, op| {
+        app.scripts.review.as_mut().unwrap().arguments = json!({"op":op}).to_string();
+        dispatch(app, Intent::Run);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.scripts.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_panels(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.scripts
+            .confirmation
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "recording confirmation missing: {:?}",
+                    app.scripts.feedback.as_ref().and_then(|r| r.as_ref().err())
+                )
+            })
+            .id
+    };
+    let tick = |app: &mut crate::Desktop| {
+        let ws = app.workspace.as_mut().unwrap();
+        let end = ws.end_beat();
+        app.playback.tick(
+            &ctx,
+            &mut ws.session,
+            &ws.song.tempo,
+            end,
+            crate::playback::RecordingActivity {
+                transport: app.recording.holds_transport(),
+                strata: false,
+            },
+            |_| {},
+        );
+        app.recording_tick(&ctx);
+        app.poll_panels(&ctx);
+    };
+    let receipt = |app: &crate::Desktop| {
+        let result = app.scripts.feedback.as_ref().unwrap().as_ref().unwrap();
+        assert!(matches!(result.effect, CompletionEffect::Recorder));
+        result.outcome.result.clone()
+    };
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let obsolete = app.recording.test_pending_slot(stamp, track, 0);
+    let stale = request(&mut app, "stop_session_record_slot");
+    let pending = app.recording.test_pending_slot(stamp, track, 0);
+    dispatch(
+        &mut app,
+        Intent::ResolveEdits {
+            id: stale,
+            confirm: true,
+        },
+    );
+    assert!(
+        matches!(app.scripts.feedback.as_ref(), Some(Err(error)) if error.contains("recorder changed"))
+    );
+    assert!(app.recording.capturing());
+    assert!(obsolete.send(Ok(())).is_err());
+    let id = request(&mut app, "stop_session_record_slot");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(receipt(&app), serde_json::Value::Null);
+    assert!(pending.send(Ok(())).is_err());
+    assert!(!app.recording.capturing());
+
+    dispatch(&mut app, Intent::Inspect);
+    assert!(app.scripts.pending.is_some());
+    let pending = app.recording.test_pending_slot(stamp, track, 0);
+    app.poll_panels(&ctx);
+    assert!(app.scripts.pending.is_none());
+    let id = request(&mut app, "retry_take");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(receipt(&app), json!({"result":"none"}));
+
+    app.scripts.review.as_mut().unwrap().arguments = json!({"op":"retry_take"}).to_string();
+    dispatch(&mut app, Intent::Run);
+    assert!(app.scripts.pending.is_some());
+    app.recording_action(crate::record::RecordingAction::Stop, &ctx);
+    app.poll_panels(&ctx);
+    assert!(app.scripts.pending.is_none() && app.scripts.confirmation.is_none());
+    assert!(pending.send(Ok(())).is_err());
+
+    let id = request(&mut app, "retry_take");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(receipt(&app), json!({"result":"none"}));
+    let id = request(&mut app, "record_session_scene");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: false });
+    assert!(!app.recording.busy());
+    let id = request(&mut app, "record_session_scene");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    assert!(!app.recording.busy() && !app.playback.connecting_output());
+
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !app
+        .playback
+        .slot_start_clock(&app.workspace.as_ref().unwrap().session)
+        .is_some_and(|clock| clock.playing)
+    {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let id = request(&mut app, "record_session_scene");
+    let replace = app.recording.loop_record_replace();
+    app.recording.set_loop_record_mode(!replace).unwrap();
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    assert!(!app.recording.busy());
+
+    let id = request(&mut app, "record_session_scene");
+    assert!(!app.recording.busy());
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(receipt(&app), json!(track));
+    app.revoke_mcp_recording();
+    assert_eq!(
+        app.recording
+            .slot_indicator()
+            .map(|(track, scene, _)| (track, scene)),
+        Some((track, 0))
+    );
+
+    app.scripts.review.as_mut().unwrap().arguments = json!({"op":"retry_take"}).to_string();
+    dispatch(&mut app, Intent::Run);
+    assert!(app.scripts.pending.is_some());
+    app.scripts_visible = false;
+    app.poll_panels(&ctx);
+    assert!(app.scripts.pending.is_none() && app.scripts.confirmation.is_none());
+    app.scripts_visible = true;
+    app.poll_panels(&ctx);
+    assert!(app.scripts.confirmation.is_none());
+    assert!(app.recording.slot_indicator().is_some());
+
+    let before_edit = app.workspace.as_ref().unwrap().session.stamp();
+    app.scripts.review.as_mut().unwrap().arguments = json!({"op":"try_edit"}).to_string();
+    dispatch(&mut app, Intent::Run);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app.scripts.pending.is_some() {
+        assert!(Instant::now() < limit);
+        app.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    assert!(app.scripts.confirmation.is_none());
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before_edit);
+
+    // A different take on the same track and scene needs its own confirmation.
+    let previous = app.recording.active_take_journal().unwrap().to_owned();
+    let stale = request(&mut app, "stop_session_record_slot");
+    app.recording_action(crate::record::RecordingAction::StopSlot(track), &ctx);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app.recording.busy() {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.scripts.confirmation.is_none());
+    assert!(
+        matches!(app.scripts.feedback.as_ref(), Some(Err(error)) if error.contains("recorder changed"))
+    );
+    app.recording_action(
+        crate::record::RecordingAction::RecordSlot { track, scene: 0 },
+        &ctx,
+    );
+    let replacement = app.recording.active_take_journal().unwrap().to_owned();
+    assert_ne!(replacement, previous);
+    dispatch(
+        &mut app,
+        Intent::ResolveEdits {
+            id: stale,
+            confirm: true,
+        },
+    );
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    assert_eq!(
+        app.recording.active_take_journal(),
+        Some(replacement.as_path())
+    );
+
+    let id = request(&mut app, "retry_take");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(app.scripts.awaiting_recorder());
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app.scripts.awaiting_recorder() {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(receipt(&app), json!({"result":"session"}));
+
+    for (op, scene) in [("stop_session_record_slot", 0), ("stop_session_record", 1)] {
+        if scene == 1 {
+            let id = request(&mut app, "record_session_slot");
+            dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+            assert_eq!(receipt(&app), serde_json::Value::Null);
+        }
+        assert_eq!(
+            app.recording
+                .slot_indicator()
+                .map(|(track, scene, _)| (track, scene)),
+            Some((track, scene))
+        );
+        let joining = (scene == 1).then(|| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.recording
+                .test_pending_join(session.stamp(), session.track_id(1).unwrap(), 0)
+        });
+        let id = request(&mut app, op);
+        dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+        assert_eq!(receipt(&app), serde_json::Value::Null);
+        assert!(joining.is_none_or(|pending| pending.send(Ok(())).is_err()));
+        assert!(app.recording.slot_indicator().is_none());
+        let limit = Instant::now() + Duration::from_secs(5);
+        while app.recording.busy() {
+            assert!(Instant::now() < limit);
+            tick(&mut app);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    for op in ["stop_session_record_slot", "stop_session_record"] {
+        let id = request(&mut app, op);
+        dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+        assert_eq!(receipt(&app), serde_json::Value::Null);
+    }
+
+    let id = request(&mut app, "record_session_slot");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(receipt(&app), serde_json::Value::Null);
+    let id = request(&mut app, "retry_take");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(app.scripts.awaiting_recorder());
+    dispatch(&mut app, Intent::Cancel);
+    assert!(!app.scripts.awaiting_recorder());
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app.recording.busy() {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.recording.slot_indicator().is_none());
+
+    app.playback.stop();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app
+        .playback
+        .slot_start_clock(&app.workspace.as_ref().unwrap().session)
+        .is_none_or(|clock| clock.playing)
+    {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.recording.set_test_count_in(2);
+    let id = request(&mut app, "record_session_slot");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert_eq!(receipt(&app), serde_json::Value::Null);
+    assert!(app.playback.slot_count_pending());
+    let id = request(&mut app, "retry_take");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(app.scripts.awaiting_recorder());
+    app.playback.seek(2.0);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app.scripts.awaiting_recorder() {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(receipt(&app), json!({"result":"failed"}));
+    assert!(!app.recording.busy());
+    assert!(app.recording.slot_indicator().is_none());
+
+    app.recording.set_test_count_in(0);
+    app.recording_action(crate::record::RecordingAction::Start, &ctx);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !app.recording.can_retry_take() {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.recording.slot_indicator().is_none());
+    let id = request(&mut app, "retry_take");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(app.scripts.awaiting_recorder());
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app.scripts.awaiting_recorder() {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(receipt(&app), json!({"result":"arrangement"}));
+
+    let id = request(&mut app, "retry_take");
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(app.scripts.awaiting_recorder());
+    app.playback.seek(6.0);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while app.scripts.awaiting_recorder() {
+        assert!(Instant::now() < limit);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(receipt(&app), json!({"result":"failed"}));
+    assert!(
+        app.playback.beat >= 6.0,
+        "old take rewound the newer transport"
+    );
+
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let pending = app.recording.test_pending_slot(stamp, track, 0);
+    app.scripts.review.as_mut().unwrap().arguments =
+        json!({"op":"stop_session_record_slot"}).to_string();
+    dispatch(&mut app, Intent::Run);
+    assert!(app.scripts.pending.is_some());
+    dispatch(&mut app, Intent::Revoke);
+    app.poll_panels(&ctx);
+    assert!(app.scripts.review.as_ref().unwrap().approval.is_none());
+    assert!(app.scripts.pending.is_none() && app.scripts.confirmation.is_none());
+    assert!(app.recording.capturing());
+    app.recording_action(crate::record::RecordingAction::Stop, &ctx);
+    assert!(pending.send(Ok(())).is_err());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_reviewed_version_copies_keep_the_original_and_require_a_fresh_destination() {
+    use crate::{Desktop, Workspace};
+    let (root, _, original) = fixture(
+        br#"
+tool({name:"Versions",can:"destroy",params:{mode:{type:"text"}},run({mode}) {
+    if (mode === "save") {
+        if (!nota.list_versions().historyEnabled) throw new Error("version recording flag lost");
+        return nota.save_version({note:"Piano take"});
+    }
+    const id = nota.list_versions().versions.find(v=>!v.current).id;
+    return nota.switch_version({versionId:id,discardUnsavedChanges:true});
+}});
+"#,
+    );
+    let root = root.path().canonicalize().unwrap();
+    let saved = ndms_history::save_version(
+        original.document(),
+        &root.join("original.nota"),
+        Some("First"),
+    )
+    .unwrap();
+    let baseline = ndms_history::read_history(saved.root()).unwrap();
+    let saved_path = saved.root().to_owned();
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.workspace = Some(Workspace::new(saved, &ctx, false));
+    desktop.scripts_visible = true;
+    desktop.settings.current.record_version_history = true;
+    desktop.scripts.record_version_history = true;
+    let run = |desktop: &mut Desktop, mode: &str, confirm| {
+        let session = &mut desktop.workspace.as_mut().unwrap().session;
+        let panel = &mut desktop.scripts;
+        panel.sync_project(session);
+        if panel.review.is_none() || panel.review.as_ref().unwrap().approval.is_none() {
+            for intent in [Intent::Review(0), Intent::Approve] {
+                panel
+                    .handle(intent, session, &ctx, ScriptTransport::default())
+                    .unwrap();
+            }
+            wait_for_approval(panel, session, &ctx);
+        }
+        panel.review.as_mut().unwrap().arguments = json!({"mode":mode}).to_string();
+        panel
+            .handle(
+                Intent::RunWithVersionReview,
+                session,
+                &ctx,
+                ScriptTransport::default(),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let pending = panel.confirmation.as_ref().unwrap_or_else(|| {
+            panic!(
+                "review not shown: {:?}",
+                panel
+                    .feedback
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err())
+            )
+        });
+        ScriptAction {
+            stamp: session.stamp(),
+            intent: Intent::ResolveVersion {
+                id: pending.id,
+                confirm,
+            },
+        }
+    };
+    let edit = |desktop: &mut Desktop, bpm| {
+        let session = &mut desktop.workspace.as_mut().unwrap().session;
+        session
+            .apply(session.stamp(), &[Command::SetTempo { bpm }])
+            .unwrap();
+    };
+    edit(&mut desktop, 134.0);
+    let cancelled = run(&mut desktop, "save", false);
+    assert!(
+        desktop.resolve_script_version_copy(&cancelled, &ctx, true, |_, _, _, _| panic!(
+            "cancelled chooser"
+        ))
+    );
+    let stale = run(&mut desktop, "save", true);
+    edit(&mut desktop, 135.0);
+    assert!(
+        desktop
+            .resolve_script_version_copy(&stale, &ctx, true, |_, _, _, _| panic!("stale chooser"))
+    );
+    let save = run(&mut desktop, "save", true);
+    let new_path = root.join("second.nota");
+    assert!(
+        desktop.resolve_script_version_copy(&save, &ctx, true, |_, _, ext, parent| {
+            assert_eq!(ext, "nota");
+            assert_eq!(parent, Some(root.as_path()));
+            Some(new_path.clone())
+        })
+    );
+    assert_eq!(desktop.path(), Some(new_path.as_path()));
+    assert_eq!(ndms_history::read_history(&saved_path).unwrap(), baseline);
+    let history = ndms_history::read_history(&new_path).unwrap();
+    assert_eq!(history.versions.len(), 2);
+    assert!(
+        history
+            .versions
+            .iter()
+            .any(|v| v.note.as_deref() == Some("Piano take"))
+    );
+    assert!(!desktop.workspace.as_ref().unwrap().session.is_dirty());
+    edit(&mut desktop, 162.0);
+    let switch = run(&mut desktop, "switch", true);
+    let restored = root.join("restored.nota");
+    assert!(
+        desktop
+            .resolve_script_version_copy(&switch, &ctx, true, |_, _, _, _| Some(restored.clone()))
+    );
+    assert_eq!(
+        desktop.path(),
+        Some(restored.as_path()),
+        "version copy request: {:?}",
+        desktop
+            .scripts
+            .feedback
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+    );
+    assert_eq!(
+        ndms_history::read_history(&restored).unwrap().head,
+        baseline.head
+    );
+    assert_eq!(ndms_history::read_history(&new_path).unwrap(), history);
+    assert!(!desktop.workspace.as_ref().unwrap().session.is_dirty());
 }

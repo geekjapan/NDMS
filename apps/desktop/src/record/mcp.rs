@@ -1,19 +1,159 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::{
+    path::PathBuf,
+    sync::{Weak, mpsc},
+};
+
 use eframe::egui::Context;
 use ndms_mcp::{
     HostAction, HostOutcome, HostRequest, HostRequestError, RecorderAction, SessionRuntimeView,
     SessionSlotState, SessionSlotView,
 };
-use ndms_session::SessionTakePlan;
+use ndms_scripts::{BundleScript, ScriptHost};
+use ndms_session::{ProjectSession, SessionTakePlan, Stamp, TrackId};
 
 use super::{Intent, Phase, RecordingAction, RecordingState};
 use crate::Desktop;
 
 pub(super) struct Authorization {
-    request: HostRequest,
+    request: Request,
     outcome: HostOutcome,
     track: ndms_session::TrackId,
+}
+
+pub(super) enum Request {
+    Mcp(Box<HostRequest>),
+    Script(Box<ScriptRecorderRequest>),
+}
+
+pub(crate) struct ScriptRecorderRequest {
+    pub(crate) action: RecorderAction,
+    pub(crate) stamp: Stamp,
+    pub(crate) snapshot: ScriptRecorderSnapshot,
+    pub(crate) lease: Weak<()>,
+    pub(crate) host: ScriptHost,
+    pub(crate) bundle: BundleScript,
+    pub(crate) reply: mpsc::Sender<Result<serde_json::Value, String>>,
+}
+
+impl Request {
+    pub(super) fn expected_stamp(&self) -> Stamp {
+        match self {
+            Self::Mcp(request) => request.expected_stamp(),
+            Self::Script(request) => request.stamp,
+        }
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Mcp(request) => request.is_cancelled(),
+            Self::Script(request) => {
+                request.lease.strong_count() == 0
+                    || !request.host.is_approved(request.bundle.fingerprint())
+            }
+        }
+    }
+
+    pub(super) fn current(&self, session: &ProjectSession) -> bool {
+        !self.is_cancelled()
+            && self.expected_stamp() == session.stamp()
+            && match self {
+                Self::Mcp(_) => true,
+                Self::Script(request) => request.bundle.verify_session(session).is_ok(),
+            }
+    }
+
+    pub(super) fn inputs_current(
+        &self,
+        recording: &RecordingState,
+        preferences: &crate::settings::Preferences,
+    ) -> bool {
+        match self {
+            Self::Mcp(_) => true,
+            Self::Script(request) => {
+                request.snapshot.inputs == recording.input_settings(preferences)
+            }
+        }
+    }
+
+    pub(super) fn finish(self, result: Result<HostOutcome, HostRequestError>, stamp: Stamp) {
+        match self {
+            Self::Mcp(request) => request.finish(result, stamp),
+            Self::Script(request) => {
+                let outcome = if request.stamp != stamp {
+                    Err(HostRequestError::Disconnected.message().to_owned())
+                } else {
+                    result
+                        .map_err(|error| error.message().to_owned())
+                        .and_then(|outcome| request.action.receipt(outcome))
+                };
+                let _ = request.reply.send(outcome);
+            }
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct ScriptRecorderSnapshot {
+    pub(crate) epoch: u64,
+    inputs: super::Settings,
+    slots: Vec<(TrackId, PathBuf)>,
+    primary: Option<PathBuf>,
+    busy: bool,
+    pending: Option<(u64, TrackId, usize)>,
+    playing: bool,
+}
+
+impl Desktop {
+    pub(crate) fn script_recorder_snapshot(&self) -> ScriptRecorderSnapshot {
+        ScriptRecorderSnapshot {
+            epoch: self.playback.transport_epoch,
+            busy: self.recording.busy(),
+            pending: match &self.recording.phase {
+                Phase::Authorizing(_, _, Intent::Slot { track, scene }) => {
+                    Some((self.recording.permission_attempt, *track, *scene))
+                }
+                _ => self
+                    .recording
+                    .joining_slot
+                    .as_ref()
+                    .map(|join| (self.recording.permission_attempt, join.track, join.scene)),
+            },
+            playing: self.playback.playing,
+            inputs: self.recording.input_settings(&self.settings.current),
+            slots: self
+                .recording
+                .live_slot_takes()
+                .map(|take| (take.plan.track, take.directory().to_owned()))
+                .collect(),
+            primary: match &self.recording.phase {
+                Phase::Capturing(capture) => Some(capture.directory().to_owned()),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn apply_script_recorder(&mut self, ctx: &Context, request: ScriptRecorderRequest) {
+        let action = request.action;
+        let stamp = request.stamp;
+        let eligible = match action {
+            RecorderAction::RecordSlot { track, .. } => {
+                !self.recording.busy() || self.recording.can_join_slot(track)
+            }
+            RecorderAction::RecordScene { .. } => !self.recording.busy(),
+            RecorderAction::StopSlot { .. } | RecorderAction::Stop | RecorderAction::RetryTake => {
+                true
+            }
+            _ => false,
+        };
+        let request = Request::Script(Box::new(request));
+        if !eligible {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return;
+        }
+        self.approve_recording_request(ctx, action, request);
+    }
 }
 
 impl RecordingState {
@@ -48,15 +188,30 @@ impl Desktop {
         let Some(workspace) = &self.workspace else {
             return;
         };
+        let HostAction::Recorder(action) = *request.action() else {
+            request.finish(
+                Err(HostRequestError::Unavailable),
+                workspace.session.stamp(),
+            );
+            return;
+        };
+        self.approve_recording_request(ctx, action, Request::Mcp(Box::new(request)));
+    }
+
+    fn approve_recording_request(
+        &mut self,
+        ctx: &Context,
+        action: RecorderAction,
+        request: Request,
+    ) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
         let stamp = workspace.session.stamp();
-        if request.is_cancelled() || request.expected_stamp() != stamp {
+        if !request.current(&workspace.session) {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return;
         }
-        let HostAction::Recorder(action) = *request.action() else {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-            return;
-        };
         match action {
             RecorderAction::RetryTake => {
                 self.retry_take(Some(request));
@@ -82,6 +237,7 @@ impl Desktop {
         let stop = match action {
             RecorderAction::Stop
                 if self.recording.slot_take_in_progress()
+                    || self.recording.joining_slot.is_some()
                     || matches!(
                         self.recording.phase,
                         Phase::Authorizing(_, _, Intent::Slot { .. })
@@ -168,10 +324,17 @@ impl Desktop {
             .map(|workspace| workspace.session.stamp())
             .unwrap_or_else(|| request.expected_stamp());
         if result.is_ok() {
-            if request.is_cancelled() || request.expected_stamp() != stamp {
+            if self
+                .workspace
+                .as_ref()
+                .is_none_or(|workspace| !request.current(&workspace.session))
+            {
                 self.stop_slot_capture(Some(track));
                 self.recording.cancel_slot_materialization(track);
-            } else {
+                request.finish(Err(HostRequestError::Disconnected), stamp);
+                return;
+            }
+            if matches!(request, Request::Mcp(_)) {
                 self.recording.mcp_slots.push(track);
             }
         }
@@ -180,10 +343,20 @@ impl Desktop {
 
     pub(super) fn check_mcp_recording_authorization(&mut self) {
         if let Some(authorization) = &self.recording.mcp_authorization
-            && (authorization.request.is_cancelled()
-                || self.workspace.as_ref().is_none_or(|workspace| {
-                    workspace.session.stamp() != authorization.request.expected_stamp()
-                }))
+            && (self
+                .workspace
+                .as_ref()
+                .is_none_or(|workspace| !authorization.request.current(&workspace.session))
+                || match &authorization.request {
+                    Request::Script(script) => {
+                        let live = self.script_recorder_snapshot();
+                        live.epoch != script.snapshot.epoch
+                            || live.playing != script.snapshot.playing
+                            || live.inputs != script.snapshot.inputs
+                            || live.slots != script.snapshot.slots
+                    }
+                    Request::Mcp(_) => false,
+                })
         {
             self.finish_mcp_authorization(Err(HostRequestError::Disconnected));
             self.cancel_slot_authorization();
@@ -202,7 +375,12 @@ impl Desktop {
     }
 
     pub(crate) fn revoke_mcp_recording(&mut self) {
-        if self.recording.mcp_authorization.is_some() {
+        if self
+            .recording
+            .mcp_authorization
+            .as_ref()
+            .is_some_and(|authorization| matches!(authorization.request, Request::Mcp(_)))
+        {
             self.finish_mcp_authorization(Err(HostRequestError::Denied));
             self.cancel_slot_authorization();
         }

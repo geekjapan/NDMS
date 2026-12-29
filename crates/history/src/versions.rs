@@ -385,9 +385,55 @@ pub fn save_version(
     destination: &Path,
     note: Option<&str>,
 ) -> Result<ProjectDocument, HistoryError> {
+    save_version_pinned(document, destination, note, None)
+}
+
+/// The history and source folder the owner reviewed for a copy.
+#[derive(Clone, Copy)]
+pub struct ReviewedHistory<'a> {
+    pub index: &'a HistoryIndex,
+    #[cfg(unix)]
+    pub identity: (u64, u64),
+}
+
+impl ReviewedHistory<'_> {
+    fn verify_source(self, source: &Path) -> Result<(), HistoryError> {
+        if &read_history(source)? != self.index {
+            return Err(HistoryError::Changed(source.join(INDEX)));
+        }
+        self.verify_identity(source)
+    }
+
+    fn verify_identity(self, source: &Path) -> Result<(), HistoryError> {
+        #[cfg(not(unix))]
+        let _ = source;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::symlink_metadata(source).map_err(|err| io::io_at(source, err))?;
+            if !metadata.is_dir() || (metadata.dev(), metadata.ino()) != self.identity {
+                return Err(HistoryError::Changed(source.into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check the staged copy and the source history before publishing a new version.
+pub fn save_version_pinned(
+    document: &ProjectDocument,
+    destination: &Path,
+    note: Option<&str>,
+    reviewed: Option<ReviewedHistory<'_>>,
+) -> Result<ProjectDocument, HistoryError> {
     let (destination, stage) = io::destination_stage(destination, document.root())?;
     let prepared = stage.path().join("project.nota");
     ndms_storage::save_as(document, &prepared)?;
+    if let Some(reviewed) = reviewed
+        && &read_history(&prepared)? != reviewed.index
+    {
+        return Err(HistoryError::Changed(document.root().join(INDEX)));
+    }
     if commit_version(&prepared, note)?.is_none()
         && let Some(note) = note.map(str::trim).filter(|note| !note.is_empty())
     {
@@ -406,6 +452,9 @@ pub fn save_version(
     }
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     crate::working_copy::tests::pause("before-version", &prepared);
+    if let Some(reviewed) = reviewed {
+        reviewed.verify_source(document.root())?;
+    }
     io::publish_bundle(&prepared, &destination)?;
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     crate::working_copy::tests::pause("after-version", &destination);
@@ -425,16 +474,17 @@ pub fn checkout_version(
     checkout_version_pinned(bundle, version_id, destination, None)
 }
 
-pub(super) fn checkout_version_pinned(
+/// Like checkout_version, with an optional history snapshot approved by the caller.
+pub fn checkout_version_pinned(
     bundle: &Path,
     version_id: &str,
     destination: &Path,
-    reviewed: Option<&HistoryIndex>,
+    reviewed: Option<ReviewedHistory<'_>>,
 ) -> Result<ProjectDocument, HistoryError> {
     let root = io::real_dir(bundle)?;
     let expected = read_index_bytes(&root)?;
     let mut index = parse_index(expected.as_deref())?;
-    if reviewed.is_some_and(|reviewed| reviewed != &index) {
+    if reviewed.is_some_and(|reviewed| reviewed.index != &index) {
         return Err(HistoryError::Changed(root.join(INDEX)));
     }
     let version = index
@@ -488,13 +538,16 @@ pub(super) fn checkout_version_pinned(
         io::required_file(&prepared, Path::new(binary))?;
     }
     ProjectDocument::open(&prepared)?;
-    if read_index_bytes(&root)? != expected {
-        return Err(HistoryError::Changed(root.join(INDEX)));
-    }
     index.head = Some(version_id.to_owned());
     write_index(&prepared, &index, io::write_new)?;
     io::sync_staged_dir(&prepared.join(".history"))?;
     io::sync_dir(&prepared)?;
+    if read_index_bytes(&root)? != expected {
+        return Err(HistoryError::Changed(root.join(INDEX)));
+    }
+    if let Some(reviewed) = reviewed {
+        reviewed.verify_identity(&root)?;
+    }
     io::publish_bundle(&prepared, &destination)?;
     #[cfg(test)]
     tests::pause_checkout("after-publication", &destination);

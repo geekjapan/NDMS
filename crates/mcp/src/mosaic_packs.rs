@@ -460,7 +460,7 @@ pub fn mosaic_pack_folders(
         .iter()
         .filter_map(|instrument| {
             instrument
-                .pack_program()
+                .pack_program(sources)
                 .map(|(program, paths)| (instrument.name.as_str(), program, paths))
         })
         .collect();

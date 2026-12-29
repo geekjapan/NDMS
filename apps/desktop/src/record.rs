@@ -4,6 +4,7 @@ mod capture;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
 mod mcp;
+pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
 pub(crate) use capture::{hardware_channels, midi_source_uid};
 pub(crate) mod parameters;
@@ -54,6 +55,7 @@ pub(crate) struct RecordingState {
     active_slot: Option<slot::Active>,
     joined_slots: Vec<slot::Joined>,
     joining_slot: Option<slot::Authorization>,
+    permission_attempt: u64,
     slot_take_start: Option<Stamp>,
     previous_slot_landing: Option<Stamp>,
     slot_landings: Vec<slot::Landing>,
@@ -259,6 +261,30 @@ impl RecordingState {
             })
             .collect();
         Some((selected, channels))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_count_in(&mut self, bars: u8) {
+        self.settings.count_in_bars = bars;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_slot(
+        &mut self,
+        stamp: Stamp,
+        track: TrackId,
+        scene: usize,
+    ) -> mpsc::Sender<Result<(), ndms_io::IoError>> {
+        let (send, receive) = mpsc::channel();
+        self.permission_attempt = self.permission_attempt.wrapping_add(1);
+        self.phase = Phase::Authorizing(receive, stamp, Intent::Slot { track, scene });
+        send
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_test_recording_input(&mut self, recovery: &Path) {
+        self.recovery_root = Some(recovery.to_owned());
+        self.settings.gamepad = true;
     }
 
     #[cfg(test)]
@@ -636,7 +662,7 @@ impl Desktop {
     }
 
     fn request_recording_permission(
-        &self,
+        &mut self,
         ctx: &Context,
     ) -> Result<mpsc::Receiver<Result<(), ndms_io::IoError>>, String> {
         let id = self
@@ -646,6 +672,7 @@ impl Desktop {
             .as_deref()
             .ok_or("Select an audio input device.")?;
         ndms_io::InputDevice::select(id).map_err(|error| error.to_string())?;
+        self.recording.permission_attempt = self.recording.permission_attempt.wrapping_add(1);
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         ndms_io::InputDevice::request_permission(move |result| {
@@ -923,9 +950,20 @@ impl Desktop {
                     self.playback.finish_arrangement_rolling();
                 }
                 if let Some((frame, beat)) = capture.arrangement_bus_start() {
-                    self.playback.stop_arrangement_bus(frame, beat);
-                    if let Some(retry) = &mut self.recording.retry {
-                        retry.await_output_stop();
+                    if self
+                        .recording
+                        .retry
+                        .as_ref()
+                        .is_some_and(|retry| !retry.transport_current(&self.playback))
+                    {
+                        self.cancel_retry();
+                        self.playback.finish_arrangement_rolling();
+                    } else {
+                        self.playback.stop_arrangement_bus(frame, beat);
+                        if let Some(retry) = &mut self.recording.retry {
+                            retry.pin_transport(&self.playback);
+                            retry.await_output_stop();
+                        }
                     }
                 }
                 let receive = finalize(capture.stop_streams(), ctx);

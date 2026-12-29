@@ -119,7 +119,7 @@ pub(crate) fn probe_sandbox(executable: &Path) -> Result<(), ScriptError> {
             if output.result.is_null()
                 && output.edits.is_empty()
                 && output.granted_edits.is_empty()
-                && output.annotation.is_none()
+                && output.version_request.is_none()
                 && output.history.is_none()
                 && output.draft.is_none()
                 && output.transport_action.is_none()

@@ -32,7 +32,8 @@ pub(crate) struct Instrument<'a> {
 }
 
 struct Region<'a> {
-    source: &'a MultisampleSource,
+    source: usize,
+    name: &'a str,
     note: Option<i16>,
     method: &'static str,
     layer: String,
@@ -69,11 +70,8 @@ fn note_token(token: &str) -> Option<i16> {
     midi_note(&token.replace('s', "#")).ok().map(i16::from)
 }
 
-fn parse_name(source: &MultisampleSource) -> (String, Region<'_>) {
-    let stem = source
-        .name
-        .rsplit_once('.')
-        .map_or(source.name.as_str(), |(stem, _)| stem);
+fn parse_name(source: usize, name: &str) -> (String, Region<'_>) {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let tokens: Vec<_> = stem
         .to_lowercase()
         .split(|ch: char| ch.is_whitespace() || matches!(ch, '_' | '.' | '(' | ')' | '[' | ']'))
@@ -94,6 +92,7 @@ fn parse_name(source: &MultisampleSource) -> (String, Region<'_>) {
         .find_map(|(i, token)| note_token(token).map(|n| (i, n)));
     let mut region = Region {
         source,
+        name,
         note: pitch.map(|(_, note)| note),
         method: if pitch.is_some() { "name" } else { "" },
         layer: String::new(),
@@ -171,7 +170,63 @@ fn parse_name(source: &MultisampleSource) -> (String, Region<'_>) {
 }
 
 pub(crate) fn map(sources: &[MultisampleSource], octave: Option<i16>, edge: i16) -> Proposal<'_> {
-    let mut parsed: Vec<_> = sources.iter().map(parse_name).collect();
+    map_estimates(
+        sources.iter().map(|source| source.name.as_str()),
+        |index| detect_pitch(&sources[index].audio),
+        octave,
+        edge,
+    )
+}
+
+fn octave_probes<'a, 'b>(parsed: &'a [(String, Region<'b>)]) -> Vec<&'a Region<'b>> {
+    let mut named: Vec<_> = parsed
+        .iter()
+        .map(|(_, region)| region)
+        .filter(|region| region.method == "name" && !region.release)
+        .collect();
+    named.sort_by_key(|region| region.note);
+    let len = named.len();
+    if len > 3 {
+        vec![named[len / 6], named[len / 2], named[len * 5 / 6]]
+    } else {
+        named
+    }
+}
+
+pub(super) fn pitch_estimates(
+    sources: &[MultisampleSource],
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<Option<f64>>, &'static str> {
+    let parsed: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| parse_name(index, &source.name))
+        .collect();
+    let mut estimates = vec![None; sources.len()];
+    for region in octave_probes(&parsed).into_iter().chain(
+        parsed
+            .iter()
+            .map(|(_, region)| region)
+            .filter(|region| region.note.is_none()),
+    ) {
+        if cancelled() {
+            return Err("The sample selection is no longer active");
+        }
+        estimates[region.source] = detect_pitch(&sources[region.source].audio);
+    }
+    Ok(estimates)
+}
+
+pub(super) fn map_estimates<'a>(
+    names: impl Iterator<Item = &'a str>,
+    pitch: impl Fn(usize) -> Option<f64>,
+    octave: Option<i16>,
+    edge: i16,
+) -> Proposal<'a> {
+    let mut parsed: Vec<_> = names
+        .enumerate()
+        .map(|(index, name)| parse_name(index, name))
+        .collect();
     let (octave_shift, octave_verdict) = if let Some(shift) = octave {
         (
             shift,
@@ -183,22 +238,10 @@ pub(crate) fn map(sources: &[MultisampleSource], octave: Option<i16>, edge: i16)
             .into(),
         )
     } else {
-        let mut named: Vec<_> = parsed
-            .iter()
-            .map(|(_, region)| region)
-            .filter(|region| region.method == "name" && !region.release)
-            .collect();
-        named.sort_by_key(|region| region.note);
-        let len = named.len();
-        let probe = if len > 3 {
-            vec![named[len / 6], named[len / 2], named[len * 5 / 6]]
-        } else {
-            named
-        };
-        let offsets: Vec<_> = probe
+        let offsets: Vec<_> = octave_probes(&parsed)
             .iter()
             .filter_map(|region| {
-                let heard = detect_pitch(&region.source.audio)?;
+                let heard = pitch(region.source)?;
                 let named = f64::from(region.note?);
                 Some(((heard - named) / 12.).round_ties_even() as i16 * 12)
             })
@@ -224,7 +267,7 @@ pub(crate) fn map(sources: &[MultisampleSource], octave: Option<i16>, edge: i16)
             if region.method == "name" {
                 *note = (*note + octave_shift).clamp(0, 127);
             }
-        } else if let Some(heard) = detect_pitch(&region.source.audio) {
+        } else if let Some(heard) = pitch(region.source) {
             let note = heard.round_ties_even();
             region.note = Some((note as i16).clamp(0, 127));
             region.confidence = (70.0 - (heard - note).abs() * 50.0).clamp(40., 70.) as u8;
@@ -296,8 +339,8 @@ impl<'a> Instrument<'a> {
             .map(|region| region.layer.clone());
         files.sort_by_key(|region| {
             (
-                region.source.name.to_ascii_lowercase().contains("copy"),
-                region.source.name.as_str(),
+                region.name.to_ascii_lowercase().contains("copy"),
+                region.name,
             )
         });
         let mut seen = BTreeSet::new();
@@ -391,6 +434,10 @@ impl<'a> Instrument<'a> {
         self.files.iter().filter(|region| region.used())
     }
 
+    pub(super) fn has_samples(&self) -> bool {
+        self.used().next().is_some()
+    }
+
     pub(super) fn report(&self) -> Value {
         let count = self.used().count();
         let confidence: u16 = self.used().map(|region| u16::from(region.confidence)).sum();
@@ -403,7 +450,7 @@ impl<'a> Instrument<'a> {
             "confidence": if count == 0 { 0 } else { (f64::from(confidence) / count as f64).round_ties_even() as u8 },
             "gaps": self.gaps.iter().map(|note| note_name(*note)).collect::<Vec<_>>(),
             "rows": self.files.iter().map(|region| json!({
-                "file": region.source.name, "note": region.note.map_or("—".into(), note_name),
+                "file": region.name, "note": region.note.map_or("—".into(), note_name),
                 "from": region.method, "layer": region.layer, "rr": region.rr,
                 "release": region.release, "confidence": region.confidence, "duplicate": region.duplicate,
             })).collect::<Vec<_>>()
@@ -412,6 +459,7 @@ impl<'a> Instrument<'a> {
 
     pub(super) fn build(
         &self,
+        collection: &[MultisampleSource],
         cancelled: impl Fn() -> bool,
     ) -> Result<(String, Vec<PreparedAudio>), &'static str> {
         const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
@@ -419,7 +467,7 @@ impl<'a> Instrument<'a> {
             return Err("The selected instrument has no mapped samples");
         }
         if self.used().fold(0usize, |frames, region| {
-            frames.saturating_add(region.source.audio.frames.len())
+            frames.saturating_add(collection[region.source].audio.frames.len())
         }) > MAX_PCM_FRAMES
         {
             return Err("The selected instrument exceeds the Mosaic PCM frame limit");
@@ -428,6 +476,7 @@ impl<'a> Instrument<'a> {
         let assets = sources
             .into_iter()
             .map(|source| {
+                let source = &collection[source];
                 if cancelled() {
                     return Err("The request is no longer active");
                 }
@@ -438,7 +487,10 @@ impl<'a> Instrument<'a> {
         Ok((program, assets))
     }
 
-    pub(crate) fn pack_program(&self) -> Option<(String, Vec<String>)> {
+    pub(crate) fn pack_program(
+        &self,
+        collection: &[MultisampleSource],
+    ) -> Option<(String, Vec<String>)> {
         let mut roots = self
             .used()
             .filter(|region| !region.release)
@@ -452,12 +504,12 @@ impl<'a> Instrument<'a> {
             program,
             sources
                 .into_iter()
-                .map(|source| source.reference.clone())
+                .map(|source| collection[source].reference.clone())
                 .collect(),
         ))
     }
 
-    pub(super) fn program(&self, collection: &str) -> (String, Vec<&MultisampleSource>) {
+    pub(super) fn program(&self, collection: &str) -> (String, Vec<usize>) {
         let mut program = format!("mosaic 1\nsource folder {collection}\n");
         let mut sources = Vec::new();
         for (group, layer) in self

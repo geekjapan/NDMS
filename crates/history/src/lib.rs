@@ -12,8 +12,9 @@ pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use versions::annotate_version_pinned;
 pub use versions::{
-    HistoryIndex, Version, VersionAnnotation, VersionChanges, VersionSidecar, annotate_version,
-    checkout_version, commit_version, read_history, save_version,
+    HistoryIndex, ReviewedHistory, Version, VersionAnnotation, VersionChanges, VersionSidecar,
+    annotate_version, checkout_version, checkout_version_pinned, commit_version, read_history,
+    save_version, save_version_pinned,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use working_copy::WorkingCopy;

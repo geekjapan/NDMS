@@ -99,18 +99,24 @@ def ndms_api(root):
             "let imports = if samples_shared && state.borrow().project.sample_import.is_some()",
             "crate::sample_info::import::OPERATIONS",
             "let direct = tool_id.is_none() && state.borrow().local_run && !can_annotate;",
+            "let multisample = direct && state.borrow().project.multisample.is_some();",
+            "name != crate::mosaic::import::MULTISAMPLE_OPERATION || multisample",
             "let can_control = direct && state.borrow().project.playback_epoch.is_some();",
+            "let can_record = direct && state.borrow().project.recorder_epoch.is_some();",
+            "can_record || !crate::playback::is_recorder_control(name)",
             "let can_history = direct && state.borrow().project.history_actions.is_some();",
             'can_history || !matches!(name, "undo" | "redo")',
             '!imports.is_empty() || name != "preview_file"',
             'can_control || !(crate::playback::is_transport_control(name) || is_session_playback_operation(name))',
             "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) "
             ".chain(SESSION_OPERATIONS.iter().filter(|_| can_control)) "
+            ".chain( crate::playback::RECORDER_OPERATIONS .iter() .filter(|_| can_record), ) "
             ".chain( crate::controller::CHANGE_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
             ".chain( crate::theme::CHANGE_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .chain(local_kits) "
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(instrument) .chain(imports) "
             ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) "
-            ".chain(can_annotate.then_some(&annotation)) .chain(drafts) .collect()",
+            ".chain(can_annotate.then_some(&annotation)) .chain(can_copy.then_some(&crate::project_history::SAVE_OPERATION)) "
+            ".chain(drafts) .filter(|(name, _)| !recorder_only || crate::playback::is_recorder_control(name)) .collect()",
             "let can_draft = tool_id.is_none() && state.borrow().local_run && state.borrow().project.draft_id.is_some();",
             "let can_draft_device = can_draft && source_snapshot .as_ref() .is_some_and(|view| view.has_device_source());",
             'can_draft && (*op != "draft_custom_device" || can_draft_device)',
@@ -120,6 +126,8 @@ def ndms_api(root):
             "let annotation = crate::project_history::ANNOTATE_OPERATION;",
             "let can_annotate = tool_id.is_none() && state.borrow().project.can_annotate_versions;",
             "|| (!can_annotate && name == annotation.0)",
+            "let can_copy = can_annotate && state.borrow().project.can_copy_versions;",
+            "|| (!can_copy && crate::project_history::copy_operation(&name))",
             "let user_preset_edits = if tool_id.is_none() && state.borrow().local_run { "
             "let presets = live_snapshot .as_mut() .and_then(ndms_mcp::LiveReadSnapshot::take_user_preset_edits); "
             "let available = presets.is_some(); state.borrow_mut().user_presets = presets; available } else { false };",
@@ -142,7 +150,7 @@ def ndms_api(root):
             ".iter() .any(|(op, _)| *op == name); "
             'let indexed = matches!(name, "set_midi_mapping_range" | "remove_midi_mapping"); '
             "can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings) };",
-            "let destructive: Vec<_> = DESTROY_OPERATIONS .iter() "
+            "let destructive: Vec<_> = DESTROY_OPERATIONS .iter() .chain(can_copy.then_some(&crate::project_history::SWITCH_OPERATION)) "
             ".chain( crate::controller::DESTROY_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) "
             ".chain( crate::theme::DESTROY_OPERATIONS .iter() .filter(|(name, _)| theme_available(name)), ) .collect();",
             "serialize(&(edits, reads, destructive, user_operations))", "ctx.json_parse(operations)?",
@@ -239,13 +247,19 @@ def ndms_api(root):
     versions = (source / "project_history.rs").read_text(encoding="utf-8")
     require(" ".join(versions.split()), 'const ANNOTATE_OPERATION: (&str, &[&str]) = ( "annotate_version", '
             '&["versionId", "label", "note", "starred"], );')
+    require(" ".join(versions.split()),
+            'const SAVE_OPERATION: (&str, &[&str]) = ("save_version", &["note"]);',
+            'const SWITCH_OPERATION: (&str, &[&str]) = ("switch_version", &["versionId", "discardUnsavedChanges"]);')
+    changes = unique([*changes, "save_version"])
+    destroys = unique([*destroys, "switch_version"])
     drafts = rust_entries((source / "tool_draft.rs").read_text(encoding="utf-8"), "OPERATIONS")
     playback = (source / "playback.rs").read_text(encoding="utf-8")
     require(" ".join(playback.split()),
             'matches!( name, "play" | "stop" | "seek" | "preview_file" | "stop_preview" | "set_loop_record_mode" | "run_device_action" | "audition_rhythm_voice" )',
             '"run_device_action" => return device::parse(arguments, project),')
     session = rust_entries(playback, "SESSION_OPERATIONS")
-    edits = unique([*changes, *destroys, *kits, *imports, *instruments, *plugins, *drafts, *session, "load_mosaic_preset", "apply_user_preset",
+    record = rust_entries(playback, "RECORDER_OPERATIONS")
+    edits = unique([*changes, *destroys, *kits, *imports, *instruments, *plugins, *drafts, *session, *record, "load_mosaic_preset", "apply_user_preset",
                     "annotate_version"])
     direct = list(DIRECT.finditer(prelude))
     registrations = unique([*(match[1] for match in direct), *computed])
@@ -265,6 +279,9 @@ def ndms_api(root):
     if "list_versions" not in reads or not re.search(r"if \(historyShared\) \{\s+nota\.list_versions\s*=", prelude):
         raise ValueError("Unrecognized list_versions permission guard")
     entries["list_versions"]["requires"] = "local run with shared version history"
+    for name in record:
+        entries[name].update(source="crates/scripts/src/playback.rs",
+                             requires="a current recording snapshot and owner confirmation of one local recorder request")
     entries["get_session_selection"]["requires"] = "local run with session selection"
     for name in ("play", "stop", "seek", "preview_file", "stop_preview", "set_loop_record_mode", "audition_rhythm_voice", *session):
         entries[name]["requires"] = "direct local run with owner confirmation of one playback request"
@@ -303,6 +320,9 @@ def ndms_api(root):
     for name in shared:
         target = {"read_custom_device": "Custom audio effect", "get_plugin_state": "saved plug-in insert state"}.get(name, "script")
         entries[name]["requires"] = f"reviewed {target} shared for one local run"
+    entries["create_multisample"].update(
+        source="crates/scripts/src/mosaic/import.rs",
+        requires="direct local run with a reviewed sample collection and owner confirmation to apply")
     for name in instruments:
         entries[name].update(source="crates/scripts/src/mosaic/import.rs",
                              requires="one selected instrument, direct local run and owner confirmation")
@@ -313,6 +333,9 @@ def ndms_api(root):
                              requires="standalone local change tool with owner review before saving")
     entries["draft_custom_device"]["requires"] = (
         "standalone local change tool, shared Custom audio insert and owner review before applying")
+    for name in ["save_version", "switch_version"]:
+        entries[name].update(source="crates/scripts/src/project_history.rs",
+                             requires="explicit saved-project JavaScript run, owner confirmation and a fresh destination")
     entries["annotate_version"].update(
         source="crates/scripts/src/project_history.rs",
         requires="explicit saved-project JavaScript run and owner confirmation of one standalone history annotation",

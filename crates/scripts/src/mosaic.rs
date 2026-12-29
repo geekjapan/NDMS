@@ -204,6 +204,7 @@ pub(crate) struct Load {
     pub source: Source,
     pub track: u32,
     pub chain: Option<usize>,
+    pub zones: Option<u64>,
 }
 
 impl Load {
@@ -214,15 +215,23 @@ impl Load {
         next_track: impl FnOnce() -> Option<u32>,
         staged_programs: &mut usize,
     ) -> Result<Option<Self>, &'static str> {
-        use crate::rack::RackKind;
+        use crate::{rack::RackKind, wire::Edit};
         use ndms_session::TrackKind;
 
+        let multisample = matches!(edit, Edit::CreateMultisample { .. });
         let (track_id, chain, preset, selected) =
             if let Some((op, path, track, _)) = edit.mosaic_import() {
                 let selected = project
                     .mosaic_import
                     .take()
-                    .filter(|input| input.operation == op && path == "ndms-mosaic:selection")
+                    .filter(|input| {
+                        let expected = if multisample {
+                            "published-samples"
+                        } else {
+                            "ndms-mosaic:selection"
+                        };
+                        input.operation == op && path == expected
+                    })
                     .ok_or("expected the one selected Mosaic instrument")?;
                 (track, None, None, Some(selected))
             } else if let crate::wire::Edit::LoadMosaicPreset {
@@ -264,9 +273,13 @@ impl Load {
         } else {
             track.filter(|&id| project.native_instrument_kind(id) == Some(17))
         };
-        if track_id > 0 && existing.is_none() && matches!(edit, crate::wire::Edit::ImportSf2 { .. })
-        {
-            return Err("a positive SoundFont destination must be a native Mosaic track");
+        if track_id > 0 && existing.is_none() {
+            if multisample {
+                return Err("a positive multisample destination must be a native Mosaic track");
+            }
+            if matches!(edit, Edit::ImportSf2 { .. }) {
+                return Err("a positive SoundFont destination must be a native Mosaic track");
+            }
         }
         let program = preset.and_then(|preset| preset.program()).map(|p| p.text);
         if program.is_some() || selected.is_some() {
@@ -330,6 +343,15 @@ impl Load {
                 }
             }
         }
+        let zones = selected.as_ref().map(|input| {
+            input.report["imported"].as_u64().unwrap_or_else(|| {
+                input
+                    .program
+                    .lines()
+                    .filter(|line| line.starts_with("zone "))
+                    .count() as u64
+            })
+        });
         let source = match (preset, selected) {
             (Some(preset), None) => Source::Factory(preset),
             (None, Some(mut input)) => {
@@ -342,6 +364,7 @@ impl Load {
             source,
             track,
             chain,
+            zones,
         }))
     }
 }

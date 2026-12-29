@@ -58,6 +58,11 @@ pub enum RecorderAction {
 }
 
 impl RecorderAction {
+    /// Use the same receipt for local scripts and remote recorder requests.
+    pub fn receipt(self, outcome: HostOutcome) -> Result<Value, String> {
+        encode_outcome(&HostAction::Recorder(self), outcome)
+    }
+
     fn tool(name: &str) -> bool {
         matches!(
             name,
@@ -379,7 +384,7 @@ pub enum HostRequestError {
 }
 
 impl HostRequestError {
-    pub(crate) fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Self::Denied => "The project owner declined the request",
             Self::Disconnected => "The request is no longer active",
@@ -433,6 +438,7 @@ pub(crate) struct HostPublications {
     pub mosaic_imports: BTreeMap<crate::MosaicImportFormat, (u64, crate::MosaicImportGrant)>,
     pub factory_kit_requests: bool,
     pub sample_generation: Option<u64>,
+    pub sample_loads_revision: u64,
     pub sample_info: bool,
     pub sample_loads: std::collections::BTreeMap<String, String>,
     pub sample_receipts:

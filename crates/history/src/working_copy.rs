@@ -186,7 +186,15 @@ impl WorkingCopy {
             if metadata.permissions().readonly() {
                 return Err(io::io_at(root, Error::from(ErrorKind::PermissionDenied)));
             }
-            let restored = checkout_version_pinned(root, version_id, destination, Some(expected))?;
+            let restored = checkout_version_pinned(
+                root,
+                version_id,
+                destination,
+                Some(versions::ReviewedHistory {
+                    index: expected,
+                    identity: (metadata.dev(), metadata.ino()),
+                }),
+            )?;
             if restored.manifest()["uid"].as_str() != Some(self.uid.as_str()) {
                 return Err(HistoryError::ChangedProject(root.clone()));
             }

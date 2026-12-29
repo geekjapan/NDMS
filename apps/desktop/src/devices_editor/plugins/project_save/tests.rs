@@ -134,6 +134,20 @@ fn saved_state(path: &std::path::Path) -> Option<Vec<u8>> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn version_copy_never_discards_a_native_editor_with_uncaptured_settings() {
+    let fixture = Fixture::new();
+    assert!(!fixture.session().is_dirty());
+    assert!(
+        fixture
+            .app
+            .check_version_copy()
+            .unwrap_err()
+            .contains("plug-in settings")
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn project_save_waits_and_persists_the_open_editor_without_redundant_edits() {
     let mut fixture = Fixture::new();
     let editor = fixture.app.device_editor.plugins.editor.as_ref().unwrap();

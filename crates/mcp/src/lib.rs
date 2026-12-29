@@ -26,8 +26,9 @@ mod sample_load;
 pub use rhythm_audition::RhythmAudition;
 mod multisample;
 pub use multisample::{
-    GeneratedMultisamplePreset, MultisampleRequest, MultisampleSource, MultisampleWork,
-    PreparedMultisample,
+    GeneratedMultisamplePreset, MAX_SCRIPT_MULTISAMPLE_SOURCES, MultisampleRequest,
+    MultisampleSource, MultisampleWork, PreparedMultisample, ScriptMultisampleCatalog,
+    generated_preset_reference,
 };
 mod factory_kit;
 pub use factory_kit::{FactoryKitLoad, FactoryKitRequest, PreparedFactoryKitLoad};

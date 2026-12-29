@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ndms_media::Audio;
-use ndms_session::{EditPreview, PreparedMosaicProgram, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    EditPreview, PreparedFactoryMosaicPreset, PreparedMosaicProgram, ProjectSession, Stamp, TrackId,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{HostAction, HostRequest, HostRequestError, protocol, tools};
@@ -59,6 +62,12 @@ pub(crate) fn parse(
             "Use the published-samples collection explicitly shared by the project owner".into(),
         );
     }
+    let mut request = parse_options(args, allow_save)?;
+    request.references = approved.keys().cloned().collect();
+    Ok(request)
+}
+
+fn parse_options(args: &Value, allow_save: bool) -> Result<MultisampleRequest, String> {
     let dry_run = args["dryRun"].as_bool().unwrap_or(true);
     let save_presets = !dry_run && args["savePresets"] == true;
     if save_presets && !allow_save {
@@ -97,7 +106,7 @@ pub(crate) fn parse(
         .transpose()?;
     let edge = args["edgeStretch"].as_i64().unwrap_or(12).clamp(0, 48) as i16;
     Ok(MultisampleRequest {
-        references: approved.keys().cloned().collect(),
+        references: Vec::new(),
         dry_run,
         save_presets,
         track,
@@ -105,6 +114,228 @@ pub(crate) fn parse(
         octave,
         edge,
     })
+}
+
+impl MultisampleRequest {
+    fn instrument<'a, 'b>(
+        &self,
+        proposal: &'a mapping::Proposal<'b>,
+    ) -> Result<&'a mapping::Instrument<'b>, &'static str> {
+        if let Some(name) = &self.instrument {
+            proposal
+                .instruments
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        } else {
+            proposal.instruments.first()
+        }
+        .ok_or("The selected multisample instrument was not found")
+    }
+
+    fn presets(
+        &self,
+        proposal: &mapping::Proposal<'_>,
+        sources: &[MultisampleSource],
+    ) -> Vec<GeneratedMultisamplePreset> {
+        if !self.save_presets {
+            return Vec::new();
+        }
+        proposal
+            .instruments
+            .iter()
+            .filter_map(|instrument| {
+                let (program, samples) = instrument.program("published-samples");
+                (!samples.is_empty()).then(|| GeneratedMultisamplePreset {
+                    name: instrument.name.clone(),
+                    program,
+                    samples: samples
+                        .into_iter()
+                        .map(|index| sources[index].clone())
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl mapping::Proposal<'_> {
+    fn report(&self, track: Value) -> Value {
+        json!({
+            "octaveVerdict": self.octave_verdict,
+            "octaveShift": self.octave_shift,
+            "instruments": self.instruments.iter().map(mapping::Instrument::report).collect::<Vec<_>>(),
+            "trackId": track,
+            "presets": [],
+        })
+    }
+}
+
+pub const MAX_SCRIPT_MULTISAMPLE_SOURCES: usize = 32;
+
+/// Names and pitch estimates are sufficient to stage the same mapping in the sandbox.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptMultisampleCatalog {
+    entries: Vec<(String, Option<f64>)>,
+    preset_collection: Option<String>,
+}
+
+impl ScriptMultisampleCatalog {
+    pub fn capture(
+        sources: &[MultisampleSource],
+        preset_collection: Option<String>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, &'static str> {
+        if sources.is_empty() || sources.len() > MAX_SCRIPT_MULTISAMPLE_SOURCES {
+            return Err("Select a bounded collection of published samples");
+        }
+        if sources
+            .iter()
+            .any(|source| !valid_source_name(&source.name))
+        {
+            return Err("The reviewed sample collection has invalid names");
+        }
+        let entries = sources
+            .iter()
+            .map(|source| source.name.clone())
+            .zip(mapping::pitch_estimates(sources, cancelled)?)
+            .collect();
+        if preset_collection
+            .as_ref()
+            .is_some_and(|label| !crate::valid_mosaic_label(label))
+        {
+            return Err("Invalid multisample preset collection");
+        }
+        Ok(Self {
+            entries,
+            preset_collection,
+        })
+    }
+
+    fn options(&self, mut args: Value) -> Result<MultisampleRequest, String> {
+        if self.entries.is_empty()
+            || self.entries.len() > MAX_SCRIPT_MULTISAMPLE_SOURCES
+            || self
+                .entries
+                .iter()
+                .any(|(name, _)| !valid_source_name(name))
+            || self
+                .preset_collection
+                .as_ref()
+                .is_some_and(|label| !crate::valid_mosaic_label(label))
+        {
+            return Err("Invalid reviewed multisample catalog".into());
+        }
+        tools::catalog(&crate::Toolsets::default())
+            .find(|tool| tool.name == "create_multisample")
+            .ok_or("Unknown multisample operation")?
+            .bind(&mut args)?;
+        if args["folder"] != "published-samples" {
+            return Err("Use the published-samples collection selected for this run".into());
+        }
+        parse_options(&args, cfg!(unix) && self.preset_collection.is_some())
+    }
+
+    fn map(&self, action: &MultisampleRequest) -> mapping::Proposal<'_> {
+        mapping::map_estimates(
+            self.entries.iter().map(|(name, _)| name.as_str()),
+            |index| self.entries[index].1,
+            action.octave,
+            action.edge,
+        )
+    }
+
+    fn report(&self, action: &MultisampleRequest, proposal: &mapping::Proposal<'_>) -> Value {
+        let mut report = proposal.report(json!(-1));
+        if action.save_presets
+            && let Some(collection) = &self.preset_collection
+        {
+            report["presets"] = json!(
+                proposal
+                    .instruments
+                    .iter()
+                    .filter(|instrument| instrument.has_samples())
+                    .enumerate()
+                    .map(|(index, instrument)| generated_preset_reference(
+                        collection,
+                        index,
+                        &instrument.name
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+        report
+    }
+
+    /// Return the public mapping report and, on apply, a path-free Mosaic program.
+    pub fn project(&self, args: Value) -> Result<(Value, Option<String>), String> {
+        let action = self.options(args)?;
+        let proposal = self.map(&action);
+        let program = if action.dry_run {
+            None
+        } else {
+            let (program, samples) = action.instrument(&proposal)?.program("published-samples");
+            if samples.is_empty() {
+                return Err("The selected instrument has no mapped samples".into());
+            }
+            Some(program)
+        };
+        Ok((self.report(&action, &proposal), program))
+    }
+
+    /// Prepare the source audio in the owner for installation in one project edit batch.
+    pub fn prepare(
+        &self,
+        args: Value,
+        sources: &[MultisampleSource],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<
+        (
+            PreparedFactoryMosaicPreset,
+            Value,
+            Vec<GeneratedMultisamplePreset>,
+        ),
+        String,
+    > {
+        let action = self.options(args)?;
+        if action.dry_run
+            || !self
+                .entries
+                .iter()
+                .map(|(name, _)| name)
+                .eq(sources.iter().map(|source| &source.name))
+        {
+            return Err("The reviewed collection or apply request changed".into());
+        }
+        let proposal = self.map(&action);
+        let (program, assets) = action.instrument(&proposal)?.build(sources, cancelled)?;
+        let prepared = PreparedFactoryMosaicPreset::from_import(program, assets, Vec::new())
+            .map_err(tools::session_error)?;
+        Ok((
+            prepared,
+            self.report(&action, &proposal),
+            action.presets(&proposal, sources),
+        ))
+    }
+}
+
+/// Relative shelf reference reported by the mapper and used by its staged writer.
+pub fn generated_preset_reference(collection: &str, index: usize, name: &str) -> String {
+    let number = index + 1;
+    let stem = format!("{number:02}-{name}");
+    let stem = if crate::valid_mosaic_label(name) && crate::valid_mosaic_label(&stem) {
+        stem
+    } else {
+        format!("{number:02}-Instrument {number}")
+    };
+    format!("{collection}/{stem}.notapreset")
+}
+
+fn valid_source_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
 }
 
 impl HostRequest {
@@ -159,12 +390,9 @@ impl MultisampleWork {
                 .collect();
             if expected != given
                 || sources.len() != expected.len()
-                || sources.iter().any(|source| {
-                    source.name.len() > 255
-                        || source.name.is_empty()
-                        || source.name.contains(['/', '\\'])
-                        || source.name.chars().any(char::is_control)
-                })
+                || sources
+                    .iter()
+                    .any(|source| !valid_source_name(&source.name))
             {
                 return Err(
                     "The reviewed sample collection is incomplete or has invalid names".into(),
@@ -172,16 +400,8 @@ impl MultisampleWork {
             }
             let proposal = mapping::map(&sources, action.octave, action.edge);
             let (preview, track) = if let Some(target) = self.target {
-                let instrument = if let Some(name) = &action.instrument {
-                    proposal
-                        .instruments
-                        .iter()
-                        .find(|entry| entry.name.eq_ignore_ascii_case(name))
-                } else {
-                    proposal.instruments.first()
-                }
-                .ok_or("The selected multisample instrument was not found")?;
-                let (program, assets) = instrument.build(|| request.is_cancelled())?;
+                let instrument = action.instrument(&proposal)?;
+                let (program, assets) = instrument.build(&sources, || request.is_cancelled())?;
                 let (preview, track) = target
                     .prepare(&instrument.name, &program, assets, &[])
                     .map_err(tools::session_error)?;
@@ -189,33 +409,8 @@ impl MultisampleWork {
             } else {
                 (None, json!(-1))
             };
-            let presets = if action.save_presets {
-                proposal
-                    .instruments
-                    .iter()
-                    .filter_map(|instrument| {
-                        let (program, samples) = instrument.program("published-samples");
-                        (!samples.is_empty()).then(|| GeneratedMultisamplePreset {
-                            name: instrument.name.clone(),
-                            program,
-                            samples: samples.into_iter().cloned().collect(),
-                        })
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            Ok((
-                json!({
-                    "octaveVerdict": proposal.octave_verdict,
-                    "octaveShift": proposal.octave_shift,
-                    "instruments": proposal.instruments.iter().map(mapping::Instrument::report).collect::<Vec<_>>(),
-                    "trackId": track,
-                    "presets": [],
-                }),
-                preview,
-                presets,
-            ))
+            let presets = action.presets(&proposal, &sources);
+            Ok((proposal.report(track), preview, presets))
         })();
         match prepared {
             Ok((result, preview, presets)) => Ok(PreparedMultisample {

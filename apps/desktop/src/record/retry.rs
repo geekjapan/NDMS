@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use ndms_mcp::{HostOutcome, HostRequest, HostRequestError, TakeRetryResult};
+use ndms_mcp::{HostOutcome, HostRequestError, TakeRetryResult};
 use ndms_session::{SessionTakePlan, Stamp, TrackId};
 
 use super::{Finished, Phase, RECORDING_STOP_GRACE, RecordingState, Review, slot::OpenSlotCapture};
@@ -20,8 +20,9 @@ enum Destination {
 pub(super) struct Retry {
     target: Destination,
     stamp: Stamp,
-    request: Option<HostRequest>,
+    request: Option<super::mcp::Request>,
     cancelled: bool,
+    expected_transport: Option<(u64, bool)>,
     output_stop_deadline: Option<Instant>,
 }
 
@@ -31,7 +32,22 @@ impl Retry {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancelled || self.request.as_ref().is_some_and(HostRequest::is_cancelled)
+        self.cancelled
+            || self
+                .request
+                .as_ref()
+                .is_some_and(super::mcp::Request::is_cancelled)
+    }
+
+    pub(super) fn pin_transport(&mut self, playback: &crate::playback::Playback) {
+        if matches!(self.request, Some(super::mcp::Request::Script(_))) {
+            self.expected_transport = Some((playback.transport_command_epoch, playback.playing));
+        }
+    }
+
+    pub(super) fn transport_current(&self, playback: &crate::playback::Playback) -> bool {
+        self.expected_transport
+            .is_none_or(|expected| expected == (playback.transport_command_epoch, playback.playing))
     }
 
     pub(super) fn await_output_stop(&mut self) {
@@ -138,7 +154,7 @@ impl RecordingState {
 }
 
 impl Desktop {
-    pub(super) fn retry_take(&mut self, request: Option<HostRequest>) {
+    pub(super) fn retry_take(&mut self, request: Option<super::mcp::Request>) {
         let Phase::Capturing(capture) = &self.recording.phase else {
             if let Some(request) = request {
                 let result = if self.recording.retry.is_some() {
@@ -208,6 +224,7 @@ impl Desktop {
             stamp: workspace.session.stamp(),
             request,
             cancelled: false,
+            expected_transport: None,
             output_stop_deadline: None,
         });
         let Phase::Capturing(capture) = &mut self.recording.phase else {
@@ -219,6 +236,9 @@ impl Desktop {
         capture.poll_arrangement_count_in(&mut self.playback);
         capture.cancel_arrangement_count_in(&mut self.playback);
         capture.request_stop();
+        if let Some(retry) = &mut self.recording.retry {
+            retry.pin_transport(&self.playback);
+        }
         self.recording.message = Some("Restarting take…".into());
     }
 
@@ -243,8 +263,17 @@ impl Desktop {
             .workspace
             .as_ref()
             .map(|workspace| workspace.session.stamp());
-        let outcome = if retry.cancelled() {
+        let outcome = if retry.cancelled()
+            || retry.request.as_ref().is_some_and(|request| {
+                !request.inputs_current(&self.recording, &self.settings.current)
+                    || self
+                        .workspace
+                        .as_ref()
+                        .is_none_or(|workspace| !request.current(&workspace.session))
+            }) {
             Err("The restart was canceled.".into())
+        } else if !retry.transport_current(&self.playback) {
+            Err("Playback changed before the take could restart.".into())
         } else if stamp != Some(retry.stamp) {
             Err("The recording's project changed before the restart.".into())
         } else {
@@ -331,8 +360,17 @@ impl Desktop {
             .as_ref()
             .map(|workspace| workspace.session.stamp());
         let previous_issue = previous_issue(&finished);
-        let outcome = if retry.cancelled() {
+        let outcome = if retry.cancelled()
+            || retry.request.as_ref().is_some_and(|request| {
+                !request.inputs_current(&self.recording, &self.settings.current)
+                    || self
+                        .workspace
+                        .as_ref()
+                        .is_none_or(|workspace| !request.current(&workspace.session))
+            }) {
             Err("The restart was canceled.".into())
+        } else if !retry.transport_current(&self.playback) {
+            Err("Playback changed before the take could restart.".into())
         } else if stamp != Some(retry.stamp) || finished.origin.stamp != retry.stamp {
             Err("The recording's project changed before the restart.".into())
         } else {
@@ -548,6 +586,7 @@ mod tests {
             stamp,
             request: None,
             cancelled: false,
+            expected_transport: None,
             output_stop_deadline: None,
         };
 
@@ -638,6 +677,7 @@ mod tests {
             stamp,
             request: None,
             cancelled: false,
+            expected_transport: None,
             output_stop_deadline: None,
         };
         app.finish_retry_with(retry, finished, &journal, |app, seen, target| {

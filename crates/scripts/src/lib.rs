@@ -33,7 +33,7 @@ mod process;
 pub use process::windows::serve_windows_worker;
 mod project_history;
 mod tool_draft;
-pub use project_history::{HistoryAction, VersionAnnotation};
+pub use project_history::{HistoryAction, VersionAnnotation, VersionRequest};
 pub use tool_draft::{DraftContent, EditorDraft, ToolDraft};
 mod project_view;
 mod rack;
@@ -66,7 +66,7 @@ mod track_instrument;
 mod track_order;
 mod twin;
 mod wire;
-pub use playback::{PlaybackAction, ProcessorCommand};
+pub use playback::{PlaybackAction, ProcessorCommand, RecorderCommand};
 #[cfg(feature = "worker")]
 pub mod worker;
 #[cfg(feature = "worker")]
@@ -323,7 +323,7 @@ impl ScriptHost {
         if !output.result.is_null()
             || !output.edits.is_empty()
             || !output.granted_edits.is_empty()
-            || output.annotation.is_some()
+            || output.version_request.is_some()
             || output.draft.is_some()
             || !output.log.is_empty()
             || output.declaration.is_some()
@@ -863,6 +863,7 @@ impl ScriptHost {
         Ok(ScriptRun {
             sample_import: None,
             mosaic_import: None,
+            multisample: None,
             tool_grants: ToolGrants::default(),
             command_source: matches!(mode, RunMode::Run).then(|| session.command_snapshot()),
             request: Request {
@@ -889,9 +890,12 @@ impl ScriptHost {
                     sample_infos,
                     shared_versions: None,
                     can_annotate_versions: false,
+                    can_copy_versions: false,
                     draft_id: None,
                     history_actions: None,
                     playback_epoch: None,
+                    recorder_epoch: None,
+                    recorder_only: false,
                     queued_launches: Default::default(),
                     midi_controller: None,
                     theme_actions: None,
@@ -901,6 +905,7 @@ impl ScriptHost {
                     shared_sources: None,
                     sample_import: None,
                     mosaic_import: None,
+                    multisample: None,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
                     instrument_copy_bytes: 0,
@@ -944,7 +949,13 @@ impl ScriptHost {
         mut run: ScriptRun,
         cancel: &Cancellation,
     ) -> Result<StagedRun, ScriptError> {
+        let multisample = run.multisample.take();
+        let (multisample_access, capture_multisample) = match multisample {
+            Some(grant) => (Some(grant.access), Some(grant.capture)),
+            None => (None, None),
+        };
         let check = || {
+            mosaic::import::check_multisample(multisample_access.as_ref())?;
             if cancel.is_cancelled() {
                 return Err(ScriptError::Cancelled);
             }
@@ -989,6 +1000,13 @@ impl ScriptHost {
             .map(|grant| grant.prepare(&mut run.request.project, || check().is_err()))
             .transpose()?;
         check()?;
+        let mut prepare_multisample = if let Some(capture) = capture_multisample {
+            let (snapshot, prepare) = capture(&|| check().is_err())?;
+            run.request.project.multisample = Some(snapshot);
+            Some(prepare)
+        } else {
+            None
+        };
         let sample = if let Some(grant) = run.sample_import.take() {
             let snapshot = run
                 .command_source
@@ -1032,7 +1050,7 @@ impl ScriptHost {
                 )
                 || (output.history.is_some() && output.transport_action.is_some())
                 || !output.edits.is_empty()
-                || output.annotation.is_some()
+                || output.version_request.is_some()
                 || output.draft.is_some()
                 || !output.granted_edits.is_empty())
         {
@@ -1047,7 +1065,7 @@ impl ScriptHost {
                 || output.history.is_some()
                 || output.transport_action.is_some()
                 || output.midi_controller.is_some()
-                || output.annotation.is_some()
+                || output.version_request.is_some()
                 || output.draft.is_some()
                 || !output.edits.is_empty()
                 || !output.granted_edits.is_empty()
@@ -1079,7 +1097,7 @@ impl ScriptHost {
                 || run.request.project.can_annotate_versions
                 || output.history.is_some()
                 || output.transport_action.is_some()
-                || output.annotation.is_some()
+                || output.version_request.is_some()
                 || output.draft.is_some()
                 || !output.edits.is_empty()
                 || !output.granted_edits.is_empty()
@@ -1135,9 +1153,13 @@ impl ScriptHost {
             Some(PlaybackRequest {
                 queue_revision: project.queued_launches.revision,
                 command,
-                epoch: project
-                    .playback_epoch
-                    .ok_or(ScriptError::Input("playback was not enabled for this run"))?,
+                epoch: match command {
+                    PlaybackAction::Recorder(_) => project.recorder_epoch,
+                    _ => project.playback_epoch,
+                }
+                .ok_or(ScriptError::Input(
+                    "this live control was not enabled for this run",
+                ))?,
                 playing: project.transport.playing,
                 beat: project.transport.position_beats,
                 loop_record_replace: project.transport.loop_record_replace,
@@ -1153,7 +1175,7 @@ impl ScriptHost {
                     Some(ToolAccess::Change | ToolAccess::Destroy)
                 )
                 || !output.edits.is_empty()
-                || output.annotation.is_some()
+                || output.version_request.is_some()
                 || !output.granted_edits.is_empty()
             {
                 return Err(ScriptError::Input(
@@ -1166,7 +1188,7 @@ impl ScriptHost {
         } else {
             None
         };
-        if let Some(annotation) = &output.annotation {
+        if let Some(annotation) = &output.version_request {
             let snapshot = run
                 .request
                 .project
@@ -1182,7 +1204,14 @@ impl ScriptHost {
                         )
                 })
                 .ok_or(ScriptError::Input("invalid staged version annotation"))?;
-            annotation.project(&mut serde_json::from_str(snapshot)?)?;
+            annotation.project(
+                &mut serde_json::from_str(snapshot)?,
+                run.request.project.can_copy_versions,
+                output
+                    .declaration
+                    .as_ref()
+                    .is_some_and(|tool| tool.can == ToolAccess::Destroy),
+            )?;
         }
         let mut arrangement = run.request.arrangement;
         let mut project = run.request.project;
@@ -1193,6 +1222,7 @@ impl ScriptHost {
         let mut staged_mosaic_programs = 0;
         let mut loaded_mosaic_preset = false;
         let mut mosaic_destination = None;
+        let mut multisample_presets = None;
         let mut sample_frames = 0;
         for mut edit in output.edits {
             if matches!(edit, wire::Edit::RebindMidiOutputRole { preview: true, .. }) {
@@ -1256,6 +1286,21 @@ impl ScriptHost {
                         "factory Mosaic presets require a local tool run",
                     ));
                 }
+                let mapped = if let Some(args) = edit.multisample_args() {
+                    let prepare = prepare_multisample.take().ok_or(ScriptError::Input(
+                        "only one multisample apply is permitted per reviewed run",
+                    ))?;
+                    let (preset, report, publish) = prepare(args, &|| check().is_err())?;
+                    multisample_presets = publish;
+                    project.mosaic_import = Some(mosaic::import::Descriptor::from_preset(
+                        mosaic::import::MULTISAMPLE_OPERATION,
+                        &preset,
+                        report,
+                    )?);
+                    Some(preset)
+                } else {
+                    None
+                };
                 let mut reservation = None;
                 let load = mosaic::Load::stage(
                     &mut project,
@@ -1287,6 +1332,10 @@ impl ScriptHost {
                         ndms_session::PreparedFactoryMosaicPreset::prepare(factory, || {
                             check().is_err()
                         })?
+                    }
+                    mosaic::Source::Selected(_) if mapped.is_some() => {
+                        mosaic_destination = load.zones.map(|zones| (track, zones));
+                        mapped.expect("prepared multisample")
                     }
                     mosaic::Source::Selected(report) => {
                         let (preset, approved) = instrument
@@ -1745,6 +1794,8 @@ impl ScriptHost {
         Ok(StagedRun {
             prepared,
             mosaic_destination,
+            multisample_access,
+            multisample_presets,
             destructive_operations,
             commands,
             stamp: run.stamp,
@@ -1761,7 +1812,7 @@ impl ScriptHost {
             mode: run.request.mode,
             cancel: cancel.clone(),
             declaration: output.declaration,
-            annotation: output.annotation,
+            version_request: output.version_request,
             history,
             playback,
             midi_controller,
@@ -1887,15 +1938,15 @@ impl ScriptHost {
         self.commit_tool(session, staged, cancel, None, CommitKind::History)
     }
 
-    /// Apply a standalone version annotation after the owner confirms the staged request.
-    pub fn commit_version_annotation(
+    /// Apply the one confirmed history request. Only the owner knows the destination.
+    pub fn commit_version_request(
         &self,
         session: &mut ProjectSession,
         staged: StagedRun,
         cancel: &Cancellation,
-        write: &mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>,
+        write: &mut VersionOwner<'_>,
     ) -> Result<RunResult, ScriptError> {
-        self.commit_tool(session, staged, cancel, None, CommitKind::Annotate(write))
+        self.commit_tool(session, staged, cancel, None, CommitKind::Version(write))
     }
 
     /// Apply a validated, non-destructive controller run in its current movement's undo step.
@@ -1924,7 +1975,7 @@ impl ScriptHost {
         transport: Option<ScriptTransport>,
         kind: CommitKind<'_>,
     ) -> Result<RunResult, ScriptError> {
-        if staged.annotation.is_some() != matches!(kind, CommitKind::Annotate(_)) {
+        if staged.version_request.is_some() != matches!(kind, CommitKind::Version(_)) {
             return Err(ScriptError::Input(
                 "confirm this run's version annotation first",
             ));
@@ -2051,6 +2102,7 @@ impl ScriptHost {
         live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        mosaic::import::check_multisample(staged.multisample_access.as_ref())?;
         if let CommitKind::Theme(apply) = kind {
             let (action, lease) = staged.theme_action.take().expect("confirmed theme request");
             if staged.stamp != session.stamp() || lease.strong_count() == 0 {
@@ -2102,20 +2154,36 @@ impl ScriptHost {
             };
             return Ok(staged.into_result(stamp));
         }
-        if let CommitKind::Annotate(write) = kind {
+        if let CommitKind::Version(write) = kind {
             project_history::check(staged.version_publication.as_deref())?;
             if staged.stamp != session.stamp() {
                 return Err(ScriptError::Input(
                     "project changed before version annotation",
                 ));
             }
-            write(staged.annotation.as_ref().expect("confirmed annotation"))?;
+            write(
+                session,
+                staged
+                    .version_request
+                    .as_ref()
+                    .expect("confirmed version request"),
+            )?;
             return Ok(staged.into_result(session.stamp()));
         }
         let tempo = staged
             .commands
             .iter()
             .any(|op| matches!(op, Command::SetTempo { .. }));
+        let keep_presets = if let Some(publish) = staged.multisample_presets.take() {
+            if staged.stamp != session.stamp() {
+                return Err(ScriptError::Input(
+                    "project changed before saving the multisample presets",
+                ));
+            }
+            Some(publish()?)
+        } else {
+            None
+        };
         let stamp = if let CommitKind::Controller(previous) = kind {
             session.commit_controller_preview(preview, previous, tempo)?
         } else if tempo {
@@ -2123,6 +2191,9 @@ impl ScriptHost {
         } else {
             session.commit_preview(preview)?
         };
+        if let Some(keep) = keep_presets {
+            keep();
+        }
         Ok(staged.into_result(stamp))
     }
 
@@ -2136,6 +2207,7 @@ impl ScriptHost {
             return Err(ScriptError::Cancelled);
         }
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        mosaic::import::check_multisample(staged.multisample_access.as_ref())?;
         staged.tool_grants.check()?;
         check_approval(
             &self.approvals.lock().unwrap(),
@@ -2154,6 +2226,8 @@ type MidiControllerOwner<'a> =
 type ThemeActionOwner<'a> =
     dyn FnMut(&ProjectSession, &str, &Value) -> Result<Value, ScriptError> + 'a;
 
+type VersionOwner<'a> = dyn FnMut(&ProjectSession, &VersionRequest) -> Result<(), ScriptError> + 'a;
+
 enum CommitKind<'a> {
     Regular,
     Confirmed,
@@ -2161,7 +2235,7 @@ enum CommitKind<'a> {
     Transport(u64, &'a mut TransportOwner<'a>),
     MidiController(&'a mut MidiControllerOwner<'a>),
     Theme(&'a mut ThemeActionOwner<'a>),
-    Annotate(&'a mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>),
+    Version(&'a mut VersionOwner<'a>),
     Controller(Option<Stamp>),
 }
 
@@ -2212,9 +2286,15 @@ fn validate_edit_access(
         let requires_change = edit.requires_change_tool();
         let grant = provenance.next_if(|grant| grant.index == index);
         if edit.mosaic_import().is_some() {
+            let selected = if matches!(edit, wire::Edit::CreateMultisample { dry_run: false, .. }) {
+                request.project.multisample.is_some()
+            } else {
+                !matches!(edit, wire::Edit::CreateMultisample { .. })
+                    && request.project.mosaic_import.is_some()
+            };
             // The one-shot owner selection also permits direct scripts without a tool declaration.
             if !matches!(request.mode, RunMode::Run)
-                || request.project.mosaic_import.is_none()
+                || !selected
                 || !granted_change
                 || grant.is_some()
             {
@@ -2305,6 +2385,7 @@ pub struct ScriptRun {
     command_source: Option<CommandSnapshot>,
     sample_import: Option<sample_info::import::Grant>,
     mosaic_import: Option<mosaic::import::Grant>,
+    multisample: Option<mosaic::import::MultisampleGrant>,
     request: Request,
     stamp: Stamp,
     fingerprint: Fingerprint,
@@ -2370,6 +2451,35 @@ impl ScriptRun {
         }
         self.request.project.playback_epoch = Some(epoch);
         Ok(self)
+    }
+
+    /// Offer standalone recorder requests to the local owner for confirmation.
+    pub fn with_recorder_controls(
+        mut self,
+        session: &ProjectSession,
+        epoch: u64,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != session.stamp()
+            || !matches!(self.request.mode, RunMode::Run)
+            || self.request.project.can_annotate_versions
+        {
+            return Err(ScriptError::Input(
+                "recorder controls require a current local run",
+            ));
+        }
+        self.request.project.recorder_epoch = Some(epoch);
+        Ok(self)
+    }
+
+    /// Restrict a local run during capture to the recorder and read-only operations.
+    pub fn with_active_recorder_controls(
+        self,
+        session: &ProjectSession,
+        epoch: u64,
+    ) -> Result<Self, ScriptError> {
+        let mut run = self.with_recorder_controls(session, epoch)?;
+        run.request.project.recorder_only = true;
+        Ok(run)
     }
 
     /// Capture pending launches from one callback. Direct slots also count towards their row.
@@ -2451,6 +2561,8 @@ pub struct StagedRun {
     prepared: Option<EditPreview>,
     destructive_operations: Vec<&'static str>,
     mosaic_destination: Option<(TrackId, u64)>,
+    multisample_access: Option<mosaic::import::MultisampleAccess>,
+    multisample_presets: Option<mosaic::import::PublishMultisamplePresets>,
     commands: Vec<Command>,
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
@@ -2462,7 +2574,7 @@ pub struct StagedRun {
     mode: RunMode,
     cancel: Cancellation,
     declaration: Option<ToolDeclaration>,
-    annotation: Option<VersionAnnotation>,
+    version_request: Option<VersionRequest>,
     history: Option<(HistoryAction, bool)>,
     playback: Option<PlaybackRequest>,
     midi_controller: Option<(MidiControllerAction, Weak<()>)>,
@@ -2514,13 +2626,21 @@ impl StagedRun {
         self.history
     }
 
-    pub fn version_annotation(&self) -> Option<&VersionAnnotation> {
-        self.annotation.as_ref()
+    pub fn version_request(&self) -> Option<&VersionRequest> {
+        self.version_request.as_ref()
     }
 
     /// Owner-side destination and number of imported zones, before subsequent edits.
     pub fn mosaic_destination(&self) -> Option<(TrackId, u64)> {
         self.mosaic_destination
+    }
+
+    pub fn uses_multisample_collection(&self) -> bool {
+        self.multisample_access.is_some()
+    }
+
+    pub fn saves_multisample_presets(&self) -> bool {
+        self.multisample_presets.is_some()
     }
 
     pub fn destructive_operations(&self) -> &[&'static str] {

@@ -77,7 +77,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
             |session| {
                 let views = grants.script_snapshot(monitor, session, || json!(null));
                 let live = server.borrow().script_live_with_controllers(session, views);
-                (None, live, grants.controller_run(monitor, session))
+                (None, live, grants.controller_run(monitor, session), None)
             },
         );
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::{ApprovedSample, ApprovedSampleCatalog, LocalCatalogs, SampleKind, Timbre};
 
 /// A handle to one live library publication. It cannot publish or resolve sample files.
+#[derive(Clone)]
 pub struct SamplePublication {
     owner: Weak<Mutex<LocalCatalogs>>,
     catalog: Weak<ApprovedSampleCatalog>,
@@ -24,6 +25,24 @@ impl SamplePublication {
 
     pub fn is_current(&self) -> bool {
         self.catalog().is_some()
+    }
+
+    /// Return the exact collection approved for sample-loading requests in this project.
+    pub fn multisample_references(&self, stamp: ndms_session::Stamp) -> Option<(u64, Vec<String>)> {
+        let owner = self.owner.upgrade()?;
+        let state = owner.lock().expect("MCP catalog lock");
+        let current = state.samples.as_ref()?;
+        let host = &state.host;
+        if !std::ptr::eq(self.catalog.as_ptr(), Arc::as_ptr(current))
+            || host.sample_generation != Some(stamp.generation)
+            || host.sample_loads.is_empty()
+        {
+            return None;
+        }
+        Some((
+            host.sample_loads_revision,
+            host.sample_loads.keys().cloned().collect(),
+        ))
     }
 
     pub fn catalog(&self) -> Option<Arc<ApprovedSampleCatalog>> {

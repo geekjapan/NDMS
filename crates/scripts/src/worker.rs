@@ -101,6 +101,15 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
             && (!matches!(request.mode, RunMode::Run) || request.project.can_annotate_versions))
         || (request.project.mosaic_import.is_some()
             && (!matches!(request.mode, RunMode::Run) || request.project.can_annotate_versions))
+        || request
+            .project
+            .multisample
+            .as_ref()
+            .is_some_and(|snapshot| {
+                !matches!(request.mode, RunMode::Run)
+                    || request.project.can_annotate_versions
+                    || snapshot.len() > crate::mosaic::MAX_SNAPSHOT_BYTES
+            })
         || (request.project.sample_import.is_some()
             && (!matches!(request.mode, RunMode::Run) || request.project.shared_samples.is_none()))
         || request.project.tracks.len() > MAX_TRACKS
@@ -177,7 +186,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     }
     if (state.history.is_some() || state.transport_action.is_some())
         && (!state.edits.is_empty()
-            || state.annotation.is_some()
+            || state.version_request.is_some()
             || state.draft.is_some()
             || state.user_tools.invoked())
     {
@@ -187,7 +196,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         && (!state.edits.is_empty()
             || state.history.is_some()
             || state.transport_action.is_some()
-            || state.annotation.is_some()
+            || state.version_request.is_some()
             || state.draft.is_some()
             || state.user_tools.invoked())
     {
@@ -198,7 +207,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
             || state.history.is_some()
             || state.transport_action.is_some()
             || state.midi_controller.is_some()
-            || state.annotation.is_some()
+            || state.version_request.is_some()
             || state.draft.is_some()
             || state.user_tools.invoked()
             || !state.listeners.is_empty()
@@ -206,11 +215,11 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     {
         return Err("a theme request must be the only action in a run".into());
     }
-    if state.draft.is_some() && (!state.edits.is_empty() || state.annotation.is_some()) {
+    if state.draft.is_some() && (!state.edits.is_empty() || state.version_request.is_some()) {
         return Err("a draft must be the only edit in a run".into());
     }
     if state.project.can_annotate_versions && !state.edits.is_empty() {
-        return Err("version annotation must be the only edit in a run".into());
+        return Err("a version request must be the only edit in a run".into());
     }
     let result = result?;
     let result = if state.theme_action.is_some() {
@@ -220,7 +229,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     };
     Ok(Output {
         edits: std::mem::take(&mut state.edits),
-        annotation: state.annotation.take(),
+        version_request: state.version_request.take(),
         draft: state.draft.take(),
         history: state.history.take(),
         transport_action: state.transport_action.take(),
@@ -273,7 +282,7 @@ impl ExecutionBudget {
 #[derive(Default)]
 struct Staging {
     edits: Vec<Edit>,
-    annotation: Option<crate::VersionAnnotation>,
+    version_request: Option<crate::VersionRequest>,
     history: Option<crate::HistoryAction>,
     transport_action: Option<PlaybackAction>,
     midi_controller: Option<crate::MidiControllerAction>,
@@ -402,6 +411,32 @@ fn stage_edit<'js>(
     {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
     }
+    if let Edit::SetDeviceParams { device, raw } = &mut edit {
+        let result = state
+            .project
+            .stage_device_parameters(*device, &values, raw)
+            .map_err(|reason| {
+                state.rejected = Some("invalid built-in device parameter edit");
+                Exception::throw_type(&ctx, &reason)
+            })?;
+        state
+            .project
+            .sidechains
+            .device_parameters(*device, raw)
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.edits.push(edit);
+        return ctx.json_parse(serialize(&result)?);
+    }
+    stage_other_edit(ctx, state, edit)
+}
+
+// Keep the larger import and arrangement frame off the bounded device reply path.
+#[inline(never)]
+fn stage_other_edit<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    edit: Edit,
+) -> rquickjs::Result<Value<'js>> {
     if matches!(
         edit,
         Edit::ApplyUserPreset { .. }
@@ -626,22 +661,6 @@ fn stage_edit<'js>(
         state.edits.push(edit);
         return true.into_js(&ctx);
     }
-    if let Edit::SetDeviceParams { device, raw } = &mut edit {
-        let result = state
-            .project
-            .stage_device_parameters(*device, &values, raw)
-            .map_err(|reason| {
-                state.rejected = Some("invalid built-in device parameter edit");
-                Exception::throw_type(&ctx, &reason)
-            })?;
-        state
-            .project
-            .sidechains
-            .device_parameters(*device, raw)
-            .map_err(|reason| state.reject(&ctx, reason))?;
-        state.edits.push(edit);
-        return ctx.json_parse(serialize(&result)?);
-    }
     match stage_project_edit(state, edit).map_err(|reason| state.reject(&ctx, reason))? {
         Some(value) => ctx.json_parse(serialize(&value)?),
         None => Ok(Value::new_undefined(ctx)),
@@ -661,6 +680,41 @@ fn stage_mosaic_load<'js>(
     };
     if !state.local_run || !allowed {
         return Err(state.reject(&ctx, "Mosaic loads require local change permission"));
+    }
+    if let Some(args) = edit.multisample_args() {
+        let catalog = state
+            .project
+            .multisample
+            .as_deref()
+            .and_then(|snapshot| {
+                serde_json::from_str::<ndms_mcp::ScriptMultisampleCatalog>(snapshot).ok()
+            })
+            .ok_or_else(|| {
+                state.reject(&ctx, "select a published sample collection for this run")
+            })?;
+        let (report, program) = catalog.project(args).map_err(|reason| {
+            state.rejected = Some("invalid multisample request");
+            Exception::throw_type(&ctx, &reason)
+        })?;
+        let Some(program) = program else {
+            return ctx.json_parse(serialize(&report)?);
+        };
+        if state
+            .edits
+            .iter()
+            .any(|edit| matches!(edit, Edit::CreateMultisample { .. }))
+        {
+            return Err(state.reject(
+                &ctx,
+                "only one multisample apply is permitted per reviewed run",
+            ));
+        }
+        state.project.mosaic_import = Some(crate::mosaic::import::Descriptor {
+            operation: crate::mosaic::import::MULTISAMPLE_OPERATION.into(),
+            program,
+            overrides: Vec::new(),
+            report,
+        });
     }
     let staged = crate::mosaic::Load::stage(
         &mut state.project,
@@ -1033,7 +1087,7 @@ fn stage_tool_draft<'js>(
     {
         return Err(state.reject(&ctx, "a draft requires a direct change tool run"));
     }
-    if !state.edits.is_empty() || state.draft.is_some() || state.annotation.is_some() {
+    if !state.edits.is_empty() || state.draft.is_some() || state.version_request.is_some() {
         return Err(state.reject(&ctx, "a draft must be the only edit in a run"));
     }
     let draft = crate::tool_draft::Proposal::parse(operation, args)
@@ -1046,10 +1100,11 @@ fn stage_tool_draft<'js>(
     ctx.json_parse(serialize(&id)?)
 }
 
-fn stage_version_annotation<'js>(
+fn stage_version_request<'js>(
     ctx: Ctx<'js>,
     state: &mut Staging,
     can_annotate: bool,
+    operation: &str,
     args: &str,
 ) -> rquickjs::Result<Value<'js>> {
     if !can_annotate
@@ -1059,25 +1114,37 @@ fn stage_version_annotation<'js>(
             Some(ToolAccess::Change | ToolAccess::Destroy)
         )
     {
-        return Err(state.reject(&ctx, "version annotation requires a direct change tool run"));
+        return Err(state.reject(&ctx, "version review requires a direct change tool run"));
     }
-    if state.annotation.is_some() || !state.edits.is_empty() {
-        return Err(state.reject(&ctx, "version annotation must be the only edit in a run"));
+    if state.version_request.is_some() || !state.edits.is_empty() {
+        return Err(state.reject(&ctx, "a version request must be the only edit in a run"));
     }
-    let annotation: crate::VersionAnnotation = serde_json::from_str(args)
-        .map_err(|_| state.reject(&ctx, "invalid version annotation arguments"))?;
+    let arguments: serde_json::Value =
+        serde_json::from_str(args).map_err(|_| state.reject(&ctx, "invalid history arguments"))?;
+    let request: crate::VersionRequest =
+        serde_json::from_value(serde_json::json!({(operation): arguments}))
+            .map_err(|_| state.reject(&ctx, "invalid history arguments"))?;
     let mut history = state
         .project
         .shared_versions
         .as_deref()
         .and_then(|snapshot| serde_json::from_str(snapshot).ok())
         .ok_or_else(|| state.reject(&ctx, "version history is not shared"))?;
-    let result = annotation.project(&mut history).map_err(|error| {
-        state.rejected = Some("invalid version annotation");
-        Exception::throw_type(&ctx, &error.to_string())
-    })?;
+    let result = request
+        .project(
+            &mut history,
+            state.project.can_copy_versions,
+            state
+                .declaration
+                .as_ref()
+                .is_some_and(|tool| tool.can == ToolAccess::Destroy),
+        )
+        .map_err(|error| {
+            state.rejected = Some("invalid version request");
+            Exception::throw_type(&ctx, &error.to_string())
+        })?;
     state.project.shared_versions = Some(history.to_string());
-    state.annotation = Some(annotation);
+    state.version_request = Some(request);
     ctx.json_parse(serialize(&result)?)
 }
 
@@ -1109,6 +1176,7 @@ fn install_bridge<'js>(
         .filter(|(op, _)| can_draft && (*op != "draft_custom_device" || can_draft_device));
     let annotation = crate::project_history::ANNOTATE_OPERATION;
     let can_annotate = tool_id.is_none() && state.borrow().project.can_annotate_versions;
+    let can_copy = can_annotate && state.borrow().project.can_copy_versions;
     let direct = tool_id.is_none() && state.borrow().local_run && !can_annotate;
     let theme_offer = state
         .borrow()
@@ -1119,6 +1187,8 @@ fn install_bridge<'js>(
     let theme_available = move |name: &str| theme_offer.offers(name);
     let can_history = direct && state.borrow().project.history_actions.is_some();
     let can_control = direct && state.borrow().project.playback_epoch.is_some();
+    let can_record = direct && state.borrow().project.recorder_epoch.is_some();
+    let recorder_only = state.borrow().project.recorder_only;
     let mut live_snapshot = state
         .borrow_mut()
         .project
@@ -1156,9 +1226,16 @@ fn install_bridge<'js>(
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
             let theme_action = crate::theme::is_action(&operation);
             let midi_control = crate::controller::is_control(&operation);
+            let recorder_control = crate::playback::is_recorder_control(&operation);
+            if recorder_only && !recorder_control {
+                return Err(state
+                    .borrow_mut()
+                    .reject(&ctx, "only recorder controls are available during capture"));
+            }
             let transport_control = crate::playback::is_transport_control(&operation);
             if !value.is_object()
-                || ((midi_control || transport_control || theme_action) && value.is_array())
+                || ((midi_control || transport_control || recorder_control || theme_action)
+                    && value.is_array())
             {
                 return Err(state
                     .borrow_mut()
@@ -1191,6 +1268,7 @@ fn install_bridge<'js>(
                 || session_control
                 || is_draft
                 || operation == annotation.0
+                || crate::project_history::copy_operation(&operation)
                 || crate::plugin_edits::OPERATIONS
                     .iter()
                     .any(|(name, _)| *name == operation)
@@ -1211,6 +1289,7 @@ fn install_bridge<'js>(
                         | "set_instrument_sidechain"
                         | "move_device_to_track"
                         | "load_mosaic_preset"
+                        | "create_multisample"
                         | "import_sf2"
                         | "import_sfz"
                         | "apply_user_preset"
@@ -1286,7 +1365,10 @@ fn install_bridge<'js>(
                 }
                 return Err(state.reject(&ctx, "invalid or unapproved MIDI controller request"));
             }
-            if session_control || transport_control || matches!(operation.as_str(), "undo" | "redo")
+            if session_control
+                || transport_control
+                || recorder_control
+                || matches!(operation.as_str(), "undo" | "redo")
             {
                 if !state.allow_edits
                     || state.accepting_declarations
@@ -1296,17 +1378,33 @@ fn install_bridge<'js>(
                     )
                     || state.history.is_some()
                     || state.transport_action.is_some()
-                    || (!session_control && !transport_control && arguments != "{}")
+                    || (!session_control
+                        && !transport_control
+                        && !recorder_control
+                        && arguments != "{}")
                 {
                     return Err(
                         state.reject(&ctx, "expected a single direct history or playback request")
                     );
                 }
-                if session_control || transport_control {
-                    if !can_control {
-                        return Err(state.reject(&ctx, "playback controls are unavailable"));
+                if session_control || transport_control || recorder_control {
+                    if !(if recorder_control {
+                        can_record
+                    } else {
+                        can_control
+                    }) {
+                        return Err(state.reject(&ctx, "live controls are unavailable"));
                     }
-                    let action = if session_control {
+                    let action = if recorder_control {
+                        if !arguments.starts_with('{') || arguments.len() > 512 {
+                            return Err(state.reject(&ctx, "invalid recorder arguments"));
+                        }
+                        let wire = format!("{{\"{operation}\":{arguments}}}");
+                        PlaybackAction::Recorder(
+                            serde_json::from_str(&wire)
+                                .map_err(|_| state.reject(&ctx, "invalid recorder arguments"))?,
+                        )
+                    } else if session_control {
                         if arguments.len() > MAX_OPERATION_BYTES {
                             return Err(state.reject(
                                 &ctx,
@@ -1375,8 +1473,14 @@ fn install_bridge<'js>(
                     &arguments,
                 );
             }
-            if operation == annotation.0 {
-                return stage_version_annotation(ctx, &mut state, can_annotate, &arguments);
+            if operation == annotation.0 || crate::project_history::copy_operation(&operation) {
+                return stage_version_request(
+                    ctx,
+                    &mut state,
+                    can_annotate,
+                    &operation,
+                    &arguments,
+                );
             }
             let start = state.edits.len();
             let result = stage_operation(ctx, &mut state, operation, &arguments);
@@ -1606,12 +1710,14 @@ fn install_bridge<'js>(
     } else {
         &[]
     };
+    let multisample = direct && state.borrow().project.multisample.is_some();
     let midi_output_edit = local_run
         && !state.borrow().project.transport.playing
         && state.borrow().project.midi_roles.has_output();
     let available = move |name: &str| {
         (!matches!(name, "import_sf2" | "import_sfz")
             || instrument.is_some_and(|(op, _)| name == *op))
+            && (name != crate::mosaic::import::MULTISAMPLE_OPERATION || multisample)
             && (midi_output_edit
                 || !matches!(name, "set_external_midi" | "rebind_midi_output_role"))
             && (can_history || !matches!(name, "undo" | "redo"))
@@ -1619,6 +1725,7 @@ fn install_bridge<'js>(
             && (can_control
                 || !(crate::playback::is_transport_control(name)
                     || is_session_playback_operation(name)))
+            && (can_record || !crate::playback::is_recorder_control(name))
     };
     let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS
         .iter()
@@ -1630,6 +1737,11 @@ fn install_bridge<'js>(
         .iter()
         .filter(|(name, _)| available(name))
         .chain(SESSION_OPERATIONS.iter().filter(|_| can_control))
+        .chain(
+            crate::playback::RECORDER_OPERATIONS
+                .iter()
+                .filter(|_| can_record),
+        )
         .chain(
             crate::controller::CHANGE_OPERATIONS
                 .iter()
@@ -1647,7 +1759,9 @@ fn install_bridge<'js>(
         .chain(plugin_edits.iter().copied())
         .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER))
         .chain(can_annotate.then_some(&annotation))
+        .chain(can_copy.then_some(&crate::project_history::SAVE_OPERATION))
         .chain(drafts)
+        .filter(|(name, _)| !recorder_only || crate::playback::is_recorder_control(name))
         .collect();
     let catalog = state.borrow().user_tools.tools.clone();
     let user_operations: Vec<_> = catalog
@@ -1656,6 +1770,7 @@ fn install_bridge<'js>(
         .collect();
     let destructive: Vec<_> = DESTROY_OPERATIONS
         .iter()
+        .chain(can_copy.then_some(&crate::project_history::SWITCH_OPERATION))
         .chain(
             crate::controller::DESTROY_OPERATIONS
                 .iter()
@@ -2129,6 +2244,7 @@ fn install_bridge<'js>(
                 && !plugin_edits.iter().any(|(operation, _)| *operation == name))
             || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
             || (!can_annotate && name == annotation.0)
+            || (!can_copy && crate::project_history::copy_operation(&name))
             || (!can_draft_device && name == "draft_custom_device")
             || (!can_draft
                 && crate::tool_draft::OPERATIONS
@@ -2364,6 +2480,14 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
                 .into();
         return Some(tool);
     }
+    if crate::project_history::copy_operation(name) {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = format!(
+            "{} Requires a dedicated version review. Returns null until the owner chooses a fresh copy.",
+            tool["description"].as_str()?,
+        ).into();
+        return Some(tool);
+    }
     if name == crate::project_history::ANNOTATE_OPERATION.0 {
         return catalog.definition(name);
     }
@@ -2400,6 +2524,13 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         } else {
             "Add an instrument track from a bundled factory kit in an approved local change tool. Returns its track ID, loaded pad or voice count, and warning."
         }.into();
+        return Some(tool);
+    }
+    if name == crate::mosaic::import::MULTISAMPLE_OPERATION {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = "Map the published sample collection selected for this direct local run. Preview by default. Return the proposal from the script to inspect it in Scripts. To install a mapped instrument once, set dryRun to false and confirm the whole run.".into();
+        tool["inputSchema"]["properties"]["folder"]["description"] =
+            "Only published-samples is accepted.".into();
         return Some(tool);
     }
     if matches!(name, "import_sf2" | "import_sfz") {
@@ -2466,6 +2597,14 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             _ => "Returns null.",
         };
         tool["description"] = format!("{description} Requires owner confirmation. {result}").into();
+        return Some(tool);
+    }
+    if crate::playback::is_recorder_control(name) {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = format!(
+            "{} Stages one local request for explicit owner confirmation and returns null while awaiting approval.",
+            tool["description"].as_str()?,
+        ).into();
         return Some(tool);
     }
     if is_session_playback_operation(name) {

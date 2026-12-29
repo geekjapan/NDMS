@@ -7,7 +7,7 @@ use std::{
 };
 
 use eframe::egui::Context;
-use ndms_mcp::{HostOutcome, HostRequest, TakeRetryResult};
+use ndms_mcp::{HostOutcome, TakeRetryResult};
 use ndms_realtime::{SessionOutcome, SessionRequestId};
 use ndms_session::{SessionTakeFollow, SessionTakeKind, SessionTakePlan, Stamp, TrackId};
 
@@ -42,8 +42,8 @@ pub(super) struct Active {
 pub(super) struct Authorization {
     receiver: mpsc::Receiver<Result<(), ndms_io::IoError>>,
     stamp: Stamp,
-    track: TrackId,
-    scene: usize,
+    pub(super) track: TrackId,
+    pub(super) scene: usize,
 }
 
 pub(super) struct Joined {
@@ -76,7 +76,7 @@ const MAX_SLOT_LANES: usize = 16;
 
 pub(super) struct RetryBoundary {
     request: SessionRequestId,
-    pub(super) host: Option<HostRequest>,
+    pub(super) host: Option<super::mcp::Request>,
 }
 
 impl RetryBoundary {
@@ -120,6 +120,10 @@ pub(crate) struct RemoteSlotTake<'a> {
 }
 
 impl RemoteSlotTake<'_> {
+    pub(super) fn directory(&self) -> &Path {
+        self.capture.directory()
+    }
+
     pub(crate) fn preview(&self) -> Option<(ndms_recording::TakePreview, u64)> {
         if self.pending {
             return None;
@@ -169,6 +173,24 @@ impl RecordingState {
 
     pub(crate) fn slot_take_in_progress(&self) -> bool {
         self.active_slot.is_some() || !self.joined_slots.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_join(
+        &mut self,
+        stamp: Stamp,
+        track: TrackId,
+        scene: usize,
+    ) -> mpsc::Sender<Result<(), ndms_io::IoError>> {
+        let (send, receiver) = mpsc::channel();
+        self.permission_attempt = self.permission_attempt.wrapping_add(1);
+        self.joining_slot = Some(Authorization {
+            receiver,
+            stamp,
+            track,
+            scene,
+        });
+        send
     }
 
     pub(crate) fn can_join_slot(&self, track: TrackId) -> bool {
@@ -623,6 +645,19 @@ impl Desktop {
     }
 
     pub(super) fn poll_slot_recording(&mut self) {
+        let retry_cancelled = self
+            .recording
+            .active_slot
+            .as_ref()
+            .and_then(|active| active.retry_boundary.as_ref())
+            .and_then(|boundary| boundary.host.as_ref())
+            .is_some_and(|request| {
+                !request.inputs_current(&self.recording, &self.settings.current)
+                    || self
+                        .workspace
+                        .as_ref()
+                        .is_none_or(|workspace| !request.current(&workspace.session))
+            });
         let Some(active) = &mut self.recording.active_slot else {
             return;
         };
@@ -632,11 +667,6 @@ impl Desktop {
         if capture.stopping() {
             return;
         }
-        let retry_cancelled = active
-            .retry_boundary
-            .as_ref()
-            .and_then(|boundary| boundary.host.as_ref())
-            .is_some_and(HostRequest::is_cancelled);
         if retry_cancelled {
             active.cancel_waiting(&mut self.playback, capture);
             capture.request_stop();

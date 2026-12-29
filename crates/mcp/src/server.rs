@@ -329,8 +329,12 @@ impl McpServer {
         }
         catalogs.host.update(|host| {
             let generation = (allow_info || !approved.is_empty()).then_some(stamp.generation);
-            let changed = (host.sample_generation, host.sample_info, &host.sample_loads)
-                != (generation, allow_info, &approved);
+            let loads_changed =
+                (host.sample_generation, &host.sample_loads) != (generation, &approved);
+            let changed = loads_changed || host.sample_info != allow_info;
+            if loads_changed {
+                host.sample_loads_revision = host.sample_loads_revision.wrapping_add(1);
+            }
             if host.sample_generation != generation {
                 host.sample_receipts = Arc::default();
             } else {
