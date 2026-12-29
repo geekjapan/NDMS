@@ -489,7 +489,10 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
 
     let rows = wait(&mut app, &ctx, "Open fixture");
     let menu = right_click(&mut app, &ctx, row_rect(&rows, "Active").center());
-    assert!(node(&menu, "Active · Project").is_some());
+    let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+    // The kind stands apart at the right edge (BrowserView.cs 1677, 1689).
+    let header = Some("Active · Project");
+    assert!(tree.nodes.iter().any(|(_, node)| node.value() == header));
     assert!(node(&menu, "Open").unwrap().1.is_disabled());
     assert!(
         node(&menu, "Move to Project Trash…")

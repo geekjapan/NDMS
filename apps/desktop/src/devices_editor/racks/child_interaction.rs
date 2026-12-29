@@ -9,9 +9,11 @@ use ndms_session::{
     DeviceSnapshot, RackEdit, Stamp,
 };
 
-use super::{ChainDetails, ChildAddress, ChildDetails, RackEditor, authoring::CHILD_LIMIT};
+use super::authoring::{CHILD_LIMIT, chain_limit, edit_name};
+use super::{ChainDetails, ChildAddress, ChildDetails, RackEditor};
 use crate::devices_editor::clipboard::{self, Action};
 use crate::devices_editor::transfer::HeaderDrag;
+use crate::theme::menu::{self, Glyph};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Location {
@@ -181,23 +183,45 @@ pub(super) fn chain_row(
     ui: &Ui,
     title: &Response,
     rack_kind: RackKind,
-    chain: &ChainDetails,
+    chains: &[ChainDetails],
     index: usize,
     edit: &mut RackEditor<'_>,
 ) -> bool {
+    let chain = &chains[index];
     let moved = drop_on_chain(ui, title, rack_kind, chain, index, edit);
     let location = location(ui, edit);
     if title.clicked() || title.secondary_clicked() {
         title.request_focus();
     }
     let mut paste = matches!(clipboard::key(ui, title), Some(Action::Paste));
-    title.context_menu(|ui| {
+    // The name field stays open while it is clicked.
+    let popup = egui::Popup::context_menu(title)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    popup.show(|ui| {
+        menu::header(ui, &chain.name, None, &format!("Chain {}", index + 1));
+        menu::submenu(ui, Glyph::Edit, "Rename", |ui| {
+            if let Some(name) = edit_name(ui, "Chain name", chain.controls.name(), location.stamp) {
+                edit.apply(RackEdit::SetChainName { chain: index, name });
+                ui.close();
+            }
+        });
+        let room = chains.len() < chain_limit(rack_kind);
+        if menu::item(ui, Glyph::Duplicate, "Duplicate", room, "") {
+            edit.apply(RackEdit::DuplicateChain {
+                chain: index,
+                index: chains.len(),
+            });
+        }
+        ui.separator();
         let can_paste = snapshots(ui, location.stamp, rack_kind, chain, index)
             .next()
             .is_some();
-        paste |= ui.add_enabled(can_paste, Button::new("Paste")).clicked();
-        if paste {
-            ui.close();
+        paste |= menu::item(ui, Glyph::Paste, "Paste", can_paste, "");
+        if chains.len() > 1 {
+            ui.separator();
+            if menu::danger(ui, "Delete chain", true) {
+                edit.remove(chain.name.clone(), RackEdit::RemoveChain { chain: index });
+            }
         }
     });
     if paste {

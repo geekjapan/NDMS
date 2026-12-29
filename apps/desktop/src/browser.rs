@@ -1867,7 +1867,7 @@ impl BrowserState {
                             clear_selection = true;
                         }
                         response.context_menu(|ui| {
-                            results::menu_header(ui, &title, "File");
+                            theme::menu::header(ui, &title, None, "File");
                             file_location_menu(
                                 ui,
                                 &folder.join(&file.name),
@@ -2054,7 +2054,7 @@ impl BrowserState {
                             } else {
                                 "Sample"
                             };
-                            results::menu_header(ui, title, kind);
+                            theme::menu::header(ui, title, None, kind);
                             if row.file.is_none()
                                 && self.files.mode == Mode::Browse
                                 && ui.button("Open").clicked()
@@ -4782,7 +4782,8 @@ mod tests {
             ]);
         }
         let menu = frame(vec![]);
-        assert!(label_position(&menu, "Drum - (take).wav · Sample").is_some());
+        // The kind stands apart at the right edge (BrowserView.cs 1677, 1687).
+        assert!(label_position(&menu, "Sample").is_some());
         let label = format!("Show in {}", crate::file_reveal::manager_name());
         let reveal = label_position(&menu, &label).expect("show file menu action");
         frame(vec![

@@ -608,7 +608,8 @@ fn f1933_track_header_menu_orders_actions_and_deletes_the_captioned_selection() 
             .unwrap_or_else(|| panic!("missing menu text {label}"))
     };
     let ordered = [
-        "Vocals · Audio · 3",
+        // The badge beside the name (ArrangementView.cs 3026, ArrangementView.Tracks.cs 222-228).
+        "Audio · 3",
         "Track height",
         "Rename track…",
         "Record input · Ext",
@@ -642,8 +643,9 @@ fn f1933_track_header_menu_orders_actions_and_deletes_the_captioned_selection() 
 
     track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
     let menu = right_click(&mut ui, lead);
-    assert!(menu.shapes.iter().any(|shape|
-        matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Lead · Instrument · 2")));
+    assert!(menu.shapes.iter().any(
+        |shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Instrument · 2")
+    ));
     assert!(menu.shapes.iter().any(|shape|
         matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "MIDI from · None")));
     track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
@@ -744,7 +746,8 @@ fn f1933_ungroup_keeps_the_open_menus_target_and_consumes_focused_space() {
     let menu = ui.frame(vec![]);
     assert_eq!(ui.workspace().selected_track(), Some(other));
     assert!(paints(&menu, |shape, _| matches!(
-        shape, Shape::Text(text) if text.galley.text() == "Folder A · Group · 1"
+        // ArrangementView.cs 3026, ArrangementView.Tracks.cs 222-228.
+        shape, Shape::Text(text) if text.galley.text() == "Group · 1"
     )));
     let ungroup = control(&menu, "Ungroup").0;
     let focused = ui.frame(vec![Event::AccessKitActionRequest(
@@ -969,7 +972,8 @@ fn f1933_session_header_delete_targets_the_group_and_is_undoable() {
     let initial = ui.frame(vec![]);
     let group = row(&initial, "Folder").center();
     let menu = right_click(&mut ui, group);
-    for label in ["Folder · Group · 2", "Rename track…", "Add track"] {
+    // SessionView.Grid.cs 1146.
+    for label in ["Group · 2", "Rename track…", "Add track"] {
         assert!(
             paints(&menu, |shape, _| matches!(
                 shape, Shape::Text(text) if text.galley.text() == label
@@ -1098,7 +1102,11 @@ fn f1933_the_master_can_be_renamed_from_its_menu() {
     let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
     let header = Some("Mixdown · Master");
     assert!(tree.nodes.iter().any(|(_, node)| node.value() == header));
-    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
+    let swatch = bounds(control(&menu, "Color 9 (Light)").1).center();
+    click(&mut ui, swatch, Modifiers::NONE);
+    assert_eq!(manifest(&ui)["master"]["colorIndex"], 25);
+    track_key(&mut ui, egui::Key::Z, command());
+    assert!(manifest(&ui)["master"]["colorIndex"].is_null());
 
     let session = &ui.workspace().session;
     let (_, title) = crate::devices_editor::device_owner(session, TrackId::MASTER).unwrap();

@@ -413,9 +413,14 @@ fn the_master_takes_a_name_and_gives_it_back_on_undo() {
         track: ndms_session::TrackId::MASTER,
         name: "Mixdown".into(),
     };
-    session.apply(session.stamp(), &[rename]).unwrap();
+    let paint = Command::SetTrackColor {
+        track: ndms_session::TrackId::MASTER,
+        color_index: 25,
+    };
+    session.apply(session.stamp(), &[rename, paint]).unwrap();
     let after = session.document().manifest();
     assert_eq!(after["master"]["name"], "Mixdown");
+    assert_eq!(after["master"]["colorIndex"], 25);
     assert_eq!(after["tracks"], before["tracks"]);
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);

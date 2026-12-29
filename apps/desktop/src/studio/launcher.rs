@@ -2524,11 +2524,9 @@ fn show_track(
             TrackKind::Return => "Return",
             TrackKind::Group => "Group",
         });
-        TrackMenu::caption(
-            ui,
-            format!("{} · {kind} · {}", track.name, track.number),
-            Some(theme::track_color(track.effective_color)),
-        );
+        let badge = format!("{kind} · {}", track.number);
+        let chip = theme::track_color(track.effective_color);
+        menu::header(ui, &track.name, Some(chip), &badge);
         if let Some(color_index) =
             theme::track_palette::pick(ui, track_menu.language, Some(track.color))
         {

@@ -959,6 +959,12 @@ impl State {
                                 }
                             }
                             response.context_menu(|ui| {
+                                let kind = match stage {
+                                    DeviceKind::Instrument => "Instrument",
+                                    DeviceKind::Audio => "Audio effect",
+                                    DeviceKind::Midi => "MIDI effect",
+                                };
+                                theme::menu::header(ui, &row.name, None, kind);
                                 changed |= row_menu(ui, &row.key, options, &mut self.tag_editor);
                             });
                         };
@@ -1058,6 +1064,7 @@ impl State {
                                 let activation = preview_rows.activation(&row);
                                 let mut add = activation.is_some();
                                 row.context_menu(|ui| {
+                                    theme::menu::header(ui, &entry.name, None, "Custom device");
                                     changed |= row_menu(ui, &key, options, &mut self.tag_editor);
                                     ui.separator();
                                     if ui

@@ -372,7 +372,7 @@ impl BrowserState {
                     && let Some(revision) = entry.revision
                 {
                     let show_menu = |ui: &mut Ui| {
-                        super::results::menu_header(ui, &title, "Project");
+                        theme::menu::header(ui, &title, None, "Project");
                         let target = || ProjectTarget {
                             path: path.clone(),
                             revision,

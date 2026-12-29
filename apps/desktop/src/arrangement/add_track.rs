@@ -161,18 +161,6 @@ impl TrackMenu<'_> {
             .filter(|menu| egui::Popup::is_id_open(ctx, menu.popup))
     }
 
-    pub(crate) fn caption(ui: &mut Ui, caption: String, color: Option<egui::Color32>) {
-        ui.horizontal(|ui| {
-            if let Some(color) = color {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, color);
-            }
-            ui.add(egui::Label::new(crate::theme::strong(&caption, 13.0)).truncate())
-                .on_hover_text(caption);
-        });
-        ui.separator();
-    }
-
     pub(crate) fn command(
         ui: &mut Ui,
         (icon, ink): (Glyph, Option<egui::Color32>),

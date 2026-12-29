@@ -1061,6 +1061,8 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     frame(pointer(chord, egui::PointerButton::Secondary, true));
     frame(pointer(chord, egui::PointerButton::Secondary, false));
     let output = frame(Vec::new());
+    let kind = text_position(&output, "MIDI effect").expect("the header names the kind");
+    assert!(kind.y < text_position(&output, "Add to Favorites").unwrap().y);
     frame(vec![click(&output, "Add to Favorites")]);
     let output = frame(Vec::new());
     assert!(

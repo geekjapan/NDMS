@@ -660,7 +660,7 @@ fn mode_picker(
     });
 }
 
-fn chain_limit(kind: RackKind) -> usize {
+pub(super) fn chain_limit(kind: RackKind) -> usize {
     match kind {
         RackKind::Midi => MIDI_CHAIN_LIMIT,
         RackKind::Drum => drum::PAD_LIMIT,
@@ -713,6 +713,11 @@ impl ChainControls {
             audio_count: chain.effects.len(),
             midi_count: chain.midi.len(),
         }
+    }
+
+    /// The name the chain was given: empty while it goes by its number.
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn show(
@@ -1131,7 +1136,7 @@ fn device_menu(
     .inner
 }
 
-fn edit_name(ui: &mut Ui, label: &str, original: &str, stamp: Stamp) -> Option<String> {
+pub(super) fn edit_name(ui: &mut Ui, label: &str, original: &str, stamp: Stamp) -> Option<String> {
     ui.push_id(label, |ui| {
         let key = ui.id().with("name-draft");
         let base = (stamp.generation, stamp.revision);

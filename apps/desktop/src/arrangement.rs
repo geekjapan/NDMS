@@ -2518,27 +2518,23 @@ impl Arrangement {
             let language = track_menu.language;
             let single = targets.len() == 1;
             let regular = track.kind != "Return";
-            let (caption, color) = if single {
+            if single {
                 let kind = language.text(if track.kind == "MIDI" {
                     "Instrument"
                 } else {
                     track.kind
                 });
-                let caption = if regular {
-                    format!("{} · {kind} · {}", track.title, outline.position(track) + 1)
+                let badge = if regular {
+                    format!("{kind} · {}", outline.position(track) + 1)
                 } else {
-                    format!("{} · {kind}", track.title)
+                    kind.to_owned()
                 };
-                (caption, Some(track_color(track.color)))
+                menu::header(ui, &track.title, Some(track_color(track.color)), &badge);
             } else {
-                (
-                    language
-                        .text("{count} tracks")
-                        .replace("{count}", &targets.len().to_string()),
-                    None,
-                )
-            };
-            TrackMenu::caption(ui, caption, color);
+                let count = targets.len().to_string();
+                let count = language.text("{count} tracks").replace("{count}", &count);
+                menu::header(ui, &count, None, "");
+            }
             self.track_color_menu(ui, language, session, &targets, &mut result.commands);
             self.track_height_menu(ui, song, &targets, language);
 

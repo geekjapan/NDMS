@@ -271,7 +271,18 @@ impl Arrangement {
                             let label = egui::Button::selectable(self.master_selected, title);
                             let master = ui.add(label.truncate());
                             master.context_menu(|ui| {
-                                menu::header(ui, name.unwrap_or(kind), None, kind);
+                                let stored = manifest["master"]["colorIndex"].as_i64();
+                                let stored = stored.unwrap_or(-1);
+                                let chip = track_color(stored.max(0) as usize);
+                                menu::header(ui, name.unwrap_or(kind), Some(chip), kind);
+                                let picked = track_palette::pick(ui, language, Some(stored));
+                                if let Some(color_index) = picked {
+                                    output.commands.push(Command::SetTrackColor {
+                                        track: TrackId::MASTER,
+                                        color_index,
+                                    });
+                                    ui.close();
+                                }
                                 self.track_height_presets(ui, None, language);
                                 ui.separator();
                                 let rename = language.text("Rename track…");
