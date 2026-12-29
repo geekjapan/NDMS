@@ -463,6 +463,7 @@ impl Rig {
     #[track_caller]
     fn level(&mut self) -> f32 {
         let deadline = Instant::now() + WAIT;
+        let mut spoiled = 0;
         loop {
             self.until("the graph", |rig| {
                 rig.app.playback.studio_ready(rig.session())
@@ -472,7 +473,11 @@ impl Rig {
             let mut capture = self.app.playback.capture_test_master(session);
             let mut frames = [[0.0; 2]; 4096];
             while capture.available_frames() < frames.len() {
-                assert!(Instant::now() < deadline, "the output stopped");
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} frames in time, after {spoiled} readings with missed blocks",
+                    capture.available_frames()
+                );
                 std::thread::sleep(Duration::from_millis(2));
             }
             capture.read(&mut frames);
@@ -481,6 +486,7 @@ impl Rig {
             if self.underruns() == underruns {
                 return frames[4095][0];
             }
+            spoiled += 1;
             assert!(Instant::now() < deadline, "the worker keeps missing blocks");
         }
     }
