@@ -6,7 +6,11 @@ use super::*;
 use std::path::PathBuf;
 
 /// Texts that are known to lack one. `raw` never passes through `loc`, `open` has no wording.
-const KNOWN: &str = include_str!("untranslated.tsv");
+/// Read when the test runs, so that a rebuilt list needs no rebuilt test.
+const LIST: &str = "src/settings/translations/untranslated.tsv";
+/// Rebuilds the list from the sources.
+const REBUILD: &str = "NDMS_LIST_UNTRANSLATED=1 cargo test --locked --offline -p ndms-desktop \
+    --bin ndms-desktop f2138_new_text_on_the_screen";
 
 const WIDGETS: &[&str] = &[
     "button",
@@ -64,20 +68,22 @@ const SILENT: &[&str] = &[
 #[derive(Debug, PartialEq)]
 enum Token {
     Word(String),
-    Text(String),
+    /// A string and the line where it starts.
+    Text(String, usize),
     Mark(char),
 }
 
 fn tokens(source: &str) -> Vec<Token> {
     let mut found = Vec::new();
     let mut rest = source;
+    let mut line = 1;
     while let Some(next) = rest.chars().next() {
         let skipped = if rest.starts_with("//") {
             rest.find('\n').unwrap_or(rest.len())
         } else if rest.starts_with("/*") {
             rest.find("*/").map_or(rest.len(), |end| end + 2)
         } else if let Some((text, length)) = string(rest) {
-            found.push(Token::Text(text));
+            found.push(Token::Text(text, line));
             length
         } else if next == '\'' {
             // A character, else the name of a lifetime.
@@ -99,6 +105,7 @@ fn tokens(source: &str) -> Vec<Token> {
             }
             next.len_utf8()
         };
+        line += rest[..skipped].matches('\n').count();
         rest = &rest[skipped..];
     }
     found
@@ -266,11 +273,14 @@ fn lacks_wording(text: &str) -> bool {
     Language::Japanese.builtin_text(text) == text && !references().any(|entry| entry.label == text)
 }
 
-/// The texts of one source file that lack a translation.
-fn untranslated(source: &str) -> BTreeSet<(&'static str, String)> {
+/// A text that lacks a translation: its kind in the list, and its words.
+type Lacking = (&'static str, String);
+
+/// The texts of one source file that lack a translation, with their lines.
+fn untranslated(source: &str) -> Vec<(Lacking, usize)> {
     let tokens = shipped(tokens(source));
     let mut calls = Vec::new();
-    let mut found = BTreeSet::new();
+    let mut found = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         match token {
             Token::Mark('(') => calls.push(call(&tokens, index)),
@@ -284,13 +294,13 @@ fn untranslated(source: &str) -> BTreeSet<(&'static str, String)> {
             Token::Mark(')' | ']' | '}') => {
                 calls.pop();
             }
-            Token::Text(text) if letters(text) && !compared(&tokens, index) => {
+            Token::Text(text, line) if letters(text) && !compared(&tokens, index) => {
                 match calls.iter().rev().find(|call| **call != Call::Other) {
                     Some(Call::Shown) => {
-                        found.insert(("raw", text.clone()));
+                        found.push((("raw", text.clone()), *line));
                     }
                     Some(Call::Lookup) if lacks_wording(text) => {
-                        found.insert(("open", text.clone()));
+                        found.push((("open", text.clone()), *line));
                     }
                     _ => (),
                 }
@@ -349,36 +359,95 @@ fn sources(folder: PathBuf, files: &mut Vec<PathBuf>) {
     }
 }
 
-/// A new text needs `loc` and a wording: a line in `Language::builtin_text`, or a key of Nota in
-/// `translation_keys*.tsv`. If there is none yet, run this test with NDMS_LIST_UNTRANSLATED=1 to
-/// add the text to `untranslated.tsv`, where a translator finds it.
-#[test]
-fn f2138_new_text_on_the_screen_is_translated_or_listed() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+/// The untranslated texts of the crate at `root`, as lines of the list, with their places.
+fn lacking(root: &Path) -> BTreeMap<String, Vec<String>> {
     let mut files = Vec::new();
-    sources(root.clone(), &mut files);
-    assert!(files.len() > 300);
-    let mut found = BTreeMap::<(&str, String), PathBuf>::new();
+    sources(root.join("src"), &mut files);
+    files.sort();
+    let mut found = BTreeMap::<_, Vec<_>>::new();
     for file in files {
         let source = std::fs::read_to_string(&file).unwrap();
-        for text in untranslated(&source) {
-            found.entry(text).or_insert_with(|| file.clone());
+        let file = file.strip_prefix(root).unwrap().display();
+        for ((kind, text), line) in untranslated(&source) {
+            found
+                .entry(format!("{kind}\t{}", text.trim_end().escape_debug()))
+                .or_default()
+                .push(format!("apps/desktop/{file}:{line}"));
         }
     }
-    let line =
-        |(kind, text): &(&str, String)| format!("{kind}\t{}", text.trim_end().escape_debug());
-    if std::env::var_os("NDMS_LIST_UNTRANSLATED").is_some() {
-        let lines: String = found.keys().map(|text| line(text) + "\n").collect();
-        std::fs::write(root.join("settings/translations/untranslated.tsv"), lines).unwrap();
-        return;
-    }
-    let known: BTreeSet<_> = KNOWN.lines().collect();
-    let new: Vec<_> = found
-        .iter()
-        .map(|(text, file)| (line(text), file.strip_prefix(&root).unwrap()))
-        .filter(|(text, _)| !known.contains(text.as_str()))
+    found
+}
+
+fn write_list(root: &Path) {
+    let lines: String = lacking(root)
+        .keys()
+        .map(|text| format!("{text}\n"))
         .collect();
-    assert!(new.is_empty(), "text without a translation: {new:#?}");
+    std::fs::write(root.join(LIST), lines).unwrap();
+}
+
+/// Where a text is neither translated nor in the list, and what to do about it.
+fn unlisted(root: &Path) -> Option<String> {
+    let list = std::fs::read_to_string(root.join(LIST)).unwrap();
+    let known: BTreeSet<_> = list.lines().collect();
+    let new: String = lacking(root)
+        .into_iter()
+        .filter(|(text, _)| !known.contains(text.as_str()))
+        .map(|(text, places)| format!("  {}\t{text}\n", places.join(" ")))
+        .collect();
+    (!new.is_empty()).then(|| {
+        format!(
+            "text on the screen without a translation:\n{new}\
+            Pass it through `loc` and give it a wording, or list it for a translator with\n  \
+            {REBUILD}"
+        )
+    })
+}
+
+/// A new text needs `loc` and a wording: a line in `Language::builtin_text`, or a key of Nota in
+/// `translation_keys*.tsv`. Without one it belongs in the list, where a translator finds it.
+#[test]
+fn f2138_new_text_on_the_screen_is_translated_or_listed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    sources(root.join("src"), &mut files);
+    assert!(files.len() > 300);
+    if std::env::var_os("NDMS_LIST_UNTRANSLATED").is_some() {
+        write_list(root);
+    }
+    if let Some(new) = unlisted(root) {
+        panic!("{new}");
+    }
+}
+
+#[test]
+fn f2138_new_text_is_reported_with_its_place_until_the_list_is_rebuilt() {
+    let crate_root = tempfile::tempdir().unwrap();
+    let root = crate_root.path();
+    std::fs::create_dir_all(root.join("src/settings/translations")).unwrap();
+    std::fs::create_dir_all(root.join("src/panel")).unwrap();
+    std::fs::write(root.join("src/panel.rs"), "fn a() {}\n").unwrap();
+    write_list(root);
+    assert_eq!(unlisted(root), None);
+    let two = "fn a(ui: &mut Ui) {\n    ui.label(\n        \"New\\\n         text\",\n    );\n    \
+        ui.label(\"New text\");\n    ui.label(\"Same line\"); }\n";
+    std::fs::write(root.join("src/panel.rs"), two).unwrap();
+    std::fs::write(
+        root.join("src/panel/row.rs"),
+        "fn b() { ui.label(\"New text\"); }",
+    )
+    .unwrap();
+    let report = unlisted(root).unwrap();
+    for part in [
+        "apps/desktop/src/panel/row.rs:1 apps/desktop/src/panel.rs:6\traw\tNew text\n",
+        "apps/desktop/src/panel.rs:3\traw\tNewtext\n",
+        "apps/desktop/src/panel.rs:7\traw\tSame line\n",
+        REBUILD,
+    ] {
+        assert!(report.contains(part), "{part} is not in:\n{report}");
+    }
+    write_list(root);
+    assert_eq!(unlisted(root), None);
 }
 
 #[test]
@@ -408,7 +477,10 @@ fn f2138_the_search_for_text_sees_what_the_screen_shows() {
         #[cfg(any(test, target_os = "macos"))]
         fn mac<'a>(ui: &'a mut Ui) { ui.heading("On macOS"); }
     "##;
-    let found: Vec<_> = untranslated(source).into_iter().collect();
+    let found: BTreeSet<_> = untranslated(source)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
     let expected = [
         ("open", "No wording for this"),
         ("open", "Neither this one"),
@@ -425,5 +497,5 @@ fn f2138_the_search_for_text_sees_what_the_screen_shows() {
         ("raw", "{count} of {total} notes"),
     ];
     let expected: BTreeSet<_> = expected.map(|(kind, text)| (kind, text.to_owned())).into();
-    assert_eq!(found, expected.into_iter().collect::<Vec<_>>());
+    assert_eq!(found, expected);
 }
