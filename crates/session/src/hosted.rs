@@ -143,6 +143,9 @@ pub(crate) fn insert(
     name: Option<&str>,
 ) -> Result<(), SessionError> {
     let effect = effect_row(plugin_id, name)?;
+    if track == TrackId::MASTER {
+        return device::insert_master(edit, index, effect);
+    }
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();
     if index > count {
@@ -168,16 +171,8 @@ pub(crate) fn append_master(
     plugin_id: PluginId,
     name: &str,
 ) -> Result<(), SessionError> {
-    let effect = effect_row(plugin_id, Some(name))?;
-    let master = object(&mut edit.manifest, "project")?
-        .entry("master")
-        .or_insert_with(|| json!({}));
-    if master.is_null() {
-        *master = json!({});
-    }
-    list(master, "devices")?.push(effect);
-    edit.ids.master_audio_devices_mut().push(DeviceId::new());
-    Ok(())
+    let index = edit.ids.master_audio_devices_mut().len();
+    insert(edit, TrackId::MASTER, index, plugin_id, Some(name))
 }
 
 fn effect_row(plugin_id: PluginId, name: Option<&str>) -> Result<Value, SessionError> {

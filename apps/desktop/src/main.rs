@@ -226,6 +226,12 @@ impl Workspace {
         self.arrangement.selection.map(|selection| selection.track)
     }
 
+    fn selected_track_or_master(&self) -> Option<TrackId> {
+        let master = self.arrangement.master_selected;
+        self.selected_track()
+            .or_else(|| master.then_some(TrackId::MASTER))
+    }
+
     fn playable(&self) -> bool {
         matches!(self.assets.validation, Some(Ok(frames)) if frames > 0)
     }

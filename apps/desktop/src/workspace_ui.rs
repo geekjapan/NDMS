@@ -2291,7 +2291,7 @@ impl Desktop {
                     .as_mut()
                     .expect("a mixer requires a workspace");
                 let selected = mixer_selection(workspace);
-                let track = workspace.selected_track();
+                let track = workspace.selected_track_or_master();
                 let mut content = |ui: &mut Ui| {
                     mixer_toolbar(
                         ui,

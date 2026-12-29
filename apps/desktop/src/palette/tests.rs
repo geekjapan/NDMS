@@ -641,6 +641,156 @@ fn f1880_palette_replaces_the_focused_chain_card_and_preserves_its_neighbor() {
     assert_eq!(audio_kinds(&app), [4, 7]);
 }
 
+fn master_kinds(app: &Desktop) -> Vec<i64> {
+    let session = &app.workspace.as_ref().unwrap().session;
+    crate::song::array(&session.document().manifest()["master"]["devices"])
+        .iter()
+        .map(|device| device["builtinKind"].as_i64().unwrap())
+        .collect()
+}
+
+/// Master with a Utility and an Auto Filter, shown in the device chain.
+fn master_chain(ctx: &Context) -> Desktop {
+    let mut app = desktop(ctx);
+    let effects =
+        [4, 7].map(|kind| ndms_session::Command::AppendMasterBuiltinEffect { kind, preset: None });
+    app.dispatch(Action::Commands(effects.to_vec()), ctx);
+    app.workspace.as_mut().unwrap().arrangement.select_master();
+    app.show_devices_detail();
+    frame(&mut app, ctx, vec![]);
+    app
+}
+
+#[test]
+fn f1880_palette_adds_audio_effects_to_the_master_chain() {
+    let ctx = Context::default();
+    let mut app = master_chain(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("+compressor".into())],
+    );
+    node(&nodes, "→ Master · after Auto Filter");
+    activate_device(&mut app, &ctx, Modifiers::SHIFT);
+    assert_eq!(master_kinds(&app), [4, 7, 1]);
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    assert!(app.palette.is_some());
+
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "→ Master · after Compressor");
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    assert_eq!(master_kinds(&app), [4, 7, 1, 1]);
+    assert!(app.palette.is_none());
+    assert!(app.palette_undo.is_some());
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(master_kinds(&app), [4, 7]);
+    assert!(audio_kinds(&app).is_empty());
+}
+
+#[test]
+fn f1880_palette_places_a_preset_beside_the_selected_master_card_or_replaces_it() {
+    use ndms_session::{DeviceKind, TrackId};
+
+    let ctx = Context::default();
+    for (modifiers, kinds) in [
+        (Modifiers::NONE, vec![4, 0, 7]),
+        (Modifiers::ALT, vec![0, 7]),
+    ] {
+        let mut app = master_chain(&ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![]);
+        // The mixer strip above the chain lists the same device.
+        let utility = nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.label() == Some("Utility") && node.supports_action(AccessAction::Click)
+            })
+            .max_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
+            .map(|(id, _)| *id)
+            .expect("Utility device card");
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: AccessAction::Click,
+                target: utility,
+                data: None,
+            })],
+        );
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("#sub rumble filter".into())],
+        );
+        node(&nodes, "→ Master · after Utility");
+        activate_device(&mut app, &ctx, modifiers);
+        assert_eq!(master_kinds(&app), kinds);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let index = kinds.iter().position(|kind| *kind == 0).unwrap();
+        let master = &session.document().manifest()["master"]["devices"][index];
+        assert_eq!(master["preset"]["id"], "eq/Sub Rumble Filter");
+        assert_eq!(
+            app.device_editor.palette_anchor(session, TrackId::MASTER),
+            session.device_id(TrackId::MASTER, DeviceKind::Audio, index)
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(master_kinds(&app), [4, 7]);
+    }
+}
+
+#[test]
+fn f1880_palette_keeps_midi_effects_off_the_master_and_starts_a_track_for_instruments() {
+    let ctx = Context::default();
+    let mut app = master_chain(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("+arpeggiator".into())],
+    );
+    node(&nodes, "MIDI effects require an instrument track.");
+    app.dispatch(Action::TogglePalette, &ctx);
+
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("+keys".into())]);
+    node(&nodes, "→ New instrument track");
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(
+        crate::song::array(&workspace.session.document().manifest()["tracks"]).len(),
+        2
+    );
+    assert_eq!(master_kinds(&app), [4, 7]);
+}
+
+#[test]
+fn f1880_palette_adds_an_approved_plugin_to_the_master_bypassed() {
+    use ndms_plugins::{PluginDescriptor, PluginId};
+
+    let ctx = Context::default();
+    let mut app = master_chain(&ctx);
+    let plugin = PluginDescriptor {
+        sidechain: None,
+        id: PluginId::Vst2(12),
+        name: "Synthetic echo".into(),
+        vendor: Some("Synthetic Audio".into()),
+        category: Some("Delay".into()),
+        instrument: false,
+        version: 1,
+    };
+    app.device_editor.palette_catalog_fixture = vec![plugin.clone()];
+    open(&mut app, &ctx);
+    frame(&mut app, &ctx, vec![egui::Event::Text("+echo vst2".into())]);
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let saved = &session.document().manifest()["master"]["devices"][2];
+    assert_eq!(saved["pluginId"], plugin.id.to_string());
+    assert_eq!(saved["pluginName"], "Synthetic echo");
+    assert_eq!(saved["bypassed"], true);
+}
+
 #[test]
 fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
     let ctx = Context::default();

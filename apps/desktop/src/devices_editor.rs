@@ -1388,11 +1388,7 @@ impl DeviceEditor {
                         }
                         ui.ctx().request_repaint();
                     }
-                    if title.has_focus() {
-                        ui.data_mut(|data| {
-                            data.insert_temp(egui::Id::new("palette-chain-focus"), title.id);
-                        });
-                    }
+                    keep_palette_focus(ui, &title);
                     if !expanded {
                         self.header_drag(ui, &title, card, chain, commands);
                     }
@@ -2356,8 +2352,15 @@ fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// Tells the command palette that a chain card, not a view, has the keyboard.
+fn keep_palette_focus(ui: &Ui, title: &egui::Response) {
+    if title.has_focus() {
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("palette-chain-focus"), title.id));
+    }
+}
+
 /// Master holds devices without a row in the track array.
-fn device_owner(session: &ProjectSession, track: TrackId) -> Option<(&Value, String)> {
+pub(crate) fn device_owner(session: &ProjectSession, track: TrackId) -> Option<(&Value, String)> {
     let manifest = session.document().manifest();
     if track == TrackId::MASTER {
         return Some((&manifest["master"], "Master".into()));

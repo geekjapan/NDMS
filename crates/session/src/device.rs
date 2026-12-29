@@ -39,27 +39,23 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             builtin_kind,
             index,
         } => {
-            let track = edit.track_index(*track)?;
-            insert(edit, track, *kind, *builtin_kind, *index)?;
+            if *track == TrackId::MASTER {
+                if *kind != DeviceKind::Audio {
+                    return Err(SessionError::InvalidEdit("Master takes audio effects only"));
+                }
+                insert_master(edit, *index, master_row(*builtin_kind)?)?;
+            } else {
+                let track = edit.track_index(*track)?;
+                insert(edit, track, *kind, *builtin_kind, *index)?;
+            }
         }
         AppendMasterBuiltinEffect { kind, preset } => {
-            let mut row = effect_row(DeviceKind::Audio, *kind)?;
-            if *kind == 28 {
-                return Err(SessionError::InvalidEdit(
-                    "Custom Master devices require source review",
-                ));
-            }
+            let mut row = master_row(*kind)?;
             if let Some((patch, tag)) = preset {
                 preset::apply_master(edit, *kind, &mut row, patch, tag)?;
             }
-            let master = object(&mut edit.manifest, "project")?
-                .entry("master")
-                .or_insert_with(|| json!({}));
-            if master.is_null() {
-                *master = json!({});
-            }
-            list(master, "devices")?.push(row);
-            edit.ids.master_audio_devices_mut().push(DeviceId::new());
+            let index = edit.ids.master_audio_devices_mut().len();
+            insert_master(edit, index, row)?;
         }
         MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
             let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
@@ -792,6 +788,45 @@ pub(crate) fn insert(
         rack.chains.push(ndms_racks::Chain::default());
         crate::rack_edit::stage(edit, DevicePosition { track, kind, index }, &rack)?;
     }
+    Ok(())
+}
+
+fn master_row(builtin_kind: i32) -> Result<Value, SessionError> {
+    if builtin_kind == 28 {
+        return Err(SessionError::InvalidEdit(
+            "Custom Master devices require source review",
+        ));
+    }
+    effect_row(DeviceKind::Audio, builtin_kind)
+}
+
+pub(crate) fn insert_master(
+    edit: &mut Candidate<'_>,
+    index: usize,
+    row: Value,
+) -> Result<(), SessionError> {
+    let count = edit.ids.master_audio_devices_mut().len();
+    if index > count {
+        return Err(SessionError::InvalidEdit(
+            "device destination is out of bounds",
+        ));
+    }
+    let master = object(&mut edit.manifest, "project")?
+        .entry("master")
+        .or_insert_with(|| json!({}));
+    if master.is_null() {
+        *master = json!({});
+    }
+    if index != count {
+        let mapping: Vec<_> = (0..count)
+            .map(|old| Some(old + usize::from(old >= index)))
+            .collect();
+        remap_bus(edit, LinkOwner::Master, DeviceKind::Audio, &mapping)?;
+    }
+    list(&mut edit.manifest["master"], "devices")?.insert(index, row);
+    edit.ids
+        .master_audio_devices_mut()
+        .insert(index, DeviceId::new());
     Ok(())
 }
 

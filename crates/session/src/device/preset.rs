@@ -612,6 +612,27 @@ pub(super) fn apply(
     let kind = patch.kind;
     let builtin = patch.builtin_kind;
     patch.validate()?;
+    if let (
+        PresetTarget::InPlace {
+            track: TrackId::MASTER,
+            index,
+        },
+        Some(tag),
+    ) = (target, tag)
+    {
+        let mut row = edit.manifest["master"]["devices"]
+            .get(index)
+            .ok_or(SessionError::InvalidEdit("device not found"))?
+            .clone();
+        if code(&row, DeviceKind::Audio)? != builtin {
+            return Err(SessionError::InvalidEdit(
+                "preset needs a matching built-in device",
+            ));
+        }
+        apply_master(edit, builtin, &mut row, patch, tag)?;
+        edit.manifest["master"]["devices"][index] = row;
+        return Ok(());
+    }
     let (track, index) = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
             let name = patch.instrument_track_name().ok_or(UNSUPPORTED)?;

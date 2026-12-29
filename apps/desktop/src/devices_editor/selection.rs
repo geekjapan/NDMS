@@ -281,10 +281,12 @@ impl DeviceEditor {
                             )
                             .on_hover_text(name);
                         if title.clicked() {
+                            title.request_focus();
                             self.select_card(card.id, chain, ui.input(|input| input.modifiers));
                         } else if title.secondary_clicked() && !self.is_selected(card.id) {
                             self.select_one(Some(card.id));
                         }
+                        super::keep_palette_focus(ui, &title);
                         self.header_drag(ui, &title, card, chain, commands);
                         title.context_menu(|ui| {
                             let selected: Vec<_> = cards
