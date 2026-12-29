@@ -80,9 +80,29 @@ pub struct HybridObserver {
     counters: HybridCounters,
     tracks: usize,
     total: usize,
+    inserts: Option<Arc<crate::effects::waves::Statistics>>,
 }
 
 impl HybridObserver {
+    /// Built-in insert results consumed in their originating device span.
+    pub fn callback_worker_inserts(&self) -> u64 {
+        self.inserts
+            .as_ref()
+            .map_or(0, |s| s.completed.load(Ordering::Relaxed))
+    }
+
+    pub fn insert_helpers(&self) -> usize {
+        self.inserts
+            .as_ref()
+            .map_or(0, |s| s.helpers.load(Ordering::Relaxed) as usize)
+    }
+
+    pub fn late_inserts(&self) -> u64 {
+        self.inserts
+            .as_ref()
+            .map_or(0, |s| s.late.load(Ordering::Relaxed))
+    }
+
     /// Pages published by workers for current device spans, excluding background lookahead.
     pub fn callback_worker_pages(&self) -> u64 {
         self.shared.callback_worker_pages.load(Ordering::Relaxed)
@@ -125,6 +145,12 @@ struct CachedSource {
 }
 
 impl HybridLease {
+    pub(crate) fn running(&self) -> bool {
+        let shared = &self.control.shared;
+        !shared.stopped.load(Ordering::Acquire)
+            && shared.callback.0.load(Ordering::Relaxed) != super::CallbackPages::INACTIVE
+    }
+
     pub(crate) fn seek(&self, frame: u64) {
         if self.control.shared.request.swap(frame, Ordering::AcqRel) != frame {
             self.counters.invalidate();
@@ -327,7 +353,14 @@ impl Renderer {
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        if eligible.is_empty() {
+        let waves = crate::effects::waves::Waves::prepare(
+            &mut self.mixer,
+            &self.effects,
+            &self.tracks,
+            crate::thread_clock::default_workers(),
+        );
+        let inserts = waves.as_ref().map(|w| w.mailboxes()).unwrap_or_default();
+        if eligible.is_empty() && inserts.is_empty() {
             return Ok(None);
         }
 
@@ -350,10 +383,11 @@ impl Renderer {
             lanes[selected % workers].push(source);
         }
         lanes.retain(|lane| !lane.is_empty());
+        lanes.resize_with(lanes.len().max(inserts.len()), Vec::new);
         if lanes.is_empty() {
             return Ok(None);
         }
-        let control = start_cache_lanes(lanes, frame)?;
+        let control = start_cache_lanes(lanes, frame, &inserts)?;
         if preload {
             let ready_frames = LOOKAHEAD - (frame % MIX_FRAMES as u64) as usize;
             control.wait_until_ready(frame, ready_frames, Duration::from_secs(5))?;
@@ -370,7 +404,9 @@ impl Renderer {
             counters: counters.clone(),
             tracks: control.tracks.len(),
             total: self.tracks.len(),
+            inserts: waves.as_ref().map(|w| w.statistics()),
         };
+        self.insert_waves = waves;
         self.hybrid = Some(HybridLease {
             control,
             counters,
@@ -454,6 +490,10 @@ impl Renderer {
 
     pub fn disable_device_hybrid(&mut self) {
         self.hybrid = None;
+        if let Some(mut waves) = self.insert_waves.take() {
+            waves.reclaim(&mut self.effects);
+            self.mixer.prepare_insert_waves(|_| false);
+        }
     }
 
     pub(super) fn render_hybrid_instrument(

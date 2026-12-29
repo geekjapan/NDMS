@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Same-block insert waves adapted from Nota's RenderGraphWaves.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::{
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use ndms_mixer::{InsertBatch, Mixer, Sidechain as MixerSidechain};
+
+use super::{
+    Effect, EffectId, Effects, Frame, Insert, MIX_FRAMES, NodeId, ProcessContext, Sidechain, Tail,
+};
+use crate::{
+    TrackSource,
+    midi_effects::CcRoute,
+    parallel::realtime::attached::worker_time_left,
+    parallel_schedule::{Schedule, Timing},
+};
+
+#[derive(Default)]
+pub(crate) struct Statistics {
+    pub completed: AtomicU64,
+    pub late: AtomicU64,
+    pub helpers: AtomicU64,
+}
+
+// Each mailbox has one producer. Both the worker and the caller can take an
+// unstarted job, but only the winner of the swap acquires its Box.
+#[derive(Default)]
+struct Transfer(AtomicPtr<Job>);
+
+// AtomicPtr alone would also accept a processor that was not Send.
+const _: () = {
+    const fn require_send<T: Send>() {}
+    require_send::<Job>();
+};
+
+impl Transfer {
+    fn put(&self, job: Box<Job>) {
+        debug_assert!(self.0.load(Ordering::Relaxed).is_null());
+        self.0.store(Box::into_raw(job), Ordering::Release);
+    }
+
+    fn take(&self) -> Option<Box<Job>> {
+        if self.0.load(Ordering::Acquire).is_null() {
+            return None;
+        }
+        let job = self.0.swap(ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: put only publishes Box::into_raw pointers. Each non-null
+        // pointer removed by swap transfers ownership exactly once.
+        (!job.is_null()).then(|| unsafe { Box::from_raw(job) })
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Mailbox {
+    request: Transfer,
+    response: Transfer,
+    listening: AtomicBool,
+}
+
+impl Mailbox {
+    pub(crate) fn listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn assist(&self) -> bool {
+        let Some(mut job) = self.request.take() else {
+            return false;
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
+        job.failed = result.is_err();
+        self.response.put(job);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        true
+    }
+}
+
+// No reference into the graph or callback can outlive the wait deadline.
+struct Job {
+    effect: Option<Effect>,
+    audio: [Frame; MIX_FRAMES],
+    key: [Frame; MIX_FRAMES],
+    detector: Option<(f32, f32)>,
+    frames: usize,
+    clock: ProcessContext<'static>,
+    elapsed: Duration,
+    failed: bool,
+}
+
+impl Job {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            effect: None,
+            audio: [[0.0; 2]; MIX_FRAMES],
+            key: [[0.0; 2]; MIX_FRAMES],
+            detector: None,
+            frames: 0,
+            clock: ProcessContext {
+                start_frame: 0,
+                beat: 0.0,
+                bpm: 0.0,
+                playing: true,
+                beats_per_bar: 0.0,
+                sidechain: None,
+            },
+            elapsed: Duration::ZERO,
+            failed: false,
+        })
+    }
+
+    fn run(&mut self) {
+        let began = Instant::now();
+        let sidechain = self.detector.map(|(gain_db, mix)| Sidechain {
+            frames: &self.key[..self.frames],
+            gain_db,
+            mix,
+        });
+        self.effect.as_mut().expect("dispatched insert").process(
+            &mut self.audio[..self.frames],
+            ProcessContext {
+                sidechain,
+                ..self.clock
+            },
+        );
+        self.elapsed = began.elapsed();
+    }
+}
+
+struct Lane {
+    mail: Arc<Mailbox>,
+    state: State,
+}
+
+enum State {
+    Idle(Box<Job>),
+    Pending { id: EffectId, output: usize },
+}
+
+// The dry path advances even when a wet result arrives. Its delay belongs to
+// this insert only, after the mixer's upstream and key compensation.
+#[derive(Default)]
+struct Dry {
+    ring: Vec<Frame>,
+    cursor: usize,
+}
+
+impl Dry {
+    fn advance(&mut self, frames: &mut [Frame], bypass: bool) {
+        if self.ring.is_empty() {
+            return;
+        }
+        for frame in frames {
+            let old = std::mem::replace(&mut self.ring[self.cursor], *frame);
+            if bypass {
+                *frame = old;
+            }
+            self.cursor += 1;
+            if self.cursor == self.ring.len() {
+                self.cursor = 0;
+            }
+        }
+    }
+}
+
+pub(crate) struct Waves {
+    lanes: Vec<Lane>,
+    dry: Vec<Vec<Dry>>,
+    schedule: Schedule,
+    stats: Arc<Statistics>,
+    timing: Timing,
+    start: Instant,
+    period: Duration,
+    remaining: usize,
+    waited: Duration,
+    cooldown: u8,
+}
+
+impl Waves {
+    pub(crate) fn prepare(
+        mixer: &mut Mixer,
+        effects: &Effects,
+        tracks: &[TrackSource],
+        limit: usize,
+    ) -> Option<Self> {
+        if limit == 0 {
+            return None;
+        }
+        let eligible = |id: EffectId| {
+            let NodeId::Track(track) = id.node else {
+                return false;
+            };
+            !matches!(tracks[track], TrackSource::Instrument(_))
+                && effects.leaf_effect(id).is_some_and(|e| e.id().is_some())
+                && effects.midi_keys.at(id).next().is_none()
+        };
+        let width = mixer.prepare_insert_waves(eligible);
+        if width < 2 {
+            return None;
+        }
+        let lanes = (0..limit.min(width - 1))
+            .map(|_| Lane {
+                mail: Arc::default(),
+                state: State::Idle(Job::new()),
+            })
+            .collect();
+        let dry = effects
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(track, strip)| {
+                strip
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, _)| {
+                        let id = EffectId {
+                            node: NodeId::Track(track),
+                            slot: Some(slot),
+                        };
+                        let delay = if eligible(id) { effects.latency(id) } else { 0 };
+                        Dry {
+                            ring: vec![[0.0; 2]; delay],
+                            cursor: 0,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(Self {
+            lanes,
+            dry,
+            schedule: Schedule::default(),
+            stats: Arc::default(),
+            timing: Timing::default(),
+            start: Instant::now(),
+            period: Duration::ZERO,
+            remaining: 0,
+            waited: Duration::ZERO,
+            cooldown: 0,
+        })
+    }
+
+    pub(crate) fn mailboxes(&self) -> Vec<Arc<Mailbox>> {
+        self.lanes.iter().map(|lane| lane.mail.clone()).collect()
+    }
+
+    pub(crate) fn statistics(&self) -> Arc<Statistics> {
+        self.stats.clone()
+    }
+
+    pub(crate) fn begin(&mut self, frames: usize, rate: f64) {
+        self.start = Instant::now();
+        self.period = Duration::from_secs_f64(frames as f64 / rate);
+        self.remaining = frames;
+        self.timing = Timing::default();
+        self.waited = Duration::ZERO;
+        self.cooldown = self.cooldown.saturating_sub(1);
+    }
+
+    pub(crate) fn span(&mut self, frames: usize, rate: f64) {
+        if self.remaining < frames {
+            self.begin(frames, rate);
+        }
+    }
+
+    pub(crate) fn finish(&mut self, frames: usize) {
+        self.remaining -= frames;
+        if self.remaining == 0 {
+            self.schedule.observe(
+                self.period.as_secs_f64(),
+                self.start.elapsed(),
+                &self.timing,
+            );
+            self.stats.helpers.store(
+                self.timing.lanes.saturating_sub(1) as u64,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        for dry in self.dry.iter_mut().flatten() {
+            dry.ring.fill([0.0; 2]);
+            dry.cursor = 0;
+        }
+    }
+
+    fn left(&self) -> Duration {
+        worker_time_left(
+            self.period,
+            self.schedule.serial_time(self.period),
+            self.start.elapsed(),
+            self.waited,
+        )
+    }
+
+    // An overdue result can restore its processor but never its PCM. If any
+    // input was missed in between, discard the discontinuous history too.
+    pub(crate) fn reclaim(&mut self, effects: &mut Effects) {
+        for lane in &mut self.lanes {
+            if let State::Pending { id, .. } = lane.state
+                && let Some(job) = lane
+                    .mail
+                    .response
+                    .take()
+                    .or_else(|| lane.mail.request.take())
+            {
+                lane.restore(effects, id, job);
+            }
+        }
+    }
+
+    fn collect(&mut self, index: usize, effects: &mut Effects, batch: &mut InsertBatch<'_>) {
+        let lane = &mut self.lanes[index];
+        let State::Pending { id, output } = lane.state else {
+            return;
+        };
+        if let Some(mut job) = lane.mail.request.take() {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
+            {
+                lane.restore(effects, id, job);
+                std::panic::resume_unwind(payload);
+            }
+            self.timing.task(job.elapsed);
+            batch
+                .get(output)
+                .1
+                .copy_from_slice(&job.audio[..job.frames]);
+            lane.restore(effects, id, job);
+            return;
+        }
+        let began = Instant::now();
+        let left = self.left();
+        let lane = &mut self.lanes[index];
+        let result = loop {
+            if let Some(job) = lane.mail.response.take() {
+                break Some(job);
+            }
+            if began.elapsed() >= left {
+                break None;
+            }
+            std::hint::spin_loop();
+        };
+        self.waited += began.elapsed();
+        if let Some(job) = result {
+            if !job.failed {
+                self.timing.task(job.elapsed);
+                batch
+                    .get(output)
+                    .1
+                    .copy_from_slice(&job.audio[..job.frames]);
+                self.stats.completed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stats.late.fetch_add(1, Ordering::Relaxed);
+            }
+            lane.restore(effects, id, job);
+        } else {
+            self.stats.late.fetch_add(1, Ordering::Relaxed);
+            self.cooldown = 8;
+        }
+    }
+
+    pub(crate) fn process(
+        &mut self,
+        effects: &mut Effects,
+        start: u64,
+        batch: &mut InsertBatch<'_>,
+        inputs: (&[TrackSource], &[Vec<CcRoute>]),
+        active: bool,
+    ) -> bool {
+        let (tracks, routes) = inputs;
+        let mut fault = false;
+        let phase = (active && batch.len() > 1).then(Instant::now);
+        let helpers = if self.cooldown == 0 && phase.is_some() {
+            self.schedule.helpers(self.lanes.len(), batch.len())
+        } else {
+            0
+        };
+        self.timing.lanes = self.timing.lanes.max(helpers + 1);
+        if phase.is_some() {
+            for (index, lane) in self.lanes.iter().enumerate() {
+                lane.mail
+                    .listening
+                    .store(index < helpers, Ordering::Relaxed);
+            }
+        }
+        for first in (0..batch.len()).step_by(helpers + 1) {
+            let end = (first + helpers + 1).min(batch.len());
+            let mut offered = 0;
+            let can_offer = helpers > 0 && self.cooldown == 0 && !self.left().is_zero();
+            for index in first..end {
+                let (id, frames, key, params) = batch.get(index);
+                let NodeId::Track(track) = id.node else {
+                    fault |= effects.process(id, start, frames, key, params, (tracks, &[]));
+                    continue;
+                };
+                let slot = id.slot.expect("track insert");
+                let dry = &mut self.dry[track][slot];
+                if let Some(Insert::OnWorker { reset, .. }) = &mut effects.tracks[track][slot] {
+                    *reset = true;
+                    dry.advance(frames, true);
+                    self.stats.late.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if index + 1 < end
+                    && can_offer
+                    && matches!(self.lanes[offered].state, State::Idle(_))
+                    && key.part.is_none()
+                    && params.addressed_lanes().next().is_none()
+                    && routes[track].is_empty()
+                    && effects.cv_writes.is_empty()
+                    && effects.active_parameter_previews.is_empty()
+                    && effects.clock.limit_span(start, frames.len()) == frames.len()
+                    && effects.clock.session_meters.is_empty()
+                    && let Some(Insert::Leaf(leaf)) = &effects.tracks[track][slot]
+                    && leaf.action_sender().is_none()
+                {
+                    self.lanes[offered].dispatch(effects, id, index, start, frames, key);
+                    dry.advance(frames, true);
+                    offered += 1;
+                } else {
+                    dry.advance(frames, false);
+                    let began = phase.map(|_| Instant::now());
+                    fault |=
+                        effects.process(id, start, frames, key, params, (tracks, &routes[track]));
+                    if let Some(began) = began {
+                        self.timing.task(began.elapsed());
+                    }
+                }
+            }
+            for index in 0..offered {
+                self.collect(index, effects, batch);
+            }
+        }
+        if let Some(phase) = phase {
+            self.timing.phase += phase.elapsed();
+        }
+        fault
+    }
+}
+
+impl Lane {
+    fn dispatch(
+        &mut self,
+        effects: &mut Effects,
+        id: EffectId,
+        output: usize,
+        start: u64,
+        frames: &[Frame],
+        key: MixerSidechain<'_>,
+    ) {
+        let NodeId::Track(track) = id.node else {
+            unreachable!()
+        };
+        let slot = id.slot.unwrap();
+        let clock = &effects.clock;
+        let beat = clock.tempo.frame_to_beat(start, clock.sample_rate);
+        let context = clock.context(start, beat, (frames.len(), true), None, None);
+        let latency = effects.latency(id);
+        let State::Idle(mut job) =
+            std::mem::replace(&mut self.state, State::Pending { id, output })
+        else {
+            unreachable!("one job per helper")
+        };
+        let Some(Insert::Leaf(effect)) = effects.tracks[track][slot].replace(Insert::OnWorker {
+            latency,
+            reset: false,
+        }) else {
+            unreachable!()
+        };
+        let tail = &mut effects.tails[track][slot];
+        if !matches!(tail, Tail::Untracked) && frames.iter().any(|f| *f != [0.0; 2]) {
+            *tail = Tail::Fed;
+        }
+        job.effect = Some(effect);
+        job.frames = frames.len();
+        job.audio[..frames.len()].copy_from_slice(frames);
+        job.detector = key.connected.then_some((key.gain_db, key.mix));
+        if key.connected {
+            job.key[..frames.len()].copy_from_slice(key.frames);
+        }
+        job.clock = context;
+        self.mail.request.put(job);
+    }
+
+    fn restore(&mut self, effects: &mut Effects, id: EffectId, mut job: Box<Job>) {
+        let insert = effects.insert_mut(id).expect("prepared insert");
+        let Insert::OnWorker { reset, .. } = insert else {
+            unreachable!("exclusive processor")
+        };
+        let mut effect = job.effect.take().unwrap();
+        if *reset || job.failed {
+            effect.reset();
+            job.failed = false;
+        }
+        *insert = Insert::Leaf(effect);
+        self.state = State::Idle(job);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Renderer;
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    fn graph() -> ProjectDocument {
+        let mut tracks = vec![];
+        for track in 0..6 {
+            let mut insert = json!({"builtinKind":1, "params":[-30,6,0.1,20,0,0,100,1]});
+            if track > 1 {
+                insert["sidechainSource"] = json!(track - 2);
+            }
+            tracks.push(json!({
+                "armed":true, "volume":0.2, "cue":track == 4,
+                "devices":[insert], "mainOutput":6, "sends":[0.25], "sendPre":[track == 3]
+            }));
+        }
+        tracks.push(json!({"type":3, "volume":0.5}));
+        tracks.push(json!({"type":2, "returnIndex":0}));
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
+            .unwrap()
+    }
+
+    fn render(renderer: &mut Renderer, level: f32) -> Vec<u32> {
+        let mut main = [[0.0; 2]; 8192];
+        let mut cue = main;
+        let mut taps = Vec::new();
+        renderer.begin_device_output_callback(main.len());
+        let began = renderer.begin_device_hybrid_callback();
+        renderer
+            .process_device_with_track_monitor(
+                &mut main,
+                Some(&mut cue),
+                |_, _, frames| taps.extend(frames.as_flattened().iter().map(|v| v.to_bits())),
+                |_| {},
+                Some(&mut |track, start, frames| {
+                    for (i, frame) in frames.iter_mut().enumerate() {
+                        let t = (start as usize + i) % 213;
+                        let signal = if track < 2 { level } else { 0.25 };
+                        *frame = if t < 129 {
+                            [signal, -signal * 0.5]
+                        } else {
+                            [0.0; 2]
+                        };
+                    }
+                    true
+                }),
+            )
+            .unwrap();
+        if let Some(began) = began {
+            renderer.finish_device_hybrid_callback(main.len(), began);
+        }
+        assert!(cue.iter().any(|frame| frame[0] != 0.0));
+        assert!(main.iter().any(|frame| frame[0] != 0.0));
+        taps.extend(main.into_iter().chain(cue).flatten().map(f32::to_bits));
+        taps
+    }
+
+    #[test]
+    fn same_cycle_workers_match_three_key_levels_and_resume_after_seek_and_detach() {
+        if crate::thread_clock::default_workers() == 0 {
+            return;
+        }
+        let doc = graph();
+        let prepare = || Renderer::prepare(&doc, 48_000).unwrap();
+        let mut serial = prepare();
+        let mut parallel = prepare();
+        let observer = parallel
+            .enable_device_hybrid(&doc, 0, Default::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parallel.main_latency(), 3 * 48);
+        assert_eq!(parallel.cue_latency(), 3 * 48);
+        let expected = render(&mut serial, 0.8);
+        let quiet = render(&mut prepare(), 0.0);
+        assert_ne!(expected, quiet);
+        let waves = parallel.insert_waves.as_mut().unwrap();
+        // Supply four measured-cost samples without depending on machine load.
+        let pressure = Timing {
+            work: Duration::from_millis(12),
+            peak: Duration::from_millis(3),
+            phase: Duration::from_millis(12),
+            lanes: 1,
+        };
+        for _ in 0..4 {
+            waves.schedule.observe(0.01, pressure.phase, &pressure);
+        }
+        assert_eq!(render(&mut parallel, 0.8), expected);
+        for level in [0.0, 0.5, 0.1] {
+            assert_eq!(render(&mut parallel, level), render(&mut serial, level));
+        }
+        assert_eq!(observer.stats(true).anticipative_tracks, 0);
+        assert_eq!(observer.insert_helpers(), 1);
+        assert!(observer.callback_worker_inserts() > 0);
+        assert_eq!(observer.late_inserts(), 0);
+        assert_eq!(observer.failed_workers(), 0);
+        for renderer in [&mut serial, &mut parallel] {
+            renderer.seek(177);
+        }
+        assert_eq!(render(&mut parallel, 0.2), render(&mut serial, 0.2));
+        parallel.disable_device_hybrid();
+        assert!(!observer.stats(true).active);
+        assert_eq!(render(&mut parallel, 0.1), render(&mut serial, 0.1));
+    }
+
+    #[test]
+    fn late_wet_is_discarded_and_only_the_busy_insert_uses_its_own_dry_delay() {
+        let doc = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,"tracks":[
+                {"cue":true,"mainOutput":-1,"devices":[{"builtinKind":1,"params":[-25,8,0.1,20,0,0,100,1]}]},
+                {"devices":[{"builtinKind":1,"params":[-25,8,0.1,20,0,0,100,2]}]}
+            ]
+        })).unwrap();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        let mut waves =
+            Waves::prepare(&mut renderer.mixer, &renderer.effects, &renderer.tracks, 1).unwrap();
+        assert_eq!(renderer.cue_latency(), 48);
+        assert_eq!(renderer.main_latency(), 96);
+        let mut held = None;
+        let mut main = [[0.0; 2]; 128];
+        let mut cue = main;
+        let mut expected = Renderer::prepare(&doc, 48_000).unwrap();
+        let input = |_: usize, start: u64, frames: &mut [Frame]| {
+            frames.fill([0.0; 2]);
+            if start == 0 {
+                frames[3] = [0.5; 2];
+                frames[112] = [-0.25; 2];
+            }
+        };
+        waves.begin(128, 48_000.0);
+        renderer.mixer.process_insert_waves(
+            0,
+            &mut main,
+            (Some(&mut cue), None),
+            (&mut (), |_, track, start, frames, _, _| {
+                input(track, start, frames)
+            }),
+            |_, start, mut batch| {
+                let (id, frames, key, _) = batch.get(0);
+                waves.lanes[0].dispatch(&mut renderer.effects, id, 0, start, frames, key);
+                waves.dry[0][0].advance(frames, true);
+                held = waves.lanes[0].mail.request.take();
+                let (id, frames, key, params) = batch.get(1);
+                renderer
+                    .effects
+                    .process(id, start, frames, key, params, (&renderer.tracks, &[]));
+                // Simulate a preempted owner and an already spent callback grant.
+                waves.waited = waves.period;
+                assert!(waves.left().is_zero());
+                waves.collect(0, &mut renderer.effects, &mut batch);
+            },
+            (|_, _, _| {}, |_, _, _| {}, |_, _| {}),
+        );
+        assert_eq!(cue[51], [0.5; 2]);
+        assert_eq!(cue.iter().filter(|s| **s != [0.0; 2]).count(), 1);
+        assert_eq!(renderer.strip_latency(NodeId::Track(0)), Some(48));
+        let mut expected_main = [[0.0; 2]; 128];
+        let mut expected_cue = expected_main;
+        let mut monitor = |track, start, frames: &mut [Frame]| {
+            input(track, start, frames);
+            true
+        };
+        expected
+            .process_device_with_track_monitor(
+                &mut expected_main,
+                Some(&mut expected_cue),
+                |_, _, _| {},
+                |_| {},
+                Some(&mut monitor),
+            )
+            .unwrap();
+        assert_ne!(cue, expected_cue);
+        assert_eq!(main, expected_main);
+        assert_ne!(main[99], [0.0; 2]);
+        let mut returned = held.unwrap();
+        returned.run();
+        waves.lanes[0].mail.response.put(returned);
+        renderer.insert_waves = Some(waves);
+        renderer.position = 128;
+        for (graph, output, cue) in [
+            (&mut renderer, &mut main, &mut cue),
+            (&mut expected, &mut expected_main, &mut expected_cue),
+        ] {
+            graph
+                .process_device_with_track_monitor(
+                    output,
+                    Some(cue),
+                    |_, _, _| {},
+                    |_| {},
+                    Some(&mut monitor),
+                )
+                .unwrap();
+        }
+        assert_ne!(cue[32], [0.0; 2]);
+        assert_eq!(cue, expected_cue);
+        assert_eq!(main, expected_main);
+        let waves = renderer.insert_waves.as_ref().unwrap();
+        assert_eq!(waves.stats.late.load(Ordering::Relaxed), 1);
+        assert_eq!(waves.stats.completed.load(Ordering::Relaxed), 0);
+    }
+}

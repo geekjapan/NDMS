@@ -43,6 +43,7 @@ pub mod system_usage;
 mod thread_clock;
 pub use thread_clock::thread_cpu_nanos;
 mod parallel;
+mod parallel_schedule;
 pub mod workgroup;
 pub use parallel::{
     AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
@@ -274,6 +275,7 @@ pub struct Renderer {
     silent_monitor_inputs: Vec<usize>,
     hardware_monitor_routes: Vec<(HardwareMonitorRoute, usize)>,
     hybrid: Option<parallel::HybridLease>,
+    insert_waves: Option<effects::waves::Waves>,
     mixer: Mixer,
     effects: Effects,
     midi_cc: Vec<Vec<midi_effects::CcRoute>>,
@@ -868,6 +870,9 @@ impl Renderer {
             .as_ref()
             .filter(|_| !offline && !output.is_empty())
             .and_then(|clock| clock.begin_span(output.len()));
+        if let Some(waves) = &mut self.insert_waves {
+            waves.span(output.len(), self.sample_rate);
+        }
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
             midi.begin_live_block(self.position, preview, &self.tracks);
@@ -1075,6 +1080,10 @@ impl Renderer {
                 mixer_meter.begin(output.len(), *sample_rate);
             }
             let mut insert_fault = false;
+            let waves = &mut self.insert_waves;
+            if let Some(waves) = waves {
+                waves.reclaim(effects);
+            }
             if let Some(pool) = offline_pool.as_mut() {
                 let eligible =
                     !preview && monitor.is_none() && hybrid.is_none() && modulation.is_none();
@@ -1120,7 +1129,7 @@ impl Renderer {
                 );
             }
             let offline = effects.offline;
-            mixer.process_observed_rack_keyed_sources(
+            mixer.process_insert_waves(
                 start,
                 output,
                 (cue.as_deref_mut(), click),
@@ -1208,20 +1217,35 @@ impl Renderer {
                         }
                     },
                 ),
-                |tracks, id, start, frames, key, params| {
-                    let routes = match id.node {
-                        NodeId::Track(track) => midi_cc[track].as_slice(),
-                        NodeId::Master => &[],
-                    };
-                    insert_fault |=
-                        effects.process(id, start, frames, key, params, (tracks, routes));
-                    if let (Some(activity), Some(slot)) = (activity, id.slot) {
-                        activity.audio_effect(
-                            id.node,
-                            slot,
-                            frames,
-                            key.connected.then_some(key.frames),
-                        );
+                |tracks, start, mut batch| {
+                    if let Some(waves) = waves {
+                        let active =
+                            !preview && !offline && hybrid.as_ref().is_some_and(|h| h.running());
+                        insert_fault |=
+                            waves.process(effects, start, &mut batch, (tracks, midi_cc), active);
+                    } else {
+                        for index in 0..batch.len() {
+                            let (id, frames, key, params) = batch.get(index);
+                            let routes = match id.node {
+                                NodeId::Track(track) => midi_cc[track].as_slice(),
+                                NodeId::Master => &[],
+                            };
+                            insert_fault |=
+                                effects.process(id, start, frames, key, params, (tracks, routes));
+                        }
+                    }
+                    if let Some(activity) = activity {
+                        for index in 0..batch.len() {
+                            let (id, frames, key, _) = batch.get(index);
+                            if let Some(slot) = id.slot {
+                                activity.audio_effect(
+                                    id.node,
+                                    slot,
+                                    frames,
+                                    key.connected.then_some(key.frames),
+                                );
+                            }
+                        }
                     }
                 },
                 (
@@ -1254,6 +1278,9 @@ impl Renderer {
                     },
                 ),
             );
+            if let Some(waves) = waves {
+                waves.finish(output.len());
+            }
             *custom_fault |= insert_fault;
         }
         if let Some(midi) = &mut self.midi {
@@ -1479,6 +1506,9 @@ impl Renderer {
     /// Keep one pan-law ramp and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
         self.begin_master_pan_callback(frames);
+        if let Some(waves) = &mut self.insert_waves {
+            waves.begin(frames, self.sample_rate);
+        }
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -1604,6 +1634,9 @@ impl Renderer {
         } else {
             self.preview_frame = None;
             self.effects.reset();
+            if let Some(waves) = &mut self.insert_waves {
+                waves.reset();
+            }
         }
         for (index, track) in self.tracks.iter_mut().enumerate() {
             if session_seek
