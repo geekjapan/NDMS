@@ -495,6 +495,12 @@ impl Processor for Delay {
             .ceil() as u64
     }
 
+    fn prepare_offline_span(&mut self, _span: &mut usize) {
+        if let Some(meter) = &mut self.meter {
+            meter.prepare_offline_span();
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
