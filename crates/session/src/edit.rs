@@ -665,8 +665,18 @@ impl<'a> Candidate<'a> {
                 start,
                 length,
                 velocity,
+            }
+            | CreateMutedNote {
+                clip,
+                pitch,
+                start,
+                length,
+                velocity,
             } => {
-                let note = authored_note(*pitch, *start, *length, *velocity)?;
+                let mut note = authored_note(*pitch, *start, *length, *velocity)?;
+                if matches!(command, CreateMutedNote { .. }) {
+                    note["muted"] = Value::Bool(true);
+                }
                 let position = self.clip_position(*clip)?;
                 self.edit_notes(position, NoteEdit::Append(&[note]))?;
             }
@@ -1316,6 +1326,7 @@ impl<'a> Candidate<'a> {
             !matches!(
                 command,
                 CreateNote { .. }
+                    | CreateMutedNote { .. }
                     | MoveNote { .. }
                     | MoveNotes { .. }
                     | DuplicateNote { .. }

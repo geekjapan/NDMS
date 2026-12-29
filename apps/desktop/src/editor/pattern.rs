@@ -95,7 +95,7 @@ pub(super) struct Pattern {
     held_row: Option<RowTarget>,
     row_menu: Option<RowMenu>,
     pub(super) audition: Option<(usize, u8)>,
-    solo_restore: BTreeSet<NoteId>,
+    solo_restore: Option<BTreeSet<NoteId>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,15 @@ struct Hit {
     beat: f64,
     velocity: f64,
     muted: bool,
+}
+
+fn soloed_pitch(hits: &BTreeMap<u8, Vec<Hit>>) -> Option<u8> {
+    let mut playing = hits
+        .iter()
+        .filter(|(_, row)| row.iter().any(|hit| !hit.muted));
+    let (&pitch, row) = playing.next()?;
+    (hits.len() > 1 && playing.next().is_none() && row.iter().all(|hit| !hit.muted))
+        .then_some(pitch)
 }
 
 #[derive(Default)]
@@ -247,6 +256,7 @@ impl Pattern {
             ui.label(secondary("Pattern rows are unavailable for this track."));
             return;
         };
+        let solo = soloed_pitch(&hits);
         let layout = Rows::new(target.track.id, &mut meta, pads, &hits);
         if pads.is_some() && layout.all.is_empty() {
             self.cancel();
@@ -483,6 +493,8 @@ impl Pattern {
             ui.spacing_mut().button_padding = vec2(3.0, 1.0);
             for &row in &rows[visible] {
                 let pitch = row.pitch;
+                let muted = hits.get(&pitch).is_some_and(|row| row.iter().all(|hit| hit.muted));
+                let new_muted = muted || solo.is_some_and(|p| p != pitch);
                 ui.push_id(pitch, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -550,7 +562,7 @@ impl Pattern {
                                         });
                                     menu_shown = egui::Popup::is_id_open(ui.ctx(), menu.popup);
                                 }
-                                row_buttons(ui, pitch, &hits, &mut self.solo_restore, out);
+                                row_buttons(ui, pitch, &hits, muted, solo, &mut self.solo_restore, out);
                                 if let Some(res) = resolution_picker(
                                     ui,
                                     "row-resolution",
@@ -589,6 +601,15 @@ impl Pattern {
                             }
                         }
                         let row = (pitch, *resolution, first, end, beat_width);
+                        let create = |start: f64, velocity| {
+                            let clip = target.id;
+                            let length = (length - start).min(step_beats);
+                            if new_muted {
+                                Command::CreateMutedNote { clip, pitch, start, length, velocity }
+                            } else {
+                                Command::CreateNote { clip, pitch, start, length, velocity }
+                            }
+                        };
                         let mut rects = Vec::with_capacity(cells.len());
                         ui.push_id((first.to_bits(), resolution.ticks, stamp.generation), |ui| {
                             for (index, cell) in cells.iter().enumerate() {
@@ -597,13 +618,6 @@ impl Pattern {
                                 let duration = (length - start).min(step_beats);
                                 let visible = start.max(first)..(start + duration).min(end);
                                 let width = (visible.end - visible.start) as f32 * beat_width;
-                                let create = |velocity| Command::CreateNote {
-                                    clip: target.id,
-                                    pitch,
-                                    start,
-                                    length: duration,
-                                    velocity,
-                                };
                                 let preview = self.stroke.as_ref().and_then(|stroke| {
                                     (stroke.row == row && stroke.viewport == viewport)
                                         .then_some(stroke)
@@ -648,7 +662,7 @@ impl Pattern {
                                 cell.controls(
                                     ui,
                                     &response,
-                                    create,
+                                    |velocity| create(start, velocity),
                                     cancelled || self.stroke.is_some(),
                                     out,
                                 );
@@ -673,13 +687,7 @@ impl Pattern {
                                     cells[index].write(
                                         mode,
                                         velocity,
-                                        |velocity| Command::CreateNote {
-                                            clip: target.id,
-                                            pitch,
-                                            start,
-                                            length: (length - start).min(step_beats),
-                                            velocity,
-                                        },
+                                        |velocity| create(start, velocity),
                                         out,
                                     );
                                 }
@@ -820,15 +828,14 @@ fn row_buttons(
     ui: &mut Ui,
     pitch: u8,
     hits: &BTreeMap<u8, Vec<Hit>>,
-    solo_restore: &mut BTreeSet<NoteId>,
+    muted: bool,
+    soloed: Option<u8>,
+    solo_restore: &mut Option<BTreeSet<NoteId>>,
     out: &mut Vec<Command>,
 ) {
     let row = hits.get(&pitch).map_or(&[][..], Vec::as_slice);
-    let muted = !row.is_empty() && row.iter().all(|hit| hit.muted);
-    let playing = |row: &[Hit]| row.iter().any(|hit| !hit.muted);
     let any_other = hits.keys().any(|&p| p != pitch);
-    let other_playing = hits.iter().any(|(&p, row)| p != pitch && playing(row));
-    let solo = any_other && !row.is_empty() && row.iter().all(|hit| !hit.muted) && !other_playing;
+    let solo = soloed == Some(pitch);
     let set_mute = |hit: &Hit, mute| {
         (hit.muted != mute).then_some(Command::SetNoteMute {
             note: hit.id,
@@ -841,7 +848,7 @@ fn row_buttons(
         .on_hover_text(format!("Mute {}", note_name(pitch)))
         .clicked()
     {
-        solo_restore.clear();
+        *solo_restore = None;
         out.extend(row.iter().filter_map(|hit| set_mute(hit, !muted)));
     }
     if ui
@@ -850,21 +857,21 @@ fn row_buttons(
         .clicked()
     {
         if solo {
+            let previous = solo_restore.take().unwrap_or_default();
             out.extend(
                 hits.values()
                     .flatten()
-                    .filter_map(|hit| set_mute(hit, solo_restore.contains(&hit.id))),
+                    .filter_map(|hit| set_mute(hit, previous.contains(&hit.id))),
             );
-            solo_restore.clear();
         } else {
-            let prior_solo = hits.values().filter(|row| playing(row)).count() == 1;
-            if !prior_solo || solo_restore.is_empty() {
-                *solo_restore = hits
-                    .values()
-                    .flatten()
-                    .filter(|hit| hit.muted)
-                    .map(|hit| hit.id)
-                    .collect();
+            if soloed.is_none() || solo_restore.is_none() {
+                *solo_restore = Some(
+                    hits.values()
+                        .flatten()
+                        .filter(|hit| hit.muted)
+                        .map(|hit| hit.id)
+                        .collect(),
+                );
             }
             for (&p, notes) in hits {
                 out.extend(notes.iter().filter_map(|hit| set_mute(hit, p != pitch)));
