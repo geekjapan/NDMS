@@ -557,3 +557,38 @@ fn f2014_compact_filter_tabs_between_the_graph_and_readouts() {
         song.apply(song.stamp(), &edits).unwrap();
     }
 }
+
+#[test]
+fn large_modulation_cards_offer_one_rate_and_no_generic_selectors() {
+    for kind in [9, 23, 24, 25, 3] {
+        let ctx = editor::test_context();
+        ctx.enable_accesskit();
+        let song = panel::session(kind);
+        let track = song.track_id(0).unwrap();
+        let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut editor = DeviceEditor::default();
+        editor.select_one(Some(device));
+        let (output, commands) =
+            editor::frame_with_events_at_height(&ctx, &mut editor, &song, track, vec![], 2500.);
+        assert!(commands.is_empty());
+        let update = output.platform_output.accesskit_update.unwrap();
+        let numbers: Vec<_> = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.supports_action(Action::SetValue))
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        if kind == 3 {
+            assert!(numbers.contains(&"Feedback"), "{kind} {numbers:?}");
+            continue;
+        }
+        assert_eq!(
+            numbers.iter().filter(|v| **v == "Rate").count(),
+            1,
+            "{kind} {numbers:?}"
+        );
+        for label in ["Waveform", "Sync", "Division", "Stages", "Mode", "View"] {
+            assert!(!numbers.contains(&label), "{kind} {numbers:?}");
+        }
+    }
+}

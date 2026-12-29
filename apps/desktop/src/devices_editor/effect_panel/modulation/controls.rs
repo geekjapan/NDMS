@@ -125,20 +125,20 @@ impl<const N: usize> Lfo<N> {
     }
 }
 
-pub(in crate::devices_editor::effect_panel) fn sections(
+pub(in crate::devices_editor::effect_panel) fn sections<T>(
     ui: &mut Ui,
     panel: &mut Panel<'_>,
-    graph: impl FnOnce(&mut Ui, &mut Panel<'_>),
-    side: impl FnOnce(&mut Ui, &mut Panel<'_>),
+    graph: impl FnOnce(&mut Ui, &mut Panel<'_>) -> T,
+    side: impl FnOnce(&mut Ui, &mut Panel<'_>, T),
 ) {
     if ui.available_width() >= 550. {
         ui.columns(2, |columns| {
-            graph(&mut columns[0], panel);
-            side(&mut columns[1], panel);
+            let readings = graph(&mut columns[0], panel);
+            side(&mut columns[1], panel, readings);
         });
     } else {
-        graph(ui, panel);
-        side(ui, panel);
+        let readings = graph(ui, panel);
+        side(ui, panel, readings);
     }
 }
 
@@ -147,9 +147,7 @@ const STAGES: [&str; 5] = ["2", "4", "6", "8", "12"];
 
 pub(super) fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, compact: Option<&Controls>) {
     let lfo = if phaser { &PHASER } else { &FLANGER };
-    let graph = |ui: &mut Ui, panel: &mut Panel<'_>| {
-        super::sweep(ui, panel, phaser, lfo.hz(panel));
-    };
+    let graph = |ui: &mut Ui, panel: &mut Panel<'_>| super::sweep(ui, panel, phaser, lfo.hz(panel));
     if let Some(controls) = compact {
         graph(ui, panel);
         if phaser {
@@ -181,7 +179,7 @@ pub(super) fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, compact: O
         ui,
         panel,
         |ui, panel| {
-            graph(ui, panel);
+            let readings = graph(ui, panel);
             controls.segments(ui, panel, 5, "Waveform", &WAVES);
             if phaser {
                 ui.label("Stages");
@@ -209,14 +207,16 @@ pub(super) fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, compact: O
                     Dial::new(2, "Depth"),
                 ],
             );
+            readings
         },
-        |ui, panel| {
+        |ui, panel, readings| {
             lfo.large(
                 ui,
                 panel,
                 &controls,
                 vec![Dial::new(8, "Stereo"), Dial::new(4, "Dry/wet")],
             );
+            readings.show(ui);
         },
     );
 }
@@ -225,8 +225,9 @@ pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Contro
     let on = panel.card.value["bypassed"] != true;
     let mode = selector(panel.value(1), 2);
     let graph = |ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls| {
-        super::chorus(ui, panel, on);
+        let readings = super::chorus(ui, panel, on);
         controls.segments(ui, panel, 1, "Mode", &["Classic", "Ensemble", "Vibrato"]);
+        readings
     };
     if let Some(controls) = compact {
         graph(ui, panel, controls);
@@ -247,7 +248,7 @@ pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Contro
         ui,
         panel,
         |ui, panel| {
-            graph(ui, panel, &controls);
+            let readings = graph(ui, panel, &controls);
             let mut dials = vec![Dial::new(6, "Amount")];
             if mode != 1 {
                 dials.push(Dial::new(4, "Offset"));
@@ -256,8 +257,9 @@ pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Contro
             if mode == 1 {
                 ui.label("Offset · 3 × 120°");
             }
+            readings
         },
-        |ui, panel| {
+        |ui, panel, readings| {
             let state = if !on {
                 "bypass"
             } else if mode == 2 {
@@ -283,6 +285,7 @@ pub(super) fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Contro
             if mode == 2 {
                 ui.label("Dry/wet · wet only");
             }
+            readings.show(ui);
         },
     );
 }

@@ -91,7 +91,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 &[Dial::new(AMOUNT, "Amount"), Dial::new(PHASE, "Phase")],
             );
         },
-        |ui, panel| {
+        |ui, panel, ()| {
             let shape = if (panel.value(2) * 4.).round() == 4. {
                 "Glide"
             } else {

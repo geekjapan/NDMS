@@ -330,3 +330,69 @@ fn every_note_selects_the_matching_tempo_division_on_its_own_card() {
         }
     }
 }
+
+#[test]
+fn sweep_readouts_follow_polarity_and_keep_null_depth_without_a_notch() {
+    let mut flanger = Editor::new(23);
+    flanger.at("First L notch 200 Hz");
+    flanger.at("Null −13.7 dB");
+    flanger.at("positive · L 2.50 · R 2.50 ms");
+    flanger.press("−", 3, 0.5 - 0.7 / 1.9);
+    flanger.at("First L notch 399 Hz");
+    flanger.at("negative · L 2.50 · R 2.50 ms");
+
+    let mut phaser = Editor::new(24);
+    phaser.type_value("Feedback", "-70%", 3, 0.5 - 0.7 / 1.9);
+    phaser.press("2", 9, 0.);
+    phaser.at("First L notch —");
+    phaser.at("Null −13.7 dB");
+    phaser.press("4", 9, 0.25);
+    phaser.at("First L notch 800 Hz");
+    let chorus = Editor::new(25);
+    chorus.at("Delay 6.00–10.00 ms");
+    chorus.at("Detune ±17.3 ct");
+}
+
+#[test]
+fn compact_synced_rate_edits_the_division_and_view_is_silent() {
+    for (kind, sync, view, sixteenth, half) in [
+        (9, 6, 8, 13. / 15., 4. / 15.),
+        (23, 6, 9, 1., 2. / 8.),
+        (24, 6, 10, 1., 3. / 8.),
+        (25, 2, 11, 1., 3. / 8.),
+    ] {
+        let mut editor = Editor::new(kind);
+        editor.press("Sync", sync, 1.);
+        editor.press("1/16", sync + 1, sixteenth);
+        let large = render(&editor.song).0;
+        let song = &mut editor.song;
+        let device = song
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: view,
+                value: 1.,
+            }],
+        )
+        .unwrap();
+        assert_eq!(render(song).0, large);
+        editor.absent("Rate Hz");
+        let at = editor.at("1/16");
+        assert!(
+            editor
+                .draw(click(at, PointerButton::Primary, Modifiers::NONE))
+                .1
+                .is_empty()
+        );
+        editor.draw(vec![]);
+        editor.verify_sound_and_history(|ui| ui.press("1/2", sync + 1, half));
+        editor.at("1/2");
+    }
+}
