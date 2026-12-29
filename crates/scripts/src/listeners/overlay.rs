@@ -33,6 +33,21 @@ impl Overlay {
 }
 
 impl ListenerSession {
+    /// An explicit tempo write takes over automation even at the nominal project BPM.
+    pub fn preview_tempo(&self, session: &ProjectSession) -> Option<f64> {
+        self.preview(session)?;
+        self.preview
+            .as_ref()?
+            .batches
+            .iter()
+            .rev()
+            .flat_map(|batch| batch.changes.iter().rev())
+            .find_map(|change| match change.command {
+                Command::SetTempo { bpm } => Some(bpm),
+                _ => None,
+            })
+    }
+
     // Keep commands in invocation order. Solo can depend on an earlier mute.
     // A manual edit to the underlying control always takes precedence.
     fn carry(

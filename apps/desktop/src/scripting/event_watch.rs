@@ -215,7 +215,8 @@ impl EventWatch {
     fn update_controls(&mut self, session: &ProjectSession) {
         if let Some(preview) = self.listener.preview(session) {
             self.mix = mix_changes(session, preview);
-            self.graph = ListenerGraph::changes(session, preview);
+            self.graph =
+                ListenerGraph::changes(session, preview, self.listener.preview_tempo(session));
         }
     }
 
@@ -368,9 +369,7 @@ impl EventWatch {
             let before = session.document().manifest();
             let after = preview.manifest();
             let transport = &after["transport"];
-            if transport["bpm"] != before["transport"]["bpm"]
-                && let Some(bpm) = transport["bpm"].as_f64()
-            {
+            if let Some(bpm) = self.listener.preview_tempo(session) {
                 ui.label(format!("Preview tempo {bpm} BPM"));
             }
             if ["loopOn", "loopStart", "loopEnd"]

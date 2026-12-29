@@ -2290,8 +2290,13 @@ impl Playback {
         let Some(output) = &mut self.output else {
             return;
         };
-        let frame = tempo.beat_to_frame(beat, output.sample_rate());
-        output.control().seek(frame);
+        if self.listener_graph.transport.is_empty() {
+            let frame = tempo.beat_to_frame(beat, output.sample_rate());
+            output.control().seek(frame);
+        } else {
+            // A stop handler's clock can still be active on the first block.
+            output.control().seek_beat(beat);
+        }
         self.external_midi.playing(true);
         output.control().play();
         self.error = None;

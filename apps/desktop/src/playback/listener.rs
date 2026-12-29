@@ -12,7 +12,11 @@ pub(crate) struct ListenerGraph {
 }
 
 impl ListenerGraph {
-    pub(crate) fn changes(session: &ProjectSession, preview: &ProjectDocument) -> Self {
+    pub(crate) fn changes(
+        session: &ProjectSession,
+        preview: &ProjectDocument,
+        tempo: Option<f64>,
+    ) -> Self {
         let before = session.document().manifest();
         let after = preview.manifest();
         let mut graph = Self::default();
@@ -23,7 +27,10 @@ impl ListenerGraph {
                 }
             }
         }
-        for key in ["bpm", "loopOn", "loopStart", "loopEnd"] {
+        if let Some(bpm) = tempo {
+            graph.transport.push(("bpm", Value::from(bpm)));
+        }
+        for key in ["loopOn", "loopStart", "loopEnd"] {
             if after["transport"][key] != before["transport"][key] {
                 graph.transport.push((key, after["transport"][key].clone()));
             }

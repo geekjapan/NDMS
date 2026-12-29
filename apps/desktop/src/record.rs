@@ -948,7 +948,16 @@ impl Desktop {
         self.tick_joined_slots(ctx, &mut finalize);
         if let Phase::Authorizing(receiver, expected, intent) = &self.recording.phase {
             if self.playback.listener_restore_pending() {
-                ctx.request_repaint_after(Duration::from_millis(10));
+                if !self.playback.preparing
+                    && let Some(error) = &self.playback.error
+                {
+                    self.recording.message =
+                        Some(format!("Could not restore playback for recording. {error}"));
+                    self.recording.phase = Phase::Idle;
+                    self.finish_mcp_authorization(Err(ndms_mcp::HostRequestError::Unavailable));
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(10));
+                }
                 return;
             }
             let (expected, intent) = (*expected, *intent);
