@@ -900,6 +900,18 @@ impl InstrumentRack {
         self.latent
     }
 
+    /// Set the signature's numerator for the next processing span.
+    pub fn set_bar_numerator(&mut self, numerator: u32) {
+        for branch in &mut self.branches {
+            if let Some(Source::Drum(nested)) = &mut branch.source {
+                nested.set_bar_numerator(numerator);
+            }
+            for effect in &mut branch.effects {
+                effect.set_bar_numerator(numerator);
+            }
+        }
+    }
+
     pub fn observe_nested_drums(&mut self, mut register: impl FnMut(usize, RackReadback)) {
         for (index, branch) in self.branches.iter_mut().enumerate() {
             if let Some(Source::Drum(nested)) = &mut branch.source {

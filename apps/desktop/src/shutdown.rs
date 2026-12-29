@@ -18,12 +18,17 @@ use crate::{Desktop, ExportError, Transition};
 mod tests;
 
 const LIMIT: Duration = Duration::from_secs(2);
+/// The last snapshot holds edits that nothing else has. A slow disk gets the time to write
+/// it, and only one that has stopped answering ends the wait.
+const SNAPSHOT_LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(16);
 
 type Outcome = Result<(), &'static str>;
 
 struct Pending {
     name: &'static str,
+    /// The end of this job's own wait, in place of the shared one.
+    deadline: Option<Instant>,
     poll: Box<dyn FnMut() -> Option<Outcome>>,
 }
 
@@ -115,6 +120,7 @@ impl Shutdown {
     ) {
         self.pending.push(Pending {
             name,
+            deadline: None,
             poll: Box::new(poll),
         });
     }
@@ -151,8 +157,11 @@ impl Shutdown {
     }
 
     fn poll(&mut self, now: Instant) -> bool {
-        let expired = self.deadline.is_some_and(|deadline| now >= deadline);
         self.pending.retain_mut(|job| {
+            let expired = job
+                .deadline
+                .or(self.deadline)
+                .is_some_and(|deadline| now >= deadline);
             match (job.poll)() {
                 None if !expired => return true,
                 None => self.failures.record(job.name, "timed out"),
@@ -295,9 +304,14 @@ impl Desktop {
                 .name("ndms-final-snapshot".into())
                 .spawn(move || recovery.autosave(&document, origin.as_deref()));
             match write {
-                Ok(handle) => self.shutdown.join("final autosave", handle, |result| {
-                    result.map(|_| ()).map_err(|_| "failed")
-                }),
+                Ok(handle) => {
+                    self.shutdown.join("final autosave", handle, |result| {
+                        result.map(|_| ()).map_err(|_| "failed")
+                    });
+                    if let Some(job) = self.shutdown.pending.last_mut() {
+                        job.deadline = Some(Instant::now() + SNAPSHOT_LIMIT);
+                    }
+                }
                 Err(_) => self.shutdown.failed("final autosave"),
             }
         }

@@ -257,6 +257,11 @@ pub trait Processor: Send + std::any::Any {
         }
     }
 
+    /// The numerator of the signature at the next processing span. Nota's Strata and Auto
+    /// Shift count a bar as that many quarter beats, whatever the denominator, and every
+    /// other device by [`ProcessContext::beats_per_bar`]. Without it they use that too.
+    fn set_bar_numerator(&mut self, _numerator: u32) {}
+
     /// Read-only CV value from the last completed processing span.
     fn cv_output(&self, _index: u32) -> Option<f32> {
         None
@@ -737,6 +742,13 @@ impl Effect {
     pub fn set_midi_key(&mut self, key: MidiKey) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_midi_key(key);
+        }
+    }
+
+    /// Set the signature's numerator for the next processing span.
+    pub fn set_bar_numerator(&mut self, numerator: u32) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_bar_numerator(numerator);
         }
     }
 

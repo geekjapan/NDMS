@@ -12,6 +12,7 @@ use super::Playback;
 pub(crate) struct SlotCountIn {
     meter: ndms_transport::MeterMarker,
     pulse_frames: f64,
+    beat_frames: f64,
     pub(crate) frames: u64,
 }
 
@@ -62,8 +63,19 @@ impl SlotCountIn {
         Ok(Self {
             meter,
             pulse_frames: bar_frames / f64::from(meter.pulses_per_bar()),
+            beat_frames: bar_frames / f64::from(meter.numerator),
             frames: (bar_frames * f64::from(bars)).round() as u64,
         })
+    }
+
+    /// Negative bars that count up to the start, such as −2.1 to −1.4 in 4/4
+    /// (Nota TransportViewModel.cs 396-405 at ea4778c2).
+    fn readout(self, remaining: u64) -> String {
+        let per_bar = self.meter.numerator;
+        // The beat that is sounding counts as left.
+        let left = (remaining as f64 / self.beat_frames - 1e-6).ceil().max(1.0) as u32;
+        let (bar, beat) = (left.div_ceil(per_bar), per_bar - (left - 1) % per_bar);
+        format!("\u{2212}{bar}.{beat}")
     }
 
     fn mixer(
@@ -89,6 +101,12 @@ impl SlotCountIn {
 }
 
 impl Playback {
+    /// The position readout while a count-in runs.
+    pub(crate) fn count_in_readout(&self) -> Option<String> {
+        let remaining = self.output.as_ref()?.count_in_remaining();
+        (remaining != 0).then(|| self.count_in.map(|count| count.readout(remaining)))?
+    }
+
     pub(crate) fn recording_preview_control(&mut self) -> Option<&mut ndms_realtime::Control> {
         Some(self.output.as_mut()?.control())
     }
@@ -444,6 +462,7 @@ impl Playback {
                 follow_session,
             )
             .map_err(|error| error.to_string())?;
+        self.count_in = Some(plan.count);
         self.external_midi.playing(true);
         self.transport_changed();
         self.arrangement_bus_recording = true;
@@ -588,6 +607,7 @@ impl Playback {
                 mixer,
             )
             .map_err(|error| error.to_string())?;
+        self.count_in = Some(count_in);
         self.external_midi.playing(true);
         self.transport_changed();
         self.slot_recording_started_transport = true;
@@ -912,6 +932,51 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    /// TransportViewModel.cs 396-405 and RenderSessionAndMonitor.cpp 639-665: beats of the
+    /// signature at the start, counted up to −1.last. The sounding beat counts as left.
+    #[test]
+    fn a_count_in_reads_as_negative_bars_of_the_signature_at_its_start() {
+        let session = |transport: Value| {
+            ProjectSession::new(
+                ProjectDocument::new()
+                    .with_manifest(json!({"formatVersion": 39, "transport": transport}))
+                    .unwrap(),
+            )
+        };
+        let read = |session: &ProjectSession, start: f64, bars: u8, beat_frames: u64| {
+            let count = SlotCountIn::new(session, start, 120.0, 48_000, bars).unwrap();
+            assert_eq!(count.frames % beat_frames, 0);
+            (0..count.frames / beat_frames)
+                .map(|beat| {
+                    let first = count.frames - beat * beat_frames;
+                    let shown = count.readout(first);
+                    assert_eq!(count.readout(first - beat_frames + 1), shown);
+                    shown.replace('\u{2212}', "-")
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let four = session(json!({"bpm": 120}));
+        assert_eq!(
+            read(&four, 0.0, 2, 24_000),
+            "-2.1 -2.2 -2.3 -2.4 -1.1 -1.2 -1.3 -1.4"
+        );
+        let eighths = session(json!({
+            "bpm": 120, "timeSigNumerator": 7, "timeSigDenominator": 8
+        }));
+        assert_eq!(
+            read(&eighths, 0.0, 1, 12_000),
+            "-1.1 -1.2 -1.3 -1.4 -1.5 -1.6 -1.7"
+        );
+        // Eight clicks a bar still read as the marker's three beats.
+        let marked = session(json!({"bpm": 120, "meterMarkers": [
+            {"bar": 0, "numerator": 4, "denominator": 4},
+            {"bar": 1, "numerator": 3, "denominator": 4, "clickCount": 8}
+        ]}));
+        assert_eq!(read(&marked, 0.0, 1, 24_000), "-1.1 -1.2 -1.3 -1.4");
+        assert_eq!(read(&marked, 4.0, 1, 24_000), "-1.1 -1.2 -1.3");
     }
 
     #[test]

@@ -90,6 +90,7 @@ struct Strata {
     count_left: f64,
     last_bpm: f64,
     last_beats: f64,
+    bar_numerator: Option<u32>,
     first_loop_tempo: u32,
     instance: u32,
 }
@@ -196,6 +197,7 @@ pub(super) fn prepare(
         count_left: 0.0,
         last_bpm: 120.0,
         last_beats: 4.0,
+        bar_numerator: None,
         first_loop_tempo: 0,
         instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
     };
@@ -357,6 +359,10 @@ impl Strata {
 }
 
 impl Processor for Strata {
+    fn set_bar_numerator(&mut self, numerator: u32) {
+        self.bar_numerator = Some(numerator);
+    }
+
     fn is_idle(&self) -> bool {
         self.quiet.elapsed(0)
     }
@@ -366,7 +372,11 @@ impl Processor for Strata {
         let gain = 10.0_f32.powf(self.params[1] / 20.0);
         let step = f64::from(self.params[2]) * if self.params[6] > 0.5 { -1.0 } else { 1.0 };
         let quantize = self.params[3].round() as u32;
-        let beats = context.beats_per_bar.max(1.0);
+        // Strata.cpp 57 and 114 at ea4778c2.
+        let beats = self
+            .bar_numerator
+            .map_or(context.beats_per_bar, f64::from)
+            .max(1.0);
         self.last_bpm = context.bpm;
         self.last_beats = beats;
         let bar = if context.bpm > 1.0 {

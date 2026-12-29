@@ -5278,6 +5278,7 @@ impl Desktop {
                 self.device_editor.finish_custom_replacement(result);
             }
         }
+        self.keep_scene_clock(ctx);
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }
