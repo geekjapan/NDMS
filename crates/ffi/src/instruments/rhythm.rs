@@ -1324,23 +1324,14 @@ pub(crate) fn source_chamber_ir(path: &Path) -> Result<Vec<u8>, NotaResult> {
     if input.metadata.format == ndms_import::InputFormat::Aiff {
         return Err(INVALID);
     }
-    let audio = input.audio;
-    let bytes = if let Some(right) = input.right_input {
-        let frames = audio
-            .frames
-            .iter()
-            .zip(&right.frames)
-            .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
-            .collect::<Vec<_>>();
-        ndms_effects::encode_chamber_ir(name, &frames, audio.sample_rate, 4)
-    } else {
-        ndms_effects::encode_chamber_ir(
-            name,
-            &audio.frames,
-            audio.sample_rate,
-            input.metadata.channels,
-        )
-    }
+    let bytes = ndms_effects::encode_chamber_ir_pairs(
+        name,
+        input.audio.sample_rate,
+        input.retained_channels(),
+        &input.audio.frames,
+        input.right_input.as_ref().map(|a| a.frames.as_slice()),
+        &input.extra_peaks,
+    )
     .map_err(|_| INVALID)?;
     (bytes.len() <= MAX_DEVICE_STATE)
         .then_some(bytes)

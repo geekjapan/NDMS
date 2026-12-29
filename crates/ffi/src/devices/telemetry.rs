@@ -293,7 +293,20 @@ mod tests {
             include_bytes!("../../../import/tests/fixtures/impulses.mp3"),
         )
         .unwrap();
-        for (path, channels) in [(wav, 1), (flac, 4), (mp3, 1)] {
+        // Chamber.cpp:564–598 takes the onset from all inputs and keeps the first pair for three.
+        let three = temp.path().join("impulse.wave");
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + 24 * 6u32).to_le_bytes());
+        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x03\0");
+        bytes.extend(48000u32.to_le_bytes());
+        bytes.extend((48000 * 6u32).to_le_bytes());
+        bytes.extend(b"\x06\0\x10\0data");
+        bytes.extend((24 * 6u32).to_le_bytes());
+        bytes.resize(44 + 24 * 6, 0);
+        bytes[44 + 12 * 6 + 4..44 + 13 * 6].copy_from_slice(&16384i16.to_le_bytes());
+        bytes[44 + 22 * 6..46 + 22 * 6].copy_from_slice(&8192i16.to_le_bytes());
+        std::fs::write(&three, bytes).unwrap();
+        for (path, channels) in [(wav, 1), (flac, 4), (mp3, 1), (three, 2)] {
             let path = CString::new(path.to_str().unwrap()).unwrap();
             assert_eq!(
                 unsafe { nota_device_load_file(engine.0, track, index, path.as_ptr()) },
@@ -313,6 +326,10 @@ mod tests {
                 u32::from_le_bytes(bytes[27..31].try_into().unwrap()),
                 channels
             );
+            if channels == 2 {
+                assert_eq!(&bytes[31..35], &20u32.to_le_bytes());
+                assert_eq!(&bytes[35 + 18 * 8..39 + 18 * 8], &0.25f32.to_le_bytes());
+            }
             if channels == 4 {
                 assert_eq!(
                     bytes[35..51]
