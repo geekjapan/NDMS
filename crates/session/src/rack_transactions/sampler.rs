@@ -8,7 +8,9 @@ use ndms_instruments::{
 };
 use ndms_racks::{Chain, EmbeddedSample, Payload, RackKind, RackState};
 
-use crate::{RackEdit, SessionError, edit::Candidate, identity::DevicePosition};
+use crate::{
+    RackEdit, SessionError, edit::Candidate, identity::DevicePosition, song_midi::RackScope,
+};
 
 pub(crate) fn install_pad_sampler(
     batch: &mut Candidate<'_>,
@@ -37,6 +39,17 @@ pub(crate) fn install_pad_sampler(
     // Parameter indices from the old instrument do not describe Sampler controls.
     rack.mappings
         .retain(|entry| entry.chain != chain as i32 || entry.device != -1);
+    super::midi_learn::follow(
+        batch,
+        &RackScope {
+            track: position.track,
+            host: -1,
+            outer,
+        },
+        rack,
+        &edit,
+        None,
+    )?;
     super::grain::remap(batch, position, host, &edit, None)
 }
 

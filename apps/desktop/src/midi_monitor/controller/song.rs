@@ -11,7 +11,7 @@ use super::*;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
 use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
-use ndms_session::{LaunchSource, SongMidiMapping, SongMidiTarget};
+use ndms_session::{ChildMidiTarget, LaunchSource, SongMidiMapping, SongMidiTarget};
 
 mod phone;
 
@@ -178,13 +178,14 @@ impl Song {
             .collect();
         let previous = std::mem::take(&mut self.routes);
         if let Some(session) = session {
+            let mut racks = device::SongRacks::default();
             for row in &self.learned {
                 let m = row.mapping;
                 let Some(control) = Control::from_launch(m.source) else {
                     continue;
                 };
                 let routes = self.routes.entry(control).or_default();
-                let Some(target) = resolve(row, session) else {
+                let Some(target) = resolve(row, session, &mut racks) else {
                     continue;
                 };
                 if routes.iter().any(|(t, _)| *t == target) {
@@ -389,7 +390,11 @@ fn mixer_target(target: Target) -> Option<LearnTarget> {
     })
 }
 
-fn resolve(row: &SongMidiMapping, session: &ProjectSession) -> Option<LearnTarget> {
+fn resolve(
+    row: &SongMidiMapping,
+    session: &ProjectSession,
+    racks: &mut device::SongRacks,
+) -> Option<LearnTarget> {
     match row.target {
         SongMidiTarget::Mixer(t) => mixer_target(t),
         SongMidiTarget::Device {
@@ -403,6 +408,35 @@ fn resolve(row: &SongMidiMapping, session: &ProjectSession) -> Option<LearnTarge
             custom,
             row.parameter_id.as_deref(),
         )?)),
+        SongMidiTarget::Child { device, target } => Some(LearnTarget::Device(
+            device::Target::from_song_child(session, device, target, racks)?,
+        )),
+    }
+}
+
+/// Where a rack control sits, counted from one as on the rack.
+fn place(target: ChildMidiTarget) -> String {
+    let chain = |outer: Option<usize>, chain: usize| match outer {
+        Some(outer) => format!("Chain {} · Pad {}", outer + 1, chain + 1),
+        None => format!("Chain {}", chain + 1),
+    };
+    match target {
+        ChildMidiTarget::RackVolume => "Rack".into(),
+        ChildMidiTarget::ChainGain { chain: index } => format!("Rack · {}", chain(None, index)),
+        ChildMidiTarget::Effect {
+            outer,
+            chain: index,
+            slot,
+            ..
+        } => format!("Rack · {} · Effect {}", chain(outer, index), slot + 1),
+        ChildMidiTarget::Instrument {
+            outer,
+            chain: index,
+            ..
+        } => format!("Rack · {} · Instrument", chain(outer, index)),
+        ChildMidiTarget::VoiceEffect { voice, slot, .. } => {
+            format!("Rhythm · Voice {} · Effect {}", voice + 1, slot + 1)
+        }
     }
 }
 
@@ -441,7 +475,7 @@ fn song_target(
         ),
         LearnTarget::Device(d) => d
             .song_target(session)
-            .ok_or("Select an available built-in or Custom device parameter.")?,
+            .ok_or("Select an available built-in or Custom device parameter. Use a rack macro for a MIDI effect in an Instrument Rack.")?,
         _ => return Err("Select a fixed track, Cue level or a device parameter."),
     })
 }
@@ -458,7 +492,7 @@ impl Controller {
             egui::Checkbox::new(&mut self.song.learn, "Save MIDI Learn in song"),
         );
         if learn
-            .on_hover_text("Save fixed mixer, Cue and built-in or Custom device controls with the song. Use a MIDI CC or note, or grant a phone Control access in Remote.")
+            .on_hover_text("Save fixed mixer, Cue, rack and built-in or Custom device controls with the song. Use a MIDI CC or note, or grant a phone Control access in Remote.")
             .changed()
         {
             self.pending = None;
@@ -493,6 +527,13 @@ impl Controller {
                                 )
                             })
                             .unwrap_or_else(|| name.clone()),
+                        SongMidiTarget::Child { device, target } => {
+                            let track = session
+                                .song_midi_device(*device)
+                                .and_then(|(track, ..)| track_name(session, track));
+                            let place = place(*target);
+                            format!("{} · {place} · {name}", track.unwrap_or_default())
+                        }
                     };
                     let mut m = *binding;
                     let mut source = gamepad::source_label(m.source);

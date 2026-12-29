@@ -5,8 +5,10 @@ mod custom;
 mod rack;
 mod rhythm;
 
+use std::collections::HashMap;
+
 use ndms_plugins::PluginId;
-use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
+use ndms_session::{ChildMidiTarget, DeviceId, DeviceKind, ProjectSession, RackState, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,6 +25,10 @@ pub(in crate::midi_monitor) struct Target {
     child: Option<ChildPath>,
     index: usize,
 }
+
+/// Racks read once for all the song mappings that point into them.
+#[derive(Default)]
+pub(in crate::midi_monitor) struct SongRacks(HashMap<DeviceId, Option<RackState>>);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -69,6 +75,31 @@ impl Target {
         self,
         session: &ProjectSession,
     ) -> Option<(ndms_session::SongMidiTarget, String)> {
+        let inner = match self.child {
+            Some(ChildPath::Rack(path)) => Some(path.song(self.stage, self.index)?),
+            Some(ChildPath::Gain(path)) => Some(path.song()),
+            Some(ChildPath::Rhythm(path)) => Some(path.song(self.index)),
+            Some(ChildPath::Custom(_)) | None => None,
+        };
+        if let Some(target) = inner {
+            let parameter = self.parameter(session)?;
+            let name = match (target, self.stage, self.kind) {
+                (ChildMidiTarget::RackVolume, DeviceKind::Audio, _) => "Rack Gain".into(),
+                (ChildMidiTarget::RackVolume, ..) => "Rack Volume".into(),
+                (ChildMidiTarget::ChainGain { .. }, DeviceKind::Instrument, Kind::Builtin(4)) => {
+                    "Pad Volume".into()
+                }
+                (ChildMidiTarget::ChainGain { .. }, ..) => "Chain Volume".into(),
+                _ => parameter.name,
+            };
+            return Some((
+                ndms_session::SongMidiTarget::Child {
+                    device: self.id,
+                    target,
+                },
+                name,
+            ));
+        }
         let custom = match self.child {
             Some(ChildPath::Custom(path)) => Some(path.stored()),
             None if !self.is_hosted() => None,
@@ -82,6 +113,67 @@ impl Target {
             },
             self.parameter(session)?.name,
         ))
+    }
+
+    pub fn from_song_child(
+        session: &ProjectSession,
+        id: DeviceId,
+        inner: ChildMidiTarget,
+        racks: &mut SongRacks,
+    ) -> Option<Self> {
+        let (track, stage, code) = session.song_midi_device(id)?;
+        let rack = match inner {
+            ChildMidiTarget::VoiceEffect { .. } => None,
+            _ => racks
+                .0
+                .entry(id)
+                .or_insert_with(|| session.rack_state(id).ok())
+                .as_ref(),
+        };
+        let (child, index) = match inner {
+            ChildMidiTarget::RackVolume => (ChildPath::Gain(rack::Gain::at(rack?, None)?), 0),
+            ChildMidiTarget::ChainGain { chain } => {
+                (ChildPath::Gain(rack::Gain::at(rack?, Some(chain))?), 0)
+            }
+            ChildMidiTarget::Effect {
+                outer,
+                chain,
+                slot,
+                parameter,
+            } => {
+                let child = if stage == DeviceKind::Midi {
+                    DeviceKind::Midi
+                } else {
+                    DeviceKind::Audio
+                };
+                let path = rack::Path::at(rack?, outer, chain, child, slot)?;
+                (ChildPath::Rack(path), parameter)
+            }
+            ChildMidiTarget::Instrument {
+                outer,
+                chain,
+                parameter,
+            } => {
+                let path = rack::Path::at(rack?, outer, chain, DeviceKind::Instrument, 0)?;
+                (ChildPath::Rack(path), parameter)
+            }
+            ChildMidiTarget::VoiceEffect {
+                voice,
+                slot,
+                parameter,
+            } => (
+                ChildPath::Rhythm(rhythm::Path::at(session, track, voice, slot)?),
+                parameter,
+            ),
+        };
+        Some(Self {
+            track,
+            stage,
+            id,
+            kind: Kind::Builtin(code),
+            child: Some(child),
+            index,
+        })
     }
 
     pub fn from_song(

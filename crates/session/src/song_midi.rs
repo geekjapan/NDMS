@@ -13,6 +13,10 @@ use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod child;
+pub use child::ChildMidiTarget;
+pub(crate) use child::{RackScope, remove_voice_effect};
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CustomMidiParameter {
     pub binding: [u8; 32],
@@ -26,6 +30,10 @@ pub enum SongMidiTarget {
         device: DeviceId,
         parameter: usize,
         custom: Option<CustomMidiParameter>,
+    },
+    Child {
+        device: DeviceId,
+        target: ChildMidiTarget,
     },
 }
 
@@ -46,7 +54,12 @@ fn device_fields(kind: DeviceKind, slot: usize) -> (i64, i64) {
     }
 }
 
+/// The device that a row belongs to, whether it names the device or a part inside it.
 pub(crate) fn device_position(row: &Value) -> Option<DevicePosition> {
+    direct_position(row).or_else(|| child::position(row).map(|(position, _)| position))
+}
+
+fn direct_position(row: &Value) -> Option<DevicePosition> {
     let track = row_index(row, "TrackIndex")?;
     let (kind, index) = match (row["Kind"].as_i64()?, row["DeviceIndex"].as_i64()?) {
         (1, -1) => (DeviceKind::Instrument, 0),
@@ -107,51 +120,63 @@ impl ProjectSession {
     }
 
     pub fn song_midi_mappings(&self) -> impl Iterator<Item = SongMidiMapping> + '_ {
-        self.document().midi_map_rows().iter().filter_map(|row| {
-            let mapping = read_control(row, &self.current.ids)?;
-            let kind = row["Kind"].as_i64()?;
-            let target = if matches!(kind, 0..=2) {
-                let pos = device_position(row)?;
-                let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
-                let node = device::node(self.document().manifest(), pos);
-                let code = builtin(node, pos.kind)?;
-                // The instrument mapping path currently supports Custom controls only.
-                if pos.kind == DeviceKind::Instrument && code != 20 {
-                    return None;
-                }
-                if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
-                    return None;
-                }
-                let custom = match row.get("NdmsCustom") {
-                    Some(c) => Some(serde_json::from_value(c.clone()).ok()?),
-                    None => None,
+        let mut hosts = child::Hosts::default();
+        self.document()
+            .midi_map_rows()
+            .iter()
+            .filter_map(move |row| {
+                let mapping = read_control(row, &self.current.ids)?;
+                let kind = row["Kind"].as_i64()?;
+                let target = if let Some((pos, target)) = child::position(row) {
+                    let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
+                    let code =
+                        hosts.builtin(self.document(), self.document().manifest(), pos, target)?;
+                    if row.get("NdmsBuiltin").is_some_and(|k| k.as_i64() != code) {
+                        return None;
+                    }
+                    SongMidiTarget::Child { device, target }
+                } else if matches!(kind, 0..=2) {
+                    let pos = direct_position(row)?;
+                    let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
+                    let node = device::node(self.document().manifest(), pos);
+                    let code = builtin(node, pos.kind)?;
+                    // The instrument mapping path currently supports Custom controls only.
+                    if pos.kind == DeviceKind::Instrument && code != 20 {
+                        return None;
+                    }
+                    if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
+                        return None;
+                    }
+                    let custom = match row.get("NdmsCustom") {
+                        Some(c) => Some(serde_json::from_value(c.clone()).ok()?),
+                        None => None,
+                    };
+                    SongMidiTarget::Device {
+                        device,
+                        parameter: row_index(row, "ParamIndex")?,
+                        custom,
+                    }
+                } else {
+                    let target = ControllerTarget::resolve(
+                        kind,
+                        row.get("TrackIndex").map_or(Some(-1), Value::as_i64)?,
+                        self,
+                    )?;
+                    if !allowed(target) {
+                        return None;
+                    }
+                    SongMidiTarget::Mixer(target)
                 };
-                SongMidiTarget::Device {
-                    device,
-                    parameter: row_index(row, "ParamIndex")?,
-                    custom,
-                }
-            } else {
-                let target = ControllerTarget::resolve(
-                    kind,
-                    row.get("TrackIndex").map_or(Some(-1), Value::as_i64)?,
-                    self,
-                )?;
-                if !allowed(target) {
-                    return None;
-                }
-                SongMidiTarget::Mixer(target)
-            };
-            Some(SongMidiMapping {
-                target,
-                mapping,
-                name: row["DisplayName"].as_str().unwrap_or_default().to_owned(),
-                parameter_id: row["ParamId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned),
+                Some(SongMidiMapping {
+                    target,
+                    mapping,
+                    name: row["DisplayName"].as_str().unwrap_or_default().to_owned(),
+                    parameter_id: row["ParamId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
+                })
             })
-        })
     }
 }
 
@@ -164,7 +189,7 @@ pub(crate) fn edit(
     if mapping.is_some_and(|m| !m.valid_control() || matches!(m.source, LaunchSource::Gamepad(_))) {
         return Err(SessionError::InvalidEdit("invalid MIDI control"));
     }
-    let (kind, track, slot, param, custom, builtin) = match target {
+    let (kind, track, slot, param, sub, custom, builtin) = match target {
         SongMidiTarget::Mixer(t) => {
             if !allowed(t) {
                 return Err(SessionError::InvalidEdit("not a mixer target"));
@@ -174,7 +199,7 @@ pub(crate) fn edit(
                 .map(|t| candidate.track_index(t))
                 .transpose()?
                 .map_or(-1, |t| t as i64);
-            (kind, track, -1, -1, None, None)
+            (kind, track, -1, -1, -1, None, None)
         }
         SongMidiTarget::Device {
             device,
@@ -193,8 +218,27 @@ pub(crate) fn edit(
                 pos.track as i64,
                 slot,
                 parameter as i64,
+                -1,
                 custom,
                 Some(code),
+            )
+        }
+        SongMidiTarget::Child { device, target } => {
+            let pos = device::position(candidate, device)?;
+            let code = child::Hosts::default()
+                .builtin(&candidate.document, &candidate.manifest, pos, target)
+                .ok_or(SessionError::InvalidEdit("missing rack control"))?;
+            let address = target
+                .address(crate::rack_edit::host(pos)?)
+                .ok_or(SessionError::InvalidEdit("invalid rack mapping"))?;
+            (
+                address.kind,
+                pos.track as i64,
+                address.device,
+                address.parameter,
+                address.sub,
+                None,
+                code,
             )
         }
     };
@@ -210,6 +254,7 @@ pub(crate) fn edit(
             && r.get("TrackIndex").map_or(Some(-1), Value::as_i64) == Some(track)
             && r.get("DeviceIndex").map_or(Some(-1), Value::as_i64) == Some(slot)
             && r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param)
+            && (sub < 0 || r["Sub"].as_i64() == Some(sub))
             && read_control(r, ids).is_some()
     };
     let rows = editable(candidate.document.to_mut())?;
@@ -229,6 +274,9 @@ pub(crate) fn edit(
             // CustomInstrument::pluginParamId is the authored parameter name.
             update["ParamId"] = json!(name);
         }
+    }
+    if sub >= 0 {
+        update["Sub"] = json!(sub);
     }
     if let Some(code) = builtin {
         update["NdmsBuiltin"] = json!(code);
@@ -272,17 +320,23 @@ pub(crate) fn remap_devices(
             let Some(Some(new)) = positions.get(old) else {
                 return false;
             };
-            r["DeviceIndex"] = json!(device_fields(kind, *new).1);
-            true
+            move_slot(
+                r,
+                DevicePosition {
+                    track,
+                    kind,
+                    index: *new,
+                },
+            )
         });
     }
     Ok(())
 }
 
 pub(crate) fn move_slot(row: &mut Value, dest: DevicePosition) -> bool {
-    if device_position(row).is_none() {
-        return false;
+    if direct_position(row).is_some() {
+        row["DeviceIndex"] = json!(device_fields(dest.kind, dest.index).1);
+        return true;
     }
-    row["DeviceIndex"] = json!(device_fields(dest.kind, dest.index).1);
-    true
+    crate::rack_edit::host(dest).is_ok_and(|host| child::move_host(row, host))
 }

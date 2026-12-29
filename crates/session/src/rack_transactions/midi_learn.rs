@@ -2,12 +2,15 @@
 // Rack MIDI target addresses follow Nota MidiLearn.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::cmp::Ordering;
+
 use ndms_project::ProjectDocument;
+use ndms_racks::RackState;
 use serde_json::{Value, json};
 
 use crate::{
-    DeviceId, DeviceKind, LaunchMapping, ProjectSession, SessionError, TrackId, edit::Candidate,
-    identity::DevicePosition,
+    DeviceId, DeviceKind, LaunchMapping, ProjectSession, RackEdit, SessionError, TrackId,
+    edit::Candidate, identity::DevicePosition, song_midi::RackScope,
 };
 
 const MUTE: u64 = 13;
@@ -89,12 +92,104 @@ pub(super) fn edit(
     Ok(())
 }
 
+/// Keeps the rows of an edited rack on the controls that they were learned for.
+/// Nota leaves the indices alone, so its rows drift to whatever took the slot.
+pub(super) fn follow(
+    batch: &mut Candidate<'_>,
+    scope: &RackScope,
+    rack: &RackState,
+    edit: &RackEdit,
+    chains: Option<&[Option<usize>]>,
+) -> Result<(), SessionError> {
+    let moves_children = matches!(
+        edit,
+        RackEdit::RemoveChild { .. }
+            | RackEdit::MoveChild { .. }
+            | RackEdit::MoveChildToChain { .. }
+            | RackEdit::DuplicateChild { .. }
+            | RackEdit::SetChainInstrument { .. }
+    );
+    if (chains.is_none() && !moves_children) || batch.document.midi_map_rows().is_empty() {
+        return Ok(());
+    }
+    batch.sync_track_sidecars()?;
+    let document = batch.document.to_mut();
+    if let Some(map) = chains {
+        remap_chains(document, scope, map)?;
+    }
+    // Only a MIDI Effect Rack addresses its MIDI effects.
+    let addressed = |kind| match kind {
+        DeviceKind::Audio => scope.host > -1000,
+        DeviceKind::Midi => scope.host <= -1000,
+        DeviceKind::Instrument => false,
+    };
+    match *edit {
+        RackEdit::RemoveChild { chain, kind, slot } if addressed(kind) => {
+            scope.remap_effects(document, |at, old| {
+                if at != chain || old < slot {
+                    Some((at, old))
+                } else {
+                    (old > slot).then(|| (at, old - 1))
+                }
+            })
+        }
+        RackEdit::MoveChild {
+            chain,
+            kind,
+            slot,
+            index,
+        } if addressed(kind) => scope.remap_effects(document, |at, old| {
+            let new = if at != chain {
+                old
+            } else if old == slot {
+                index
+            } else if slot < old && old <= index {
+                old - 1
+            } else if index <= old && old < slot {
+                old + 1
+            } else {
+                old
+            };
+            Some((at, new))
+        }),
+        RackEdit::MoveChildToChain {
+            chain,
+            kind,
+            slot,
+            destination,
+        } if addressed(kind) => {
+            let count = rack.chains.get(destination).map_or(0, |row| match kind {
+                DeviceKind::Midi => row.midi.len(),
+                _ => row.effects.len(),
+            });
+            scope.remap_effects(document, |at, old| {
+                Some(match (at == chain, old.cmp(&slot)) {
+                    (true, Ordering::Equal) => (destination, count.saturating_sub(1)),
+                    (true, Ordering::Greater) => (at, old - 1),
+                    _ => (at, old),
+                })
+            })
+        }
+        RackEdit::DuplicateChild {
+            chain, kind, index, ..
+        } if addressed(kind) => scope.remap_effects(document, |at, old| {
+            Some((at, old + usize::from(at == chain && old >= index)))
+        }),
+        RackEdit::SetChainInstrument { chain, .. } => scope.clear_instrument(document, chain),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn remap_chains(
     document: &mut ProjectDocument,
-    track: usize,
-    host: i32,
+    scope: &RackScope,
     old_to_new: &[Option<usize>],
 ) -> Result<(), SessionError> {
+    scope.remap_chains(document, old_to_new)?;
+    if scope.outer.is_some() {
+        return Ok(());
+    }
+    let (track, host) = (scope.track, scope.host);
     remap(document, |row, (owner, rack, chain, _)| {
         if (owner, rack) != (track, host) {
             return true;

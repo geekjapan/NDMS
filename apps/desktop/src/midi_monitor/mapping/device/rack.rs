@@ -2,7 +2,7 @@
 // Rack addresses adapted from Nota MidiLearn.cs. Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_racks::{Chain, Child, RackKind, RackState};
-use ndms_session::{Command, RackEdit};
+use ndms_session::{ChildMidiTarget, Command, RackEdit};
 use serde_json::json;
 
 use super::{
@@ -58,6 +58,56 @@ impl Path {
             "{prefix}{location} · {} {device}",
             self.slot.saturating_add(1)
         )
+    }
+
+    /// MidiLearn.cs has no address for a MIDI effect of an Instrument Rack; its macros reach it.
+    pub(super) fn song(self, host: DeviceKind, parameter: usize) -> Option<ChildMidiTarget> {
+        let Self {
+            outer, chain, slot, ..
+        } = self;
+        match self.stage {
+            DeviceKind::Instrument => Some(ChildMidiTarget::Instrument {
+                outer,
+                chain,
+                parameter,
+            }),
+            DeviceKind::Midi if host != DeviceKind::Midi => None,
+            DeviceKind::Midi | DeviceKind::Audio => Some(ChildMidiTarget::Effect {
+                outer,
+                chain,
+                slot,
+                parameter,
+            }),
+        }
+    }
+
+    pub(super) fn at(
+        root: &RackState,
+        outer: Option<usize>,
+        chain: usize,
+        stage: DeviceKind,
+        slot: usize,
+    ) -> Option<Self> {
+        let holder = outer.map(|index| root.chains.get(index));
+        let rack = match holder {
+            Some(chain) => chain?.instrument.payload.rack()?,
+            None => root,
+        };
+        let row = rack.chains.get(chain)?;
+        let child = match stage {
+            DeviceKind::Instrument => &row.instrument,
+            DeviceKind::Midi => row.midi.get(slot)?,
+            DeviceKind::Audio => row.effects.get(slot)?,
+        };
+        Some(Self {
+            outer,
+            chain,
+            trigger: row.trigger,
+            stage,
+            slot,
+            code: child.kind,
+            layout: layout(row, holder.flatten()),
+        })
     }
 
     fn child(self, root: &RackState) -> Option<&Child> {
@@ -159,6 +209,20 @@ pub(super) struct Gain {
 }
 
 impl Gain {
+    pub(super) fn song(self) -> ChildMidiTarget {
+        self.chain.map_or(ChildMidiTarget::RackVolume, |chain| {
+            ChildMidiTarget::ChainGain { chain }
+        })
+    }
+
+    pub(super) fn at(root: &RackState, chain: Option<usize>) -> Option<Self> {
+        let layout = match chain {
+            Some(index) => layout(root.chains.get(index)?, None),
+            None => 0,
+        };
+        Some(Self { chain, layout })
+    }
+
     pub(super) fn label(self) -> String {
         self.chain.map_or_else(
             || "Rack".into(),

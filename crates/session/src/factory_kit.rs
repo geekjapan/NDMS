@@ -478,15 +478,16 @@ fn install_rack(
             "factory kit replacement would disconnect rack automation or routing",
         ));
     }
-    if outer_chain.is_none() {
-        candidate.sync_track_sidecars()?;
-        crate::rack_transactions::midi_learn::remap_chains(
-            candidate.document.to_mut(),
-            position.track,
-            host,
-            &vec![None; state.chains.len()],
-        )?;
-    }
+    candidate.sync_track_sidecars()?;
+    crate::rack_transactions::midi_learn::remap_chains(
+        candidate.document.to_mut(),
+        &crate::song_midi::RackScope {
+            track: position.track,
+            host: -1,
+            outer: outer_chain,
+        },
+        &vec![None; state.chains.len()],
+    )?;
     configure_rack(state, kit)?;
     for ((chain, pad), asset) in state.chains.iter_mut().zip(&kit.pads).zip(samples) {
         let audio = asset.audio();

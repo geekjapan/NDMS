@@ -1052,3 +1052,185 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
 }
 
 mod menu;
+
+// MidiLearnService.SaveMappings writes every rack control to midimap.json, so a song opens
+// with them on another computer. NDMS kept them in this computer's settings only.
+#[test]
+fn rack_controls_learned_into_a_song_work_after_it_is_opened_elsewhere() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::{DeviceKind, RhythmEdit};
+    let child = |kind| Child {
+        kind,
+        ..Default::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 60,
+        instrument: child(6),
+        effects: vec![child(4)],
+        ..Default::default()
+    });
+    let mut keys = RackState::empty(RackKind::Instrument);
+    keys.chains.push(Chain {
+        instrument: child(0),
+        midi: vec![child(4)],
+        effects: vec![child(2), child(4)],
+        ..Default::default()
+    });
+    keys.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut notes = RackState::empty(RackKind::Midi);
+    notes.chains.push(Chain {
+        midi: vec![child(4)],
+        ..Default::default()
+    });
+    let (document, keys) = ndms_project::ProjectDocument::new()
+        .with_plugin_state(&keys.encode().unwrap())
+        .unwrap();
+    let (document, notes) = document
+        .with_plugin_state(&notes.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"name":"Keys","midiEffects":[{"kind":6,"state":notes}],
+         "instrument":{"kind":3,"name":"Split","state":keys}},
+        {"type":1,"name":"Beat","instrument":{"kind":12}}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let beat = session.track_id(1).unwrap();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::EditRhythm {
+                track: beat,
+                edit: RhythmEdit::AddVoiceFx { voice: 1, kind: 4 },
+            }],
+        )
+        .unwrap();
+
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Save MIDI Learn in song"));
+    let learned = [
+        (0, "1 Rack · Gain", "Rack Volume"),
+        (0, "1 Rack · Chain 2 · Gain", "Chain Volume"),
+        (0, "1 Rack · Chain 1 · 2 Utility · Gain", "Gain"),
+        (0, "1 Rack · Chain 1 · 1 Synth · cutoff", "cutoff"),
+        (0, "1 Rack · Chain 2 · Pad 60 · 1 Utility · Gain", "Gain"),
+        (
+            0,
+            "1 Rack · Chain 2 · Pad 60 · 1 Volt · fil1freq",
+            "fil1freq",
+        ),
+        (0, "1 Rack · Chain 1 · 1 Velocity · Drive", "Drive"),
+        (1, "Rhythm · Voice 2 · 1 Utility · Gain", "Gain"),
+    ];
+    let choices = |session: &ProjectSession| {
+        (0..2)
+            .flat_map(|index| {
+                device::choices(session, session.track_id(index).unwrap())
+                    .into_iter()
+                    .map(move |(target, name)| (index, target, name))
+            })
+            .collect::<Vec<_>>()
+    };
+    let all = choices(&session);
+    let named = |track, name: &str| {
+        all.iter()
+            .filter(|(at, _, label)| *at == track && label == name)
+            .map(|(_, target, _)| *target)
+            .collect::<Vec<_>>()
+    };
+    for (index, (track, label, name)) in learned.iter().enumerate() {
+        // The MIDI Effect Rack comes first. Both racks have a Velocity in chain 1.
+        let target = *named(*track, label).first().unwrap_or_else(|| {
+            panic!(
+                "{label}: {:?}",
+                all.iter().map(|c| &c.2).collect::<Vec<_>>()
+            )
+        });
+        c.learn_target(LearnTarget::Device(target));
+        let commands = poll(&mut c, &session, &[[0xb1, 40 + index as u8, 1]]);
+        assert!(
+            matches!(commands.as_slice(), [Command::SetSongMidiMapping { name: saved, .. }] if saved == name),
+            "{label}: {commands:?}"
+        );
+        session.apply_manual(session.stamp(), &commands).unwrap();
+    }
+
+    // MidiLearn.cs has no address for a MIDI effect of an Instrument Rack.
+    let macros_only = *named(0, "1 Rack · Chain 1 · 1 Velocity · Drive")
+        .last()
+        .unwrap();
+    c.learn_target(LearnTarget::Device(macros_only));
+    assert!(poll(&mut c, &session, &[[0xb1, 60, 1]]).is_empty());
+    assert!(
+        c.learn_error
+            .is_some_and(|text| text.contains("rack macro"))
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let copy =
+        ndms_storage::save_as(session.document(), &folder.path().join("racks.nota")).unwrap();
+    let mut reopened = ProjectSession::new(copy);
+    let values = |session: &ProjectSession| {
+        let track = session.track_id(0).unwrap();
+        let rack = |kind| {
+            session
+                .rack_state(session.device_id(track, kind, 0).unwrap())
+                .unwrap()
+        };
+        let (split, notes) = (rack(DeviceKind::Instrument), rack(DeviceKind::Midi));
+        let pad = split.chains[1].instrument.payload.rack().unwrap().chains[0].clone();
+        let voice = session
+            .rhythm_voice_fx(session.track_id(1).unwrap(), 1)
+            .unwrap();
+        json!([
+            split.volume,
+            split.chains[1].gain,
+            split.chains[0].effects[1].params,
+            format!("{:?}", split.chains[0].instrument),
+            pad.effects[0].params,
+            format!("{:?}", pad.instrument),
+            notes.chains[0].midi[0].params,
+            voice[0].parameters
+        ])
+    };
+    let before = values(&reopened);
+    let mut elsewhere = controller();
+    let packets: Vec<_> = (0..learned.len() as u8)
+        .map(|index| [0xb1, 40 + index, 127])
+        .collect();
+    let commands = poll(&mut elsewhere, &reopened, &packets);
+    assert_eq!(commands.len(), learned.len(), "{commands:?}");
+    for (index, command) in commands.iter().enumerate() {
+        let prior = values(&reopened);
+        reopened
+            .apply_manual(reopened.stamp(), std::slice::from_ref(command))
+            .unwrap();
+        let next = values(&reopened);
+        for (at, (prior, next)) in prior
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(next.as_array().unwrap())
+            .enumerate()
+        {
+            assert_eq!(prior != next, at == index, "{} at {at}", learned[index].1);
+        }
+    }
+    let after = values(&reopened);
+    assert_eq!((&after[0], &after[1]), (&json!(2.0), &json!(2.0)));
+    assert_eq!(after[2][0], 24.0);
+    assert_eq!(after[4][0], 24.0);
+    assert_eq!(after[7][0], 24.0);
+    for _ in &commands {
+        reopened.undo(reopened.stamp()).unwrap();
+    }
+    assert_eq!(values(&reopened), before);
+}

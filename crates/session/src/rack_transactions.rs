@@ -12,7 +12,10 @@ pub(crate) use sampler::install_pad_sampler;
 use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
 
-use crate::{DeviceId, DeviceKind, SessionError, TrackId, device, edit::Candidate, rack_edit};
+use crate::{
+    DeviceId, DeviceKind, SessionError, TrackId, device, edit::Candidate, rack_edit,
+    song_midi::RackScope,
+};
 pub use mapping::{RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -708,6 +711,14 @@ pub(crate) fn apply(
         grain::remap(batch, pos, host, edit, chain_remap.as_deref())?;
     }
     if changed {
+        if let device::Location::Track(position) = position {
+            let scope = RackScope {
+                track: position.track,
+                host: rack_edit::host(position)?,
+                outer: outer_chain,
+            };
+            midi_learn::follow(batch, &scope, rack, edit, chain_remap.as_deref())?;
+        }
         if let Some(slots) = reset_slots {
             crate::mosaic_authoring::prune_reset_slots(batch, position.track()?, &mut root, slots)?;
             batch.state_prune_candidates.extend(
@@ -718,14 +729,11 @@ pub(crate) fn apply(
         }
         if outer_chain.is_none()
             && let device::Location::Track(position) = position
-            && let Some(remap) = chain_remap
+            && chain_remap.is_some()
+            && position.kind == DeviceKind::Instrument
         {
-            batch.sync_track_sidecars()?;
-            midi_learn::remap_chains(batch.document.to_mut(), position.track, host, &remap)?;
-            if position.kind == DeviceKind::Instrument {
-                // A reorder can leave the serialized state unchanged for identical chains.
-                batch.ids.0[position.track].instrument_part_layout = crate::identity::next_id();
-            }
+            // A reorder can leave the serialized state unchanged for identical chains.
+            batch.ids.0[position.track].instrument_part_layout = crate::identity::next_id();
         }
         rack_edit::stage_with_hosted(batch, position, id, &root, Some((outer_chain, edit)))?;
     }
