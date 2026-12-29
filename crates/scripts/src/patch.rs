@@ -864,6 +864,11 @@ impl<'a> Graph<'a> {
                                         | "fxFirst"
                                         | "fxCount"
                                 ) | ("create_midi_output_role", "outputUid")
+                                    | (
+                                        "export_master" | "export_stems",
+                                        "bitDepth" | "format" | "bitrateKbps" | "startBeat"
+                                    )
+                                    | ("convert_audio_to_midi", "mode")
                                     | ("set_controller", "profileId" | "enabled" | "pickup")
                                     | (
                                         "get_controller_focus" | "step_controller_device",

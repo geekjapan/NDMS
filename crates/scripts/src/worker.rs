@@ -214,7 +214,12 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
             || !state.listeners.is_empty()
             || state.stop_mode.is_some())
     {
-        return Err("an owner request must be the only action in a run".into());
+        return Err(if state.theme_action.is_some() {
+            "a theme request must be the only action in a run"
+        } else {
+            "a host request must be the only action in a run"
+        }
+        .into());
     }
     if state.draft.is_some() && (!state.edits.is_empty() || state.version_request.is_some()) {
         return Err("a draft must be the only edit in a run".into());

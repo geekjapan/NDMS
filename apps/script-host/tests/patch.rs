@@ -391,3 +391,63 @@ fn controller_blocks_use_the_same_grant_and_confirmation_as_javascript() {
             .contains("can:'destroy'")
     );
 }
+
+#[test]
+fn local_host_blocks_use_mcp_defaults_and_require_one_live_grant_on_run() {
+    use std::sync::Arc;
+    let host = host();
+    let cancel = Cancellation::default();
+    for (name, params) in [
+        (
+            "controller_inject",
+            json!({"portName":"Synthetic","bytes":"B0 07 40"}),
+        ),
+        ("controller_sent", json!({"portName":"Synthetic"})),
+        ("export_master", json!({"path":"mix.wav","totalBeats":1})),
+        ("export_stems", json!({"folder":"stems","totalBeats":1})),
+        ("convert_audio_to_midi", json!({"trackId":1,"clipIndex":0})),
+        ("separate_stems", json!({"trackId":1,"clipIndex":0})),
+    ] {
+        let mut patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+            "blocks":[{"id":"start","type":"event.run"},
+                {"id":"call","type":format!("op.{name}"),"params":params}],
+            "wires":[{"from":"start.fired","to":"call.run"}]});
+        validate_tool_patch(&patch.to_string()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let review = put_patch(&mut session, patch.to_string());
+        let stamp = session.stamp();
+        host.approve(review.fingerprint());
+        let prepare = || host.prepare_bundle(&session, &review, json!({})).unwrap();
+        assert!(host.execute(prepare(), &cancel).is_err());
+        let lease = Arc::new(());
+        let stage = || {
+            let run = prepare()
+                .with_host_tools(&[name], Arc::downgrade(&lease))
+                .unwrap();
+            host.execute(run, &cancel).unwrap()
+        };
+        let direct = stage();
+        let expired = stage();
+        let (operation, args) = expired.host_request().unwrap();
+        assert_eq!(operation, name);
+        if name.starts_with("export_") {
+            assert_eq!(args["startBeat"], 0);
+            assert_eq!(args["format"], "wav");
+        } else if name == "convert_audio_to_midi" {
+            assert_eq!(args["mode"], "harmony");
+        } else {
+            assert_eq!(*args, params);
+        }
+        assert!(host.commit(&mut session, direct, &cancel).is_err());
+        drop(lease);
+        assert!(
+            host.authorize_host_request(&mut session, expired, &cancel)
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        patch["blocks"][0]["type"] = json!("event.beat");
+        assert!(
+            matches!(validate_tool_patch(&patch.to_string()),Err(ScriptError::Rejected(reason)) if reason.contains("On run"))
+        );
+    }
+}
