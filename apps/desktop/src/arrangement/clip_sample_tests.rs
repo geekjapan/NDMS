@@ -326,9 +326,10 @@ fn f1136_sampler_keeps_trimmed_warp_pcm_markers_and_tempo_in_one_undo() {
         .unwrap();
     let audio = Audio::read(&document.resolve_sample(sample).unwrap()).unwrap();
     assert_eq!(audio.sample_rate, 24_000);
+    assert_eq!(audio.frames.len(), 6_000);
     assert_eq!(
         audio.frames,
-        Audio::read(&source).unwrap().frames[10_800..15_000]
+        Audio::read(&source).unwrap().frames[9_000..15_000]
     );
 
     let copy = temp.path().join("Warp.nota");
@@ -339,10 +340,10 @@ fn f1136_sampler_keeps_trimmed_warp_pcm_markers_and_tempo_in_one_undo() {
     let (program, _) = reopened_session.sampler_editor_program(track).unwrap();
     assert_eq!(program.playback, SamplerPlayback::Sync);
     assert_eq!(program.warp_mode, 1);
-    assert!((program.source_bpm - 24_000. * 60. / 4_200.).abs() < 1e-8);
+    assert_eq!(program.source_bpm, 300.);
     assert_eq!(
         program.warp_markers(),
-        &[[0., 0.], [1_200., 0.5], [4_200., 1.]]
+        &[[0., 0.], [1_500., 0.125], [3_000., 0.75], [6_000., 1.25]]
     );
 
     let slow = render_sampler_drop(&reopened, 90);
@@ -694,6 +695,8 @@ fn f1136_sampler_keeps_extreme_forward_warp_editable() {
             warp_arrangement_clip(manifest);
             let clip = &mut manifest["tracks"][0]["audioClips"][0];
             clip["warpMode"] = json!(clip_mode);
+            clip["sourceOffsetFrames"] = json!(0);
+            clip["lengthFrames"] = json!(24_000);
             clip["warpPlayStart"] = json!(0.);
             clip["warpPlayEnd"] = json!(1.);
             clip["warpMarkers"] = json!([
@@ -803,7 +806,7 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
         let s = session(&app);
         assert_eq!(s.stamp().revision, 1);
         assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
-        assert!(assigned_sampler_audio(s).frames == pcm[10_800..15_000]);
+        assert!(assigned_sampler_audio(s).frames == pcm[9_000..15_000]);
 
         let path = temp.path().join("Transposed.nota");
         ndms_storage::save_as(s.document(), &path).unwrap();
@@ -814,7 +817,7 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
         assert_eq!(program.playback, SamplerPlayback::Sync);
         assert_eq!(
             program.warp_markers(),
-            &[[0., 0.], [1200., 0.5], [4200., 1.]]
+            &[[0., 0.], [1_500., 0.125], [3_000., 0.75], [6_000., 1.25]]
         );
         assert_eq!(
             reopened.document().manifest()["tracks"][1]["instrument"]["sampler"]["rootNote"],
@@ -822,7 +825,7 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
         );
         for bpm in [90, 180] {
             let output = render_sampler_drop(reopened.document(), bpm);
-            let end = (48_000. * 60. / f64::from(bpm)) as usize;
+            let end = (1.25 * 48_000. * 60. / f64::from(bpm)) as usize;
             let window = &output[end / 5..end * 2 / 5];
             let magnitude = |hz: f64| {
                 let [real, imaginary] =
@@ -1093,6 +1096,63 @@ fn f1136_sampler_imports_the_proportionally_trimmed_reverse_warp_as_raw_pcm() {
         assert_eq!(session(&app).document().manifest(), &before);
         assert!(!session(&app).can_undo());
     }
+}
+
+#[test]
+fn f1136_sampler_crops_before_interpolating_native_warp_markers_and_bpm() {
+    for (mode, sampler_mode) in [(0, 2), (1, 3), (2, 4), (3, 0), (4, 1)] {
+        let ctx = Context::default();
+        let (temp, mut app) = project_with(&ctx, |manifest| {
+            warp_arrangement_clip(manifest);
+            let clip = &mut manifest["tracks"][0]["audioClips"][0];
+            clip["warpMode"] = json!(mode);
+            clip["warpPlayEnd"] = json!(1.375);
+        });
+        let before = session(&app).document().manifest().clone();
+        drop_on_sampler(&mut app, &ctx);
+        let path = temp.path().join("Sync.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        let saved = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let (program, _) = saved
+            .sampler_editor_program(saved.track_id(1).unwrap())
+            .unwrap();
+        let source = Audio::read(
+            &saved
+                .document()
+                .resolve_sample("samples/input.wav")
+                .unwrap(),
+        )
+        .unwrap();
+        let sample = assigned_sampler_audio(&saved);
+        assert_eq!(sample.frames.len(), 5_250);
+        assert!(sample.frames == source.frames[9_000..14_250]);
+        assert_eq!(program.playback, SamplerPlayback::Sync);
+        assert_eq!(program.warp_mode, sampler_mode);
+        assert_eq!(
+            program.warp_markers(),
+            &[[0., 0.], [1_500., 0.125], [3_000., 0.75], [5_250., 1.125]]
+        );
+        assert!((program.source_bpm - 308.571_428_571_428_56).abs() < 1e-9);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+    }
+}
+
+#[test]
+fn f1136_sampler_without_source_markers_stores_bpm_only() {
+    let ctx = Context::default();
+    let (_temp, mut app) = project_with(&ctx, |manifest| {
+        warp_arrangement_clip(manifest);
+        manifest["tracks"][0]["audioClips"][0]["warpMarkers"] = json!([]);
+    });
+    drop_on_sampler(&mut app, &ctx);
+    let saved = session(&app);
+    let (program, _) = saved
+        .sampler_editor_program(saved.track_id(1).unwrap())
+        .unwrap();
+    assert_eq!(program.playback, SamplerPlayback::Sync);
+    assert_eq!(program.source_bpm, 240.);
+    assert!(program.warp_markers().is_empty());
 }
 
 #[test]
