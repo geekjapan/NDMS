@@ -262,7 +262,7 @@ pub(super) fn section(
     ui: &mut Ui,
     target: SelectedClip<'_>,
     material: Material<'_>,
-    show_time: bool,
+    time_bpm: Option<f64>,
     items: &[Item],
     bounds: Bounds,
     range: Option<TimeRange>,
@@ -286,7 +286,7 @@ pub(super) fn section(
             .at_beat(target.clip.start)
             .marker
             .numerator,
-        bpm: show_time.then(|| target.song.tempo.bpm_at(target.clip.start)),
+        bpm: time_bpm,
     };
     let lane = bounds.lane;
     let segments = segments(items);

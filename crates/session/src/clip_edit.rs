@@ -7,10 +7,9 @@ use std::fs::File;
 
 use ndms_media::WavReader;
 use ndms_project::ProjectDocument;
-use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::audio_clock::{beat_at_seconds, lane_clock, seconds_at, split_fade_beats, whole_frames};
+use crate::audio_clock::{split_fade_beats, whole_frames};
 use crate::audio_region::{AudioRegion, AudioSource, end_moved_timing};
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
@@ -21,6 +20,23 @@ use crate::{
 };
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
+    let source = match command {
+        Command::SetAudioClipTrim { clip, .. }
+        | Command::SetAudioClipWarp { clip, .. }
+        | Command::SetAudioClipWarpWindow { clip, .. } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            Some((pos, edit.clip(pos).clone()))
+        }
+        _ => None,
+    };
+    edit_clip(edit, command)?;
+    if let Some((pos, original)) = source {
+        end_moved_timing(&original, edit.clip_mut(pos)?);
+    }
+    Ok(())
+}
+
+fn edit_clip(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
     match command {
         SetClipGain { clip, gain } => {
@@ -405,13 +421,12 @@ fn trim_audio(
 ) -> Result<(), SessionError> {
     let original = edit.clip(pos).clone();
     let clip = &original;
-    ensure_simple(clip, &["takeId"])?;
     // A kept clip is seen where its timing puts it, so refuse one that cannot be read.
     shape_beats(clip, length)?;
     let clock = edit.audio_clock()?;
     // Such a clip stays at its own seconds, so a held tempo moves it from the saved beat.
     let previous_start = match clip["retainedTiming"]["startSeconds"].as_f64() {
-        Some(seconds) => beat_at_seconds(&clock, seconds),
+        Some(seconds) => clock.beat_at_seconds(seconds),
         None => beat(clip, "startBeat", 0.)?,
     };
     let delta = start - previous_start;
@@ -476,7 +491,7 @@ fn trim_audio(
                     * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2(),
                 reversed,
             };
-            let wanted = ((seconds_at(&clock, start + length) - seconds_at(&clock, start))
+            let wanted = ((clock.seconds_at(start + length) - clock.seconds_at(start))
                 * source.rate)
                 .round();
             if !wanted.is_finite() || wanted < 1. {
@@ -516,13 +531,7 @@ pub(crate) fn source_region(clip: &Value, available: u64) -> Result<(f64, u64), 
             .ok_or(SessionError::MalformedField("lengthFrames"))?
             .max(0) as u64,
     };
-    check_region(offset.floor(), length, available)?;
-    let length = if length == 0 {
-        available - offset as u64
-    } else {
-        length
-    };
-    Ok((offset, length))
+    Ok((offset, played_frames(offset, length, available)?))
 }
 
 fn beat(value: &Value, field: &'static str, default: f64) -> Result<f64, SessionError> {
@@ -542,7 +551,7 @@ fn set_loop(
     settings: Option<ClipLoop>,
 ) -> Result<(), SessionError> {
     if let Some(settings) = settings {
-        ensure_simple(clip, &["loopTiming", "retainedTiming", "takeId"])?;
+        ensure_simple(clip, &["loopTiming"])?;
         validate_span(settings.begin, settings.end - settings.begin)?;
         validate_number(
             settings.offset,
@@ -644,7 +653,6 @@ fn ensure_source_geometry_editable(clip: &Value, preserves_adsr: bool) -> Result
             "loop",
             "loopTiming",
             "retainedTiming",
-            "takeId",
             "volumeEnvelope",
             "panEnvelope",
         ],
@@ -669,6 +677,14 @@ pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(
         return Err(SessionError::InvalidEdit(OUTSIDE_SOURCE));
     }
     Ok(())
+}
+
+/// The source frames a saved region plays. They count from the integer source index, even for a
+/// fractional start; no length, or one past the file, plays to its end (Track.cpp:73).
+pub(crate) fn played_frames(offset: f64, length: u64, available: u64) -> Result<u64, SessionError> {
+    check_region(offset.floor(), 0, available)?;
+    let rest = available - offset as u64;
+    Ok(if length == 0 { rest } else { length.min(rest) })
 }
 
 fn set_source_region(
@@ -773,8 +789,7 @@ fn stretch_midi(clip: &mut Value, start: f64, length: f64) -> Result<(), Session
 fn split_midi(edit: &mut Candidate<'_>, clip: ClipId, at: f64) -> Result<(), SessionError> {
     let pos = position(edit, clip, ClipKind::Midi)?;
     let source = edit.clip(pos);
-    let mut media =
-        crate::SessionMedia::new(&edit.document, TempoMap::from_manifest(&edit.manifest)?);
+    let mut media = crate::SessionMedia::new(&edit.document, edit.audio_clock()?);
     let span = media
         .arrangement_clip(source, ClipKind::Midi, f64::INFINITY)?
         .ok_or(SessionError::InvalidEdit("clip has no played region"))?;
@@ -811,13 +826,7 @@ fn split(
     let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
     let offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.);
     let length = original["lengthFrames"].as_u64().unwrap_or(0);
-    // Playback counts frames from the integer source index, even for a fractional start.
-    check_region(offset.floor(), length, geometry.frames)?;
-    let length = if length == 0 {
-        geometry.frames - offset as u64
-    } else {
-        length
-    };
+    let length = played_frames(offset, length, geometry.frames)?;
     if split_frame == 0 || split_frame >= length {
         return Err(SessionError::InvalidEdit("split must be inside the clip"));
     }
@@ -826,16 +835,16 @@ fn split(
     let clock = edit.audio_clock()?;
     let sample_rate = f64::from(geometry.sample_rate);
     let speed = (pitch / 12.).exp2();
-    let start_seconds = seconds_at(&clock, start);
+    let start_seconds = clock.seconds_at(start);
     let elapsed = split_frame as f64 / sample_rate / speed;
-    let beat = beat_at_seconds(&clock, start_seconds + elapsed);
+    let beat = clock.beat_at_seconds(start_seconds + elapsed);
     if !beat.is_finite() || beat <= start {
         return Err(SessionError::InvalidEdit(
             "split does not produce a positive clip span",
         ));
     }
     let split_adsr = editor_fade.map(|enabled| {
-        let end = beat_at_seconds(&clock, start_seconds + length as f64 / sample_rate / speed);
+        let end = clock.beat_at_seconds(start_seconds + length as f64 / sample_rate / speed);
         let fade = if enabled {
             split_fade_beats(&edit.manifest)
         } else {
@@ -884,7 +893,7 @@ fn split_at_beat(
     let clock = edit.audio_clock()?;
     if ensure_source_geometry_editable(original, true).is_ok() {
         let start = original["startBeat"].as_f64().unwrap_or(0.0);
-        let seconds = seconds_at(&clock, beat) - seconds_at(&clock, start);
+        let seconds = clock.seconds_at(beat) - clock.seconds_at(start);
         let rate = f64::from(audio_geometry(&edit.document, original)?.sample_rate);
         let speed = (original["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
         return split(
@@ -1024,13 +1033,7 @@ fn set_adsr(clip: &mut Value, adsr: ClipAdsr) -> Result<(), SessionError> {
     Ok(())
 }
 
-const WARP_TIMING_FIELDS: &[&str] = &[
-    "loop",
-    "loopTiming",
-    "retainedTiming",
-    "takeId",
-    "warpSourceWindow",
-];
+const WARP_TIMING_FIELDS: &[&str] = &["loop", "loopTiming", "warpSourceWindow"];
 
 pub fn audio_warp_editable(clip: &Value) -> bool {
     WARP_TIMING_FIELDS
@@ -1055,7 +1058,6 @@ impl ClipLoop {
 }
 
 fn ensure_material_editable(clip: &Value) -> Result<(), SessionError> {
-    ensure_simple(clip, &["retainedTiming", "takeId"])?;
     if clip["loop"].is_null() {
         return ensure_simple(clip, &["loopTiming"]);
     }
@@ -1179,7 +1181,8 @@ pub(super) fn set_warp(
             || warp.markers.iter().any(|mark| {
                 !mark.source_frame.is_finite()
                     || mark.source_frame < 0.
-                    || mark.source_frame > maximum
+                    // A region that starts inside a frame ends less than one past the file.
+                    || mark.source_frame >= maximum + 1.0
             }))
     {
         return Err(SessionError::InvalidEdit(
@@ -1258,7 +1261,7 @@ pub(crate) fn select_take(
     if active.next().is_some() || clip["joinedEdges"].as_u64().unwrap_or(0) != 0 {
         return Err(SessionError::InvalidEdit("take has a comp already"));
     }
-    ensure_simple(clip, &["retainedTiming", "loop", "loopTiming"])?;
+    ensure_simple(clip, &["loop", "loopTiming"])?;
     let start = take_start(edit, take)?;
     let take = take.clone();
     let clip = object(
@@ -1270,6 +1273,8 @@ pub(crate) fn select_take(
         })?,
         "audio clip",
     )?;
+    // The take plays where it was recorded, on the project's clock.
+    clip.remove("retainedTiming");
     clip.insert("startBeat".into(), start);
     for (clip_key, take_key) in [
         ("takeId", "id"),
@@ -1304,12 +1309,10 @@ fn take_start(edit: &Candidate<'_>, take: &Value) -> Result<Value, SessionError>
         .ok_or(SessionError::MalformedField("take.lengthFrames"))?;
     let wav = WavReader::open(File::open(edit.document.resolve_sample(sample)?)?)?;
     check_region(offset.floor(), length, wav.len() as u64)?;
-    let clock = lane_clock(&edit.manifest)?;
+    let clock = edit.audio_clock()?;
     // Nota AudioTake::beatAtFrame anchors source frame zero at originBeat.
-    let start = beat_at_seconds(
-        &clock,
-        seconds_at(&clock, origin) + offset / f64::from(wav.sample_rate()),
-    );
+    let start =
+        clock.beat_at_seconds(clock.seconds_at(origin) + offset / f64::from(wav.sample_rate()));
     if !start.is_finite() {
         return Err(SessionError::InvalidEdit("take start is not representable"));
     }

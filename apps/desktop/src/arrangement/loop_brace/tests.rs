@@ -387,8 +387,8 @@ fn f0142_the_loop_wears_the_bright_accent_and_a_switched_off_brace_the_tertiary_
         Color32::from_rgb(0xC4, 0x6A, 0x00),
         Color32::from_rgb(0x65, 0x69, 0x6F),
     ];
-    // A chosen accent has no bright shade of its own here.
-    let sky = [Color32::from_rgb(0x43, 0xA8, 0xDE), dark[1]];
+    // Accent.cs:104-166 brightens the chosen accent as this theme brightens its own.
+    let sky = [Color32::from_rgb(0x7A, 0xD2, 0xFD), dark[1]];
     for (color_mode, accent, [live, off]) in [
         (ColorMode::Dark, Accent::Orange, dark),
         (ColorMode::Light, Accent::Orange, light),
@@ -424,11 +424,17 @@ fn f0142_the_loop_wears_the_bright_accent_and_a_switched_off_brace_the_tertiary_
                     .filter(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == ink))
                     .count()
             };
-            let ink = if enabled { live } else { off };
-            assert_eq!(fills(ink.linear_multiply(0.26)), 1);
-            assert_eq!(fills(ink.linear_multiply(0.10)), usize::from(enabled));
-            assert_eq!(edges(ink.linear_multiply(0.8)), 2);
-            assert_eq!(edges(ink.linear_multiply(0.32)), 2 * usize::from(enabled));
+            let wash = |ink: Color32, alpha: u8| {
+                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), alpha)
+            };
+            if enabled {
+                assert_eq!(fills(wash(live, 0x66)), 1);
+                assert_eq!(fills(wash(live, 0x14)), 1);
+                assert_eq!(edges(wash(live, 0xA0)), 4);
+            } else {
+                assert_eq!(fills(wash(off, 0x38)), 1);
+                assert_eq!(edges(wash(off, 0x80)), 2);
+            }
         }
     }
 }

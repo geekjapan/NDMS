@@ -389,9 +389,9 @@ impl DeviceEditor {
         }
         let mut child = self.child_window.take();
         let mut mode = child.as_ref().map_or(PageMode::Gui, |child| child.mode);
-        let (child_page, mut aurora) =
+        let (child_page, mut own) =
             match child.as_mut().and_then(|child| child.resolve(card, chain)) {
-                Some((page, preset, aurora)) => (Some((page, preset)), Some(aurora)),
+                Some((page, preset, own)) => (Some((page, preset)), Some(own)),
                 None => (None, None),
             };
         if target.child.is_some() && child_page.is_none() {
@@ -611,8 +611,8 @@ impl DeviceEditor {
                         },
                     );
                     ScrollArea::vertical().show(ui, |ui| {
-                        if let (Some((page, _)), Some(address), Some(aurora)) =
-                            (child_page, target.child, aurora.as_deref_mut())
+                        if let (Some((page, _)), Some(address), Some(own)) =
+                            (child_page, target.child, own.as_deref_mut())
                         {
                             let _text = theme::device_card_text(ui);
                             if let Some((_, mini)) = view {
@@ -683,7 +683,7 @@ impl DeviceEditor {
                                     },
                                     edits,
                                     child::Editors {
-                                        aurora,
+                                        own,
                                         sampler: &mut self.sampler,
                                         mosaic: &mut self.mosaic,
                                     },

@@ -146,7 +146,7 @@ impl Arrangement {
                 self.pending_split = Some(session.stamp());
                 Ok(commands)
             }
-            CopyToSession(scene) => copy_to_session(session, scope, scene),
+            CopyToSession(scene) => copy_to_session(session, scope, scene, playhead),
             Nudge { right, fine } => {
                 let step = if fine {
                     1. / 16.
@@ -257,7 +257,11 @@ fn copy_to_session(
     session: &ProjectSession,
     scope: Vec<ClipTarget<'_>>,
     scene: Option<usize>,
+    playhead: f64,
 ) -> Result<Vec<Command>, &'static str> {
+    let bpm = session
+        .playing_bpm(playhead)
+        .map_err(|_| "The project tempo is invalid.")?;
     let mut columns = BTreeMap::<_, Vec<_>>::new();
     for item in scope {
         columns.entry(item.track.number - 1).or_default().push(item);
@@ -305,6 +309,7 @@ fn copy_to_session(
             Command::ArrangementClipToSession {
                 clip: item.id,
                 scene: first + offset,
+                bpm,
             }
         }));
     }
@@ -519,11 +524,8 @@ impl Arrangement {
                     / 12.)
                     .exp2();
                 let elapsed = *split_frame as f64 / f64::from(wave.sample_rate) / speed;
-                let start = song.tempo.playback_sample_at(source.start, 1.);
-                (
-                    *clip,
-                    song.tempo.playback_beat_at_sample(start + elapsed, 1.),
-                )
+                let start = song.tempo.seconds_at(source.start);
+                (*clip, song.tempo.beat_at_seconds(start + elapsed))
             }
             _ => return,
         };

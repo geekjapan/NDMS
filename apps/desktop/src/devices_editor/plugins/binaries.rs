@@ -74,13 +74,11 @@ impl BinaryInspector {
         format: BinaryFormat,
         path: PathBuf,
     ) {
-        if let Some(track) = session.track_id(0)
-            && self.can_choose()
-        {
+        if self.can_choose() {
             self.request = Some((
                 BinarySelection {
                     stamp: session.stamp(),
-                    track,
+                    track: None,
                     format,
                     expected: None,
                     from_settings: true,
@@ -242,7 +240,7 @@ impl BinaryInspector {
             if session.is_some_and(|session| matches_selection(session, request)) {
                 self.finish_scan(request, binary, result);
             } else if let Err(error) = result
-                && session.is_some_and(|session| owner_exists(session, request.track))
+                && session.is_some_and(|session| owner_exists(session, request))
             {
                 self.scan_error(request, &binary, error);
             }
@@ -544,7 +542,7 @@ impl BinaryInspector {
             ] {
                 self.choose(ui, session, track, format, None);
             }
-            self.review(ui, track, None, false);
+            self.review(ui, Some(track), None, false);
             let mut found: Vec<_> = self
                 .approved
                 .values()
@@ -597,7 +595,7 @@ impl BinaryInspector {
     ) {
         if let Some(format) = id.binary_format() {
             self.choose(ui, session, track, format, Some(id));
-            self.review(ui, track, Some(id), false);
+            self.review(ui, Some(track), Some(id), false);
         }
     }
 
@@ -621,7 +619,7 @@ impl BinaryInspector {
             self.request = Some((
                 BinarySelection {
                     stamp: session.stamp(),
-                    track,
+                    track: Some(track),
                     format,
                     expected,
                     from_settings: false,
@@ -637,7 +635,7 @@ impl BinaryInspector {
     pub(super) fn review(
         &mut self,
         ui: &mut Ui,
-        track: TrackId,
+        track: Option<TrackId>,
         expected: Option<PluginId>,
         from_settings: bool,
     ) {
@@ -695,11 +693,14 @@ impl BinaryInspector {
 }
 
 fn matches_selection(session: &ProjectSession, request: BinarySelection) -> bool {
-    session.stamp() == request.stamp && owner_exists(session, request.track)
+    session.stamp() == request.stamp && owner_exists(session, request)
 }
 
-fn owner_exists(session: &ProjectSession, track: TrackId) -> bool {
-    track == TrackId::MASTER || session.track_index(track).is_some()
+fn owner_exists(session: &ProjectSession, request: BinarySelection) -> bool {
+    match request.track {
+        Some(track) => track == TrackId::MASTER || session.track_index(track).is_some(),
+        None => request.from_settings,
+    }
 }
 
 fn scan(
@@ -1877,7 +1878,7 @@ mod tests {
         let track = session.track_id(0).unwrap();
         let request = BinarySelection {
             stamp: session.stamp(),
-            track,
+            track: Some(track),
             format: BinaryFormat::Vst2,
             expected: None,
             from_settings: false,

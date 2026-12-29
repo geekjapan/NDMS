@@ -175,7 +175,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     page.on('pageerror', error => errors.push(error.name));
     await page.goto(new URL(`#p=${code}`, origin).href);
     await page.getByText('Synthetic Host', { exact: true }).waitFor();
-    await page.getByText('123.0 BPM').waitFor();
+    await page.getByText('123.00 BPM').waitFor();
     assert.equal(new URL(page.url()).hash, '');
 
     const focus = page.locator('#controller-focus');
@@ -287,7 +287,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await sections.first().waitFor();
     assert.deepEqual(await sections.locator('small').allTextContents(), ['Bar 1', 'Bar 3', 'Bar 8']);
     assert.equal(await action('undo').isDisabled(), true);
-    publish(peer, 'tp', { bpm: 123, pos: 10.5, play: true, met: true, loop: false, can: true });
+    publish(peer, 'tp', { bpm: 123, pos: 10.5, play: false, met: true, loop: false, can: true });
     await page.getByText('3.3.3', { exact: true }).waitFor();
     assert.equal(await sections.nth(1).getAttribute('aria-current'), 'true');
     assert.equal(await action('met').getAttribute('aria-pressed'), 'true');
@@ -656,7 +656,7 @@ test('remote gestures follow one connection and one project generation', { timeo
 
     publish(peer, 'led', { ...led, id: 8, seq: 4, f: 'AA==' });
     publish(peer, 'tp', { bpm: 123 });
-    await page.getByText('123.0 BPM').waitFor();
+    await page.getByText('123.00 BPM').waitFor();
     assert.ok(await display.isVisible());
     publish(peer, 'led', { ...led, seq: 5, f: 'AA==' });
     await display.waitFor({ state: 'hidden' });
@@ -695,7 +695,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     macro(peer, 8, 'Drum Tone', '55%');
     macro(peer, 5, 'Late Tone', '99%');
     publish(peer, 'tp', { bpm: 125 });
-    await page.getByText('125.0 BPM').waitFor();
+    await page.getByText('125.00 BPM').waitFor();
     await page.locator('#follow').uncheck();
     await until(() => !following, 'host received the follow change after the stale events');
     assert.equal(edits(), beforeStale);
@@ -761,8 +761,12 @@ test('remote gestures follow one connection and one project generation', { timeo
     await touchXy('pointerdown', 72, .90, .15);
     assert.equal(await resonance.getAttribute('aria-valuetext'), '15%');
     await touchXy('pointerup', 72, .90, .15);
-    await until(() => xyMessages().length === 9, 'Return sends only the home value as its commit');
+    // Nota XY.svelte 75-93 takes the parameter home in steps before it ends the gesture.
+    await until(() => xyMessages().at(-1).ph === 2, 'Return ends the gesture at its starting point');
+    const glide = xyMessages().slice(8, -1);
+    assert.ok(glide.length > 0 && glide.every(({ ph }) => ph === 0));
     assertXy(xyMessages().at(-1), 2, .35, .45);
+    for (const step of glide) seen.splice(seen.indexOf(step), 1);
     await page.getByText('440 Hz', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Hold', exact: true }).tap();
 
@@ -862,7 +866,7 @@ test('remote gestures follow one connection and one project generation', { timeo
       },
     });
     publish(peer, 'tp', { bpm: 126, play: true, rec: true });
-    await page.getByText('126.0 BPM').waitFor();
+    await page.getByText('126.00 BPM').waitFor();
     const { font, ...studio } = await readTheme();
     assert.deepEqual(studio, {
       scheme: 'dark', background: '#141619', accent: '#FFB775', ink: '#141619',
@@ -906,7 +910,7 @@ test('remote gestures follow one connection and one project generation', { timeo
       },
     });
     publish(peer, 'tp', { bpm: 128 });
-    await page.getByText('128.0 BPM').waitFor();
+    await page.getByText('128.00 BPM').waitFor();
     const classic = await readTheme();
     assert.equal(classic.background, '#0B0A09');
     assert.equal(classic.accent, '#D8A03D');
@@ -922,7 +926,7 @@ test('remote gestures follow one connection and one project generation', { timeo
       } },
     });
     publish(peer, 'tp', { bpm: 127 });
-    await page.getByText('127.0 BPM').waitFor();
+    await page.getByText('127.00 BPM').waitFor();
     assert.deepEqual(await readTheme(), classic);
 
     const ccTab = page.getByRole('button', { name: 'CC', exact: true });
@@ -1128,7 +1132,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.locator('[data-transport="play"]:disabled').waitFor();
     await page.getByText('Project changed.', { exact: false }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Play', exact: true }).isEnabled(), false);
-    assert.equal(await page.getByText('30.0 BPM').count(), 0);
+    assert.equal(await page.getByText('30.00 BPM').count(), 0);
     assert.equal(await action('loop').isDisabled(), true);
     assert.equal(await sections.first().isDisabled(), true);
     const before = seen.length;
@@ -1213,7 +1217,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), [
       'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-macro-follow', 'ndms-remote-open-groups',
-      'ndms-remote-pads', 'ndms-remote-session-grid', 'ndms-remote-theme',
+      'ndms-remote-pads', 'ndms-remote-phone', 'ndms-remote-session-grid', 'ndms-remote-theme',
     ]);
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-open-groups'))), [12]);
     assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-session-grid')), 'nota');
@@ -1261,9 +1265,9 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.reload();
     await page.getByText('Awaiting pairing', { exact: true }).waitFor();
     assert.equal(resumed, null);
+    // Nota Overlays.svelte 16-18 sends the code with its fourth digit.
     await page.locator('#code').fill(code);
-    await page.getByRole('button', { name: 'Connect', exact: true }).click();
-    await page.getByText('123.0 BPM').waitFor();
+    await page.getByText('123.00 BPM').waitFor();
     assert.equal((await readTheme()).scheme, 'light');
     await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
     assert.equal(await video.evaluate(v => v.paused), true);
@@ -1274,8 +1278,8 @@ test('remote gestures follow one connection and one project generation', { timeo
       get() { throw new DOMException('Disabled', 'SecurityError'); },
     }));
     rejectPair = true;
+    // Nota Overlays.svelte 16-18 sends the code with its fourth digit.
     await page.locator('#code').fill(code);
-    await page.getByRole('button', { name: 'Connect', exact: true }).click();
     await page.getByText('Pairing code expired', { exact: false }).waitFor();
     assert.equal(await page.evaluate(() => document.querySelector('#code').value), '');
     assert.deepEqual(errors, []);
@@ -1283,9 +1287,9 @@ test('remote gestures follow one connection and one project generation', { timeo
     assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
 
     rejectPair = false;
+    // Nota Overlays.svelte 16-18 sends the code with its fourth digit.
     await page.locator('#code').fill(code);
-    await page.getByRole('button', { name: 'Connect', exact: true }).click();
-    await page.getByText('123.0 BPM').waitFor();
+    await page.getByText('123.00 BPM').waitFor();
     await page.locator('#appearance-options summary').click();
     await themePreference.selectOption('phone');
     await page.close();
@@ -1294,7 +1298,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await reopened.getByText('Awaiting pairing', { exact: true }).waitFor();
     assert.equal(await reopened.locator('#theme-mode').inputValue(), 'phone');
     await reopened.goto(new URL(`/?scan#p=${code}`, origin).href);
-    await reopened.getByText('123.0 BPM').waitFor();
+    await reopened.getByText('123.00 BPM').waitFor();
     assert.equal(await reopened.locator('#theme-mode').inputValue(), 'phone');
   } finally {
     for (const socket of websocket.clients) socket.terminate();
