@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -810,9 +811,9 @@ impl AssistantPanel {
             "Changes the project"
         });
         if !call.tool.read_only && session.is_some_and(|s| call.run.offer.undo.can_continue(s)) {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Undo will also revert earlier changes in this request.",
-            ));
+            )));
         }
         let waiting = call.run.waiting.len();
         if waiting > 0 {
@@ -852,8 +853,8 @@ impl AssistantPanel {
         let apply = ui.add(theme::primary_button(label)).clicked();
         let send = sendable
             && ui
-                .add(theme::quiet_button("Apply and send result"))
-                .on_hover_text("Apply this edit, then send the result shown above and the messages so far to the model.")
+                .add(theme::quiet_button(loc("Apply and send result")))
+                .on_hover_text(loc("Apply this edit, then send the result shown above and the messages so far to the model."))
                 .clicked();
         if apply || send {
             let approved = match std::mem::replace(&mut call.phase, Phase::Review) {

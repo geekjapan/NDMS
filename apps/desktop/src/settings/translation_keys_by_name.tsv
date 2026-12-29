@@ -115,7 +115,9 @@ assistant.next	Next
 assistant.show_me	Show me
 assistant.tools.allow	Allow
 assistant.tools.arguments	Arguments
+assistant.tools.ask	Ask
 assistant.tools.deny	Deny
+assistant.tools.running	Running
 audio_clip_editor.beats	beats
 audio_clip_editor.off	Off
 audio_clip_editor.reset	Reset

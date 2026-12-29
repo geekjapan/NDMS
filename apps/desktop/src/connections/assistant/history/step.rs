@@ -206,7 +206,7 @@ impl Step {
                 ui.label(theme::secondary(subject));
             }
             match &self.outcome {
-                Outcome::Running => ui.label(theme::secondary("Running")),
+                Outcome::Running => ui.label(theme::secondary(loc("Running"))),
                 Outcome::Completed { duration_ms, .. } => {
                     ui.label(theme::secondary(format!("{duration_ms} ms")))
                 }

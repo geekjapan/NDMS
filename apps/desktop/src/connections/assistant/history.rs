@@ -667,14 +667,14 @@ impl History {
                     ui.push_id((index, &turn.question), |ui| {
                         if turn.summary {
                             ui.collapsing(
-                                theme::secondary("Earlier messages summarized for the model"),
+                                theme::secondary(loc("Earlier messages summarized for the model")),
                                 |ui| ui.label(&turn.answer),
                             );
                             return;
                         }
-                        ui.label(theme::secondary("You"));
+                        ui.label(theme::secondary(loc("You")));
                         ui.label(&turn.question);
-                        ui.label(theme::secondary("Assistant"));
+                        ui.label(theme::secondary(loc("Assistant")));
                         if let Some(step) = &turn.step {
                             step.show(ui);
                         } else {

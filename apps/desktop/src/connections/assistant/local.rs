@@ -454,7 +454,7 @@ impl LocalPanel {
                 for result in run.unsent_results() {
                     ui.monospace(result);
                 }
-                ui.collapsing("All messages and tools to send", |ui| {
+                ui.collapsing(loc("All messages and tools to send"), |ui| {
                     for message in run.chat.messages() {
                         ui.monospace(serde_json::to_string_pretty(message).unwrap());
                     }
@@ -537,7 +537,7 @@ impl LocalPanel {
                 )));
                 if matches!(outgoing, Outgoing::Chat(draft) if draft.compaction.is_some()) {
                     ui.label(theme::secondary(
-                        "Send makes two requests there: a summary of the oldest messages, then this one.",
+                        loc("Send makes two requests there: a summary of the oldest messages, then this one."),
                     ));
                 }
                 preview(ui, outgoing, offer.as_ref());
@@ -955,18 +955,18 @@ fn preview(ui: &mut Ui, outgoing: &Outgoing, offer: Option<&Offer>) {
                 }
                 if let Some(Compact { plan, .. }) = &draft.compaction {
                     ui.label(theme::secondary(
-                        "This chat is too long to send whole. The model first summarizes these messages",
+                        loc("This chat is too long to send whole. The model first summarizes these messages"),
                     ));
                     if let Some((wish, earlier)) = plan.messages().split_last() {
                         list(ui, earlier);
                         ui.monospace(text(wish));
                     }
                     ui.label(theme::secondary(
-                        "The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along.",
+                        loc("The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along."),
                     ));
                     list(ui, plan.kept());
                 } else if messages.len() > 2 {
-                    ui.label(theme::secondary("Earlier messages in this chat"));
+                    ui.label(theme::secondary(loc("Earlier messages in this chat")));
                     list(ui, &messages[1..messages.len() - 1]);
                 }
                 if let Some(offer) = offer {
@@ -974,7 +974,7 @@ fn preview(ui: &mut Ui, outgoing: &Outgoing, offer: Option<&Offer>) {
                 }
                 if let Some(instructions) = &draft.without_tools {
                     ui.label(theme::secondary(
-                        "If the server refuses the tools, the request goes out without them and with these instructions",
+                        loc("If the server refuses the tools, the request goes out without them and with these instructions"),
                     ));
                     ui.monospace(instructions);
                 }

@@ -289,7 +289,7 @@ impl LocalPanel {
             if address.unencrypted_remote() {
                 ui.colored_label(
                     theme::color(theme::DANGER),
-                    "This address uses HTTP without encryption. Others on the network can read your messages and the API key.",
+                    loc("This address uses HTTP without encryption. Others on the network can read your messages and the API key."),
                 );
             }
             if let Some(proxy) = self.link.proxy(address) {

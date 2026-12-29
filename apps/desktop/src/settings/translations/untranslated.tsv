@@ -32,6 +32,7 @@ open	Add unmapped rows
 open	Added
 open	After approval, new Mosaic presets are written outside project undo. Existing presets are kept.
 open	All MIDI channels
+open	All messages and tools to send
 open	Allow MIDI Learn and controller changes
 open	Allow MIDI input edits while stopped
 open	Allow MIDI output role edits while stopped
@@ -51,10 +52,12 @@ open	Allowed client IPv4 addresses (comma-separated)
 open	Appearance permissions
 open	Applies to local runs and event watches. Only shared labels, metadata and opaque references are returned.
 open	Apply MIDI inputs
+open	Apply and send result
 open	Apply bend output
 open	Apply changes to the draft, then save them in the assignment editor.
 open	Apply clean up
 open	Apply step size to all rows
+open	Apply this edit, then send the result shown above and the messages so far to the model.
 open	Apply value
 open	Approve and remember on this PC
 open	Approve only code you trust. Remembering saves the reviewed text on this PC and rechecks it when you open the project or library. MCP sharing stays separate.
@@ -91,6 +94,7 @@ open	Bend output
 open	Both
 open	Bytes
 open	CC74 replaces slide.
+open	CV sends
 open	Calibrated input frames
 open	Cancel LILT generation
 open	Cancel analysis
@@ -231,6 +235,8 @@ open	Duplicate notes
 open	Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)
 open	Duplicate the saved clip in this slot.
 open	Duplicate the saved scene and its slots.
+open	Earlier messages in this chat
+open	Earlier messages summarized for the model
 open	Edit controller assignments…
 open	Edit expression for one or more notes below the piano roll
 open	Enable feedback
@@ -288,6 +294,7 @@ open	Highlight pitches in the selected scale
 open	Host operation completed. Reading the script result…
 open	I checked both values with the provider and have permission to use these models.
 open	I trust this network and accept plaintext access for this start.
+open	If the server refuses the tools, the request goes out without them and with these instructions
 open	If the slot already contains audio, this replaces its source.
 open	Import .notatool…
 open	Import a Mosaic instrument
@@ -392,6 +399,7 @@ open	Map bend to CC
 open	Map knobs to device parameters, volume, pan or a send with a return track.
 open	Map library
 open	Map name
+open	Master CV sends
 open	Master output
 open	Master phase correlation ranges from −1 to +1.
 open	Master plug-ins
@@ -429,6 +437,7 @@ open	New tool patch
 open	New track name
 open	Next script
 open	No ASIO drivers found.
+open	No CV sends on this track.
 open	No Cue output
 open	No audio frames in the selected source range.
 open	No clients paired.
@@ -536,6 +545,7 @@ open	Recorded takes
 open	Recording is active. Ask searches the manual.
 open	Recording is active. Use manual search in Ask.
 open	Recording uses the track’s configured input and the Recorder’s device selection. The client receives only an operation result.
+open	Reference notes from Nota for what this request names. A skill you turn off goes along with no request.
 open	Refresh Mosaic preset list
 open	Refresh devices
 open	Refresh devices to list ASIO drivers.
@@ -676,6 +686,7 @@ open	Select the packages you want to approve.
 open	Select two points or a time range.
 open	Selector
 open	Send MIDI controller 119 to the selected port
+open	Send makes two requests there: a summary of the oldest messages, then this one.
 open	Send test CC
 open	Separate Cue playback is unavailable on the current output.
 open	Separating stems
@@ -765,6 +776,7 @@ open	The project changed. Import the file again.
 open	The project changed. Open a new review.
 open	The project changed. Reload the map before saving.
 open	The report includes the file names shown below and the estimated notes.
+open	The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along.
 open	The sample will play through the active audio output.
 open	The saved MIDI inputs changed or cannot be edited safely. Reopen the input settings.
 open	The saved model connection could not be read. Changes last until NDMS closes.
@@ -775,6 +787,7 @@ open	The server may still be loading the model. This can take a few minutes.
 open	The voice will play through the active audio output.
 open	Theme preview
 open	This MIDI address is already assigned to another function.
+open	This address uses HTTP without encryption. Others on the network can read your messages and the API key.
 open	This adds a new Mosaic track.
 open	This also removes the shared ONNX Runtime.
 open	This also shares tables, patterns and device state. External plug-ins and Custom scripts still need your approval before a preset can run them.
@@ -782,6 +795,7 @@ open	This articulation plays when a note has no available articulation.
 open	This block is unavailable in the tool patch compiler.
 open	This build or platform does not support the pinned ONNX Runtime.
 open	This can change an edit made outside this script.
+open	This chat is too long to send whole. The model first summarizes these messages
 open	This clip has retained timing or a take reference.
 open	This model cannot use tools. Choose another model to work with the project.
 open	This project has no VST3 plug-ins.
@@ -804,6 +818,7 @@ open	Turn a relative encoder for the jog wheel.
 open	Turn off Remote
 open	Turn on monitoring for an available audio input on a track.
 open	Unbind
+open	Undo will also revert earlier changes in this request.
 open	Updating this project keeps its previous files in a backup beside it.
 open	Use Up and Down to select a take, or Enter to open the list.
 open	Use a sample workspace by default. Requests may use the current Appearance look.
@@ -830,6 +845,7 @@ open	Wave
 open	With playback commands allowed, this includes a stop that ends the current take.
 open	Withdraw
 open	Withdraw from MCP
+open	You
 open	Your request
 open	Zones
 open	Zoom in piano roll
@@ -913,7 +929,6 @@ raw	All files
 raw	All formats
 raw	All inputs
 raw	All layers
-raw	All messages and tools to send
 raw	All sidechain routes are in use.
 raw	All types
 raw	All types ({})
@@ -933,7 +948,8 @@ raw	Allow these exact Custom DSP and sample contents when adding a saved device 
 raw	Allow this plug-in to access your X11 display for this editor session.
 raw	Allow this plug-in to process audio
 raw	Allow this run to stage generated Mosaic presets
-raw	Allow {}?
+raw	Allow {origin} through the proxy {proxy}?
+raw	Allow {origin}?
 raw	Also enabled in MCP
 raw	Alt+Enter Replace · Shift+Enter Keep open
 raw	Amount +{:.1} dB
@@ -950,11 +966,9 @@ raw	Apple Lowpass was not found.
 raw	Applied {db:+.1} dB
 raw	Applies to all zones in this group · 0 clears
 raw	Apply
-raw	Apply and send result
 raw	Apply clean up
 raw	Apply depth
 raw	Apply name
-raw	Apply this edit, then send the result shown above and the messages so far to the model.
 raw	Approval applies the reviewed source and sample slots to this project in one edit.
 raw	Approval applies to this exact compiled program for this device in the open project.
 raw	Approval remembered on this computer
@@ -974,11 +988,10 @@ raw	Arm
 raw	Arm {}
 raw	Arrange parameters
 raw	Articulation controllers, e.g. 110=64 (optional)
-raw	Ask
 raw	Asset: {asset}
 raw	Asset: {}
-raw	Assistant
 raw	Asymmetry {:.0}%
+raw	Attach skill {}
 raw	Audible inputs {} · Meter only {}
 raw	Audio
 raw	Audio clip envelope
@@ -1032,7 +1045,6 @@ raw	Bypass {name}
 raw	Bypassed
 raw	CARGO_PKG_VERSION
 raw	CC64
-raw	CV sends
 raw	CV {value:+.3}
 raw	Cabinet off
 raw	Call nota.create_multisample with folder \'published-samples\'.
@@ -1264,7 +1276,6 @@ raw	EQ Match
 raw	EQ at {} · Click to move
 raw	EXT · VCA feedback
 raw	EXT · patched
-raw	Earlier messages in this chat
 raw	Echo spectrum
 raw	Edit
 raw	Edit Tags
@@ -1604,7 +1615,6 @@ raw	Mapping range
 raw	Mapping samples…
 raw	Mark source reviewed
 raw	Master
-raw	Master CV sends
 raw	Master bias %
 raw	Master offsets
 raw	Master output
@@ -1692,7 +1702,6 @@ raw	New tag…
 raw	Next library page
 raw	Next page
 raw	Next {next}
-raw	No CV sends on this track.
 raw	No approved effect plug-ins available.
 raw	No audio effects
 raw	No available controls.
@@ -2032,6 +2041,7 @@ raw	Request local stem separation
 raw	Request opening an approved plug-in editor
 raw	Request removal of managed skills or sample packs
 raw	Request the LM Studio model list from this server.
+raw	Requests go through the proxy {proxy}, which this system\'s environment names.
 raw	Rescan
 raw	Reset
 raw	Reset gain
@@ -2084,6 +2094,7 @@ raw	Review saved source
 raw	Review stem separation?
 raw	Review the plug-in binary to enable processing.
 raw	Review the result before sending it to {destination}.
+raw	Review the results before sending them to {destination}.
 raw	Review {:?} DSP for this device
 raw	Review {label} draft
 raw	Revoke
@@ -2096,7 +2107,6 @@ raw	Ring time · {time}
 raw	Routing
 raw	Routing · {description}
 raw	Row name · {}
-raw	Running
 raw	Running in sandbox…
 raw	SHA-256
 raw	SHA-256  {}
@@ -2291,11 +2301,11 @@ raw	TextStrong
 raw	The collection is unavailable.
 raw	The destination collides with an existing breakpoint or starts before zero.
 raw	The library folder is scripting/devices/library under the NDMS data folder.
+raw	The model asked for {waiting} more {calls} after this one. Declining ends the request.
 raw	The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
 raw	These samples could not be read, so their zones are silent.
-raw	This address uses HTTP without encryption. Others on the network can read your messages and the API key.
 raw	This approval applies only to the open project.
 raw	This box is already on the board.
 raw	This computer’s private IPv4 address
@@ -2337,7 +2347,6 @@ raw	Unassigned only
 raw	Unavailable target {}
 raw	Unbound
 raw	Undo patch edit
-raw	Undo will also revert earlier changes in this request.
 raw	Unfavorite
 raw	Unknown mode
 raw	Unknown surfaces {unknown}
@@ -2426,7 +2435,6 @@ raw	Write step
 raw	Wurli speaker
 raw	X-fade {:.0}%
 raw	Xf vel {}
-raw	You
 raw	You can restore this preset from Preset Trash.
 raw	Your echoes
 raw	Zero
@@ -2608,6 +2616,7 @@ raw	{} expression
 raw	{} has unsaved changes.
 raw	{} inputs
 raw	{} is assigned to {}.
+raw	{} is summarizing the earlier messages · {waited} s
 raw	{} is writing
 raw	{} kHz · {source}
 raw	{} kbps

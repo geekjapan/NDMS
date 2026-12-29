@@ -182,7 +182,7 @@ impl AssistantPanel {
         let guide = guide.map(|topic| self.manual_reader.begin(topic));
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut mode, Mode::Ask, "Ask");
+                ui.selectable_value(&mut mode, Mode::Ask, loc("Ask"));
                 ui.selectable_value(&mut mode, Mode::Act, loc("Act · Project edits"));
             });
         });
