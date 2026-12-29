@@ -1188,10 +1188,10 @@ impl Desktop {
         }
 
         match &self.recording.phase {
-            // Committing the take would invalidate the stamp of its own stop request.
+            // Committing the take would invalidate the stamp of a request that is being answered.
             Phase::Finishing(..)
                 if self.recording.active_slot.is_some()
-                    && self.playback.pending_mcp_slot_stop() =>
+                    && self.playback.pending_mcp_session_request() =>
             {
                 ctx.request_repaint_after(Duration::from_millis(12));
             }

@@ -319,6 +319,72 @@ fn f2228_session_controls_during_an_approved_fixed_take_preserve_the_recording_a
     assert_eq!(session.document().manifest(), &after);
 }
 
+#[test]
+fn f2228_session_controls_accepted_as_a_take_ends_are_answered_before_it_lands() {
+    for (tool, args) in [
+        ("launch_slot", json!({"trackId":0,"scene":0})),
+        ("launch_scene", json!({"scene":0})),
+        ("stop_scene", json!({"scene":0})),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = fixture(&ctx, directory.path());
+        app.mcp.host.allow_recorder = true;
+        app.mcp.host.launch = true;
+        connect(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let armed = session.track_id(0).unwrap();
+        let other = session.track_id(1).unwrap();
+        let mut args = args;
+        if args.get("trackId").is_some() {
+            args["trackId"] = json!(other);
+        }
+        result(&review(
+            &mut app,
+            &ctx,
+            "record_session_slot",
+            json!({"trackId":armed,"scene":0}),
+            true,
+        ));
+        until(&mut app, &ctx, |app| {
+            app.recording.slot_indicator() == Some((armed, 0, false))
+        });
+        send_note(&mut app, true);
+        result(&call(&mut app, &ctx, "get_session", json!({})));
+        send_note(&mut app, false);
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let (mut sent, mut ended) = (false, false);
+        let reply = http_tests::call(&mut app, &ctx, tool, args, |app| {
+            if app.playback.pending_mcp_session_request() && !sent {
+                sent = true;
+                app.stop_slot_capture(None);
+            }
+            if ended {
+                // The take is ready to land, and the callback's answer has not been read yet.
+                app.recording_tick(&ctx);
+                tick_player(app, &ctx);
+            } else if sent {
+                app.recording
+                    .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
+                ended = app.recording_tick_until_take_ends(&ctx);
+            } else {
+                tick(app, &ctx);
+            }
+        });
+        assert!(ended, "{tool}: {reply}");
+        assert_eq!(reply["result"]["isError"], json!(false), "{tool}: {reply}");
+        until(&mut app, &ctx, |app| {
+            !app.recording.busy() && app.workspace.as_ref().unwrap().session.stamp() != stamp
+        });
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["sessionSlots"][0]["notes"][0]["pitch"],
+            66,
+            "{tool}"
+        );
+    }
+}
+
 fn send_note(app: &mut Desktop, on: bool) {
     use ndms_midi::MidiEventKind;
     let event = if on {

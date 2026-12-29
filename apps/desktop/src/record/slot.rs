@@ -540,7 +540,7 @@ impl Desktop {
                         self.recording.joined_slots.insert(index, slot);
                     }
                 }
-                JoinPhase::Finishing(..) if self.playback.pending_mcp_slot_stop() => {}
+                JoinPhase::Finishing(..) if self.playback.pending_mcp_session_request() => {}
                 // The old journals stay recoverable, but must never land in the project.
                 JoinPhase::Finishing(..) if self.recording.retry.is_some() => {}
                 JoinPhase::Finishing(receiver, _) => match receiver.try_recv() {
