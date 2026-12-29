@@ -80,7 +80,15 @@ impl ApprovedHostedAutomation {
         })
     }
 
-    fn matches(&self, session: &ProjectSession, track: Option<TrackId>, slot: usize) -> bool {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn parameters(&self) -> &[(u32, String)] {
+        &self.parameters
+    }
+
+    pub fn matches(&self, session: &ProjectSession, track: Option<TrackId>, slot: usize) -> bool {
         session
             .hosted_effect(self.effect, self.plugin)
             .is_some_and(|(owner, index, node)| {
@@ -88,11 +96,11 @@ impl ApprovedHostedAutomation {
             })
     }
 
-    pub(crate) fn parameter_number(&self, parameter: &Value) -> Option<u32> {
+    pub fn parameter_number(&self, parameter: &Value) -> Option<u32> {
         self.plugin.automation_parameter_number(parameter.as_str()?)
     }
 
-    pub(crate) fn target(&self, parameter: u32) -> Option<AutomationTarget> {
+    pub fn target(&self, parameter: u32) -> Option<AutomationTarget> {
         self.parameters
             .iter()
             .any(|(id, _)| *id == parameter)
@@ -103,7 +111,7 @@ impl ApprovedHostedAutomation {
             })
     }
 
-    pub(crate) fn validate(
+    pub fn validate(
         &self,
         document: &ndms_session::EditPreview,
         track: Option<usize>,
