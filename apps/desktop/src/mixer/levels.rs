@@ -61,10 +61,10 @@ pub(super) fn paint(
         std::array::from_fn(|channel| previous.peak[channel].max(values.peak[channel]))
     };
     ui.data_mut(|data| data.insert_temp(id, PeakHold { peak, playing }));
-    let safe = role_color("MeterSafe", GREEN);
-    let caution = role_color("MeterHot", WARNING);
-    let over = role_color("MeterOver", DANGER);
-    let well = role_color("Well", color(WELL));
+    let safe = role("MeterSafe");
+    let caution = role("MeterHot");
+    let over = role("MeterOver");
+    let well = role("Well");
     for (i, rail) in rails.into_iter().enumerate() {
         let value = |level| coordinate(rail, horizontal, level);
         let painter = ui.painter();
