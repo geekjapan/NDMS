@@ -61,6 +61,7 @@ pub use bundle::{
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerOverlay, ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+pub use midi_routes::{SharedMidiInput, SharedMidiOutput};
 pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
     SharedUserToolDraft, SharedUserToolSource,

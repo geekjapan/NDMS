@@ -236,6 +236,20 @@ impl crate::Desktop {
             && self.after_export.is_none()
     }
 
+    /// MIDI user tools and script listeners still run while Settings is open (F2327-4),
+    /// leaving `controller_launch_available` unchanged for controller/gamepad handling.
+    pub(crate) fn midi_tool_available(&self) -> bool {
+        self.workspace.is_some()
+            && !self.strata_busy()
+            && !self.exit_approved
+            && !self.show_welcome
+            && self.modal.is_none()
+            && !self.operation_modal_active()
+            && self.pending_project_save.is_none()
+            && self.after_export.is_none()
+            && !self.recording.busy()
+    }
+
     pub(crate) fn controller_recording_slots(&self) -> Vec<LaunchTarget> {
         if !self.controller_launch_available() {
             return Vec::new();

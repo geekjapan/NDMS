@@ -437,6 +437,38 @@ impl Pending {
                 .map_err(|error| error.to_string())?,
             None => run,
         };
+        let run = if let Some(publication) = &inputs.live {
+            let (raw_inputs, raw_outputs) = publication.shared_midi_routes();
+            if !raw_inputs.is_empty() || !raw_outputs.is_empty() {
+                let shared_inputs: Vec<_> = raw_inputs
+                    .into_iter()
+                    .map(|(project_uid, handle, name, availability)| {
+                        ndms_scripts::SharedMidiInput {
+                            project_uid,
+                            handle,
+                            name,
+                            availability: availability.to_owned(),
+                        }
+                    })
+                    .collect();
+                let shared_outputs: Vec<_> = raw_outputs
+                    .into_iter()
+                    .map(
+                        |(project_uid, handle, name)| ndms_scripts::SharedMidiOutput {
+                            project_uid,
+                            handle,
+                            name,
+                        },
+                    )
+                    .collect();
+                run.with_shared_midi_routes(session, &shared_inputs, &shared_outputs)
+                    .map_err(|error| error.to_string())?
+            } else {
+                run
+            }
+        } else {
+            run
+        };
         std::thread::Builder::new()
             .name("ndms-script-control".into())
             .spawn(move || {

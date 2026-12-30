@@ -5785,6 +5785,8 @@ impl Desktop {
             let recording_slots = self.controller_recording_slots();
             let allowed = self.controller_launch_available();
             let editing = allowed && !self.recording.busy();
+            self.midi_monitor
+                .set_tools_enabled(self.midi_tool_available());
             if !self.script_controller_idle() {
                 self.midi_monitor.sync_script_learn(None);
             }
