@@ -849,8 +849,6 @@ impl Desktop {
             self.replace(project_template::new(), ctx);
             self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
-        #[cfg(all(target_os = "linux", not(test)))]
-        self.playback.probe_startup_output(ctx);
         if let Some(root) = state_root {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             if let Some([old, new]) = self.playback.restore_asio(&root, &mut self.devices) {
@@ -1085,7 +1083,6 @@ impl Desktop {
         let workspace = Workspace::new(document, ctx, self.settings.current.stream_wav);
         self.studio.load_routing_layout(&workspace.session);
         self.workspace = Some(workspace);
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         self.playback.schedule_output_resume(ctx);
         self.inspector = Inspector::Selection;
         self.dirty_since = None;
@@ -5591,7 +5588,6 @@ impl Desktop {
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some((message, error)) = self.playback.take_output_notice() {
             self.notice = Some(match self.notice.take() {
                 // At startup this follows a notice about plug-ins or recovery. Keep both.
