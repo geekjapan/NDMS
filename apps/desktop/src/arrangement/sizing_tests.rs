@@ -399,7 +399,7 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
         ui.frame(vec![])
     };
     let frame = open(&mut reopened);
-    assert_eq!(lane(&frame, "Lead").left(), 314.0);
+    assert_eq!(lane(&frame, "Lead").left(), 362.0);
     assert_eq!(lane(&frame, "Lead").height(), 128.0);
     assert_eq!(lane(&frame, "Bus").height(), 72.0);
 
@@ -416,7 +416,8 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
     let layout = saved.join("ndms-arrangement-layout.json");
     std::fs::write(&layout, b"{broken").unwrap();
     let frame = open(&mut reopened);
-    assert_eq!(lane(&frame, "Lead").left(), 204.0);
+    // The header starts 252 wide (ArrangementView.Sizing.cs:41).
+    assert_eq!(lane(&frame, "Lead").left(), 252.0);
     assert_eq!(lane(&frame, "Lead").height(), 72.0);
     assert_eq!(std::fs::read(&layout).unwrap(), b"{broken");
 
@@ -425,7 +426,8 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
     let original = br#"{"trackHeights":[{"index":1,"height":54}],"collapsedGroups":[7]}"#;
     std::fs::write(&legacy, original).unwrap();
     let frame = open(&mut reopened);
-    assert_eq!(lane(&frame, "Lead").left(), 204.0);
+    // The header starts 252 wide (ArrangementView.Sizing.cs:41).
+    assert_eq!(lane(&frame, "Lead").left(), 252.0);
     assert_eq!(lane(&frame, "Lead").height(), 72.0);
     assert_eq!(lane(&frame, "Bus").height(), 54.0);
     assert_eq!(std::fs::read(legacy).unwrap(), original);
@@ -667,6 +669,12 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
     ));
     let before = ui.workspace().session.stamp();
     for (name, height) in [("Lead", 54.), ("Bus", 30.), ("Room", 30.)] {
+        if name == "Bus" {
+            // Only the selected group has a height of its own (ArrangementView.cs:126).
+            let header = widget(&ui.frame(vec![]), "Bus");
+            click(&mut ui, header.left_top() + vec2(60., 12.), Modifiers::NONE);
+            ui.frame(vec![]);
+        }
         let edge = grip(&ui.frame(vec![]), name);
         drag(
             &mut ui,
@@ -767,4 +775,59 @@ fn f0996_switch_labels_follow_only_pedal_lanes_even_on_short_rows() {
             assert_eq!(paints_text(&frame, "Off", bottom), cc != 128);
         }
     }
+}
+
+/// OnTrackZoomWheel and ZoomTrackHeights, Nota ArrangementView.Sizing.cs 231-267 at ea4778c2.
+#[test]
+fn f2154_control_alt_wheel_sizes_the_row_under_its_header_or_every_track() {
+    let mut ui = bare();
+    let zoom = ui.workspace().arrangement.pixels_per_beat;
+    let turn = |ui: &mut Harness, at: Pos2, notches: f32| {
+        let modifiers = Modifiers::CTRL | Modifiers::ALT | Modifiers::COMMAND;
+        ui.frame_with_modifiers(vec![Event::PointerMoved(at)], modifiers);
+        ui.frame_with_modifiers(
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, notches),
+                modifiers,
+            }],
+            modifiers,
+        );
+        ui.frame(vec![])
+    };
+    let names = ["Lead", "Bus", "Other"];
+    let heights = |frame: &FullOutput| names.map(|name| lane(frame, name).height());
+    let first = ui.frame(vec![]);
+    let start = heights(&first);
+
+    let header = widget(&first, "Bus").center();
+    let one = turn(&mut ui, header, 1.0);
+    let after = heights(&one);
+    assert_eq!([after[0], after[2]], [start[0], start[2]]);
+    assert!((after[1] - start[1] * 1.25).abs() < 0.6, "{after:?}");
+
+    let at = lane(&one, "Other").center();
+    let all = turn(&mut ui, at, 1.0);
+    for (now, was) in heights(&all).into_iter().zip(after) {
+        assert!((now - was * 1.25).abs() < 0.6, "{now} {was}");
+    }
+    // The row under the pointer stays there, as far as the list can scroll.
+    assert_eq!(ui.workspace().arrangement.pixels_per_beat, zoom);
+    assert!(!ui.workspace().session.can_undo());
+}
+
+#[test]
+fn f2154_track_header_double_click_opens_the_devices() {
+    let mut ui = bare();
+    ui.app.settings.current.open_detail_on_select = false;
+    ui.app.devices_detail_visible = false;
+    ui.app.editor_visible = false;
+    let frame = ui.frame(vec![]);
+    let at = widget(&frame, "Other").center();
+    click(&mut ui, at, Modifiers::NONE);
+    assert!(!ui.app.devices_detail_visible);
+    click(&mut ui, at, Modifiers::NONE);
+    assert!(ui.app.devices_detail_visible);
+    let track = ui.workspace().session.track_id(2);
+    assert_eq!(ui.workspace().selected_track(), track);
 }

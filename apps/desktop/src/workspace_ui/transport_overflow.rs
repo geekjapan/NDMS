@@ -391,6 +391,9 @@ impl Bar<'_> {
                     self.blocked,
                     actions,
                 );
+                self.app
+                    .recording
+                    .restore_count_in(&self.app.settings.current);
             }
             Group::Optional(part) => self.part(ui, part, false, remote_label, actions),
         }
@@ -1166,7 +1169,7 @@ fn master_fader(
             .custom_formatter(|volume, _| mixer::gain_text(volume))
             .custom_parser(move |text| {
                 (text != shown)
-                    .then(|| mixer::parse_gain(text, max))
+                    .then(|| mixer::parse_gain(text, max, -60.0))
                     .flatten()
             }),
     )

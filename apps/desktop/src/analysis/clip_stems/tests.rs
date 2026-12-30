@@ -604,11 +604,12 @@ fn f0938_clip_context_requires_verified_demucs_instead_of_another_model() {
 }
 
 fn wait_for_clip(app: &mut Desktop, ctx: &Context) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The worker always answers or disconnects, and the next tick takes that answer.
     while app.analysis.converting() {
+        if let Some(worker) = &mut app.analysis.worker {
+            crate::record::stepped::wait_for_result(&mut worker.result);
+        }
         app.tick_clip_analysis(ctx);
-        assert!(Instant::now() < deadline, "analysis worker did not finish");
-        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -732,11 +733,11 @@ fn f0938_progress_cancel_discards_late_stems_without_changing_existing_assets() 
                 prepare_clip_stems(source, job, |audio, _| Ok(synthetic_stems(audio))).unwrap();
             prepared.send(()).unwrap();
             pending
-                .recv_timeout(Duration::from_secs(5))
+                .recv()
                 .map_err(|_| "test did not release the result".to_owned())?;
             Ok(Completed::Clip(Box::new(edit)))
         });
-    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    ready.recv().unwrap();
     frame(&mut app, &ctx, vec![]);
     let modal = frame(&mut app, &ctx, vec![]);
     frame(

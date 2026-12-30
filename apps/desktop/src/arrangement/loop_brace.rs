@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use crate::settings::{Preferences, Shortcut};
 use ndms_transport::MeterMap;
 
@@ -321,8 +322,9 @@ impl Arrangement {
     ) -> (LoopRegion, bool) {
         let saved = LoopRegion::read(session);
         let response = ui.interact(rect, ui.id().with("time-ruler"), Sense::click_and_drag());
-        response
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Seek using time ruler"));
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, true, loc("Seek using time ruler"))
+        });
         let primary = egui::PointerButton::Primary;
         let (focused, cancel, alt, pointer, pressed, down) = ui.input(|input| {
             (
@@ -402,12 +404,12 @@ impl Arrangement {
             let region = if ui.button(toggle).clicked() {
                 Some(saved.toggled(&song.bars))
             } else if ui
-                .add_enabled(selection.is_some(), Button::new("Loop selection"))
+                .add_enabled(selection.is_some(), Button::new(loc("Loop selection")))
                 .clicked()
             {
                 selection
             } else if ui
-                .add_enabled(saved.exists(), Button::new("Clear loop region"))
+                .add_enabled(saved.exists(), Button::new(loc("Clear loop region")))
                 .clicked()
             {
                 Some(LoopRegion::default())

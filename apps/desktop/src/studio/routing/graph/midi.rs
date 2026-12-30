@@ -16,17 +16,11 @@ pub(super) fn inspect(
         return;
     };
     let Some(sources) = model::midi_slots(session, target) else {
-        ui.label(match language {
-            Language::English => "Missing source. Review MIDI sources in the mixer.",
-            Language::Japanese => "送信元がありません。ミキサーで MIDI 送信元を確認してください。",
-        });
+        ui.label(language.text("Missing source. Review MIDI sources in the mixer."));
         return;
     };
     if sources.is_empty() {
-        ui.label(match language {
-            Language::English => "Drag another track’s MIDI output here.",
-            Language::Japanese => "別のトラックの MIDI 出力をここへドラッグします。",
-        });
+        ui.label(language.text("Drag another track’s MIDI output here."));
     }
     let missing = sources.iter().filter(|source| source.is_none()).count();
     if missing > 1 {
@@ -52,10 +46,7 @@ pub(super) fn inspect(
             .iter()
             .find(|strip| Some(strip.id) == source)
             .map(|strip| strip.name.as_str())
-            .unwrap_or(match language {
-                Language::English => "Missing MIDI source",
-                Language::Japanese => "不明な MIDI 送信元",
-            });
+            .unwrap_or(language.text("Missing MIDI source"));
         ui.push_id(slot, |ui| {
             ui.strong(format!("{name} → {}", target.name));
             let caption = match language {

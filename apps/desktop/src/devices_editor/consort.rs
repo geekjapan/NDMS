@@ -2,6 +2,7 @@
 // Consort panel behavior follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Button, Color32, Pos2, Response, RichText, Sense, Stroke, Ui};
 use ndms_session::{Command, DeviceId, Stamp};
 
@@ -443,7 +444,7 @@ fn voices(ui: &mut Ui, scope: &[f32]) {
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        ui.strong("Voices");
+        ui.strong(loc("Voices"));
         if let [mode, active, ..] = scope {
             let count = *active as usize;
             ui.label(theme::secondary(match *mode as usize {
@@ -531,8 +532,8 @@ pub(super) fn show(
         voices(ui, scope);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut state.panel, Panel::Oscillators, "Osc · Mix");
-            ui.selectable_value(&mut state.panel, Panel::Filters, "Filters");
-            ui.selectable_value(&mut state.panel, Panel::Envelopes, "Env");
+            ui.selectable_value(&mut state.panel, Panel::Filters, loc("Filters"));
+            ui.selectable_value(&mut state.panel, Panel::Envelopes, loc("Env"));
             ui.selectable_value(&mut state.panel, Panel::LfoDelay, "LFO · Delay");
             ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
             ui.toggle_value(&mut state.voicing, "Voice / Output");
@@ -643,7 +644,7 @@ pub(super) fn show(
                                     if ui
                                         .add_enabled(
                                             !patch.cables.is_empty(),
-                                            Button::new("Clear all"),
+                                            Button::new(loc("Clear all")),
                                         )
                                         .clicked()
                                     {
@@ -947,7 +948,7 @@ fn entry(ui: &mut Ui, interaction: &mut Interaction, edit: &mut Option<Edit>) {
             *edit = Some(entry.target.edit(entry.value));
             close = true;
         }
-        close |= ui.button("Cancel").clicked();
+        close |= ui.button(loc("Cancel")).clicked();
     });
     if close {
         interaction.entry = None;

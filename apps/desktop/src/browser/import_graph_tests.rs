@@ -146,6 +146,61 @@ fn f0945_import_graph_keeps_processing_until_the_current_warp_is_playable() {
 }
 
 #[test]
+fn f0945_a_clip_without_room_for_its_stretch_is_named_while_the_song_plays() {
+    let ctx = Context::default();
+    let mut app = project(&ctx);
+    let scratch = tempfile::tempdir().unwrap();
+    commit_loop(&mut app, &ctx, scratch.path(), "Tone_Loop_90_Am", None);
+    app.playback
+        .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+    let wait = |app: &mut Desktop, silent: bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.playback.silent_clips().is_some() != silent {
+            assert!(Instant::now() < deadline, "silent: {silent}");
+            poll_playback(app, &ctx);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.playback.status_error(), None);
+    };
+    wait(&mut app, false);
+    // Longer than any memory or disk.
+    let set_beats = |app: &mut Desktop, beats: f64| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let clip = session
+            .clip_id(
+                session.track_id(0).unwrap(),
+                ndms_session::ClipKind::Audio,
+                0,
+            )
+            .unwrap();
+        app.edit(&ctx, |session| {
+            let warp = ndms_session::ClipWarp {
+                beats,
+                markers: [(0.0, 0.0), (beats, 96_000.0)]
+                    .map(|(beat, source_frame)| ndms_session::WarpMarker { beat, source_frame })
+                    .to_vec(),
+            };
+            session.apply(
+                session.stamp(),
+                &[Command::SetAudioClipWarp {
+                    clip,
+                    warp: Some(warp),
+                }],
+            )
+        });
+    };
+    set_beats(&mut app, 1e11);
+    wait(&mut app, true);
+    let message = app.playback.silent_clips().unwrap();
+    assert!(
+        message.contains("audio clip 1 does not sound: not enough"),
+        "{message}"
+    );
+    set_beats(&mut app, 4.0);
+    wait(&mut app, false);
+}
+
+#[test]
 fn f0945_tempo_rebuild_keeps_the_old_warp_audible_until_the_new_mix_is_ready() {
     let ctx = Context::default();
     let mut app = project(&ctx);

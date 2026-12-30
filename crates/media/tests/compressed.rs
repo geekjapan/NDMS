@@ -69,7 +69,7 @@ fn reader(bytes: &[u8]) -> Result<WavReader, MediaError> {
 fn import(bytes: &[u8]) -> Result<WavReader, MediaError> {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(bytes).unwrap();
-    WavReader::open_import(file, false)
+    WavReader::open_import(file)
 }
 
 fn read(bytes: &[u8]) -> Result<Vec<[i16; 2]>, MediaError> {

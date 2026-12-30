@@ -513,7 +513,8 @@ fn rhythm_voice_effects_are_heard_while_held() {
         voice: 0,
         slot: 0,
     };
-    let row = ["Rhythm", "FX", "Utility"];
+    // Nota counts the voice's effects on the tab, RhythmInstrumentCard.cs line 364.
+    let row = ["Rhythm", "FX 1", "Utility"];
     let window = [
         &row[..],
         &[
