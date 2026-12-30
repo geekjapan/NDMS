@@ -90,7 +90,24 @@ impl<'a> Candidate<'a> {
     }
 
     pub(crate) fn stage_tracked_state(&mut self, bytes: &[u8]) -> Result<String, SessionError> {
-        let (document, reference, introduced) = self.document.with_retained_plugin_state(bytes)?;
+        self.stage_tracked_state_within(bytes, ndms_project::MAX_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_rack_state(
+        &mut self,
+        rack: &ndms_racks::RackState,
+    ) -> Result<String, SessionError> {
+        self.stage_tracked_state_within(&rack.encode()?, ndms_project::MAX_RACK_STATE_BYTES)
+    }
+
+    pub(crate) fn stage_tracked_state_within(
+        &mut self,
+        bytes: &[u8],
+        maximum: usize,
+    ) -> Result<String, SessionError> {
+        let (document, reference, introduced) = self
+            .document
+            .with_retained_plugin_state_within(bytes, maximum)?;
         if introduced {
             self.state_prune_candidates.insert(reference.clone());
         }
@@ -128,6 +145,11 @@ impl<'a> Candidate<'a> {
                 .prune_prepared_audio(&self.manifest, self.sample_prune_candidates);
         }
         Ok((self.document, self.manifest, self.ids.shared))
+    }
+
+    /// Whether any controller assignment has to follow the devices and chains it addresses.
+    pub(crate) fn has_controller_rows(&self) -> bool {
+        !self.document.midi_map_rows().is_empty() || self.document.controller_overrides().is_some()
     }
 
     pub(crate) fn sync_track_sidecars(&mut self) -> Result<(), SessionError> {
@@ -468,6 +490,17 @@ impl<'a> Candidate<'a> {
                 PreparedSampleTarget::RhythmVoice {
                     track: *track,
                     voice: *voice,
+                },
+            )?,
+            AddMosaicZone {
+                track,
+                changes,
+                sample,
+            } => sample.install(
+                self,
+                PreparedSampleTarget::MosaicZone {
+                    track: *track,
+                    changes: *changes,
                 },
             )?,
             AddPreparedSessionAudio {
@@ -946,6 +979,7 @@ impl<'a> Candidate<'a> {
             | ReplaceBuiltinInstrument { .. }
             | InsertDevice { .. }
             | AppendMasterBuiltinEffect { .. }
+            | PlaceMasterEffect { .. }
             | MoveDevice { .. }
             | MoveMasterDeviceCard { .. }
             | MoveDeviceToTrack { .. }
@@ -1167,6 +1201,10 @@ impl<'a> Candidate<'a> {
             } => {
                 if existing.is_none() {
                     match index {
+                        Some(index) if *track == TrackId::MASTER => {
+                            crate::hosted::append_master(self, *plugin_id, plugin_name)?;
+                            crate::device::apply(self, &PlaceMasterEffect { index: *index })?;
+                        }
                         Some(index) => crate::hosted::insert(
                             self,
                             *track,
@@ -1199,6 +1237,11 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
             }
+            RecordHostedParameter { .. } => {
+                return Err(SessionError::InvalidEdit(
+                    "a recorded plug-in move needs an automation lane",
+                ));
+            }
             SetHostedPluginPreview {
                 device,
                 plugin,
@@ -1225,6 +1268,22 @@ impl<'a> Candidate<'a> {
                     fade: *fade_ms / 1000.0,
                 },
                 *replace_bend,
+            )?,
+            GenerateNoteVibratoController {
+                clip,
+                notes,
+                controller,
+                depth_percent,
+                delay_ms,
+                fade_ms,
+            } => pitch_expression::generate_controller(
+                self,
+                *clip,
+                notes,
+                *controller,
+                *depth_percent,
+                *delay_ms / 1000.0,
+                *fade_ms / 1000.0,
             )?,
             StoreNoteLilt { clip, takes } => lilt::store(self, *clip, takes)?,
             SetNoteLiltBypass {
@@ -1422,6 +1481,7 @@ impl<'a> Candidate<'a> {
                     | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
                     | GenerateNoteVibrato { .. }
+                    | GenerateNoteVibratoController { .. }
                     | StoreNoteLilt { .. }
                     | SetNoteLiltBypass { .. }
                     | RemoveNoteLilt { .. }

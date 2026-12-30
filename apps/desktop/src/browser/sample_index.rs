@@ -2,6 +2,7 @@
 // Adapted from Nota SampleIndex and SampleFilter, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod sharing;
+pub(crate) use sharing::SharedFile;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -34,7 +35,18 @@ pub(super) fn signature(path: &Path) -> Option<Signature> {
     if fs::canonicalize(path).ok()? != path {
         return None;
     }
-    let info = fs::symlink_metadata(path).ok()?;
+    describe(&fs::symlink_metadata(path).ok()?, || File::open(path))
+}
+
+fn signature_of(file: &File) -> Option<Signature> {
+    describe(&file.metadata().ok()?, || file.try_clone())
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn describe(
+    info: &fs::Metadata,
+    open: impl FnOnce() -> std::io::Result<File>,
+) -> Option<Signature> {
     if !info.is_file() {
         return None;
     }
@@ -46,7 +58,7 @@ pub(super) fn signature(path: &Path) -> Option<Signature> {
         #[cfg(unix)]
         identity: (info.dev(), info.ino()),
         #[cfg(windows)]
-        identity: ndms_project::windows_files::file_identity(&File::open(path).ok()?).ok()?,
+        identity: ndms_project::windows_files::file_identity(&open().ok()?).ok()?,
         #[cfg(unix)]
         changed: (info.ctime(), info.ctime_nsec()),
     })

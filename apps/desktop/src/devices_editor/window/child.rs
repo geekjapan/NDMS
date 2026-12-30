@@ -653,7 +653,14 @@ impl Page {
                         );
                     }
                     consort::KIND => {
-                        consort::show(ui, card, chain, params, &mut edits, scope, None);
+                        let live = volt::Live {
+                            scope,
+                            spectrum: None,
+                            pitch_wheel: rack
+                                .and_then(|(rack, i)| rack.pitch_wheel(i))
+                                .map(volt::wheel::Route::Rack),
+                        };
+                        consort::show(ui, card, chain, params, &mut edits, live);
                     }
                     keys::KIND => {
                         keys::show(ui, card, chain, params, &mut edits, scope);
@@ -770,6 +777,53 @@ impl Page {
                     {
                         let edit = RackEdit::EditRhythm { chain, edit };
                         commands.push(rack_command(parent.id, outer_chain, edit));
+                    }
+                }
+                Command::SetTrackSidechain {
+                    source,
+                    part,
+                    tap_pre,
+                    ..
+                } => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part,
+                                tap_pre,
+                            },
+                        ));
+                    }
+                }
+                Command::SetDeviceSidechain { device, source } if device == id => {
+                    if let ChildAddress::Rack {
+                        outer_chain,
+                        chain,
+                        stage: DeviceKind::Audio,
+                        slot,
+                    } = address
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechain {
+                                chain,
+                                slot,
+                                source,
+                                part: None,
+                                tap_pre: None,
+                            },
+                        ));
                     }
                 }
                 Command::SetSampleRoot { root: note, .. } => root = Some(note),

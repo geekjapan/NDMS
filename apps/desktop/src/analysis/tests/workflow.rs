@@ -262,6 +262,7 @@ fn device_only_sample_loading_needs_a_separate_owner_grant() {
                     generation: 1,
                     revision: 0,
                 },
+                false,
             )
             .unwrap();
         assert_eq!(owner.panel.mcp_sample_candidate(id).is_some(), approved);

@@ -4,10 +4,10 @@ set -eu
 
 feature=
 case ${1:-} in
-    --editor|--transport|--mode|--sidechain|--mono) feature=${1#--}; shift ;;
+    --editor|--transport|--mode|--sidechain|--mono|--shell) feature=${1#--}; shift ;;
 esac
 if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
-    echo 'usage: build-linux.sh [--editor | --transport | --mode | --sidechain | --mono] <existing empty scratch directory>' >&2
+    echo 'usage: build-linux.sh [--editor | --transport | --mode | --sidechain | --mono | --shell] <existing empty scratch directory>' >&2
     exit 2
 fi
 
@@ -27,6 +27,20 @@ build() {
     shift 2
     cargo build --release --offline --locked --manifest-path "$manifest" --target-dir "$target" "$@"
 }
+if [ "$feature" = shell ]; then
+    cp -R "$fixture_dir/vst2-shell" "$output_dir/"
+    manifest="$output_dir/vst2-shell/Cargo.toml"
+    cargo generate-lockfile --offline --manifest-path "$manifest"
+    for variant in shell empty slow; do
+        features=
+        if [ "$variant" != shell ]; then features=$variant; fi
+        build "$manifest" "$output_dir/target" --features "$features"
+        library="$output_dir/libndms_fixture_vst2_$variant.so"
+        cp "$output_dir/target/release/libndms_fixture_vst2_shell.so" "$library"
+        printf '%s\n' "$library"
+    done
+    exit
+fi
 for kind in vst2 vst3; do
     cargo generate-lockfile --offline --manifest-path "$output_dir/$kind/Cargo.toml"
 done

@@ -9,6 +9,7 @@ use crate::{
     transport::placement::warped,
     warp_auto::{Fit, Warp},
 };
+use ndms_session::warp_markers_fit;
 use serde_json::{Value, json};
 
 use super::arrangement::source_rate;
@@ -55,30 +56,14 @@ impl ClipAddress {
     }
 }
 
-/// The source region that the markers of an unwarped clip fit. The project never carries it.
-const MARKED_REGION: &str = "ndmsAbiWarpRegion";
-
-fn marked_region(clip: &Value, sample: &SampleAsset) -> Option<(f64, usize)> {
-    super::effective_region(clip, sample.frame_count())
-}
-
-/// Whether the markers kept while warp is off still fit: a cut or trim since then moved the
-/// region they were placed on (warpMarkersRestorable, ClipWarpOps.cpp:190).
-fn markers_fit(engine: &Engine, clip: &Value) -> bool {
-    items(&clip["warpMarkers"]).len() >= 2
-        && field(clip, "warpBeats", 0.0) > 0.0
-        && (clip[MARKED_REGION].is_null()
-            || source_sample(engine, clip)
-                .is_some_and(|sample| clip[MARKED_REGION] == json!(marked_region(clip, sample))))
-}
-
-/// Remember the region the markers fit before `edited` plays another one.
+/// Keep the markers of an unwarped clip with their region when `edited` plays another one.
 pub(super) fn keep_marked_region(original: &Value, edited: &mut Value, sample: &SampleAsset) {
-    if !warped(original)
-        && !items(&original["warpMarkers"]).is_empty()
-        && original[MARKED_REGION].is_null()
-    {
-        edited[MARKED_REGION] = json!(marked_region(original, sample));
+    let region = |clip| {
+        let (offset, frames) = super::effective_region(clip, sample.frame_count())?;
+        Some((offset, frames as u64))
+    };
+    if let Some((from, to)) = region(original).zip(region(edited)) {
+        ndms_session::keep_marked_region(edited, from, to);
     }
 }
 
@@ -164,7 +149,7 @@ pub unsafe extern "C" fn nota_clip_set_warp_markers(
         a.edit_warp(e, |clip| {
             let fields = clip.as_object_mut().ok_or(INVALID)?;
             fields.remove("warpSourceWindow");
-            fields.remove(MARKED_REGION);
+            ndms_session::forget_marked_region(clip);
             clip["warpMarkers"] = Value::Array(
                 points
                     .into_iter()
@@ -194,7 +179,7 @@ pub unsafe extern "C" fn nota_clip_get_warp_markers(
             return 0;
         };
         let clip = a.get(e);
-        if !warped(clip) && !markers_fit(e, clip) {
+        if !warped(clip) && !warp_markers_fit(clip) {
             return 0;
         }
         let markers = items(&clip["warpMarkers"]);
@@ -232,7 +217,7 @@ pub extern "C" fn nota_clip_set_warp(
         // Off is a bypass that keeps the markers. On seeds new ones only when none fit: at the
         // detected tempo, or without a pulse at the playhead's, which leaves the audio in place
         // (ClipWarpOps.cpp:781-790).
-        let seed = if enabled != 0 && !warped(clip) && !markers_fit(e, clip) {
+        let seed = if enabled != 0 && !warped(clip) && !warp_markers_fit(clip) {
             let sample = source_sample(e, clip).ok_or(INVALID)?;
             let region = super::effective_region(clip, sample.frame_count()).ok_or(INVALID)?;
             Some(
@@ -242,15 +227,12 @@ pub extern "C" fn nota_clip_set_warp(
         } else {
             None
         };
-        let region = source_sample(e, clip).and_then(|sample| marked_region(clip, sample));
         a.edit_warp(e, |clip| {
             if let Some(fit) = seed {
                 fit.install(clip)?;
             }
             if enabled != 0 {
-                clip.as_object_mut().ok_or(INVALID)?.remove(MARKED_REGION);
-            } else if warped(clip) {
-                clip[MARKED_REGION] = json!(region);
+                ndms_session::forget_marked_region(clip);
             }
             clip["warpEnabled"] = json!((enabled != 0) as i32);
             if mode >= 0 {
@@ -305,7 +287,7 @@ pub extern "C" fn nota_clip_set_warp_trim(
         let a = ClipAddress::resolve(e, track, clip)?.audio()?;
         let original = a.get(e);
         let width = field(original, "warpBeats", 0.0);
-        if width <= 0.0 || !warped(original) && !markers_fit(e, original) {
+        if width <= 0.0 || !warped(original) && !warp_markers_fit(original) {
             return Err(INVALID);
         }
         let minimum = width.min(0.0001);

@@ -298,6 +298,7 @@ impl Draft {
         session: &ProjectSession,
         tools: &[Arc<CallableTool>],
         source_editor: &mut Option<egui::Id>,
+        can_run: bool,
     ) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
@@ -394,8 +395,17 @@ impl Draft {
                 }
             });
             if !self.patch_graph.raw {
-                self.patch_graph
-                    .show(ui, &mut asset.source, &asset.name, session, tools);
+                self.patch_graph.show(
+                    ui,
+                    &mut asset.source,
+                    &asset.name,
+                    session,
+                    tools,
+                    can_run && mcp_review.is_none(),
+                );
+                if self.patch_graph.take_run_requested() && can_run && mcp_review.is_none() {
+                    intent = Some(Intent::Run);
+                }
                 // Only the owner's explicit Save and continue starts this session.
                 // A raw edit or a failed save drops the reviewed snapshot.
                 if mcp_review.is_none()

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct SystemUsage {
@@ -46,6 +46,64 @@ pub fn read() -> (Instant, SystemUsage) {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let usage = SystemUsage::default();
     (at, usage)
+}
+
+/// The CPU use of this process over the last few seconds, in percent of one core. It exceeds 100
+/// when several cores work. Follows ProcessCpuSampler.cs.
+pub struct ProcessCpu {
+    last: Option<(Instant, f64)>,
+    value: Option<f64>,
+}
+
+impl Default for ProcessCpu {
+    fn default() -> Self {
+        Self::starting(Instant::now(), process_cpu_seconds())
+    }
+}
+
+impl ProcessCpu {
+    /// Reads closer together than this return the last value.
+    const STEP: Duration = Duration::from_millis(500);
+    /// The value settles over a few seconds.
+    const SMOOTHING_SECONDS: f64 = 2.;
+
+    fn starting(at: Instant, cpu: Option<f64>) -> Self {
+        Self {
+            last: cpu.map(|cpu| (at, cpu)),
+            value: None,
+        }
+    }
+
+    /// `None` while still measuring, or when the system does not report the time.
+    pub fn core_percent(&mut self) -> Option<f64> {
+        self.sample(Instant::now(), process_cpu_seconds)
+    }
+
+    fn sample(&mut self, at: Instant, read: impl FnOnce() -> Option<f64>) -> Option<f64> {
+        let (last_at, last_cpu) = self.last?;
+        let wall = at.saturating_duration_since(last_at);
+        if wall < Self::STEP {
+            return self.value;
+        }
+        self.last = read().map(|cpu| (at, cpu));
+        let (_, cpu) = self.last.or_else(|| {
+            self.value = None;
+            None
+        })?;
+        let wall = wall.as_secs_f64();
+        let now = (cpu - last_cpu).max(0.) / wall * 100.;
+        let weight = 1. - (-wall / Self::SMOOTHING_SECONDS).exp();
+        self.value = Some(self.value.map_or(now, |was| was + (now - was) * weight));
+        self.value
+    }
+}
+
+#[cfg(windows)]
+use windows::process_cpu_seconds;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn process_cpu_seconds() -> Option<f64> {
+    None
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -228,6 +286,41 @@ mod tests {
         }
         for cpu in &second.logical_cpus {
             assert!(cpu.busy.checked_add(cpu.idle).is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+mod process_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn f2219_process_cpu_is_smoothed_percent_of_one_core() {
+        let start = Instant::now();
+        let at = |seconds: f64| start + Duration::from_secs_f64(seconds);
+        let mut cpu = ProcessCpu::starting(start, Some(10.));
+        assert_eq!(cpu.sample(at(0.4), || panic!("read too early")), None);
+        // Three busy seconds of CPU within two seconds of time.
+        assert_eq!(cpu.sample(at(2.), || Some(13.)), Some(150.));
+        assert_eq!(cpu.sample(at(2.4), || panic!("read too early")), Some(150.));
+        let weight = 1. - (-1f64).exp();
+        let settling = cpu.sample(at(4.), || Some(14.)).unwrap();
+        assert!((settling - (150. - 100. * weight)).abs() < 1e-9);
+        // A counter that runs backwards counts as idle.
+        let idle = cpu.sample(at(6.), || Some(13.)).unwrap();
+        assert!((idle - settling * (1. - weight)).abs() < 1e-9);
+        assert_eq!(cpu.sample(at(8.), || None), None);
+        assert_eq!(cpu.sample(at(10.), || panic!("unavailable")), None);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn f2219_this_process_reports_its_own_time() {
+        let started = process_cpu_seconds().unwrap();
+        let begun = Instant::now();
+        while process_cpu_seconds().unwrap() <= started {
+            std::hint::spin_loop();
+            assert!(begun.elapsed() < Duration::from_secs(30));
         }
     }
 }

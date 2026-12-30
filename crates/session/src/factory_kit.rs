@@ -505,7 +505,7 @@ fn install_rack(
                 .collect(),
         });
     }
-    let reference = candidate.stage_tracked_state(&root.encode()?)?;
+    let reference = candidate.stage_rack_state(&root)?;
     if previous.as_ref() != Some(&reference) {
         let after = rack_edit::children::Shape::of(&root);
         rack_edit::children::replace_pads(candidate, rack, &devices, outer_chain, &after);

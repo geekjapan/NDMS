@@ -326,6 +326,12 @@ impl Panel<'_> {
             .find(|&track| self.session.device_id(track, stage, slot) == Some(id))
     }
 
+    /// The owning track/Master and rack-sidechain slot when this panel is inside a rack.
+    fn nested_sidechain(&self) -> Option<(TrackId, super::sidechain::Nested)> {
+        let kind = kind(self.card)?;
+        self.audition.nested_sidechain(self.session, kind)
+    }
+
     /// The automation menu and marker of a control that is not one of the shared ones. A setting
     /// that only changes the view has none.
     fn automation(&self, ui: &Ui, index: usize, response: &egui::Response) {

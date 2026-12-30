@@ -257,6 +257,47 @@ fn an_instrument_knob_moves_the_base_of_its_cables_and_keeps_the_note() {
 }
 
 #[test]
+fn a_card_size_change_keeps_the_note_and_the_sound() {
+    use crate::{devices::nota_track_set_builtin_instrument, plugin_host::device};
+
+    // The view belongs to the editor. The voices never read it.
+    for registration in ndms_instruments::REGISTRATIONS {
+        let kind = registration.kind;
+        let mut parameters = registration.parameters.iter();
+        let Some(view) = parameters.position(|parameter| parameter.id == "view") else {
+            continue;
+        };
+        let [changed, plain] = [true, false].map(|change| {
+            let e = nota_engine_create();
+            let track = crate::track_instrument::nota_engine_add_empty_instrument_track(e);
+            let set = nota_track_set_builtin_instrument(e, track, kind);
+            assert_eq!(set, NotaResult::Ok, "{kind}");
+            assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
+            let mut pcm = vec![0.0; 1024 * 16];
+            for (block, frames) in pcm.chunks_exact_mut(1024).enumerate() {
+                if change && block == 8 {
+                    let set = device::nota_plugin_param_set(e, track, -1, view as i32, 1.0);
+                    assert_eq!(set, NotaResult::Ok);
+                }
+                let result =
+                    unsafe { nota_engine_render_device_block(e, frames.as_mut_ptr(), 512) };
+                assert_eq!(result, NotaResult::Ok);
+            }
+            nota_engine_destroy(e);
+            pcm
+        });
+        // Mosaic has no samples here.
+        if kind != 17 {
+            assert!(
+                plain[1024 * 12..].iter().any(|sample| sample.abs() > 1e-4),
+                "{kind}"
+            );
+        }
+        assert_eq!(changed, plain, "{kind}");
+    }
+}
+
+#[test]
 fn midi_rack_macro_cv_reads_and_restores_rack_state() {
     use crate::{
         devices::midi::nota_track_add_midi_effect,

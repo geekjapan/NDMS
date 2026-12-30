@@ -461,6 +461,7 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
     let (sender, result) = mpsc::channel();
     panel.pending = Some(Pending {
         started: std::time::Instant::now(),
+        take: None,
         recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
@@ -1272,7 +1273,8 @@ fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
 
     let (_directory, _, mut session) = fixture(
         br#"
-        tool({ name: "Set tempo", params: {
+        // ScriptingService.cs 318-330: "Set tempo" clashes with built-in set_tempo.
+        tool({ name: "Change tempo", params: {
             enabled: yesNo(true), z_first: int(80, 160, 111), a_later: number(80, 160, 99)
         }, run({enabled, z_first, a_later}) {
             if (!enabled || a_later !== 99) throw Error("changed the wrong parameter");
@@ -1704,6 +1706,7 @@ fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
     let cancel = Cancellation::default();
     panel.pending = Some(Pending {
         started: std::time::Instant::now(),
+        take: None,
         recorder: None,
         stamp: session.stamp(),
         cancel: cancel.clone(),
@@ -1785,10 +1788,12 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
                 column: None,
                 message: "synthetic".into(),
                 log: Vec::new(),
+                warnings: Vec::new(),
             })))
             .unwrap();
         Pending {
             started: std::time::Instant::now(),
+            take: None,
             recorder: None,
             stamp,
             cancel: Cancellation::default(),
@@ -3972,6 +3977,7 @@ fn shutdown_waits_for_script_execution_and_verification_without_applying_results
         } else {
             app.scripts.pending = Some(Pending {
                 started: std::time::Instant::now(),
+                take: None,
                 recorder: None,
                 multisample: None,
                 mosaic_label: None,

@@ -39,7 +39,7 @@ def display(home):
         PATH=os.defpath, HOME=str(home), XAUTHORITY=str(home / ".Xauthority"),
         XDG_RUNTIME_DIR=str(home), NDMS_DESKTOP_STATE_DIR=str(home / "state"),
         LANG="C.UTF-8", LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe",
-        NDMS_NO_AUDIO_DEVICE="1", PULSE_SERVER="unix:/tmp/no-pulse",
+        NDMS_NO_AUDIO_DEVICE="1", NDMS_NO_MIDI_DEVICE="1", PULSE_SERVER="unix:/tmp/no-pulse",
         DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/no-bus",
     )
     auth = Path(os.environ["XAUTHORITY"])

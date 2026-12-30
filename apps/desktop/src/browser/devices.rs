@@ -124,9 +124,10 @@ pub(super) enum SavedAction {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) query: String,
+    /// The next frame puts the keyboard in the search with its text selected.
+    pub(super) focus_search: bool,
     pages: [Page; 3],
     last_instrument: Option<(u64, TrackId)>,
-    pub(super) focus_search: bool,
     filter: tags::Filter,
     notice: Option<String>,
     pub(super) tag_editor: tags::Editor,
@@ -773,20 +774,22 @@ impl State {
         }
         if options.category_chips {
             let has_other = offers_other(&rows, target.plugin_visibility);
-            ui.horizontal_wrapped(|ui| {
-                for category in categories
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .chain(has_other.then_some(OTHER))
-                {
-                    let chip = ui.selectable_label(
-                        page.category == Some(category),
-                        category_text(tr, category),
-                    );
-                    if project_focus(ui, chip).clicked() {
-                        page.category = (page.category != Some(category)).then_some(category);
+            ui.push_id("device-category-chips", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for category in categories
+                        .iter()
+                        .map(|(name, _)| *name)
+                        .chain(has_other.then_some(OTHER))
+                    {
+                        let chip = ui.selectable_label(
+                            page.category == Some(category),
+                            category_text(tr, category),
+                        );
+                        if project_focus(ui, chip).clicked() {
+                            page.category = (page.category != Some(category)).then_some(category);
+                        }
                     }
-                }
+                });
             });
         } else {
             page.category = None;
@@ -1147,11 +1150,12 @@ impl State {
                                         entry.name
                                     ));
                                 let row = project_focus(ui, row);
+                                let stamp = target.session.stamp();
                                 if !target.blocked
                                     && row.drag_started()
-                                    && let Some(drag) = saved.drag(entry, target.session.stamp())
+                                    && let Some(drag) = saved.drag(entry, stamp)
                                 {
-                                    row.dnd_set_drag_payload(drag);
+                                    device_drop::Source::Saved(drag).start(&row, stamp);
                                 }
                                 preview_rows.record(
                                     &row,
@@ -1214,31 +1218,27 @@ impl State {
                                 if !add || target.blocked {
                                     return;
                                 }
-                                if stage == DeviceKind::Instrument {
-                                    if let Some(payload) = saved.drag(entry, target.session.stamp())
-                                    {
-                                        device_drop::Source::SavedInstrument(payload).queue(
-                                            ui.ctx(),
-                                            target.session.stamp(),
-                                            device_drop::Target::instrument_activation(
-                                                target,
-                                                activation.is_some_and(|modifiers| modifiers.alt),
-                                            ),
-                                        );
-                                        self.notice = None;
-                                    }
+                                self.notice = None;
+                                let to = if stage == DeviceKind::Instrument {
+                                    device_drop::Target::instrument_activation(
+                                        target,
+                                        activation.is_some_and(|modifiers| modifiers.alt),
+                                    )
+                                } else if stage == DeviceKind::Audio && target.master_selected {
+                                    device_drop::Target::Master
+                                } else if new_audio {
+                                    device_drop::Target::NewAudioTrack
                                 } else {
-                                    match saved.activate(
-                                        target.session,
-                                        target.selected_track.filter(|_| !target.master_selected),
-                                        entry,
-                                    ) {
-                                        Ok(command) => {
-                                            commands.push(command);
-                                            self.notice = None;
+                                    match destination {
+                                        Ok((track, _)) => device_drop::Target::track(track),
+                                        Err(error) => {
+                                            self.notice = Some(error.into());
+                                            return;
                                         }
-                                        Err(error) => self.notice = Some(error),
                                     }
+                                };
+                                if let Some(drag) = saved.drag(entry, stamp) {
+                                    device_drop::Source::Saved(drag).queue(ui.ctx(), stamp, to);
                                 }
                             });
                         }

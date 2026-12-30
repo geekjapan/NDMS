@@ -439,10 +439,24 @@ fn f2254_rack_presets_restore_children_and_samples_without_carrying_plugin_appro
         );
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 
-        if kind != DeviceKind::Instrument {
+        if kind == DeviceKind::Midi {
             assert_ne!(apply(&mut app, &ctx, path, json!(0)), "");
             assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
         }
+        // The published ID of the Master names it (PresetStore.cs:19, PresetService.cs:448-462).
+        if kind == DeviceKind::Audio {
+            assert_eq!(apply(&mut app, &ctx, path, json!(0)), "");
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            assert_eq!(session.stamp().revision, stamp.revision + 1);
+            let manifest = session.document().manifest();
+            assert_eq!(manifest["tracks"], original["tracks"]);
+            let devices = manifest["master"]["devices"].as_array().unwrap();
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0]["builtinKind"], code);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &original);
+        }
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
         assert_eq!(apply(&mut app, &ctx, path, json!(track)), "");
         let session = &mut app.workspace.as_mut().unwrap().session;
         assert_eq!(session.stamp().revision, stamp.revision + 1);

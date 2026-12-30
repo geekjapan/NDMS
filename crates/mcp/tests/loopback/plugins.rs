@@ -271,6 +271,90 @@ fn mcp_plugins_state_is_a_bounded_replay_of_the_same_approved_device() {
     assert_eq!(restored.as_bytes(), original);
 }
 
+/// PluginTools.cs:177-187 exchanges a state of any size.
+#[test]
+fn f2252_large_plugin_states_round_trip_only_while_the_owner_shares_them() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertHostedPlugin {
+                track,
+                index: 1,
+                plugin_id: EFFECT,
+            }],
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let states: Vec<Vec<u8>> = (0..20)
+        .map(|i| {
+            (0..if i == 0 { 5_000_000 } else { 40_000 })
+                .map(|n: u32| ((n * 31) >> 3) as u8 ^ i)
+                .collect()
+        })
+        .collect();
+    let saved = |session: &ProjectSession| {
+        let (_, node) = session.hosted_device(track, device, EFFECT).unwrap();
+        ndms_session::read_hosted_plugin_state(
+            session.document(),
+            EFFECT,
+            node["state"].as_str().unwrap(),
+        )
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+    };
+    let mut server = McpServer::start(0).unwrap();
+    server.set_plugin_catalog(session.stamp().generation, Some(catalog(1)), permissions());
+    let address = json!({"trackId":track,"deviceIndex":1});
+    let mut shared = Vec::new();
+    for state in &states {
+        session
+            .set_plugin_state(session.stamp(), device, state)
+            .unwrap();
+        owner(&mut server, &mut session, |client| {
+            let reply = client.tool("get_plugin_state", address.clone(), None);
+            shared.push(result(&reply).as_str().unwrap().to_owned());
+        });
+    }
+    let restore = |state: &str| {
+        let mut args = address.clone();
+        args["base64State"] = json!(state);
+        args
+    };
+    // The first state is neither the current one nor among the last sixteen.
+    owner(&mut server, &mut session, |client| {
+        assert!(result(&client.tool("set_plugin_state", restore(&shared[0]), None)).is_null());
+        let mut altered = shared[0].clone();
+        altered.replace_range(..1, if altered.starts_with('A') { "B" } else { "A" });
+        let reply = client.tool("set_plugin_state", restore(&altered), None);
+        assert_eq!(reply["result"]["isError"], true);
+        // Other tools keep the smaller request limit.
+        let mut other = restore(&shared[0]);
+        other["name"] = json!("Fixture");
+        let body = json!({"jsonrpc":"2.0","id":17,"method":"tools/call",
+            "params":{"name":"rename_track","arguments":other}});
+        let host = client.0.to_string();
+        assert_eq!(client.send(&host, "", "/", &body.to_string()).0, 413);
+    });
+    assert_eq!(saved(&session), states[0]);
+    server.set_plugin_catalog(
+        session.stamp().generation,
+        Some(catalog(1)),
+        PluginPermissions {
+            saved_state: false,
+            ..permissions()
+        },
+    );
+    owner(&mut server, &mut session, |client| {
+        let body = json!({"jsonrpc":"2.0","id":17,"method":"tools/call",
+            "params":{"name":"set_plugin_state","arguments":restore(&shared[0][..300_000])}});
+        let host = client.0.to_string();
+        assert_eq!(client.send(&host, "", "/", &body.to_string()).0, 413);
+    });
+}
+
 #[test]
 fn mcp_plugins_editor_calls_wait_for_the_owner_and_require_an_approved_target() {
     let mut session = session();
@@ -762,6 +846,145 @@ fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and
     assert_eq!(session.document().manifest(), &after);
 }
 
+/// Synthetic parameters with the IDs and names of a shipped adapter profile.
+#[derive(Default)]
+struct Named([f32; 4]);
+
+const NAMED: [(u32, &str); 4] = [
+    (7, "Unlisted"),
+    (1000001, "A Level"),
+    (1000000, "Renamed"),
+    (1001001, "B Level"),
+];
+
+impl ndms_mcp::PluginParameterHost for Named {
+    fn parameters(&self) -> impl Iterator<Item = (u32, &str, f32, f32)> {
+        NAMED.iter().map(|&(id, name)| (id, name, 0., 1.))
+    }
+    fn set(&mut self, id: u32, value: f32) -> Result<(), HostRequestError> {
+        let index = NAMED.iter().position(|item| item.0 == id).unwrap();
+        self.0[index] = value;
+        Ok(())
+    }
+    fn read(&mut self, id: u32) -> Result<(f32, String), HostRequestError> {
+        let index = NAMED.iter().position(|item| item.0 == id).unwrap();
+        Ok((self.0[index], self.0[index].to_string()))
+    }
+    fn save(&mut self) -> Result<Vec<u8>, HostRequestError> {
+        Ok(self.0.into_iter().flat_map(f32::to_le_bytes).collect())
+    }
+}
+
+/// PluginTools.cs:103-139 and AdapterProfile.cs:44-55.
+#[test]
+fn f2252_a_known_instrument_offers_its_controls_by_name() {
+    let mut class = [0; 16];
+    class[12..].copy_from_slice(&0xc441_d38e_u32.to_be_bytes());
+    let id = PluginId::Vst3(class);
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ReplaceNamedHostedInstrument {
+                track,
+                plugin_id: id,
+                name: "Serum 2".into(),
+            }],
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut plugin = ApprovedPlugin::new(id, "Serum 2".into(), true, 1).unwrap();
+    plugin.share_parameters(device);
+    server.set_plugin_catalog(
+        session.stamp().generation,
+        Some(vec![plugin]),
+        permissions(),
+    );
+    let client = Client(server.local_addr());
+    let device = json!({"track":track,"chain":"instrument","index":0});
+    thread::scope(|scope| {
+        let caller = scope.spawn(|| {
+            let call = |name, extra: Value| {
+                let mut args = extra;
+                args["device"] = device.clone();
+                client.tool(name, args, None)
+            };
+            let named = |reply: &Value| -> Vec<Value> {
+                result(reply)["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        let details = &row["details"];
+                        json!([row["index"], details["category"], details["namedEdit"]])
+                    })
+                    .collect()
+            };
+            let all = call("describe_device", json!({}));
+            assert_eq!(
+                named(&all),
+                [
+                    json!([0, "other", false]),
+                    json!([1, "oscillators", true]),
+                    json!([2, "other", false]),
+                    json!([3, "oscillators", true]),
+                ]
+            );
+            for (group, offset, expected) in [
+                ("Oscillators", 0, json!([1])),
+                ("oscillators", 1, json!([3])),
+                ("other", 1, json!([2])),
+                ("filters", 0, json!([])),
+            ] {
+                let page = call(
+                    "describe_device",
+                    json!({"group":group,"offset":offset,"limit":1}),
+                );
+                let rows = named(&page);
+                let rows: Vec<_> = rows.iter().map(|row| row[0].clone()).collect();
+                assert_eq!(json!(rows), expected, "{group} {offset}");
+            }
+            for bad in ["a level", "A Enable", "B WT Pos"] {
+                let reply = call(
+                    "set_device_params",
+                    json!({"raw":[{"id":"7","value":1},{"id":bad,"value":0.5}]}),
+                );
+                assert_eq!(reply["result"]["isError"], true, "{bad}");
+            }
+            let edits = json!([{"id":"B Level","value":0.25},{"id":"1000001","value":0.75}]);
+            let state = result(&call("set_device_params", json!({"raw":edits})));
+            let values: Vec<_> = state["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["value"].clone())
+                .collect();
+            assert_eq!(json!(values), json!([0.0, 0.75, 0.0, 0.25]));
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !caller.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::PluginParameters(action) = request.action() else {
+                        unreachable!()
+                    };
+                    let response = action.prepare(&mut Named::default());
+                    request.finish_plugin_parameters(session, response);
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        caller.join().unwrap();
+    });
+}
+
 /// Nota's `TrackCollection.FindById` resolves track 0 to Master for every device tool.
 #[test]
 fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins() {
@@ -916,6 +1139,56 @@ fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins()
     let read = json!({"device":in_rack,"raw":true});
     let mapped = result(&run(&mut server, &mut session, "get_device_state", read));
     assert_eq!(mapped["parameters"][0]["value"], 0.25);
+
+    // DeviceParameters.cs:97 writes past the macro, and the macro keeps its place. The value
+    // stays through other edits until that macro moves (RackCore.cpp:333).
+    let value =
+        |server: &mut McpServer,
+         session: &mut ProjectSession,
+         run: &mut dyn FnMut(&mut McpServer, &mut ProjectSession, &str, Value) -> Value| {
+            let read = json!({"device":in_rack,"raw":true});
+            result(&run(server, session, "get_device_state", read))["parameters"][0]["value"]
+                .clone()
+        };
+    let write = json!({"device":in_rack,"raw":[{"index":0,"value":0.625}]});
+    let written = result(&run(&mut server, &mut session, "set_device_params", write));
+    assert_eq!(written["parameters"][0]["value"], 0.625);
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.625);
+    let macros = session.rack_state(root).unwrap().macro_values;
+    assert_eq!(macros[2], 0.75);
+    let marked = |session: &ProjectSession| {
+        session.playback_document().unwrap().manifest()["master"]["devices"][0]["directParameters"]
+            .clone()
+    };
+    assert_eq!(
+        marked(&session),
+        json!([{"drum":null,"chain":0,"slot":0,"parameter":0}])
+    );
+    let saved = session.document().manifest().clone();
+    assert!(saved["master"]["devices"][0]["directParameters"].is_null());
+    let reopened = ProjectSession::new(session.document().clone());
+    assert!(marked(&reopened).is_null(), "a song starts from its macros");
+
+    let tempo = Command::SetTempo { bpm: 97. };
+    session.apply(session.stamp(), &[tempo]).unwrap();
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.625);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.625);
+    result(&run(
+        &mut server,
+        &mut session,
+        "set_effect_rack_macro",
+        json!({"trackId":0,"deviceIndex":0,"macro":2,"value":0.5}),
+    ));
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.5);
+    assert!(marked(&session).is_null());
+
+    // Undoing the write loads the rack again, so its macros win.
+    let write = json!({"device":in_rack,"raw":[{"index":0,"value":0.875}]});
+    result(&run(&mut server, &mut session, "set_device_params", write));
+    assert_eq!(value(&mut server, &mut session, &mut run), 0.875);
+    session.undo(session.stamp()).unwrap();
+    assert!(marked(&session).is_null());
     owner(&mut server, &mut session, |client| {
         let saved = result(&client.tool(
             "get_plugin_state",

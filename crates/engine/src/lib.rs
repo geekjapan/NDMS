@@ -37,7 +37,7 @@ pub use midi_keys::{ScaleSource, auto_shift_scale_source};
 mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;
-pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
+pub use ndms_midi_effects::{DeviceWrites, MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod loop_fade;
 mod metronome;
 mod modulation;
@@ -296,6 +296,7 @@ pub struct Renderer {
     audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     bypass_fade_track: Option<usize>,
     duration: u64,
+    insert_tail: u64,
     external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,
     tracks: Vec<TrackSource>,
     silent_monitor_inputs: Vec<usize>,
@@ -985,7 +986,10 @@ impl Renderer {
             source.begin_bypass_fade(output.len());
         }
         if let Some(activity) = &mut self.routing_activity {
-            activity.begin(output.len(), self.sample_rate);
+            let stamp = activity.begin(output.len(), self.sample_rate);
+            if let Some(block) = stamp {
+                self.measure_racks(block);
+            }
         }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
         // Post-FX MIDI wires are produced once per span, before the mixer pulls sources.
@@ -1377,6 +1381,7 @@ impl Renderer {
                                     frames,
                                     key.connected.then_some(key.frames),
                                 );
+                                effects.report_midi_keys(id, activity);
                             }
                         }
                     }
@@ -1759,7 +1764,6 @@ impl Renderer {
 
     pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
-        self.effects.finish_captures();
         self.seek_inner((frame, phase), false, true, true, emit);
         self.preview_frame = Some(tail_frame);
     }
@@ -1786,6 +1790,9 @@ impl Renderer {
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
+        if self.preview_frame.is_some() {
+            self.forget_roll();
+        }
         self.mixer.reset();
         self.bypass_fade_track = None;
         if keep_effects {
@@ -1810,6 +1817,8 @@ impl Renderer {
             if let TrackSource::Instrument(source) = track {
                 if rolling {
                     source.release_for_playback_seek();
+                } else if keep_effects {
+                    source.stop_keeping_effects();
                 } else {
                     source.reset();
                 }
@@ -1863,6 +1872,18 @@ impl Renderer {
         for track in &mut self.tracks {
             if let TrackSource::Instrument(source) = track {
                 source.reset();
+            }
+        }
+    }
+
+    /// The last blocks ran the MIDI effects on a stopped transport.
+    fn forget_roll(&mut self) {
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.forget_roll();
+                if let rack::TrackInstrument::Rack(rack, _) = &mut source.instrument {
+                    rack.midi_forget_roll();
+                }
             }
         }
     }
@@ -1984,6 +2005,36 @@ impl Renderer {
         self.effects.continue_unchanged(&mut previous.effects);
     }
 
+    /// Keep Strata loops playing through any edit that left their saved layers alone, wherever
+    /// the device now sits. Loops already moved with their insert are not touched.
+    pub fn continue_loops_from(&mut self, previous: &mut Self) {
+        if let Some(old) = &mut previous.insert_waves {
+            old.reclaim(&mut previous.effects);
+        }
+        self.visit_strata(&mut |next| {
+            let mut continued = false;
+            previous.visit_strata(&mut |old| {
+                continued = continued || next.continue_loop_from(old);
+            });
+        });
+    }
+
+    fn visit_strata(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        let mut strata = |effect: &mut ndms_effects::Effect| {
+            if effect.id() == Some("strata") {
+                visit(effect);
+            }
+        };
+        self.effects.visit_effects_mut(&mut strata);
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track
+                && let Some(rack) = source.instrument.rack_mut(None)
+            {
+                rack.visit_effects_mut(&mut strata);
+            }
+        }
+    }
+
     /// Transfer audio state across a clip edit or a change to the instrument switch.
     /// Call only when the track layout and insert settings are unchanged.
     pub fn continue_sound_from(
@@ -2002,7 +2053,7 @@ impl Renderer {
                 (self.tracks.get_mut(track), previous.tracks.get_mut(track))
         {
             let changed = next.bypassed != old.bypassed;
-            let mut continued_sampler = false;
+            let mut continued_program = false;
             if !next.bypassed
                 && !old.bypassed
                 && let (
@@ -2010,13 +2061,12 @@ impl Renderer {
                     crate::rack::TrackInstrument::Leaf(old),
                 ) = (&mut next.instrument, &mut old.instrument)
             {
-                next.continue_rhythm_from(old);
-                continued_sampler = next.continue_sampler_from(old);
+                continued_program = next.continue_program_from(old);
             } else if next.bypassed && !old.bypassed {
                 next.fade_from(old);
                 self.bypass_fade_track = Some(track);
             }
-            if !changed && !continued_sampler {
+            if !changed && !continued_program {
                 return;
             }
             if changed
@@ -2038,7 +2088,7 @@ impl Renderer {
                 {
                     next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
                     if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
-                        || (index == track && continued_sampler)
+                        || (index == track && continued_program)
                     {
                         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
                             midi.continue_track_notes(old, index);
@@ -2258,6 +2308,11 @@ impl Renderer {
 
     pub fn duration_frames(&self) -> u64 {
         self.duration
+    }
+
+    /// How long the inserts and their delay compensation ring after the last source.
+    pub fn insert_tail_frames(&self) -> u64 {
+        self.insert_tail
     }
 
     fn arrangement_audio_clips(&self) -> impl Iterator<Item = &Clip> {

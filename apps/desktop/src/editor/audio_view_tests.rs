@@ -354,7 +354,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
     );
     assert!(commands.is_empty());
     assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Text(text) if text.galley.text().starts_with("Attack ") && text.galley.text().ends_with(" ms")
+        Shape::Text(text) if text.galley.text().starts_with("Attack ") && text.galley.text().ends_with("\u{2009}ms")
     )));
     let ghost = tone.linear_multiply(0.22).gamma_multiply(140.0 / 255.0);
     assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -465,7 +465,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
         }]
     );
 
-    let destination = release - vec2((waveform.width() as f32 - 10.0) * 0.1, 0.0);
+    let destination = release - vec2(waveform.width() as f32 * 0.1, 0.0);
     assert!(
         draw_editor(vec![Event::PointerMoved(release), button(release, true)])
             .1
@@ -474,7 +474,7 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
     let (held, commands) = draw_editor(vec![Event::PointerMoved(destination)]);
     assert!(commands.is_empty());
     assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Text(text) if text.galley.text().starts_with("Release ") && text.galley.text().ends_with(" ms")
+        Shape::Text(text) if text.galley.text().starts_with("Release ") && text.galley.text().ends_with("\u{2009}ms")
     )));
     let (_, commands) = draw_editor(vec![button(destination, false)]);
     let [Command::SetAudioClipAdsr { clip, adsr: both }] = commands.as_slice() else {
@@ -781,15 +781,9 @@ fn check_adsr_draft(pick_adsr: bool) {
         .flatten()
         .flat_map(|tree| &tree.nodes)
     };
-    let label = nodes()
-        .find(|(_, node)| {
-            node.role() == egui::accesskit::Role::Label && node.value() == Some("Attack curve")
-        })
-        .expect("attack curve label")
-        .0;
     let curve = nodes()
         .find(|(_, node)| {
-            node.labelled_by().contains(&label)
+            node.label() == Some("Attack curve")
                 && node.supports_action(egui::accesskit::Action::SetValue)
         })
         .and_then(|(_, node)| node.bounds())
@@ -798,6 +792,7 @@ fn check_adsr_draft(pick_adsr: bool) {
         (curve.x0 + curve.x1) as f32 / 2.0,
         (curve.y0 + curve.y1) as f32 / 2.0,
     );
+    // 140 px run from one end of the cell to the other (CurveCell.cs:24, 84).
     let raised = center - vec2(0.0, 50.0);
     let release = center - vec2(0.0, 70.0);
     let mut handles: Vec<_> = open
@@ -813,7 +808,7 @@ fn check_adsr_draft(pick_adsr: bool) {
         })
         .collect();
     handles.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let mut cases = vec![(center, raised, release, 0.125, 1.0, 0.7)];
+    let mut cases = vec![(center, raised, release, 0.125, 1.0, 1.0)];
     if pick_adsr {
         let [attack, release] = handles.as_slice() else {
             panic!("expected the attack and release squares: {handles:?}");
@@ -846,7 +841,7 @@ fn check_adsr_draft(pick_adsr: bool) {
             assert!(commands.is_empty());
             assert_eq!(session.stamp(), stamp);
             let held_gain = if expected_curve > 0.0 {
-                1.0 / (1.0 + (-2.0_f32).exp())
+                1.0 / (1.0 + (-4.0 * 50.0 * 2.0 / 140.0_f32).exp())
             } else {
                 1.0 / 3.0
             };
@@ -893,7 +888,7 @@ fn check_adsr_draft(pick_adsr: bool) {
                 session.apply(stamp, &commands).unwrap();
                 let committed = heights(&draw(&session, vec![]).0);
                 let gain = if expected_curve > 0.0 {
-                    1.0 / (1.0 + (-2.8_f32).exp())
+                    1.0 / (1.0 + (-4.0_f32).exp())
                 } else {
                     held_gain
                 };
@@ -1554,7 +1549,10 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             } else {
                 assert_eq!(clip["sourceOffsetFrames"], 24000.5);
                 assert_eq!(clip["lengthFrames"], 24000);
-                assert!(clip.get("warpMarkers").is_none());
+                // The markers of an unwarped clip wait for its region (ClipWarpOps.cpp:183-193).
+                let markers = &before["tracks"][0]["audioClips"][0]["warpMarkers"];
+                assert_eq!(clip["warpMarkers"], *markers);
+                assert_eq!(clip["warpMarkedRegion"].is_null(), markers.is_null());
             }
             session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &before);
@@ -2593,7 +2591,8 @@ fn drawing_after_coincident_points_keeps_order_and_a_later_line_keeps_the_new_se
     let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
         panic!("the drawn point remains selected")
     };
-    assert_eq!(points.len(), 4);
+    // The line leaves a point at the old level before its start (EnvelopeLine.cs:29-34).
+    assert_eq!(points.len(), 5);
     assert_eq!((points[0].curve, points[1].curve), (0., 0.3));
     assert!(points[2].beat > 1.);
 }
@@ -2835,7 +2834,7 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
             let (output, commands) = view.draw(&session, index, 10., std::mem::take(&mut events));
             assert!(commands.is_empty());
             let rect = wave_rect(&output);
-            let mid = rect.center().y + TIME_HEADER * 0.5;
+            let mid = rect.center().y + WAVE_TOP * 0.5;
             let px = 8.; // Maximum zoom, in points per sample.
             let x =
                 |sample: f32| rect.center().x + if index == 0 { px } else { -px } * (sample + 0.5);

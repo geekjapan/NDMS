@@ -33,17 +33,17 @@ const CHANGED_SNAPSHOT: &str = "approved plugin snapshot changed; select and app
 
 /// A filesystem snapshot awaiting an explicit confirmation of its source and digest.
 #[derive(Debug)]
-pub struct StagedBinary {
+pub struct StagedFile {
     selection: Selection,
 }
 
 /// In-memory authority for one exact plugin artifact. Clones keep its snapshot alive.
 #[derive(Clone, Debug)]
-pub struct ApprovedBinary {
+pub struct ApprovedFile {
     selection: Arc<Selection>,
 }
 
-impl StagedBinary {
+impl StagedFile {
     fn source_kind(format: BinaryFormat, source: &Path) -> Result<Kind, PluginError> {
         Ok(match (format, source.extension().and_then(OsStr::to_str)) {
             #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
@@ -133,14 +133,14 @@ impl StagedBinary {
     }
 
     /// Call this only after the selected path and digest have been explicitly confirmed.
-    pub fn approve(self) -> ApprovedBinary {
-        ApprovedBinary {
+    pub fn approve(self) -> ApprovedFile {
+        ApprovedFile {
             selection: Arc::new(self.selection),
         }
     }
 }
 
-impl ApprovedBinary {
+impl ApprovedFile {
     pub fn source_path(&self) -> &Path {
         &self.selection.source
     }

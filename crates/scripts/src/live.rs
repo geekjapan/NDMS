@@ -52,6 +52,61 @@ impl ScriptRun {
         Ok(self)
     }
 
+    /// Resolve shared MIDI input and output handles/names against the manifest on the host so
+    /// no native port identifier ever crosses into the script worker (F2315-7).
+    pub fn with_shared_midi_routes(
+        mut self,
+        session: &ndms_session::ProjectSession,
+        inputs: &[crate::SharedMidiInput],
+        outputs: &[crate::SharedMidiOutput],
+    ) -> Result<Self, ScriptError> {
+        if session.stamp() != self.stamp {
+            return Err(ScriptError::Input("stale MIDI route snapshot"));
+        }
+        let manifest = session.document().manifest();
+        if let Some(tracks) = manifest["tracks"].as_array() {
+            for (track, node) in self.request.project.tracks.iter_mut().zip(tracks.iter()) {
+                if let crate::midi_routes::MidiRouteInput::Ports(ports) =
+                    &mut track.inputs.midi_route
+                    && let ndms_session::MidiInputRouting::Ports(raw) =
+                        ndms_session::MidiInputRouting::from_track(node)
+                {
+                    for (entry, raw_port) in ports.iter_mut().zip(raw.iter()) {
+                        if let Some(shared) = inputs
+                            .iter()
+                            .find(|shared| shared.project_uid == raw_port.uid)
+                        {
+                            entry.handle = Some(shared.handle.clone());
+                            entry.name = Some(shared.name.clone());
+                            entry.availability = Some(shared.availability.clone());
+                        }
+                    }
+                }
+                if node["instrument"]["kind"] == 19
+                    && let Some(uid) = node["instrument"]["externalMidi"]["outputUid"]
+                        .as_str()
+                        .filter(|uid| !uid.is_empty())
+                    && let Some(shared) = outputs.iter().find(|shared| shared.project_uid == uid)
+                {
+                    track
+                        .external_midi
+                        .share_output(shared.handle.clone(), shared.name.clone());
+                }
+            }
+        }
+        self.request
+            .project
+            .midi_roles
+            .annotate_shared_outputs(manifest, outputs);
+        if let [output] = outputs {
+            self.request
+                .project
+                .midi_roles
+                .set_shared_output_name(output.name.clone());
+        }
+        Ok(self)
+    }
+
     /// Supply the host binding only for the lifetime of the attached live snapshot.
     pub fn with_midi_output(
         mut self,

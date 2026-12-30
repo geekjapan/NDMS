@@ -17,6 +17,11 @@ pub(super) struct Device {
     config: cpal::SupportedStreamConfig,
 }
 
+pub(super) fn default_id() -> Option<String> {
+    let device = cpal::default_host().default_input_device()?;
+    device.id().ok().map(|id| id.to_string())
+}
+
 pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
     let id: DeviceId = device_id
         .parse()

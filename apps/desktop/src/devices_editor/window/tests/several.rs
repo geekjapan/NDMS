@@ -328,7 +328,7 @@ fn rack_custom_effect_draft_survives_edits_elsewhere_in_the_rack() {
     test.open_control("Custom Audio Effect: Dedicated device editor");
     test.until_windows(1);
     test.open_control("Edit source");
-    let (tree, _) = test.until_visible("Save rack source");
+    let (tree, _) = test.until_visible("Discard edits");
     let editor_id = tree
         .nodes
         .iter()

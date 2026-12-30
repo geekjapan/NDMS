@@ -37,7 +37,7 @@ fn parse_initial_path(
             Some(flag) if flag.eq_ignore_ascii_case("--safe-graphics") => safe = true,
             Some("--help") => {
                 println!(
-                    "{USAGE}\n\n--safe-graphics (or NOTA_SAFE_GRAPHICS=1 or NDMS_SAFE_GRAPHICS=1) draws with the CPU for this launch. Linux requires X11 or XWayland.\n\nSet NDMS_DESKTOP_STATE_DIR to keep settings, logs, autosaves and recovery in a separate directory.\n\nSet NDMS_NO_AUDIO_DEVICE=1 to play silently without opening an audio device, unless you connect one in Audio and MIDI devices."
+                    "{USAGE}\n\n--safe-graphics (or NOTA_SAFE_GRAPHICS=1 or NDMS_SAFE_GRAPHICS=1) draws with the CPU for this launch. Linux requires X11 or XWayland.\n\nSet NDMS_DESKTOP_STATE_DIR to keep settings, logs, autosaves and recovery in a separate directory.\n\nSet NDMS_NO_AUDIO_DEVICE=1 to play silently without opening an audio device, unless you connect one in Audio and MIDI devices.\n\nSet NDMS_NO_MIDI_DEVICE=1 to leave MIDI inputs closed until one is switched on in Audio and MIDI devices."
                 );
                 std::process::exit(0);
             }
