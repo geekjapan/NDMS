@@ -7,7 +7,7 @@ use crate::DeviceAction;
 /// Numbered built-in commands advertised by describe_device.
 pub fn builtin_actions(kind: u32) -> &'static [&'static str] {
     match kind {
-        0 | 12 | 16 => &["Reset meters"],
+        0 | 12 | 13 | 16 => &["Reset meters"],
         2 => &["Kill the reverb tail", "Reset the reverb"],
         3 => &["Clear the delay loop", "Reset the delay"],
         4 => &[
@@ -16,7 +16,10 @@ pub fn builtin_actions(kind: u32) -> &'static [&'static str] {
         ],
         7 => &["Restart the LFO", "Reset the envelope"],
         9 => &["Restart the LFO", "Reset meters"],
-        10 => &["Reset analysis", "Start or cancel learning (intArg 1 or 2)"],
+        10 => &[
+            "Reset analysis",
+            "Learn key and scale (intArg 1=start, 2=cancel, other=commit)",
+        ],
         11 => &["Reset the repeat", "Trigger a repeat"],
         14 => &["Reset peaks", "Reset loudness"],
         18 => &[
@@ -33,7 +36,6 @@ pub fn accepts_builtin_action(kind: u32, action: DeviceAction) -> bool {
         && builtin_actions(kind)
             .get(action.id as usize)
             .is_some_and(|description| !description.is_empty())
-        && (kind != 10 || action.id != 1 || matches!(action.index, 1 | 2))
 }
 
 /// Actions that can be dispatched directly to the running audio graph.
@@ -61,6 +63,14 @@ pub const STRATA_LAYER_GAIN_DB: std::ops::RangeInclusive<f32> = -24.0..=12.0;
 /// parameters, so action 7 saves them and nothing automates them.
 pub const STRATA_LAYER_GAIN: u32 = 0x100;
 pub(crate) const STRATA_LAYERS: u32 = 8;
+
+/// Committed key and scale returned by Auto Shift Learn (Nota AutoShift.cpp:762-768).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutoShiftKey {
+    pub key: u8,
+    pub scale: u8,
+    pub manual: bool,
+}
 
 /// Exact, copyable processor values in a realtime receipt. Bit patterns preserve floating-point values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

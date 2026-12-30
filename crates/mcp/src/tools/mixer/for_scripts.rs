@@ -22,8 +22,12 @@ pub struct ControllerReadSnapshot {
     pub focus: Value,
 }
 
+pub type SharedMidiInputRoute = (String, String, String, &'static str);
+pub type SharedMidiOutputRoute = (String, String, String);
+
 pub struct LiveReadPublication {
     output: Option<(crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
+    midi_inputs: Vec<crate::SelectedMidiInput>,
     controller: Option<ControllerReadSnapshot>,
     owner: Weak<Mutex<LocalCatalogs>>,
     lease: Weak<()>,
@@ -66,6 +70,16 @@ impl LiveReadPublication {
             .as_ref()
             .filter(|(generation, _, _)| *generation == stamp.generation)
             .map(|(_, port, access)| (port.clone(), *access));
+        let midi_inputs = if output.is_some() {
+            state
+                .midi_routes
+                .as_ref()
+                .filter(|view| view.generation == stamp.generation)
+                .map(|view| view.selected_inputs.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let shared = host.script_catalogs == Some(stamp.generation);
         let fonts = host
             .system_fonts
@@ -134,6 +148,7 @@ impl LiveReadPublication {
         }
         Some(Self {
             output,
+            midi_inputs,
             controller,
             owner: Arc::downgrade(owner),
             lease: Arc::downgrade(&state.host.live_lease),
@@ -159,6 +174,49 @@ impl LiveReadPublication {
             let state = owner.lock().expect("MCP catalog lock");
             std::ptr::eq(self.lease.as_ptr(), Arc::as_ptr(&state.host.live_lease))
         })
+    }
+
+    /// Shared MIDI input and output ports visible to scripts under the current grant (F2315-7).
+    /// Returns `(inputs, outputs)` where each input is `(project_uid, handle, name, availability)`
+    /// and each output is `(project_uid, handle, name)`.
+    pub fn shared_midi_routes(&self) -> (Vec<SharedMidiInputRoute>, Vec<SharedMidiOutputRoute>) {
+        if !self.is_current() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some((port, _)) = &self.output else {
+            return (Vec::new(), Vec::new());
+        };
+        let inputs = self
+            .midi_inputs
+            .iter()
+            .map(|input| {
+                let availability = match input.availability {
+                    crate::MidiInputAvailability::Available => "available",
+                    crate::MidiInputAvailability::OverLimit => "over-limit",
+                    crate::MidiInputAvailability::Missing => "missing",
+                    crate::MidiInputAvailability::Ambiguous => "ambiguous",
+                };
+                (
+                    input.project_uid.clone(),
+                    format!("midi-input-{}", input.handle),
+                    crate::tools::midi_routes::midi_input_name(&input.name).to_owned(),
+                    availability,
+                )
+            })
+            .collect();
+        let output_name = if port.name.trim().is_empty()
+            || port.name.len() > 120
+            || port
+                .name
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+        {
+            ndms_session::ExternalMidiDestination::SELECTED_OUTPUT.to_owned()
+        } else {
+            port.name.clone()
+        };
+        let outputs = vec![(port.project_uid.clone(), port.handle(), output_name)];
+        (inputs, outputs)
     }
 
     /// Host-only binding. No native port identifier crosses the script worker boundary.

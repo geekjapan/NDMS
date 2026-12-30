@@ -175,7 +175,7 @@ impl<'a> Owner<'a> {
                     plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)?;
                 return Some(Address(3, slot, i64::from(parameter)));
             }
-            if self.node["instrument"]["kind"] == 20 {
+            if slot == -1 && self.node["instrument"]["kind"] == 20 {
                 let track = self.id()?;
                 let stage = DeviceKind::Instrument;
                 let id = self.session.device_id(track, stage, 0)?;
@@ -187,7 +187,7 @@ impl<'a> Owner<'a> {
                     controls.instrument_slot(lane["pluginParamId"].as_str()?)? as i64,
                 ));
             }
-            return AutomationLaneKey::named_instrument(self.node, lane).map(LaneKey::from);
+            return AutomationLaneKey::named_control(self.node, lane).map(LaneKey::from);
         }
         LaneKey::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
     }
@@ -205,7 +205,7 @@ impl<'a> Owner<'a> {
             return Some(&[]);
         };
         if lanes.next().is_some()
-            || if matches!(key, Address(2, -1, _) | Address(3, _, _)) {
+            || if lane["target"] == 3 {
                 lane["suppressRead"] == true
             } else {
                 AutomationLaneKey::concealed(lane)
@@ -450,6 +450,7 @@ impl<'a> Owner<'a> {
                     },
                 ))
             })
+            .chain(self.macros(kind, slot, node))
             .chain(self.rack_controls(kind, slot, node, index))
     }
 
@@ -841,6 +842,18 @@ impl Row {
         }
     }
 
+    fn target_name(&mut self, owner: &Owner<'_>) -> String {
+        let key = self.parameter(owner);
+        if let Some(entry) = self.rack(owner) {
+            entry.name.clone()
+        } else if let Some((focus, _)) = self.hosted(owner) {
+            focus.name.clone()
+        } else {
+            key.and_then(|key| self.resolve(owner, key))
+                .map_or_else(|| "Unavailable".into(), |control| control.name)
+        }
+    }
+
     fn hosted<'a>(&'a self, owner: &'a Owner<'_>) -> Option<(&'a HostedFocus, i64)> {
         let Destination::Hosted(view) = self.destination.as_ref()? else {
             return None;
@@ -1025,6 +1038,48 @@ impl ArrangementLanes {
         })
     }
 
+    /// The target of an open lane, at its top left and as wide as its name. A click opens the
+    /// choices (ArrangementView.AutoEditor.cs:87-96, 125 and 590-597).
+    pub(crate) fn target_label(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: Option<&Track>,
+        lane: Rect,
+        active: LaneKind,
+    ) -> Option<LaneKind> {
+        const HEIGHT: f32 = 16.;
+        const PADDING: f32 = 6.;
+        let owner = Owner {
+            approved: &self.approved,
+            card: self.card.as_ref(),
+            ..Owner::new(session, track)
+        };
+        let row = self.rows.entry(owner.id()).or_default();
+        let name = match active {
+            LaneKind::Tempo => "Tempo".to_owned(),
+            LaneKind::Parameter => row.target_name(&owner),
+        };
+        let font = crate::theme::readable(9.);
+        let name = ui.painter().layout_no_wrap(name, font.clone(), color(INK));
+        let width = (name.size().x.ceil() + 2. * PADDING).clamp(34., 180.);
+        let label = Rect::from_min_size(lane.min + vec2(4., 3.), vec2(width, HEIGHT));
+        let mut ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("lane-parameter", track.map(|track| track.id)))
+                .max_rect(label)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ui.shrink_clip_rect(lane);
+        let style = ui.style_mut();
+        style.text_styles.insert(egui::TextStyle::Button, font);
+        style.visuals.widgets.inactive.weak_bg_fill = color(CONTROL);
+        style.spacing.interact_size.y = HEIGHT;
+        style.spacing.button_padding = vec2(PADDING, 0.);
+        (style.spacing.icon_width, style.spacing.icon_spacing) = (0., 0.);
+        self.picker(&mut ui, session, track, width, active)
+    }
+
     pub(crate) fn picker(
         &mut self,
         ui: &mut Ui,
@@ -1042,16 +1097,7 @@ impl ArrangementLanes {
         let key = row.parameter(&owner);
         let name = match active {
             LaneKind::Tempo => "Tempo".to_owned(),
-            LaneKind::Parameter => {
-                if let Some(entry) = row.rack(&owner) {
-                    entry.name.clone()
-                } else if let Some((focus, _)) = row.hosted(&owner) {
-                    focus.name.clone()
-                } else {
-                    key.and_then(|key| row.resolve(&owner, key))
-                        .map_or_else(|| "Unavailable".into(), |c| c.name)
-                }
-            }
+            LaneKind::Parameter => row.target_name(&owner),
         };
         let value = match active {
             LaneKind::Tempo => Some(TEMPO),

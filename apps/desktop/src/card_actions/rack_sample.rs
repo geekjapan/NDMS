@@ -129,12 +129,14 @@ impl Desktop {
         self.start_card_job(ctx, false, move || {
             let samples = decode(&drop.files)?;
             let label = if samples.len() < drop.files.len() {
-                "pads. Some files could not be read"
+                "pads; some files could not be read"
+            } else if drop.files.len() > 1 {
+                "pads"
             } else {
                 "rack sample"
             };
             let edit = assignment
-                .prepare_pads(samples)
+                .prepare_named_pads(samples)
                 .map_err(|error| error.to_string())?;
             Ok(Completed::Edit {
                 expected: drop.stamp,

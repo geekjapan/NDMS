@@ -28,6 +28,7 @@ mod grain;
 pub(crate) use grain::GrainInput;
 pub use grain::{GrainSample, GrainSource};
 mod sampler;
+mod twin;
 pub use sampler::{MAX_SAMPLER_STATE_BYTES, SamplerPreset, SamplerSource};
 mod effect;
 pub use effect::{MAX_EFFECT_STATE_BYTES, capture_effect_state};
@@ -87,6 +88,7 @@ pub struct FactoryPreset {
     pub builtin_kind: i32,
     pub grain_source: Option<GrainSource>,
     named_params: BTreeMap<String, f32>,
+    twin_pattern: Option<twin::FactoryPattern>,
 }
 
 impl FactoryPreset {
@@ -102,6 +104,9 @@ impl FactoryPreset {
         let mut patch =
             PresetPatch::factory(self.kind, self.builtin_kind, &self.named_params, reset)?;
         patch.grain_source = self.grain_source;
+        if let Some(pattern) = &self.twin_pattern {
+            patch.twin_patterns = Some(pattern.patterns().ok()?);
+        }
         Some(patch)
     }
 }
@@ -120,6 +125,7 @@ pub fn browser_factory_catalog() -> impl Iterator<Item = &'static FactoryPreset>
                 kind: DeviceKind::Instrument,
                 builtin_kind: 17,
                 grain_source: None,
+                twin_pattern: None,
                 named_params: preset
                     .parameters()
                     .into_iter()
@@ -315,6 +321,10 @@ impl PresetPatch {
                 .filter_map(|(control, value)| Some((control.name.into_owned(), (*value)?)))
                 .collect()
         })
+    }
+
+    pub fn twin_patterns(&self) -> Option<&PresetPatterns> {
+        self.twin_patterns.as_ref()
     }
 
     pub fn with_twin_patterns(mut self, patterns: PresetPatterns) -> Option<Self> {
@@ -698,12 +708,12 @@ impl PresetPatch {
         effect::validate(self.kind, self.builtin_kind, &self.effect_state)
     }
 
+    /// The values that a rack chain can take. [`Self::twin_patterns`] are loaded apart.
     pub fn rack_parameters(&self) -> Option<Vec<(usize, f32)>> {
         self.validate().ok()?;
         (self.aurora_tables.is_none()
             && self.grain_input().is_none()
             && self.sampler.is_none()
-            && self.twin_patterns.is_none()
             // Nota leaves the band text of an EQ in a rack alone. A Fusion ignores its state.
             && self.mosaic.is_none())
         .then(|| {

@@ -569,6 +569,8 @@ impl Macros {
     }
 
     pub(super) fn show_slots(&self, ui: &mut Ui, edit: &mut RackEditor<'_>, graphs: bool) {
+        // RackCard.Macros.cs:62 and, for the pads' own view, MacroPanel.cs:152.
+        let default = if graphs { 0. } else { 0.5 };
         for (index, name) in self.names.iter().enumerate() {
             let title = self.title(index);
             let row = ui.id().with(("macro-name", index));
@@ -589,6 +591,7 @@ impl Macros {
                         );
                         level.hold(edit.held(RackControl::Macro), index);
                         let response = level.response.labelled_by(label.id);
+                        edit.macro_lane(ui, &response, index, default);
                         edit.press_macro(ui, &response, index);
                         if let Some(value) = level.committed {
                             edit.apply(RackEdit::SetMacro {
@@ -619,6 +622,7 @@ impl Macros {
                                 name: None,
                             });
                         });
+                    edit.macro_lane(ui, &response, index, default);
                     edit.press_macro(ui, &response, index);
                     ui.horizontal_wrapped(|ui| {
                         if graphs

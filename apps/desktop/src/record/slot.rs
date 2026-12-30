@@ -315,6 +315,12 @@ impl RecordingState {
             .find(|take| take.plan.stamp.generation == generation)
     }
 
+    /// Whether the audio input is already open for a take in a slot.
+    pub(super) fn records_an_audio_slot(&self) -> bool {
+        self.live_slot_takes()
+            .any(|take| !take.pending && take.plan.kind == ndms_session::SessionTakeKind::Audio)
+    }
+
     pub(super) fn live_slot_takes(&self) -> impl Iterator<Item = RemoteSlotTake<'_>> {
         let awaiting = self.awaiting_slot_retry();
         let primary = match (&self.active_slot, &self.phase) {
@@ -529,11 +535,9 @@ impl Desktop {
             return Err("Choose a slot on another track while a Session slot is recording.".into());
         }
         let plan = self.plan_slot_join(track, scene)?;
-        let audio_already_authorized = self
-            .recording
-            .live_slot_takes()
-            .any(|take| !take.pending && take.plan.kind == ndms_session::SessionTakeKind::Audio);
-        if plan.kind == ndms_session::SessionTakeKind::Audio && !audio_already_authorized {
+        if plan.kind == ndms_session::SessionTakeKind::Audio
+            && !self.recording.records_an_audio_slot()
+        {
             self.recording.sync_asio_input(self.playback.asio_input());
             self.recording.joining_slot = Some(Authorization {
                 receiver: self.request_recording_permission(ctx)?,

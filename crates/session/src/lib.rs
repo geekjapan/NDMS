@@ -64,6 +64,8 @@ pub use mosaic_authoring::{
 mod note_journal;
 mod prepared_sample;
 pub use prepared_sample::{PadName, PadSample, PreparedSampleInfo, PreparedSampleTarget};
+mod played;
+pub use played::{MidiEffectAddress, RackMidiEffect};
 mod program_authoring;
 mod properties;
 mod rack_edit;
@@ -130,7 +132,7 @@ pub use properties::Section;
 pub use rack_edit::hosted::{
     RackEffectPosition, RackHostedAddress, RackHostedPosition, RackPluginPlace,
 };
-pub use rack_edit::parse_rack_midi_note;
+pub use rack_edit::{NOT_A_RACK, parse_rack_midi_note};
 pub use rack_grouping::cards::restore_grouped_card;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
@@ -312,10 +314,12 @@ pub struct ProjectSession {
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
     render_sample_rate: Option<u32>,
+    direct_parameters: Vec<rack_edit::direct::DirectParameter>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
+    played: played::Played,
 }
 
 /// Owned by one request, including while it waits for approval between edits.
@@ -430,6 +434,8 @@ impl History {
 #[derive(Debug)]
 pub struct EditPreview {
     stamp: Stamp,
+    /// The state the edit was made on.
+    base: Snapshot,
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
@@ -486,7 +492,7 @@ impl PreparedSampleAssignment {
     }
 
     /// Load a drop of several samples onto pads of the target's rack, as one edit.
-    pub fn prepare_pads(self, samples: Vec<PadSample>) -> Result<EditPreview, SessionError> {
+    pub fn prepare_named_pads(self, samples: Vec<PadSample>) -> Result<EditPreview, SessionError> {
         let mut preview = self.snapshot.build_preview(
             self.expected,
             |candidate| prepared_sample::assign_pads(candidate, &self.target, &samples).map(drop),
@@ -501,6 +507,34 @@ impl PreparedSampleAssignment {
     /// Validate the staged WAV and build the complete, stamp-bound candidate.
     pub fn prepare(self, asset: PreparedAudio) -> Result<(EditPreview, TrackId), SessionError> {
         self.prepare_with_sampler_program(asset, None)
+    }
+
+    /// Fills several drum pads in one edit. Each asset lands on the pad its number of notes
+    /// above the target.
+    pub fn prepare_pads(
+        self,
+        assets: Vec<(u8, PreparedAudio)>,
+    ) -> Result<(EditPreview, TrackId), SessionError> {
+        let mut track = None;
+        let mut preview = self.snapshot.build_preview(
+            self.expected,
+            |candidate| {
+                for (above, asset) in &assets {
+                    let target = self.target.pad_above(*above)?;
+                    let name = &self.published_name;
+                    let on =
+                        prepared_sample::assign(candidate, target, asset.clone(), self.root, name)?;
+                    track = Some(on);
+                }
+                Ok(())
+            },
+            false,
+        )?;
+        let track = track.ok_or(SessionError::InvalidEdit("no sample to load"))?;
+        preview
+            .prepared_samples
+            .extend(assets.into_iter().map(|(_, asset)| asset));
+        Ok((preview, track))
     }
 
     fn prepare_with_sampler_program(
@@ -650,10 +684,12 @@ impl ProjectSession {
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
             render_sample_rate: None,
+            direct_parameters: Vec::new(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
+            played: Default::default(),
         }
     }
 
@@ -675,10 +711,12 @@ impl ProjectSession {
             piano_folds: self.piano_folds.clone(),
             manual_automation,
             render_sample_rate: self.render_sample_rate,
+            direct_parameters: self.direct_parameters.clone(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
+            played: Default::default(),
         }
     }
 
@@ -1007,7 +1045,8 @@ impl ProjectSession {
     /// Whether content and runtime identities match the current save point.
     pub fn is_saved_revision(&self) -> bool {
         self.saved_identity.as_ref().is_some_and(|(revision, ids)| {
-            self.stamp.revision == *revision || (ids == &self.current.ids && !self.is_dirty())
+            (self.stamp.revision == *revision && !self.played.unsaved())
+                || (ids == &self.current.ids && !self.is_dirty())
         })
     }
 
@@ -1015,11 +1054,13 @@ impl ProjectSession {
     pub fn mark_recovered(&mut self) {
         self.saved = note_journal::Saved::Unsaved;
         self.saved_identity = None;
+        self.played.mark_saved();
     }
 
     pub fn mark_saved(&mut self) {
         self.saved = note_journal::Saved::current();
         self.saved_identity = Some((self.stamp.revision, self.current.ids.clone()));
+        self.played.mark_saved();
     }
 
     /// Rebase retained revisions after a successful Save As of the current project.
@@ -1441,6 +1482,7 @@ impl ProjectSession {
         continuing: bool,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(preview.stamp)?;
+        let preview = self.follow_played(preview)?;
         for asset in &preview.prepared_samples {
             asset.check_backing()?;
         }
@@ -1587,6 +1629,7 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.redo.push(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1604,6 +1647,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.undo.push_back(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1791,6 +1835,7 @@ impl Snapshot {
         };
         Ok(EditPreview {
             stamp: expected,
+            base: self.clone(),
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,

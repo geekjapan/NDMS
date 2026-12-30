@@ -208,6 +208,9 @@ fn f0988_instrument_focus_edits_curves_and_losing_the_worker_cancels_a_drag() {
     panel.card = None;
     panel.select("Channel automation destination");
     panel.select("Instrument · Tone · 0, automated");
+    // The picker stands inside the lane (ArrangementView.AutoEditor.cs:96), so let its closed
+    // popup repaint away before double-clicking where the list lay.
+    panel.frame(vec![]);
     panel.double_click(at(1.));
     let after = &panel.ui.session().document().manifest()["tracks"][0]["automation"];
     assert_eq!(after.as_array().unwrap().len(), 1);

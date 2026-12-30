@@ -463,6 +463,66 @@ impl Arrangement {
     }
 }
 
+/// What playback does with a Session slot (Nota.Mcp/Tools/SessionTools.cs 79-99).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum SessionSlotState {
+    Queued,
+    Playing,
+    Recording,
+    RecordPending,
+}
+
+impl SessionSlotState {
+    /// The words of Nota.Mcp/Tools/SessionTools.cs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Playing => "playing",
+            Self::Recording => "recording",
+            Self::RecordPending => "record pending",
+        }
+    }
+}
+
+/// One active Session slot at the start of a script run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionSlotView {
+    pub track: ndms_session::TrackId,
+    pub scene: usize,
+    pub state: SessionSlotState,
+    pub position_beats: f64,
+}
+
+/// Playback state of Session slots at one project revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRuntimeView {
+    pub stamp: ndms_session::Stamp,
+    pub position_beats: f64,
+    pub active_slots: Vec<SessionSlotView>,
+}
+
+impl SessionRuntimeView {
+    pub fn validate(&self) -> bool {
+        let mut slots = std::collections::HashSet::new();
+        self.position_beats.is_finite()
+            && self.position_beats >= 0.0
+            && self.active_slots.iter().all(|slot| {
+                slot.position_beats.is_finite()
+                    && slot.position_beats >= 0.0
+                    && slots.insert((slot.track, slot.scene))
+            })
+    }
+}
+
+/// A slot that plays, waits or records (Nota.Mcp/Tools/SessionTools.cs 79-99).
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+pub(crate) struct SlotState {
+    pub(crate) track: u32,
+    pub(crate) scene: usize,
+    pub(crate) state: SessionSlotState,
+    pub(crate) beats: f64,
+}
+
 #[cfg(feature = "worker")]
 impl Arrangement {
     pub(crate) fn session_snapshot(&self) -> Result<Value, &'static str> {
@@ -492,18 +552,48 @@ impl Arrangement {
         let mut no_stop = Vec::new();
         let mut prepared = Vec::new();
         let mut landings = Vec::new();
+        let states = self
+            .slot_states
+            .iter()
+            .filter(|slot| slot.scene < count)
+            .map(|slot| ((slot.track, slot.scene), slot.state))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let playing = tracks
+            .iter()
+            .filter_map(|(id, _)| {
+                self.slot_states.iter().find(|slot| {
+                    slot.track == **id
+                        && slot.scene < count
+                        && slot.state == SessionSlotState::Playing
+                })
+            })
+            .map(|slot| {
+                json!({"trackId":slot.track,"playingScene":slot.scene,
+                    "positionBeats":(slot.beats*1000.0).round_ties_even()/1000.0})
+            })
+            .collect::<Vec<_>>();
         for (&id, track) in tracks {
             let track = track.launcher.as_ref().ok_or(UNAVAILABLE)?;
             setting_budget = setting_budget
                 .checked_sub(track_setting_rows(track))
                 .ok_or(UNAVAILABLE)?;
-            let rows = items(&track["sessionSlots"])
+            let mut rows = items(&track["sessionSlots"])
                 .iter()
                 .map(|slot| (scene_id(&slot["scene"]).unwrap_or(0), slot))
                 .filter(|(scene, _)| *scene < count)
                 .collect::<std::collections::BTreeMap<_, _>>();
+            for (&(_, scene), state) in states.range((id, 0)..(id, count)) {
+                // A take has no clip until it ends.
+                if matches!(
+                    state,
+                    SessionSlotState::Recording | SessionSlotState::RecordPending
+                ) {
+                    rows.entry(scene).or_insert(&Value::Null);
+                }
+            }
             for (&scene, slot) in &rows {
-                filled.push(snapshot::slot(id, scene, slot));
+                let state = states.get(&(id, scene)).copied();
+                filled.push(snapshot::slot(id, scene, slot, state));
             }
             for scene in items(&track["sessionNoStop"]).iter().filter_map(scene_id) {
                 if scene < count && !rows.contains_key(&scene) {
@@ -543,12 +633,11 @@ impl Arrangement {
                     "quantBeats":snapshot::number(&landing["quantBeats"],-1.)}));
             }
         }
-        // No playback snapshot is passed into the script worker.
         Ok(
             json!({"sceneCount":count,"launchQuantBeats":snapshot::number(&settings["launchQuant"],4.),
             "followActions":settings["follow"].as_bool().unwrap_or(true),
             "recordLengthBeats":snapshot::number(&settings["recordLength"],0.),
-            "scenes":scenes,"filledSlots":filled,"playing":[],"noStopButton":no_stop,
+            "scenes":scenes,"filledSlots":filled,"playing":playing,"noStopButton":no_stop,
             "preparedSlots":prepared,"landingRules":landings}),
         )
     }
@@ -583,8 +672,14 @@ mod snapshot {
             "followNextAfterBeats":(row["follow"]==true).then(|| number(&row["followBeats"],32.))})
     }
 
-    pub(super) fn slot(track_id: u32, scene: usize, row: &Value) -> Value {
-        json!({"trackId":track_id,"scene":scene,"state":"filled","lengthBeats":number(&row["lengthBeats"],4.),
+    pub(super) fn slot(
+        track_id: u32,
+        scene: usize,
+        row: &Value,
+        state: Option<super::SessionSlotState>,
+    ) -> Value {
+        let state = state.map_or("filled", super::SessionSlotState::as_str);
+        json!({"trackId":track_id,"scene":scene,"state":state,"lengthBeats":number(&row["lengthBeats"],4.),
             "name":row["name"].as_str().unwrap_or_default(),"color":row["color"].as_i64().unwrap_or(-1),
             "launchMode":mode(&row["launchMode"],MODES),"quantBeats":row["quant"].as_f64().filter(|q| *q>=0.),
             "legato":row["legato"]==true,"loop":row["loop"].as_bool().unwrap_or(true),

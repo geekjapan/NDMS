@@ -148,25 +148,8 @@ impl Playback {
         return self
             .hosted_workers
             .iter()
-            .filter_map(|worker| {
-                let binding = &worker.binding;
-                let consent = self.hosted_permissions.iter().find(|consent| {
-                    consent.owner == binding.owner
-                        && consent.id == binding.id
-                        && same_binary(consent.binary.as_ref(), binding.binary.as_ref())
-                })?;
-                let super::HostedTarget::Insert { effect: device, .. } =
-                    resolve_consent(session, consent)?
-                else {
-                    return None;
-                };
-                if device["bypassed"] == true
-                    || device["state"].as_str() != binding.state.as_deref()
-                {
-                    return None;
-                }
-                worker.automation.clone()
-            })
+            .filter(|worker| self.plays_saved_state(session, &worker.binding))
+            .filter_map(|worker| worker.automation.clone())
             .collect();
         #[cfg(not(any(
             unix,
@@ -176,6 +159,33 @@ impl Playback {
             let _ = session;
             Vec::new()
         }
+    }
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+impl Playback {
+    /// Whether the insert is still approved, enabled and playing the state in the project.
+    pub(super) fn plays_saved_state(
+        &self,
+        session: &ProjectSession,
+        binding: &HostedBinding,
+    ) -> bool {
+        self.hosted_permissions
+            .iter()
+            .find(|consent| {
+                consent.owner == binding.owner
+                    && consent.id == binding.id
+                    && same_binary(consent.binary.as_ref(), binding.binary.as_ref())
+            })
+            .and_then(|consent| resolve_consent(session, consent))
+            .is_some_and(|target| {
+                matches!(target, super::HostedTarget::Insert { effect, .. }
+                    if effect["bypassed"] != true
+                        && effect["state"].as_str() == binding.state.as_deref())
+            })
     }
 }
 

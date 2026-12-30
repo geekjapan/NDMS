@@ -11,19 +11,22 @@ use serde::{Deserialize, Serialize};
 
 use super::{Review, bundle};
 use bundle::{
-    SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, read_bounded, valid_package_sample,
+    PACKAGE_SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, read_bounded,
+    valid_package_sample,
 };
 
 const FORMAT: &str = "nota.device";
 const FORMAT_VERSION: u32 = 1;
 const SLOTS: usize = 8;
 pub(super) const PACKAGE_LIMIT: usize =
-    SOURCE_LIMIT * 6 + (SAMPLE_BYTES + SLOTS * WAV_HEADER).div_ceil(3) * 4 + 16_384;
+    SOURCE_LIMIT * 6 + (PACKAGE_SAMPLE_BYTES + SLOTS * WAV_HEADER).div_ceil(3) * 4 + 16_384;
 
 pub(crate) struct DraftFile {
     pub(crate) source: String,
     // An instrument package defines every slot, including the empty ones.
     pub(crate) samples: Option<Vec<(u8, Vec<u8>)>>,
+    /// The slots whose WAV the package names but does not hold.
+    pub(super) absent: Vec<u8>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,11 +68,31 @@ fn initial_version() -> String {
 }
 
 impl Package {
-    pub(super) fn keep_metadata(&mut self, previous: Self) {
+    /// Keep what a new version of a saved device cannot supply: its metadata, and the
+    /// WAVs that the project has lost but the library still has.
+    pub(super) fn keep(&mut self, mut previous: Self) {
         self.id = previous.id;
         self.author = previous.author;
         self.version = previous.version;
         self.description = previous.description;
+        let lost: Vec<_> = self.absent().map(|(_, key)| key.to_owned()).collect();
+        for key in lost {
+            if let Some(encoded) = previous.sample_data.remove(&key)
+                && decode_base64(&encoded, PACKAGE_SAMPLE_BYTES + WAV_HEADER).is_some_and(|wav| {
+                    ProgramDigest::of(&wav).to_string() == key && valid_package_sample(&wav)
+                })
+            {
+                self.sample_data.insert(key, encoded);
+            }
+        }
+    }
+
+    /// The slots that name a sample whose WAV is not in this package.
+    pub(super) fn absent(&self) -> impl Iterator<Item = (u8, &str)> {
+        let named = (0..).zip(&self.samples).filter(|(_, key)| !key.is_empty());
+        named
+            .filter(|(_, key)| !self.sample_data.contains_key(*key))
+            .map(|(slot, key)| (slot, key.as_str()))
     }
 
     pub(super) fn parse(text: &str) -> Result<Self, String> {
@@ -111,19 +134,13 @@ impl Package {
         self.decode_samples(expected).map(drop)
     }
 
+    /// A sample whose WAV is missing is skipped (CustomDeviceService.Library.cs:93-99).
     pub(super) fn draft(&self, expected: Kind) -> Result<DraftFile, String> {
         let samples = self.decode_samples(expected)?;
-        for (i, key) in self.samples.iter().enumerate() {
-            if !key.is_empty() && !self.sample_data.contains_key(key) {
-                return Err(format!(
-                    "Device file is missing the WAV for sample slot {}.",
-                    i + 1
-                ));
-            }
-        }
         Ok(DraftFile {
             source: self.source.clone(),
             samples: (expected == Kind::Instrument).then_some(samples),
+            absent: self.absent().map(|(slot, _)| slot).collect(),
         })
     }
 
@@ -152,7 +169,7 @@ impl Package {
             return Err("The device file contains WAVs with no matching slot.".into());
         }
         let mut loaded = Vec::new();
-        let mut remaining = SAMPLE_BYTES;
+        let mut remaining = PACKAGE_SAMPLE_BYTES;
         for (slot, fingerprint) in samples.iter().enumerate() {
             if fingerprint.is_empty() {
                 continue;
@@ -204,15 +221,16 @@ pub(super) fn from_project(
     if let Some(last) = review.samples.iter().rposition(|digest| *digest != [0; 32]) {
         let mut slots = Vec::with_capacity(last + 1);
         let mut data = BTreeMap::new();
-        let mut remaining = SAMPLE_BYTES;
+        let mut remaining = PACKAGE_SAMPLE_BYTES;
         for fingerprint in &review.samples[..=last] {
             if *fingerprint == [0; 32] {
                 slots.push(String::new());
             } else {
                 let key = ProgramDigest::from_bytes(*fingerprint).to_string();
-                let wav = bundle::package_sample(document, *fingerprint, &mut remaining)?;
-                data.entry(key.clone())
-                    .or_insert_with(|| STANDARD.encode(wav));
+                if let Some(wav) = bundle::package_sample(document, *fingerprint, &mut remaining)? {
+                    data.entry(key.clone())
+                        .or_insert_with(|| STANDARD.encode(wav));
+                }
                 slots.push(key);
             }
         }
@@ -416,7 +434,9 @@ mod tests {
         package["sampleData"][&fingerprint] = "A=BC".into();
         assert!(failure(&package, Kind::Instrument).contains("base64"));
         package["sampleData"] = serde_json::json!({});
-        assert!(failure(&package, Kind::Instrument).contains("missing"));
+        std::fs::write(&path, serde_json::to_vec(&package).unwrap()).unwrap();
+        let draft = read(&path, Kind::Instrument).unwrap();
+        assert_eq!((draft.samples, draft.absent), (Some(Vec::new()), vec![0]));
         std::fs::File::create(&path)
             .unwrap()
             .set_len(PACKAGE_LIMIT as u64 + 1)

@@ -12,7 +12,9 @@ use ndms_racks::{
 };
 
 use crate::{
-    DeviceId, DeviceKind, PluginId, ProjectSession, SessionError, Stamp, TrackId, edit::Candidate,
+    DeviceId, DeviceKind, PluginId, ProjectSession, SessionError, Stamp, TrackId,
+    device::{Location, bus_mut},
+    edit::Candidate,
 };
 
 pub(crate) mod cards;
@@ -262,18 +264,14 @@ impl Candidate<'_> {
         &mut self,
         rack: DeviceId,
     ) -> Result<Ungrouped, SessionError> {
-        let pos = crate::device::position(self, rack)?;
-        let family = match pos.kind {
+        let location = Location::resolve(&self.ids, rack)?;
+        let family = match location.kind() {
             DeviceKind::Audio => Family::Effect,
             DeviceKind::Midi => Family::Midi,
             DeviceKind::Instrument => Family::Instrument,
         };
-        self.ungroup_rack(
-            Some(self.ids.0[pos.track].id),
-            family,
-            pos.index,
-            Scope::DeviceCards,
-        )
+        let track = location.track().ok().map(|pos| self.ids.0[pos.track].id);
+        self.ungroup_rack(track, family, location.index(), Scope::DeviceCards)
     }
 
     pub(crate) fn ungroup_rack(
@@ -410,10 +408,13 @@ impl Candidate<'_> {
     }
 
     fn rack_owner(&self, track: Option<TrackId>, scope: Scope) -> Result<LinkOwner, SessionError> {
-        let Some(track) = track else {
-            return Ok(LinkOwner::Master);
+        let track = match track {
+            None => return Ok(LinkOwner::Master),
+            Some(TrackId::MASTER) if matches!(scope, Scope::DeviceCards) => {
+                return Ok(LinkOwner::Master);
+            }
+            Some(track) => self.track_index(track)?,
         };
-        let track = self.track_index(track)?;
         let frozen = &self.manifest["tracks"][track]["frozenState"];
         if matches!(scope, Scope::DeviceCards) && !frozen.is_null() && frozen != "" {
             return Err(SessionError::InvalidEdit(
@@ -438,17 +439,10 @@ fn remap_rack_devices(
     )
 }
 
-fn bus(manifest: &Value, owner: LinkOwner) -> &Value {
+pub(crate) fn bus(manifest: &Value, owner: LinkOwner) -> &Value {
     match owner {
         LinkOwner::Master => &manifest["master"],
         LinkOwner::Track(track) => &manifest["tracks"][track],
-    }
-}
-
-fn bus_mut(manifest: &mut Value, owner: LinkOwner) -> &mut Value {
-    match owner {
-        LinkOwner::Master => &mut manifest["master"],
-        LinkOwner::Track(track) => &mut manifest["tracks"][track],
     }
 }
 

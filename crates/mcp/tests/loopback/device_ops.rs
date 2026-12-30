@@ -411,8 +411,19 @@ fn nested_drum_effect_address_edits_only_the_selected_rack() {
         ));
         assert_eq!(top["chains"].as_array().unwrap().len(), 3);
         for host in [-2, -1000, -99999, -100000, -100003, i32::MIN] {
-            let rejected = client.tool("set_effect_rack_volume", bad(host), None);
-            assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+            // No rack is there, so nothing happens (EffectRackTools.cs:54-56).
+            let answer = client.tool("set_effect_rack_volume", bad(host), None);
+            assert_eq!(result(&answer), Value::Null, "{answer}");
+            let unchanged = client.tool(
+                "get_effect_rack",
+                json!({"trackId":track,"deviceIndex":-1}),
+                None,
+            );
+            assert_eq!(result(&unchanged), top, "{host}");
+            assert_eq!(
+                answer["result"]["_meta"]["ndms.dev/projectStamp"],
+                unchanged["result"]["_meta"]["ndms.dev/projectStamp"]
+            );
         }
         assert_eq!(
             call("add_effect_rack_chain", json!({"instrumentKind":6})),

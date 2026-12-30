@@ -228,11 +228,18 @@ pub(crate) trait VoiceEngine: Send {
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
+    fn twin_mut(&mut self) -> Option<&mut twin::Twin> {
+        None
+    }
     fn rhythm(&self) -> Option<&rhythm::Rhythm> {
         None
     }
     fn can_continue_midi_routing(&self) -> bool {
         true
+    }
+    /// It hears the sustain pedal itself. For the others, note-offs wait while it is down.
+    fn has_damper(&self) -> bool {
+        false
     }
     fn set_live_parameter(&mut self, index: usize, value: f32) {
         self.set_automated_parameter(index, value);
@@ -400,7 +407,7 @@ pub struct Instrument {
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
     sleep_inhibition: Option<Arc<AtomicBool>>,
-    pedals: pedals::Pedals,
+    pedals: Box<pedals::Pedals>,
     scope: Option<ScopeTiming>,
     mosaic_readback: Option<MosaicReadback>,
 }
@@ -694,7 +701,7 @@ impl Instrument {
         device.sync_pitch_preview(self.pitch_wheel.as_ref());
         let mut cursor = 0;
         for event in events {
-            if matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
+            if matches!(event.kind, MidiEventKind::ArticulationAction { .. }) {
                 continue;
             }
             let offset = event.frame_offset as usize;
@@ -708,10 +715,15 @@ impl Instrument {
                 render(device.as_mut(), output, cursor, offset);
                 cursor = offset;
             }
-            device.event(&MidiEvent {
+            let event = MidiEvent {
                 frame_offset: 0,
                 ..event
-            });
+            };
+            if device.has_damper() {
+                device.event(&event);
+            } else {
+                self.pedals.hold(event, |event| device.event(event));
+            }
         }
         if cursor < output.len() {
             let end = output.len();
@@ -724,17 +736,55 @@ impl Instrument {
         }
     }
 
-    /// Keep a queued bank change when a sample slot is replaced in a running Rhythm.
-    pub fn continue_rhythm_from(&mut self, previous: &mut Self) {
-        if let (Some(next), Some(old)) = (
+    /// Continue what a new program can take over from the running device: the voices of a
+    /// Sampler, a Rhythm or a Twin, or only the pattern position of a Rhythm with a new sample.
+    /// Returns whether the voices play on.
+    pub fn continue_program_from(&mut self, previous: &mut Self) -> bool {
+        self.continue_rhythm_from(previous)
+            || self.continue_twin_from(previous)
+            || self.continue_sampler_from(previous)
+    }
+
+    /// Let a running Rhythm play on through an edit of its steps, sources, effects or macros.
+    /// A new sample only keeps a queued bank change.
+    pub fn continue_rhythm_from(&mut self, previous: &mut Self) -> bool {
+        let (Some(next), Some(old)) = (
             self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
             previous
                 .device
                 .as_deref_mut()
                 .and_then(VoiceEngine::rhythm_mut),
-        ) {
-            next.continue_pattern_from(old);
+        ) else {
+            return false;
+        };
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| old.apply_action(action));
         }
+        next.continue_from(old)
+    }
+
+    /// Give the running Twin the edited patterns and controls. Nota publishes both to the
+    /// playing device (TwinSeq.cpp:369-498, Twin.cpp:757-812).
+    fn continue_twin_from(&mut self, previous: &mut Self) -> bool {
+        let live = self.follows_control_edits
+            && self.control_values.len() == previous.control_values.len()
+            && (self.control_values.iter().zip(&previous.control_values))
+                .enumerate()
+                .all(|(index, (next, old))| {
+                    next == old || twin_authoring::twin_automation_parameter_supported(index)
+                });
+        let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::twin_mut),
+            (previous.device.as_deref_mut()).and_then(VoiceEngine::twin_mut),
+        ) else {
+            return false;
+        };
+        if !live {
+            return false;
+        }
+        next.exchange_patterns(old);
+        self.continue_midi_routing_from(previous);
+        true
     }
 
     /// Preserve a Sampler's voice cursors when replacing its prepared program.
@@ -1129,6 +1179,13 @@ impl Instrument {
         self.device
             .as_ref()
             .is_some_and(|device| device.plays_one_shot())
+    }
+
+    /// Whether this instrument hears the sustain pedal itself.
+    pub fn has_damper(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.has_damper())
     }
 
     /// Evaluate interacting controls together, without changing the prepared voice.

@@ -2,8 +2,9 @@
 
 use std::{
     fs::File,
-    os::fd::IntoRawFd,
+    os::{fd::IntoRawFd, unix::process::ExitStatusExt},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 fn denied(number: libc::c_long, args: [usize; 6]) {
@@ -144,4 +145,43 @@ fn native_policy_closes_inheritance_and_denies_io() {
             String::from_utf8_lossy(&result.stderr)
         );
     }
+}
+
+/// The host ends a worker that does not answer. This is what ends it when the host is gone too.
+#[test]
+fn a_timer_kills_a_listener_in_an_event_but_not_between_events() {
+    const FIXTURE: &str = "NDMS_LINUX_DEADLINE_TEST_FIXTURE";
+    if let Some(phase) = std::env::var_os(FIXTURE) {
+        let mut deadline = super::enter_sandbox(true).unwrap();
+        for _ in 0..3 {
+            deadline.watch(true).unwrap();
+            deadline.watch(false).unwrap();
+        }
+        deadline.watch(phase == "event").unwrap();
+        let start = Instant::now();
+        while start.elapsed() < WALL + Duration::from_secs(if phase == "event" { 60 } else { 1 }) {}
+        unsafe { libc::_exit(0) }
+    }
+    const WALL: Duration = Duration::from_secs(super::WALL_SECONDS as u64);
+    let start = Instant::now();
+    let workers = ["event", "idle"].map(|phase| {
+        Command::new(std::env::current_exe().unwrap())
+            .env(FIXTURE, phase)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .args([
+                "--exact",
+                "linux::tests::a_timer_kills_a_listener_in_an_event_but_not_between_events",
+                "--nocapture",
+            ])
+            .spawn()
+            .unwrap()
+    });
+    let [event, idle] = workers.map(|worker| {
+        let result = worker.wait_with_output().unwrap();
+        (result.status, start.elapsed())
+    });
+    assert_eq!(event.0.signal(), Some(libc::SIGKILL), "{}", event.0);
+    assert!(event.1 >= WALL && event.1 < WALL * 3, "{:?}", event.1);
+    assert!(idle.0.success(), "{}", idle.0);
 }

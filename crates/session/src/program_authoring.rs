@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
-use crate::{Command, DeviceId, DeviceKind, SessionError, device, device_patch};
+use crate::{Command, DeviceId, DeviceKind, SessionError, TrackId, device, device_patch};
 
 pub(crate) const SCRIPT_LIMIT: usize = 256 * 1024;
 pub(crate) const STATE_LIMIT: usize = 1024;
@@ -55,6 +55,14 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 DeviceKind::Midi => 7,
                 DeviceKind::Instrument => 20,
             };
+            if *track == Some(TrackId::MASTER) {
+                if *kind != DeviceKind::Audio || !samples.is_empty() {
+                    return Err(SessionError::InvalidEdit(
+                        "the Master takes only audio effects",
+                    ));
+                }
+                return insert_master_effect(edit, builtin, *index, source);
+            }
             let track = if let Some(track) = track {
                 let track = edit.track_index(*track)?;
                 let frozen = &edit.manifest["tracks"][track]["frozenState"];
@@ -73,10 +81,10 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             };
             let device = edit.ids.0[track].devices(*kind)[*index];
             set_device_source(edit, device, source)?;
-            sample::set_local(edit, device, samples, false)
+            sample::set_local(edit, device, samples)
         }
         Command::SetCustomDeviceSamples { device, samples } => {
-            sample::set_local(edit, *device, samples, true)
+            sample::set_local(edit, *device, samples)
         }
         Command::SetCustomDeviceSource { device, source } => {
             set_device_source(edit, *device, source)
@@ -93,6 +101,24 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         }
         _ => unreachable!(),
     }
+}
+
+/// A Custom effect goes on the Master with its source, which still needs an approval.
+fn insert_master_effect(
+    edit: &mut Candidate<'_>,
+    builtin: i32,
+    index: usize,
+    source: &str,
+) -> Result<(), SessionError> {
+    let state = author_source(edit, Kind::Audio, source, None, &Value::Null)?;
+    let (staged, state) = edit.document.with_plugin_state(&state.to_bytes())?;
+    edit.document = std::borrow::Cow::Owned(staged);
+    let mut row = device::effect_row(DeviceKind::Audio, builtin)?;
+    let fields = object(&mut row, "custom device")?;
+    fields.insert("state".into(), json!(state));
+    fields.remove("params");
+    device::append_master(edit, row)?;
+    device::apply(edit, &Command::PlaceMasterEffect { index })
 }
 
 fn put_script(edit: &mut Candidate<'_>, asset: &ScriptAsset) -> Result<(), SessionError> {

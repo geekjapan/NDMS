@@ -125,7 +125,9 @@ fn low_output_clock_controls_sample_playback_and_voice_release() {
         .process_instrument(&mut output, &notes, ProcessContext::default())
         .unwrap();
     assert_eq!(output[..6], pcm.map(|sample| [sample, 1.0]));
-    assert_eq!(output[6], [0.0; 2]);
+    // Past the sample, the right channel still sounds, so the released voice rings on
+    // (CustomInstrumentDsp.cpp:278-286).
+    assert_eq!(output[6], [0.0, 1.0]);
 }
 
 #[test]

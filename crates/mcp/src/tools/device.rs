@@ -976,6 +976,9 @@ pub(super) fn query(
     transport: crate::TransportView,
     host: &HostPublications,
 ) -> Result<Value, String> {
+    if let Some(value) = super::rack::without_target(name, args, session)? {
+        return Ok(value);
+    }
     match name {
         "get_effect_rack_macros"
         | "get_midi_rack_macros"

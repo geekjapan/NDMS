@@ -62,7 +62,7 @@ impl Roll {
             session,
             ctx,
             assets,
-            editor: Editor::default(),
+            editor: Editor::folded(),
             selection: Selection {
                 track,
                 clip: Some(0),
@@ -1119,7 +1119,7 @@ fn f0495_velocity_stems_adjust_a_chord_reset_and_cancel() {
     roll.click(stems[1], Modifiers::SHIFT);
     assert_eq!(roll.editor.selected_notes.len(), 2);
     let start = stems[0];
-    let end = start + vec2(0., 10.);
+    let end = start + vec2(0., 25.);
     roll.button(start, PointerButton::Primary, true, Modifiers::NONE);
     roll.frame(vec![Event::PointerMoved(end)]);
     assert!(roll.editor.piano_preview(roll.session.stamp()).is_some());
@@ -1188,7 +1188,7 @@ fn f0495_double_click_hold_shapes_one_note_with_live_modifier_changes_and_escape
         roll.tick += 1;
         let _ = roll.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(roll.tick) / 60.),
                 modifiers,
                 events: vec![Event::PointerMoved(pos)],

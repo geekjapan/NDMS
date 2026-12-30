@@ -71,6 +71,7 @@ impl Desktop {
             && workspace.session.stamp() != before
         {
             capture.follow_history(&workspace.session);
+            self.report_history_step(redo, true);
         }
         true
     }

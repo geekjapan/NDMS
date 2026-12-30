@@ -1565,7 +1565,7 @@ fn f1621_scripts_read_a_numbered_label_for_a_pad_named_after_a_local_file() {
     let edit = session
         .prepare_sample_assignment(session.stamp(), target, 60, "Sample 3")
         .unwrap()
-        .prepare_pads(vec![PadSample {
+        .prepare_named_pads(vec![PadSample {
             note: 38,
             name: PadName::LocalFile("private-take".into()),
             audio: audio(1, 48_000, 64),

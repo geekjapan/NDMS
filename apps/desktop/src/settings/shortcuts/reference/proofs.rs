@@ -125,7 +125,10 @@ const PROOFS: &[(&str, &[Proof])] = &[
             "controller_lanes_bend_straighten_move_and_clear_clip_curves",
             "controller_lanes_draw_move_resize_and_delete_pedal_blocks",
         ]),
-        ("Drag lane divider", &["controller_lanes_fold_with_the_divider_and_reopen_at_the_saved_height"]),
+        (
+            "Drag lane divider",
+            &["f0706_the_velocity_lane_starts_open_resizes_folds_and_reopens_at_its_height"],
+        ),
         ("Click clip strip", &["strip_cycles_overlapping_clips_and_shades_only_uncovered_beats"]),
         ("Ctrl+Alt+wheel / Alt+pinch", &["piano_row_zoom_wheel_and_pinch_keep_the_anchor_and_filter_short_labels"]),
         ("Click a piano key", &["f0495_hear_glides_releases_and_selects_all_notes_at_one_pitch"]),

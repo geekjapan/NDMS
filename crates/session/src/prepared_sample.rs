@@ -210,6 +210,22 @@ impl PreparedSampleTarget {
             _ => None,
         }
     }
+
+    pub(crate) fn pad_above(&self, notes: u8) -> Result<Self, SessionError> {
+        let mut target = self.clone();
+        let (Self::RackInsert {
+            drum_pad: Some(note),
+            ..
+        }
+        | Self::NestedDrumPad { note, .. }) = &mut target
+        else {
+            return Err(SessionError::InvalidEdit("expected a drum pad"));
+        };
+        *note = note
+            .checked_add(notes)
+            .ok_or(SessionError::InvalidEdit("no drum pad that high"))?;
+        Ok(target)
+    }
 }
 
 /// One sample of a drop that fills several pads.
@@ -242,7 +258,6 @@ pub(crate) fn assign_pads(
     }
     track.ok_or(SessionError::InvalidEdit("no samples to load"))
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedSampleInfo {

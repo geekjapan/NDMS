@@ -1425,7 +1425,11 @@ fn f2228_slot_note_with_an_unknown_articulation_uses_the_default_entry() {
         let mut keyswitch = None;
         player
             .process(&midi, 10, |event| {
-                if let MidiEventKind::ArticulationAction(KeyOn { pitch, .. }) = event.kind {
+                if let MidiEventKind::ArticulationAction {
+                    action: KeyOn { pitch, .. },
+                    ..
+                } = event.kind
+                {
                     keyswitch = Some(pitch);
                 }
             })
@@ -1461,7 +1465,7 @@ fn short_wraps_release_and_replay_only_arrangement_switches_without_allocating()
         }
         let mut edges = Vec::with_capacity(16);
         let collect = |edges: &mut Vec<_>, event: MidiEvent| {
-            if let MidiEventKind::ArticulationAction(action) = event.kind {
+            if let MidiEventKind::ArticulationAction { action, .. } = event.kind {
                 edges.push((event.track, event.frame_offset, action));
             }
         };

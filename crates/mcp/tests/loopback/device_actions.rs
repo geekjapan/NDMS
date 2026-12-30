@@ -537,3 +537,173 @@ fn device_actions_match_level_from_real_measurement_as_one_undo() {
     session.undo(session.stamp()).unwrap();
     assert!(!session.is_dirty());
 }
+
+#[test]
+fn auto_shift_mcp_learn_action_starts_commits_and_cancels() {
+    // Pinned Nota AutoShift.cpp:83: intArg 1=start, 2=cancel, anything else=commit.
+    let notes = [440.0_f64, 554.365_26, 659.255_11];
+    let frames: Vec<[f32; 2]> = (0..48_000 * 2)
+        .map(|i| {
+            let hz = notes[(i / 4096) % notes.len()];
+            let t = i as f64 / 48_000.0;
+            let s = (0.35 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+            [s, s]
+        })
+        .collect();
+    let clip = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames,
+        }),
+        2,
+    )
+    .unwrap();
+    let document = ProjectDocument::new()
+        .with_prepared_audio_asset(clip.clone())
+        .unwrap()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{
+                "type": 0,
+                "audioClips": [{"sample": clip.path(), "startBeat": 0, "lengthFrames": 96_000}],
+                "devices": [{
+                    "builtinKind": 10,
+                    "params": [0.0, 0.25, 1.0, 0.15, 0.5, 1.0, 0.3636, 0.0, 0.0]
+                }]
+            }]
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+    server.set_device_actions_generation(Some(before.generation));
+    let client = Client(server.local_addr());
+    let device = json!({"track": track, "chain": "audio"});
+    let mut step = 0;
+
+    thread::scope(|scope| {
+        let runner = scope.spawn(move || {
+            let overview = client.tool("get_overview", json!({}), None);
+            let current = recent(&overview);
+            // 1. Start learning (intArg = 1)
+            let started = client.tool(
+                "run_device_action",
+                json!({"device": device, "id": 1, "intArg": 1}),
+                Some(current),
+            );
+            assert_eq!(result(&started)["identity"]["kind"], 10);
+            // 2. Cancel learning (intArg = 2) leaves song params unchanged
+            let cancelled = client.tool(
+                "run_device_action",
+                json!({"device": device, "id": 1, "intArg": 2}),
+                Some(current),
+            );
+            assert_eq!(recent(&cancelled), current);
+            // 3. Start again, feed audio, then commit with intArg = 0
+            let started2 = client.tool(
+                "run_device_action",
+                json!({"device": device, "id": 1, "intArg": 1}),
+                Some(current),
+            );
+            assert_eq!(result(&started2)["identity"]["kind"], 10);
+            let committed = client.tool(
+                "run_device_action",
+                json!({"device": device, "id": 1, "intArg": 0}),
+                Some(current),
+            );
+            let body = result(&committed);
+            assert_eq!(recent(&committed)["revision"], before.revision + 1);
+            assert!(
+                body["summary"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("A Major - manual"),
+                "expected committed A Major - manual, got {body}"
+            );
+        });
+        while !runner.is_finished() {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::DeviceAction(action) = request.action() else {
+                        unreachable!()
+                    };
+                    let DeviceActionTarget::Audio {
+                        track,
+                        slot,
+                        kind,
+                        action,
+                    } = action.target(session).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    step += 1;
+                    if step == 4 {
+                        renderer.process(&mut vec![[0.0; 2]; 48_000]);
+                    }
+                    let outcome = renderer.run_builtin_device_action(BuiltinDeviceAction::Audio {
+                        effect: EffectId {
+                            node: track.map_or(NodeId::Master, NodeId::Track),
+                            slot: Some(slot),
+                        },
+                        kind,
+                        action,
+                    });
+                    let receipt = match outcome {
+                        BuiltinDeviceOutcome::Applied => {
+                            Ok(DeviceActionReadback::State { live: true })
+                        }
+                        BuiltinDeviceOutcome::AutoShiftLearn(learned) => {
+                            Ok(DeviceActionReadback::AutoShiftLearn {
+                                live: true,
+                                learned,
+                            })
+                        }
+                        other => panic!("unexpected outcome {other:?}"),
+                    };
+                    request.finish_device_action(session, receipt);
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        runner.join().unwrap();
+    });
+    assert_eq!(step, 4);
+    let params = session.document().manifest()["tracks"][0]["devices"][0]["params"]
+        .as_array()
+        .unwrap();
+    assert!((params[0].as_f64().unwrap() - 9.0 / 11.0).abs() < 1e-5);
+    assert!((params[1].as_f64().unwrap() - 0.25).abs() < 1e-5);
+    assert_eq!(params[8].as_f64().unwrap(), 0.5);
+    assert_eq!(
+        params
+            .get(17)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        0.0
+    );
+
+    // Undo / Redo
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][0]["params"][0]
+            .as_f64()
+            .unwrap(),
+        0.0
+    );
+    session.redo(session.stamp()).unwrap();
+    assert!(
+        (session.document().manifest()["tracks"][0]["devices"][0]["params"][0]
+            .as_f64()
+            .unwrap()
+            - 9.0 / 11.0)
+            .abs()
+            < 1e-5
+    );
+}

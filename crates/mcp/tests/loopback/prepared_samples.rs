@@ -443,7 +443,7 @@ fn f1621_a_pad_named_after_a_local_file_reads_as_a_numbered_sample() {
     let edit = session
         .prepare_sample_assignment(session.stamp(), target, 60, "Sample 1")
         .unwrap()
-        .prepare_pads(vec![
+        .prepare_named_pads(vec![
             sample(36, PadName::Known("01 Kick".into())),
             sample(37, PadName::LocalFile("private-take".into())),
         ])

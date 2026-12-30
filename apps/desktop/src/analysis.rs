@@ -51,6 +51,8 @@ pub(crate) struct AnalysisPanel {
     dialog: Option<Dialog>,
     worker: Option<Worker>,
     clip_edit: Option<(ClipAnalysis, Result<Box<AudioAnalysisEdit>, String>)>,
+    /// A clip whose analysis goes on once its model is installed.
+    waiting: Option<clip::Waiting>,
     error: Option<String>,
     latest_samples: Option<Arc<[SampleProfile]>>,
     retain_sample_audio: bool,

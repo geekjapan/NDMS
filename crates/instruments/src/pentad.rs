@@ -11,7 +11,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Held, Key, Sustain, exp_map, steps, velocity};
+use crate::dsp::{Held, Key, exp_map, steps, velocity};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 use dsp::{Decimator, MID, Rng, STEEP, Shape, hash32};
@@ -165,6 +165,14 @@ struct Transport {
     fresh: bool,
 }
 
+/// The source of a note-off, to tell a live retrigger from two separate notes.
+#[derive(PartialEq, Eq)]
+struct NoteOwner {
+    note_id: u64,
+    pitch: u8,
+    channel: u8,
+}
+
 pub(crate) struct Pentad {
     parameters: [f32; PARAMETERS.len()],
     control: VoiceControl,
@@ -177,12 +185,11 @@ pub(crate) struct Pentad {
     mode: usize,
     voices: [Voice; 16],
     held: Held<128>,
-    released: Option<(Key, usize)>,
-    presses: [u16; 128],
-    pedal: Sustain,
+    released: Option<(NoteOwner, usize)>,
     order: u64,
     round_robin: usize,
     global: [f32; 3],
+    pitch_preview: Option<f32>,
     mod_wheel: f32,
     lfo_phase: f64,
     transport: Transport,
@@ -296,11 +303,10 @@ impl Pentad {
             voices: array::from_fn(|index| Voice::new(index, default_seed, &control)),
             held: Held::default(),
             released: None,
-            presses: [0; 128],
-            pedal: Sustain::default(),
             order: 0,
             round_robin: 0,
             global: [0.0; 3],
+            pitch_preview: None,
             mod_wheel: p(ModWheel),
             lfo_phase: 0.0,
             transport: Transport {
@@ -400,12 +406,8 @@ impl Pentad {
     }
 
     fn note_on(&mut self, pitch: u8, velocity: f32) {
-        while self.pedal.take_for_pitch(pitch).is_some() {}
         let others = self.lowest().is_some();
-        let key = Key {
-            pitch,
-            ..Key::default()
-        };
+        let key = Key { pitch };
         if !self.held.contains(key) {
             self.held.push(key, false);
         }
@@ -465,10 +467,7 @@ impl Pentad {
     }
 
     fn note_off(&mut self, pitch: u8) {
-        self.held.remove(Key {
-            pitch,
-            ..Key::default()
-        });
+        self.held.remove(Key { pitch });
         if self.mode == 0 {
             for voice in &mut self.voices {
                 if voice.gate && voice.note.pitch == pitch {
@@ -508,9 +507,10 @@ impl Pentad {
         use Param::*;
         let p = |param: Param| self.parameters[param as usize];
         let on = |param| p(param) > 0.5;
+        let bend = self.pitch_preview.unwrap_or(p(Bend));
         let target = [
             (p(Tune) - 0.5) * 2.0
-                + ((p(Bend) - 0.5) * 2.0 + self.global[0]) * (1 + steps(p(BendRange), 11.0)) as f32,
+                + ((bend - 0.5) * 2.0 + self.global[0]) * (1 + steps(p(BendRange), 11.0)) as f32,
             self.mod_wheel,
             (p(Aftertouch) + self.global[1]).min(1.0),
             20.0_f32.log2() + p(Cutoff) * 9.965_784 + self.global[2] * 4.0,
@@ -691,8 +691,6 @@ impl Pentad {
         self.voices = array::from_fn(|index| Voice::new(index, seed, &self.control));
         self.held = Held::default();
         self.released = None;
-        self.presses.fill(0);
-        self.pedal = Sustain::default();
         self.order = 0;
         self.round_robin = 0;
         self.global = [0.0; 3];
@@ -744,6 +742,10 @@ fn seed_of(value: f32) -> u32 {
 }
 
 impl VoiceEngine for Pentad {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
             index,
@@ -810,8 +812,8 @@ impl VoiceEngine for Pentad {
 
     fn event(&mut self, event: &MidiEvent) {
         self.sync_controls();
-        let key = |id, pitch| Key {
-            id,
+        let owner = |note_id, pitch| NoteOwner {
+            note_id,
             pitch,
             channel: event.channel,
         };
@@ -825,17 +827,13 @@ impl VoiceEngine for Pentad {
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let pitch = midi_pitch(pitch);
-                let count = &mut self.presses[usize::from(pitch)];
-                *count = count.saturating_sub(1);
-                if *count == 0 && !self.pedal.defer(key(note_id, pitch)) {
-                    self.released = self
-                        .held
-                        .keys()
-                        .iter()
-                        .position(|held| held.pitch == pitch)
-                        .map(|index| (key(note_id, pitch), index));
-                    self.note_off(pitch);
-                }
+                self.released = self
+                    .held
+                    .keys()
+                    .iter()
+                    .position(|held| held.pitch == pitch)
+                    .map(|index| (owner(note_id, pitch), index));
+                self.note_off(pitch);
             }
             MidiEventKind::NoteOn {
                 note_id,
@@ -843,12 +841,10 @@ impl VoiceEngine for Pentad {
                 velocity: attack_velocity,
             } => {
                 let pitch = midi_pitch(pitch);
-                let count = &mut self.presses[usize::from(pitch)];
-                *count = count.saturating_add(1);
                 self.note_on(pitch, attack_velocity);
                 // The live router balances a retrigger with a release at the same sample.
-                if let Some((owner, index)) = released
-                    && owner == key(note_id, pitch)
+                if let Some((previous, index)) = released
+                    && previous == owner(note_id, pitch)
                 {
                     self.held.restore_last_position(index);
                 }
@@ -858,16 +854,6 @@ impl VoiceEngine for Pentad {
                 value,
                 ..
             } => self.mod_wheel = value,
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                self.pedal.pedal(event.channel, value);
-                while let Some(key) = self.pedal.release_next() {
-                    self.note_off(key.pitch);
-                }
-            }
             MidiEventKind::Controller {
                 controller: 74,
                 value,
