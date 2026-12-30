@@ -526,9 +526,10 @@ impl Editor {
                 }
             }
             StrokePath::Lasso(path) => {
+                // PianoRollView.cs:434
                 painter.add(egui::Shape::closed_line(
                     path.clone(),
-                    Stroke::new(1.0, AMBER),
+                    Stroke::new(1.0, role("AccentBright").gamma_multiply_u8(0xA0)),
                 ));
                 if released {
                     if !stroke.modifiers.shift {
@@ -588,7 +589,11 @@ impl Editor {
                     }
                 }
                 if !released {
-                    painter.vline(grid.x(beat), grid.canvas.y_range(), Stroke::new(1.0, AMBER));
+                    painter.vline(
+                        grid.x(beat),
+                        grid.canvas.y_range(),
+                        Stroke::new(1.0, role("Accent")),
+                    );
                 }
             }
             _ => {

@@ -875,11 +875,8 @@ impl Renderer {
         }
         self.continue_live_preview_with(previous, |track| map.tracks.next(track));
 
-        if let Some(old) = &mut previous.insert_waves {
-            old.reclaim(&mut previous.effects);
-            if let Some(next) = &mut self.insert_waves {
-                next.continue_from(old, &previous.effects, |id| map.insert_before(id));
-            }
+        if let (Some(next), Some(old)) = (&mut self.waves, &mut previous.waves) {
+            next.continue_from(old);
         }
         self.effects.continue_from(&mut previous.effects, map);
         self.mixer.continue_from(
@@ -938,6 +935,9 @@ impl Renderer {
                     kept = next
                         .instrument
                         .continue_from(&mut old.instrument, &link.edit);
+                    if kept && !moved {
+                        next.continue_played_from(old);
+                    }
                     (self.effects).regroup_with_instrument(
                         (track, &mut next.instrument),
                         (&mut previous.effects, link.track, &mut old.instrument),

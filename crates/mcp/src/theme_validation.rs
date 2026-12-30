@@ -80,6 +80,30 @@ pub(crate) fn query(input: &str) -> Result<Value, String> {
     serde_json::to_value(validate(input)).map_err(|error| error.to_string())
 }
 
+/// Also warns about fonts that are not among the `installed` ones (ThemeFile.cs:131-136).
+pub(crate) fn query_with_fonts(input: &str, installed: &[String]) -> Result<Value, String> {
+    let theme = match ThemeDraft::parse(input) {
+        Ok(theme) => theme,
+        Err(validation) => return Ok(validation),
+    };
+    let mut result = theme.validation().clone();
+    let warnings = result["warnings"]
+        .as_array_mut()
+        .expect("theme validation has a list of warnings");
+    for (key, name) in theme.missing_fonts(installed) {
+        let message = if key == "values" {
+            format!("values font “{name}” is not installed — the look’s own is used instead")
+        } else {
+            format!("font “{name}” is not installed — Geist is used instead")
+        };
+        warnings.push(serde_json::json!({
+            "kind":"font-missing","pairing":null,"tokens":[name],
+            "measured":0.0,"minimum":0.0,"message":message,
+        }));
+    }
+    Ok(result)
+}
+
 fn validate(input: &str) -> Validation {
     if input.len() > MAX_THEME_BYTES {
         return Validation::json_problem("the file is larger than 256 KB");
@@ -389,6 +413,18 @@ impl ThemeDraft {
 
     pub fn validation(&self) -> &Value {
         &self.validation
+    }
+
+    /// The roles and names of its fonts that are not among the `installed` ones.
+    pub(crate) fn missing_fonts(
+        &self,
+        installed: &[String],
+    ) -> impl Iterator<Item = (&'static str, &str)> {
+        ["family", "values"].into_iter().filter_map(|role| {
+            let name = self.data["font"][role].as_str()?.trim();
+            let missing = !installed.iter().any(|font| font.eq_ignore_ascii_case(name));
+            missing.then_some((role, name))
+        })
     }
 }
 

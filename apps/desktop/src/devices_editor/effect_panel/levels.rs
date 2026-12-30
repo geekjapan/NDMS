@@ -15,7 +15,7 @@ use super::{
 };
 use crate::devices_editor::parameters::graph_entry::{self, Edit, Field};
 use crate::mixer::parse_parameter_quantity;
-use crate::theme::{AMBER, DANGER, GRID, INK, MUTED, SUBTLE};
+use crate::theme::{mix, role};
 
 const HEIGHT: f32 = 132.0;
 const CEILING_HEADER: usize = 40;
@@ -180,7 +180,8 @@ fn ceiling_holds(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], action: u32,
             .get(10)
             .is_some_and(|tp| *tp > panel.value(0) as f32 + 0.05)
         {
-            ui.colored_label(DANGER, peak);
+            // CeilingDeviceBody.cs:404
+            ui.colored_label(role("DangerBright"), peak);
         } else {
             ui.label(peak);
         }
@@ -224,7 +225,7 @@ fn axis(p: &Painter, rect: Rect, seconds: &str) {
             align,
             label,
             FontId::monospace(10.0),
-            MUTED,
+            role("TextAxis"),
         );
     }
 }
@@ -234,7 +235,7 @@ fn time_grid(p: &Painter, rect: Rect) {
         p.vline(
             egui::lerp(rect.x_range(), x),
             rect.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
 }
@@ -262,11 +263,11 @@ fn dashed_line(p: &Painter, rect: Rect, y: f32, color: Color32) {
     );
 }
 
-fn band(p: &Painter, rect: Rect, upper: f32, lower: f32) {
+fn band(p: &Painter, rect: Rect, upper: f32, lower: f32, wash: u8) {
     p.rect_filled(
         Rect::from_x_y_ranges(rect.x_range(), upper..=lower),
         0.0,
-        MUTED.gamma_multiply(0.16),
+        role("VizInk").gamma_multiply_u8(wash),
     );
 }
 
@@ -334,34 +335,35 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], small: bool)
     let p = ui.painter().with_clip_rect(plot.rect);
     let cy = level_y(ceiling);
     time_grid(&p, rect);
-    line(&p, rect, level_y(0.0), GRID);
+    line(&p, rect, level_y(0.0), role("VizGrid"));
     if let Some(history) = history {
+        // CeilingViews.cs:83-102
+        let source = role("TextTertiary").gamma_multiply_u8(0x66);
+        let [over, limited] = [role("Danger"), role("VizInk")];
         for (i, (x, width)) in columns(rect).enumerate() {
             let input = level_y(history[i]);
             let output = level_y(history[LEVEL_CELLS + i]);
             let gr = (history[2 * LEVEL_CELLS + i] / 12.0).clamp(0.0, 1.0);
-            column(
-                &p,
-                x,
-                width,
-                input,
-                rect.bottom(),
-                SUBTLE.gamma_multiply(0.55),
-            );
-            column(&p, x, width, input, cy, DANGER);
-            column(&p, x, width, output, rect.bottom(), INK);
+            column(&p, x, width, input, rect.bottom(), source);
+            column(&p, x, width, input, cy, over);
+            column(&p, x, width, output, rect.bottom(), limited);
             column(
                 &p,
                 x,
                 width,
                 rect.bottom() + 3.0,
                 rect.bottom() + 3.0 + gr * (strip - rect.bottom() - 4.0),
-                MUTED,
+                limited,
             );
         }
     }
-    line(&p, rect, rect.bottom(), GRID);
-    line(&p, rect, cy, AMBER);
+    line(&p, rect, rect.bottom(), role("GraphBorder"));
+    let handle = role(if gesture.is_some() {
+        "Accent"
+    } else {
+        "VizInk"
+    });
+    line(&p, rect, cy, handle);
     axis(&p, plot.rect, "−4 s");
     panel.pad_fields(ui, &plot, [0]);
     if small {
@@ -376,10 +378,10 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], small: bool)
     legend(
         ui,
         &[
-            ("In", SUBTLE),
-            ("Out", INK),
-            ("Over", DANGER),
-            ("Reduction", MUTED),
+            ("In", role("TextTertiary").gamma_multiply_u8(0x66)),
+            ("Out", role("VizInk")),
+            ("Over", role("DangerBright")),
+            ("Reduction", role("VizInk")),
         ],
     );
     ui.label(format!(
@@ -432,14 +434,15 @@ fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
     };
     let gr_y = |gr: f32| y(rect, -gr, -scale, 0.0);
     for fraction in [0.25, 0.5, 0.75] {
-        line(&p, rect, gr_y(scale * fraction), GRID);
+        line(&p, rect, gr_y(scale * fraction), role("VizGrid"));
     }
     if let Some(history) = history {
+        let [clipped, reduced] = [role("TextTertiary"), role("VizInk")];
         for (i, (x, width)) in columns(rect).enumerate() {
             let color = if history[LEVEL_CELLS + i] > 0.5 {
-                SUBTLE
+                clipped
             } else {
-                INK
+                reduced
             };
             column(&p, x, width, rect.top(), gr_y(history[i]), color);
         }
@@ -448,10 +451,18 @@ fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
         .get(14)
         .filter(|&&mean| mean.is_finite() && mean > 0.05)
     {
-        dashed_line(&p, rect, gr_y(mean), AMBER);
+        // CeilingViews.cs:172
+        dashed_line(&p, rect, gr_y(mean), role("TextSecondary"));
     }
     axis(&p, plot.rect, "−4 s");
-    legend(ui, &[("GR", INK), ("To the clip", SUBTLE), ("Mean", AMBER)]);
+    legend(
+        ui,
+        &[
+            ("GR", role("VizInk")),
+            ("To the clip", role("TextTertiary")),
+            ("Mean", role("TextSecondary")),
+        ],
+    );
     ui.label(format!(
         "0 to −{scale:.0} dB · Mean {}",
         readout(scope, 14, "dB")
@@ -462,7 +473,7 @@ fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
         readout(scope, 22, "samples")
     ));
     if panel.value(8) >= 0.5 {
-        ui.colored_label(AMBER, "Delta · input minus output");
+        ui.colored_label(role("AccentBright"), "Delta · input minus output");
     } else {
         let detector = if panel.value(7) >= 0.5 {
             "True peak ×4"
@@ -519,25 +530,35 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
     let center = panel.value(10) as f32;
     let mut target = center;
     let loudness_y = |lufs| y(rect, lufs, center - 10.0, center + 10.0);
-    if let Some(g) = plot
+    let drag = plot
         .drag(ui)
-        .filter(|g| (g.start.y - rect.center().y).abs() <= 5.0)
-    {
+        .filter(|g| (g.start.y - rect.center().y).abs() <= 5.0);
+    if let Some(g) = drag {
         let next = target + (rect.center().y - g.at.y) * 20.0 / rect.height();
         target = panel.edit(g, 10, f64::from(next.round_ties_even())) as f32;
     }
     let p = ui.painter().with_clip_rect(plot.rect);
     time_grid(&p, rect);
     for delta in [-4.0, 4.0] {
-        line(&p, rect, loudness_y(center + delta), GRID);
+        line(&p, rect, loudness_y(center + delta), role("VizGrid"));
     }
-    band(&p, rect, loudness_y(target + 1.0), loudness_y(target - 1.0));
-    dashed_line(&p, rect, loudness_y(target), AMBER);
+    band(
+        &p,
+        rect,
+        loudness_y(target + 1.0),
+        loudness_y(target - 1.0),
+        0x14,
+    );
+    // CeilingViews.cs:227
+    let handle = role(if drag.is_some() {
+        "Accent"
+    } else {
+        "TextSecondary"
+    });
+    dashed_line(&p, rect, loudness_y(target), handle);
     if let Some(history) = scope.get(LEVEL_END..LOUDNESS_END) {
-        for (channel, color) in history
-            .chunks_exact(LOUDNESS_CELLS)
-            .zip([SUBTLE, INK, MUTED])
-        {
+        let inks = [role("TextTertiary"), role("VizInk"), role("TextSecondary")];
+        for (channel, color) in history.chunks_exact(LOUDNESS_CELLS).zip(inks) {
             trace(
                 &p,
                 channel.iter().enumerate().map(|(i, &sample)| {
@@ -552,12 +573,23 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         }
         let current = history[2 * LOUDNESS_CELLS - 1];
         if current.is_finite() && current > -69.0 {
-            p.circle_filled(egui::pos2(rect.right(), loudness_y(current)), 2.5, INK);
+            p.circle_filled(
+                egui::pos2(rect.right(), loudness_y(current)),
+                2.5,
+                role("TextSecondary"),
+            );
         }
     }
     axis(&p, plot.rect, "−60 s");
     target_menu(ui, panel, Target::Ceiling, target);
-    legend(ui, &[("M", SUBTLE), ("S", INK), ("I", MUTED)]);
+    legend(
+        ui,
+        &[
+            ("M", role("TextTertiary")),
+            ("S", role("VizInk")),
+            ("I", role("TextSecondary")),
+        ],
+    );
     ui.label(format!(
         "M {} · S {} · I {}",
         readout(scope, 3, "LUFS"),
@@ -583,7 +615,15 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         } else {
             "Quiet"
         };
-        ui.label(format!("{verdict} · {difference:+.1} LU from target"));
+        // CeilingDeviceBody.cs:470
+        ui.colored_label(
+            role(if difference.abs() <= 1.0 {
+                "Success"
+            } else {
+                "Warning"
+            }),
+            format!("{verdict} · {difference:+.1} LU from target"),
+        );
     } else {
         ui.weak(loc("Measuring"));
     }
@@ -769,7 +809,7 @@ fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bo
             ));
             let peak = format!("TP {}", readout(scope, 5, "dBTP"));
             if panel.value(7) >= 0.5 && scope[5] > -6.0 + panel.value(8) as f32 * 6.0 + 0.05 {
-                ui.colored_label(DANGER, peak);
+                ui.colored_label(role("Danger"), peak);
             } else {
                 ui.label(peak);
             }
@@ -801,7 +841,13 @@ fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bo
                 _ => "Auto · fast",
             }
         };
-        ui.weak(reason);
+        // AutoGainDeviceBody.cs:400
+        let limited = (panel.value(7) >= 0.5 && scope[20] > 0.3)
+            || (panel.value(2) >= 0.5 && scope[14].round() > 0.0);
+        ui.colored_label(
+            role(if limited { "Warning" } else { "TextTertiary" }),
+            reason,
+        );
     }
     correction(ui, panel, scope, bypassed);
 }
@@ -851,12 +897,15 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
         let bar = plot.rect.shrink(3.0);
         let zero = bar.center().y;
         let y = zero - (db / max.max(0.01)).clamp(-1.0, 1.0) as f32 * bar.height() / 2.0;
+        // DeviceFaders.cs:23,43-48
         let ink = if bypassed {
-            GRID
+            role("Well")
+        } else if manual && plot.gesture.is_some() {
+            mix(role("AccentSoft"), role("Accent"), 0.45)
         } else if manual {
-            INK
+            role("AccentSoft")
         } else {
-            SUBTLE
+            role("TextTertiary").gamma_multiply_u8(0x48)
         };
         let painter = ui.painter_at(plot.rect);
         painter.rect_filled(
@@ -864,13 +913,9 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
             1,
             ink,
         );
-        painter.hline(
-            bar.x_range(),
-            zero,
-            Stroke::new(1.0, if bypassed { SUBTLE } else { AMBER }),
-        );
+        painter.hline(bar.x_range(), zero, Stroke::new(1.0, role("BorderStrong")));
         if editable {
-            painter.hline(plot.rect.x_range(), y, Stroke::new(2.0, ink));
+            painter.hline(plot.rect.x_range(), y, Stroke::new(2.0, role("Accent")));
             plot.response
                 .clone()
                 .on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -878,15 +923,16 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
         ui.vertical(|ui| {
             gain_mode(ui, panel, level);
             if bypassed {
-                ui.weak("Correction off");
+                // AutoGainDeviceBody.cs:253-255,395
+                ui.colored_label(role("TextDisabled"), "Correction off");
             } else if manual {
                 ui.label(format!("Gain {db:+.1} dB"));
             } else if level.is_some() {
-                ui.weak(format!("Applied {db:+.1} dB"));
+                ui.label(format!("Applied {db:+.1} dB"));
             } else {
                 ui.weak(loc("Applied —"));
             }
-            ui.weak(format!("Max ±{max:.1} dB"));
+            ui.colored_label(role("TextDisabled"), format!("Max ±{max:.1} dB"));
         });
         if editable {
             let stamp = panel.stamp;
@@ -958,18 +1004,24 @@ fn level_loudness(
     time_grid(&p, rect);
     for lufs in [-10.0, -20.0, -30.0] {
         let at = loudness_y(lufs);
-        line(&p, rect, at, GRID);
+        line(&p, rect, at, role("VizGrid"));
         if (at - loudness_y(target)).abs() > 9.0 {
             p.text(
                 egui::pos2(rect.left() + 2.0, at),
                 Align2::LEFT_TOP,
                 format!("{lufs:.0}"),
                 FontId::monospace(9.0),
-                MUTED,
+                role("TextAxis"),
             );
         }
     }
-    band(&p, rect, loudness_y(target + 1.0), loudness_y(target - 1.0));
+    band(
+        &p,
+        rect,
+        loudness_y(target + 1.0),
+        loudness_y(target - 1.0),
+        0x10,
+    );
     let x = |time: f64| {
         egui::lerp(
             rect.x_range(),
@@ -977,7 +1029,12 @@ fn level_loudness(
         )
     };
     if let Some(history) = history {
-        for (index, color) in [(0, SUBTLE), (2, AMBER), (1, INK)] {
+        // LevelViews.cs:140-145
+        for (index, color) in [
+            (0, role("TextTertiary")),
+            (2, role("TextSecondary")),
+            (1, role("VizInk")),
+        ] {
             if index == 2 && (drag.is_some() || !reference) {
                 continue;
             }
@@ -998,19 +1055,26 @@ fn level_loudness(
             p.circle_filled(
                 egui::pos2(x(tick.time), loudness_y(tick.values[1])),
                 2.5,
-                INK,
+                role("VizInk"),
             );
         }
     }
     if !reference || history.is_none() {
-        dashed_line(&p, rect, loudness_y(target), AMBER);
+        dashed_line(&p, rect, loudness_y(target), role("TextSecondary"));
     }
     axis(&p, plot.rect, "−8 s");
     if !small || reference {
         target_menu(ui, panel, Target::Level { reference }, target);
     }
     if !small {
-        legend(ui, &[("In", SUBTLE), ("Out", INK), ("Target", AMBER)]);
+        legend(
+            ui,
+            &[
+                ("In", role("TextTertiary")),
+                ("Out", role("VizInk")),
+                ("Target", role("TextSecondary")),
+            ],
+        );
     }
     if !reference {
         panel.pad_fields(ui, &plot, [0]);
@@ -1045,13 +1109,15 @@ fn level_meters(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32], target: f32) {
         }
         let p = ui.painter().with_clip_rect(rect);
         let x = |db: f32| egui::lerp(rect.x_range(), ((db - lo) / (hi - lo)).clamp(0.0, 1.0));
-        p.rect_filled(rect, 2.0, GRID);
+        p.rect_filled(rect, 2.0, role("Well"));
         if let Some(value) = value {
             let start = if hi > 0.0 { x(0.0) } else { rect.left() };
-            let color = if name == "True peak" && safe && value > ceiling + 0.05 {
-                DANGER
-            } else {
-                INK
+            // AutoGainDeviceBody.cs:412-418
+            let color = match name {
+                "True peak" if safe && value > ceiling + 0.05 => role("Danger"),
+                "True peak" => role("TextSecondary"),
+                "Out" => role("VizInk"),
+                _ => role("TextTertiary"),
             };
             p.rect_filled(
                 Rect::from_x_y_ranges(start.min(x(value))..=start.max(x(value)), rect.y_range()),
@@ -1060,7 +1126,11 @@ fn level_meters(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32], target: f32) {
             );
         }
         if let Some(marker) = marker {
-            p.vline(x(marker), rect.y_range(), Stroke::new(1.0, AMBER));
+            p.vline(
+                x(marker),
+                rect.y_range(),
+                Stroke::new(1.0, role("TextSecondary")),
+            );
         }
     }
 }

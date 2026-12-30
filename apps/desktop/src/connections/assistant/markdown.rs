@@ -324,7 +324,7 @@ fn fence(line: &str) -> Option<&str> {
 
 pub(super) fn link(ui: &mut Ui, label: &str) -> bool {
     let text = RichText::new(label)
-        .color(ui.visuals().hyperlink_color)
+        .color(theme::role("Accent"))
         .underline();
     let response = ui.add(
         egui::Label::new(text)

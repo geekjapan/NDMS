@@ -156,8 +156,10 @@ fn bounds(shapes: &[ClippedShape], height: f32) -> Rect {
     shapes
         .iter()
         .find_map(|shape| match &shape.shape {
+            // NotaGraph.cs:36
             Shape::Rect(shape)
-                if shape.fill == theme::WELL && (shape.rect.height() - height).abs() < 0.1 =>
+                if shape.fill == theme::role("BgSunken")
+                    && (shape.rect.height() - height).abs() < 0.1 =>
             {
                 Some(shape.rect)
             }
@@ -428,7 +430,8 @@ fn pickup_drag_previews_and_saves_both_axes_with_one_undo() {
     assert!(edits.is_empty());
     editor::text_position(&preview, "Sym -60% · Dist 75%");
     assert!(preview.iter().any(|shape| matches!(&shape.shape,
-        Shape::Circle(circle) if circle.stroke.color == theme::AMBER && circle.center.distance(end) < 0.2
+        // NotaGraph.cs:140
+        Shape::Circle(circle) if circle.stroke.color == theme::role("BgSunken") && circle.center.distance(end) < 0.2
     )));
     assert_eq!(values(&ui.session), before);
 

@@ -634,7 +634,6 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let stock = frame(&mut app, Arrangement);
         let stock_clip = clip(&stock, stock_field).expect("selected Arrangement clip");
         let grid = Color32::from_rgb(0x3A, 0x3C, 0x41);
-        let abyss = Color32::from_rgb(0x17, 0x18, 0x1A);
         let well = if classic {
             Color32::from_rgb(0x34, 0x36, 0x3b)
         } else {
@@ -646,7 +645,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(!stock_beats.is_empty());
         assert!(!stock_subbeats.is_empty());
         assert!(!stock_accents.is_empty());
-        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
+        assert!(panel(&frame(&mut app, TopBar), well, 5)); // NotaTheme.axaml:770
 
         let templates = theme::templates();
         let mut draft = if classic {
@@ -661,12 +660,25 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(draft["colors"]["GridBar"], "#2C3034");
         assert_eq!(draft["colors"]["GridBeat"], "#282B2F");
         assert_eq!(draft["colors"]["GridSubBeat"], "#232629");
+        // Every colour of the file is worn (ThemeAccess.cs:165-171, NotaPalette.cs:351).
+        let token = |file: &serde_json::Value, name: &str| {
+            // A translucent colour is written with its alpha first.
+            let hex = file["colors"][name].as_str().unwrap();
+            let argb = u32::from_str_radix(&hex[1..], 16).unwrap();
+            let [a, r, g, b] = argb.to_be_bytes();
+            let a = if hex.len() == 7 { 255 } else { a };
+            Color32::from_rgba_unmultiplied(r, g, b, a)
+        };
+        let [own_bar, own_beat, own_subbeat, own_well] =
+            ["GridBar", "GridBeat", "GridSubBeat", "Well"].map(|name| token(&draft, name));
         let default = ThemeDraft::parse(&draft.to_string()).unwrap();
         assert!(app.settings.try_mcp_theme(&ctx, &default));
         let default_frame = frame(&mut app, Arrangement);
         assert_eq!(clip(&default_frame, stock_field), Some(stock_clip));
-        assert_eq!(lines(&default_frame, grid, 2.0), stock_accents);
-        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
+        assert_eq!(lines(&default_frame, own_bar, 2.0), stock_accents);
+        assert_eq!(lines(&default_frame, own_beat, 1.0), stock_beats);
+        assert_eq!(lines(&default_frame, own_subbeat, 1.0), stock_subbeats);
+        assert!(panel(&frame(&mut app, TopBar), own_well, 5));
 
         let bar = Color32::from_rgb(0xff, 0x33, 0x99);
         let mut single = draft.clone();
@@ -679,12 +691,9 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let amended = frame(&mut app, Arrangement);
         assert_eq!(lines(&amended, bar, 2.0), stock_accents);
         assert!(!lines(&amended, bar, 1.0).is_empty());
-        assert_eq!(
-            lines(&amended, Color32::from_rgb(36, 37, 40), 1.0),
-            stock_subbeats
-        );
+        assert_eq!(lines(&amended, own_subbeat, 1.0), stock_subbeats);
         assert_eq!(clip(&amended, stock_field), Some(stock_clip));
-        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
+        assert!(panel(&frame(&mut app, TopBar), own_well, 5));
 
         let mut cross_look = if classic {
             templates.studio.data()
@@ -694,12 +703,11 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         .clone();
         cross_look["id"] = json!("bar-only-cross-look");
         cross_look["colors"]["GridBar"] = single["colors"]["GridBar"].clone();
-        let stock_visuals = ctx.style().visuals.clone();
         assert!(
             app.settings
                 .try_mcp_theme(&ctx, &ThemeDraft::parse(&cross_look.to_string()).unwrap())
         );
-        assert_eq!(ctx.style().visuals, stock_visuals);
+        assert_eq!(ctx.style().visuals.window_fill, token(&cross_look, "Panel"));
         assert_eq!(lines(&frame(&mut app, Arrangement), bar, 2.), stock_accents);
 
         draft["id"] = json!("synthetic-theme");
@@ -708,24 +716,21 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
             "scale": 1.5,
             "steps": {"card": 11, "group": 8, "cell": 12, "valueBar": 9, "switch": 6, "fine": 0}
         });
-        draft["colors"]["SurfaceAbyss"] = json!("#224466");
+        draft["colors"]["Well"] = json!("#224466");
         draft["colors"]["SurfaceCard"] = json!("#223355");
         draft["colors"]["GridBar"] = json!("#FF3399");
         draft["colors"]["GridBeat"] = json!("#32B5B4");
         draft["colors"]["GridSubBeat"] = json!("#3355CC");
         draft["colors"]["TrackOff"] = json!("#3C4F66");
-        draft["colors"]["TrackHeaderSelected"] = json!("#223326");
+        draft["colors"]["SelHeaderBg"] = json!("#223326"); // ArrangementView.cs:2786
         let set = ThemeDraft::parse(&draft.to_string()).unwrap();
         assert!(app.settings.try_mcp_theme(&ctx, &set));
         assert_eq!(ctx.theme(), egui::Theme::Light);
         let visuals = &ctx.style().visuals;
         assert_eq!(visuals.window_corner_radius.nw, 11);
-        assert_eq!(
-            visuals.widgets.inactive.corner_radius.nw,
-            if classic { 5 } else { 6 }
-        );
+        assert_eq!(visuals.widgets.inactive.corner_radius.nw, 9); // SkinGeometry.cs:36,61
         let arrangement = frame(&mut app, Arrangement);
-        let scaled_field = if classic { 5 } else { 6 };
+        let scaled_field = 9;
         assert_eq!(clip(&arrangement, scaled_field), Some(stock_clip));
         assert_eq!(clip(&arrangement, 12), None);
         assert!(panel(&arrangement, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
@@ -738,11 +743,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(beats, stock_beats);
         assert!(beats.iter().all(|points| !stock_subbeats.contains(points)));
         assert!(lines(&arrangement, beat, 2.0).is_empty());
-        let control = if classic {
-            Color32::from_rgb(0x34, 0x36, 0x3B)
-        } else {
-            Color32::from_rgb(0x30, 0x32, 0x37)
-        };
+        let control = token(&draft, "SurfaceRaised");
         assert!(painted(&arrangement, |shape| {
             matches!(shape, Shape::Rect(r)
                 if r.corner_radius.nw == 12 && r.fill == control && r.stroke.width == 1.)
@@ -753,7 +754,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
             8
         ));
         let mixer = frame(&mut app, Mixer);
-        assert!(panel(&mixer, well, 9));
+        assert!(panel(&mixer, token(&draft, "Well"), 9));
         assert!(painted(&mixer, |shape| {
             matches!(shape, Shape::Rect(r) if r.rect.width() == 5. && r.rect.height() == 16. && r.corner_radius == egui::CornerRadius::ZERO)
         }));
@@ -765,13 +766,14 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(app.settings.try_mcp_theme(&ctx, &explicit));
         assert_eq!(clip(&frame(&mut app, Arrangement), 7), Some(stock_clip));
 
-        let mut unsupported = draft.clone();
-        unsupported["colors"]["SystemAccentLight1"] = json!("#123456");
+        let mut unmapped = draft.clone();
+        unmapped["id"] = json!("unmapped-token");
+        unmapped["colors"]["SystemAccentLight1"] = json!("#123456");
         assert!(
-            !app.settings
-                .try_mcp_theme(&ctx, &ThemeDraft::parse(&unsupported.to_string()).unwrap())
+            app.settings
+                .try_mcp_theme(&ctx, &ThemeDraft::parse(&unmapped.to_string()).unwrap())
         );
-        assert_eq!(app.settings.mcp_preview_id(), Some("synthetic-theme"));
+        assert_eq!(app.settings.mcp_preview_id(), Some("unmapped-token"));
         draft["radius"]["steps"]["switch"] = json!(25);
         assert!(ThemeDraft::parse(&draft.to_string()).is_err());
 
@@ -784,7 +786,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&restored, grid, 2.0), stock_accents);
         assert!(!panel(&restored, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
         assert!(panel(&frame(&mut app, Mixer), well, 2));
-        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
+        assert!(panel(&frame(&mut app, TopBar), well, 5));
         assert!(!panel(
             &frame(&mut app, DeviceRack),
             Color32::from_rgb(0x22, 0x33, 0x55),
@@ -799,7 +801,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
             app.settings
                 .try_mcp_theme(&ctx, &ThemeDraft::parse(&single.to_string()).unwrap())
         );
-        assert_eq!(ctx.style().visuals, preset);
+        assert_eq!(ctx.style().visuals.window_fill, token(&single, "Panel"));
         assert_eq!(lines(&frame(&mut app, Arrangement), bar, 2.), stock_accents);
         app.settings.revert_mcp_theme();
         assert_eq!(ctx.style().visuals, preset);

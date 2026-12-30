@@ -4,7 +4,8 @@
 
 use crate::settings::loc;
 use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
+    self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
+    text::LayoutJob,
 };
 use ndms_session::{Command, DeviceKind, Stamp};
 
@@ -12,7 +13,7 @@ use super::{
     Card, Chain, kind,
     parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
-use crate::theme::{self, AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
+use crate::theme::{self, AMBER, INK, WELL};
 
 mod response;
 mod spectrum;
@@ -194,7 +195,7 @@ fn show_inner(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             let heard = live.cutoff(registration.slug);
-            draw(ui, plot, &filter, hover, live.spectrum, heard);
+            draw(ui, plot, &filter, (hover, active), live.spectrum, heard);
             if typed {
                 let cutoff = Quantity::Log(filter.hz(0.), filter.hz(1.), "Hz", 0);
                 let reso = match registration.slug {
@@ -236,7 +237,7 @@ fn draw(
     ui: &Ui,
     plot: Rect,
     filter: &Filter,
-    hover: Option<Pos2>,
+    (hover, dragging): (Option<Pos2>, bool),
     spectrum: Option<(f64, &[f32])>,
     heard: Option<f64>,
 ) {
@@ -250,9 +251,11 @@ fn draw(
             + ((top - db) / (top - floor)).clamp(0.0, 1.0) as f32 * (plot.height() - 6.0)
     };
 
-    let [amber, grid, ink, line, muted, solo, well] =
-        [AMBER, GRID, INK, LINE, MUTED, SOLO, WELL].map(theme::color);
-    painter.rect(plot, 3, well, Stroke::new(1.0, line), StrokeKind::Inside);
+    let [amber, ink, well] = [AMBER, INK, WELL].map(theme::color);
+    let [bright, axis_ink] = ["AccentBright", "TextAxis"].map(theme::role);
+    let grid = theme::role("VizGrid"); // FilterGraphBase.cs:146-147
+    let frame = theme::role("GraphBorder"); // NotaGraph.cs:52
+    painter.rect(plot, 3, well, Stroke::new(1.0, frame), StrokeKind::Inside);
     for hz in [100.0, 1_000.0, 10_000.0] {
         clipped.vline(x_at(hz), plot.y_range(), Stroke::new(1.0, grid));
     }
@@ -270,14 +273,17 @@ fn draw(
                 let y = plot.bottom() - ((db + 90.0) / 90.0).clamp(0.0, 1.0) * plot.height();
                 clipped.line_segment(
                     [egui::pos2(x, y), egui::pos2(x, plot.bottom())],
-                    Stroke::new(plot.width() / bands.len() as f32, solo.gamma_multiply(0.22)),
+                    Stroke::new(
+                        plot.width() / bands.len() as f32,
+                        axis_ink.gamma_multiply_u8(0x2E), // FilterGraphBase.cs:29
+                    ),
                 );
                 egui::pos2(x, y)
             })
             .collect::<Vec<_>>();
         clipped.add(Shape::line(
             points,
-            Stroke::new(1.0, solo.gamma_multiply(0.7)),
+            Stroke::new(1.0, axis_ink.gamma_multiply_u8(0x8C)),
         ));
     }
 
@@ -295,16 +301,16 @@ fn draw(
         edited.extend(response.edited_db.map(point));
         secondary.extend(response.secondary_db.map(point));
     }
+    let [quiet, second] = ["TextTertiary", "TextSecondary"].map(theme::role);
+    // TwinViews.cs:312-313 and ConsortViews.cs:235
+    let edited_ink = if secondary.is_empty() { quiet } else { second };
     if !secondary.is_empty() {
-        clipped.add(Shape::line(
-            secondary,
-            Stroke::new(1.0, muted.gamma_multiply(0.65)),
-        ));
+        clipped.add(Shape::line(secondary, Stroke::new(1.0, quiet)));
     }
     if !edited.is_empty() {
-        clipped.add(Shape::line(edited, Stroke::new(1.0, muted)));
+        clipped.add(Shape::line(edited, Stroke::new(1.0, edited_ink)));
     }
-    clipped.add(Shape::line(points, Stroke::new(1.5, amber)));
+    clipped.add(Shape::line(points, Stroke::new(1.5, bright)));
 
     let marker = egui::pos2(
         x_at(cutoff),
@@ -313,16 +319,20 @@ fn draw(
     clipped.vline(
         marker.x,
         marker.y..=plot.bottom(),
-        Stroke::new(1.0, amber.gamma_multiply(0.55)),
+        Stroke::new(
+            1.0,
+            amber.gamma_multiply_u8(if dragging { 0x90 } else { 0x55 }),
+        ),
     );
-    clipped.circle(marker, 3.5, well, Stroke::new(1.5, amber));
+    let core = if dragging { bright } else { well };
+    clipped.circle(marker, 3.5, core, Stroke::new(1.5, bright));
 
     let font = FontId::monospace(10.0);
     // SamplerViews.cs:776-785 leaves the line out while the voice sits on the set cutoff.
     if let Some(hz) = heard.filter(|hz| (hz / cutoff).log2().abs() > 0.05) {
         let x = x_at(hz);
-        clipped.vline(x, plot.y_range(), Stroke::new(1.2, ink));
-        let label = painter.layout_no_wrap("live".into(), font.clone(), ink);
+        clipped.vline(x, plot.y_range(), Stroke::new(1.2, second));
+        let label = painter.layout_no_wrap("live".into(), font.clone(), second);
         let left = if x + 5.0 + label.size().x <= plot.right() {
             x + 3.0
         } else {
@@ -342,7 +352,7 @@ fn draw(
             align,
             label,
             font.clone(),
-            muted,
+            axis_ink,
         );
     }
     if let Some(amount) = filter.sweep {
@@ -351,18 +361,22 @@ fn draw(
             Align2::RIGHT_TOP,
             format!("env {:+.0} %", amount * 100.0).replace('-', "−"),
             font.clone(),
-            muted,
+            axis_ink,
         );
     }
     let axis_y = plot.bottom() + AXIS / 2.0;
-    let label = painter.layout_no_wrap(hz_label(cutoff), font.clone(), amber);
+    let label = painter.layout_no_wrap(
+        hz_label(cutoff),
+        font.clone(),
+        if dragging { bright } else { amber },
+    );
     let text_x = (marker.x - label.size().x / 2.0).clamp(
         plot.left(),
         (plot.right() - label.size().x).max(plot.left()),
     );
     let cutoff_pos = egui::pos2(text_x, axis_y - label.size().y / 2.0);
     for (hz, text) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
-        let axis = painter.layout_no_wrap(text.into(), font.clone(), muted);
+        let axis = painter.layout_no_wrap(text.into(), font.clone(), axis_ink);
         let pos = egui::pos2(x_at(hz) - axis.size().x / 2.0, axis_y - axis.size().y / 2.0);
         if !Rect::from_min_size(pos, axis.size())
             .intersects(Rect::from_min_size(cutoff_pos, label.size()).expand(4.0))
@@ -376,13 +390,21 @@ fn draw(
         let hz = filter.hz(f64::from((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
         let db = filter.response(hz).gain_db;
         let y = y_at(db);
-        clipped.vline(at.x, plot.y_range(), Stroke::new(1.0, muted));
-        clipped.circle_filled(egui::pos2(at.x, y), 2.5, ink);
-        let label = painter.layout_no_wrap(
-            format!("{} · {}\n{db:+.1} dB", hz_label(hz), note_name(hz)),
-            font,
-            ink,
+        // FilterGraphBase.cs:215-223
+        clipped.vline(
+            at.x,
+            plot.y_range(),
+            Stroke::new(1.0, ink.gamma_multiply_u8(0x70)),
         );
+        clipped.circle_filled(egui::pos2(at.x, y), 2.5, ink);
+        let mut text = LayoutJob::default();
+        for (line, tone) in [
+            (format!("{} · {}\n", hz_label(hz), note_name(hz)), ink),
+            (format!("{db:+.1} dB"), second),
+        ] {
+            text.append(&line, 0.0, TextFormat::simple(font.clone(), tone));
+        }
+        let label = painter.layout_job(text);
         let size = label.size() + egui::vec2(10.0, 6.0);
         let x = if at.x + size.x + 6.0 <= plot.right() {
             at.x + 6.0
@@ -393,7 +415,8 @@ fn draw(
             egui::pos2(x.max(plot.left()), (y - size.y - 6.0).max(plot.top())),
             size,
         );
-        clipped.rect(tip, 3, well, Stroke::new(1.0, line), StrokeKind::Inside);
+        let [ground, edge] = ["SurfaceRaised", "BorderDefault"].map(theme::role);
+        clipped.rect(tip, 3, ground, Stroke::new(1.0, edge), StrokeKind::Inside);
         clipped.galley(tip.min + egui::vec2(5.0, 3.0), label, Color32::PLACEHOLDER);
     }
 }

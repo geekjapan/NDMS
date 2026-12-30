@@ -153,6 +153,11 @@ impl TrackMonitor {
         }
     }
 
+    /// Whether read replaces the track's own source.
+    pub(crate) fn replaces(&self, track: usize) -> bool {
+        !matches!(self.inputs[track], Input::Arrangement)
+    }
+
     pub(crate) fn read(&self, track: usize, block: &mut [Frame]) -> bool {
         let id = match self.inputs[track] {
             Input::Arrangement => return false,

@@ -6,7 +6,11 @@ use std::collections::BTreeMap;
 use ndms_mcp::{ControllerAction, HostRequestError};
 use serde_json::{Value, json};
 
-use crate::{mcp_host::midi::SharedPort, midi_monitor::InputActivity, settings::Preferences};
+use crate::{
+    mcp_host::midi::SharedPort,
+    midi_monitor::InputActivity,
+    settings::{Preferences, Settings},
+};
 
 #[derive(Default)]
 pub(super) struct Inputs {
@@ -43,9 +47,6 @@ impl Inputs {
             .filter_map(|p| prefs.midi_input(p.id))
         {
             let mut share = self.ports.contains_key(&port.id);
-            if !share && !prefs.selected_midi_ports().any(|id| id == port.id) {
-                continue;
-            }
             let label = format!(
                 "Share activity and listening for {} ({})",
                 port.name, port.id
@@ -56,7 +57,7 @@ impl Inputs {
                         port.id,
                         Input {
                             port: SharedPort::new(port),
-                            enabled: true,
+                            enabled: prefs.selected_midi_ports().any(|id| id == port.id),
                             activity: None,
                         },
                     );
@@ -99,7 +100,7 @@ impl Inputs {
         &mut self,
         uid: &str,
         enabled: bool,
-        prefs: &mut Preferences,
+        settings: &mut Settings,
     ) -> Result<Value, HostRequestError> {
         let (&id, input) = self
             .ports
@@ -107,11 +108,25 @@ impl Inputs {
             .find(|(_, input)| input.uid() == uid)
             .ok_or(HostRequestError::Unavailable)?;
         if enabled != input.enabled {
-            prefs.set_performance_midi_input(id, enabled);
+            settings.set_performance_midi_input(id, enabled);
             input.enabled = enabled;
             input.activity = None;
         }
         Ok(Value::Null)
+    }
+
+    pub(super) fn shared_ports(&self) -> Vec<&ndms_io::MidiPortInfo> {
+        self.ports
+            .values()
+            .map(|input| input.port.connection.as_ref())
+            .collect()
+    }
+
+    pub(super) fn activities(&self) -> Vec<&InputActivity> {
+        self.ports
+            .values()
+            .filter_map(|input| input.activity.as_ref())
+            .collect()
     }
 
     pub(super) fn append(
@@ -138,15 +153,6 @@ impl Inputs {
                         }
                         row
                     }));
-                }
-            }
-            ControllerAction::Activity => {
-                if let Some(rows) = response.as_array_mut() {
-                    for input in self.ports.values() {
-                        if let Some(activity) = &input.activity {
-                            activity.append(&input.uid(), rows);
-                        }
-                    }
                 }
             }
             ControllerAction::ClearActivity => {

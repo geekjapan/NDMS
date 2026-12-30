@@ -696,8 +696,13 @@ fn show_listeners(ui: &mut Ui, specs: &[ListenerSpec], state: Option<ListenerSta
             StopMode::Keep => loc("On stop: Keep"),
         });
         if status.failures > 0 {
+            // ToolInspector.cs:135
             ui.colored_label(
-                theme::WARNING,
+                theme::role(if status.disabled() {
+                    "Danger"
+                } else {
+                    "Warning"
+                }),
                 text.format(
                     "Consecutive failures: {0} / {1}",
                     &[&status.failures.to_string(), &FAILURE_LIMIT.to_string()],

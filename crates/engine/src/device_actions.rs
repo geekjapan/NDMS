@@ -46,6 +46,17 @@ impl Renderer {
         }
     }
 
+    /// Like `has_strata` for a graph that plays. A track that renders ahead has lent its
+    /// devices, so it counts as one that may hold a Strata.
+    #[doc(hidden)]
+    pub fn may_hold_strata(&self, effect: EffectId) -> bool {
+        let lent = |track| {
+            self.ahead
+                .as_ref()
+                .is_some_and(|ahead| ahead.is_away(track))
+        };
+        self.has_strata(effect) || matches!(effect.node, NodeId::Track(track) if lent(track))
+    }
     /// Keep the running loop across a prepared tempo-only graph change.
     pub fn continue_strata_from(&mut self, previous: &mut Self, effect: EffectId) {
         if self.sample_rate() == previous.sample_rate() {

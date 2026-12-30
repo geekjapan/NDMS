@@ -9,7 +9,7 @@ use crate::mixer::number;
 use crate::palette::ModularTarget;
 use crate::settings::Language;
 use crate::song::array;
-use crate::theme::{self, PANEL, WARNING};
+use crate::theme::{self, PANEL};
 use crate::workspace_ui::detached_keys;
 use graph::View;
 
@@ -514,7 +514,7 @@ fn cue_routes(
                 theme::secondary(loc(
                     "Separate Cue playback is unavailable on the current output.",
                 ))
-                .color(WARNING),
+                .color(theme::role("Warning")),
             );
         }
     });

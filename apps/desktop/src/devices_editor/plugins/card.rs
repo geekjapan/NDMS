@@ -382,7 +382,7 @@ fn parameter_cell(
                     let resettable = parameter.default.is_finite()
                         && (parameter.min..=parameter.max).contains(&parameter.default);
                     for response in [&knob_response, &numeric_response] {
-                        if lane.is_some() && resume.is_none() {
+                        if resume.is_none() {
                             let hosted = control_automation::Press::Hosted(address.clone());
                             control_automation::press(ui, response, stamp, hosted);
                         }

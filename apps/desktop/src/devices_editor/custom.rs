@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::settings::loc;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use crate::custom_devices::{
     source_edit,
 };
 use crate::scripting::DraftOrigin;
-use crate::theme::{self, WARNING};
+use crate::theme;
 
 mod faceplate;
 mod patch;
@@ -89,6 +89,7 @@ pub(super) struct Inspector {
     current: Option<Selection>,
     /// The other devices, which the dock or another window may show in the same frame.
     others: Vec<Selection>,
+    drafts: HashMap<(u64, Device), Draft>,
     proposal: Option<Proposal>,
     pending_replacement: Option<Device>,
 }
@@ -129,10 +130,12 @@ struct Selection {
 
 struct Draft {
     stamp: Stamp,
+    baseline_source: Option<String>,
     source: String,
     samples: Option<SampleSlots>,
     patch_editor: patch::Editor,
     validation: Option<Result<(), String>>,
+    live_validation: Option<(Result<(), String>, Option<usize>)>,
     submitted: bool,
 }
 
@@ -231,10 +234,12 @@ impl Inspector {
             target,
             draft: Draft {
                 stamp,
+                baseline_source: applied.as_ref().map(|r| r.source.clone()),
                 source: source.to_owned(),
                 samples: None,
                 patch_editor: patch::Editor::new(applied.as_ref().map(|r| r.source.as_str())),
                 validation: None,
+                live_validation: None,
                 submitted: false,
             },
             request: request.to_owned(),
@@ -309,12 +314,14 @@ impl Inspector {
                     Ok(file) => {
                         selection.draft = Some(Draft {
                             stamp,
+                            baseline_source: selection.review.as_ref().map(|r| r.source.clone()),
                             source: file.source,
                             samples: file.samples.map(Arc::from),
                             patch_editor: patch::Editor::new(
                                 selection.review.as_ref().map(|r| r.source.as_str()),
                             ),
                             validation: None,
+                            live_validation: None,
                             submitted: false,
                         });
                         selection.feedback = Some(Ok(
@@ -511,15 +518,28 @@ impl Inspector {
         commands: &mut Vec<Command>,
     ) {
         let stamp = session.stamp();
+        self.drafts
+            .retain(|(generation, _), _| *generation == stamp.generation);
         if self.current.as_ref().is_none_or(|state| {
             state.stamp.generation != stamp.generation || state.device != device
         }) {
             self.others.extend(self.current.take());
-            self.others.retain(|other| {
-                other.stamp.generation == stamp.generation
+            let mut kept = Vec::with_capacity(self.others.len());
+            for mut other in self.others.drain(..) {
+                if other.stamp.generation == stamp.generation
                     && other.device != device
                     && session.track_index(other.device.track).is_some()
-            });
+                {
+                    kept.push(other);
+                } else if other.stamp.generation == stamp.generation
+                    && let Some(draft) = other.draft.take()
+                {
+                    self.drafts
+                        .insert((other.stamp.generation, other.device), draft);
+                }
+            }
+            self.others = kept;
+            let restored_draft = self.drafts.remove(&(stamp.generation, device));
             self.current = Some(Selection {
                 stamp,
                 device,
@@ -534,7 +554,7 @@ impl Inspector {
                 save_name: None,
                 export: None,
                 feedback: None,
-                draft: None,
+                draft: restored_draft,
                 replacement: None,
                 knobs: BTreeMap::new(),
             });
@@ -619,14 +639,15 @@ impl Inspector {
                         "Sample slot {} is silent. Its WAV is missing or damaged.",
                         slot + 1
                     ))
-                    .color(WARNING),
+                    .color(theme::role("Warning")),
                 );
             }
             if let Some(status) =
                 crate::custom_devices::fault_status(telemetry).filter(|status| !status.waiting)
             {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(status.message).color(WARNING));
+                    // CustomDeviceCard.cs:174
+                    ui.label(RichText::new(status.message).color(theme::role("TextSecondary")));
                     if status.can_clear && ui.button("Clear DSP fault").clicked() {
                         self.request = Some(Action::ClearFault {
                             stamp,
@@ -660,9 +681,17 @@ impl Inspector {
             let editable = !saved
                 || review.is_some()
                 || selection.feedback.as_ref().is_some_and(Result::is_err);
+            let direct_source = (edit && saved && review.is_none() && selection.draft.is_none())
+                .then(|| Review::read(session, device).ok().map(|r| r.source.clone()))
+                .flatten();
             if edit && saved && review.is_none() && selection.draft.is_none() {
-                self.request = Some(Action::Inspect { stamp, device: device.into() });
-                self.edit_script=Some((stamp,device));
+                self.request = Some(Action::Inspect {
+                    stamp,
+                    device: device.into(),
+                });
+                if direct_source.is_none() {
+                    self.edit_script = Some((stamp, device));
+                }
                 ui.ctx().request_repaint();
             }
             let button = if saved { "Edit source" } else { "Write source" };
@@ -671,15 +700,28 @@ impl Inspector {
                 && (ui
                     .add_enabled(editable, egui::Button::new(button))
                     .on_disabled_hover_text("Inspect the saved source first.")
-                    .clicked() || edit && (!saved || review.is_some()))
+                    .clicked()
+                    || edit && (!saved || review.is_some() || direct_source.is_some()))
             {
+                let baseline_source = review
+                    .map(|r| r.source.clone())
+                    .or(direct_source)
+                    .or_else(|| {
+                        saved
+                            .then(|| Review::read(session, device).ok().map(|r| r.source.clone()))
+                            .flatten()
+                    });
+                let initial_source = baseline_source
+                    .clone()
+                    .unwrap_or_else(|| starter(kind).to_owned());
                 selection.draft = Some(Draft {
                     stamp,
-                    source: review
-                        .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
+                    baseline_source,
+                    patch_editor: patch::Editor::new(saved.then_some(initial_source.as_str())),
+                    source: initial_source,
                     samples: None,
-                    patch_editor: patch::Editor::new(review.map(|r| r.source.as_str())),
                     validation: None,
+                    live_validation: None,
                     submitted: false,
                 });
             }
@@ -813,7 +855,7 @@ impl Inspector {
         if let Some(message) = &selection.feedback {
             match message {
                 Ok(text) => ui.label(*text),
-                Err(error) => ui.label(RichText::new(error).color(WARNING)),
+                Err(error) => ui.label(RichText::new(error).color(theme::role("Warning"))),
             };
         }
         if let Some(review) = &selection.replacement {
@@ -843,7 +885,7 @@ impl Inspector {
             if ui.button("Load DSP file into draft…").clicked() {
                 self.file_request = Some((stamp, device, Asset::Source(kind)));
             }
-            if edit_source(ui, selection, kind, commands) {
+            if edit_source(ui, Some(session), selection, kind, commands) {
                 let draft = selection.draft.as_ref().expect("reviewing a draft");
                 self.request = Some(Action::ReviewReplacement {
                     stamp,
@@ -854,14 +896,24 @@ impl Inspector {
             }
             return;
         }
-        let has_faceplate = saved
-            && selection.faceplate.show(
+        let has_faceplate = saved && {
+            let (shown, review_source) = selection.faceplate.show(
                 ui,
                 session,
                 device,
                 selection.telemetry.as_deref(),
                 commands,
             );
+            if let Some(source) = review_source {
+                self.request = Some(Action::ReviewReplacement {
+                    stamp,
+                    device,
+                    source,
+                    samples: None,
+                });
+            }
+            shown
+        };
         let Some(review) = &selection.review else {
             return;
         };
@@ -904,7 +956,7 @@ impl Inspector {
                 }
             }
             Err(error) => {
-                ui.label(RichText::new(error).color(WARNING));
+                ui.label(RichText::new(error).color(theme::role("Danger")));
             }
         }
         if kind == Kind::Instrument
@@ -917,7 +969,7 @@ impl Inspector {
                     ui.label(format!("Sample PCM · {:.2} MiB", bytes as f64 / MIB as f64))
                         .on_hover_text("Total of all slots. Each occupied slot counts, even if it uses the same sample.");
                 } else {
-                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(WARNING));
+                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(theme::role("Warning")));
                 }
                 for (slot, fingerprint) in review.samples.iter().enumerate() {
                     let declared = review.sample_labels.get(slot);
@@ -958,7 +1010,7 @@ impl Inspector {
         }
         egui::ScrollArea::vertical()
             .id_salt("custom-source-text")
-            .max_height(160.0)
+            .max_height(100.0)
             .show(ui, |ui| {
                 crate::theme::text_edit(
                     ui,
@@ -1060,23 +1112,64 @@ fn readonly_source(ui: &mut Ui, id: &str, mut source: &str) {
 
 fn edit_source(
     ui: &mut Ui,
+    session: Option<&ProjectSession>,
     selection: &mut Selection,
     kind: Kind,
     commands: &mut Vec<Command>,
 ) -> bool {
     let draft = selection.draft.as_mut().expect("active draft");
-    let reverted = draft.stamp != selection.stamp;
-    if reverted {
-        ui.label(
-            RichText::new(
-                "The project changed during editing. Copy the draft before reopening the source.",
-            )
-            .color(WARNING),
-        );
+    let mut reverted = false;
+    if draft.stamp != selection.stamp {
+        let current_saved = selection
+            .review
+            .as_ref()
+            .map(|r| r.source.clone())
+            .or_else(|| {
+                session.and_then(|s| {
+                    Review::read(s, selection.device)
+                        .ok()
+                        .map(|r| r.source.clone())
+                })
+            });
+        if current_saved == draft.baseline_source {
+            // Unrelated edits elsewhere in the project leave this device's draft active
+            // (Nota DeviceEditorWindow.cs:366-384).
+            draft.stamp = selection.stamp;
+        } else if draft.baseline_source.as_deref() == Some(draft.source.as_str()) {
+            if let Some(updated) = current_saved {
+                draft.source = updated.clone();
+                draft.baseline_source = Some(updated);
+                draft.validation = None;
+                draft.live_validation = None;
+            }
+            draft.stamp = selection.stamp;
+        } else {
+            reverted = true;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(loc(
+                        "This device's saved source changed during editing. Keep editing against the current version, or discard the draft.",
+                    ))
+                    .color(theme::role("Warning")),
+                );
+                if ui.button(loc("Keep editing against current")).clicked() {
+                    draft.baseline_source = current_saved;
+                    draft.stamp = selection.stamp;
+                    reverted = false;
+                }
+            });
+        }
     }
-    let changed = draft.patch_editor.show(ui, &mut draft.source, kind);
+    if draft.live_validation.is_none() {
+        draft.live_validation = Some(validate_detail(&draft.source, kind));
+    }
+    let error_line = draft.live_validation.as_ref().and_then(|(_, line)| *line);
+    let changed = draft
+        .patch_editor
+        .show(ui, &mut draft.source, kind, error_line);
     if changed {
         draft.validation = None;
+        draft.live_validation = Some(validate_detail(&draft.source, kind));
         draft.submitted = false;
     }
     if let Some(samples) = &draft.samples {
@@ -1087,16 +1180,40 @@ fn edit_source(
     }
     if let Some(result) = &draft.validation {
         match result {
-            Ok(()) => ui.label(theme::secondary(
-                "Draft validated. Review and apply it now, or save without approval.",
-            )),
-            Err(error) => ui.label(RichText::new(error).color(WARNING)),
+            Ok(()) => {
+                ui.label(theme::secondary(
+                    "Draft validated. Review and apply it now, or save without approval.",
+                ));
+            }
+            // DeviceEditorWindow.cs:300
+            Err(error) => {
+                let text = match draft.live_validation.as_ref().and_then(|(_, line)| *line) {
+                    Some(line) => format!("Line {line}: {error}"),
+                    None => error.clone(),
+                };
+                ui.label(RichText::new(text).color(theme::role("Danger")));
+            }
+        }
+    } else if let Some((Err(error), line)) = &draft.live_validation {
+        let text = match line {
+            Some(line) => format!("Line {line}: {error}"),
+            None => error.clone(),
         };
+        ui.label(RichText::new(text).color(theme::role("Danger")));
     }
+    let live_ok = !reverted
+        && draft
+            .live_validation
+            .as_ref()
+            .is_some_and(|(result, _)| result.is_ok());
+    let shortcut_apply =
+        live_ok && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
     let (close, review) = ui
         .horizontal_wrapped(|ui| {
             if ui.button("Validate draft").clicked() {
-                draft.validation = Some(validate(&draft.source, kind));
+                let (result, line) = validate_detail(&draft.source, kind);
+                draft.validation = Some(result.clone());
+                draft.live_validation = Some((result, line));
             }
             let valid = !reverted && draft.validation.as_ref().is_some_and(Result::is_ok);
             if ui
@@ -1116,12 +1233,12 @@ fn edit_source(
             let review = ui
                 .add_enabled(!reverted, egui::Button::new("Review and apply…"))
                 .on_hover_text(if kind == Kind::Midi {
-                    "Validate the draft, then review its source before approving it for this project."
+                    loc("Validate the draft, then review its source before approving it for this project. Shortcut: Ctrl+S.")
                 } else {
-                    "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved."
+                    loc("Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved. Shortcut: Ctrl+S.")
                 })
                 .clicked();
-            (ui.button("Discard draft").clicked(), review)
+            (ui.button("Discard draft").clicked(), review || shortcut_apply)
         })
         .inner;
     if close {
@@ -1130,51 +1247,200 @@ fn edit_source(
     review && !close
 }
 
-fn source_text(ui: &mut Ui, editor: &mut patch::Editor, source: &mut String) -> bool {
+fn completion_candidates(source: &str, kind: Kind) -> Vec<String> {
+    let mut names: Vec<String> = [
+        "device",
+        "params",
+        "process",
+        "db",
+        "hz",
+        "ms",
+        "cents",
+        "int",
+        "percent",
+        "number",
+        "toggle",
+        "choice",
+        "noteValue",
+        "describe",
+        "smooth",
+        "dbToGain",
+        "cents2ratio",
+        "sin",
+        "saw",
+        "square",
+        "tri",
+        "lowpass",
+        "highpass",
+        "bandpass",
+        "adsr",
+        "delay",
+        "sample",
+        "beats",
+        "clamp",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if kind == Kind::Midi {
+        names.extend(
+            ["onNote", "onNoteOff", "send"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
+    if kind == Kind::Instrument {
+        names.extend(["voice", "voices", "note"].into_iter().map(str::to_owned));
+    }
+    if let Ok(bytes) = ndms_session::device_patch::compile(source, &[])
+        && let Ok(meta) = ndms_custom::inspect_bytes(&bytes)
+    {
+        for param in meta.parameters {
+            if !names.contains(&param.name) {
+                names.push(param.name);
+            }
+        }
+    }
+    names
+}
+
+fn identifier_prefix(text: &str, cursor_chars: usize) -> Option<(usize, &str)> {
+    let byte_end = text
+        .char_indices()
+        .nth(cursor_chars)
+        .map_or(text.len(), |(index, _)| index);
+    let before = &text[..byte_end];
+    let start = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |index| index + 1);
+    let prefix = &before[start..];
+    (prefix.len() >= 2
+        && prefix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic()))
+    .then_some((start, prefix))
+}
+
+fn source_text(
+    ui: &mut Ui,
+    editor: &mut patch::Editor,
+    source: &mut String,
+    kind: Kind,
+    error_line: Option<usize>,
+) -> bool {
     let mut text = source.clone();
+    let line_count = text.lines().count().max(1);
+    let mut committed = false;
+    let mut editor_id = None;
     egui::ScrollArea::vertical()
         .id_salt("custom-draft-text")
-        .max_height(220.0)
+        .min_scrolled_height(150.0)
+        .max_height(150.0)
         .show(ui, |ui| {
-            let response = crate::theme::text_edit(
-                ui,
-                egui::TextEdit::multiline(&mut text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY),
-            );
-            response.changed() && editor.commit(source, text, Some(response.id))
-        })
-        .inner
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    for line in 1..=line_count {
+                        let is_error = error_line == Some(line);
+                        let label = if is_error {
+                            RichText::new(format!("●{line:>3}"))
+                                .monospace()
+                                .color(theme::role("Warning"))
+                        } else {
+                            RichText::new(format!(" {line:>3}"))
+                                .monospace()
+                                .color(ui.visuals().weak_text_color())
+                        };
+                        ui.label(label);
+                    }
+                });
+                let width = ui.available_width().max(80.0);
+                let response = crate::theme::text_edit(
+                    ui,
+                    egui::TextEdit::multiline(&mut text)
+                        .code_editor()
+                        .desired_width(width),
+                );
+                editor_id = Some(response.id);
+                if response.changed() {
+                    committed = editor.commit(source, text.clone(), Some(response.id));
+                }
+            });
+        });
+    if let Some(id) = editor_id
+        && !ndms_session::device_patch::DevicePatch::looks_like(source)
+    {
+        let cursor = egui::text_edit::TextEditState::load(ui.ctx(), id)
+            .and_then(|state| state.cursor.char_range())
+            .map_or_else(|| source.chars().count(), |range| range.primary.index);
+        if let Some((start, prefix)) = identifier_prefix(source, cursor) {
+            let prefix_len = prefix.len();
+            let lower = prefix.to_ascii_lowercase();
+            let byte_end = start + prefix_len;
+            let matches: Vec<String> = completion_candidates(source, kind)
+                .into_iter()
+                .filter(|name| {
+                    let cand = name.to_ascii_lowercase();
+                    cand.starts_with(&lower) && cand != lower
+                })
+                .take(6)
+                .collect();
+            if !matches.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::secondary(loc("Complete:")));
+                    for candidate in matches {
+                        if ui.small_button(&candidate).clicked() {
+                            let mut next =
+                                String::with_capacity(source.len() - prefix_len + candidate.len());
+                            next.push_str(&source[..start]);
+                            next.push_str(&candidate);
+                            next.push_str(&source[byte_end..]);
+                            committed |= editor.commit(source, next, Some(id));
+                        }
+                    }
+                });
+            }
+        }
+    }
+    committed
+}
+
+fn validate_detail(source: &str, expected: Kind) -> (Result<(), String>, Option<usize>) {
+    let bytes = match ndms_session::device_patch::compile(source, &[]) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let line = (error.line > 0).then_some(error.line);
+            return (Err(error.to_string()), line);
+        }
+    };
+    let metadata = match ndms_custom::inspect_bytes(&bytes) {
+        Ok(metadata) => metadata,
+        Err(error) => return (Err(error.to_string()), None),
+    };
+    if metadata.kind != expected {
+        return (
+            Err(format!(
+                "This device needs a {expected:?} program. The draft declares {:?}.",
+                metadata.kind
+            )),
+            None,
+        );
+    }
+    (
+        ndms_session::device_patch::faceplate::validate(source, &metadata.parameters)
+            .map_err(|error| error.to_string()),
+        None,
+    )
 }
 
 fn validate(source: &str, expected: Kind) -> Result<(), String> {
-    let bytes =
-        ndms_session::device_patch::compile(source, &[]).map_err(|error| error.to_string())?;
-    let metadata = ndms_custom::inspect_bytes(&bytes).map_err(|error| error.to_string())?;
-    if metadata.kind != expected {
-        return Err(format!(
-            "This device needs a {expected:?} program. The draft declares {:?}.",
-            metadata.kind
-        ));
-    }
-    ndms_session::device_patch::faceplate::validate(source, &metadata.parameters)
-        .map_err(|error| error.to_string())
+    validate_detail(source, expected).0
 }
 
 fn starter(kind: Kind) -> &'static str {
     match kind {
-        Kind::Audio => {
-            "export default device({
-  process(left, right) { return [left, right]; },
-});"
-        }
-        Kind::Midi => {
-            "export default device({
-  kind: 'midi',
-  onNote(note) { send(note); },
-  onNoteOff(note) { send(note); },
-});"
-        }
+        Kind::Audio => crate::custom_devices::starter::AUDIO,
+        Kind::Midi => crate::custom_devices::starter::MIDI,
         Kind::Instrument => crate::custom_devices::starter::INSTRUMENT,
     }
 }
@@ -1197,5 +1463,217 @@ impl super::DeviceEditor {
 impl super::DeviceEditor {
     pub(crate) fn poll_custom_action_with_file(&mut self, path: PathBuf) -> Option<Action> {
         self.custom.take_action_with_picker(|_| Some(path))
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use crate::devices_editor::tests::text_position;
+    use ndms_project::ProjectDocument;
+    use ndms_session::DeviceKind;
+    use serde_json::json;
+
+    #[test]
+    fn f2356_draft_persists_across_song_edits_and_device_switches_with_live_validation_and_ctrl_s()
+    {
+        let ctx = crate::devices_editor::tests::test_context();
+        ctx.enable_accesskit();
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "tracks": [{
+                        "type": 0,
+                        "devices": [{"builtinKind": 28}, {"builtinKind": 28}]
+                    }]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let first = Device {
+            track,
+            stage: DeviceKind::Audio,
+            id: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        };
+        let second = Device {
+            track,
+            stage: DeviceKind::Audio,
+            id: session.device_id(track, DeviceKind::Audio, 1).unwrap(),
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::SetCustomDeviceSource {
+                        device: first.id,
+                        source: starter(Kind::Audio).into(),
+                    },
+                    Command::SetCustomDeviceSource {
+                        device: second.id,
+                        source: starter(Kind::Audio).into(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut inspector = Inspector::default();
+        let run = |inspector: &mut Inspector,
+                   session: &ProjectSession,
+                   device: Device,
+                   events: Vec<egui::Event>| {
+            let mut commands = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        inspector.show(ui, session, device, Kind::Audio, true, &mut commands);
+                    });
+                },
+            );
+            (output, commands)
+        };
+
+        // Open first device, inspect, and open draft.
+        let _ = run(&mut inspector, &session, first, vec![]);
+        let review = Review::read(&session, first).unwrap();
+        inspector.receive(Ok(Some(Notice::Inspected {
+            review,
+            telemetry: None,
+            remembered: false,
+            library: CardLibrary::default(),
+        })));
+        let (output, _) = run(&mut inspector, &session, first, vec![]);
+        let pos = text_position(&output.shapes, "Edit source");
+        let _ = run(
+            &mut inspector,
+            &session,
+            first,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        // Mutate draft to invalid code and verify live validation + error line marker.
+        let bad = "export default device({\n  kind: \"audio\",\n  process(l, r) { return [broken_ident, r]; },\n});";
+        inspector
+            .current
+            .as_mut()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .source = bad.into();
+        inspector
+            .current
+            .as_mut()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .live_validation = None;
+        let (output, _) = run(&mut inspector, &session, first, vec![]);
+        assert!(
+            output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Line 3:"))
+            ),
+            "expected live error line marker for line 3"
+        );
+
+        // Verify identifier completions find DSP built-ins and script params.
+        let valid_edited = starter(Kind::Audio).replace("Output level", "Master level");
+        let (start, prefix) = identifier_prefix("const g = dbTo", 14).unwrap();
+        assert_eq!((start, prefix), (10, "dbTo"));
+        let cands = completion_candidates(&valid_edited, Kind::Audio);
+        assert!(cands.iter().any(|c| c == "dbToGain"));
+        assert!(cands.iter().any(|c| c == "gain"));
+
+        // Switch to second device, then back to first: draft must survive untouched!
+        inspector
+            .current
+            .as_mut()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .source = valid_edited.clone();
+        inspector
+            .current
+            .as_mut()
+            .unwrap()
+            .draft
+            .as_mut()
+            .unwrap()
+            .live_validation = None;
+        let _ = run(&mut inspector, &session, second, vec![]);
+        assert!(inspector.current.as_ref().unwrap().draft.is_none());
+        let _ = run(&mut inspector, &session, first, vec![]);
+        assert_eq!(
+            inspector
+                .current
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .source,
+            valid_edited
+        );
+
+        // An unrelated song edit (tempo change) must NOT disable applying the draft!
+        session
+            .apply(session.stamp(), &[Command::SetTempo { bpm: 135.0 }])
+            .unwrap();
+        let _ = run(&mut inspector, &session, first, vec![]);
+        while inspector.take_action().is_some() {}
+
+        // Ctrl+S triggers ReviewReplacement cleanly even after the unrelated edit!
+        let _ = run(
+            &mut inspector,
+            &session,
+            first,
+            vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        match inspector.take_action() {
+            Some(Action::ReviewReplacement {
+                stamp,
+                device,
+                source,
+                ..
+            }) => {
+                assert_eq!(stamp, session.stamp());
+                assert_eq!(device, first);
+                assert_eq!(source, valid_edited);
+            }
+            other => panic!(
+                "expected Action::ReviewReplacement from Ctrl+S, got {}",
+                other.is_some()
+            ),
+        }
     }
 }

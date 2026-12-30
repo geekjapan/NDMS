@@ -15,7 +15,7 @@ use super::{
     spectral::meter,
 };
 use crate::devices_editor::sidechain;
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, SUBTLE};
+use crate::theme::role;
 use ndms_session::Command;
 
 const RANGE: [(f64, f64); 2] = [(20.0, 1000.0), (2000.0, 20_000.0)];
@@ -225,8 +225,10 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
     let top = rect.top() + 12.0;
     let bottom = rect.bottom() - 16.0;
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    // VocoderGraph.cs:113-160
+    let grid = Stroke::new(1.0, role("VizGrid"));
     for hz in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
-        p.vline(x(hz), top..=bottom, Stroke::new(1.0, GRID));
+        p.vline(x(hz), top..=bottom, grid);
     }
     for (pos, anchor, label) in [
         (
@@ -241,7 +243,13 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
         ),
     ] {
         if rect.width() >= 90.0 {
-            p.text(pos, anchor, label, FontId::monospace(10.0), SUBTLE);
+            p.text(
+                pos,
+                anchor,
+                label,
+                FontId::monospace(10.0),
+                role("TextAxis"),
+            );
         }
     }
     let passing = (panel.value(8) as f32 * 2.0).round() == 2.0
@@ -249,6 +257,7 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
             .and_then(|(_, route)| route.source())
             .is_none();
     let on = panel.card.value["bypassed"] != true;
+    let ink = role(if on { "VizInk" } else { "TextDisabled" });
     let mut bands = observed_bands(panel.scope).peekable();
     let status = if passing {
         "Choose a carrier track · audio passes through"
@@ -280,30 +289,29 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
                         egui::vec2((right - left - 2.0).max(1.0), height),
                     ),
                     1.0,
-                    if on { SOLO } else { SUBTLE },
+                    ink,
                 );
             }
             carrier_points.push(egui::pos2(center, y(carrier)));
         }
         if on && carrier_points.len() > 1 {
-            p.add(Shape::line(carrier_points, Stroke::new(1.4, MUTED)));
+            p.add(Shape::line(
+                carrier_points,
+                Stroke::new(1.4, role("TextTertiary")),
+            ));
         }
         ""
     };
 
     for (i, hz) in edges.into_iter().enumerate() {
         let active = hot == Some(i);
-        let color = if active { AMBER } else { SUBTLE };
+        let color = role(if active { "Accent" } else { "Rule" });
         p.vline(
             x(hz),
             (top - 4.0)..=bottom,
             Stroke::new(if active { 1.5 } else { 1.0 }, color),
         );
-        p.circle_filled(
-            egui::pos2(x(hz), top - 4.0),
-            2.5,
-            if active { color } else { LINE },
-        );
+        p.circle_filled(egui::pos2(x(hz), top - 4.0), 2.5, color);
     }
     let count = 8 + (panel.value(0) as f32 * 24.0).round() as usize;
     ui.horizontal_wrapped(|ui| {
@@ -313,9 +321,9 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     if status.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(if on { SOLO } else { SUBTLE }, loc("Modulator"));
+            ui.colored_label(ink, loc("Modulator"));
             if on {
-                ui.colored_label(MUTED, loc("Carrier"));
+                ui.colored_label(role("TextTertiary"), loc("Carrier"));
             }
         });
     } else {

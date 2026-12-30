@@ -668,10 +668,9 @@ fn recording_armed_keyed_buses_keeps_silent_frames_and_live_input_across_graph_e
         if std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 2) {
             let current = observer
                 .as_ref()
-                .expect("an all-live graph can distribute inserts");
+                .expect("an all-live graph can distribute tracks");
             assert_eq!(current.stats(true).anticipative_tracks, 0);
             assert_eq!(current.failed_workers(), 0);
-            assert_eq!(current.late_inserts(), 0);
         }
         control.reclaim();
         reference.reclaim();
@@ -831,13 +830,8 @@ fn measure_keyed_recording(filtered: bool, pressure: bool, stages: usize) {
             run(1, &mut audio, &mut actual);
             run(0, &mut serial, &mut expected);
         }
-        peak = peak.max(observer.insert_helpers());
-        assert_eq!(
-            control.snapshot(),
-            reference.snapshot(),
-            "block {i}, late={}",
-            observer.late_inserts()
-        );
+        peak = peak.max(observer.track_helpers());
+        assert_eq!(control.snapshot(), reference.snapshot(), "block {i}");
         assert_eq!(capture.read(&mut recorded), count);
         assert_eq!(reference_capture.read(&mut reference_bus), count);
         assert!(
@@ -852,8 +846,7 @@ fn measure_keyed_recording(filtered: bool, pressure: bool, stages: usize) {
                 .iter()
                 .zip(&expected)
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "block {i}, late={}",
-            observer.late_inserts()
+            "block {i}"
         );
         nonzero += actual.iter().filter(|&&v| v != 0.).count();
     }
@@ -863,23 +856,21 @@ fn measure_keyed_recording(filtered: bool, pressure: bool, stages: usize) {
     let period = Duration::from_secs_f64(256.0 / f64::from(RATE));
     let missed = times.map(|series| series.into_iter().filter(|&t| t > period).count());
     println!(
-        "serial_ns={} auto_ns={} serial_max_ns={} auto_max_ns={} peak_helpers={peak} completed={} late={} failures={} nonzero={nonzero} filtered={filtered} pressure={pressure} stages={stages} serial_misses={} auto_misses={}",
+        "serial_ns={} auto_ns={} serial_max_ns={} auto_max_ns={} peak_helpers={peak} completed={} failures={} nonzero={nonzero} filtered={filtered} pressure={pressure} stages={stages} serial_misses={} auto_misses={}",
         times[0][32].as_nanos(),
         times[1][32].as_nanos(),
         times[0][63].as_nanos(),
         times[1][63].as_nanos(),
-        observer.callback_worker_inserts(),
-        observer.late_inserts(),
+        observer.callback_worker_tracks(),
         observer.failed_workers(),
         missed[0],
         missed[1]
     );
     assert!(nonzero > 0);
     if pressure || stages > 1 {
-        assert!(peak > 0 && observer.callback_worker_inserts() > 0);
+        assert!(peak > 0 && observer.callback_worker_tracks() > 0);
     }
     assert_eq!(observer.failed_workers(), 0);
-    assert_eq!(observer.late_inserts(), 0);
 }
 
 #[test]

@@ -63,6 +63,8 @@ impl Scale {
             return;
         }
         let painter = painter.with_clip_rect(bounds);
+        // PianoRollView.cs:417
+        let shade = super::role("BgSunken").gamma_multiply_u8(0x8C);
         let mut x = bounds.left() - bounds.height();
         while x < bounds.right() {
             painter.line_segment(
@@ -70,7 +72,7 @@ impl Scale {
                     egui::pos2(x, bounds.bottom()),
                     egui::pos2(x + bounds.height(), bounds.top()),
                 ],
-                egui::Stroke::new(1., super::WELL.gamma_multiply(0.48)),
+                egui::Stroke::new(1., shade),
             );
             x += 6.;
         }

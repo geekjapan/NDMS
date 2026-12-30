@@ -445,3 +445,301 @@ fn f1037_gamepad_controls_and_transport_buttons_travel_with_the_song() {
         bad = song.stamp();
     }
 }
+
+/// IRackAccess.cs:143,392 name a macro by the rack's own index: PluginParam with the macro's ID for
+/// an instrument (-1) or an audio rack, and MidiDeviceParam without one for a MIDI rack.
+#[test]
+fn f1037_rack_macros_keep_the_pinned_rows_through_moves_reopening_and_removal() {
+    for (stage, code, kind, slot, id) in [
+        (DeviceKind::Instrument, 3, 1, -1, json!("macro3")),
+        (DeviceKind::Instrument, 4, 1, -1, json!("macro3")),
+        (DeviceKind::Audio, 5, 1, 0, json!("macro3")),
+        (DeviceKind::Midi, 6, 2, 0, json!(null)),
+    ] {
+        let mut song = project();
+        let track = song.track_id(0).unwrap();
+        song.apply_manual(
+            song.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: stage,
+                builtin_kind: code,
+                index: 0,
+            }],
+        )
+        .unwrap();
+        let device = song.device_id(track, stage, 0).unwrap();
+        let target = |parameter| SongMidiTarget::Device {
+            device,
+            parameter,
+            custom: None,
+        };
+        let stamp = song.stamp();
+        assert!(song.apply(stamp, &[mapping(target(8), 18)]).is_err());
+        song.apply_manual(stamp, &[mapping(target(2), 18)]).unwrap();
+        let row = |song: &ProjectSession| song.document().midi_map_rows()[4].clone();
+        let saved = row(&song);
+        assert_eq!(saved["Kind"], kind, "{stage:?} {code}");
+        assert_eq!(saved["DeviceIndex"], slot);
+        assert_eq!(saved["ParamIndex"], 2);
+        assert_eq!(saved["ParamId"], id);
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target(2));
+
+        if stage != DeviceKind::Instrument {
+            song.apply_manual(song.stamp(), &[Command::MoveDevice { device, index: 1 }])
+                .unwrap();
+            assert_eq!(row(&song)["DeviceIndex"], 1);
+            assert_eq!(song.song_midi_mappings().last().unwrap().target, target(2));
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let reopened = save_as(song.document(), &temp.path().join("rack.nota")).unwrap();
+        let reopened = ProjectSession::new(reopened);
+        let read = reopened.song_midi_mappings().last().unwrap();
+        assert!(matches!(
+            read.target,
+            SongMidiTarget::Device { parameter: 2, .. }
+        ));
+
+        song.apply_manual(song.stamp(), &[Command::RemoveDevice { device }])
+            .unwrap();
+        assert_eq!(song.song_midi_mappings().count(), 1);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target(2));
+    }
+}
+
+#[test]
+fn f1037_legacy_kind0_audio_rack_mapping_reloads_updates_and_removes() {
+    let mut song = project();
+    let track = song.track_id(0).unwrap();
+    song.apply_manual(
+        song.stamp(),
+        &[
+            Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 5,
+                index: 0,
+            },
+            Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 0,
+                index: 1,
+            },
+        ],
+    )
+    .unwrap();
+    let mut doc = song.document().clone();
+    doc.edit_midi_map().unwrap().extend([
+        // Baseline NDMS saved Audio Effect Rack (builtinKind=5) rows with Kind=0 and NdmsBuiltin=5.
+        json!({
+            "Kind": 0,
+            "TrackIndex": 0,
+            "DeviceIndex": 0,
+            "ParamIndex": 2,
+            "NdmsBuiltin": 5,
+            "SourceKind": 0,
+            "Channel": 0,
+            "Number": 21,
+            "RangeMin": 0.0,
+            "RangeMax": 1.0,
+            "Invert": false,
+            "DisplayName": "Macro 3"
+        }),
+        // Non-rack audio effects must still reject Kind=1 rows.
+        json!({
+            "Kind": 1,
+            "TrackIndex": 0,
+            "DeviceIndex": 1,
+            "ParamIndex": 0,
+            "NdmsBuiltin": 0,
+            "SourceKind": 0,
+            "Channel": 0,
+            "Number": 22,
+            "RangeMin": 0.0,
+            "RangeMax": 1.0,
+            "Invert": false,
+            "DisplayName": "Invalid"
+        }),
+    ]);
+
+    let temp = tempfile::tempdir().unwrap();
+    let saved = save_as(&doc, &temp.path().join("legacy-rack.nota")).unwrap();
+    let mut reopened = ProjectSession::new(ProjectDocument::open(saved.root()).unwrap());
+    let track = reopened.track_id(0).unwrap();
+    let rack = reopened.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let macro3 = SongMidiTarget::Device {
+        device: rack,
+        parameter: 2,
+        custom: None,
+    };
+
+    let device_mappings: Vec<_> = reopened
+        .song_midi_mappings()
+        .filter(|m| matches!(m.target, SongMidiTarget::Device { .. }))
+        .collect();
+    assert_eq!(device_mappings.len(), 1);
+    assert_eq!(device_mappings[0].target, macro3);
+    assert_eq!(
+        device_mappings[0].mapping.source,
+        LaunchSource::Cc {
+            channel: 0,
+            number: 21
+        }
+    );
+
+    // Updating the legacy Kind=0 row migrates it in place without leaving a duplicate row.
+    let mut updated = LaunchMapping::new(LaunchSource::Cc {
+        channel: 0,
+        number: 21,
+    });
+    updated.min = 0.25;
+    reopened
+        .apply_manual(
+            reopened.stamp(),
+            &[Command::SetSongMidiMapping {
+                target: macro3,
+                mapping: Some(updated),
+                name: "Macro 3".into(),
+            }],
+        )
+        .unwrap();
+    let rack_rows: Vec<_> = reopened
+        .document()
+        .midi_map_rows()
+        .iter()
+        .filter(|r| r["TrackIndex"] == 0 && r["DeviceIndex"] == 0 && r["NdmsBuiltin"] == 5)
+        .collect();
+    assert_eq!(rack_rows.len(), 1);
+    assert_eq!(rack_rows[0]["Kind"], 1);
+    assert_eq!(rack_rows[0]["ParamIndex"], 2);
+    assert_eq!(rack_rows[0]["ParamId"], "macro3");
+    assert_eq!(rack_rows[0]["RangeMin"], 0.25);
+
+    // Removing the original legacy Kind=0 row directly also removes it cleanly.
+    let mut reopened2 = ProjectSession::new(ProjectDocument::open(saved.root()).unwrap());
+    let track2 = reopened2.track_id(0).unwrap();
+    let rack2 = reopened2.device_id(track2, DeviceKind::Audio, 0).unwrap();
+    reopened2
+        .apply_manual(
+            reopened2.stamp(),
+            &[Command::SetSongMidiMapping {
+                target: SongMidiTarget::Device {
+                    device: rack2,
+                    parameter: 2,
+                    custom: None,
+                },
+                mapping: None,
+                name: "Macro 3".into(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        reopened2
+            .song_midi_mappings()
+            .all(|m| !matches!(m.target, SongMidiTarget::Device { .. }))
+    );
+    assert!(
+        reopened2
+            .document()
+            .midi_map_rows()
+            .iter()
+            .all(|r| !(r["TrackIndex"] == 0 && r["DeviceIndex"] == 0 && r["NdmsBuiltin"] == 5))
+    );
+}
+
+#[test]
+fn f1037_param_id_takes_precedence_for_removal_and_updates_without_clobbering_stale_index() {
+    let mut song = project();
+    let track = song.track_id(0).unwrap();
+    song.apply_manual(
+        song.stamp(),
+        &[Command::InsertDevice {
+            track,
+            kind: DeviceKind::Audio,
+            builtin_kind: 5,
+            index: 0,
+        }],
+    )
+    .unwrap();
+    let mut doc = song.document().clone();
+    // Row resolves to Macro 3 via ParamId="macro3" even though ParamIndex is stale (0).
+    doc.edit_midi_map().unwrap().push(json!({
+        "Kind": 1,
+        "TrackIndex": 0,
+        "DeviceIndex": 0,
+        "ParamIndex": 0,
+        "ParamId": "macro3",
+        "NdmsBuiltin": 5,
+        "SourceKind": 0,
+        "Channel": 0,
+        "Number": 24,
+        "RangeMin": 0.0,
+        "RangeMax": 1.0,
+        "Invert": false,
+        "DisplayName": "Macro 3"
+    }));
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let target = |parameter| SongMidiTarget::Device {
+        device: rack,
+        parameter,
+        custom: None,
+    };
+
+    assert_eq!(
+        session.song_midi_mappings().last().unwrap().target,
+        target(2)
+    );
+
+    // Removing Macro 1 (index 0) must NOT delete the ParamId="macro3" row.
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::SetSongMidiMapping {
+                target: target(0),
+                mapping: None,
+                name: "Macro 1".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        session.song_midi_mappings().last().unwrap().target,
+        target(2)
+    );
+
+    // Adding Macro 1 (index 0) must keep Macro 3 intact alongside Macro 1.
+    session
+        .apply_manual(session.stamp(), &[mapping(target(0), 25)])
+        .unwrap();
+    let targets: Vec<_> = session
+        .song_midi_mappings()
+        .filter_map(|m| match m.target {
+            SongMidiTarget::Device { parameter, .. } => Some(parameter),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, [2, 0]);
+
+    // Removing Macro 3 (index 2) must remove the ParamId="macro3" row and leave Macro 1 intact.
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::SetSongMidiMapping {
+                target: target(2),
+                mapping: None,
+                name: "Macro 3".into(),
+            }],
+        )
+        .unwrap();
+    let remaining: Vec<_> = session
+        .song_midi_mappings()
+        .filter_map(|m| match m.target {
+            SongMidiTarget::Device { parameter, .. } => Some(parameter),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(remaining, [0]);
+}

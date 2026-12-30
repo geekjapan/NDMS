@@ -166,6 +166,26 @@ mod tests {
     use ndms_session::DeviceKind;
     use serde_json::json;
 
+    /// FocusedDevice.cs:255-263 names a plug-in as its card does and keys its pages by its id.
+    #[test]
+    fn f1055_mcp_names_a_plugin_that_the_knobs_are_on() {
+        let plugin = ndms_plugins::PluginId::Vst3([42; 16]).to_string();
+        let manifest = json!({"formatVersion":39, "tracks":[
+            {"type":0, "devices":[{"pluginId":plugin, "pluginName":"Glue", "builtinKind":-1}]},
+            {"type":0, "devices":[{"pluginId":plugin, "builtinKind":-1}]},
+        ]});
+        let document = ndms_project::ProjectDocument::new();
+        let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        for (index, name) in ["Glue", &plugin].into_iter().enumerate() {
+            let track = session.track_id(index);
+            let mut editor = DeviceEditor::default();
+            let mut focus = editor.controller_focus(&session, track, None);
+            assert_eq!(focus["device"], name);
+            Monitor::default().describe_focus(None, false, &session, &[], &mut focus);
+            assert_eq!(focus["typeKey"], format!("plugin:{plugin}"));
+        }
+    }
+
     #[test]
     fn f1055_mcp_reports_the_mode_page_and_parameters_under_the_knobs() {
         let manifest = json!({"formatVersion":39, "tracks":[

@@ -6,7 +6,7 @@ use ndms_engine::{NodeId, StereoMeasure};
 
 mod fx;
 
-use crate::{NotaEngine, NotaResult, access, change, state::MASTER_TRACK_ID};
+use crate::{NotaEngine, NotaResult, access, access_rolling, change, state::MASTER_TRACK_ID};
 
 #[repr(C)]
 pub struct NotaStereoMeasure {
@@ -93,10 +93,23 @@ pub extern "C" fn nota_engine_set_render_threads(
         if engine.runtime.running() {
             return Err(NotaResult::AlreadyRunning);
         }
-        engine.render_workers =
-            ndms_engine::RenderWorkers::new(count).map_err(|_| NotaResult::Unknown)?;
+        let workers = ndms_engine::RenderWorkers::new(count).map_err(|_| NotaResult::Unknown)?;
+        let threads = ndms_engine::RenderThreads::new(Some(workers.thread_count()));
+        engine.detach_simulated_hybrid();
+        engine.render_workers = workers;
+        engine.runtime.set_render_threads(threads);
         Ok(())
     })
+}
+
+/// Render thread n is one thread of the offline pool and one of the device pool.
+/// They never work at the same time.
+fn thread_seconds(engine: &crate::state::Engine) -> impl ExactSizeIterator<Item = f64> {
+    let device = engine.runtime.render_threads().cpu_seconds();
+    let offline = engine.render_workers.cpu_seconds();
+    offline
+        .enumerate()
+        .map(move |(index, used)| used + device.get(index).unwrap_or(&0.0))
 }
 
 #[unsafe(no_mangle)]
@@ -108,9 +121,7 @@ pub extern "C" fn nota_engine_render_threads(handle: *const NotaEngine) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_render_threads_cpu_seconds(handle: *const NotaEngine) -> f64 {
-    access(handle, 0.0, 0.0, |engine| {
-        engine.render_workers.cpu_seconds().sum()
-    })
+    access_rolling(handle, 0.0, 0.0, |engine| thread_seconds(engine).sum())
 }
 
 /// # Safety
@@ -124,8 +135,8 @@ pub unsafe extern "C" fn nota_engine_audio_thread_cpu_seconds(
     if capacity < 1 || seconds.is_null() || !seconds.is_aligned() {
         return 0;
     }
-    access(handle, 0, 0, |engine| {
-        let workers = engine.render_workers.cpu_seconds();
+    access_rolling(handle, 0, 0, |engine| {
+        let workers = thread_seconds(engine);
         let written = 1 + workers.len() as i32;
         if capacity < written {
             return 0;

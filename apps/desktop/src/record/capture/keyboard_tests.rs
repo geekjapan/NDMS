@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::held_input::{Input, Press};
 use crate::record::{Phase, RecordingAction};
 use crate::{Action, Desktop, Workspace};
 use eframe::egui::{Context, Event, Key, RawInput};
@@ -98,7 +99,8 @@ fn f0691_keyboard_alone_records_only_armed_all_inputs_channel_one() {
     frame(&mut app, &ctx, vec![key(Key::A, false)]);
     let saved = finish(app, &ctx);
     let tracks = saved["tracks"].as_array().unwrap();
-    for i in [0, 4] {
+    // MidiInputFilter.h:33: All-Inputs passes non-hardware inputs regardless of channel mask.
+    for i in [0, 1, 4] {
         let notes = tracks[i]["midiClips"][0]["notes"].as_array().unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0]["pitch"], 60);
@@ -106,7 +108,7 @@ fn f0691_keyboard_alone_records_only_armed_all_inputs_channel_one() {
         assert!(notes[0]["length"].as_f64().unwrap() > 0.);
     }
     assert!(
-        tracks[1..4]
+        tracks[2..4]
             .iter()
             .all(|track| track["midiClips"].is_null())
     );
@@ -164,6 +166,7 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
     for (track, channel, pitch) in [(1, 1, 66), (1, 0, 67), (2, 0, 68), (3, 0, 69), (0, 16, 70)] {
         app.recording.record_virtual_midi(
             host_time,
+            Input::KEYBOARD,
             MidiEvent {
                 track,
                 channel,
@@ -180,6 +183,7 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
     std::thread::sleep(Duration::from_millis(10));
     app.recording.record_virtual_midi(
         ndms_io::midi_host_time(),
+        Input::KEYBOARD,
         MidiEvent {
             track: 1,
             channel: 1,
@@ -201,9 +205,13 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
             .all(|i| tracks[i]["midiClips"].is_null())
     );
     let notes = tracks[1]["midiClips"][0]["notes"].as_array().unwrap();
-    assert_eq!(notes.len(), 1);
+    // MidiInputFilter.h:33: All-Inputs accepts non-hardware inputs regardless of channel mask,
+    // so both channel 2 (pitch 66) and channel 1 (pitch 67) record on track 1.
+    assert_eq!(notes.len(), 2);
     assert_eq!(notes[0]["pitch"], 66);
     assert_eq!(notes[0]["channel"], 2);
+    assert_eq!(notes[1]["pitch"], 67);
+    assert_eq!(notes[1]["channel"], 1);
 }
 
 #[test]
@@ -770,13 +778,22 @@ fn f0691_rolling_boundary_keeps_only_keys_still_down_when_the_callback_starts() 
     let change = ndms_io::midi_host_time();
     std::thread::sleep(Duration::from_millis(5));
     app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    let Phase::Capturing(capture) = &mut app.recording.phase else {
+        panic!("missing take: {:?}", app.recording.message);
+    };
+    capture.hold(&[Press {
+        at: press,
+        track: None,
+        input: Input::KEYBOARD,
+        kind: event(60, true).kind,
+    }]);
     app.recording
-        .seed_keyboard(std::iter::once((Some(press), event(60, true).kind)));
-    app.recording.record_virtual_midi(change, event(60, false));
-    app.recording.record_virtual_midi(change, event(64, true));
+        .record_virtual_midi(change, Input::KEYBOARD, event(60, false));
+    app.recording
+        .record_virtual_midi(change, Input::KEYBOARD, event(64, true));
     until_rolling(&mut app, &ctx, 0.02);
     app.recording
-        .record_virtual_midi(ndms_io::midi_host_time(), event(64, false));
+        .record_virtual_midi(ndms_io::midi_host_time(), Input::KEYBOARD, event(64, false));
     app.recording_tick(&ctx);
     std::thread::sleep(Duration::from_millis(10));
     let saved = finish(app, &ctx);
@@ -809,14 +826,16 @@ fn f0863_a_changed_track_input_keeps_the_keys_other_tracks_hold() {
             .all(|track| pressed(app, track) == Some(1 << 60))
     });
 
-    // Channel 1 carries the computer keyboard.
+    // MidiInputFilter.h:33: a port-list input excludes the computer keyboard.
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
     app.dispatch(
         Action::PanelCommands(
             stamp,
             vec![ndms_session::Command::SetTrackMidiInput {
                 track: a,
-                input: ndms_session::MidiInputRouting::All(!1),
+                input: ndms_session::MidiInputRouting::from_track(
+                    &json!({"midiInputUid": "physical"}),
+                ),
             }],
         ),
         &ctx,

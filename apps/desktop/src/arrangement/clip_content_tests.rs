@@ -355,7 +355,7 @@ fn a_clip_dragged_to_another_track_shows_its_notes_there() {
     assert!(notes(&dragged, keys, [1., 3.]).is_empty());
     let colour = |index: usize| track_color(ui.workspace().song.tracks[index].color);
     assert_ne!(colour(0), colour(1));
-    let body = mix(themed(CANVAS), colour(1), 0.18).gamma_multiply(0.5);
+    let body = mix(crate::theme::role("BgApp"), colour(1), 0.20).gamma_multiply(0.5);
     assert!(dragged.shapes.iter().any(|shape| {
         matches!(&shape.shape, Shape::Rect(shape) if shape.fill == body && bass.contains_rect(shape.rect))
     }));
@@ -428,7 +428,11 @@ fn a_solid_clip_draws_its_title_over_notes_that_start_at_its_top() {
     // The one pitch of the track is 4 px high at the bottom of the clip.
     assert_eq!(notes(&frame, row, [0., 2.]), [[row.bottom() - 6., 4.]]);
     for (span, band, outlined) in [
-        ([0., 2.], mix(tone, Color32::BLACK, 0.30), false),
+        (
+            [0., 2.],
+            mix(tone, crate::theme::role("ShadeDown"), 0.30),
+            false,
+        ),
         ([3., 5.], themed(AMBER), true),
     ] {
         let found = boxes(span[0], span[1]);
@@ -486,7 +490,7 @@ fn a_clip_moved_along_its_track_and_its_linked_clip_move_as_they_are() {
         assert_eq!(notes(&dragged, row, [4., 6.]), own);
         assert!(notes(&dragged, row, [1., 3.]).is_empty());
         let tone = track_color(ui.workspace().song.tracks[index + 1].color);
-        let body = mix(themed(CANVAS), tone, 0.18);
+        let body = mix(crate::theme::role("BgApp"), tone, 0.20);
         let bodies = dragged.shapes.iter().filter(|shape| {
             matches!(&shape.shape, Shape::Rect(shape)
                 if shape.fill == body && row.contains_rect(shape.rect)
@@ -670,7 +674,7 @@ fn a_dragged_edge_changes_the_clip_itself_and_names_its_beat() {
 
 /// The bodies of a track's clips. The pieces of a repeating clip count as one.
 fn bodies(frame: &FullOutput, row: Rect, tone: Color32) -> Vec<Rect> {
-    let body = mix(themed(CANVAS), tone, 0.18);
+    let body = mix(crate::theme::role("BgApp"), tone, 0.20);
     let mut found = Vec::new();
     let mut pieces = Rect::NOTHING;
     for shape in &frame.shapes {

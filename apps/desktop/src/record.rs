@@ -12,7 +12,7 @@ mod mcp;
 mod monitor;
 pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
-pub(crate) use capture::{hardware_channels, midi_source_uid};
+pub(crate) use capture::{hardware_channels, host_time, midi_source_uid};
 pub(crate) mod parameters;
 mod slot;
 #[cfg(test)]
@@ -44,7 +44,7 @@ use self::input_setup::{InputLayout, physical_label};
 use crate::playback::{AsioInput, GraphReadiness, Playback};
 use crate::settings::input_setup::InputSetup;
 use crate::settings::{Language, Preferences, Settings as AppSettings, Shortcut};
-use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
+use crate::theme::{primary_button, quiet_button, role, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
 
 #[cfg(test)]
@@ -372,9 +372,21 @@ impl RecordingState {
         )
     }
 
-    pub(crate) fn record_virtual_midi(&mut self, host_time: u64, event: ndms_midi::MidiEvent) {
+    /// Start new takes with the computer keys that stay down.
+    pub(crate) fn hold_keyboard(&mut self, presses: &[crate::held_input::Press]) {
         for capture in self.captures_mut() {
-            capture.virtual_midi(host_time, event);
+            capture.hold_keyboard(presses);
+        }
+    }
+
+    pub(crate) fn record_virtual_midi(
+        &mut self,
+        host_time: u64,
+        input: crate::held_input::Input,
+        event: ndms_midi::MidiEvent,
+    ) {
+        for capture in self.captures_mut() {
+            capture.virtual_midi(host_time, input, event);
         }
     }
 
@@ -578,8 +590,9 @@ impl RecordingState {
             )
     }
 
-    pub(crate) fn preparing_arm(&self) -> bool {
-        matches!(self.phase, Phase::Preparing(..))
+    /// Whether Record is about to start a take with the keys that are down now.
+    pub(crate) fn preparing(&self) -> bool {
+        matches!(self.phase, Phase::Preparing(..) | Phase::Authorizing(..))
     }
 
     pub(crate) fn accepts_live_input(&self) -> bool {
@@ -961,10 +974,13 @@ impl Desktop {
             } else {
                 Intent::Existing
             };
+            let before = crate::playback::RoutingEdit::before(session);
             let stamp = session
                 .apply_manual(session.stamp(), &[Command::SetArmed { track, value: true }])
                 .map_err(|error| error.to_string())?;
-            self.revision_changed(ctx);
+            let change = Self::classify_edit(Some(before), session);
+            self.revision_changed_for_graph(ctx, change);
+            self.playback.record_armed_a_track();
             if connected {
                 self.recording.phase = Phase::Preparing(stamp, intent);
                 return Ok(());
@@ -1136,7 +1152,7 @@ impl Desktop {
                 self.playback.accept_scene_snapshot_event(event);
             }
         }
-        let (capture, source) = if self.playback.playing {
+        let (mut capture, source) = if self.playback.playing {
             let plan = self
                 .playback
                 .plan_arrangement_rolling(&workspace.session, rolling_retake.then_some(beat))?;
@@ -1208,6 +1224,7 @@ impl Desktop {
         if capture.takes_parameters() {
             self.midi_monitor.end_automation_pass();
         }
+        capture.hold(&self.playback.held_presses());
         self.recording.phase = Phase::Capturing(Box::new(capture));
         if let Some(workspace) = &self.workspace {
             self.playback.follow_take(&workspace.session, source);
@@ -1838,7 +1855,7 @@ impl RecordingState {
                             "Internal bus replaced {} dropped frames with silence",
                             capture.report().bus_dropped
                         ))
-                        .color(WARNING),
+                        .color(role("Warning")),
                     );
                 }
                 draw_monitor_status(ui, capture.report(), capture.monitoring());
@@ -2156,7 +2173,7 @@ impl RecordingState {
             }
         });
         if let Some(error) = settings.midi_inventory_error() {
-            ui.label(RichText::new(error).color(WARNING));
+            ui.label(RichText::new(error).color(role("Warning")));
         }
         let has_physical_midi = preferences.approved_midi_ports().next().is_some();
         ui.horizontal_wrapped(|ui| {
@@ -2168,7 +2185,7 @@ impl RecordingState {
             }
         });
         if let Some(warning) = preferences.midi_input_limit_warning() {
-            ui.label(RichText::new(warning).color(WARNING));
+            ui.label(RichText::new(warning).color(role("Warning")));
         }
         if preferences.gamepad_input_enabled() {
             ui.label(tr("Gamepad input enabled"));
@@ -2215,14 +2232,14 @@ impl RecordingState {
         if takes.is_empty() {
             ui.label(strong(loc("No take to save"), 16.0));
         } else {
-            ui.label(strong(loc("Recorded takes"), 16.0).color(GREEN));
+            ui.label(strong(loc("Recorded takes"), 16.0).color(role("Success")));
         }
         if recording.stats().dropped_session_events > 0 {
             ui.label(
                 RichText::new(loc(
                     "Session transitions were lost. This take contains the recorded inputs.",
                 ))
-                .color(WARNING),
+                .color(role("Warning")),
             );
         }
         if review.report.device_lost > 0 {
@@ -2231,7 +2248,7 @@ impl RecordingState {
                     "Device dropouts: {} frames",
                     review.report.device_lost
                 ))
-                .color(WARNING),
+                .color(role("Warning")),
             );
         }
         if review.report.bus_dropped > 0 {
@@ -2240,7 +2257,7 @@ impl RecordingState {
                     "Internal bus replaced {} dropped frames with silence",
                     review.report.bus_dropped
                 ))
-                .color(WARNING),
+                .color(role("Warning")),
             );
         }
         if let Some(note) = review
@@ -2249,7 +2266,7 @@ impl RecordingState {
             .as_deref()
             .or_else(|| recording.parameter_recovery_issue())
         {
-            ui.label(secondary(note).color(WARNING));
+            ui.label(secondary(note).color(role("Warning")));
         }
         draw_monitor_status(ui, &review.report, false);
         let stats = recording.stats();
@@ -2259,7 +2276,7 @@ impl RecordingState {
                     "Audio queue dropped {} frames",
                     stats.dropped_audio_frames
                 ))
-                .color(WARNING),
+                .color(role("Warning")),
             );
         }
         for (index, take) in takes.iter().enumerate() {
@@ -2326,7 +2343,7 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
                 "Skipped {} armed tracks with switched-off inputs.",
                 report.disabled_tracks,
             ))
-            .color(WARNING),
+            .color(role("Warning")),
         );
     }
     if report.unavailable_tracks != 0 {
@@ -2335,7 +2352,7 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
                 "Skipped {} armed tracks unavailable on this device.",
                 report.unavailable_tracks
             ))
-            .color(WARNING),
+            .color(role("Warning")),
         );
     }
     if report.skipped_audio_tracks != 0 {
@@ -2345,7 +2362,7 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
         )));
     }
     if let Some(note) = &report.monitor_note {
-        ui.label(RichText::new(note).color(WARNING));
+        ui.label(RichText::new(note).color(role("Warning")));
     } else if live {
         ui.label(secondary(loc("Input monitoring is active.")));
     }
@@ -2480,7 +2497,7 @@ fn draw_channels(
         _ => None,
     };
     if let Some(issue) = issue {
-        ui.label(RichText::new(issue).color(DANGER));
+        ui.label(RichText::new(issue).color(role("Danger")));
     }
     (current, issue)
 }

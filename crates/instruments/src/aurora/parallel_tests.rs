@@ -29,7 +29,7 @@ fn compare(
     let mut expected = vec![[0.0; 2]; frames];
     let mut actual = vec![[0.0; 2]; frames];
     serial.process(&mut expected, events);
-    offline.process_with_key_offline(&mut actual, events, None, Some(pool));
+    offline.process_with_helpers(&mut actual, events, None, Some(pool));
     let mut peak = 0.0f32;
     for (i, (a, b)) in expected.into_iter().zip(actual).enumerate() {
         assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "frame {i}");

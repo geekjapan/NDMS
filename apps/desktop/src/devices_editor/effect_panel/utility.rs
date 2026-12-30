@@ -8,7 +8,7 @@ use eframe::egui::{self, Align2, Painter, Pos2, Rect, Shape, Stroke, Ui};
 
 use super::compact::{Controls, PERCENT, Scale};
 use super::{Gesture, Panel, fraction, frequency, tabs};
-use crate::theme::{AMBER, DANGER, GREEN, GRID, INK, LINE, MUTED, SOLO, SUBTLE, numeric};
+use crate::theme::{numeric, role};
 
 const HEADER: usize = 48;
 const HISTORY: usize = 80;
@@ -155,24 +155,32 @@ fn field(ui: &mut Ui, panel: &mut Panel<'_>) {
     let p = ui.painter().with_clip_rect(rect);
     let y = |i| egui::lerp(rect.y_range(), 1.0 - (i as f32 + 0.5) / BANDS as f32);
     let x = |pan: f32| egui::lerp(rect.x_range(), 0.5 + 0.5 * pan.clamp(-1.0, 1.0));
+    let axis = role("TextAxis");
     for position in [-0.5, 0.0, 0.5] {
         p.vline(
             x(position),
             rect.y_range(),
-            Stroke::new(1.0, if position == 0.0 { LINE } else { GRID }),
+            Stroke::new(
+                1.0,
+                if position == 0.0 {
+                    role("BorderDefault")
+                } else {
+                    role("VizGrid")
+                },
+            ),
         );
     }
     for (hz, label) in [(100.0_f64, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
         let t = (hz / 30.0).ln() / (16_000.0_f64 / 30.0).ln();
         let y = egui::lerp(rect.y_range(), 1.0 - t as f32);
-        p.hline(rect.x_range(), y, Stroke::new(1.0, GRID));
+        p.hline(rect.x_range(), y, Stroke::new(1.0, role("VizGrid")));
         if rect.width() >= 140.0 {
             p.text(
                 egui::pos2(rect.left() + 3.0, y),
                 Align2::LEFT_BOTTOM,
                 label,
                 numeric(9.0),
-                MUTED,
+                axis,
             );
         }
     }
@@ -183,16 +191,19 @@ fn field(ui: &mut Ui, panel: &mut Panel<'_>) {
                 egui::pos2(x(side * ratio / 1.0_f32.hypot(ratio)), y(i))
             })
             .collect();
-        dashed(&p, &points, SUBTLE);
+        dashed(&p, &points, role("BorderStrong"));
     }
     if let Some(bands) = ObservedBands::read(panel.scope) {
         let mut pan = Vec::with_capacity(BANDS);
+        let dot = role("TextTertiary");
         for i in (0..BANDS).filter(|&i| bands.audible(i, 42.0)) {
+            // UtilityViews.cs:88-89.
+            let level = ((bands.level[i] - bands.loudest) / 42.0 + 1.0).clamp(0.15, 1.0);
             for side in [-1.0, 1.0] {
                 p.circle_filled(
                     egui::pos2(x(bands.pan[i] + side * bands.width[i]), y(i)),
                     1.7,
-                    SOLO,
+                    dot.gamma_multiply_u8((40.0 + level * 190.0) as u8),
                 );
             }
             let (sum, weight) = (i.saturating_sub(1)..=(i + 1).min(BANDS - 1))
@@ -204,7 +215,7 @@ fn field(ui: &mut Ui, panel: &mut Panel<'_>) {
                 });
             pan.push(egui::pos2(x(sum / weight), y(i)));
         }
-        p.add(Shape::line(pan, Stroke::new(1.5, INK)));
+        p.add(Shape::line(pan, Stroke::new(1.5, role("VizInk"))));
     }
     let font = numeric(9.0);
     p.text(
@@ -212,13 +223,13 @@ fn field(ui: &mut Ui, panel: &mut Panel<'_>) {
         Align2::LEFT_BOTTOM,
         "L",
         font.clone(),
-        MUTED,
+        axis,
     );
-    p.text(rect.right_bottom(), Align2::RIGHT_BOTTOM, "R", font, MUTED);
+    p.text(rect.right_bottom(), Align2::RIGHT_BOTTOM, "R", font, axis);
     p.circle_filled(
         egui::pos2(x(balance as f32), rect.bottom() - 3.0),
         2.5,
-        AMBER,
+        role("Accent"),
     );
     let side = if balance < 0.0 { "L" } else { "R" };
     ui.horizontal_wrapped(|ui| {
@@ -238,18 +249,26 @@ fn field(ui: &mut Ui, panel: &mut Panel<'_>) {
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
         let p = ui.painter().with_clip_rect(rect);
-        p.hline(rect.x_range(), rect.center().y, Stroke::new(3.0, LINE));
+        p.hline(
+            rect.x_range(),
+            rect.center().y,
+            Stroke::new(3.0, role("Rule")),
+        );
         p.line_segment(
             [rect.left_center(), rect.center()],
-            Stroke::new(3.0, AMBER.gamma_multiply(0.4)),
+            Stroke::new(3.0, role("Warning").gamma_multiply_u8(0x8C)),
         );
-        p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, MUTED));
+        p.vline(
+            rect.center().x,
+            rect.y_range(),
+            Stroke::new(1.0, role("TextTertiary")),
+        );
         let color = if correlation < 0.0 {
-            DANGER
+            role("Danger")
         } else if correlation < 0.3 {
-            AMBER
+            role("Warning")
         } else {
-            GREEN
+            role("Success")
         };
         let x = egui::lerp(rect.x_range(), (correlation.clamp(-1.0, 1.0) + 1.0) / 2.0);
         p.vline(x, rect.y_range(), Stroke::new(3.0, color));
@@ -291,22 +310,43 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
         egui::lerp(rect.y_range(), 1.0 - amount as f32)
     };
     let p = ui.painter().with_clip_rect(rect);
+    let grey = role("TextTertiary");
     for hz in [100.0, 1000.0, 10_000.0] {
-        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, GRID));
+        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, role("VizGrid")));
     }
     for ratio in [0.5, 1.0, 2.0] {
         p.hline(
             rect.x_range(),
             y(ratio),
-            Stroke::new(1.0, if ratio == 1.0 { LINE } else { GRID }),
+            Stroke::new(
+                1.0,
+                if ratio == 1.0 {
+                    role("BorderDefault")
+                } else {
+                    role("VizGrid")
+                },
+            ),
         );
     }
     if let Some(hz) = curve.cutoff {
         let edge = x(hz);
         let shaded = Rect::from_min_max(rect.min, egui::pos2(edge, rect.bottom()));
-        p.rect_filled(shaded, 0.0, AMBER.gamma_multiply(0.1));
-        p.vline(edge, rect.y_range(), Stroke::new(1.0, AMBER));
-        p.circle_filled(egui::pos2(edge, y(curve.at(hz))), 3.5, AMBER);
+        p.rect_filled(shaded, 0.0, grey.gamma_multiply_u8(0x1A));
+        p.vline(
+            edge,
+            rect.y_range(),
+            Stroke::new(1.0, grey.gamma_multiply_u8(0xB0)),
+        );
+        // NotaGraph.cs:139.
+        p.circle_filled(
+            egui::pos2(edge, y(curve.at(hz))),
+            3.5,
+            if plot.gesture.is_some() {
+                role("Accent")
+            } else {
+                role("TextSecondary")
+            },
+        );
     }
     if let Some(bands) = ObservedBands::read(panel.scope) {
         let mut points = Vec::with_capacity(BANDS);
@@ -316,11 +356,11 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
                 let ratio = (side / (1.0 - side * side).sqrt()).min(4.0);
                 points.push(egui::pos2(x(band_hz(i)), y(ratio)));
             } else {
-                dashed(&p, &points, SOLO);
+                dashed(&p, &points, grey.gamma_multiply_u8(0x90));
                 points.clear();
             }
         }
-        dashed(&p, &points, SOLO);
+        dashed(&p, &points, grey.gamma_multiply_u8(0x90));
     }
     p.add(Shape::line(
         (0..=96)
@@ -329,7 +369,7 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
                 egui::pos2(x(hz), y(curve.at(hz)))
             })
             .collect(),
-        Stroke::new(1.6, INK),
+        Stroke::new(1.6, role("VizInk")),
     ));
     if rect.width() >= 140.0 {
         let font = numeric(9.0);
@@ -338,14 +378,14 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
             Align2::LEFT_BOTTOM,
             "20 Hz",
             font.clone(),
-            MUTED,
+            role("TextAxis"),
         );
         p.text(
             rect.right_bottom(),
             Align2::RIGHT_BOTTOM,
             "20 kHz",
             font,
-            MUTED,
+            role("TextAxis"),
         );
     }
     ui.horizontal_wrapped(|ui| {
@@ -448,7 +488,7 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
     let p = ui.painter().with_clip_rect(rect);
     let y = |db: f32| egui::lerp(rect.y_range(), (-db / 48.0).clamp(0.0, 1.0));
     for db in [0.0, -12.0, -24.0, -36.0, -48.0] {
-        p.hline(rect.x_range(), y(db), Stroke::new(1.0, GRID));
+        p.hline(rect.x_range(), y(db), Stroke::new(1.0, role("VizGrid")));
     }
     let target_mode = panel.value(12) >= 0.5;
     if target_mode {
@@ -459,12 +499,13 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
                 egui::pos2(rect.left(), target_y),
                 egui::pos2(rect.right(), target_y),
             ],
-            AMBER,
+            role("TextTertiary"),
         );
     }
     let start = HEADER + 2 * mode * HISTORY;
     if let Some(pair) = panel.scope.get(start..start + 2 * HISTORY) {
-        for (series, color) in pair.chunks_exact(HISTORY).zip([SOLO, INK]) {
+        let input = role("TextTertiary").gamma_multiply_u8(0xA0);
+        for (series, color) in pair.chunks_exact(HISTORY).zip([input, role("VizInk")]) {
             let mut points = Vec::with_capacity(HISTORY);
             for (i, &db) in series.iter().enumerate() {
                 if db.is_finite() && db > -100.0 {
@@ -484,19 +525,21 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
             Align2::LEFT_BOTTOM,
             "−8 s",
             font.clone(),
-            MUTED,
+            role("TextAxis"),
         );
         p.text(
             rect.right_bottom(),
             Align2::RIGHT_BOTTOM,
             "Now",
             font,
-            MUTED,
+            role("TextAxis"),
         );
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(meter);
-        for (offset, (name, color)) in [("In", SOLO), ("Out", INK)].into_iter().enumerate() {
+        // UtilityViews.cs:315, UtilityDeviceBody.cs:407.
+        let inks = [("In", role("TextSecondary")), ("Out", role("TextPrimary"))];
+        for (offset, (name, color)) in inks.into_iter().enumerate() {
             let value = panel
                 .scope
                 .get(index + offset)
@@ -1023,9 +1066,10 @@ mod tests {
         for label in ["Target -8.6 dBFS", "In -12.0 dBFS", "Out -12.0 dBFS"] {
             editor::text_position(&live.shapes, label);
         }
+        // UtilityViews.cs:312.
         assert!(live.shapes.iter().any(|shape| {
             matches!(&shape.shape, Shape::Path(path)
-                if path.stroke.color == egui::epaint::ColorMode::Solid(INK) && path.points.len() >= 2)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(role("VizInk")) && path.points.len() >= 2)
         }));
     }
 
@@ -1101,9 +1145,10 @@ mod tests {
         let mut eq = Effect::prepare(value, 48_000, 256).unwrap();
         let observer = eq.enable_observation().unwrap();
         let blank = observed_frame(&ctx, &song, None, 106.0, vec![]);
+        // SpectrumFill.cs:19.
         let has_spectrum = |out: &FullOutput| {
             out.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(SOLO.gamma_multiply(0.65)))
+            matches!(&shape.shape, Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(role("TextSecondary").gamma_multiply_u8(0xB2)))
         })
         };
         assert!(!has_spectrum(&blank));

@@ -7,7 +7,9 @@ use ndms_instruments::{MosaicReadback, SAMPLE_PLAYHEADS};
 use ndms_midi::{MidiEvent, MidiEventKind};
 pub use ndms_midi::{MidiEvent as MidiWireEvent, MidiEventKind as LiveMidiKind};
 
-use crate::{Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument};
+use crate::{
+    Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument, track_cell::TrackCell,
+};
 
 mod pressed;
 mod scopes;
@@ -342,7 +344,7 @@ impl InstrumentReadback {
     }
 }
 
-struct SoundingTrack {
+pub(crate) struct SoundingTrack {
     counts: [[u16; 16]; MIDI_PITCHES],
     bits: [u64; 2],
 }
@@ -418,7 +420,7 @@ impl SoundingTrack {
 }
 
 struct InstrumentObserver {
-    state: Vec<SoundingTrack>,
+    state: Vec<TrackCell<SoundingTrack>>,
     shared: Arc<InstrumentReadback>,
 }
 
@@ -476,6 +478,47 @@ impl LiveMidi {
             parked: None,
             engaged: false,
         })
+    }
+
+    /// Whether input for the track waits for the next block.
+    pub(crate) fn has_pending(&self, track: usize) -> bool {
+        self.pending.iter().any(|item| item.event.track == track)
+    }
+
+    /// Whether the track holds a live key or has input to play.
+    pub(crate) fn plays(&self, track: usize) -> bool {
+        self.receipts.pressed[track].read() != 0 || self.has_pending(track)
+    }
+
+    /// Exchange the sounding notes of a track with a look-ahead strip.
+    pub(crate) fn swap_sounding(
+        &mut self,
+        track: usize,
+        notes: &mut SoundingTrack,
+    ) -> Option<&Arc<InstrumentReadback>> {
+        let observer = self.instruments.as_mut()?;
+        std::mem::swap(observer.state[track].get_mut(), notes);
+        Some(&observer.shared)
+    }
+
+    /// Publish what the look-ahead worker plays where the track's readers look.
+    pub(crate) fn share_readback(&mut self, shared: Option<&Arc<InstrumentReadback>>) {
+        let Some(shared) = shared else {
+            self.instruments = None;
+            return;
+        };
+        let state = self.instruments.take().map_or_else(
+            || {
+                (0..self.pressed.len())
+                    .map(|_| TrackCell::new(SoundingTrack::default()))
+                    .collect()
+            },
+            |observer| observer.state,
+        );
+        self.instruments = Some(InstrumentObserver {
+            state,
+            shared: Arc::clone(shared),
+        });
     }
 
     pub(crate) fn has_pressed_keys(&self) -> bool {
@@ -557,7 +600,7 @@ impl LiveMidi {
         }
         if let Some(observer) = &mut self.instruments {
             for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
-                *track = SoundingTrack::default();
+                *track.get_mut() = SoundingTrack::default();
                 if let Some(input) = &readback.twin {
                     input.interrupt();
                 }
@@ -644,14 +687,16 @@ impl LiveMidi {
         true
     }
 
-    pub(crate) fn observe(
-        &mut self,
+    /// # Safety
+    /// No other thread may observe this track at the same time.
+    pub(crate) unsafe fn observe(
+        &self,
         track: usize,
         events: &[MidiEvent],
         (instrument, sounding): (&TrackInstrument, bool),
         frames: &[Frame],
     ) {
-        if let Some(observer) = &mut self.instruments {
+        if let Some(observer) = &self.instruments {
             let readback = &observer.shared.tracks[track];
             if sounding {
                 let channel_panic = match instrument {
@@ -662,7 +707,9 @@ impl LiveMidi {
                     TrackInstrument::Hosted(_) => true,
                     _ => false,
                 };
-                observer.state[track].observe(events, &readback.sounding, channel_panic);
+                // SAFETY: the caller observes this track alone.
+                let state = unsafe { observer.state[track].write() };
+                state.observe(events, &readback.sounding, channel_panic);
                 if let Some(input) = &readback.twin {
                     input.publish(events);
                 }
@@ -730,6 +777,7 @@ impl crate::instrument::MidiRender {
         start: u64,
         parked: Option<u64>,
         tracks: &[TrackSource],
+        away: impl Fn(usize) -> bool,
     ) {
         self.live.block_start = start;
         self.live.parked = parked;
@@ -740,6 +788,10 @@ impl crate::instrument::MidiRender {
         let mut releases = 0_u128;
         for index in 0..self.live.pending.len() {
             let item = self.live.pending[index];
+            if away(item.event.track) {
+                self.live.block_len = index;
+                break;
+            }
             let (MidiEventKind::NoteOn { pitch, .. } | MidiEventKind::NoteOff { pitch, .. }) =
                 item.event.kind
             else {
@@ -824,7 +876,7 @@ impl Renderer {
         shared
             .try_reserve_exact(tracks)
             .map_err(RenderError::MidiAllocation)?;
-        state.resize_with(tracks, SoundingTrack::default);
+        state.resize_with(tracks, || TrackCell::new(SoundingTrack::default()));
         shared.extend(self.tracks.iter_mut().map(|track| {
             let instrument = match track {
                 TrackSource::Instrument(source) => Some(&mut source.instrument),
@@ -844,6 +896,18 @@ impl Renderer {
         Some(&self.midi.as_ref()?.live.instruments.as_ref()?.shared)
     }
 
+    fn has_instrument(&self, track: usize) -> bool {
+        match self.tracks.get(track) {
+            Some(TrackSource::Instrument(_)) => true,
+            // The look-ahead worker has it.
+            Some(TrackSource::Silent) => self
+                .ahead
+                .as_ref()
+                .is_some_and(|ahead| ahead.is_away(track)),
+            _ => false,
+        }
+    }
+
     /// Stage one atomic broadcast batch for the first sample of the next nonempty block.
     pub fn queue_live_midi(&mut self, events: &[LiveMidiEvent]) -> Result<(), LiveMidiError> {
         if events.is_empty() {
@@ -855,10 +919,7 @@ impl Renderer {
                 || event.role != 0
                 || event.channel >= 16
                 || !item.is_valid_wire()
-                || !matches!(
-                    self.tracks.get(event.track),
-                    Some(TrackSource::Instrument(_))
-                )
+                || !self.has_instrument(event.track)
         }) {
             return Err(LiveMidiError::Destination);
         }
@@ -1010,7 +1071,7 @@ impl Renderer {
         self.effects.has_ringing_inserts()
             || self.bypass_fade_pending
             || self.modulation.is_some()
-            || self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
+            || self.has_live_input()
             || self.tracks.iter().any(|source| {
                 let TrackSource::Instrument(source) = source else {
                     return false;
@@ -1039,6 +1100,13 @@ impl Renderer {
                     _ => false,
                 }
             })
+    }
+
+    /// Whether a player has used this renderer since it last released its voices.
+    pub fn has_live_input(&self) -> bool {
+        self.midi
+            .as_ref()
+            .is_some_and(|midi| midi.live.has_engaged_input())
     }
 
     pub fn has_live_preview(&self) -> bool {

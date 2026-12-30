@@ -834,8 +834,9 @@ fn reverb_kill_tail_is_an_action_and_dragging_decay_is_one_edit() {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
+            // Knob.cs:38
             egui::Shape::LineSegment { points, stroke }
-                if stroke.color == crate::theme::color(crate::theme::SOLO)
+                if stroke.color == crate::theme::role("TextPrimary")
                     && stroke.width == 1.8
                     && (points[0].distance(points[1]) - 13.).abs() < 0.01 =>
             {

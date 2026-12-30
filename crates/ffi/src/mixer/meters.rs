@@ -112,13 +112,7 @@ impl Meters {
                 {
                     renderer.process_device_observed(main, cue, emit_meter, emit_session)
                 } else if simulated_device {
-                    workers.process_simulated_device_observed(
-                        renderer,
-                        main,
-                        cue,
-                        emit_meter,
-                        emit_session,
-                    )
+                    renderer.process_offline_observed(main, cue, emit_meter, emit_session)
                 } else {
                     workers.process_offline_observed(renderer, main, cue, emit_meter, emit_session)
                 }

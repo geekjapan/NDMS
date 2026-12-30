@@ -10,9 +10,9 @@ use std::sync::Arc;
 use eframe::egui::{Label, Ui, WidgetInfo, WidgetType};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
-use crate::arrangement::{link_root, state_button};
+use crate::arrangement::{accent_key, link_root, state_key};
 use crate::song::array;
-use crate::theme::{SOLO, WARNING, secondary};
+use crate::theme::{role, secondary};
 use crate::workspace_ui::project_focus;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,12 @@ impl GroupLinks {
         };
         let response = ui
             .push_id(("arm", track, stamp.generation, stamp.revision), |ui| {
-                ui.add_sized([22.0, height], state_button("●", target.armed, WARNING))
+                // MixerView.cs:1210-1212.
+                let ink = role(if target.armed { "RecordInk" } else { "Record" });
+                ui.add_sized(
+                    [22.0, height],
+                    state_key("●", target.armed, role("Record"), ink),
+                )
             })
             .inner
             .on_hover_text(loc(
@@ -219,7 +224,7 @@ pub(crate) fn link_button(
     let response = ui
         .push_id(
             ("group-link", track, stamp.generation, stamp.revision),
-            |ui| ui.add_sized([22.0, height], state_button("🔗", on, SOLO)),
+            |ui| ui.add_sized([22.0, height], accent_key("🔗", on)),
         )
         .inner
         .on_hover_text(loc("Link tracks for arming and Arrangement clip edits."));

@@ -203,7 +203,8 @@ fn group_drag_previews_without_writing_and_commits_bounded_offsets_in_one_undo()
     for note in [first, second, third] {
         let expected = note.translate(shift);
         assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-            Shape::Rect(rect) if rect.fill == themed(AMBER_WELL)
+            // PianoRollView.cs:398
+            Shape::Rect(rect) if rect.fill == role("AccentSubtle")
                 && rect.rect.min.distance(expected.min) < 0.01
                 && rect.rect.max.distance(expected.max) < 0.01
         )));

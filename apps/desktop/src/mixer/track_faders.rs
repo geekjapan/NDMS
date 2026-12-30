@@ -269,6 +269,10 @@ pub(super) fn slider(
     )
     .or(takeover)
     {
+        if preview.is_some() {
+            let command = target.command(track.id, start);
+            crate::record::parameters::caught(ui.ctx(), stamp, command);
+        }
         input.commands.push(target.command(track.id, value));
     }
 }
@@ -394,7 +398,7 @@ pub(super) fn compact_gain(
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().interact_size.x = 24.0;
-            ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+            number_fields(ui.style_mut(), 11.0);
             let field = numeric::field(
                 ui,
                 &mut value,
@@ -471,6 +475,10 @@ pub(super) fn compact_gain(
     )
     .or(takeover)
     {
+        if preview.is_some() {
+            let command = target.command(track.id, start);
+            crate::record::parameters::caught(ui.ctx(), stamp, command);
+        }
         input.commands.push(target.command(track.id, value));
     }
 }
