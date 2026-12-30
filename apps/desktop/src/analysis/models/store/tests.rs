@@ -123,6 +123,63 @@ fn cancelled_incomplete_and_conflicting_copies_leave_no_partial_install() {
     assert!(!store.exists());
 }
 
+/// `ModelStore.cs` 158-176 at ea4778c2. NDMS stages in the models folder, so each file needs
+/// its space once.
+#[test]
+fn f1697_an_install_without_room_is_refused_before_any_file_is_read() {
+    const MB: u64 = 1 << 20;
+    let (_root, mut store, source) = fixture();
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let runtime = store.fixtures[&Package::Runtime].clone();
+    let large = |name| {
+        vec![Pin {
+            name,
+            bytes: 100 * MB,
+            sha256: ABC,
+        }]
+    };
+    store.fixtures.insert(Package::Stems, large("stems.onnx"));
+    store.fixtures.insert(Package::Runtime, large("runtime"));
+    store.free = Some(209 * MB);
+    let none = Inventory::default();
+    let mut asked = 0;
+    let refused = store.download(
+        &none,
+        Package::Stems,
+        |_| {
+            asked += 1;
+            Err("offline".into())
+        },
+        &mut job,
+    );
+    assert_eq!(
+        refused.unwrap_err(),
+        "Installing this model needs 210 MB of free disk space, and there is 209 MB."
+    );
+    assert_eq!(asked, 0);
+    assert!(!store.folder.join("stems.onnx").exists());
+
+    // A runtime that is already installed needs no more space.
+    store.fixtures.insert(Package::Runtime, runtime);
+    store.free = Some(8);
+    let first = store.install(&none, Package::Pitch, None, &source, &mut job);
+    let first = first.unwrap();
+    store.free = Some(104 * MB);
+    let refused = store.install(&first, Package::Stems, None, &source, &mut job);
+    assert_eq!(
+        refused.unwrap_err(),
+        "Installing this model needs 105 MB of free disk space, and there is 104 MB."
+    );
+    store.free = Some(105 * MB);
+    let read = store.install(&first, Package::Stems, None, &source, &mut job);
+    assert_eq!(read.unwrap_err(), "stems.onnx · select a regular file.");
+    // The folder's own disk answers when no test value is set.
+    assert!(ndms_catalog::free_space(&store.folder).is_some_and(|free| free > 0));
+}
+
 #[test]
 fn cancelled_removal_restores_files_and_record_even_after_staging() {
     let (_root, store, source) = fixture();

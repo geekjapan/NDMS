@@ -158,6 +158,7 @@ mod tests {
             claims: Vec::new(),
             claim_version: 0,
             keys: Vec::new(),
+            follow: Default::default(),
         });
         Rig {
             ctx: Context::default(),
@@ -172,7 +173,7 @@ mod tests {
     impl Rig {
         fn hear(&mut self, event: HostEvent) {
             self.events.send(event).unwrap();
-            let _ = self.editor.poll_plugin(&self.ctx, Some(&self.session));
+            self.editor.poll_plugin(&self.ctx, Some(&self.session));
         }
 
         fn turn(&mut self, device: DeviceId, value: f64) {
@@ -283,7 +284,7 @@ mod tests {
         assert!(rig.requests.try_recv().is_err(), "another device moved it");
         assert_eq!(rig.session.stamp(), before);
 
-        rig.editor.plugins.editor.as_mut().unwrap().phase = Phase::Saving;
+        rig.editor.plugins.editor.as_mut().unwrap().phase = Phase::ClosingWindow;
         assert!(rig.editor.remote_plugin(&rig.session).is_none());
         rig.turn(device, 0.5);
         rig.editor.watch_remote_plugin(&rig.session, &[(device, 8)]);

@@ -711,24 +711,6 @@ impl Request {
                         }
                         Placement::Insert(index) => index,
                         Placement::Replace(index) => {
-                            let current =
-                                values.get(index).ok_or("The device no longer exists.")?;
-                            if hosted(current)
-                                || matches!(
-                                    (
-                                        stage,
-                                        current["builtinKind"].as_i64(),
-                                        current["kind"].as_i64()
-                                    ),
-                                    (DeviceKind::Audio, Some(5 | 28), _)
-                                        | (DeviceKind::Midi, _, Some(6 | 7))
-                                )
-                            {
-                                return Err(
-                                    "Use an insertion gap next to a rack, hosted or Custom device."
-                                        .into(),
-                                );
-                            }
                             let device = session
                                 .device_id(track, stage, index)
                                 .ok_or("The device no longer exists.")?;
@@ -1334,6 +1316,60 @@ mod tests {
         assert!(session.rack_state(device).unwrap().chains.is_empty());
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.rack_state(device).unwrap(), inserted);
+    }
+
+    /// DeviceInsertService.Place (506-519) replaces any card, whatever it holds.
+    #[test]
+    fn f1799_drop_on_the_middle_of_a_card_replaces_racks_plugins_and_custom_effects() {
+        let effects = [
+            serde_json::json!({"builtinKind":5}),
+            serde_json::json!({"builtinKind":28}),
+            serde_json::json!({"builtinKind":-1,"pluginId":PluginId::Vst2(42).to_string(),
+                "bypassed":true}),
+        ];
+        let midi = [serde_json::json!({"kind":6}), serde_json::json!({"kind":7})];
+        let cases = (effects.into_iter().map(|card| (DeviceKind::Audio, card)))
+            .chain(midi.into_iter().map(|card| (DeviceKind::Midi, card)));
+        for (stage, card) in cases {
+            let mut track = serde_json::json!({"type":1,"instrument":{"kind":6}});
+            let list = match stage {
+                DeviceKind::Midi => "midiEffects",
+                _ => "devices",
+            };
+            track[list] = serde_json::json!([card]);
+            let document = ProjectDocument::new()
+                .with_manifest(serde_json::json!({"formatVersion":39,"tracks":[track]}))
+                .unwrap();
+            let mut session = ProjectSession::new(document);
+            let before = session.document().manifest().clone();
+            let track = session.track_id(0).unwrap();
+            let plan = Request {
+                stamp: session.stamp(),
+                source: Source::Builtin(stage, 0),
+                target: Target::Track {
+                    track,
+                    scene: 0,
+                    placement: Placement::Replace(0),
+                },
+            }
+            .plan(&session)
+            .unwrap_or_else(|error| panic!("{card}: {error}"));
+            assert!(plan.confirmation.is_some(), "{card}");
+            session.apply_manual(plan.stamp, &plan.commands).unwrap();
+            let values = stage_values(track_node(&session, track).unwrap(), stage);
+            assert_eq!(values.len(), 1, "{card}");
+            assert_eq!(
+                values[0][if stage == DeviceKind::Midi {
+                    "kind"
+                } else {
+                    "builtinKind"
+                }],
+                0,
+                "{card}"
+            );
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before, "{card}");
+        }
     }
 
     #[test]

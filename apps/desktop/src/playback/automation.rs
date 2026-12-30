@@ -153,7 +153,7 @@ impl Playback {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 impl Playback {
-    /// Whether the insert is still approved, enabled and playing the state in the project.
+    /// Whether the device is still approved, enabled and playing the state in the project.
     pub(super) fn plays_saved_state(
         &self,
         session: &ProjectSession,
@@ -167,10 +167,16 @@ impl Playback {
                     && same_binary(consent.binary.as_ref(), binding.binary.as_ref())
             })
             .and_then(|consent| resolve_consent(session, consent))
-            .is_some_and(|target| {
-                matches!(target, super::HostedTarget::Insert { effect, .. }
-                    if effect["bypassed"] != true
-                        && effect["state"].as_str() == binding.state.as_deref())
+            .is_some_and(|target| match target {
+                super::HostedTarget::Insert { effect, .. } => {
+                    effect["bypassed"] != true
+                        && effect["state"].as_str() == binding.state.as_deref()
+                }
+                super::HostedTarget::Rack(leaf) => {
+                    !leaf.bypassed
+                        && (binding.rack.as_ref())
+                            .is_some_and(|playing| playing.state == leaf.state)
+                }
             })
     }
 }

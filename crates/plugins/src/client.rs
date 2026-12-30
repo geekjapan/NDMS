@@ -27,13 +27,13 @@ mod windows;
 use windows::Process as Child;
 
 use crate::{
-    ApprovedBinary, AudioBlock, EditorInfo, EditorKeyEvent, MAX_EDITOR_KEYS, MidiEvent,
-    ParameterEvent, ParameterTiming, PluginDescriptor, PluginError, PluginId, PluginInfo,
-    PluginState, ProcessingObserver, ProcessingStatus, RegisteredUnit,
+    ApprovedBinary, AudioBlock, EditorInfo, EditorKeyEvent, EditorMoves, MAX_EDITOR_KEYS,
+    MidiEvent, ParameterEvent, ParameterTiming, PluginDescriptor, PluginError, PluginId,
+    PluginInfo, PluginState, ProcessingObserver, ProcessingStatus, RegisteredUnit,
     authority::Launch,
     wire::{
-        self, MAX_EVENTS, MAX_LISTED_UNITS, MAX_MIDI_EVENTS, OpenReply, Reply, Request, Response,
-        WORKER_ARGUMENT,
+        self, MAX_EDITOR_MOVES, MAX_EVENTS, MAX_LISTED_UNITS, MAX_MIDI_EVENTS, OpenReply, Reply,
+        Request, Response, WORKER_ARGUMENT,
     },
 };
 
@@ -725,6 +725,23 @@ impl PluginHost {
             return Err(PluginError::Protocol("too many native editor events"));
         }
         Ok((self.check_editor(window)?, events))
+    }
+
+    /// Read what changed in the plug-in since the last call. The first call after a window opens
+    /// or a state is restored reports only later changes.
+    pub fn take_editor_moves(&mut self) -> Result<EditorMoves, PluginError> {
+        let Reply::EditorMoves(moves) = self.process.request(&Request::TakeEditorMoves)? else {
+            return Err(PluginError::Protocol("expected plug-in editor moves"));
+        };
+        let known = |id: u32| self.info.parameters.iter().any(|info| info.id == id);
+        if moves.values.len() > MAX_EDITOR_MOVES
+            || moves.gestures.len() > MAX_EDITOR_MOVES
+            || (moves.values.iter()).any(|&(id, value)| !value.is_finite() || !known(id))
+            || moves.gestures.iter().any(|&(id, _)| !known(id))
+        {
+            return Err(PluginError::Protocol("invalid plug-in editor moves"));
+        }
+        Ok(moves)
     }
 
     /// Keep an isolated render instance active on behalf of its real editor.

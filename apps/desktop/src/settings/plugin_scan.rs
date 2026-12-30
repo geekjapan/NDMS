@@ -119,8 +119,60 @@ pub(crate) fn label(format: BinaryFormat) -> &'static str {
 }
 
 fn defaults(format: BinaryFormat, state_root: Option<&Path>) -> Vec<PathBuf> {
+    let os = std::env::consts::OS;
+    defaults_on(os, format, state_root, registered_vst2(), |name| {
+        std::env::var_os(name)
+    })
+}
+
+/// The folder other installers registered for VST2 (`Vst2ScanBackend.cpp` 145-156, 247).
+#[cfg(windows)]
+fn registered_vst2() -> Option<std::ffi::OsString> {
+    use std::{os::windows::ffi::OsStringExt as _, ptr::null_mut};
+    use windows_sys::{
+        Win32::System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+        },
+        core::w,
+    };
+    let mut value = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&value) as u32;
+    // SAFETY: only a string is accepted, and `bytes` is the size of the writable buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\VST"),
+            w!("VSTPluginsPath"),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    let length = value.iter().position(|&unit| unit == 0)?;
+    (status == 0 && length > 0).then(|| std::ffi::OsString::from_wide(&value[..length]))
+}
+
+#[cfg(not(windows))]
+fn registered_vst2() -> Option<std::ffi::OsString> {
+    None
+}
+
+fn defaults_on(
+    os: &str,
+    format: BinaryFormat,
+    state_root: Option<&Path>,
+    registered: Option<std::ffi::OsString>,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let home = || std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let home = || {
+        var(if os == "windows" {
+            "USERPROFILE"
+        } else {
+            "HOME"
+        })
+    };
     let mut add = |base: Option<std::ffi::OsString>, relative: &str| {
         if let Some(base) = base {
             let path = PathBuf::from(base).join(relative);
@@ -129,7 +181,7 @@ fn defaults(format: BinaryFormat, state_root: Option<&Path>) -> Vec<PathBuf> {
             }
         }
     };
-    match (std::env::consts::OS, format) {
+    match (os, format) {
         ("macos", format) => {
             let relative = match format {
                 BinaryFormat::Vst3 => "Library/Audio/Plug-Ins/VST3",
@@ -140,14 +192,15 @@ fn defaults(format: BinaryFormat, state_root: Option<&Path>) -> Vec<PathBuf> {
             add(Some("/".into()), relative);
         }
         ("windows", BinaryFormat::Vst3) => {
-            add(std::env::var_os("CommonProgramFiles"), "VST3");
-            add(std::env::var_os("LOCALAPPDATA"), "Programs/Common/VST3");
+            add(var("CommonProgramFiles"), "VST3");
+            add(var("LOCALAPPDATA"), "Programs/Common/VST3");
         }
         ("windows", BinaryFormat::Vst2) => {
-            let program_files = std::env::var_os("ProgramFiles");
+            add(registered.clone(), "");
+            let program_files = var("ProgramFiles");
             add(program_files.clone(), "Steinberg/VstPlugins");
             add(program_files, "VstPlugins");
-            add(std::env::var_os("CommonProgramFiles"), "VST2");
+            add(var("CommonProgramFiles"), "VST2");
         }
         (_, format) => {
             let folder = match format {
@@ -161,7 +214,7 @@ fn defaults(format: BinaryFormat, state_root: Option<&Path>) -> Vec<PathBuf> {
         }
     }
     if format == BinaryFormat::Vst2
-        && let Some(value) = std::env::var_os("VST_PATH")
+        && let Some(value) = var("VST_PATH")
     {
         for path in std::env::split_paths(&value) {
             add(Some(path.into_os_string()), "");
@@ -711,6 +764,41 @@ mod tests {
             assert!(found(&folder), "{os}");
             assert_eq!(found(&file), os == "windows", "{os}");
         }
+    }
+
+    /// `Vst2ScanBackend.cpp` 246-256 at ea4778c2.
+    #[test]
+    fn f1676_windows_searches_the_registered_vst2_folder_first() {
+        let root = std::env::temp_dir();
+        let var = |name: &str| match name {
+            "ProgramFiles" => Some(root.join("Programs").into_os_string()),
+            "CommonProgramFiles" => Some(root.join("Common").into_os_string()),
+            _ => None,
+        };
+        let paths = |registered: Option<&str>| {
+            defaults_on(
+                "windows",
+                BinaryFormat::Vst2,
+                None,
+                registered.map(|path| root.join(path).into_os_string()),
+                var,
+            )
+        };
+        let usual = [
+            root.join("Programs/Steinberg/VstPlugins"),
+            root.join("Programs/VstPlugins"),
+            root.join("Common/VST2"),
+        ];
+        assert_eq!(paths(None), usual);
+        let own = root.join("Own plug-ins");
+        assert_eq!(paths(Some("Own plug-ins"))[0], own);
+        assert_eq!(paths(Some("Own plug-ins"))[1..], usual);
+        // A registered usual folder moves to the front and is not searched twice.
+        let moved = paths(Some("Programs/VstPlugins"));
+        assert_eq!(moved, [&usual[1], &usual[0], &usual[2]].map(Clone::clone));
+        let registered = Some(own.into_os_string());
+        let vst3 = defaults_on("windows", BinaryFormat::Vst3, None, registered, var);
+        assert_eq!(vst3, [root.join("Common/VST3")]);
     }
 
     #[test]

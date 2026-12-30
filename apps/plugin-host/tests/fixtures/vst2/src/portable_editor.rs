@@ -100,6 +100,10 @@ impl FixtureEditor {
                     } else {
                         0.25
                     };
+                    let report = |opcode, value| {
+                        host(effect, opcode as i32, 0, 0, ptr::null_mut(), value);
+                    };
+                    report(HostOp::BeginEdit, 0.0);
                     *bytes = gain.to_le_bytes();
                     // An editor may report its edits from a thread of its own.
                     let address = effect as usize;
@@ -109,6 +113,7 @@ impl FixtureEditor {
                     })
                     .join()
                     .unwrap();
+                    report(HostOp::EndEdit, 0.0);
                     if host(
                         effect,
                         HostOp::SizeWindow as i32,

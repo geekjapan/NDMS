@@ -415,20 +415,19 @@ fn f2267_cached_then_requested_then_latest_pack_precede_normal_analysis() {
     let cancel = Cancellation::default();
     let mut record = Record::read(&paths[6], signature(&paths[6]).unwrap(), &cancel).unwrap();
     record.timbre = [0.625; 16];
-    save(
-        &cache,
-        &BTreeMap::from([(paths[6].clone(), record)]),
-        &cancel,
-    )
-    .unwrap();
+    save(&cache, &BTreeMap::from([(paths[6].clone(), record)])).unwrap();
     for i in [7, 5, 5] {
         ask.send(paths[i].clone()).unwrap();
     }
     let (send, results) = mpsc::sync_channel(10);
-    index(
-        paths[..7].to_vec(),
-        vec![root.join("New"), root.join("Old")],
+    let plan = Plan {
+        paths: paths[..7].to_vec(),
+        priority: vec![root.join("New"), root.join("Old")],
         requests,
+        readers: 1,
+    };
+    index(
+        plan,
         std::slice::from_ref(&root),
         Some(&cache),
         &cancel,

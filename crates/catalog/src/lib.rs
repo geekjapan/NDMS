@@ -6,7 +6,7 @@ mod payload;
 mod saved;
 mod source;
 mod store;
-pub use store::space::readable_size;
+pub use store::space::{free_space, readable_size};
 
 use std::{
     io,

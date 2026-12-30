@@ -1057,10 +1057,36 @@ impl Desktop {
         self.device_editor.follow_automation_recording(writing);
     }
 
-    pub(crate) fn record_hosted_moves(&mut self) {
+    pub(crate) fn record_hosted_moves(&mut self, ctx: &Context) {
         let commands = self.device_editor.take_recorded_moves();
         if !commands.is_empty() {
             self.controller_parameter_commands(commands);
+        }
+        for (command, released) in self.device_editor.take_touched_moves() {
+            self.record_hosted_touch(ctx, &command, released);
+        }
+    }
+
+    /// Write a knob of a plug-in's card or window until the hand lets go, as a mouse gesture in
+    /// `AutomationOps::beginAutomationWrite` does (EngineAutomationWrite.cpp 178-229).
+    fn record_hosted_touch(&mut self, ctx: &Context, command: &Command, released: bool) {
+        let Some(session) = self.workspace.as_ref().map(|workspace| &workspace.session) else {
+            return;
+        };
+        let stamp = session.stamp();
+        let Some((target, _)) = session.recordable_parameter(command) else {
+            return;
+        };
+        let touched = (self.parameter_recording.latched.iter())
+            .any(|pass| pass.target == target && pass.hardware_touch);
+        if released && !touched {
+            // A click ends before the first sample, and writes a step.
+            self.record_parameter_release(Some(stamp), std::slice::from_ref(command), ctx);
+            return;
+        }
+        self.sample_hardware_fader(stamp, command);
+        if released {
+            self.release_hardware_fader(target, ctx);
         }
     }
 

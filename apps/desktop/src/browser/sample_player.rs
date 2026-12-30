@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    Arc, OnceLock,
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
@@ -337,10 +337,17 @@ pub(super) struct Player {
 }
 
 struct Load {
-    // A prefix can start playback, but only a successful scan publishes the waveform.
-    playable: Arc<OnceLock<Sample>>,
+    /// The start of a long file, which can play while the rest is read.
+    head: Option<Sample>,
+    progress: Receiver<Progress>,
     result: Receiver<Result<Sample, String>>,
     cancelled: Arc<AtomicBool>,
+}
+
+enum Progress {
+    Head(Box<Sample>),
+    /// The waveform so far (PreviewPlayer.cs 826-833).
+    Waveform(Waveform),
 }
 
 impl Drop for Load {
@@ -367,7 +374,7 @@ impl Sample {
     fn load(
         source: PathBuf,
         cancelled: &AtomicBool,
-        playable: impl FnOnce(Self),
+        progress: impl Fn(Progress),
     ) -> Result<Self, String> {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Audition cancelled.".into());
@@ -399,21 +406,22 @@ impl Sample {
                 .overview(
                     PREVIEW_HEAD_FRAMES,
                     || cancelled.load(Ordering::Relaxed),
-                    |head, frame_count| {
+                    |head, frame_count, encoding| {
                         if !cancelled.load(Ordering::Relaxed) && signature(&source) == Some(before)
                         {
-                            playable(Self::with_waveform(
+                            progress(Progress::Head(Box::new(Self::with_waveform(
                                 head.clone(),
                                 Waveform {
                                     frame_count,
                                     levels: Vec::new(),
                                 },
                                 channels,
-                                None,
+                                encoding,
                                 Some((source.clone(), before)),
-                            ));
+                            ))));
                         }
                     },
+                    |waveform| progress(Progress::Waveform(waveform)),
                 )
                 .map_err(|err| err.to_string())?;
             Self::with_waveform(
@@ -567,6 +575,13 @@ impl Player {
         self.load = None;
     }
 
+    /// The selected sample, or what has been read of it.
+    fn shown(&self) -> Option<&Sample> {
+        self.sample
+            .as_ref()
+            .or_else(|| self.load.as_ref()?.head.as_ref())
+    }
+
     fn position(&self) -> Option<f64> {
         self.voice
             .as_ref()
@@ -594,7 +609,7 @@ impl Player {
             self.sample = None;
             self.voice = None;
         }
-        if let (Some(sample), Some(voice)) = (&self.sample, &self.voice)
+        if let (Some(sample), Some(voice)) = (self.shown(), &self.voice)
             && voice.seek((sample.waveform.frame_count as f64 * fraction) as u64)
         {
             return;
@@ -628,16 +643,15 @@ impl Player {
             let (sender, result) = mpsc::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = cancelled.clone();
-            let playable = Arc::new(OnceLock::new());
-            let worker_playable = playable.clone();
+            let (step, progress) = mpsc::channel();
             let source = source.clone();
             let ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("ndms-sample-preview".into())
                 .spawn(move || {
                     if sender
-                        .send(Sample::load(source, &worker_cancelled, |sample| {
-                            let _ = worker_playable.set(sample);
+                        .send(Sample::load(source, &worker_cancelled, |progress| {
+                            let _ = step.send(progress);
                             ctx.request_repaint();
                         }))
                         .is_ok()
@@ -647,12 +661,23 @@ impl Player {
                 })
                 .map_err(|error| error.to_string())?;
             self.load = Some(Load {
-                playable,
+                head: None,
+                progress,
                 result,
                 cancelled,
             });
         }
-        if let Some(load) = &self.load {
+        if let Some(load) = &mut self.load {
+            for progress in load.progress.try_iter() {
+                match progress {
+                    Progress::Head(head) => load.head = Some(*head),
+                    Progress::Waveform(waveform) => {
+                        if let Some(head) = &mut load.head {
+                            head.waveform = waveform;
+                        }
+                    }
+                }
+            }
             match load.result.try_recv() {
                 Ok(sample) => {
                     self.load = None;
@@ -666,13 +691,12 @@ impl Player {
                 }
             }
         }
-        if let Some(sample) = self
-            .sample
-            .as_ref()
-            .or_else(|| self.load.as_ref()?.playable.get())
-            && let Some(fraction) = self.play_from.take()
+        if let Some(fraction) = self.play_from
+            && let Some(sample) = self.shown()
         {
-            self.voice = Some(sample.start(playback, fraction, preferences)?);
+            let voice = sample.start(playback, fraction, preferences);
+            self.play_from = None;
+            self.voice = Some(voice?);
         }
         if self.voice.as_ref().is_some_and(SamplePreview::read_failed) {
             self.load = None;
@@ -697,7 +721,7 @@ impl Player {
         let room = ui.available_width()
             - text_width(ui, name.clone(), TextStyle::Body)
             - ui.spacing().item_spacing.x;
-        let facts = self.sample.as_ref().and_then(|sample| {
+        let facts = self.shown().and_then(|sample| {
             let short = |parts: usize| {
                 let (end, _) = sample.metadata.match_indices(" · ").nth(parts - 1)?;
                 Some(&sample.metadata[..end])
@@ -729,7 +753,7 @@ impl Player {
         spectrum: Option<&mut bool>,
     ) -> bool {
         let tr = &Translation::shared(ui.ctx());
-        if let (Some(spectrum), Some(sample)) = (spectrum.as_deref(), &self.sample)
+        if let (Some(spectrum), Some(sample)) = (spectrum.as_deref(), self.shown())
             && let Some(fraction) =
                 waveform(ui, sample, self.position(), *spectrum, self.voice.as_ref())
         {
@@ -747,12 +771,12 @@ impl Player {
             if ui.add(theme::quiet_button(label)).clicked() {
                 self.toggle();
             }
-            let now = match &self.sample {
+            let now = match self.shown() {
                 Some(_) => clock(self.position().unwrap_or(0.)),
                 None if self.error.is_none() => tr.text("Loading…").to_owned(),
                 None => "—".into(),
             };
-            let total = self.sample.as_ref().map_or_else(String::new, |sample| {
+            let total = self.shown().map_or_else(String::new, |sample| {
                 let hundredths = sample.waveform.frame_count * 100 / u64::from(sample.rate);
                 format!(" / {}", format_clock(hundredths))
             });
@@ -831,7 +855,11 @@ pub(super) fn waveform(
             .waveform
             .levels
             .iter()
-            .find(|level| level.peaks.len() <= limit)?;
+            // The columns of the whole file, however much of it has been read.
+            .find(|level| {
+                let columns = sample.waveform.frame_count.div_ceil(level.frames_per_peak);
+                columns <= limit as u64
+            });
         let channel_height = plot.height() / f32::from(sample.channels);
         let played = theme::role("Accent");
         let ahead = theme::role("TextSecondary");
@@ -847,6 +875,8 @@ pub(super) fn waveform(
                 middle,
                 Stroke::new(0.5, theme::role("GridBeat")),
             );
+            // Nothing of a long file has been read yet.
+            let Some(level) = level else { continue };
             for (index, peak) in level.peaks.iter().enumerate() {
                 let start = level.frames_per_peak * index as u64;
                 let end = (start + level.frames_per_peak).min(sample.waveform.frame_count);
@@ -1151,6 +1181,99 @@ mod tests {
         assert!(!player.playing());
         std::fs::write(&source, b"replaced").unwrap();
         assert!(read(0, 1).is_none());
+    }
+
+    /// `PreviewPlayer.cs` 813-852 at ea4778c2: the facts first, then the waveform bit by bit.
+    #[test]
+    fn f1769_a_long_file_fills_its_waveform_while_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().canonicalize().unwrap().join("long.wav");
+        let pcm = vec![0x10; 60 * 48_000 * 2];
+        crate::browser::tests::write_test_wav(&source, 48_000, 1, 1, 16, &pcm);
+        let first = std::cell::RefCell::new(None);
+        let decoded = Sample::load(source.clone(), &AtomicBool::new(false), |progress| {
+            first.borrow_mut().get_or_insert(progress);
+        })
+        .unwrap();
+        let head = first.into_inner().unwrap();
+        assert!(matches!(&head, Progress::Head(head) if head.metadata == decoded.metadata));
+
+        let (step, progress) = mpsc::channel();
+        let (_worker, result) = mpsc::channel();
+        let mut player = Player {
+            source: Some(source),
+            load: Some(Load {
+                head: None,
+                progress,
+                result,
+                cancelled: Arc::default(),
+            }),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut playback = Playback::default();
+        // The columns painted, as places in the well from 0 to 1, and the text.
+        let mut draw = |player: &mut Player, events: Vec<Event>| {
+            player
+                .update(&ctx, &Preferences::default(), &mut playback)
+                .unwrap();
+            let size = Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 140.));
+            let raw = RawInput {
+                screen_rect: Some(size),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    player.show_name(ui, "long.wav");
+                    player.show(ui, &mut Preferences::default(), Some(&mut false));
+                });
+            });
+            let mut well = Rect::NOTHING;
+            let mut columns = Vec::new();
+            let mut text = String::new();
+            for shape in output.shapes {
+                match shape.shape {
+                    Shape::Rect(rect) if rect.fill == theme::WELL => well = rect.rect,
+                    Shape::LineSegment { points, .. } if points[0].x == points[1].x => {
+                        columns.push((points[0].x - well.left()) / well.width());
+                    }
+                    Shape::Text(shape) => text += shape.galley.text(),
+                    _ => {}
+                }
+            }
+            (columns, text, well)
+        };
+        let (columns, text, _) = draw(&mut player, vec![]);
+        assert!(columns.is_empty() && text.contains("Loading…"), "{text}");
+        step.send(head).unwrap();
+        let (columns, text, well) = draw(&mut player, vec![]);
+        assert!(columns.is_empty(), "{columns:?}");
+        for shown in ["1:00.00 · 48k · 16-bit · M", " / 1:00.00"] {
+            assert!(text.contains(shown), "{text}");
+        }
+        // A click plays from its place before any of the waveform is there.
+        for pressed in [true, false] {
+            let pos = well.center();
+            let press = Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(&mut player, vec![Event::PointerMoved(pos), press]);
+        }
+        assert!((player.play_from.take().unwrap() - 0.5).abs() < 0.02);
+        let mut half = decoded.waveform.clone();
+        for level in &mut half.levels {
+            level.peaks.truncate(level.peaks.len() / 2);
+        }
+        step.send(Progress::Waveform(half)).unwrap();
+        let (columns, ..) = draw(&mut player, vec![]);
+        let last = columns.iter().copied().fold(0.0, f32::max);
+        assert!(columns.len() > 20 && (0.45..0.55).contains(&last), "{last}");
+        assert!(player.sample.is_none());
     }
 
     #[test]

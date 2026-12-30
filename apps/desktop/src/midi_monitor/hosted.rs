@@ -21,6 +21,7 @@ pub(crate) struct Address {
     pub parameter: u32,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Edit {
     pub address: Address,
     pub normalized: f64,

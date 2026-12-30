@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Context, Ui};
 use ndms_analysis::{Cancellation, Candidate, Job, Timbre};
@@ -100,7 +101,28 @@ impl Record {
         })
     }
 
+    /// This version of the file cannot be read, so later scans leave it alone.
+    fn failed(signature: Signature) -> Self {
+        Self {
+            signature,
+            duration: 0.0,
+            bpm: 0.0,
+            key: (-1, 0, 0.0),
+            tail_ratio: 0.0,
+            timbre: [0.0; 16],
+        }
+    }
+
+    fn unreadable(&self) -> bool {
+        self.duration == 0.0
+    }
+
     fn indexed(&self, path: &Path, root: Option<&Path>) -> Option<Indexed> {
+        let valid =
+            self.duration > 0.0 && self.bpm >= 0.0 && (0.0..=4.0).contains(&self.tail_ratio);
+        if !valid {
+            return None;
+        }
         let stats = SampleSummary {
             duration: self.duration,
             bpm: self.bpm,
@@ -123,7 +145,7 @@ fn load(path: &Path) -> Option<Records> {
     serde_json::from_reader(BufReader::new(file.take(128 * 1024 * 1024))).ok()
 }
 
-fn save(path: &Path, records: &Records, cancel: &Cancellation) -> std::io::Result<()> {
+fn save(path: &Path, records: &Records) -> std::io::Result<()> {
     let parent = path.parent().expect("index directory");
     fs::create_dir_all(parent)?;
     let temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -132,10 +154,33 @@ fn save(path: &Path, records: &Records, cancel: &Cancellation) -> std::io::Resul
         serde_json::to_writer(&mut writer, records)?;
         writer.flush()?;
     }
-    if !cancel.is_cancelled() {
-        temp.persist(path).map_err(|error| error.error)?;
-    }
+    temp.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// A save writes every record, so a large library saves less often (SampleLibraryIndex.cs 40-47).
+fn save_interval(records: usize) -> Duration {
+    Duration::from_secs_f64((records as f64 / 2000.0).max(5.0))
+}
+
+/// How many files the scan reads at the same time (SampleLibraryIndex.cs 249).
+fn readers() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 4))
+}
+
+/// Playback and the window go first (BackgroundIo.cs, SampleLibraryIndex.cs 151). On Linux the
+/// disk priority follows this one. macOS keeps the usual priority, as .NET does there.
+fn yield_to_playback() {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::process::setpriority_process(None, 19);
+    #[cfg(windows)]
+    // SAFETY: the pseudo handle of the calling thread is always valid.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 }
 
 enum Update {
@@ -143,18 +188,35 @@ enum Update {
     Finished(bool),
 }
 
-fn index(
+struct Queue {
+    pending: BTreeSet<(usize, String, PathBuf)>,
+    requests: mpsc::Receiver<PathBuf>,
+}
+
+struct Results {
+    records: Records,
+    saved: Instant,
+}
+
+struct Plan {
     paths: Vec<PathBuf>,
     priority: Vec<PathBuf>,
     requests: mpsc::Receiver<PathBuf>,
+    readers: usize,
+}
+
+/// Cancelling ends the scan early. What it has read stays in the cache.
+fn index(
+    plan: Plan,
     roots: &[PathBuf],
     cache: Option<&Path>,
     cancel: &Cancellation,
     send: mpsc::SyncSender<Update>,
 ) {
+    yield_to_playback();
     let mut old = cache.and_then(load).unwrap_or_default();
     let mut records = Records::new();
-    let mut changed = old.len() != paths.len();
+    let priority = plan.priority;
     let order = |path: PathBuf| {
         let rank = priority
             .iter()
@@ -162,69 +224,124 @@ fn index(
             .unwrap_or(priority.len());
         (rank, path.to_string_lossy().to_lowercase(), path)
     };
+    let root = |path: &Path| {
+        (roots.iter())
+            .find(|root| path.starts_with(root))
+            .map(PathBuf::as_path)
+    };
     let mut pending = BTreeSet::new();
     // Publish cached facts before decoding new files. A cache entry alone grants no access.
-    for path in paths {
+    for path in plan.paths {
         if cancel.is_cancelled() {
             return;
         }
-        let cached = old.remove(&path).filter(|r| {
-            r.duration > 0.
-                && r.bpm >= 0.
-                && (0.0..=4.0).contains(&r.tail_ratio)
-                && Some(r.signature) == signature(&path)
+        let cached = (old.remove(&path)).filter(|r| Some(r.signature) == signature(&path));
+        let known = cached.and_then(|record| {
+            let item = record.indexed(&path, root(&path));
+            (item.is_some() || record.unreadable()).then_some((record, item))
         });
-        if let Some(record) = cached
-            && let Some(item) = record.indexed(
-                &path,
-                roots
-                    .iter()
-                    .find(|root| path.starts_with(root))
-                    .map(PathBuf::as_path),
-            )
-        {
+        if let Some((record, item)) = known {
             records.insert(path.clone(), record);
-            if send.send(Update::File(path, Some(item))).is_err() {
+            if send.send(Update::File(path, item)).is_err() {
                 return;
             }
         } else {
-            changed = true;
             pending.insert(order(path));
         }
     }
-    drop(old);
-    while !pending.is_empty() {
-        if cancel.is_cancelled() {
-            return;
-        }
+    // An unplugged drive keeps its results for its return. A folder without approval does not.
+    let away: Vec<_> = roots.iter().filter(|root| !root.is_dir()).collect();
+    let forgotten = old.len();
+    old.retain(|path, _| away.iter().any(|root| path.starts_with(root)));
+    let changed = !pending.is_empty() || old.len() != forgotten;
+    records.append(&mut old);
+
+    let readers = plan.readers.min(pending.len());
+    let queue = Mutex::new(Queue {
+        pending,
+        requests: plan.requests,
+    });
+    let results = Mutex::new(Results {
+        records,
+        saved: Instant::now(),
+    });
+    let next = || {
+        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let Queue { pending, requests } = &mut *queue;
         // Requests can only reorder this scan, never add files to it.
-        let next = requests
+        let asked = requests
             .try_iter()
             .find_map(|path| pending.take(&order(path)));
-        let (_, _, path) = next
-            .or_else(|| pending.pop_first())
-            .expect("pending sample");
-        let result = signature(&path).and_then(|current| {
-            let record = Record::read(&path, current, cancel)?;
-            let root = roots.iter().find(|root| path.starts_with(root));
-            let result = record.indexed(&path, root.map(PathBuf::as_path))?;
-            if path.to_str().is_some() {
-                records.insert(path.clone(), record);
+        asked.or_else(|| pending.pop_first()).map(|(.., path)| path)
+    };
+    let read = || {
+        yield_to_playback();
+        while let Some(path) = next() {
+            let current = signature(&path);
+            let record = current.and_then(|current| Record::read(&path, current, cancel));
+            if cancel.is_cancelled() {
+                return;
             }
-            Some(result)
-        });
-        if send.send(Update::File(path, result)).is_err() {
-            return;
+            let item = (record.as_ref()).and_then(|record| record.indexed(&path, root(&path)));
+            let record = record
+                .filter(|_| item.is_some())
+                .or_else(|| current.map(Record::failed));
+            if let Some(record) = record
+                && path.to_str().is_some()
+                && signature(&path) == Some(record.signature)
+            {
+                let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
+                results.records.insert(path.clone(), record);
+                if results.saved.elapsed() >= save_interval(results.records.len()) {
+                    // The last save reports a failure.
+                    let _ = cache.map(|cache| save(cache, &results.records));
+                    results.saved = Instant::now();
+                }
+            }
+            if send.send(Update::File(path, item)).is_err() {
+                return;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..readers {
+            // Without a second thread the scan still ends, one file at a time.
+            let _ = std::thread::Builder::new()
+                .name("sample-analysis".into())
+                .spawn_scoped(scope, read);
+        }
+        if readers > 0 {
+            read();
+        }
+    });
+    let records = results
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .records;
+    let saved = !changed || cache.is_none_or(|path| save(path, &records).is_ok());
+    if !cancel.is_cancelled() {
+        let _ = send.send(Update::Finished(saved));
+    }
+}
+
+/// Waits on drop, so that quitting keeps what the scan has read.
+#[derive(Default)]
+struct Scan(Option<JoinHandle<()>>);
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
         }
     }
-    let saved = !changed || cache.is_none_or(|path| save(path, &records, cancel).is_ok());
-    let _ = send.send(Update::Finished(saved));
 }
 
 struct Worker {
     prioritize: mpsc::SyncSender<PathBuf>,
     cancel: Arc<Cancellation>,
     receive: mpsc::Receiver<Update>,
+    // The last field: a scan that waits to send must lose its receiver first.
+    thread: Scan,
 }
 
 impl Drop for Worker {
@@ -285,6 +402,11 @@ pub(super) struct Index {
     entries: Arc<Entries>,
     ranking: Option<Ranking>,
     worker: Option<Worker>,
+    /// The scan before this one. Its last save comes before the next scan reads the cache.
+    previous: Scan,
+    /// Read one file after another, so that a test sees the order in which files are taken.
+    #[cfg(test)]
+    in_order: bool,
     refresh: Option<Vec<PathBuf>>,
     priority: Vec<PathBuf>,
     skipped: BTreeSet<PathBuf>,
@@ -315,7 +437,9 @@ impl Index {
     }
 
     pub(super) fn reset(&mut self, roots: Vec<PathBuf>) {
-        self.worker = None;
+        if let Some(mut worker) = self.worker.take() {
+            self.previous = std::mem::take(&mut worker.thread);
+        }
         self.refresh = Some(roots);
         self.entries = Arc::default();
         self.ranking = None;
@@ -355,24 +479,28 @@ impl Index {
             let (send, receive) = mpsc::sync_channel(INDEX_BATCH);
             let cancel = Arc::new(Cancellation::default());
             let token = cancel.clone();
+            let previous = std::mem::take(&mut self.previous);
+            let readers = readers();
+            #[cfg(test)]
+            let readers = if self.in_order { 1 } else { readers };
             match std::thread::Builder::new()
                 .name("sample-index".into())
                 .spawn(move || {
-                    index(
+                    drop(previous);
+                    let plan = Plan {
                         paths,
                         priority,
                         requests,
-                        &roots,
-                        cache.as_deref(),
-                        &token,
-                        send,
-                    )
+                        readers,
+                    };
+                    index(plan, &roots, cache.as_deref(), &token, send)
                 }) {
-                Ok(_) => {
+                Ok(thread) => {
                     self.worker = Some(Worker {
                         cancel,
                         receive,
                         prioritize,
+                        thread: Scan(Some(thread)),
                     });
                     ctx.request_repaint();
                     return;
@@ -469,6 +597,7 @@ impl Index {
                 cancel: Default::default(),
                 receive,
                 prioritize,
+                thread: Scan::default(),
             }),
             skipped: skipped.into_iter().collect(),
             total,
@@ -758,6 +887,7 @@ impl Filter {
 
     fn caption(self, tr: &Translation) -> String {
         match (self.min > 0., self.max > 0.) {
+            (true, true) if (self.min - self.max).abs() < 0.05 => bpm(self.min).to_string(),
             (true, true) => format!("{}–{}", bpm(self.min), bpm(self.max)),
             (true, false) => format!("≥ {}", bpm(self.min)),
             (false, true) => format!("≤ {}", bpm(self.max)),
@@ -782,7 +912,26 @@ mod tests {
     use ndms_media::Audio;
     use ndms_project::ProjectDocument;
     use ndms_session::ProjectSession;
-    use std::time::Instant;
+
+    /// `SampleFilter.cs` 34-44 at ea4778c2.
+    #[test]
+    fn f1791_equal_tempo_bounds_read_as_one_value() {
+        let tr = Translation::default();
+        let caption = |min, max| {
+            let filter = Filter {
+                min,
+                max,
+                ..Default::default()
+            };
+            filter.caption(&tr)
+        };
+        assert_eq!(caption(120., 120.), "120");
+        assert_eq!(caption(127.96, 128.), "128");
+        assert_eq!(caption(120., 128.), "120–128");
+        assert_eq!(caption(120., 0.), "≥ 120");
+        assert_eq!(caption(0., 90.), "≤ 90");
+        assert_eq!(caption(0., 0.), "BPM");
+    }
 
     pub(super) fn write(path: &Path, samples: usize, phase: f32) {
         Audio {
@@ -1165,6 +1314,7 @@ mod tests {
             Entry::new(other, String::new()),
             Entry::new(first.clone(), String::new()),
         ];
+        browser.index.in_order = true;
         browser.index.reset(vec![root]);
         browser.index.pump(&ctx, &browser.library, None);
         let worker = browser.index.worker.as_ref().unwrap();
@@ -1217,6 +1367,120 @@ mod tests {
                 assert_eq!(browser.index.facts(path).unwrap().kind, SampleKind::Loop);
             }
         }
+    }
+
+    /// Run one scan to its end. Returns the delivered paths with whether they have facts.
+    fn scan(paths: &[PathBuf], roots: &[PathBuf], cache: &Path) -> Vec<(PathBuf, bool)> {
+        let (send, receive) = mpsc::sync_channel(64);
+        let (_ask, requests) = mpsc::channel();
+        let cancel = Cancellation::default();
+        let plan = Plan {
+            paths: paths.to_vec(),
+            priority: vec![],
+            requests,
+            readers: 2,
+        };
+        index(plan, roots, Some(cache), &cancel, send);
+        let mut results: Vec<_> = (receive.into_iter())
+            .filter_map(|update| match update {
+                Update::File(path, item) => Some((path, item.is_some())),
+                Update::Finished(saved) => {
+                    assert!(saved);
+                    None
+                }
+            })
+            .collect();
+        results.sort();
+        results
+    }
+
+    #[test]
+    fn f1791_a_large_library_saves_less_often() {
+        for (records, seconds) in [(0, 5), (10_000, 5), (40_000, 20)] {
+            assert_eq!(save_interval(records), Duration::from_secs(seconds));
+        }
+        assert!((1..=4).contains(&readers()));
+    }
+
+    #[test]
+    fn f1791_quitting_during_a_scan_keeps_what_it_has_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let entries: Vec<_> = (0..24)
+            .map(|number| root.join(format!("{number:02}.wav")))
+            .inspect(|path| write(path, 48_000, 0.08))
+            .map(|path| Entry::new(path, String::new()))
+            .collect();
+        let ctx = Context::default();
+        let mut idx = Index::default();
+        idx.reset(vec![root.clone()]);
+        let limit = Instant::now() + Duration::from_secs(15);
+        while idx.entries.len() < 2 {
+            idx.pump(&ctx, &entries, Some(&root));
+            assert!(Instant::now() < limit);
+        }
+        let read: Vec<_> = idx.entries.keys().cloned().collect();
+        let unfinished = idx.worker.is_some();
+        drop(idx);
+        let saved = load(&root.join("sample-index-v1.json")).unwrap_or_default();
+        assert!(unfinished, "the scan ended too early for this check");
+        assert!(read.iter().all(|path| saved.contains_key(path)));
+    }
+
+    #[test]
+    fn f1791_an_unplugged_folder_keeps_its_results_and_a_removed_one_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cache = root.join("cache.json");
+        let [here, drive] = ["Here", "Drive"].map(|name| root.join(name));
+        let [near, far] = [here.join("Hit.wav"), drive.join("Hit.wav")];
+        for path in [&near, &far] {
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            write(path, 480, 0.08);
+        }
+        let roots = [here.clone(), drive.clone()];
+        scan(&[near.clone(), far.clone()], &roots, &cache);
+        let mut records = load(&cache).unwrap();
+        records.get_mut(&far).unwrap().timbre = [0.625; 16];
+        fs::write(&cache, serde_json::to_vec(&records).unwrap()).unwrap();
+
+        let away = root.join("Unplugged");
+        fs::rename(&drive, &away).unwrap();
+        let found = scan(std::slice::from_ref(&near), &roots, &cache);
+        assert_eq!(found, [(near.clone(), true)]);
+        assert_eq!(load(&cache).unwrap()[&far].timbre, [0.625; 16]);
+
+        // A deleted file of a folder that is there is forgotten.
+        fs::rename(&away, &drive).unwrap();
+        let found = scan(&[near.clone(), far.clone()], &roots, &cache);
+        assert_eq!(found, [(far.clone(), true), (near.clone(), true)]);
+        assert_eq!(load(&cache).unwrap()[&far].timbre, [0.625; 16]);
+        scan(std::slice::from_ref(&near), &roots, &cache);
+        assert!(!load(&cache).unwrap().contains_key(&far));
+
+        // So is everything in a folder whose approval ended.
+        scan(&[near.clone(), far.clone()], &roots, &cache);
+        fs::rename(&drive, &away).unwrap();
+        scan(std::slice::from_ref(&near), &[here], &cache);
+        assert!(!load(&cache).unwrap().contains_key(&far));
+    }
+
+    #[test]
+    fn f1791_an_unreadable_sample_is_tried_once_until_it_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cache = root.join("cache.json");
+        let path = root.join("Broken.wav");
+        fs::write(&path, b"RIFF not a sample").unwrap();
+        let roots = [root];
+        let paths = [path.clone()];
+        for _ in 0..2 {
+            assert_eq!(scan(&paths, &roots, &cache), [(path.clone(), false)]);
+            assert_eq!(load(&cache).unwrap()[&path].duration, 0.0);
+        }
+        fs::remove_file(&path).unwrap();
+        write(&path, 480, 0.08);
+        assert_eq!(scan(&paths, &roots, &cache), [(path.clone(), true)]);
     }
 
     #[test]
@@ -1315,7 +1579,7 @@ mod tests {
         assert_eq!(b.index.filter.kind, Some(SampleKind::Loop));
         // A distinctive cached fingerprint must survive a restart without re-analysis.
         records.get_mut(&anchor).unwrap().timbre = [0.625; 16];
-        save(&cache, &records, &Cancellation::default()).unwrap();
+        save(&cache, &records).unwrap();
         let mut other = BrowserState::default();
         other.configure(Some(root));
         other.set_pack_roots(&ctx, vec![pack]);

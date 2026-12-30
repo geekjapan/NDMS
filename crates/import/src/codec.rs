@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use ndms_media::{Audio, WavEncoding, WavReader};
 use symphonia::core::audio::SampleBuffer;
@@ -18,6 +19,9 @@ use crate::ImportError;
 
 mod aiff;
 use aiff::AiffReader;
+
+/// How often an overview tells what it has read (PreviewPlayer.cs 827).
+const OVERVIEW_STEP: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputFormat {
@@ -589,11 +593,13 @@ impl Preview {
     /// Scan the entire file for display and keep only a bounded prefix for playback.
     /// Publish the prefix once when the playable length is known and the file is longer
     /// than the prefix. A player can then start while the remaining peaks are computed.
+    /// `progress` then gets the peaks so far from time to time (PreviewPlayer.cs 826-833).
     pub fn overview(
         self,
         prefix_frames: usize,
         cancelled: impl Fn() -> bool,
-        prefix_ready: impl FnOnce(&Audio, u64),
+        prefix_ready: impl FnOnce(&Audio, u64, Option<WavEncoding>),
+        mut progress: impl FnMut(crate::Waveform),
     ) -> Result<(Audio, crate::Waveform, Option<WavEncoding>), ImportError> {
         let encoding = match &self.blocks.source {
             BlockSource::Wav(reader) => Some(reader.encoding()),
@@ -609,6 +615,7 @@ impl Preview {
             .filter(|total| *total > prefix_frames as u64 && prefix_frames != 0)
             .map(|total| (prefix_ready, total));
         let mut peaks = crate::waveform::WaveformBuilder::preview();
+        let mut growing = None;
         self.blocks.read(|block| {
             if cancelled() {
                 return Err(io::Error::from(io::ErrorKind::Interrupted).into());
@@ -622,9 +629,17 @@ impl Preview {
             if prefix.frames.len() == prefix_frames
                 && let Some((callback, total)) = ready.take()
             {
-                callback(&prefix, total);
+                callback(&prefix, total, encoding);
+                growing = Some((total, Instant::now()));
             }
-            peaks.push(&block.frames)
+            peaks.push(&block.frames)?;
+            if let Some((total, shown)) = &mut growing
+                && shown.elapsed() >= OVERVIEW_STEP
+            {
+                progress(peaks.so_far(*total));
+                *shown = Instant::now();
+            }
+            Ok(())
         })?;
         Ok((prefix, peaks.finish(), encoding))
     }

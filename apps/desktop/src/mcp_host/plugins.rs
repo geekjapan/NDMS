@@ -109,7 +109,7 @@ impl Grants {
                 ui.label(if action.open {
                     format!("Open the native editor for {plugin}?")
                 } else {
-                    format!("Close the native editor for {plugin} without saving?")
+                    format!("Close the native editor for {plugin}?")
                 });
                 ui.horizontal(|ui| {
                     if ui
@@ -124,7 +124,7 @@ impl Grants {
                 });
             });
         match decision {
-            Some(true) => editor.mcp_plugin_editor(request, session),
+            Some(true) => editor.mcp_plugin_editor(ctx, request, session),
             Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
             None => self.editor_request = Some(request),
         }

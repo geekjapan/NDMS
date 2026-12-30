@@ -719,14 +719,15 @@ impl Playback {
         })
     }
 
-    /// Approved plug-ins outside racks, on tracks and on Master.
-    pub(crate) fn insert_hosted_approvals(
+    /// Every approved plug-in, on tracks, on Master and in racks.
+    pub(crate) fn all_hosted_approvals(
         &self,
         session: &ProjectSession,
     ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
         self.hosted_approvals(session, |owner| match owner {
-            HostedOwner::Track { device, .. } | HostedOwner::Master(device) => Some(device),
-            HostedOwner::Rack { .. } => None,
+            HostedOwner::Track { device, .. }
+            | HostedOwner::Master(device)
+            | HostedOwner::Rack { device, .. } => Some(device),
         })
     }
 

@@ -817,6 +817,16 @@ impl Language {
             "The open plug-in editor may have unsaved settings." => {
                 "開いているプラグインエディターに未保存の設定がある場合があります。"
             }
+            "Unload plug-in parameters" => "プラグインのパラメーターを閉じる",
+            "Close this editor and its separate plug-in process. The project keeps the settings." => {
+                "このエディターと別プロセスのプラグインを閉じます。設定はプロジェクトに残ります。"
+            }
+            "Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor." => {
+                "MIDI コントロールを学習するにはプラグインのパラメーターを読み込んでください。学習済みの操作はエディターを閉じた再生中でも動作します。"
+            }
+            "Review closing the plug-in editor?" => {
+                "プラグインエディターを閉じる操作を確認しますか？"
+            }
             "Choose again to use the inherited color" => "もう一度選ぶと継承した色に戻ります",
             "Captured" => "キャプチャ",
             "Track diagram" => "トラックの配線図",

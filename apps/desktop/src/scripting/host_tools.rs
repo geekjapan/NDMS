@@ -130,7 +130,7 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         ui.strong(if name == "open_plugin_editor" {
             "Review opening a native plug-in editor?"
         } else {
-            "Review closing the plug-in editor without saving?"
+            loc("Review closing the plug-in editor?")
         });
         ui.monospace(args.to_string());
         return ["Review editor", "Cancel"];

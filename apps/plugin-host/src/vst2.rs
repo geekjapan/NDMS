@@ -3,9 +3,10 @@
 use crate::backend::PluginBackend;
 use libloading::Library;
 use ndms_plugins::{
-    AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
-    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
-    SidechainInput, wire::MAX_MIDI_EVENTS,
+    AudioBlock, BLOCK_FRAMES, EditorMoves, MidiEvent, ParameterEvent, ParameterInfo,
+    ParameterTiming, PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    PluginTransport, SidechainInput,
+    wire::{MAX_EDITOR_MOVES, MAX_MIDI_EVENTS},
 };
 use std::{
     cell::{Cell, UnsafeCell},
@@ -13,7 +14,7 @@ use std::{
     path::Path,
     ptr::{self, NonNull, addr_of},
     slice,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 use vst::{
     api::{
@@ -50,6 +51,17 @@ impl NativeChunk {
 }
 
 type Entry = unsafe extern "C" fn(HostCallbackProc) -> *mut AEffect;
+
+/// What the plug-in reported from its window, outside any host call. One worker holds one plug-in.
+static SIGNALS: Mutex<EditorMoves> = Mutex::new(EditorMoves {
+    values: Vec::new(),
+    gestures: Vec::new(),
+    state_changed: false,
+});
+
+fn signals() -> MutexGuard<'static, EditorMoves> {
+    SIGNALS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 thread_local! {
     static HOST: Cell<*const HostContext> = const { Cell::new(ptr::null()) };
@@ -117,6 +129,22 @@ extern "C" fn host_callback(
                 .is_none_or(|host| host.level.get() == ProcessLevel::User as i32)
         });
         return isize::from(control && editor::resize(effect, index, value));
+    }
+    match opcode {
+        Ok(HostOp::UpdateDisplay) => {
+            signals().state_changed = true;
+            return 1;
+        }
+        Ok(gesture @ (HostOp::BeginEdit | HostOp::EndEdit)) => {
+            let gestures = &mut signals().gestures;
+            if let Ok(id) = u32::try_from(index)
+                && gestures.len() < MAX_EDITOR_MOVES
+            {
+                gestures.push((id, matches!(gesture, HostOp::BeginEdit)));
+            }
+            return 0;
+        }
+        _ => {}
     }
     if matches!(opcode, Ok(HostOp::CanDo)) && editor::can_resize(data) {
         return 1;
@@ -917,6 +945,12 @@ impl PluginBackend for Vst2Unit {
             return Err(PluginError::Protocol("invalid VST2 parameter value"));
         }
         Ok(value)
+    }
+
+    fn take_editor_signals(&mut self) -> EditorMoves {
+        let mut taken = std::mem::take(&mut *signals());
+        (taken.gestures).retain(|(id, _)| self.info.parameters.iter().any(|info| info.id == *id));
+        taken
     }
 
     fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError> {

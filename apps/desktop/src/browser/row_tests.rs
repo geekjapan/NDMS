@@ -57,6 +57,34 @@ fn check_row(rail: &mut Rail, name: &str, tag: &str) {
     }
 }
 
+/// `palette.devices.*` in Localization/en.json at ea4778c2, for the types that say more
+/// than the name of the device.
+#[test]
+fn f1755_the_type_tag_says_what_a_device_is() {
+    for (stage, name, detail) in [
+        (DeviceKind::Instrument, "Flux", "Vector-morph synth"),
+        (
+            DeviceKind::Instrument,
+            "Custom instrument",
+            "Your own instrument",
+        ),
+        (DeviceKind::Audio, "Auto Filter", "Envelope / LFO"),
+        (DeviceKind::Audio, "Orbit", "Auto-pan"),
+        (DeviceKind::Audio, "Color", "Pitch quantizer"),
+        (DeviceKind::Audio, "Shifter", "Pitch shifter"),
+        (DeviceKind::Audio, "Fusion", "Morphing and cross-synthesis"),
+        (DeviceKind::Audio, "Beat Repeat", "Glitch & repeats"),
+        (DeviceKind::Audio, "Custom audio effect", "Your own effect"),
+        (
+            DeviceKind::Midi,
+            "Custom MIDI effect",
+            "Your own MIDI effect",
+        ),
+    ] {
+        assert_eq!(devices::builtin_tag(stage, name), Some(detail), "{name}");
+    }
+}
+
 #[test]
 fn f1755_every_builtin_row_has_the_original_short_name() {
     const NAMES: [(DeviceKind, &[(i32, &str)]); 3] = [

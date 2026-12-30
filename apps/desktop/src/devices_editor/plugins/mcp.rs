@@ -36,8 +36,13 @@ impl crate::devices_editor::DeviceEditor {
         self.plugins.mcp_catalog(generation)
     }
 
-    pub(crate) fn mcp_plugin_editor(&mut self, request: HostRequest, session: &ProjectSession) {
-        self.plugins.mcp_editor(request, session);
+    pub(crate) fn mcp_plugin_editor(
+        &mut self,
+        ctx: &Context,
+        request: HostRequest,
+        session: &ProjectSession,
+    ) {
+        self.plugins.mcp_editor(ctx, request, session);
     }
 }
 
@@ -58,7 +63,7 @@ impl PluginInspector {
         approved
     }
 
-    fn mcp_editor(&mut self, request: HostRequest, session: &ProjectSession) {
+    fn mcp_editor(&mut self, ctx: &Context, request: HostRequest, session: &ProjectSession) {
         let stamp = session.stamp();
         let HostAction::PluginEditor(action) = *request.action() else {
             request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -89,10 +94,15 @@ impl PluginInspector {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
         };
-        if let Some(editor) = self.editor.as_mut() {
-            if editor.target.device != target.device
-                || editor.mcp.is_some()
+        if self.editor_on(target.device).is_some() {
+            self.bring(target.device);
+        }
+        if let Some(editor) =
+            (self.editor.as_mut()).filter(|editor| editor.target.device == target.device)
+        {
+            if editor.mcp.is_some()
                 || editor.capture.is_some()
+                || editor.unloading()
                 || !editor
                     .target
                     .matches(session, &self.binaries, &self.rack_approved)
@@ -100,13 +110,9 @@ impl PluginInspector {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
                 return;
             }
-            let command = match (&editor.phase, action.open) {
+            match (editor.phase, action.open) {
                 (
-                    Phase::Opening
-                    | Phase::Closing
-                    | Phase::ClosingWindow
-                    | Phase::Saving
-                    | Phase::CaptureFailed,
+                    Phase::Opening | Phase::Closing | Phase::ClosingWindow | Phase::CaptureFailed,
                     _,
                 ) => {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -119,24 +125,22 @@ impl PluginInspector {
                     request.finish(Ok(HostOutcome::PluginEditorDone), stamp);
                     return;
                 }
-                (_, true) => HostCommand::Reopen,
-                (_, false) => HostCommand::Close,
-            };
-            if editor.request.try_send(command).is_err() {
-                request.finish(Err(HostRequestError::Unavailable), stamp);
-                return;
+                (_, true) => {
+                    if editor.request.try_send(HostCommand::Reopen).is_err() {
+                        request.finish(Err(HostRequestError::Unavailable), stamp);
+                        return;
+                    }
+                    editor.phase = Phase::Opening;
+                }
+                // The project keeps the settings first, as Nota's own window does.
+                (_, false) => editor.unload(),
             }
-            editor.phase = if action.open {
-                Phase::Opening
-            } else {
-                Phase::Closing
-            };
             editor.mcp = Some(request);
         } else if action.open && self.pending_open.is_none() {
-            match start_editor(session, target, true, false) {
+            match start_editor(ctx, session, target, true, false) {
                 Ok(mut editor) => {
                     editor.mcp = Some(request);
-                    self.editor = Some(editor);
+                    self.add_editor(editor);
                     self.notice = None;
                 }
                 Err(_) => request.finish(Err(HostRequestError::Failed), stamp),

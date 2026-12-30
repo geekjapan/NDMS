@@ -8,8 +8,9 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    BinaryFormat, EditorInfo, EditorKeyEvent, MidiEvent, ParameterEvent, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus, RegisteredUnit, UnitKey,
+    BinaryFormat, EditorInfo, EditorKeyEvent, EditorMoves, MidiEvent, ParameterEvent,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus,
+    RegisteredUnit, UnitKey,
 };
 
 const MAGIC: [u8; 4] = *b"NDP3";
@@ -20,6 +21,7 @@ const STATE_MESSAGES: [&[u8]; 2] = [br#"{"op":"restore_state","#, br#"{"result":
 pub const MAX_EDITOR_PREVIEW_BYTES: usize = 48 * 1024;
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_MIDI_EVENTS: usize = 128;
+pub const MAX_EDITOR_MOVES: usize = 1024;
 /// The most Audio Units in one reply, so that long names and paths still fit in a message.
 pub const MAX_LISTED_UNITS: usize = 256;
 pub const WORKER_ARGUMENT: &str = "--worker-v3";
@@ -104,6 +106,7 @@ pub enum Request {
     ServiceEditor {
         claimed: Vec<i32>,
     },
+    TakeEditorMoves,
     CloseEditor,
     Close,
     /// Reads the macOS list of Audio Units without loading any of them.
@@ -189,6 +192,7 @@ pub enum Response<I> {
         window: Option<EditorInfo>,
         events: Vec<EditorKeyEvent>,
     },
+    EditorMoves(EditorMoves),
     Done,
     Error(String),
     Rejected(String),

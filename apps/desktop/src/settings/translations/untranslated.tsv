@@ -174,6 +174,7 @@ open	Close patch window
 open	Close the review and keep the draft with your edits.
 open	Closing the old Remote connections…
 open	Closing the panel ends access and temporary try-ons.
+open	Color
 open	Combine with envelope
 open	Command
 open	Compile without running or saving
@@ -984,7 +985,6 @@ raw	Amount {:.0}% · {:.2}–{:.2} ms · ±{max_cents:.1} ct
 raw	Analog delay · BBD
 raw	Analyze
 raw	Analyzer
-raw	Another plug-in editor is open.
 raw	Apple Lowpass (Audio Unit)
 raw	Apple Lowpass was not found.
 raw	Applied {db:+.1} dB
@@ -1134,8 +1134,7 @@ raw	Click to clear peak hold
 raw	Clients need the new address. Optional access is granted again.
 raw	Clients reconnect without a code until you revoke access or they stay away for {} days.
 raw	Close XL
-raw	Close the native editor for {plugin} without saving?
-raw	Close without saving
+raw	Close the native editor for {plugin}?
 raw	Closing editor…
 raw	Color
 raw	Comp {gain:+.1} dB
@@ -1511,7 +1510,6 @@ raw	Load files…
 raw	Load parameters to see the count and latency.
 raw	Load plug-in parameters
 raw	Load plug-in parameters first or wait for the current edit to finish.
-raw	Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor.
 raw	Load preset
 raw	Load {name}
 raw	Loading plug-in…
@@ -1537,7 +1535,6 @@ raw	MCP install request
 raw	MCP removal request
 raw	MIDI Learn
 raw	MIDI Learn armed
-raw	MIDI Learn changes the loaded editor. Save plug-in settings to apply them to the project.
 raw	MIDI Learn {name}
 raw	MIDI channel {}
 raw	MIDI from for {}
@@ -1700,6 +1697,7 @@ raw	Old fade (ms)
 raw	One opening {:.1} ms
 raw	Open a project first.
 raw	Open client at {address}
+raw	Open in its own window
 raw	Open the native editor for {plugin}?
 raw	Open the plug-in\'s own editor.
 raw	Open the release page to update this copy of NDMS.
@@ -1850,7 +1848,6 @@ raw	React source
 raw	Read and clear virtual test port feedback
 raw	Read only
 raw	Reading IR…
-raw	Reading native preset…
 raw	Reading plug-in settings for project save…
 raw	Reading plug-in settings…
 raw	Reading saved rack…
@@ -1971,7 +1968,6 @@ raw	Review a master export?
 raw	Review a stem export?
 raw	Review and apply…
 raw	Review audio to MIDI conversion?
-raw	Review closing the plug-in editor without saving?
 raw	Review installation ({})
 raw	Review local MCP recording request
 raw	Review local MCP scene capture
@@ -2016,8 +2012,6 @@ raw	Save copy
 raw	Save fixed mixer, Cue, transport and built-in or Custom device controls with the song. Use a MIDI CC or note or a gamepad control, or grant a phone Control access in Remote.
 raw	Save label
 raw	Save name
-raw	Save plug-in settings
-raw	Save plug-in settings or close without saving before replacing this sound.
 raw	Save rack source
 raw	Save source
 raw	Save the captured scope window
@@ -2156,6 +2150,7 @@ raw	Targets: {count}
 raw	Test controller · {name}
 raw	The collection is unavailable.
 raw	The destination collides with an existing breakpoint or starts before zero.
+raw	The editor is open in its own window. Click to bring it forward; close the window to bring the editor back to the card.
 raw	The model asked for {waiting} more {calls} after this one. Declining ends the request.
 raw	The notes the balls play land here, one cell per sixteenth
 raw	The pattern is empty. Add a note to a step, or record one
@@ -2169,6 +2164,7 @@ raw	This box is already on the board.
 raw	This computer is now at {address}.
 raw	This computer’s private IPv4 address
 raw	This device cannot be activated from the rack inspector.
+raw	This device is no longer in the rack.
 raw	This plug-in does not match the selected device type.
 raw	Tie
 raw	Tilt
@@ -2250,7 +2246,6 @@ raw	Waiting for playback
 raw	Waiting for punch in
 raw	Waiting for sidechain
 raw	Waiting for the audio graph to respond…
-raw	Waiting for the plug-in to receive the MIDI changes.
 raw	Waiting for the recorder…
 raw	Waiting for the selected binary…
 raw	Waiting for {} · {waited} s

@@ -234,7 +234,6 @@ pub(super) fn gain(rack: DeviceId, chain: Option<usize>, value: f64) -> Command 
     };
     Command::EditRack { rack, edit }
 }
-
 pub(super) fn choices(
     root: &RackState,
     host: Target,

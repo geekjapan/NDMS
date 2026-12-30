@@ -10,7 +10,7 @@ use std::{
 use eframe::egui::{self, Ui};
 use ndms_plugins::{ParameterInfo, PluginDescriptor, PluginId, PluginInfo};
 
-use super::{HostCommand, POLL};
+use super::{HostCommand, POLL, follow::Turn};
 use crate::{
     control_automation::{self, Choice, Request},
     devices_editor::HostedFocus,
@@ -48,6 +48,8 @@ pub(super) struct ParameterCard {
     pub(super) info: Option<PluginInfo>,
     pub(super) values: HashMap<u32, Option<ParameterReading>>,
     held_midi: BTreeMap<u32, f32>,
+    /// Changes on the card that the playing plug-in still has to follow.
+    turns: Vec<Turn>,
     watched: Watch,
     phone: Watch,
 }
@@ -120,6 +122,40 @@ impl ParameterCard {
         }
     }
 
+    /// A knob on the card moved, or the hand let it go.
+    pub(super) fn turn(&mut self, parameter: u32, value: f32, released: bool) {
+        self.held_midi.insert(parameter, value);
+        self.read(parameter, value);
+        self.turns.push(Turn {
+            parameter,
+            value,
+            by_hand: true,
+            released,
+        });
+    }
+
+    pub(super) fn take_turns(&mut self) -> Vec<Turn> {
+        std::mem::take(&mut self.turns)
+    }
+
+    /// The project's settings replace every change that still waits here.
+    pub(super) fn forget_changes(&mut self) {
+        self.held_midi.clear();
+        self.turns.clear();
+    }
+
+    /// Show a new value before the plug-in has written its text.
+    pub(super) fn read(&mut self, parameter: u32, value: f32) {
+        self.values
+            .insert(parameter, Some(ParameterReading { value, text: None }));
+    }
+
+    pub(super) fn receive(&mut self, values: Vec<(u32, Option<ParameterReading>)>) {
+        // A knob that still moves is ahead of these answers.
+        (self.values)
+            .extend((values.into_iter()).filter(|(id, _)| !self.held_midi.contains_key(id)));
+    }
+
     pub(super) fn has_held_midi(&self) -> bool {
         !self.held_midi.is_empty()
     }
@@ -161,8 +197,8 @@ impl ParameterCard {
     ) -> Option<HostedFocus> {
         let info = self.info.as_ref()?;
         let mut touched = None;
+        let mut turns = Vec::new();
         if learn.is_some() {
-            ui.label(theme::secondary("MIDI Learn changes the loaded editor. Save plug-in settings to apply them to the project."));
             hosted::card_status(ui);
         }
         let columns = ((ui.available_width() + ui.spacing().item_spacing.x)
@@ -239,20 +275,10 @@ impl ParameterCard {
                                 });
                             let (value, mut focus) =
                                 parameter_cell(ui, parameter, reading, address, automation);
-                            if let Some(value) = value {
-                                if request
-                                    .try_send(HostCommand::SetParameter {
-                                        id: parameter.id,
-                                        value,
-                                    })
-                                    .is_ok()
-                                {
-                                    self.held_midi.remove(&parameter.id);
-                                    if let Some(focus) = &mut focus {
-                                        focus.normalized = normalized(parameter, value);
-                                    }
-                                } else {
-                                    ui.label(theme::secondary("Plug-in is busy. Try again."));
+                            if let Some((value, released)) = value {
+                                turns.push((parameter.id, value, released));
+                                if let Some(focus) = &mut focus {
+                                    focus.normalized = normalized(parameter, value);
                                 }
                             }
                             if focus.is_some() {
@@ -284,6 +310,12 @@ impl ParameterCard {
         }
 
         let ids: Vec<_> = visible.iter().map(|parameter| parameter.id).collect();
+        if !turns.is_empty() {
+            ui.ctx().request_repaint();
+        }
+        for (parameter, value, released) in turns {
+            self.turn(parameter, value, released);
+        }
         if !self.has_held_midi() {
             self.watched.read(ids, request);
         }
@@ -291,13 +323,14 @@ impl ParameterCard {
     }
 }
 
+/// Returns a new value and whether the hand let it go.
 fn parameter_cell(
     ui: &mut Ui,
     parameter: &ParameterInfo,
     reading: Option<&Option<ParameterReading>>,
     address: Option<hosted::Address>,
     automation: Option<(&ProjectSession, hosted::Device)>,
-) -> (Option<f32>, Option<HostedFocus>) {
+) -> (Option<(f32, bool)>, Option<HostedFocus>) {
     ui.vertical(|ui| {
         ui.set_width(CELL_WIDTH.min(ui.available_width()));
         ui.add(egui::Label::new(&parameter.name).truncate())
@@ -359,7 +392,7 @@ fn parameter_cell(
         ui.add_enabled_ui(writable, |ui| {
             ui.horizontal(|ui| {
                 let (knob, knob_response) = knob(ui, parameter, reading.value);
-                let (numeric, numeric_response) = mixer::number_response(
+                let (typed, numeric_response, dragged) = mixer::number_response_with_touch(
                     ui,
                     f64::from(reading.value),
                     f64::from(parameter.min)..=f64::from(parameter.max),
@@ -367,7 +400,8 @@ fn parameter_cell(
                     3,
                     &parameter.name,
                 );
-                change = knob.or(numeric.map(|value| value as f32));
+                let numeric = dragged.or(typed.map(|value| (value, true)));
+                change = knob.or(numeric.map(|(value, released)| (value as f32, released)));
                 if let Some(address) = address {
                     crate::midi_monitor::marks::hosted(
                         ui,
@@ -401,7 +435,7 @@ fn parameter_cell(
                             }
                             Some(Choice::Reset) => {
                                 if parameter.default != reading.value {
-                                    change = Some(parameter.default);
+                                    change = Some((parameter.default, true));
                                 }
                                 None
                             }
@@ -439,7 +473,12 @@ fn normalized(parameter: &ParameterInfo, value: f32) -> f64 {
     ((f64::from(value) - low) / (high - low)).clamp(0.0, 1.0)
 }
 
-fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, egui::Response) {
+/// Returns a new value and whether the hand let it go.
+fn knob(
+    ui: &mut Ui,
+    parameter: &ParameterInfo,
+    original: f32,
+) -> (Option<(f32, bool)>, egui::Response) {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click_and_drag());
     let response = response.on_hover_text("Drag to change. Double-click to reset.");
@@ -452,6 +491,7 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
     });
     let key = response.id.with("drag-value");
     let mut value = ui.data(|data| data.get_temp(key)).unwrap_or(original);
+    let before = value;
     let range = parameter.max - parameter.min;
     if response.dragged() {
         let delta = response.drag_delta();
@@ -478,9 +518,11 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
     let change = if response.double_clicked()
         || response.clicked() && !response.clicked_by(egui::PointerButton::Primary)
     {
-        (parameter.default != original).then_some(parameter.default)
+        (parameter.default != original).then_some((parameter.default, true))
+    } else if response.drag_stopped() {
+        Some((value, true))
     } else {
-        (response.drag_stopped() && value != original).then_some(value)
+        (response.drag_started() || response.dragged() && value != before).then_some((value, false))
     };
     (change, response)
 }

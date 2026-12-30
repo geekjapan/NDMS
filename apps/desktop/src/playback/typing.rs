@@ -669,7 +669,7 @@ impl Desktop {
                 Some("Gamepad input overflowed. Held notes were released.".into());
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        self.record_hosted_moves();
+        self.record_hosted_moves(ctx);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         for launch in launches {
             self.controller_launch(ctx, launch);

@@ -36,7 +36,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Arp synth" => "アルペジオシンセ",
         "FM synth" => "FMシンセ",
         "Granular synth" => "グラニュラーシンセ",
-        "Vector morph synth" => "ベクターモーフシンセ",
+        "Vector-morph synth" => "ベクターモーフシンセ",
         "Drum machine" => "ドラムマシン",
         "Mono synth" => "モノシンセ",
         "Poly synth" => "ポリシンセ",
@@ -53,19 +53,22 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Hybrid reverb" => "ハイブリッドリバーブ",
         "Gate" => "ゲート",
         "Amplifier" => "アンプ",
-        "Envelope + LFO" => "エンベロープ + LFO",
+        "Envelope / LFO" => "エンベロープ／LFO",
         "Vintage saturator" => "ビンテージサチュレーター",
         "Saturator" => "サチュレーター",
-        "Auto pan" => "オートパン",
+        "Auto-pan" => "オートパン",
         "Flanger" => "フランジャー",
         "Phaser" => "フェイザー",
         "Chorus" => "コーラス",
-        "Color" => "カラー",
         "Vocoder" => "ボコーダー",
-        "Shifter" => "シフター",
-        "Fusion" => "フュージョン",
+        "Pitch quantizer" => "ピッチクオンタイザー",
+        "Pitch shifter" => "ピッチシフター",
+        "Morphing and cross-synthesis" => "モーフィングとクロスシンセシス",
+        "Your own instrument" => "自作の楽器",
+        "Your own effect" => "自作のエフェクト",
+        "Your own MIDI effect" => "自作のMIDIエフェクト",
         "Pitch correction" => "ピッチ補正",
-        "Glitch repeats" => "グリッチリピート",
+        "Glitch & repeats" => "グリッチとリピート",
         "Bit crusher" => "ビットクラッシャー",
         "Dynamic EQ" => "ダイナミックEQ",
         "Limiter" => "リミッター",
@@ -77,8 +80,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Velocity shaping" => "ベロシティの調整",
         "Random transpose" => "ランダム移調",
         "Chains of MIDI effects" => "MIDIエフェクトのチェーン",
-        "Custom effect" => "自作のエフェクト",
-        "Custom MIDI" => "自作のMIDI",
         "Built-in" => "内蔵",
         "Patch" => "パッチ",
         "Found by an earlier scan. Review its file before using it in this project." => {
@@ -126,9 +127,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Activate an effect to add it on a new audio track." => {
             "エフェクトを選ぶと新しいオーディオトラックに追加します。"
         }
-        "Activate a built-in effect to add it to Master." => {
-            "内蔵エフェクトを選ぶとマスターに追加します。"
-        }
+        "Activate an effect to add it to Master." => "エフェクトを選ぶとマスターに追加します。",
         "Activate an instrument to add it on a new track." => {
             "楽器を選ぶと新しいトラックに追加します。"
         }
@@ -448,6 +447,9 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Gray" => "灰",
         "Enter a tag name." => "タグの名前を入力してください。",
         "A tag with that name already exists." => "同じ名前のタグがあります。",
+        "Every track ends up here. Its devices are in the Devices panel." => {
+            "すべてのトラックがここに集まります。デバイスは「デバイス」パネルにあります。"
+        }
         "Select a track to inspect it." => "トラックを選択すると内容を表示します。",
         "Audio track" => "オーディオトラック",
         "Instrument track" => "楽器トラック",

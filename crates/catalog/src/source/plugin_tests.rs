@@ -75,6 +75,81 @@ fn load(index: Value) -> Catalog {
     Catalog::load(Source::nota(Kind::Plugin), &Cancellation::default()).unwrap()
 }
 
+/// `RegistryClient.DownloadAsync` in Nota checks what arrives, wherever the list came from.
+#[test]
+fn f1687_a_saved_list_installs_only_the_file_it_names() {
+    let Some(module) = crate::payload::plugin_module("Synth.vst3") else {
+        return;
+    };
+    let archive = |text: &[u8]| {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let file = Path::new("Synth.vst3").join(&module);
+        zip.start_file_from_path(file, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text).unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let bytes = archive(b"synthetic module");
+    let other = archive(b"Synthetic module");
+    assert_eq!(bytes.len(), other.len());
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("catalog"));
+    let cancel = Cancellation::default();
+    let list = index("2.0", &bytes, RELEASE);
+    serve(
+        index_url(Kind::Plugin),
+        data(serde_json::to_vec(&list).unwrap()),
+    );
+    store.public_catalog(Kind::Plugin, false, &cancel).unwrap();
+    let file = std::fs::read_dir(root.path().join("catalog"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .unwrap();
+    let saved = || {
+        let catalog = store.saved_catalog(Kind::Plugin, &cancel).unwrap();
+        assert!(catalog.saved().is_some());
+        let key = catalog.packages()[0].key.clone();
+        (catalog, [key])
+    };
+
+    // The saved list was rewritten. Its entry then names another file, or a foreign address.
+    let mut changed = list.clone();
+    let hash = &mut changed["plugins"][0]["versions"][0]["assets"];
+    let hash = hash.as_object_mut().unwrap().values_mut().next().unwrap();
+    hash["sha256"] = sha256(&other).into();
+    std::fs::write(&file, changed.to_string()).unwrap();
+    let (catalog, key) = saved();
+    let plan = store.plan_desktop_install(&catalog, &key).unwrap();
+    serve(RELEASE, data(bytes.clone()));
+    assert!(store.apply(plan, "INSTALL", &cancel, |_| {}).is_err());
+    let foreign = "https://github.com/other/fixture/releases/download/v2.0/plugin.zip";
+    std::fs::write(&file, index("2.0", &bytes, foreign).to_string()).unwrap();
+    let (catalog, key) = saved();
+    assert!(store.plan_desktop_install(&catalog, &key).is_err());
+
+    // The release was replaced after the list was saved.
+    std::fs::write(&file, list.to_string()).unwrap();
+    let (catalog, key) = saved();
+    let plan = || store.plan_desktop_install(&catalog, &key).unwrap();
+    serve(RELEASE, data(other));
+    assert!(store.apply(plan(), "INSTALL", &cancel, |_| {}).is_err());
+    assert!(store.installed().unwrap().is_empty());
+
+    // Installing still needs the typed approval, and nothing is asked for without it. A change of
+    // the file after the review does not reach the approved plan.
+    let refused = store.apply(plan(), "", &cancel, |_| {});
+    assert!(matches!(refused, Err(Error::Confirmation("INSTALL"))));
+    let approved = plan();
+    std::fs::write(&file, changed.to_string()).unwrap();
+    serve(RELEASE, data(bytes));
+    let receipt = store.apply(approved, "INSTALL", &cancel, |_| {}).unwrap();
+    assert_eq!(receipt[0].catalog_source, index_url(Kind::Plugin));
+    let path = store.installed_plugin_path(&key[0]).unwrap().unwrap();
+    assert_eq!(fs::read(path.join(module)).unwrap(), b"synthetic module");
+    RESPONSES.with_borrow_mut(|q| assert!(q.take().unwrap().is_empty()));
+}
+
 #[test]
 fn approved_public_vst3_verifies_release_and_keeps_previous_build_on_failed_update() {
     let Some(module) = crate::payload::plugin_module("Synth.vst3") else {

@@ -38,11 +38,12 @@ fn free_bytes(folder: &Path) -> Option<u64> {
     if let Some(free) = tests::FREE.get() {
         return Some(free);
     }
-    available(folder)
+    free_space(folder)
 }
 
+/// The free bytes of the disk of a folder. None where the system does not tell.
 #[cfg(unix)]
-fn available(folder: &Path) -> Option<u64> {
+pub fn free_space(folder: &Path) -> Option<u64> {
     use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt as _};
     let path = CString::new(folder.as_os_str().as_bytes()).ok()?;
     let mut disk = MaybeUninit::<libc::statvfs>::uninit();
@@ -62,8 +63,9 @@ fn available(folder: &Path) -> Option<u64> {
     Some((disk.f_bavail as u64).saturating_mul(disk.f_frsize as u64))
 }
 
+/// The free bytes of the disk of a folder. None where the system does not tell.
 #[cfg(windows)]
-fn available(folder: &Path) -> Option<u64> {
+pub fn free_space(folder: &Path) -> Option<u64> {
     use std::{os::windows::ffi::OsStrExt as _, ptr::null_mut};
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -81,8 +83,9 @@ fn available(folder: &Path) -> Option<u64> {
     (known != 0).then_some(free)
 }
 
+/// Not known on this system.
 #[cfg(not(any(unix, windows)))]
-fn available(_: &Path) -> Option<u64> {
+pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
@@ -170,8 +173,8 @@ mod tests {
         assert_eq!(install(&plain).0.unwrap().len(), 1);
         assert_eq!(install(&store).0.unwrap().len(), 1);
         FREE.set(None);
-        assert!(available(&samples).is_some_and(|free| free > 0));
-        assert!(available(&samples.join("missing")).is_none());
+        assert!(free_space(&samples).is_some_and(|free| free > 0));
+        assert!(free_space(&samples.join("missing")).is_none());
         assert_eq!(readable_size(1536 << 20), "1.5 GB");
         assert_eq!(readable_size(700 << 20), "700 MB");
     }

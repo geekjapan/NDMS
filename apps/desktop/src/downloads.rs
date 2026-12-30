@@ -180,6 +180,8 @@ struct Worker {
 }
 
 enum Outcome {
+    /// The installed packages and the plug-in list of the last visit.
+    Opened(Vec<Installed>, Option<Catalog>),
     Plugin(project_plugins::Ready),
     Catalog(Catalog, BTreeSet<Key>),
     Installed(Vec<Installed>, String),
@@ -353,8 +355,14 @@ impl Downloads {
     ) -> bool {
         self.poll();
         self.check_project_review(project.map(|(session, _)| session.stamp()), *open);
-        if std::mem::take(&mut self.initializing) && self.store.is_some() {
-            self.refresh(ctx);
+        if std::mem::take(&mut self.initializing)
+            && let Some(store) = self.store.clone()
+        {
+            self.start(ctx, move |cancel, _| {
+                cancel.check()?;
+                let saved = store.saved_catalog(Kind::Plugin, cancel);
+                store.installed().map(|items| Outcome::Opened(items, saved))
+            });
         }
         if !*open {
             self.confirmation = None;
@@ -597,7 +605,7 @@ impl Downloads {
         egui::ScrollArea::vertical()
             .id_salt("catalog-results")
             .max_height(248.0)
-            .show_rows(ui, 25.0, count, |ui, range| {
+            .show_rows(ui, 42.0, count, |ui, range| {
                 for row in range {
                     if heading && row == available {
                         let count = found.len() - available;
@@ -651,7 +659,9 @@ impl Downloads {
                                     .on_hover_text(package.platforms.join(", "));
                             }
                             ui.label(status);
-                        })
+                        });
+                        let description = egui::RichText::new(&package.description).small();
+                        ui.add(egui::Label::new(description.weak()).truncate());
                     });
                 }
             });
@@ -1178,6 +1188,15 @@ impl Downloads {
         };
         self.active = None;
         match result {
+            Ok(Outcome::Opened(items, saved)) => {
+                if self.installed != items {
+                    self.clear_mcp();
+                }
+                self.set_installed(items);
+                if let Some(catalog) = saved {
+                    self.set_catalog(catalog);
+                }
+            }
             Ok(Outcome::Plugin(ready)) => self.project_plugins.ready = Some(ready),
             Ok(Outcome::Catalog(catalog, incompatible)) => {
                 self.clear_mcp();
@@ -1951,6 +1970,72 @@ mod tests {
         let index = serde_json::json!({"schema": 1, "plugins": plugins});
         fs::write(path, index.to_string()).unwrap();
         Catalog::load(Source::file(path).unwrap(), &Cancellation::default()).unwrap()
+    }
+
+    /// Nota reads the list of the last visit when the window opens (PreferencesWindow.cs 207,
+    /// PreferencesWindow.Store.cs 140-145, RegistryClient.cs 105-116). NDMS never asks the
+    /// registry without a press, so it shows a list of any age.
+    #[test]
+    fn f1687_opening_shows_the_last_plugin_list_of_any_age_without_a_request() {
+        use std::time::{Duration, Instant, SystemTime};
+        let ctx = Context::default();
+        let open = |root: &Path| {
+            let mut downloads = Downloads::new(Some(root));
+            let limit = Instant::now() + Duration::from_secs(20);
+            while downloads.initializing || downloads.active.is_some() {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    downloads.show(ctx, &mut false, Language::English, None);
+                });
+                assert!(Instant::now() < limit);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            downloads
+        };
+        let root = tempfile::tempdir().unwrap();
+        let downloads = open(root.path());
+        // A request without a network would leave an error here.
+        assert!(downloads.catalog.is_none() && downloads.notice.is_none());
+
+        let url = "https://github.com/example/fixture/releases/download/v1/a.zip";
+        let mut entry = plugin_entry("a", this_platform(), url);
+        entry["repo"] = "https://github.com/example/fixture".into();
+        entry["description"] = "A synthetic delay for tests".into();
+        let index = serde_json::json!({"schema": 1, "plugins": [entry]});
+        let address = Source::nota(Kind::Plugin).description();
+        let name = &ndms_catalog::sha256(address.as_bytes())[..16];
+        let folder = root.path().join("catalog");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("registry-index-{name}.json"));
+        fs::write(&file, index.to_string()).unwrap();
+        for days in [0, 40] {
+            let fetched = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60 + 60);
+            let list = fs::File::options().write(true).open(&file).unwrap();
+            list.set_modified(fetched).unwrap();
+            let fetched = list.metadata().unwrap().modified().unwrap();
+            let mut downloads = open(root.path());
+            assert_eq!(downloads.installable_plugins(), Some(1));
+            // A new list has no date, and a failed request marks the saved one as offline.
+            let saved = downloads.catalog.as_ref().unwrap().saved();
+            let offline = false;
+            assert_eq!(saved, Some(ndms_catalog::Saved { fetched, offline }));
+            let output = click_labels(&[], |ctx| {
+                downloads.show(ctx, &mut true, Language::English, None);
+            });
+            let shown = |text: &str| {
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
+                })
+            };
+            let note = saved_note(saved.unwrap(), Language::English);
+            for text in [
+                "Fixture a",
+                "A synthetic delay for tests",
+                &note,
+                "Refresh list",
+            ] {
+                assert!(shown(text), "missing {text}");
+            }
+        }
     }
 
     /// Nota counts registry plug-ins with an asset for this computer that are not installed.

@@ -3,10 +3,10 @@
 use std::{path::Path, rc::Rc};
 
 use ndms_plugins::{
-    AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
-    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
-    ProcessingStatus, SidechainInput,
-    wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
+    AudioBlock, BLOCK_FRAMES, EditorMoves, MidiEvent, ParameterEvent, ParameterInfo,
+    ParameterTiming, PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    PluginTransport, ProcessingStatus, SidechainInput,
+    wire::{MAX_EDITOR_MOVES, MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 #[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
@@ -17,8 +17,8 @@ use objc2_foundation::NSSize;
 use plughost_core::{
     AudioBusConfig, AudioBusRole, AudioConfig, AudioDirection, AutomationEvent, BarPosition,
     BlockContext, Event, EventData, Events, HostIdentity, Layout, LoopRegion, Note,
-    ParameterChange, ParameterEvent as ParameterNotice, PluginKind, PluginTiming, ProcessConfig,
-    ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
+    ParameterChange, ParameterEvent as NativeParameterEvent, PluginKind, PluginTiming,
+    ProcessConfig, ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
     render::{Process, Tail},
 };
 use plughost_formats::{
@@ -157,6 +157,7 @@ pub struct Vst3Unit {
     quiet_frames: u64,
     sleep_after: Option<u64>,
     touched: Option<u32>,
+    signals: EditorMoves,
 }
 
 fn required_quiet_frames(sample_rate: f64, timing: PluginTiming) -> Option<u64> {
@@ -170,11 +171,38 @@ fn required_quiet_frames(sample_rate: f64, timing: PluginTiming) -> Option<u64> 
 }
 
 impl Vst3Unit {
-    /// Remembers the last parameter that the plug-in's editor grabbed or changed.
+    /// Drains plug-in parameter notices into both the last-touched record and the editor signals.
     fn note_touch(&mut self) {
-        for notice in self.plugin.take_parameter_events().events {
-            if let ParameterNotice::BeginEdit { id } | ParameterNotice::Value { id, .. } = notice {
-                self.touched = u32::try_from(id).ok();
+        let batch = HostedPlugin::take_parameter_events(&mut self.plugin);
+        self.signals.state_changed |= batch.resync_required;
+        for notice in batch.events {
+            match notice {
+                NativeParameterEvent::BeginEdit { id } => {
+                    if let Ok(id) = u32::try_from(id) {
+                        self.touched = Some(id);
+                        if self.info.parameters.iter().any(|info| info.id == id)
+                            && self.signals.gestures.len() < MAX_EDITOR_MOVES
+                        {
+                            self.signals.gestures.push((id, true));
+                        }
+                    }
+                }
+                NativeParameterEvent::EndEdit { id } => {
+                    if let Ok(id) = u32::try_from(id)
+                        && self.info.parameters.iter().any(|info| info.id == id)
+                        && self.signals.gestures.len() < MAX_EDITOR_MOVES
+                    {
+                        self.signals.gestures.push((id, false));
+                    }
+                }
+                NativeParameterEvent::Value { id, .. } => {
+                    self.touched = u32::try_from(id).ok();
+                }
+                NativeParameterEvent::ValuesChanged
+                | NativeParameterEvent::Dirty { dirty: true } => {
+                    self.signals.state_changed = true;
+                }
+                _ => {}
             }
         }
     }
@@ -272,6 +300,7 @@ impl Vst3Unit {
             quiet_frames: 0,
             sleep_after: None,
             touched: None,
+            signals: EditorMoves::default(),
         })
     }
 
@@ -509,6 +538,11 @@ impl PluginBackend for Vst3Unit {
         self.plugin
             .parameter_text(id, value)
             .map_err(|error| PluginError::Rejected(error.to_string()))
+    }
+
+    fn take_editor_signals(&mut self) -> EditorMoves {
+        self.note_touch();
+        std::mem::take(&mut self.signals)
     }
 
     fn take_last_touched(&mut self) -> Option<u32> {

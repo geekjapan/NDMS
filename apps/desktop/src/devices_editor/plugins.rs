@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::settings::loc;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Ui};
@@ -22,12 +22,14 @@ use super::{
 };
 use crate::{
     midi_monitor::hosted,
-    playback::{hosted_loading, installed_worker as worker, same_binary},
+    playback::{SavedState, hosted_loading, installed_worker as worker, same_binary},
     theme,
 };
 
 mod binaries;
 mod card;
+mod editors;
+mod follow;
 mod lane_learn;
 mod live;
 mod mcp;
@@ -47,6 +49,8 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
 const LOAD_WAIT: Duration = Duration::from_secs(30);
 const PREPARATION_WATCHDOG: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL: Duration = Duration::from_millis(100);
+/// How often an open window is asked for the moves of its knobs.
+const WINDOW_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 pub(super) struct PluginInspector {
@@ -57,6 +61,11 @@ pub(super) struct PluginInspector {
     #[cfg(target_os = "macos")]
     catalog: Option<Result<Vec<PluginDescriptor>, String>>,
     editor: Option<ActiveEditor>,
+    /// Other open editors, the last one in front.
+    behind: Vec<ActiveEditor>,
+    /// A hand moved a control in the editor of this device.
+    touched: Option<DeviceId>,
+    saving: project_save::Saving,
     parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
     live: live::Live,
@@ -96,6 +105,7 @@ struct ActiveEditor {
     claims: Vec<i32>,
     claim_version: u64,
     keys: Vec<ndms_plugins::EditorKeyEvent>,
+    follow: follow::Follow,
 }
 
 struct Preparation {
@@ -128,20 +138,13 @@ struct Target {
     binary: Option<ApprovedBinary>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum SavedState {
-    Insert(Option<String>),
-    Rack { rack: DeviceId, bytes: Arc<[u8]> },
-}
-
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Opening,
     EditorOpen,
     EditorClosed,
     ParametersOpen,
     ParametersClosed,
-    Saving,
     Closing,
     ClosingWindow,
     CaptureFailed,
@@ -159,14 +162,12 @@ enum HostCommand {
     Reopen,
     CloseWindow,
     ReadParameters(Vec<u32>),
-    SetParameter {
-        id: u32,
-        value: f32,
-    },
     SetMidiParameters(BTreeMap<u32, f32>),
-    Save(Option<Vec<(u32, f32)>>),
+    /// Load these settings, or the plug-in's own first ones.
+    Restore(u64, Option<PluginState>),
     ReadPreset(SyncSender<Result<PluginState, String>>),
-    Snapshot(Option<Snapshot>, SyncSender<project_save::SnapshotReply>),
+    Capture(Option<Snapshot>, SyncSender<follow::CapturedReply>),
+    Snapshot(Option<Snapshot>, SyncSender<project_save::SnapshotResult>),
     Close,
 }
 
@@ -180,15 +181,11 @@ enum HostEvent {
         parameter_only: bool,
     },
     Parameters(Vec<(u32, Option<ParameterReading>)>),
+    /// The window changed the plug-in, after the counted number of `Restore`.
+    Moved(u64, ndms_plugins::EditorMoves),
     Touched(u32),
     EditorUnavailable,
     PictureUnavailable,
-    Saved {
-        bytes: Vec<u8>,
-        changed: Vec<u32>,
-        close_warning: Option<String>,
-        picture: Option<Vec<u8>>,
-    },
     Closed,
     Failed(String),
 }
@@ -207,35 +204,48 @@ impl ActiveEditor {
             )
     }
 
+    fn input(
+        &mut self,
+        ctx: &Context,
+        layout: Option<&[Option<i32>]>,
+    ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
+        let visible = self.phase == Phase::EditorOpen;
+        let active = layout.filter(|_| visible);
+        let requested: Vec<_> = active.into_iter().flatten().flatten().copied().collect();
+        if visible {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if self.capture.is_some() {
+            return None;
+        }
+        if requested != self.claims {
+            self.keys.clear();
+            let next = self.claim_version.wrapping_add(1);
+            if self
+                .request
+                .try_send(HostCommand::Claims(next, requested.clone()))
+                .is_ok()
+            {
+                self.claim_version = next;
+                self.claims = requested;
+            }
+            return None;
+        }
+        active.map(|_| std::mem::take(&mut self.keys))
+    }
+
     fn show_settings(
         &mut self,
         ui: &mut Ui,
         session: Option<&ProjectSession>,
         mut view: ViewState,
     ) -> Option<super::HostedFocus> {
-        if ui
-            .add_enabled(
-                !self.parameters.has_held_midi(),
-                egui::Button::new("Save plug-in settings"),
-            )
-            .on_disabled_hover_text("Waiting for the plug-in to receive the MIDI changes.")
+        if ui.button(loc("Unload plug-in parameters"))
+            .on_hover_text(loc("Close this editor and its separate plug-in process. The project keeps the settings."))
             .clicked()
-            && self
-                .request
-                .try_send(HostCommand::Save(
-                    self.snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.values.clone()),
-                ))
-                .is_ok()
         {
-            self.phase = Phase::Saving;
-            return None;
-        }
-        if ui.button("Close without saving").clicked()
-            && self.request.try_send(HostCommand::Close).is_ok()
-        {
-            self.phase = Phase::Closing;
+            self.unload();
+            ui.ctx().request_repaint();
             return None;
         }
         if !view.full {
@@ -250,6 +260,8 @@ impl ActiveEditor {
             learn.then_some(target),
             session.map(|session| (session, target)),
         );
+        // The plug-in hears the knob in the same frame.
+        self.flush();
         view.store(ui);
         focus
     }
@@ -295,13 +307,12 @@ impl super::DeviceEditor {
     pub(crate) fn set_plugin_preferences(&mut self, settings: &crate::settings::Settings) {
         self.plugins.binaries.store = Arc::clone(&settings.plugin_catalog);
         let enabled = settings.current.save_plugin_card_pictures;
-        if self.plugins.save_card_pictures
-            && !enabled
-            && let Some(editor) = &self.plugins.editor
-        {
-            let consent = &editor.parameters.picture_consent;
-            if consent.load(Ordering::Acquire) % 2 != 0 {
-                consent.fetch_add(1, Ordering::Release);
+        if self.plugins.save_card_pictures && !enabled {
+            for editor in self.plugins.editors() {
+                let consent = &editor.parameters.picture_consent;
+                if consent.load(Ordering::Acquire) % 2 != 0 {
+                    consent.fetch_add(1, Ordering::Release);
+                }
             }
         }
         self.plugins.save_card_pictures = enabled;
@@ -320,7 +331,14 @@ impl super::DeviceEditor {
         &self,
         session: &ProjectSession,
     ) -> Option<hosted::Surface<'_>> {
-        let editor = self.plugins.editor.as_ref()?;
+        self.editor_surface(session, self.plugins.editor.as_ref()?)
+    }
+
+    fn editor_surface<'a>(
+        &self,
+        session: &ProjectSession,
+        editor: &'a ActiveEditor,
+    ) -> Option<hosted::Surface<'a>> {
         editor
             .target
             .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
@@ -356,34 +374,35 @@ impl super::DeviceEditor {
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        mut edits: Vec<hosted::Edit>,
+        edits: Vec<hosted::Edit>,
     ) {
         let mut moved = edits.iter().rev();
         if let Some(focus) = moved.find_map(|edit| self.moved_control(session, edit)) {
             self.plugins.focus = Some(focus);
         }
-        edits.retain(|edit| !self.record_playing(session, edit));
         let now = Instant::now();
         for edit in &edits {
-            self.move_playing(edit, now);
+            if !self.record_playing(session, edit) {
+                self.move_playing(session, edit, now);
+            }
         }
-        let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
-            editor.parameters_enabled()
-                && editor.target.matches(
-                    session,
-                    &self.plugins.binaries,
-                    &self.plugins.rack_approved,
-                )
-        }) else {
-            return;
-        };
-        for edit in edits {
-            editor
-                .parameters
-                .stage_midi(editor.target.midi_device(), edit);
-        }
-        if !editor.parameters.flush_midi(&editor.request) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(10));
+        let plugins = &mut self.plugins;
+        for editor in plugins.editor.iter_mut().chain(&mut plugins.behind) {
+            if !editor.parameters_enabled()
+                || !editor
+                    .target
+                    .matches(session, &plugins.binaries, &plugins.rack_approved)
+            {
+                continue;
+            }
+            for edit in &edits {
+                editor
+                    .parameters
+                    .stage_midi(editor.target.midi_device(), *edit);
+            }
+            if !editor.flush() {
+                ctx.request_repaint_after(Duration::from_millis(10));
+            }
         }
     }
 
@@ -392,30 +411,15 @@ impl super::DeviceEditor {
         ctx: &Context,
         layout: Option<&[Option<i32>]>,
     ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
-        let editor = self.plugins.editor.as_mut()?;
-        let visible = editor.phase == Phase::EditorOpen;
-        let active = layout.filter(|_| visible);
-        let requested: Vec<_> = active.into_iter().flatten().flatten().copied().collect();
-        if visible {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
-        if editor.capture.is_some() {
-            return None;
-        }
-        if requested != editor.claims {
-            editor.keys.clear();
-            let next = editor.claim_version.wrapping_add(1);
-            if editor
-                .request
-                .try_send(HostCommand::Claims(next, requested.clone()))
-                .is_ok()
-            {
-                editor.claim_version = next;
-                editor.claims = requested;
+        let plugins = &mut self.plugins;
+        let mut keys = None;
+        // Any of the windows can have the keyboard.
+        for editor in plugins.editor.iter_mut().chain(&mut plugins.behind) {
+            if let Some(mut pressed) = editor.input(ctx, layout) {
+                keys.get_or_insert_with(Vec::new).append(&mut pressed);
             }
-            return None;
         }
-        active.map(|_| std::mem::take(&mut editor.keys))
+        keys
     }
 }
 
@@ -460,9 +464,7 @@ impl PluginInspector {
         &self,
         device: DeviceId,
     ) -> Option<&[ndms_plugins::ParameterInfo]> {
-        self.editor
-            .as_ref()
-            .filter(|editor| editor.target.device == device)
+        self.editor_on(device)
             .and_then(|editor| editor.parameters.info.as_ref())
             .map(|info| info.parameters.as_slice())
             .or_else(|| self.rack_parameters.get(&device).map(AsRef::as_ref))
@@ -476,11 +478,26 @@ impl PluginInspector {
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
+        request: super::RackHostedRequest,
+        bypassed: bool,
+    ) {
+        match session.rack_hosted_id(request.rack, request.address) {
+            Some(device) => self.with_editor(device, |plugins| {
+                plugins.show_rack_child(ui, session, request, Some(device), bypassed);
+            }),
+            None => self.show_rack_child(ui, session, request, None, bypassed),
+        }
+    }
+
+    fn show_rack_child(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
         mut request: super::RackHostedRequest,
+        device: Option<DeviceId>,
         bypassed: bool,
     ) {
         let plugin = request.plugin;
-        let device = session.rack_hosted_id(request.rack, request.address);
         let approved = device.and_then(|id| self.rack_approved.get(&id));
         let instrument = request.address.slot.is_none();
         let binary = self.rack_approval(plugin, instrument);
@@ -553,7 +570,7 @@ impl PluginInspector {
             return;
         }
         if self.editor.is_some() {
-            self.show_editor_controls(ui, session, device, plugin, ViewState::default());
+            self.show_editor_controls(ui, session, plugin, ViewState::default());
         } else if open_editor_button(ui, self.pending_open.is_none()) {
             self.pending_open = Some((target, true));
             ui.ctx().request_repaint();
@@ -570,13 +587,7 @@ impl PluginInspector {
         {
             self.pending_open = None;
         }
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.target.device == device)
-        {
-            self.editor = None;
-        }
+        self.close_editor(device);
     }
 
     pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, HostedProcessing)> {
@@ -646,6 +657,18 @@ impl PluginInspector {
         if self.effect_approval(plugin).is_none() {
             return;
         }
+        self.with_editor(card.id, |plugins| {
+            plugins.show_master_controls(ui, session, card, plugin);
+        });
+    }
+
+    fn show_master_controls(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        card: Card<'_>,
+        plugin: PluginId,
+    ) {
         self.show_editor_notice(ui, card.id);
         if self.show_load_failure(ui, session, card.id) {
             return;
@@ -653,7 +676,7 @@ impl PluginInspector {
         if self.editor.is_some() {
             let mut view = ViewState::load(ui);
             view.full = true;
-            self.show_editor_controls(ui, session, card.id, plugin, view);
+            self.show_editor_controls(ui, session, plugin, view);
         } else if ui
             .add_enabled(
                 self.pending_open.is_none(),
@@ -674,7 +697,7 @@ impl PluginInspector {
         plugin: PluginId,
         native: bool,
     ) -> bool {
-        if self.editor.is_some() || self.pending_open.is_some() {
+        if self.editor_on(device).is_some() || self.pending_open.is_some() {
             return false;
         }
         let Some((index, value)) = super::parameter_device(session, track, device, plugin) else {
@@ -749,16 +772,8 @@ impl PluginInspector {
         self.binaries.set_candidate(request, candidate, session);
     }
 
-    pub(super) fn poll(
-        &mut self,
-        ctx: &Context,
-        session: Option<&ProjectSession>,
-    ) -> Option<DeviceEditorEdit> {
-        if self
-            .editor
-            .as_ref()
-            .is_none_or(|editor| editor.capture.is_none())
-        {
+    pub(super) fn poll(&mut self, ctx: &Context, session: Option<&ProjectSession>) {
+        if self.editors().all(|editor| editor.capture.is_none()) {
             self.binaries.poll(ctx, session);
         }
         let generation = session.map(|session| session.stamp().generation);
@@ -791,7 +806,7 @@ impl PluginInspector {
         if let Some((target, native_first)) = self
             .pending_open
             .take_if(|(target, _)| !self.live.moved(target.device))
-            && self.editor.is_none()
+            && self.editor_on(target.device).is_none()
             && let Some(session) = session
                 .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
         {
@@ -799,9 +814,9 @@ impl PluginInspector {
             let capture = self.save_card_pictures
                 && native_first
                 && matches!(target.saved, SavedState::Insert(_));
-            match start_editor(session, target.clone(), native_first, capture) {
+            match start_editor(ctx, session, target.clone(), native_first, capture) {
                 Ok(editor) => {
-                    self.editor = Some(editor);
+                    self.add_editor(editor);
                     self.notice = None;
                 }
                 Err(reason) => self.record_load_failure(target, native_first, reason),
@@ -823,13 +838,25 @@ impl PluginInspector {
             }
         }
 
-        let editor = self.editor.as_mut()?;
-        if !session.is_some_and(|session| {
-            editor
-                .target
-                .matches(session, &self.binaries, &self.rack_approved)
-        }) || editor.mcp.as_ref().is_some_and(HostRequest::is_cancelled)
-        {
+        self.poll_editors(ctx, session);
+    }
+
+    /// Follow the editor in front.
+    fn poll_editor(&mut self, ctx: &Context, session: Option<&ProjectSession>) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let current = session.filter(|session| {
+            let same = |editor: &ActiveEditor| {
+                editor
+                    .target
+                    .matches(session, &self.binaries, &self.rack_approved)
+            };
+            same(editor) || editor.follow_project(session) && same(editor)
+        });
+        let Some(session) =
+            current.filter(|_| !(editor.mcp.as_ref()).is_some_and(HostRequest::is_cancelled))
+        else {
             if let Some(session) = session {
                 editor.finish_mcp(Err(HostRequestError::Disconnected), session.stamp());
             }
@@ -838,20 +865,31 @@ impl PluginInspector {
                 "The project or saved device state changed. Plug-in editing ended.".into(),
             ));
             self.editor = None;
-            return None;
-        }
-
+            return;
+        };
         if editor.phase == Phase::CaptureFailed {
-            return None;
+            return;
         }
-        let device = editor.target.device;
-        let session = session.expect("editor target requires a session");
-        let stamp = session.stamp();
         if editor.phase == Phase::ParametersOpen
             && let Some(focus) = editor.parameter_window(ctx, session)
         {
             self.focus = Some(focus);
         }
+        let turns = editor.parameters.take_turns();
+        if !editor.flush() {
+            ctx.request_repaint_after(Duration::from_millis(10));
+        }
+        self.follow_turns(session, turns);
+        self.poll_editor_event(ctx, session);
+        self.poll_unload();
+    }
+
+    fn poll_editor_event(&mut self, ctx: &Context, session: &ProjectSession) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let device = editor.target.device;
+        let stamp = session.stamp();
         let event = editor.events.try_recv();
         if let Ok(event) = &event {
             editor.finish_mcp_event(event, stamp);
@@ -859,28 +897,37 @@ impl PluginInspector {
         match event {
             Ok(HostEvent::Keys(version, keys)) => {
                 if editor.claim_version == version {
+                    if !keys.is_empty() {
+                        self.touched = Some(device);
+                    }
                     editor.keys = keys;
                 }
                 ctx.request_repaint();
-                None
+            }
+            Ok(HostEvent::Moved(epoch, moves)) => {
+                self.window_moved(session, epoch, &moves);
+                ctx.request_repaint();
             }
             Ok(HostEvent::Window { open }) => {
                 ctx.request_repaint();
-                // A project snapshot can queue Reopen before we see the previous window close.
+                if !open {
+                    // Some plug-ins change settings without a report.
+                    self.live.settings_changed(&editor.target, false);
+                }
+                // An editor can queue Reopen before we see the previous window close.
                 if !open && editor.phase == Phase::Opening {
-                    return None;
+                    return;
                 }
                 if !open {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                if !matches!(editor.phase, Phase::Saving | Phase::Closing) {
+                if editor.phase != Phase::Closing {
                     editor.phase = if open {
                         Phase::EditorOpen
                     } else {
                         Phase::EditorClosed
                     };
                 }
-                None
             }
             Ok(HostEvent::Info {
                 info,
@@ -899,17 +946,14 @@ impl PluginInspector {
                     };
                 }
                 ctx.request_repaint();
-                None
             }
             Ok(HostEvent::Parameters(values)) => {
-                editor.parameters.values.extend(values);
+                editor.parameters.receive(values);
                 ctx.request_repaint();
-                None
             }
             Ok(HostEvent::Touched(parameter)) => {
                 self.learn.touched = Some((editor.target.learn(), parameter));
                 ctx.request_repaint();
-                None
             }
             Ok(HostEvent::EditorUnavailable) => {
                 if editor.phase == Phase::Opening {
@@ -918,7 +962,6 @@ impl PluginInspector {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 ctx.request_repaint();
-                None
             }
             Ok(HostEvent::PictureUnavailable) => {
                 self.notice = Some((
@@ -927,44 +970,20 @@ impl PluginInspector {
                         .into(),
                 ));
                 ctx.request_repaint();
-                None
-            }
-            Ok(HostEvent::Saved {
-                bytes,
-                changed,
-                close_warning,
-                picture,
-            }) => {
-                let permitted = editor.parameters.picture_consent.load(Ordering::Acquire) % 2 != 0;
-                let edit = editor
-                    .target
-                    .state_edit(bytes, changed, picture.filter(|_| permitted));
-                if let Some(error) = close_warning {
-                    self.notice = Some((device, error));
-                }
-                self.editor = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                Some(edit)
             }
             Ok(HostEvent::Closed) => {
                 self.editor = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                None
             }
             Ok(HostEvent::Failed(error)) => {
                 self.editor_failed(device, error);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                None
             }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(POLL);
-                None
-            }
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(POLL),
             Err(TryRecvError::Disconnected) => {
                 editor.finish_mcp(Err(HostRequestError::Failed), stamp);
                 self.editor_failed(device, "The plug-in editor stopped.".into());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                None
             }
         }
     }
@@ -1089,9 +1108,27 @@ impl PluginInspector {
         modular_small: Option<bool>,
         commands: &mut Vec<Command>,
     ) {
-        let Some(plugin) = plugin_id(card) else {
-            return;
-        };
+        if let Some(plugin) = plugin_id(card) {
+            self.with_editor(card.id, |plugins| {
+                plugins.show_card(ui, session, track, card, plugin, modular_small, commands);
+            });
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the card's own drawing, split only for its editor"
+    )]
+    fn show_card(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: TrackId,
+        card: Card<'_>,
+        plugin: PluginId,
+        modular_small: Option<bool>,
+        commands: &mut Vec<Command>,
+    ) {
         let backdrop = picture::Backdrop::begin(ui, card.value["preview"].as_str());
         let mut full_picture_bottom = None;
         (|| {
@@ -1224,12 +1261,12 @@ impl PluginInspector {
             }
             full_picture_bottom = info_bottom.filter(|_| view.full);
             if self.editor.is_some() {
-                self.show_editor_controls(ui, session, card.id, plugin, view);
+                self.show_editor_controls(ui, session, plugin, view);
             } else {
                 if view.full {
-                    ui.label(theme::secondary(
+                    ui.label(theme::secondary(loc(
                         "Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor.",
-                    ));
+                    )));
                 }
                 if facts.is_none() {
                     ui.label(theme::secondary(
@@ -1295,15 +1332,10 @@ impl PluginInspector {
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
-        device: DeviceId,
         plugin: PluginId,
         view: ViewState,
     ) {
         if let Some(editor) = self.editor.as_mut() {
-            if editor.target.device != device {
-                ui.label(theme::secondary("Another plug-in editor is open."));
-                return;
-            }
             if editor.capture.is_some() {
                 ui.spinner();
                 ui.label(theme::secondary(
@@ -1353,13 +1385,13 @@ impl PluginInspector {
                         editor.phase = Phase::Closing;
                     }
                 }
-                Phase::Saving | Phase::Closing | Phase::ClosingWindow => {
+                Phase::Closing | Phase::ClosingWindow => {
                     ui.spinner();
-                    ui.label(theme::secondary(if editor.phase == Phase::Saving {
-                        "Reading native preset…"
-                    } else {
-                        "Closing editor…"
-                    }));
+                    ui.label(theme::secondary("Closing editor…"));
+                }
+                _ if editor.unloading() => {
+                    ui.spinner();
+                    ui.label(theme::secondary("Closing editor…"));
                 }
                 Phase::ParametersOpen => {
                     if ui.button(loc("Close editor")).clicked() {
@@ -1648,6 +1680,7 @@ fn scan_plugins() -> Result<Receiver<Result<Vec<PluginDescriptor>, String>>, Str
 }
 
 fn start_editor(
+    ctx: &Context,
     session: &ProjectSession,
     target: Target,
     native_first: bool,
@@ -1668,6 +1701,7 @@ fn start_editor(
     let (event, events) = mpsc::sync_channel(16);
     let cancellation = Arc::new(OpenCancellation::default());
     let prepare = cancellation.clone();
+    let wake = ctx.clone();
     std::thread::Builder::new()
         .name("ndms-plugin-editor-ui".into())
         .spawn(move || {
@@ -1678,7 +1712,7 @@ fn start_editor(
                 &parameters,
                 requests,
                 &event,
-                &prepare,
+                (&prepare, &wake),
             ) {
                 let _ = event.send(HostEvent::Failed(error));
             }
@@ -1701,6 +1735,7 @@ fn start_editor(
         claims: Vec::new(),
         claim_version: 0,
         keys: Vec::new(),
+        follow: follow::Follow::default(),
     })
 }
 
@@ -1771,7 +1806,7 @@ fn run_editor(
         picture_consent,
     }: EditorRequests,
     event: &SyncSender<HostEvent>,
-    cancellation: &OpenCancellation,
+    (cancellation, ctx): (&OpenCancellation, &Context),
 ) -> Result<(), String> {
     let plugin = target.plugin;
     let binary = target.binary.as_ref();
@@ -1805,6 +1840,8 @@ fn run_editor(
     .map_err(|error| error.to_string())?;
     host.set_request_timeout(WORKER_TIMEOUT)
         .map_err(|error| error.to_string())?;
+    // Undo can lead back to a device without saved settings.
+    let first = host.save_state().ok();
     if let Some(state) = &initial {
         host.restore_state(state)
             .map_err(|error| error.to_string())?;
@@ -1814,14 +1851,14 @@ fn run_editor(
         let _ = event.send(HostEvent::Closed);
         return Ok(());
     }
-    let before: Vec<_> = automated_parameters
-        .iter()
-        .filter_map(|&id| {
-            let value = host.parameter(id).ok()?;
-            Some((id, value))
-        })
-        .collect();
-    let initial_snapshot = initial.map(|state| Snapshot {
+    let automated = |host: &mut PluginHost| {
+        automated_parameters
+            .iter()
+            .filter_map(|&id| Some((id, host.parameter(id).ok()?)))
+            .collect::<Vec<_>>()
+    };
+    let mut before = automated(&mut host);
+    let mut initial_snapshot = initial.map(|state| Snapshot {
         picture: None,
         state,
         values: before.clone(),
@@ -1862,14 +1899,22 @@ fn run_editor(
     }
     let mut picture = None;
     let (mut claimed, mut version) = (Vec::new(), 0);
+    let mut loads = 0;
+    let mut serviced = Instant::now();
     let mut learn = None;
     loop {
-        let delay = if open && !claimed.is_empty() {
-            Duration::from_millis(12)
-        } else {
+        let interval = if !open {
             POLL
+        } else if claimed.is_empty() {
+            WINDOW_POLL
+        } else {
+            Duration::from_millis(12)
         };
-        let message = commands.recv_timeout(delay);
+        let message = commands.recv_timeout(if open {
+            interval.saturating_sub(serviced.elapsed())
+        } else {
+            interval
+        });
         let next = picture_consent.load(Ordering::Acquire);
         let remember = next % 2 != 0;
         if next != consent_epoch {
@@ -1907,19 +1952,15 @@ fn run_editor(
                     take_card_picture(&mut host, event, &mut picture);
                 }
                 open = false;
-                if event.send(HostEvent::Window { open }).is_err() {
+                if !send_moves(&mut host, loads, event, ctx)?
+                    || event.send(HostEvent::Window { open }).is_err()
+                {
                     break;
                 }
+                ctx.request_repaint();
             }
             Ok(HostCommand::ReadParameters(ids)) => {
                 if !send_parameters(&mut host, ids, event)? {
-                    break;
-                }
-            }
-            Ok(HostCommand::SetParameter { id, value }) => {
-                host.set_parameter(id, value)
-                    .map_err(|error| error.to_string())?;
-                if !send_parameters(&mut host, [id], event)? {
                     break;
                 }
             }
@@ -1932,86 +1973,81 @@ fn run_editor(
                     break;
                 }
             }
+            Ok(HostCommand::Restore(load, state)) => {
+                let state = (state.as_ref().or(first.as_ref()))
+                    .ok_or("The plug-in did not provide its first settings.")?;
+                host.restore_state(state)
+                    .map_err(|error| error.to_string())?;
+                loads = load;
+                before = automated(&mut host);
+                initial_snapshot = Some(Snapshot {
+                    picture: None,
+                    state: state.clone(),
+                    values: before.clone(),
+                });
+            }
             Ok(HostCommand::ReadPreset(reply)) => {
                 let _ = reply.send(host.save_state().map_err(|error| error.to_string()));
             }
-            Ok(HostCommand::Snapshot(applied, reply)) => {
-                let mut closed_native = false;
-                let result = (|| {
-                    if open {
-                        host.close_editor().map_err(|error| error.to_string())?;
-                        open = false;
-                        closed_native = true;
-                        if remember {
-                            take_card_picture(&mut host, event, &mut picture);
-                        }
-                        if event.send(HostEvent::Window { open }).is_err() {
-                            return Err("The desktop plug-in editor stopped.".into());
-                        }
-                    }
-                    Snapshot::read(
-                        &mut host,
-                        applied.as_ref().or(initial_snapshot.as_ref()),
-                        &before,
-                        picture.clone(),
-                    )
-                })();
-                let _ = reply.send(project_save::SnapshotReply {
-                    closed_native,
-                    result,
-                });
-            }
-            Ok(HostCommand::Save(applied)) => {
-                if open {
-                    host.close_editor().map_err(|error| error.to_string())?;
-                    if remember {
-                        take_card_picture(&mut host, event, &mut picture);
-                    }
+            Ok(HostCommand::Capture(applied, reply)) => {
+                // Changes that the window has not reported yet belong to these settings.
+                if open && !send_moves(&mut host, loads, event, ctx)? {
+                    break;
                 }
-                let state = host.save_state().map_err(|error| error.to_string())?;
-                let changed = applied
-                    .as_deref()
-                    .unwrap_or(&before)
-                    .iter()
-                    .filter_map(|&(id, original)| {
-                        host.parameter(id)
-                            .ok()
-                            .filter(|current| *current != original)
-                            .map(|_| id)
-                    })
-                    .collect();
-                let close_warning = host.close().err().map(|error| error.to_string());
-                let _ = event.send(HostEvent::Saved {
-                    bytes: state.as_bytes().to_vec(),
-                    changed,
-                    picture,
-                    close_warning,
+                let captured = host.save_state().map(|state| {
+                    let saved = (applied.as_ref().or(initial_snapshot.as_ref()))
+                        .map(|snapshot| &snapshot.state)
+                        .or(first.as_ref());
+                    follow::Captured {
+                        changed: saved.is_none_or(|saved| saved.as_bytes() != state.as_bytes()),
+                        snapshot: Snapshot {
+                            state,
+                            values: automated(&mut host),
+                            picture: picture.take(),
+                        },
+                    }
                 });
-                return Ok(());
+                let _ = reply.send(captured.map_err(|error| error.to_string()));
+            }
+            Ok(HostCommand::Snapshot(applied, reply)) => {
+                let _ = reply.send(Snapshot::read(
+                    &mut host,
+                    applied.as_ref().or(initial_snapshot.as_ref()),
+                    &before,
+                    picture.take(),
+                ));
             }
             Ok(HostCommand::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) if open => {
-                let (window, keys) = host
-                    .service_editor(&claimed)
-                    .map_err(|error| error.to_string())?;
-                open = window.is_some();
-                if !keys.is_empty() && event.send(HostEvent::Keys(version, keys)).is_err() {
-                    break;
-                }
-                if !open && remember {
-                    take_card_picture(&mut host, event, &mut picture);
-                }
-                if !open && event.send(HostEvent::Window { open }).is_err() {
-                    break;
-                }
-                if let Some(id) = lane_learn::Listener::hear(&mut learn, &mut host)?
-                    && (!send_parameters(&mut host, [id], event)?
-                        || event.send(HostEvent::Touched(id)).is_err())
-                {
-                    break;
-                }
-            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        // A busy command queue must not keep the window from being read.
+        if open && serviced.elapsed() >= interval {
+            serviced = Instant::now();
+            let (window, keys) = host
+                .service_editor(&claimed)
+                .map_err(|error| error.to_string())?;
+            open = window.is_some();
+            if !keys.is_empty() && event.send(HostEvent::Keys(version, keys)).is_err() {
+                break;
+            }
+            if !open && remember {
+                take_card_picture(&mut host, event, &mut picture);
+            }
+            if !send_moves(&mut host, loads, event, ctx)? {
+                break;
+            }
+            if let Some(id) = lane_learn::Listener::hear(&mut learn, &mut host)?
+                && (!send_parameters(&mut host, [id], event)?
+                    || event.send(HostEvent::Touched(id)).is_err())
+            {
+                break;
+            }
+            if !open {
+                if event.send(HostEvent::Window { open }).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
         }
     }
     host.close().map_err(|error| error.to_string())?;
@@ -2034,6 +2070,24 @@ fn take_card_picture(
     } else {
         let _ = events.try_send(HostEvent::PictureUnavailable);
     }
+}
+
+/// Report what the window changed. Returns false when the desktop stopped listening.
+fn send_moves(
+    host: &mut PluginHost,
+    loads: u64,
+    event: &SyncSender<HostEvent>,
+    ctx: &Context,
+) -> Result<bool, String> {
+    let moves = host
+        .take_editor_moves()
+        .map_err(|error| error.to_string())?;
+    if moves == ndms_plugins::EditorMoves::default() {
+        return Ok(true);
+    }
+    let sent = event.send(HostEvent::Moved(loads, moves)).is_ok();
+    ctx.request_repaint();
+    Ok(sent)
 }
 
 fn send_parameters(

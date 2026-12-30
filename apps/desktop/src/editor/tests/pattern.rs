@@ -906,6 +906,8 @@ fn pattern_command_wheel_nudges_a_hit_and_escape_cancels_a_stroke() {
 fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
     let mut editor = PatternUi::new();
     let mut manifest = editor.session.document().manifest().clone();
+    // Bars are the project's three beats, not the markers' (Meter.cs 18-19 at ea4778c2).
+    manifest["transport"]["timeSigNumerator"] = json!(3);
     manifest["transport"]["meterMarkers"] = json!([
         {"bar": 0, "numerator": 4, "denominator": 4},
         {"bar": 2, "numerator": 7, "denominator": 8}
@@ -924,15 +926,17 @@ fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
     editor.text("Page 1 / 2 · Beat 1", None);
     let next = editor.text("Next", None);
     assert!(editor.click(next, Modifiers::NONE).is_empty());
-    editor.text("Page 2 / 2 · Beat 8", None);
+    editor.text("Page 2 / 2 · Beat 10", None);
 
     editor.width = 660.0;
-    editor.text("Page 3 / 4 · Beat 8", None);
-    let previous = editor.text("Previous", None);
-    assert!(editor.click(previous, Modifiers::NONE).is_empty());
-    editor.text("Page 2 / 4 · Beat 4.5", None);
+    editor.text("Page 4 / 4 · Beat 10", None);
+    for page in ["Page 3 / 4 · Beat 7", "Page 2 / 4 · Beat 4"] {
+        let previous = editor.text("Previous", None);
+        assert!(editor.click(previous, Modifiers::NONE).is_empty());
+        editor.text(page, None);
+    }
     editor.editor.set_pattern_playing(true);
-    editor.position = 11.75;
+    editor.position = 11.125;
     let fragment = editor.text("01", Some("E4"));
     let output = editor.draw(Vec::new(), Modifiers::NONE).0;
     assert!(output.shapes.iter().any(|shape| {
@@ -944,7 +948,7 @@ fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
     let commands = editor.click(fragment, Modifiers::NONE);
     assert!(
         matches!(commands.as_slice(), [Command::CreateNote { pitch: 64, start, length, .. }]
-            if (*start - 10.0 / 3.0).abs() < 1e-12 && (*length - 2.0 / 3.0).abs() < 1e-12)
+            if (*start - 8.0 / 3.0).abs() < 1e-12 && (*length - 2.0 / 3.0).abs() < 1e-12)
     );
     editor.apply(&commands);
     editor.session.undo(editor.session.stamp()).unwrap();
@@ -952,6 +956,34 @@ fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
 
     editor.width = 415.0;
     editor.text("Page 4 / 11 · Beat 4", None);
+}
+
+/// The project's numerator counts Pattern bars, whatever the meter track says at the clip
+/// (`Meter.cs` 18-19, `PatternView.Header.cs` 113-122 and 277-296 at ea4778c2).
+#[test]
+fn pattern_counts_bars_by_the_project_numerator() {
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(3);
+    manifest["transport"]["timeSigDenominator"] = json!(8);
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 2, "numerator": 7, "denominator": 8}
+    ]);
+    manifest["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(9);
+    let document = editor.session.document().with_manifest(manifest).unwrap();
+    editor.session = ProjectSession::new(document);
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    editor.width = 900.;
+    let first = editor.text("1.2", None);
+    let next = editor.text("2.2", None);
+    let step = editor.text("05", Some("C4")).x - editor.text("01", Some("C4")).x;
+    assert!((next.x - first.x - 3. * step).abs() < 2.);
+    editor.text("Bars 1–2", None);
+    let next = editor.text("Next", None);
+    assert!(editor.click(next, Modifiers::NONE).is_empty());
+    editor.text("Bar 3", None);
+    editor.text("3.2", None);
 }
 
 #[test]

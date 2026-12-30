@@ -36,21 +36,11 @@ impl Store {
         refresh: bool,
         cancel: &Cancellation,
     ) -> Result<Catalog, Error> {
-        let path = self.index_path(kind);
-        let read = |offline: bool| -> Result<Catalog, Error> {
-            let mut file = source::regular_file(&path)?;
-            let fetched = file.metadata()?.modified()?;
-            let is_fresh = fetched.elapsed().is_ok_and(|age| age < FRESH_FOR);
-            if !is_fresh && !offline {
-                return Err(Error::Unavailable);
-            }
-            let mut bytes = Vec::new();
-            source::copy(&mut file, &mut bytes, MAX_CATALOG_BYTES, cancel, |_| {})?;
-            let mut catalog = Catalog::from_bytes(Source::nota(kind), &bytes, cancel)?;
-            catalog.saved = Some(Saved { fetched, offline });
-            Ok(catalog)
-        };
-        if !refresh && let Ok(catalog) = read(false) {
+        if !refresh
+            && let Some(catalog) = self.saved_catalog(kind, cancel)
+            && (catalog.saved.and_then(|saved| saved.fetched.elapsed().ok()))
+                .is_some_and(|age| age < FRESH_FOR)
+        {
             return Ok(catalog);
         }
         let source = Source::nota(kind);
@@ -63,15 +53,37 @@ impl Store {
             Ok(bytes) => bytes,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {
-                return read(true).map_err(|_| match cancel.check() {
-                    Ok(()) => error,
-                    Err(cancelled) => cancelled,
-                });
+                return self
+                    .read_index(kind, true, cancel)
+                    .map_err(|_| match cancel.check() {
+                        Ok(()) => error,
+                        Err(cancelled) => cancelled,
+                    });
             }
         };
         let catalog = Catalog::from_bytes(source, &bytes, cancel)?;
         // The list is here already, so a full disk does not withhold it.
-        let _ = self.save_index(&path, &bytes);
+        let _ = self.save_index(&self.index_path(kind), &bytes);
+        Ok(catalog)
+    }
+
+    /// The saved copy whatever its age. This never uses the network (`SavedIndexAsync` in Nota).
+    pub fn saved_catalog(&self, kind: Kind, cancel: &Cancellation) -> Option<Catalog> {
+        self.read_index(kind, false, cancel).ok()
+    }
+
+    fn read_index(
+        &self,
+        kind: Kind,
+        offline: bool,
+        cancel: &Cancellation,
+    ) -> Result<Catalog, Error> {
+        let mut file = source::regular_file(&self.index_path(kind))?;
+        let fetched = file.metadata()?.modified()?;
+        let mut bytes = Vec::new();
+        source::copy(&mut file, &mut bytes, MAX_CATALOG_BYTES, cancel, |_| {})?;
+        let mut catalog = Catalog::from_bytes(Source::nota(kind), &bytes, cancel)?;
+        catalog.saved = Some(Saved { fetched, offline });
         Ok(catalog)
     }
 

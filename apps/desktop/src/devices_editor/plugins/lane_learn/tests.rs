@@ -82,6 +82,7 @@ impl Rig {
             claims: Vec::new(),
             claim_version: 0,
             keys: Vec::new(),
+            follow: Default::default(),
         });
         Worker { requests, events }
     }
@@ -92,11 +93,7 @@ impl Rig {
 
     fn hear(&mut self, worker: &Worker, event: HostEvent) {
         worker.events.send(event).unwrap();
-        assert!(
-            self.editor
-                .poll_plugin(&self.ctx, Some(&self.session))
-                .is_none()
-        );
+        self.editor.poll_plugin(&self.ctx, Some(&self.session));
     }
 
     fn poll(&mut self) -> Option<(LearnTarget, u32)> {
@@ -203,11 +200,11 @@ fn another_editor_or_a_closing_one_is_left_alone() {
     assert!(worker.requests.try_recv().is_err());
     assert!(*rig.phase() == Phase::EditorOpen);
 
-    let worker = rig.open(rig.first, Phase::Saving);
+    let worker = rig.open(rig.first, Phase::Closing);
     assert_eq!(rig.learn(rig.first), Err(BUSY));
     rig.poll();
     assert!(worker.requests.try_recv().is_err());
-    assert!(*rig.phase() == Phase::Saving);
+    assert!(*rig.phase() == Phase::Closing);
 }
 
 #[test]

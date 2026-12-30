@@ -105,7 +105,7 @@ impl crate::devices_editor::DeviceEditor {
                     editor.phase = Phase::ParametersOpen;
                     return Ok(());
                 }
-                Phase::Saving | Phase::Closing | Phase::ClosingWindow | Phase::CaptureFailed => {
+                Phase::Closing | Phase::ClosingWindow | Phase::CaptureFailed => {
                     return Err(BUSY);
                 }
             }

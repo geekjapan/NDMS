@@ -42,6 +42,8 @@ pub(crate) mod history;
 #[cfg(test)]
 mod mcp_config_tests;
 pub(crate) mod metronome;
+#[cfg(test)]
+mod project_bar_tests;
 mod project_key;
 #[cfg(test)]
 mod quit_dialog_tests;
@@ -69,6 +71,7 @@ mod theme_offscreen;
 pub(crate) use theme_offscreen::{Canvas, PreviewScene, ScriptPreviews, render_theme};
 
 const INITIAL_SCENE_ROWS: usize = 8;
+const MENU_ROW: f32 = 28.0;
 
 pub(crate) const PLAYING_BEAT_ID: &str = "playing-beat";
 
@@ -782,15 +785,30 @@ impl Desktop {
     fn top(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
+        let shows_menus = !self.in_system_menu_bar() && !self.collapsed_app_menu(ctx);
+        let frame = panel(worn_surface(PANEL, self.settings.preview().classic), 16, 0);
+        // Nota keeps its menus on a row of their own (MainWindow.axaml 162). They join this bar
+        // only where they leave room for its controls.
+        let widths_id = egui::Id::new("project-bar-widths");
+        let room = ctx.available_rect().width() - frame.total_margin().sum().x;
+        let needs_row = |[menus, rest]: [f32; 2]| shows_menus && menus + rest > room;
+        let known = ctx.data(|data| data.get_temp(widths_id).unwrap_or_default());
+        let menu_row = needs_row(known);
+        let [mut menus, mut rest] = [0.0; 2];
         egui::TopBottomPanel::top("project-bar")
-            .exact_height(60.0)
-            .frame(panel(
-                worn_surface(PANEL, self.settings.preview().classic),
-                16,
-                0,
-            ))
+            .exact_height(if menu_row { 60.0 + MENU_ROW } else { 60.0 })
+            .frame(frame)
             .show(ctx, |ui| {
+                if menu_row {
+                    let row = vec2(room, MENU_ROW - ui.spacing().item_spacing.y);
+                    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                        let left = ui.cursor().left();
+                        self.app_menus(ui, actions, false, None);
+                        menus = ui.cursor().left() - left;
+                    });
+                }
                 ui.horizontal_centered(|ui| {
+                    let bar_left = ui.cursor().left();
                     let compact_title = ui.available_width() < 1000.0;
                     mark(ui, 29.0);
                     ui.label(strong(crate::settings::loc("NDMS"), 17.0));
@@ -799,8 +817,12 @@ impl Desktop {
                     ui.add_space(3.0);
                     if self.in_system_menu_bar() {
                         // Nota draws no menus in the window there (MainWindow.MenuKeys.cs:47).
-                    } else if !self.collapsed_app_menu(ctx) {
+                    } else if menu_row {
+                        // Drawn above.
+                    } else if shows_menus {
+                        let left = ui.cursor().left();
                         self.app_menus(ui, actions, false, None);
+                        menus = ui.cursor().left() - left;
                     } else if self.show_welcome || self.workspace.is_none() {
                         self.menu_key(ui, actions);
                     }
@@ -839,6 +861,7 @@ impl Desktop {
                             actions,
                         );
                     }
+                    rest = ui.cursor().left() - bar_left - if menu_row { 0.0 } else { menus };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.workspace.is_some() && !self.show_welcome {
                             let mut dock_key = |icon: &str, label: &str, selected| {
@@ -917,6 +940,7 @@ impl Desktop {
                                 actions.push(Action::OpenPicker);
                             }
                         }
+                        rest += ui.min_rect().width();
                     });
                 });
                 let rect = ui.max_rect();
@@ -926,6 +950,11 @@ impl Desktop {
                     Stroke::new(1.0, color(LINE)),
                 );
             });
+        let measured = [menus, rest];
+        ctx.data_mut(|data| data.insert_temp(widths_id, measured));
+        if needs_row(measured) != menu_row {
+            ctx.request_discard("the menus moved to or from their own row");
+        }
     }
 
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {

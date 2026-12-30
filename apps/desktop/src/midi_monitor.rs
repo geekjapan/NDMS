@@ -935,7 +935,9 @@ impl crate::Desktop {
             .hardware_fader_targets()
             .into_iter()
             .filter(|&target| {
-                !self.midi_monitor.controller.surface.active_touch(target)
+                // A knob of a plug-in ends its own touch.
+                !matches!(target, ndms_session::AutomationTarget::HostedDevice { .. })
+                    && !self.midi_monitor.controller.surface.active_touch(target)
                     && !self.midi_monitor.companion.surface.active_touch(target)
             })
             .collect::<Vec<_>>();

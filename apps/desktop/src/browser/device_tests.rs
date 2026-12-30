@@ -1168,6 +1168,68 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     assert!(text_position(&output, "Arp").is_none());
 }
 
+/// `LibraryRows.cs` 41-71 at ea4778c2: a filter opens the folders that lead to a match.
+#[test]
+fn f1791_a_sample_filter_keeps_the_folders_of_its_matches() {
+    let ctx = context();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let files = ["Kits/Deep/X_loop_120_C.wav", "Hits/A_hit.wav", "B_hit.wav"];
+    for (file, len) in files.iter().zip([96_000, 1_000, 1_000]) {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.05; 2]; len],
+        }
+        .write_wav(&path)
+        .unwrap();
+    }
+    let mut app = Desktop::empty(None, Vec::new());
+    app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    app.browser_visible = true;
+    app.show_inspector = false;
+    app.browser.set_pack_roots(&ctx, vec![root.clone()]);
+    let limit = std::time::Instant::now() + Duration::from_secs(15);
+    while files
+        .iter()
+        .any(|name| app.browser.index.facts(&root.join(name)).is_none())
+    {
+        assert!(std::time::Instant::now() < limit, "index did not complete");
+        app.browser
+            .pump(&ctx, &mut app.workspace.as_mut().unwrap().session, None, 0.)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut frame = |events| desktop_draw(&ctx, &mut app, events);
+    let rows = |output: &egui::FullOutput| {
+        let names = [
+            "Kits",
+            "Deep",
+            "X_loop_120_C.wav",
+            "Hits",
+            "A_hit.wav",
+            "B_hit.wav",
+        ];
+        names.map(|name| control(output, name, accesskit::Action::Click).is_some())
+    };
+    let closed = [true, false, false, true, false, true];
+    frame(vec![]);
+    let output = frame(vec![]);
+    assert_eq!(rows(&output), closed);
+    frame(vec![click(&output, "Loops")]);
+    frame(vec![]);
+    let output = frame(vec![]);
+    assert_eq!(rows(&output), [true, true, true, false, false, false]);
+    assert!(text_position(&output, "1 sample").is_some());
+    let place = |name| text_position(&output, name).unwrap();
+    assert!(place("Kits").x < place("Deep").x && place("Deep").y > place("Kits").y);
+    // The folders are as they were once the filter is off.
+    frame(vec![click(&output, "Loops")]);
+    frame(vec![]);
+    assert_eq!(rows(&frame(vec![])), closed);
+}
+
 #[test]
 fn files_chips_and_similar_menu_filter_live_analysed_rows_without_audition() {
     let ctx = context();

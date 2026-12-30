@@ -149,3 +149,28 @@ fn f2080_a_damaged_or_linked_saved_list_is_not_shown() {
         .public_catalog(Kind::Skill, false, &Cancellation::default());
     assert!(skills.is_err());
 }
+
+/// `SavedIndexAsync` in Nota. No answer is prepared for the reads, so a request would fail here.
+#[test]
+fn f1687_a_saved_list_of_any_age_is_read_without_the_network() {
+    let registry = Registry::new();
+    let cancel = Cancellation::default();
+    let read = |kind| registry.store.saved_catalog(kind, &cancel);
+    assert!(read(Kind::SamplePack).is_none());
+    online(200, index(&["kept"]));
+    registry.load(false).unwrap();
+    for hours in [0, 23, 24, 24 * 90] {
+        registry.age(hours);
+        let path = registry.store.index_path(Kind::SamplePack);
+        let fetched = fs::metadata(path).unwrap().modified().unwrap();
+        let list = read(Kind::SamplePack).unwrap();
+        assert_eq!(list.packages()[0].name, "kept");
+        assert_eq!(list.source(), &Source::nota(Kind::SamplePack));
+        let offline = false;
+        assert_eq!(list.saved(), Some(Saved { fetched, offline }));
+        assert!(read(Kind::Plugin).is_none(), "each registry has its own");
+    }
+    fs::write(registry.store.index_path(Kind::SamplePack), b"damaged").unwrap();
+    assert!(read(Kind::SamplePack).is_none());
+    assert_eq!(answers_left(), 0);
+}

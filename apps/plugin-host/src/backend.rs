@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_plugins::{AudioBlock, MidiEvent, ParameterEvent, PluginError, PluginInfo, PluginState};
+use ndms_plugins::{
+    AudioBlock, EditorMoves, MidiEvent, ParameterEvent, PluginError, PluginInfo, PluginState,
+};
 
 pub(crate) fn write_sidechain(
     planar: &mut [[f32; ndms_plugins::BLOCK_FRAMES]],
@@ -44,6 +46,11 @@ pub trait PluginBackend {
     /// The parameter that the plug-in's own editor changed last. The host's changes do not count.
     fn take_last_touched(&mut self) -> Option<u32> {
         None
+    }
+    /// Gestures and changed settings that the plug-in reported since the last call. The values
+    /// stay empty.
+    fn take_editor_signals(&mut self) -> EditorMoves {
+        EditorMoves::default()
     }
     fn set_automatic_sleep(&mut self, _automatic: bool) -> Result<(), PluginError> {
         Err(PluginError::Rejected(

@@ -80,6 +80,8 @@ pub(super) struct Store {
     receipt: PathBuf,
     #[cfg(test)]
     pub(super) fixtures: BTreeMap<Package, Vec<Pin<'static>>>,
+    #[cfg(test)]
+    free: Option<u64>,
 }
 
 const INVALID: &str = "The managed model record is invalid. No files were changed.";
@@ -159,6 +161,8 @@ impl Store {
             receipt: state.join("analysis-models-v1.json"),
             #[cfg(test)]
             fixtures: BTreeMap::new(),
+            #[cfg(test)]
+            free: None,
         }
     }
 
@@ -316,6 +320,7 @@ impl Store {
         if package == Package::Lilt {
             next.pair = pair;
         }
+        self.require_room(&next, package)?;
         let staging = tempfile::tempdir_in(&self.folder).map_err(io_error)?;
         let mut staged = Vec::new();
         for id in [package, Package::Runtime] {
@@ -348,6 +353,30 @@ impl Store {
             return Err(error);
         }
         Ok(next)
+    }
+
+    /// Nota checks everything an install needs up front, with 5% to spare.
+    fn require_room(&self, installed: &Inventory, package: Package) -> Result<(), String> {
+        let mut need = 0;
+        for id in [package, Package::Runtime] {
+            if !installed.receipt.contains_key(&id) {
+                let files = self.files(id, installed.pair.as_ref())?;
+                need += files.iter().map(|pin| pin.bytes).sum::<u64>();
+            }
+        }
+        need += need / 20;
+        // Where the system does not tell, the install goes on, as in Nota.
+        let free = ndms_catalog::free_space(&self.folder);
+        #[cfg(test)]
+        let free = self.free.or(free);
+        match free {
+            Some(free) if free < need => Err(format!(
+                "Installing this model needs {} of free disk space, and there is {}.",
+                size_label(need),
+                size_label(free)
+            )),
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn remove(
@@ -398,6 +427,16 @@ impl Store {
         let _ = fs::remove_dir(stage);
         commit?;
         Ok(next)
+    }
+}
+
+fn size_label(bytes: u64) -> String {
+    const MB: f64 = 1_048_576.0;
+    let size = bytes as f64 / MB;
+    if size >= 1024.0 {
+        format!("{:.1} GB", size / 1024.0)
+    } else {
+        format!("{size:.0} MB")
     }
 }
 

@@ -526,6 +526,11 @@ impl BrowserState {
         }
     }
 
+    /// A new window opens on Instruments (BrowserView.cs 382).
+    pub(crate) fn open_first_tab(&mut self) {
+        self.select_tab(Tab::Instruments);
+    }
+
     pub(crate) fn configure(&mut self, state_root: Option<PathBuf>) {
         if let Err(error) = self.saved_devices.configure(state_root.as_deref()) {
             self.notice = Some(Err(error));
@@ -1706,25 +1711,23 @@ impl BrowserState {
             )
         } else if self.preferences.favorites_only
             || self.files.roots.is_empty()
-            || self.index.filtered()
+            || self.index.similar().is_some()
         {
             self.matching_samples()
                 .into_iter()
                 .map(|entry| Row::file(entry, 0))
                 .collect()
         } else {
-            let matches = if query.is_empty() {
-                Vec::new()
-            } else {
-                self.matching_samples()
-            };
+            let filtered = self.index.filtered();
+            let matches = (filtered || !query.is_empty()).then(|| self.matching_samples());
             let single = match self.preferences.roots.as_slice() {
                 [root] if !self.folders.unavailable.contains(root) => Some(root.as_path()),
                 _ => None,
             };
             self.files
-                .tree_rows(&self.library, &matches, query, single, |path| {
-                    folders::matches(&self.preferences, path, query)
+                .tree_rows(&self.library, matches.as_deref(), single, |path| {
+                    // The name of a folder never passes a filter (LibraryRows.cs 50-52).
+                    !filtered && folders::matches(&self.preferences, path, query)
                 })
         };
         if !self.index.filtered() {
@@ -1985,6 +1988,7 @@ impl BrowserState {
                             if row.file.is_none()
                                 && self.files.has_children(row.path)
                                 && query.is_empty()
+                                && !self.index.filtered()
                             {
                                 let expanded = self.files.expanded.contains(row.path);
                                 if ui
@@ -2343,6 +2347,7 @@ impl BrowserState {
         }
         if let Some(path) = toggle
             && query.is_empty()
+            && !self.index.filtered()
             && self.files.has_children(&path)
             && !self.files.expanded.remove(&path)
         {
@@ -4997,7 +5002,7 @@ mod tests {
         assert!(
             browser
                 .files
-                .tree_rows(&browser.library, &[], "", None, |_| false)
+                .tree_rows(&browser.library, None, None, |_| false)
                 .iter()
                 .any(|row| row.path == latest)
         );
