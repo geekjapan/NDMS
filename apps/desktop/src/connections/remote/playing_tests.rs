@@ -10,7 +10,7 @@
 
 use std::{
     sync::{Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ndms_remote::Access;
@@ -183,5 +183,17 @@ fn f0772_a_phones_note_draws_the_next_frame_at_once() {
     fixture.frame(&mut app, None);
     let session = &app.workspace.as_ref().unwrap().session;
     let track = session.track_id(0).unwrap();
-    assert_eq!(app.playback.pressed_pitches(session, track), Some(1 << 60));
+    // That single frame already enqueued the note; wait only for the silent audio thread to tick.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if app.playback.pressed_pitches(session, track) == Some(1 << 60) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pressed_pitches stayed {:?}",
+            app.playback.pressed_pitches(session, track)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }

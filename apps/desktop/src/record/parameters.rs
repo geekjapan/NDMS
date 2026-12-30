@@ -195,6 +195,10 @@ pub(crate) fn read_latches(ctx: &Context, stamp: Stamp) -> Vec<(AutomationTarget
 }
 
 pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: bool) {
+    // A recorded gesture is heard through its pass instead.
+    if !released && !graph_recording(ctx, stamp) {
+        crate::devices_editor::audition(ctx, stamp, command.clone());
+    }
     ctx.data_mut(|data| {
         let id = Id::new(TOUCHES);
         let mut touches = data
@@ -314,6 +318,24 @@ impl ParameterRecording {
             .iter()
             .chain(&self.latched)
             .any(|pass| pass.stamp.generation == stamp.generation && pass.target == target)
+    }
+
+    /// A new lane starts from the value the plug-in had, which it reports after the first move.
+    pub(crate) fn fill_hosted_origins(
+        &mut self,
+        origin: impl Fn(ndms_session::DeviceId, u32) -> Option<f64>,
+    ) {
+        for pass in &mut self.latched {
+            if let Command::RecordHostedParameter {
+                device,
+                parameter,
+                before: before @ None,
+                ..
+            } = &mut pass.command
+            {
+                *before = origin(*device, *parameter);
+            }
+        }
     }
 
     pub(crate) fn follow_revision(&mut self, session: &ProjectSession) -> bool {
@@ -465,7 +487,13 @@ impl Desktop {
         match action {
             Action::ControllerCommands(_) => true,
             Action::PanelCommands(stamp, commands) => {
-                *stamp == session.stamp() && !commands.is_empty() && commands.iter().all(recordable)
+                *stamp == session.stamp()
+                    && !commands.is_empty()
+                    && (commands.iter().all(recordable)
+                        || (commands.iter().any(recordable)
+                            && commands.iter().all(|command| {
+                                matches!(command, Command::SetDeviceParameter { .. })
+                            })))
             }
             Action::ControlAutomation(
                 stamp,
@@ -845,15 +873,22 @@ impl Desktop {
         let workspace = self.workspace.as_ref()?;
         let session = &workspace.session;
         let stamp = stamp.unwrap_or(session.stamp());
-        if commands.is_empty()
-            || stamp != session.stamp()
-            || commands
-                .iter()
-                .any(|command| session.recordable_parameter(command).is_none())
+        if commands.is_empty() || stamp != session.stamp() {
+            return None;
+        }
+        let (recordable, unrecordable): (Vec<_>, Vec<_>) = commands
+            .iter()
+            .cloned()
+            .partition(|command| session.recordable_parameter(command).is_some());
+        if recordable.is_empty()
+            || (!unrecordable.is_empty()
+                && !unrecordable
+                    .iter()
+                    .all(|command| matches!(command, Command::SetDeviceParameter { .. })))
         {
             return None;
         }
-        if commands.iter().any(|command| {
+        if recordable.iter().any(|command| {
             session
                 .recordable_parameter(command)
                 .is_some_and(|(target, _)| self.parameter_recording.cancelled.contains(&target))
@@ -861,10 +896,18 @@ impl Desktop {
             return Some(false);
         }
         if !self.parameter_write_available() {
-            return Some(false).filter(|_| self.parameter_recording.pending(stamp));
+            return Some(false)
+                .filter(|_| unrecordable.is_empty() && self.parameter_recording.pending(stamp));
+        }
+        let mut stamp = stamp;
+        if !unrecordable.is_empty() && !self.recording.capturing() {
+            if !self.edit_device_commands(ctx, Some(stamp), &unrecordable, true) {
+                return Some(false);
+            }
+            stamp = self.workspace.as_ref()?.session.stamp();
         }
         let mut released = Vec::new();
-        for command in commands {
+        for command in &recordable {
             let target = self
                 .workspace
                 .as_ref()
@@ -898,6 +941,19 @@ impl Desktop {
                     ctx,
                 );
             }
+        }
+    }
+
+    /// Send mapped plug-in moves to their lanes while automation records.
+    pub(crate) fn follow_hosted_recording(&mut self) {
+        let writing = self.parameter_write_available();
+        self.device_editor.follow_automation_recording(writing);
+    }
+
+    pub(crate) fn record_hosted_moves(&mut self) {
+        let commands = self.device_editor.take_recorded_moves();
+        if !commands.is_empty() {
+            self.controller_parameter_commands(commands);
         }
     }
 
@@ -1862,5 +1918,62 @@ mod tests {
         super::trigger(&ctx, session(&app).stamp(), pendulum, 25);
         app.record_parameter_drags(&ctx);
         assert_eq!(session(&app).document().manifest(), &before);
+    }
+
+    #[test]
+    fn f1586_recording_random_lock_writes_lock_automation_when_lock_bar_also_changes() {
+        let ctx = Context::default();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{
+                    "type": 1,
+                    "instrument": {"kind": 0},
+                    "midiEffects": [{"kind": 5}]
+                }]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 12.5;
+        let stamp = session(&app).stamp();
+        let random = session(&app)
+            .device_id_at_track_index(0, DeviceKind::Midi, 0)
+            .unwrap();
+        app.dispatch(
+            Action::PanelCommands(
+                stamp,
+                vec![
+                    Command::SetDeviceParameter {
+                        device: random,
+                        index: 9,
+                        value: 1.0,
+                    },
+                    Command::SetDeviceParameter {
+                        device: random,
+                        index: 12,
+                        value: 3.0,
+                    },
+                ],
+            ),
+            &ctx,
+        );
+        let manifest = session(&app).document().manifest();
+        // Lock Bar (index 12) is updated on the device, and Locked (index 9) is recorded to automation.
+        assert_eq!(manifest["tracks"][0]["midiEffects"][0]["params"][12], 3.0);
+        let lanes = manifest["tracks"][0]["automation"]
+            .as_array()
+            .expect("Lock automation lane created");
+        assert!(
+            lanes.iter().any(|lane| lane["target"] == 4
+                && lane["deviceIndex"] == 0
+                && lane["paramIndex"] == 9
+                && lane["points"]
+                    .as_array()
+                    .is_some_and(|points| points.iter().any(|p| p["value"] == 1.0))),
+            "{lanes:?}"
+        );
     }
 }

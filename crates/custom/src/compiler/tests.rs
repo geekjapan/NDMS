@@ -412,3 +412,30 @@ fn nota_audio_compiler_matches_full_pinned_programs() {
         assert_ne!(compile(source).unwrap(), golden);
     }
 }
+
+/// Nota's instrument starter gives `cents` a range that Nota ignores (DspCompiler.cs:344-358).
+#[test]
+fn parameter_helpers_ignore_further_arguments() {
+    let program = |helper: &str| {
+        let source = format!(
+            "export default device({{params: {{ a: {helper} }}, process(l, r) {{ return [l * a, r]; }}}});"
+        );
+        crate::inspect_bytes(&compile(&source).unwrap()).unwrap()
+    };
+    for (extra, plain, range) in [
+        ("cents(7, 0, 50)", "cents(7)", [-1200.0, 1200.0, 7.0]),
+        ("percent(50, 10, 90)", "percent(50)", [0.0, 1.0, 0.5]),
+        (
+            "hz(90, 40, 900, 'x')",
+            "hz(90, 40, 900)",
+            [40.0, 900.0, 90.0],
+        ),
+        ("toggle(true, 5)", "toggle(true)", [0.0, 1.0, 1.0]),
+    ] {
+        let (extra, plain) = (program(extra), program(plain));
+        let [a, b] = [&extra, &plain].map(|program| &program.parameters[0]);
+        assert_eq!([a.minimum, a.maximum, a.default].map(|v| v as f32), range);
+        assert_eq!([b.minimum, b.maximum, b.default].map(|v| v as f32), range);
+        assert_eq!((a.id, a.slot, a.curve), (b.id, b.slot, b.curve));
+    }
+}

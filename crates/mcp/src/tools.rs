@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool names and wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::io;
+use std::{collections::HashMap, io};
 
 use ndms_session::{
-    ClipKind, Command, DeviceKind, ProjectSession, SessionError, SessionNote, Stamp, TrackId,
-    TrackKind,
+    ClipKind, Command, DeviceKind, ProjectSession, SessionError, SessionMedia, SessionNote, Stamp,
+    TrackId, TrackKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -463,8 +463,8 @@ static TOOLS: &[Tool] = &[
         Read,
         "List shipped presets for supported built-in devices."
     ),
-    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?" = 0),
-    tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument.", "id":"string","trackId":"integer","deviceIndex":"integer"),
+    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId, which can be the overview's masterTrackId for an audio effect. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?"),
+    tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument. The overview's masterTrackId addresses the Master's audio effects.", "id":"string","trackId":"integer","deviceIndex":"integer"),
     tool!("read_preset_state", ["library"], Read, "Read the preset id, name and whether sound parameters changed. Use deviceIndex -1 for the instrument and midiEffect true for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","midiEffect":"boolean?" = false),
     tool!(
         "list_user_presets",
@@ -472,7 +472,7 @@ static TOOLS: &[Tool] = &[
         UserPresetView,
         "List owner-approved Browser presets. Use the returned opaque path value with apply_user_preset."
     ),
-    tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track and effects append to targetTrackId. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
+    tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track. Effects append to targetTrackId, which can be the overview's masterTrackId for an audio effect. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
     tool!("save_preset", ["library"], HostDestroy, "Ask the desktop owner to save a device, rack or hosted plug-in as a new Browser preset. Use deviceIndex -1 for the instrument or -1000 minus index for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","displayName":"string"),
     tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?" = 0, "bpmMax":"number?" = 0, "key":"string?", "text":"string?", "limit":"integer?" = 50),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
@@ -493,7 +493,7 @@ static TOOLS: &[Tool] = &[
         ProjectHistory,
         "List the owner's published project history and current version."
     ),
-    tool!("save_version", ["project"], HostChange, "Ask the owner to save a version in the current working copy when available, or in a fresh project bundle.", "note":"string?"),
+    tool!("save_version", ["project"], HostChange, "Ask the owner to save a version in the current working copy when available, or in a fresh project bundle. While version recording is off, the working copy is saved without a version and the result is null.", "note":"string?"),
     tool!("switch_version", ["project"], HostDestroy, "Ask the owner to switch a working copy or open a version in a fresh bundle. Undo starts fresh. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
     tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
@@ -680,7 +680,7 @@ static TOOLS: &[Tool] = &[
         "List the approved capture device's already available inputs."
     ),
     tool!("get_track_midi_input", ["mixer"], MidiRoutes, "Read an instrument track's saved MIDI input channels and the owner-shared input handles in selectedInputs.", "trackId":"integer"),
-    tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs, one owner-shared handle and channel (0 means all channels), or inputs containing distinct owner-shared handles with channels per input. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?" = 0, "inputs":"midi_inputs?"),
+    tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set an instrument track's MIDI input to All inputs, one owner-shared handle and channel (0 means all channels), or inputs containing distinct owner-shared handles with channels per input. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?" = 0, "inputs":"midi_inputs?"),
     tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved MIDI routes, internal MIDI sources, and availability of shared outputs. Filter source by all, an input handle, or track:<id>.", "source":"string?", "destination":"string?"),
     tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved destination, channel and availability.", "trackId":"integer"),
     tool!(
@@ -698,7 +698,7 @@ static TOOLS: &[Tool] = &[
     tool!("rebind_midi_output_role", ["arrangement"], MidiOutputEdit, "Rebind an output role to an approved port while stopped. Preview returns the follower track names without editing.", "role":"string", "outputUid":"string", "preview":"boolean?" = false),
     tool!("set_external_midi", ["arrangement"], MidiOutputEdit, "Set an External MIDI track's destination to an approved port and its channel to 1–16 or keep for MPE.", "trackId":"integer", "outputUid":"string", "channel":"string?" = "1"),
     tool!("set_external_midi_role", ["arrangement"], MidiOutputEdit, "Set an External MIDI track to follow an output role and keep its channel.", "trackId":"integer", "role":"string"),
-    tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create an unbound project MIDI output role.", "name":"string", "outputUid":"string?"),
+    tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create a project MIDI output role, unbound or bound to an approved port.", "name":"string", "outputUid":"string?"),
     tool!("rename_midi_output_role", ["arrangement"], MidiRoleEdit, "Rename a saved MIDI output role by its published handle or name.", "role":"string","name":"string"),
     tool!("delete_midi_output_role", ["arrangement"], MidiRoleDelete, "Delete an unused MIDI output role by its published handle or name.", "role":"string"),
     tool!("get_track_input", ["mixer"], AudioInputs, "Read a track's saved hardware input and its availability.", "trackId":"integer"),
@@ -750,7 +750,7 @@ static TOOLS: &[Tool] = &[
         "get_cpu_load",
         ["settings"],
         CpuLoad,
-        "Read measured DSP and process CPU usage."
+        "Read CPU load. dspLoad is callback time over buffer length, from 0 to 1. processCpu is this app's use over the last few seconds in percent of one core, so it can exceed 100, and is null while still measuring."
     ),
     tool!("set_track_monitor", ["mixer"], MonitorControl, "Enable or disable monitoring of an audio track's previously approved record input.", "trackId":"integer","on":"boolean"),
     tool!("get_track_monitor", ["mixer"], Read, "Read the saved track input-monitor flag.", "trackId":"integer"),
@@ -812,7 +812,7 @@ static TOOLS: &[Tool] = &[
     tool!("add_midi_fx", ["devices"], Change, "Add a MIDI effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_midi_fx", ["devices"], Destroy, "Remove a MIDI effect.", "trackId":"integer", "index":"integer"),
     tool!("set_midi_fx_bypass", ["devices"], Change, "Bypass or enable a MIDI effect.", "trackId":"integer", "index":"integer", "bypassed":"boolean"),
-    tool!("create_multisample", ["instruments"], HostChange, "Request owner review to map the published-samples collection into a Mosaic instrument by note, layer, round robin and release. dryRun defaults to true. savePresets requires owner approval for the selected library folders.", "folder":"string","dryRun":"boolean?" = true,"instrument":"string?","trackId":"integer?" = -1,"savePresets":"boolean?" = false,"octave":"string?","edgeStretch":"integer?" = 12),
+    tool!("create_multisample", ["instruments"], HostChange, "Request owner review to map a shared folder, or the published-samples collection, into a Mosaic instrument by note, layer, round robin and release. Name the folder by its path or by any sample in it from search_samples. dryRun defaults to true. savePresets requires owner approval for the selected library folders.", "folder":"string","dryRun":"boolean?" = true,"instrument":"string?","trackId":"integer?" = -1,"savePresets":"boolean?" = false,"octave":"string?","edgeStretch":"integer?" = 12),
     tool!("import_sf2", ["instruments"], HostChange, "Request owner approval to import an approved SF2 reference into Mosaic. Preset accepts bank:program or a name. Omit trackId or use a nonpositive value to add a track.", "path":"string","trackId":"integer?" = -1,"preset":"string?"),
     tool!("import_sfz", ["instruments"], HostChange, "Request owner approval to import an approved SFZ reference and its selected dependencies into Mosaic. Controllers accepts comma-separated CC assignments such as 110=64.", "path":"string","trackId":"integer?" = -1,"controllers":"string?"),
     tool!(
@@ -838,7 +838,7 @@ static TOOLS: &[Tool] = &[
         "Request owner approval to generate Mosaic presets in the selected library from the selected local sample packs. Returns the number written."
     ),
     tool!("set_mosaic_group", ["instruments"], Change, "Edit a Mosaic group or append one with group -1. Returns its program summary.", "trackId":"integer","group":"integer","name":"string?","gainDb":"number?","tuneCents":"number?","roundRobin":"integer?","roundRobinMode":"string?"),
-    tool!("set_mosaic_zone", ["instruments"], Change, "Edit or remove a Mosaic zone. Use zone -1 and a sampleFile reference from search_samples to request owner-approved creation. Returns its program summary.", "trackId":"integer","zone":"integer","sampleFile":"string?","root":"string?","keyLo":"string?","keyHi":"string?","velLo":"integer?","velHi":"integer?","gainDb":"number?","tuneCents":"number?","pan":"number?","loop":"string?","group":"integer?","step":"integer?","release":"boolean?","remove":"boolean?" = false),
+    tool!("set_mosaic_zone", ["instruments"], Change, "Edit or remove a Mosaic zone. crossfadeMs blends a forward loop's end into its start, up to 2000. Use zone -1 and a sampleFile reference from search_samples to request owner-approved creation. Returns its program summary.", "trackId":"integer","zone":"integer","sampleFile":"string?","root":"string?","keyLo":"string?","keyHi":"string?","velLo":"integer?","velHi":"integer?","gainDb":"number?","tuneCents":"number?","pan":"number?","loop":"string?","crossfadeMs":"number?","group":"integer?","step":"integer?","release":"boolean?","remove":"boolean?" = false),
     tool!("get_rhythm", ["instruments"], Read, "Read the saved Rhythm kit, groove and eight pattern rows for a bank.", "trackId":"integer","bank":"integer?" = -1),
     tool!("select_rhythm_bank", ["instruments"], Change, "Select a Rhythm bank (0–3).", "trackId":"integer","bank":"integer"),
     tool!("select_rhythm_voice", ["instruments"], Change, "Select a Rhythm voice (0–7).", "trackId":"integer","voice":"integer"),
@@ -856,7 +856,7 @@ static TOOLS: &[Tool] = &[
     tool!("get_rhythm_macros", ["instruments"], Read, "Read the saved Rhythm macro names, values and mappings.", "trackId":"integer"),
     tool!("get_rhythm_voice_fx", ["instruments"], Read, "Read saved insert effects and parameter values on one Rhythm voice.", "trackId":"integer","voice":"string"),
     tool!("add_rhythm_voice_fx", ["instruments"], Change, "Append a supported stock insert effect to a Rhythm voice.", "trackId":"integer","voice":"string","kind":"integer"),
-    tool!("remove_rhythm_voice_fx", ["instruments"], Destroy, "Remove a Rhythm voice insert effect. A macro-mapped effect must be unmapped first.", "trackId":"integer","voice":"string","index":"integer"),
+    tool!("remove_rhythm_voice_fx", ["instruments"], Destroy, "Remove a Rhythm voice insert effect and the macro mappings that target it.", "trackId":"integer","voice":"string","index":"integer"),
     tool!("set_rhythm_voice_fx", ["instruments"], Change, "Set named Rhythm voice effect parameters in their native units or change bypass.", "trackId":"integer","voice":"string","index":"integer","values":"rhythm_values?","bypassed":"boolean?"),
     tool!("set_rhythm_macro", ["instruments"], Change, "Rename a Rhythm macro or set its normalized value and mapped targets.", "trackId":"integer","macro":"integer","value":"number?","name":"string?"),
     tool!("map_rhythm_macro", ["instruments"], Change, "Add a mapping from a Rhythm macro to a voice, kit or insert effect parameter.", "trackId":"integer","macro":"integer","voice":"string","param":"string","device":"integer?" = -1,"rangeMin":"number?","rangeMax":"number?"),
@@ -892,7 +892,7 @@ static TOOLS: &[Tool] = &[
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
     tool!("set_automation_points", ["arrangement"], Change, "Replace one automation lane in one undo step. Equal-beat points form a jump in input order. Tempo allows 4096 distinct beats including beat zero.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
     tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
-    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1.", "trackId":"integer", "returnBus":"integer", "level":"number"),
+    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1. Not an undo step.", "trackId":"integer", "returnBus":"integer", "level":"number"),
     tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),
     tool!(
         "get_overview",
@@ -981,6 +981,11 @@ const BATCH_TOOLS: &[&str] = &[
     "set_track_mute",
     "set_track_solo",
 ];
+
+/// Whether a tool of this server has the name, in any toolset.
+pub fn is_tool_name(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name)
+}
 
 pub(crate) fn catalog(toolsets: &Toolsets) -> impl Iterator<Item = &'static Tool> {
     TOOLS
@@ -1080,12 +1085,29 @@ pub(crate) fn query(
         })),
         "get_overview" => {
             let catalog = host.plugin_catalog(session);
+            let tempo = session.playback_tempo().ok();
+            let mut samples = HashMap::new();
+            // TrackLifecycle.cpp:158-188
+            let mut audio_beats = |clip: &Value| {
+                let tempo = tempo.as_ref()?;
+                let placed = |source| {
+                    let extent = SessionMedia::arrangement_audio_extent(clip, tempo, source);
+                    extent.ok().flatten().map(|beats| beats.end - beats.start)
+                };
+                placed(None).or_else(|| {
+                    let sample = clip["sample"].as_str()?;
+                    let source = samples.entry(sample.to_owned()).or_insert_with(|| {
+                        ndms_session::sample_extent(session.document(), sample)
+                    });
+                    placed(Some((*source)?))
+                })
+            };
             let tracks = items(&manifest["tracks"]).iter().enumerate().map(|(index, track)| {
                 let track_clips = clips(track).enumerate().map(|(index, (kind, _, clip))| json!({
                     "index": index,
                     "startBeat": number(&clip["startBeat"], 0.),
                     "lengthBeats": if kind == ClipKind::Midi { clip["lengthBeats"].as_f64() }
-                        else { clip["warpBeats"].as_f64().filter(|length| *length > 0.) },
+                        else { Some(audio_beats(clip).unwrap_or(0.)) },
                     "isMidi": kind == ClipKind::Midi,
                     "name": clip["name"].as_str().unwrap_or_default()
                 })).collect::<Vec<_>>();
@@ -1200,6 +1222,14 @@ pub(crate) fn edit(
     let apply = |session: &mut ProjectSession, commands: &[Command]| {
         session.apply(expected, commands).map_err(session_error)
     };
+    if let Some(value) = rack::without_target(name, args, session)? {
+        let current = session.stamp();
+        return if current == expected {
+            Ok(value)
+        } else {
+            Err(session_error(SessionError::Stale { expected, current }))
+        };
+    }
     match name {
         "set_mosaic_group" | "set_mosaic_zone" => kit_tools::edit(name, args, session, expected),
         "select_rhythm_bank"
@@ -1239,9 +1269,6 @@ pub(crate) fn edit(
             };
             apply(session, &[Command::SetSampleRoot { track, kind, root }])?;
             Ok(json!(true))
-        }
-        "apply_factory_preset" | "apply_factory_preset_in_place" => {
-            crate::presets::apply_factory(name, args, session, expected)
         }
         "undo" | "redo" => {
             let result = if name == "undo" {
@@ -1467,7 +1494,12 @@ pub(crate) fn edit(
         | "set_kit_swing"
         | "set_kit_humanize"
         | "set_rack_mono"
-        | "set_rack_glide" => rack::edit(name, args, session, expected),
+        | "set_rack_glide"
+        | "duplicate_effect_rack_chain"
+        | "duplicate_midi_rack_chain"
+        | "duplicate_rack_chain"
+        | "move_midi_rack_chain_device"
+        | "move_rack_chain_midi_fx" => rack::edit(name, args, session, expected),
         "add_device"
         | "remove_device"
         | "move_device"
@@ -1477,12 +1509,7 @@ pub(crate) fn edit(
         | "set_midi_fx_bypass"
         | "set_track_instrument"
         | "set_device_sidechain"
-        | "set_instrument_sidechain"
-        | "duplicate_effect_rack_chain"
-        | "duplicate_midi_rack_chain"
-        | "move_midi_rack_chain_device"
-        | "duplicate_rack_chain"
-        | "move_rack_chain_midi_fx" => device::edit(name, args, session, expected),
+        | "set_instrument_sidechain" => device::edit(name, args, session, expected),
         "set_project_key" => {
             let key = args["key"]
                 .as_str()
@@ -1518,12 +1545,6 @@ pub(crate) fn edit(
                 .map_err(session_error)?;
             Ok(Value::Null)
         }
-        "set_tempo" => {
-            session
-                .apply_with_manual_tempo(expected, &[project_command(name, args)?])
-                .map_err(session_error)?;
-            Ok(Value::Null)
-        }
         _ => {
             apply(session, &[project_command(name, args)?])?;
             Ok(Value::Null)
@@ -1542,11 +1563,23 @@ pub(crate) fn clock_command(name: &str, args: &Value) -> Option<Command> {
     }
 }
 
+/// The tempo that `set_tempo` asks for (TransportTools.cs:49).
+pub(crate) fn tempo(args: &Value) -> f64 {
+    number(&args["bpm"], f64::NAN).clamp(20.0, 300.0)
+}
+
+/// Take the tempo over by hand.
+pub(crate) fn set_tempo(session: &mut ProjectSession, bpm: f64) -> Result<(), String> {
+    let commands = [Command::SetTempo { bpm }];
+    session
+        .apply_with_manual_tempo(session.stamp(), &commands)
+        .map(|_| ())
+        .map_err(session_error)
+}
+
 fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     if name == "set_tempo" {
-        return Ok(Command::SetTempo {
-            bpm: number(&args["bpm"], f64::NAN).clamp(20.0, 300.0),
-        });
+        return Ok(Command::SetTempo { bpm: tempo(args) });
     }
     let track = track_id(args)?;
     match name {

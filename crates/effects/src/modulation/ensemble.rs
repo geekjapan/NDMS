@@ -410,7 +410,7 @@ impl Processor for Chorus {
             };
             meter.tempo = ctx.bpm;
             meter.bar = ctx.beats_per_bar;
-            meter.playing = ctx.beat.is_finite();
+            meter.playing = ctx.playing;
             meter.locked = lfo.locked;
         }
         if in_silent && self.gate.sleeps() {

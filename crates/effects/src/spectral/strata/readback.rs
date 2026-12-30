@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota Strata. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU32, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
-    fence,
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{
+        AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+        fence,
+    },
 };
 
 use super::{EffectError, Frame, LAYERS, Layer, Strata};
@@ -46,6 +49,21 @@ pub(crate) struct StrataReadback {
     first: AtomicBool,
     queued: AtomicBool,
     first_loop_tempo: AtomicU32,
+    /// Counts changes to the layers themselves, unlike `take`, which also follows play and stop.
+    content: AtomicUsize,
+    saved: AtomicU64,
+    saved_content: AtomicUsize,
+    /// The loop that plays on in place of this one after a graph change.
+    successor: OnceLock<Arc<StrataReadback>>,
+}
+
+/// Identifies a saved loop by its bytes, so that a rebuilt graph can recognize the running one.
+pub(super) fn digest(state: &[u8]) -> u64 {
+    state.chunks(8).fold(state.len() as u64, |hash, chunk| {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x517c_c1b7_2722_0a95)
+    })
 }
 
 impl StrataReadback {
@@ -61,6 +79,31 @@ impl StrataReadback {
             slot.samples.resize_with(capacity, Default::default);
         }
         Ok(shared)
+    }
+
+    pub(super) fn opened_from(&self, state: &[u8]) {
+        self.saved.store(digest(state), Relaxed);
+    }
+
+    pub(super) fn content_changed(&self) {
+        self.content.fetch_add(1, Relaxed);
+    }
+
+    /// Whether both hold the same saved loop, with nothing recorded since.
+    pub(super) fn same_saved_loop(&self, other: &Self) -> bool {
+        [self, other]
+            .into_iter()
+            .all(|shared| shared.saved_content.load(Acquire) == shared.content.load(Relaxed))
+            && self.saved.load(Relaxed) == other.saved.load(Relaxed)
+    }
+
+    /// Point existing readers at the loop that continues here. Does not allocate.
+    pub(super) fn follow(&self, successor: &Arc<Self>) {
+        let _ = self.successor.set(Arc::clone(successor));
+    }
+
+    pub(crate) fn live(&self) -> &Self {
+        self.successor.get().map_or(self, |next| next.live())
     }
 
     // Takes append to fresh slots. Invalidate old readers before a slot can be reused.
@@ -123,6 +166,7 @@ impl StrataReadback {
             let state = Snapshot {
                 shared: self,
                 take,
+                content: self.content.load(Relaxed),
                 queued: self.queued.load(Relaxed),
                 first_loop_tempo: self.first_loop_tempo.load(Relaxed),
                 first: self.first.load(Relaxed),
@@ -200,7 +244,7 @@ impl StrataReadback {
     }
 
     pub(crate) fn state(&self, limit: Option<usize>) -> Option<Vec<u8>> {
-        self.read(|state| {
+        let (bytes, content) = self.read(|state| {
             if state.count == 0 || (limit.is_some() && (state.first || state.length == 0)) {
                 return None;
             }
@@ -232,14 +276,22 @@ impl StrataReadback {
                     }
                 }
             }
-            Some(bytes)
-        })
+            let closed = layers.iter().all(|layer| layer.status != 2);
+            Some((bytes, closed.then_some(state.content)))
+        })?;
+        // An unedited loop is still the one the project opened, even at another sample rate.
+        if let Some(content) = content.filter(|now| *now != self.saved_content.load(Relaxed)) {
+            self.saved.store(digest(&bytes), Relaxed);
+            self.saved_content.store(content, Release);
+        }
+        Some(bytes)
     }
 }
 
 struct Snapshot<'a> {
     shared: &'a StrataReadback,
     take: usize,
+    content: usize,
     queued: bool,
     first_loop_tempo: u32,
     first: bool,

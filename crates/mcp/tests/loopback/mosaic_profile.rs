@@ -401,13 +401,14 @@ fn mosaic_program_reads_only_display_metadata_and_indexes_every_layer() {
             "set_mosaic_zone",
             json!({
                 "trackId":track,"zone":r["zoneList"][2]["index"], "root":"D4", "release":false,
-                "loop":"Fwd", "group":r["groups"][0]["index"]
+                "loop":"Fwd", "crossfadeMs":125, "group":r["groups"][0]["index"]
             }),
             None,
         ));
         let after = read();
         assert_eq!(response, "2 roots × 3 velocity layers · rr 2");
         assert_eq!(after["readouts"]["zoneList"][2]["root"], "D4");
+        assert_eq!(after["readouts"]["zoneList"][2]["crossfadeMs"], 125.0);
         assert_eq!(after["readouts"]["groups"][0]["zones"], 3);
         assert_eq!(after["readouts"]["groups"][1]["release"], false);
         for (action, expected) in [("undo", before), ("redo", after)] {

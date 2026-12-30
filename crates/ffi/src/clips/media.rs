@@ -46,10 +46,9 @@ pub(super) fn source_sample<'a>(engine: &'a Engine, clip: &Value) -> Option<&'a 
 
 /// Source offset and played frames, counted like effectiveLength (Track.cpp:73).
 pub(super) fn region(clip: &Value, sample: &SampleAsset) -> Option<(f64, f64)> {
-    let total = sample.frame_count() as f64;
     let offset = field(clip, "sourceOffsetFrames", 0.0);
     let length = clip["lengthFrames"].as_i64().unwrap_or(0);
-    if offset < 0.0 || offset >= total || length < 0 {
+    if offset < 0.0 || length < 0 {
         return None;
     }
     let remaining = AudioRegion::frames_after(offset, sample.frame_count() as u64);
@@ -279,11 +278,11 @@ pub extern "C" fn nota_clip_set_source_region(
         let available = total - offset as i64;
         let length = length.clamp(available.min(256), available);
         let mut edited = clip.clone();
+        edited["sourceOffsetFrames"] = json!(offset);
+        edited["lengthFrames"] = json!(length);
         keep_marked_region(clip, &mut edited, sample);
         address.edit_warp(e, |clip| {
             *clip = edited;
-            clip["sourceOffsetFrames"] = json!(offset);
-            clip["lengthFrames"] = json!(length);
             Ok(())
         })
     })

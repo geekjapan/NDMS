@@ -97,11 +97,21 @@ impl Client {
     }
 
     fn tool(self, name: &str, arguments: Value, stamp: Option<&Value>) -> Value {
+        self.tool_within(REVIEW_TIMEOUT, name, arguments, stamp)
+    }
+
+    fn tool_within(
+        self,
+        reply: Duration,
+        name: &str,
+        arguments: Value,
+        stamp: Option<&Value>,
+    ) -> Value {
         let mut params = json!({"name": name, "arguments": arguments});
         if let Some(stamp) = stamp {
             params["_meta"] = json!({"ndms.dev/expectedStamp": stamp});
         }
-        self.request_within(REVIEW_TIMEOUT, "tools/call", params)
+        self.request_within(reply, "tools/call", params)
     }
 }
 
@@ -128,19 +138,28 @@ fn owner_at<R: Send>(
     playing: bool,
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
+    owner_within(REVIEW_TIMEOUT, server, session, playing, scenario)
+}
+
+fn owner_within<R: Send>(
+    limit: Duration,
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    playing: bool,
+    scenario: impl FnOnce(Client) -> R + Send,
+) -> R {
     let client = Client(server.local_addr());
-    // An edit that arrives before the owner's first tick has no project to apply to.
-    server.poll(session);
+    let transport = TransportView {
+        playing,
+        position_beats: 2.5,
+    };
+    // A client that is faster than the first poll finds no project yet.
+    server.poll_with_transport(session, transport);
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
-        while !handle.is_finished() {
-            server.poll_with_transport(
-                session,
-                TransportView {
-                    playing,
-                    position_beats: 2.5,
-                },
-            );
+        let deadline = Instant::now() + limit;
+        while !handle.is_finished() && Instant::now() < deadline {
+            server.poll_with_transport(session, transport);
             thread::sleep(Duration::from_millis(1));
         }
         handle.join().unwrap()
@@ -2062,12 +2081,17 @@ fn model_inventory_is_hidden_until_local_owner_publishes_status() {
             runtime: AssetStatus::Missing,
             basic_pitch: AssetStatus::Missing,
             ht_demucs: AssetStatus::Missing,
+            manual_search: AssetStatus::Missing,
         }))
         .unwrap();
     let inventory = result(&client.tool("list_ai_models", json!({}), None));
     assert_eq!(inventory[0]["id"], "htdemucs");
     assert_eq!(inventory[1]["id"], "basic-pitch");
     assert_eq!(inventory[1]["installed"], false);
+    // ModelCatalog.cs:72.
+    assert_eq!(inventory[2]["id"], "multilingual-e5-small");
+    assert_eq!(inventory.as_array().unwrap().len(), 3);
+    assert!(inventory[2]["downloadMb"].as_f64().unwrap() > 129.1);
     assert!(
         inventory[0]["downloadMb"].as_f64().unwrap() > inventory[1]["downloadMb"].as_f64().unwrap()
     );
@@ -2144,6 +2168,15 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
         )
         .unwrap();
     let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed input".into(),
+            }],
+        )
+        .unwrap();
     let stamp = session.stamp();
     let meter = MeterLevels {
         peak_l: 0.25,
@@ -2237,10 +2270,14 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
             client.tool("get_master_meter", json!({}), None)["result"]["isError"],
             false
         );
+        // Monitoring is not an undo step (EngineRecordingInputs.cpp:231). Undo takes back
+        // the new name and leaves the monitor on.
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        let song = result(&client.tool("get_overview", json!({}), None));
+        assert_eq!(song["tracks"][0]["name"], "Synthetic input", "{song}");
         assert_eq!(
             result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
-            false
+            true
         );
     });
     server.enable_monitor_control(false);
@@ -2582,6 +2619,117 @@ fn rack_authoring_commits_macros_and_mixer_fields_atomically() {
     });
 }
 
+/// EffectRackTools.cs:34-135 and EngineRackControls.cpp:256-284 change nothing then.
+#[test]
+fn f2256_effect_rack_tools_answer_without_a_rack_chain_or_mapping() {
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Audio);
+    rack.chains = vec![Default::default()];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Rack","devices":[
+        {"builtinKind":5,"state":state}, {"builtinKind":0}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let before = session.stamp();
+    let id = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, device: i32, extra: Value| {
+            let mut args = json!({"trackId":id,"deviceIndex":device});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result(&client.tool(name, args, None))
+        };
+        // No device, and a device that is no rack.
+        for device in [99, 1, -2] {
+            assert_eq!(
+                call("get_effect_rack", device, json!({})),
+                json!({"mode":0,"modeName":"parallel","dryWet":1.0,"volume":1.0,"chainSelect":0.0,"chains":[]})
+            );
+            let macros = call("get_effect_rack_macros", device, json!({}));
+            assert_eq!(macros.as_array().unwrap().len(), 8);
+            assert_eq!(
+                macros[7],
+                json!({"index":7,"name":"","value":0.0,"curve":"none","targets":0})
+            );
+            assert_eq!(
+                call("list_effect_rack_mappings", device, json!({})),
+                json!([])
+            );
+            for (name, args, expected) in [
+                ("set_effect_rack_mode", json!({"mode":2}), Value::Null),
+                ("set_effect_rack_drywet", json!({"value":0.5}), Value::Null),
+                ("set_effect_rack_volume", json!({"value":0.5}), Value::Null),
+                (
+                    "set_effect_rack_chain_select",
+                    json!({"value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "set_effect_rack_macro",
+                    json!({"macro":0,"value":0.5}),
+                    Value::Null,
+                ),
+                ("add_effect_rack_chain", json!({}), json!(-1)),
+                ("duplicate_effect_rack_chain", json!({"chain":0}), json!(-1)),
+                ("remove_effect_rack_chain", json!({"chain":0}), json!(false)),
+                (
+                    "remove_effect_rack_mapping",
+                    json!({"index":0}),
+                    json!(false),
+                ),
+            ] {
+                assert_eq!(call(name, device, args), expected, "{name} at {device}");
+            }
+        }
+        for index in [99, -1] {
+            for (name, args, expected) in [
+                (
+                    "set_effect_rack_chain_mix",
+                    json!({"chain":index,"field":"pan","value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "set_effect_rack_chain_instrument",
+                    json!({"chain":index,"instrumentKind":0}),
+                    json!(false),
+                ),
+                (
+                    "set_effect_rack_macro",
+                    json!({"macro":index,"value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "add_effect_rack_mapping",
+                    json!({"macro":0,"chain":index,"targetDevice":0,"paramIndex":0}),
+                    json!(-1),
+                ),
+                (
+                    "duplicate_effect_rack_chain",
+                    json!({"chain":index}),
+                    json!(-1),
+                ),
+                (
+                    "remove_effect_rack_chain",
+                    json!({"chain":index}),
+                    json!(false),
+                ),
+                (
+                    "remove_effect_rack_mapping",
+                    json!({"index":index}),
+                    json!(false),
+                ),
+            ] {
+                assert_eq!(call(name, 0, args), expected, "{name} {index}");
+            }
+        }
+        assert_eq!(result(&client.tool("undo", json!({}), None)), false);
+    });
+    assert_eq!(session.stamp(), before);
+}
+
 #[test]
 fn midi_and_instrument_rack_edits_use_their_own_canonical_addresses() {
     use ndms_racks::{Chain, Child, RackKind, RackState};
@@ -2788,8 +2936,8 @@ fn midi_and_instrument_rack_edits_use_their_own_canonical_addresses() {
 fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() {
     use ndms_mcp::{
         DownloadCatalog, DownloadEntry, DownloadOperation, DownloadResult, DownloadSource,
-        DownloadStatus, ExportKind, HostAction, HostOutcome, HostRequestError, SessionAction,
-        SessionActionKind,
+        DownloadStatus, ExportDepth, ExportFormat, ExportKind, HostAction, HostOutcome,
+        HostRequestError, SessionAction, SessionActionKind,
     };
 
     let mut session = ProjectSession::new(ProjectDocument::new());
@@ -2841,6 +2989,12 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
     server.set_download_requests_enabled(true);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    let mut expected_exports = [
+        (4.0, ExportFormat::Wav, ExportDepth::Float32),
+        (6000.0, ExportFormat::Wav, ExportDepth::Float32),
+        (0.25, ExportFormat::Flac, ExportDepth::Pcm24),
+    ]
+    .into_iter();
     server.poll(&mut session);
     thread::scope(|scope| {
         let request = scope.spawn(|| {
@@ -2869,14 +3023,17 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
                     client.tool("export_master", json!({"path":path,"totalBeats":4}), None);
                 assert_eq!(invalid["result"]["isError"], true);
             }
-            assert_eq!(
-                result(&client.tool(
-                    "export_master",
-                    json!({"path":"Mix.wav","totalBeats":4}),
-                    None
-                )),
-                "synthetic-mix"
-            );
+            for args in [
+                json!({"path":"Mix.wav","totalBeats":4}),
+                json!({"path":"Mix.wav","totalBeats":6000,"startBeat":-1,"format":"aiff",
+                       "bitDepth":"pcm32","bitrateKbps":999}),
+                json!({"path":"Mix.wav","totalBeats":0,"format":"FLAC","bitDepth":"other"}),
+            ] {
+                assert_eq!(
+                    result(&client.tool("export_master", args, None)),
+                    "synthetic-mix"
+                );
+            }
             let denied = client.tool(
                 "export_stems",
                 json!({"folder":"Stems","totalBeats":4}),
@@ -2937,6 +3094,12 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
                         }
                         HostAction::Export(export) if export.kind == ExportKind::Master => {
                             assert_eq!(export.suggested_name, "Mix.wav");
+                            // ExportTools.cs:23-57: unknown values fall back to the defaults.
+                            let (total_beats, format, depth) = expected_exports.next().unwrap();
+                            assert_eq!(export.start_beat, 0.0);
+                            assert_eq!(export.total_beats, total_beats);
+                            assert_eq!((export.format, export.depth), (format, depth));
+                            assert_eq!(export.bitrate_kbps, 320);
                             Ok(HostOutcome::ExportedMaster {
                                 receipt: "synthetic-mix".into(),
                             })
@@ -2961,7 +3124,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
         }
         request.join().unwrap();
     });
-    assert_eq!(actions.len(), 5);
+    assert_eq!(actions.len(), 7);
 }
 
 #[test]
@@ -3822,21 +3985,26 @@ fn twin_pattern_route_and_clip_use_the_same_atomic_session() {
         );
         assert_eq!(stale["result"]["isError"], true);
         assert_eq!(recent(&stale), recent(&route_stamp));
-        let invalid_morph = client.tool(
+        // The values that Nota understands stay (TwinTools.cs:109).
+        let partial_morph = client.tool(
             "set_twin_morph_side",
             json!({
                 "trackId":track,"side":"a","values":"ldcut=0.6, missing=1"
             }),
             Some(recent(&route_stamp)),
         );
-        assert_eq!(invalid_morph["result"]["isError"], true);
-        assert_eq!(recent(&invalid_morph), recent(&route_stamp));
+        assert_eq!(
+            result(&partial_morph),
+            "error: unknown or malformed: missing (set ldcut=60%)"
+        );
+        let undone = client.tool("undo", json!({}), Some(recent(&partial_morph)));
+        assert_eq!(result(&undone), true);
         let morph = client.tool(
             "set_twin_morph_side",
             json!({
                 "trackId":track,"side":"a","values":"ldcut=0.6"
             }),
-            Some(recent(&route_stamp)),
+            Some(recent(&undone)),
         );
         assert!(
             result(&morph)
@@ -4006,25 +4174,31 @@ fn rhythm_effects_use_stock_metadata_and_transactional_history() {
             result(&client.tool("get_rhythm_voice_fx", args.clone(), None))[0]["params"][0]["value"],
             4.
         );
-        let linked = client.tool(
-            "remove_rhythm_voice_fx",
-            json!({"trackId":track,"voice":"kick","index":0}),
-            None,
-        );
-        assert_eq!(linked["result"]["isError"], true);
-        assert_eq!(recent(&linked), recent(&macro_edit));
         let unmapped = client.tool(
             "unmap_rhythm_macro",
             json!({"trackId":track,"index":mapping}),
             None,
         );
         assert_eq!(result(&unmapped), 1);
+        // Removing an effect takes the mappings that target it along (RhythmMachine.cpp:310-324).
+        let map = client.tool("map_rhythm_macro", json!({
+            "trackId":track,"macro":0,"voice":"kick","param":"Gain","device":0,"rangeMin":0.,"rangeMax":8.
+        }), None);
+        assert!(map["result"]["isError"].as_bool() != Some(true), "{map}");
+        let targets = || {
+            result(&client.tool("get_rhythm_macros", json!({"trackId":track}), None))[0]["targets"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(targets(), 1);
         let removed = client.tool(
             "remove_rhythm_voice_fx",
             json!({"trackId":track,"voice":"kick","index":0}),
             None,
         );
         assert_eq!(result(&removed), true);
+        assert_eq!(targets(), 0);
         assert!(
             result(&client.tool("get_rhythm_voice_fx", args, None))
                 .as_array()
@@ -4577,10 +4751,14 @@ fn project_key_is_a_library_tool_with_stamped_edits_and_undo() {
     );
 }
 
+#[path = "loopback/rack_tools.rs"]
+mod rack_tools;
 #[path = "loopback/take_controls.rs"]
 mod take_controls;
 #[path = "loopback/track_tools.rs"]
 mod track_tools;
+#[path = "loopback/twin_tools.rs"]
+mod twin_tools;
 
 #[cfg(feature = "local-models")]
 #[path = "loopback/audio_analysis.rs"]
@@ -4596,6 +4774,8 @@ mod library_presets;
 mod device_contract;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
+#[path = "loopback/effect_readings.rs"]
+mod effect_readings;
 #[path = "loopback/instrument_profiles.rs"]
 mod instrument_profiles;
 #[path = "loopback/keys.rs"]
@@ -4874,9 +5054,32 @@ fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
             );
             assert_eq!(read(), expected);
         }
+        // A live level is not an undo step (TrackTools.cs:77-78), so Undo takes back the bus.
+        let tracks = || {
+            call("get_overview", json!({}))["tracks"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let with_bus = tracks();
         assert_eq!(call("undo", json!({})), true);
-        assert_eq!(read(), 0.);
+        assert_eq!(tracks(), with_bus - 1);
+        for (name, args) in [
+            ("set_track_mute", json!({"trackId":track,"mute":true})),
+            ("set_track_solo", json!({"trackId":track,"solo":true})),
+            ("set_track_solo", json!({"trackId":track,"solo":false})),
+            ("set_track_mute", json!({"trackId":track,"mute":false})),
+            ("set_metronome", json!({"enabled":true})),
+            (
+                "set_loop",
+                json!({"enabled":true,"startBeat":4.0,"endBeat":8.0}),
+            ),
+            ("set_launch_quant", json!({"beats":1.0})),
+        ] {
+            assert_eq!(call(name, args), Value::Null, "{name}");
+        }
         assert_eq!(call("redo", json!({})), true);
+        assert_eq!((tracks(), read()), (with_bus, json!(0.25)));
         for invalid in [
             json!({"returnBus":7,"level":0.5}),
             json!({"returnBus":0,"level":"1"}),

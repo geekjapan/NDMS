@@ -360,12 +360,52 @@ fn f2195_a_take_follows_a_tempo_edit_and_blocks_every_other_transport_change() {
     let landed = app.workspace.as_ref().unwrap().session.stamp();
     result(&call(&mut app, &ctx, "seek", json!({"beat":6}), |_| {}));
     assert_eq!(app.playback.beat, 6.0);
-    // Without a take, Stop answers at once and a second one returns to the start.
-    result(&call(&mut app, &ctx, "stop", json!({}), |app| {
-        assert!(!under_review(app))
-    }));
-    assert_eq!(app.playback.beat, 0.0);
+    // Without a take, Stop answers at once and stays where the seek went (Transport.h:41).
+    app.playback.beat = 9.0;
+    for _ in 0..2 {
+        result(&call(&mut app, &ctx, "stop", json!({}), |app| {
+            assert!(!under_review(app))
+        }));
+        assert_eq!(app.playback.beat, 6.0);
+    }
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), landed);
+}
+
+// Transport.cs:68 and EngineAutomationWrite.cpp:187.
+#[test]
+fn f2195_set_tempo_writes_the_tempo_lane_only_while_auto_rec_plays() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = start(&ctx, tmp.path(), ProjectDocument::new());
+    let set = |app: &mut Desktop, bpm: f64, beat| {
+        app.playback.playing = beat > 0.0;
+        app.playback.beat = beat;
+        result(&call(app, &ctx, "set_tempo", json!({"bpm":bpm}), |_| {}));
+    };
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    set(&mut app, 100.0, 0.0);
+    let stopped = manifest(&app).clone();
+    assert_eq!(stopped["transport"]["bpm"], 100.0);
+    assert!(
+        stopped["master"]["automation"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+
+    set(&mut app, 90.0, 2.0);
+    let written = manifest(&app);
+    assert_eq!(written["transport"]["bpm"], 100.0);
+    assert_eq!(written["master"]["automation"][0]["target"], 6);
+    let points = written["master"]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    let points: Vec<_> = points
+        .iter()
+        .map(|point| [&point["beat"], &point["value"]].map(|value| value.as_f64().unwrap()))
+        .collect();
+    assert_eq!(points, [[0.0, 100.0], [2.0, 100.0], [2.0, 90.0]]);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), &stopped);
 }
 
 #[test]

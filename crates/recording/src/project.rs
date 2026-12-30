@@ -98,12 +98,8 @@ impl Recording {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
                 let overdub = plan.overdub_length();
-                let frame_count = if overdub.is_some() {
-                    selected.frame_count
-                } else {
-                    let end = tempo.played_frame(plan.start_beat + length);
-                    (selected.frame_count).min(end.saturating_sub(plan.start_frame))
-                };
+                // EngineRecordingMidi.cpp:245-265 rounds the slot and keeps all that was played.
+                let frame_count = selected.frame_count;
                 // Automation follows the playhead, also through the song loop. The slot's notes
                 // keep its own beats.
                 let laps = (tempo.opening)
@@ -2232,7 +2228,7 @@ fn fold_midi(
             MidiEventKind::PolyPressure { pitch, value } => placement.events.push(json!({
                 "beat": beat(frame) - start_beat, "channel": channel + 1, "pitch": pitch, "pressure": value
             })),
-            MidiEventKind::ArticulationAction(_) | MidiEventKind::AddressedPedal { .. } => {}
+            MidiEventKind::ArticulationAction { .. } | MidiEventKind::AddressedPedal { .. } => {}
             MidiEventKind::Articulation { index } => articulation[usize::from(channel)] = Some(index),
         }
     }

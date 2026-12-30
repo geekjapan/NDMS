@@ -54,7 +54,7 @@ pub(super) fn apply(
             Ok(true)
         }
         RackEdit::AddHostedEffect { chain, plugin_id } => {
-            if rack.kind != RackKind::Audio || !plugin_id.supports_role(false) {
+            if rack.kind == RackKind::Midi || !plugin_id.supports_role(false) {
                 return Err(unsupported());
             }
             let list = children(rack, chain, DeviceKind::Audio)?;

@@ -78,10 +78,10 @@ pub(super) fn show(
     react::show(ui, card, chain, live);
 
     let number = |ui: &mut Ui, id, label, edit: &mut dyn FnMut(usize, f64)| {
-        if let Some((index, original)) = parameter(id) {
+        if let Some((index, _)) = parameter(id) {
             ui.horizontal_wrapped(|ui| {
-                if let Some(value) =
-                    super::parameters::instrument_number(ui, card, chain, index, original, label)
+                if let (Some(value), ..) =
+                    super::parameters::instrument_number(ui, card, chain, &params[index], label)
                 {
                     edit(index, value);
                 }

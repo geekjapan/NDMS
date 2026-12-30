@@ -22,6 +22,7 @@ pub(crate) struct AudioWriter {
     passes: crate::passes::LanePasses,
     width: u64,
     lane: usize,
+    pub track: usize,
     stream: Option<Part>,
 }
 
@@ -42,6 +43,7 @@ impl AudioWriter {
             passes: config.audio_passes(lane),
             width: u64::from(config.audio[lane].channels) * 4,
             lane,
+            track: config.audio[lane].track,
             stream: None,
         }
     }

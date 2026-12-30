@@ -11,8 +11,17 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
+mod followed_key;
 #[cfg(not(test))]
 mod host;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod hosted_live;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -20,6 +29,14 @@ mod host;
 pub(crate) mod hosted_loading;
 #[cfg(test)]
 use asio::startup_tests::host;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(crate) use hosted_live::PlayingDevice;
 mod listener;
 pub(crate) use listener::ListenerGraph;
 mod mapped_session;
@@ -30,6 +47,7 @@ pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
+mod played_parameters;
 pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
@@ -173,6 +191,7 @@ struct GraphBindings {
     target: GraphStamp,
     change: GraphChange,
     duration: u64,
+    insert_tail: u64,
     silent_clips: Vec<String>,
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
@@ -347,6 +366,8 @@ struct HostedWorker {
     facts: hosted_loading::CardFacts,
     parameters: Arc<[ndms_plugins::ParameterInfo]>,
     automation: Option<HostedAutomation>,
+    info: Arc<PluginInfo>,
+    touches: ndms_plugins::ParameterTouches,
     cv_ports: Arc<[crate::studio::CvPort]>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
@@ -515,11 +536,7 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: if track == TrackId::MASTER {
-                ndms_engine::NodeId::Master
-            } else {
-                ndms_engine::NodeId::Track(session.track_index(track)?)
-            },
+            node: crate::devices_editor::node_id(session, track)?,
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -584,6 +601,15 @@ impl DeviceMeters {
     ) -> Option<&ndms_effects::ActionSender> {
         let (index, reader) = self.instrument_reader(session, track)?;
         reader.instrument_actions(index)
+    }
+
+    pub(crate) fn pitch_wheel(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::PitchWheel> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.pitch_wheel(index)
     }
 
     pub(crate) fn pendulum(
@@ -678,11 +704,7 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = if track == TrackId::MASTER {
-            ndms_engine::NodeId::Master
-        } else {
-            ndms_engine::NodeId::Track(session.track_index(track)?)
-        };
+        let node = crate::devices_editor::node_id(session, track)?;
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)
@@ -1048,10 +1070,13 @@ pub struct Playback {
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
+    skipped: SkippedControls,
     pub preparing: bool,
     snapshot: Option<Snapshot>,
     graph_target: Option<GraphStamp>,
     render_extent: Option<(GraphStamp, u64)>,
+    insert_tail: u64,
+    custom_ring: Option<u64>,
     studio_requests: HashMap<SessionRequestId, Option<StudioRequest>>,
     pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
@@ -1060,6 +1085,31 @@ pub struct Playback {
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
+}
+
+/// Saved links that the playing graph leaves out, and whether the window has said so.
+#[derive(Default)]
+struct SkippedControls {
+    links: Vec<String>,
+    unread: bool,
+}
+
+impl SkippedControls {
+    fn update(&mut self, links: &[String]) {
+        if self.links != links {
+            self.links = links.to_vec();
+            self.unread = !links.is_empty();
+        }
+    }
+
+    fn take_message(&mut self) -> Option<String> {
+        let first = std::mem::take(&mut self.unread).then(|| self.links.first())??;
+        Some(match self.links.len() - 1 {
+            0 => first.clone(),
+            1 => format!("{first} One more link was skipped."),
+            more => format!("{first} {more} more links were skipped."),
+        })
+    }
 }
 
 enum StudioRequest {
@@ -1276,9 +1326,15 @@ impl HostedPlan {
                 }
                 .map_err(|error| error.to_string())?;
                 let info = wait_ready(&mut control, binding.id, cancelled)?;
+                if let Some(current) = current {
+                    control
+                        .continue_touches(&current.touches)
+                        .map_err(|_| "The plug-in did not accept its live controls.".to_owned())?;
+                }
                 (control, effect, info)
             };
             let automation = automation::approved_parameters(&binding, &info);
+            let touches = control.touches().clone();
             let cv_ports = hosted_loading::cv_ports(&info.parameters, control.starting_values());
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
@@ -1318,8 +1374,10 @@ impl HostedPlan {
             workers.push(HostedWorker {
                 binding,
                 facts: hosted_loading::CardFacts::from(&info),
-                parameters: info.parameters.into(),
+                parameters: info.parameters.clone().into(),
                 automation,
+                info: Arc::new(info),
+                touches,
                 cv_ports,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
@@ -1790,17 +1848,26 @@ impl Playback {
         match &notice {
             custom_devices::Notice::Approved { .. } if already_approved => {}
             custom_devices::Notice::Approved { device, .. }
-                if self.playing
-                    && self.output.is_some()
-                    && !self.connecting_output()
-                    && self.lookahead.is_none()
-                    && self.custom_permissions.defer_live_audio(*device) => {}
+                if self.starts_custom_during_playback(*device) => {}
             custom_devices::Notice::Approved { .. } | custom_devices::Notice::Revoked(_) => {
                 self.custom_permissions_changed(Some(session));
             }
             _ => {}
         }
         Ok(Some(notice))
+    }
+
+    fn starts_custom_during_playback(&mut self, device: custom_devices::Target) -> bool {
+        self.playing
+            && self.output.is_some()
+            && !self.connecting_output()
+            && self.lookahead.is_none()
+            && self.custom_permissions.defer_live_audio(device)
+    }
+
+    /// The approvals of the Custom devices that the user adds or edits in the app.
+    pub(crate) fn custom_approvals(&mut self) -> &mut custom_devices::Approvals {
+        &mut self.custom_permissions
     }
 
     pub(crate) fn load_custom_approvals(&mut self, storage: Option<&dyn eframe::Storage>) {
@@ -1958,6 +2025,14 @@ impl Playback {
             // The project stamp alone cannot distinguish two sample storage policies.
             self.disconnect_output();
             self.streaming = policy;
+        }
+    }
+
+    /// Lets go of the project files that disk streaming keeps open. This closes the output, and
+    /// the next Play opens it again.
+    pub(crate) fn close_streamed_files(&mut self) {
+        if self.streaming == StreamingPolicy::Disk && self.has_graph() {
+            self.disconnect_output();
         }
     }
 
@@ -2435,6 +2510,12 @@ impl Playback {
         let route = self.output_opened(route);
         self.transport_changed();
         self.dropouts = Default::default();
+        if let Some(output) = &self.output {
+            crate::daily_log::info(format_args!(
+                "Engine started · {:.0}\u{2009}Hz",
+                output.sample_rate()
+            ));
+        }
         self.stop_audio_tests();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
@@ -2569,7 +2650,8 @@ impl Playback {
             && self.external_midi.graph_dirty
             && (exclusive || asio_id(&self.route.settings).is_some())
         {
-            self.update_graph(ctx, session);
+            self.external_midi.graph_dirty = false;
+            self.reconnect_for_external_midi(ctx, session);
             return Err("The updated playback graph is still loading.".into());
         }
         if !needs_reconnect
@@ -2697,19 +2779,12 @@ impl Playback {
             .is_some_and(|job| matches!(job.destination, GraphDestination::Open { .. }))
     }
 
+    /// Stop returns to where playback started or the last seek went (Transport.h:41).
     pub fn stop(&mut self) {
-        self.stop_at(if self.playing {
-            self.arrangement_play_anchor
-        } else {
-            0.0
-        });
-    }
-
-    pub(crate) fn stop_at_launch(&mut self) {
         self.stop_at(self.arrangement_play_anchor);
     }
 
-    fn stop_at(&mut self, beat: f64) {
+    pub(crate) fn stop_at(&mut self, beat: f64) {
         self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
@@ -2743,7 +2818,7 @@ impl Playback {
     }
 
     pub fn replace_project(&mut self) {
-        self.stop();
+        self.stop_at(0.0);
         self.tempo_held = false;
         self.tempo_released = false;
         self.arriving_tempo = None;
@@ -2997,6 +3072,11 @@ impl Playback {
         }
     }
 
+    /// One sentence for the status line when a new graph leaves saved links out.
+    pub(crate) fn take_skipped_notice(&mut self) -> Option<String> {
+        self.skipped.take_message()
+    }
+
     pub(crate) fn update_graph_for_change(
         &mut self,
         ctx: &Context,
@@ -3013,6 +3093,19 @@ impl Playback {
                 return true;
             }
             change = GraphChange::Replace;
+        }
+        let target = stamp(session);
+        if self.pending.is_none()
+            && self.hosted_install.is_none()
+            && self.unpublished_non_routing_edit.is_none()
+            && self.listener_graph.transport.is_empty()
+            && !self.external_midi.graph_dirty
+            && self
+                .output
+                .as_mut()
+                .is_some_and(|output| output.control().requested_stamp() >= target)
+        {
+            return true;
         }
         if matches!(
             change,
@@ -3233,6 +3326,30 @@ impl Playback {
         }
     }
 
+    fn reconnect_for_external_midi(&mut self, ctx: &Context, session: &ProjectSession) {
+        let start_at = self.playing.then_some(self.beat);
+        #[cfg(test)]
+        if self.test_silent_route {
+            if let Err(error) = self.prepare_test_output(ctx, session, start_at) {
+                self.setup_failed(error);
+            }
+            return;
+        }
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        let result = if self.route.mode.is_exclusive() {
+            self.resume_wasapi_exclusive(ctx, session, start_at)
+        } else if asio_id(&self.route.settings).is_some() {
+            self.resume_asio(ctx, session, start_at)
+        } else {
+            self.open_shared_output(ctx, session, self.route.clone(), start_at)
+        };
+        #[cfg(not(any(all(windows, target_pointer_width = "64"), test)))]
+        let result = self.open_shared_output(ctx, session, self.route.clone(), start_at);
+        if let Err(error) = result {
+            self.setup_failed(error);
+        }
+    }
+
     fn setup_failed(&mut self, error: String) {
         self.retire_unconnected_loads();
         self.cancel_mapped_session();
@@ -3252,6 +3369,7 @@ impl Playback {
         self.held_mix.clear();
         self.hosted_workers = bindings.workers;
         self.render_extent = Some((target, bindings.duration));
+        self.insert_tail = bindings.insert_tail;
         self.silent_clips = bindings.silent_clips;
         self.disk_observer = bindings.disk_observer;
         if self.hybrid_observer.is_some()
@@ -3421,6 +3539,7 @@ impl Playback {
         if self.tempo_released && !self.tempo_held {
             renderer.release_tempo();
         }
+        self.skipped.update(renderer.skipped_controls());
         // A hosted attach inherits the live MIDI route at the callback boundary.
         if hosted_attach.is_some() {
             self.external_midi.inherit_clock(&mut renderer);
@@ -3469,6 +3588,7 @@ impl Playback {
         };
         let cv_monitors = cv_monitors::CvMonitors::observe(&renderer, session);
         let duration = renderer.duration_frames();
+        let insert_tail = renderer.insert_tail_frames();
         let silent_clips = renderer.silent_clips().to_vec();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
@@ -3528,6 +3648,7 @@ impl Playback {
                         target,
                         change,
                         duration,
+                        insert_tail,
                         silent_clips,
                         workers,
                         disk_observer,
@@ -3653,6 +3774,7 @@ impl Playback {
                         self.listener_graph = ListenerGraph::default();
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
+                        self.insert_tail = insert_tail;
                         self.silent_clips = silent_clips;
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
@@ -3740,7 +3862,6 @@ impl Playback {
         recording: RecordingActivity,
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
-        self.custom_permissions.release_unused_samples();
         let hold_hosted_attach =
             recording.transport || recording.strata || self.arrangement_bus_recording;
         if self.external_midi.graph_dirty
@@ -3750,7 +3871,7 @@ impl Playback {
             && self.hosted_install.is_none()
         {
             self.external_midi.graph_dirty = false;
-            self.update_graph(ctx, session);
+            self.reconnect_for_external_midi(ctx, session);
         }
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         // The panel rechecks the listener's grants and transport before publishing its result.
@@ -3992,9 +4113,20 @@ impl Playback {
                     || tempo.beat_to_frame(end_beat, sample_rate),
                     |(_, duration)| duration,
                 );
+            // A Custom voice rings until it falls silent, however long that takes, and the
+            // inserts ring after it (CustomInstrumentDsp.cpp:278-286).
+            let ring = position.saturating_add(self.insert_tail);
+            let sounding = self.custom_permissions.has_active_voices();
+            if sounding {
+                self.custom_ring = Some(ring);
+            } else if self.custom_ring.is_some_and(|last| ring < last) {
+                self.custom_ring = None;
+            }
+            let end_frame = end_frame.max(self.custom_ring.unwrap_or(0));
             if !self.arrangement_bus_recording
                 && !self.slot_recording_started_transport
                 && !session_active
+                && !sounding
                 && end_frame > 0
                 && position >= end_frame
             {
@@ -4315,6 +4447,12 @@ impl Playback {
                     && snapshot.hosted_unavailable == 0
                     && !snapshot.hosted_callback_exceeds_pipeline
             })
+    }
+
+    /// The keys held on the computer keyboard, game controllers and phones, whatever track they
+    /// play (EngineRecordingMidi.cpp:66-82, 335-350).
+    pub(crate) fn input_pitches(&self) -> u128 {
+        self.keyboard_pitches() | self.remote_input.pitches()
     }
 
     pub(crate) fn pressed_pitches(
@@ -5467,6 +5605,59 @@ fn lookahead_follows_saved_edits_and_stops_at_the_same_tempo_mapped_frame()
         if let Some((_, observer)) = playback.hybrid_observer {
             assert!(observer.stats(false).cache_hits > 0);
             assert_eq!(observer.failed_workers(), 0);
+        }
+    }
+    Ok(())
+}
+
+/// Windows refuses to rename a project folder while a file in it is open.
+#[cfg(target_os = "linux")]
+#[test]
+fn streamed_project_files_close_before_a_save_moves_the_folder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bundle = dir.path().canonicalize()?.join("Streamed.nota");
+    std::fs::create_dir(&bundle)?;
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 480_000],
+    }
+    .write_wav(&bundle.join("long.wav"))?;
+    std::fs::write(
+        bundle.join("project.json"),
+        serde_json::json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":0,"audioClips":[{"sample":"long.wav"}]}]
+        })
+        .to_string(),
+    )?;
+    let open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| path.starts_with(&bundle))
+            .count()
+    };
+    let ctx = Context::default();
+    let mut session = ProjectSession::new(ProjectDocument::open(&bundle)?);
+    let tempo = session.playback_tempo()?;
+    for (streaming, held) in [(false, false), (true, true)] {
+        let mut playback = Playback::default();
+        playback.set_streaming(streaming);
+        playback.prepare_test_output(&ctx, &session, Some(0.0))?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while playback.output.is_none() {
+            assert!(Instant::now() < deadline, "the silent output did not open");
+            playback.tick(&ctx, &mut session, &tempo, 99.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(open() > 0, held);
+        playback.close_streamed_files();
+        assert_eq!(playback.output.is_some(), !held);
+        while open() > 0 {
+            assert!(Instant::now() < deadline, "a project file stayed open");
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
     Ok(())
@@ -7120,5 +7311,39 @@ mod tempo_recording_tests {
         assert_eq!(committed.session_bpm, 60.0);
         assert!(committed.session_beat >= still_playing.session_beat);
         assert!(committed.position > still_playing.position);
+    }
+
+    #[test]
+    fn unchanged_stamp_graph_update_does_not_publish_a_stale_graph() {
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        let mut playback = Playback::default();
+        playback
+            .prepare_test_output(&ctx, &session, Some(0.0))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !playback.studio_ready(&session) {
+            playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // A no-op edit leaves the session stamp unchanged; requesting a graph update for the
+        // already-published stamp must not leave a stale publish job in flight.
+        playback.update_graph_for_change(&ctx, &session, GraphChange::SessionGates);
+        playback.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            if !playback.preparing {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(playback.studio_ready(&session));
     }
 }

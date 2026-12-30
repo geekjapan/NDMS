@@ -5,9 +5,7 @@
 use ndms_effects::{DeviceAction, LevelMeasurement};
 use ndms_session::{Command as Edit, DeviceKind, ProjectSession};
 
-mod level;
-
-use super::{DeviceRef, Value, builtin_kind, identity, json, state};
+use super::{DeviceRef, Value, builtin_kind, json};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
@@ -37,7 +35,7 @@ pub enum DeviceActionTarget {
         slot: usize,
     },
     MatchLevel {
-        track: usize,
+        track: Option<usize>,
         slot: usize,
     },
 }
@@ -50,6 +48,10 @@ pub enum DeviceActionReadback {
     UtilityGain {
         live: bool,
         gain: Option<ndms_effects::UtilityGain>,
+    },
+    AutoShiftLearn {
+        live: bool,
+        learned: Option<ndms_effects::AutoShiftKey>,
     },
     Level {
         live: bool,
@@ -124,17 +126,9 @@ impl DeviceActionRequest {
             (
                 Command::MatchLevel | Command::Numbered(DeviceAction { id: 1, .. }),
                 DeviceKind::Audio,
-                Some(track),
+                _,
                 18,
             ) => DeviceActionTarget::MatchLevel { track, slot },
-            (
-                Command::MatchLevel | Command::Numbered(DeviceAction { id: 1, .. }),
-                DeviceKind::Audio,
-                None,
-                18,
-            ) => {
-                return Err("Matching a master insert is unavailable".into());
-            }
             (Command::Numbered(action), DeviceKind::Audio, _, _)
                 if ndms_effects::accepts_builtin_action(kind, action) =>
             {
@@ -154,6 +148,28 @@ impl DeviceActionRequest {
         self.resolve(session).map(|(target, _)| target)
     }
 
+    /// The device's state after the action, with the meters of its insert.
+    fn read_back(
+        self,
+        session: &ProjectSession,
+        live: bool,
+        request: &crate::HostRequest,
+    ) -> Result<Value, String> {
+        let host = request
+            .publications
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .clone();
+        let transport = crate::TransportView {
+            playing: live,
+            ..Default::default()
+        };
+        super::resolve(self.device, session)?
+            .observe_midi(session, host.midi_effects.as_ref())
+            .state(false, transport, &[], None, session, &host)
+    }
+
     fn finish(
         self,
         session: &mut ProjectSession,
@@ -161,36 +177,6 @@ impl DeviceActionRequest {
         request: &crate::HostRequest,
     ) -> Result<Value, String> {
         let (target, node) = self.resolve(session)?;
-        let (family, kind) = match target {
-            DeviceActionTarget::Audio { kind, .. } => (DeviceKind::Audio, kind as i32),
-            DeviceActionTarget::RestartArp { .. } => {
-                let DeviceActionReadback::State { live } = readback else {
-                    return Err("Expected an Arp restart receipt".into());
-                };
-                let host = request
-                    .publications
-                    .lock()
-                    .expect("MCP catalog lock")
-                    .host
-                    .clone();
-                return super::resolve(self.device, session)?
-                    .observe_midi(session, host.midi_effects.as_ref())
-                    .state(
-                        false,
-                        crate::TransportView {
-                            playing: live,
-                            ..Default::default()
-                        },
-                        &[],
-                        None,
-                        session,
-                        &host,
-                    );
-            }
-            DeviceActionTarget::MatchLevel { .. } => (DeviceKind::Audio, 18),
-        };
-        let mut description = identity(family, kind, node["name"].as_str());
-        let _ = profile(&mut description, family, kind);
         match (target, readback) {
             (
                 DeviceActionTarget::Audio {
@@ -221,23 +207,13 @@ impl DeviceActionRequest {
                         )
                         .map_err(super::session_error)?;
                 }
-                let resolved = super::resolve(self.device, session)?;
-                let mut device = state(description, None, live);
-                super::text::read(
-                    &mut device,
-                    &resolved,
-                    session.document(),
-                    session,
-                    &[],
-                    None,
-                );
-                Ok(device)
+                self.read_back(session, live, request)
             }
             (
-                DeviceActionTarget::MatchLevel { track, slot },
+                DeviceActionTarget::MatchLevel { slot, .. },
                 DeviceActionReadback::Level { live, measurement },
             ) => {
-                let (mut params, scope) = measurement.values();
+                let (params, scope) = measurement.values();
                 if !params.iter().chain(&scope).all(|value| value.is_finite())
                     || !params.iter().all(|value| (0.0..=1.0).contains(value))
                     || scope[18] < 0.5
@@ -253,14 +229,9 @@ impl DeviceActionRequest {
                 } else {
                     gain
                 };
-                params[9] = (0.5 + gain / 48.0) as f32;
-                params[2] = 0.0;
-                let reference = super::sidechain_source(node, session).2;
                 let id = session
-                    .track_id(track)
-                    .and_then(|track| session.device_id(track, DeviceKind::Audio, slot))
+                    .device_id(self.device.track, DeviceKind::Audio, slot)
                     .ok_or("The measured Nota Level is no longer present")?;
-                let result = level::readout(params, scope, reference);
                 session
                     .apply(
                         session.stamp(),
@@ -268,7 +239,7 @@ impl DeviceActionRequest {
                             Edit::SetDeviceParameter {
                                 device: id,
                                 index: 9,
-                                value: f64::from(params[9]),
+                                value: f64::from((0.5 + gain / 48.0) as f32),
                             },
                             Edit::SetDeviceParameter {
                                 device: id,
@@ -278,15 +249,72 @@ impl DeviceActionRequest {
                         ],
                     )
                     .map_err(super::session_error)?;
-                if named {
-                    Ok(result)
+                let measured = (48_000., measurement.observer());
+                let mut device = super::resolve(self.device, session)?.read_audio(
+                    session.document(),
+                    session,
+                    live,
+                    &[],
+                    Some(&measured),
+                )?;
+                Ok(if named {
+                    device["readouts"].take()
                 } else {
-                    let mut device = state(description, None, live);
-                    device["summary"] = result["summary"].clone();
-                    device["reading"] = result["live"].clone();
-                    device["readouts"] = result;
-                    Ok(device)
+                    device
+                })
+            }
+            (
+                DeviceActionTarget::Audio {
+                    slot,
+                    kind: 10,
+                    action: DeviceAction { id: 1, index, .. },
+                    ..
+                },
+                DeviceActionReadback::AutoShiftLearn { live, learned },
+            ) if !matches!(index, 1 | 2) => {
+                if let Some(learned) = learned {
+                    let id = session
+                        .device_id(self.device.track, DeviceKind::Audio, slot)
+                        .ok_or("The learned Nota Auto Shift is no longer present")?;
+                    let mut edits = vec![
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 0,
+                            value: f64::from(learned.key) / 11.0,
+                        },
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 1,
+                            value: f64::from(learned.scale) * 0.25,
+                        },
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 17,
+                            value: 0.0,
+                        },
+                    ];
+                    if learned.manual {
+                        edits.push(Edit::SetDeviceParameter {
+                            device: id,
+                            index: 8,
+                            value: 0.5,
+                        });
+                    }
+                    session
+                        .apply(session.stamp(), &edits)
+                        .map_err(super::session_error)?;
                 }
+                self.read_back(session, live, request)
+            }
+            (
+                DeviceActionTarget::Audio {
+                    kind: 10,
+                    action: DeviceAction { id: 1, index, .. },
+                    ..
+                },
+                _,
+            ) if !matches!(index, 1 | 2) => {
+                Err("The owner did not return the requested device action receipt".into())
             }
             (
                 DeviceActionTarget::Audio {
@@ -297,11 +325,12 @@ impl DeviceActionRequest {
                 _,
             )
             | (_, DeviceActionReadback::UtilityGain { .. })
+            | (_, DeviceActionReadback::AutoShiftLearn { .. })
             | (DeviceActionTarget::MatchLevel { .. }, _)
             | (_, DeviceActionReadback::Level { .. }) => {
                 Err("The owner did not return the requested device action receipt".into())
             }
-            (_, DeviceActionReadback::State { live }) => Ok(state(description, None, live)),
+            (_, DeviceActionReadback::State { live }) => self.read_back(session, live, request),
         }
     }
 }
@@ -346,18 +375,13 @@ fn integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
         .ok_or_else(|| format!("{key} must be a signed 32-bit integer"))
 }
 
-pub(super) fn profile(identity: &mut Value, family: DeviceKind, kind: i32) -> Value {
-    let (slug, name, description) = match (family, kind) {
-        (DeviceKind::Audio, 18) => ("nota-level", "match", level::MATCH_DESCRIPTION),
-        _ => return Value::Null,
-    };
-    identity["profile"] = json!(slug);
-    identity["profileVersion"] = json!(1);
-    json!({
-        "slug":slug, "version":1, "guide":null, "setGuide":null,
-        "values":[], "parts":[], "readouts":[], "readOptions":[],
-        "actions":[{"name":name,"description":description}]
-    })
+/// The actions that an audio effect takes by name.
+pub(super) fn named(kind: i32) -> Value {
+    match kind {
+        18 => json!([{"name":"match","description":
+            "Switch to Manual with the gain set to the difference between the measured input and the target. Requires measured audio."}]),
+        _ => json!([]),
+    }
 }
 
 pub(super) fn numbered(kind: i32) -> Vec<Value> {

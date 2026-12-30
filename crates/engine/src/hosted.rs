@@ -22,7 +22,7 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use thiserror::Error;
 
-use crate::{RenderError, Renderer, StreamingPolicy, custom::CustomPrograms};
+use crate::{RenderError, Renderer, SessionMeter, StreamingPolicy, custom::CustomPrograms};
 
 pub(crate) mod diagnostics;
 
@@ -544,6 +544,8 @@ pub(crate) struct HostedClock {
     budget: budget::WorkerBudget,
     stopped_at: std::sync::atomic::AtomicU64,
     sample_phase: std::sync::atomic::AtomicU64,
+    /// The signature a launched scene set, numerator first, or zero.
+    scene_meter: std::sync::atomic::AtomicU64,
 }
 
 impl HostedClock {
@@ -565,7 +567,26 @@ impl HostedClock {
             budget: budget::WorkerBudget::new(),
             stopped_at: u64::MAX.into(),
             sample_phase: 0.into(),
+            scene_meter: 0.into(),
         })
+    }
+
+    pub(crate) fn set_scene_meter(&self, meter: Option<SessionMeter>) {
+        let packed = meter.map_or(0, |meter| {
+            u64::from(meter.numerator) << 32 | u64::from(meter.denominator)
+        });
+        self.scene_meter
+            .store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A scene sets the base signature and markers lead it (Transport.cpp:73-83).
+    fn meter_at(&self, beat: f64) -> [u32; 2] {
+        let scene = self.scene_meter.load(std::sync::atomic::Ordering::Relaxed);
+        if scene != 0 && !self.meter.has_markers() {
+            return [(scene >> 32) as u32, scene as u32];
+        }
+        let marker = self.meter.at_beat(beat + 1e-10).marker;
+        [marker.numerator, marker.denominator]
     }
 
     pub(crate) fn set_sample_phase(&self, phase: f64) {
@@ -596,14 +617,14 @@ impl HostedClock {
         let beat = self
             .tempo
             .beat_at_sample(frame as f64 + self.phase(), self.rate);
-        let meter = self.meter.at_beat(beat + 1e-10).marker;
+        let [numerator, denominator] = self.meter_at(beat);
         let sample_position = i64::try_from(frame).unwrap_or(i64::MAX);
         ndms_plugins::PluginTransport {
             sample_position,
             beat_position: beat,
             tempo: self.tempo.clock_bpm(beat),
-            numerator: meter.numerator,
-            denominator: meter.denominator,
+            numerator,
+            denominator,
             playing,
             loop_region: self
                 .loop_region
@@ -1481,5 +1502,34 @@ mod clock_tests {
         let past = clock.snapshot(126_000);
         assert!(past.playing && past.loop_region.is_none());
         assert!(first.changed_since(Some(past)));
+    }
+
+    #[test]
+    fn plugins_hear_the_signature_of_the_scene_unless_the_song_has_markers() {
+        let scene = Some(SessionMeter {
+            numerator: 5,
+            denominator: 8,
+        });
+        for (markers, expected) in [
+            (json!([]), [5, 8]),
+            (json!([{"bar":0,"numerator":3,"denominator":4}]), [3, 4]),
+        ] {
+            let document = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "tracks":[],
+                    "transport":{"bpm":120,"meterMarkers":markers}
+                }))
+                .unwrap();
+            let clock = HostedClock::prepare(&document, 48_000.0).unwrap();
+            let heard = || {
+                let transport = clock.snapshot(48_000);
+                [transport.numerator, transport.denominator]
+            };
+            let song = heard();
+            clock.set_scene_meter(scene);
+            assert_eq!(heard(), expected);
+            clock.set_scene_meter(None);
+            assert_eq!(heard(), song);
+        }
     }
 }

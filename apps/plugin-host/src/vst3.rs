@@ -17,8 +17,8 @@ use objc2_foundation::NSSize;
 use plughost_core::{
     AudioBusConfig, AudioBusRole, AudioConfig, AudioDirection, AutomationEvent, BarPosition,
     BlockContext, Event, EventData, Events, HostIdentity, Layout, LoopRegion, Note,
-    ParameterChange, PluginKind, PluginTiming, ProcessConfig, ProcessMode, SampleFormat,
-    StatePurpose, TimeSignature, Transport,
+    ParameterChange, ParameterEvent as ParameterNotice, PluginKind, PluginTiming, ProcessConfig,
+    ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
     render::{Process, Tail},
 };
 use plughost_formats::{
@@ -156,6 +156,7 @@ pub struct Vst3Unit {
     sleep_status: ProcessingStatus,
     quiet_frames: u64,
     sleep_after: Option<u64>,
+    touched: Option<u32>,
 }
 
 fn required_quiet_frames(sample_rate: f64, timing: PluginTiming) -> Option<u64> {
@@ -169,6 +170,15 @@ fn required_quiet_frames(sample_rate: f64, timing: PluginTiming) -> Option<u64> 
 }
 
 impl Vst3Unit {
+    /// Remembers the last parameter that the plug-in's editor grabbed or changed.
+    fn note_touch(&mut self) {
+        for notice in self.plugin.take_parameter_events().events {
+            if let ParameterNotice::BeginEdit { id } | ParameterNotice::Value { id, .. } = notice {
+                self.touched = u32::try_from(id).ok();
+            }
+        }
+    }
+
     pub fn open(path: &Path, id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
         if !(8_000.0..=192_000.0).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
@@ -261,6 +271,7 @@ impl Vst3Unit {
             },
             quiet_frames: 0,
             sleep_after: None,
+            touched: None,
         })
     }
 
@@ -478,9 +489,11 @@ impl PluginBackend for Vst3Unit {
 
     fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError> {
         self.validate_value(id, value)?;
-        self.plugin
-            .set_parameter(u64::from(id), f64::from(value))
-            .map_err(native_error)?;
+        self.note_touch();
+        let result = self.plugin.set_parameter(u64::from(id), f64::from(value));
+        // The library reports the host's own change like an edit in the plug-in's editor.
+        let _ = self.plugin.take_parameter_events();
+        result.map_err(native_error)?;
         self.wake_processing();
         Ok(())
     }
@@ -496,6 +509,11 @@ impl PluginBackend for Vst3Unit {
         self.plugin
             .parameter_text(id, value)
             .map_err(|error| PluginError::Rejected(error.to_string()))
+    }
+
+    fn take_last_touched(&mut self) -> Option<u32> {
+        self.note_touch();
+        self.touched.take()
     }
 
     fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {

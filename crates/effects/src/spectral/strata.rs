@@ -94,6 +94,8 @@ struct Strata {
     bar_numerator: Option<u32>,
     first_loop_tempo: u32,
     instance: u32,
+    /// Opened from the project and not heard yet.
+    fresh: bool,
 }
 
 pub(super) fn prepare(
@@ -115,6 +117,7 @@ pub(super) fn prepare(
     }
     let max_len = (rate * 16.0).round() as usize;
     let mut len = 0;
+    let mut stride = 0;
     let mut bars = 1;
     let mut count = 0;
     let mut metadata = &[][..];
@@ -132,7 +135,9 @@ pub(super) fn prepare(
             return Err(invalid());
         }
         let native_len = word(8) as usize;
-        len = native_len;
+        // A loop saved at a higher rate keeps its first 16 seconds of frames.
+        len = native_len.min(max_len);
+        stride = native_len;
         bars = word(12);
         count = word(16) as usize;
         let metadata_end = 20 + count * 12;
@@ -141,7 +146,7 @@ pub(super) fn prepare(
             .and_then(|n| n.checked_mul(8))
             .and_then(|n| n.checked_add(metadata_end))
             .ok_or_else(invalid)?;
-        if bytes.len() != expected_len || native_len > max_len {
+        if bytes.len() != expected_len {
             return Err(invalid());
         }
         metadata = &bytes[20..metadata_end];
@@ -164,7 +169,7 @@ pub(super) fn prepare(
         layer.muted = muted != 0;
         layer.status = if status == 2 { 0 } else { status };
         layer.written = len;
-        for (position, bytes) in samples[index * len * 8..][..len * 8]
+        for (position, bytes) in samples[index * stride * 8..][..len * 8]
             .chunks_exact(8)
             .enumerate()
         {
@@ -202,7 +207,11 @@ pub(super) fn prepare(
         bar_numerator: None,
         first_loop_tempo: 0,
         instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+        fresh: true,
     };
+    if let Some(bytes) = state.bytes {
+        result.shared.opened_from(bytes);
+    }
     for (index, value) in params.into_iter().enumerate() {
         result.set_parameter(index as u32, value);
     }
@@ -246,6 +255,9 @@ impl Strata {
             }
             self.count_left = 0.0;
             command = Command::Clear;
+        }
+        if self.recording() || !matches!(command, Command::Play | Command::Stop) {
+            self.shared.content_changed();
         }
         match command {
             Command::Record | Command::Overdub => {
@@ -371,6 +383,7 @@ impl Processor for Strata {
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        self.fresh = false;
         let silent = crate::quiet_audio(frames);
         let gain = 10.0_f32.powf(self.params[1] / 20.0);
         let step = f64::from(self.params[2]) * if self.params[6] > 0.5 { -1.0 } else { 1.0 };
@@ -439,6 +452,7 @@ impl Processor for Strata {
                     self.recorded += 1;
                     self.position = self.recorded as f64;
                     if self.recorded >= self.shared.slots[0].samples.len() - 1 {
+                        self.shared.content_changed();
                         self.finish_first(bar);
                         self.mode = Mode::Playing;
                     }
@@ -448,6 +462,7 @@ impl Processor for Strata {
                 if recording {
                     self.recorded += 1;
                     if self.recorded == self.length {
+                        self.shared.content_changed();
                         self.mode = Mode::Playing;
                     }
                 }
@@ -461,11 +476,6 @@ impl Processor for Strata {
         if editing || recording_at_start {
             self.shared.publish(self, editing);
         }
-    }
-
-    /// Nota's Strata reads the tempo and ignores the rest of the transport (Strata.cpp:61-63).
-    fn follows_playhead(&self) -> bool {
-        false
     }
 
     /// The stored loop is in both graphs, so only a playing processor has to move.
@@ -485,13 +495,45 @@ impl Processor for Strata {
         true
     }
 
-    fn capture_active(&self) -> bool {
-        self.recording() || matches!(self.command, Some(Command::Record | Command::Overdub))
+    fn free_running(&self) -> bool {
+        true
+    }
+
+    fn continue_loop_from(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(running) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return false;
+        };
+        if !self.fresh
+            || running.fresh
+            || self.rate != running.rate
+            || running.layer_count == 0
+            || running.recording()
+            || !self.shared.same_saved_loop(&running.shared)
+        {
+            return false;
+        }
+        std::mem::swap(self, running);
+        // The edited project owns the parameters.
+        std::mem::swap(&mut self.params, &mut running.params);
+        self.quiet = QuietFrames::default();
+        running.shared.follow(&self.shared);
+        true
+    }
+
+    fn has_pending_update(&self) -> bool {
+        self.command.is_some() || self.recording()
+    }
+
+    fn sounds_without_input(&self) -> bool {
+        self.length > 0 && matches!(self.mode, Mode::Playing | Mode::Overdub)
     }
 
     fn reset(&mut self) {
         self.quiet = QuietFrames::default();
         self.shared.begin_edit();
+        if self.recording() {
+            self.shared.content_changed();
+        }
         if self.first_pass() {
             if self.recorded > 0 {
                 let bar = if self.last_bpm > 1.0 {
@@ -628,6 +670,7 @@ impl Processor for Strata {
                     return false;
                 }
                 self.shared.begin_edit();
+                self.shared.content_changed();
                 if id == 6 {
                     layer.muted = value > 0.5;
                 } else {

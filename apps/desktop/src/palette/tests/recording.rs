@@ -264,6 +264,23 @@ fn f1880_commands_from_the_list_act_or_say_why_not_during_a_take() {
 }
 
 #[test]
+fn f1858_pasting_bounced_audio_names_the_take_as_the_reason() {
+    let ctx = Context::default();
+    let recovery = tempfile::tempdir().unwrap();
+    let mut app = desktop(&ctx);
+    let reason = |app: &Desktop| {
+        app.command_action(Shortcut::PasteBounced, &ctx, egui::ViewportId::ROOT)
+            .err()
+    };
+    let select = "Select a range and a destination audio track first.";
+    assert_eq!(reason(&app), Some(select));
+    start_take(&mut app, &ctx, recovery.path());
+    assert_eq!(reason(&app), Some(crate::FINISH_RECORDING));
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    wait(&mut app, &ctx, |app| !app.recording.capturing());
+}
+
+#[test]
 fn f1880_the_list_opens_while_a_session_slot_records() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);

@@ -6,6 +6,7 @@ use ndms_effects::{AutoShiftScale, MidiKey, MidiKeyMode, MidiNoteKey, MidiTuning
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_mixer::{EffectId, NodeId};
 use ndms_project::ProjectDocument;
+use ndms_racks::MacroMapping;
 use serde_json::Value;
 
 use crate::{MIX_FRAMES, RenderError};
@@ -15,6 +16,59 @@ impl crate::Renderer {
     pub fn midi_key_sources(&self) -> impl Iterator<Item = usize> + '_ {
         self.effects.midi_keys.sources()
     }
+}
+
+/// How an insert or rack child listens to MIDI while the song plays. A control that a lane, macro,
+/// CV link or controller can move counts as on, so its key is there when the switch arrives.
+pub(crate) fn key_mode(
+    doc: &ProjectDocument,
+    owner: &Value,
+    (slot, child): (Option<usize>, Option<(usize, usize)>),
+    kind: u32,
+    parameter: impl Fn(usize) -> Option<f32>,
+    mappings: &[MacroMapping],
+) -> Option<MidiKeyMode> {
+    let controls = ndms_effects::builtin_midi_key_controls(kind);
+    let saved = ndms_effects::builtin_midi_key_mode(kind, &parameter);
+    if saved.is_some() || controls.is_empty() {
+        return saved;
+    }
+    let rows = |bus: &Value, field: &str| bus[field].as_array().cloned().unwrap_or_default();
+    let index = |value: &Value| value.as_u64().and_then(|index| usize::try_from(index).ok());
+    let manifest = doc.manifest();
+    let patched = std::iter::once(&manifest["master"])
+        .chain(manifest["tracks"].as_array().into_iter().flatten())
+        .any(|bus| !rows(bus, "cvLinks").is_empty());
+    let moves = |control: usize| {
+        patched
+            || rows(owner, "automation").iter().any(|lane| {
+                index(&lane["paramIndex"]) == Some(control)
+                    && index(&lane["deviceIndex"]) == slot
+                    && child.is_none_or(|(chain, child)| {
+                        index(&lane["chain"]) == Some(chain) && index(&lane["slot"]) == Some(child)
+                    })
+            })
+            || rows(owner, "midiEffects")
+                .iter()
+                .any(|arp| index(&arp["ccDestParam"]) == Some(control))
+            || rows(owner, "nestedCcRoutes")
+                .iter()
+                .any(|route| index(&route["param"]) == Some(control))
+            || mappings.iter().any(|mapping| {
+                usize::try_from(mapping.parameter) == Ok(control)
+                    && child.is_some_and(|(chain, slot)| {
+                        usize::try_from(mapping.chain) == Ok(chain)
+                            && usize::try_from(mapping.device) == Ok(slot)
+                    })
+            })
+    };
+    ndms_effects::builtin_midi_key_mode(kind, |index| {
+        if controls.contains(&index) && moves(index) {
+            Some(1.0)
+        } else {
+            parameter(index)
+        }
+    })
 }
 
 #[derive(Default)]
@@ -100,6 +154,7 @@ pub(crate) struct Key {
     order_len: usize,
     current: MidiKey,
     values: [MidiKey; MIX_FRAMES],
+    struck: bool,
 }
 
 impl MidiKeys {
@@ -144,13 +199,19 @@ impl MidiKeys {
                 _ => return Ok(()),
             },
         };
+        let part = row[part].as_i64().unwrap_or(-1) != -1;
         if doc.manifest()["tracks"].get(source).is_none()
-            || row[part].as_i64().unwrap_or(-1) != -1
+            || part && mode != MidiKeyMode::Trigger
             || self.at(target).any(|key| key.child == child)
         {
             return Err(RenderError::InvalidSetting(
                 "invalid MIDI key address".into(),
             ));
+        }
+        // A pad, chain or voice keys the detector. The notes still come from its whole track, and
+        // the master hears none (EngineRouting.cpp:118, RenderSessionAndMonitor.cpp:481).
+        if part && target.node == NodeId::Master {
+            return Ok(());
         }
         self.notes.push(Key::new(target, child, source, mode));
         Ok(())
@@ -204,16 +265,22 @@ impl MidiKeys {
         self.notes.iter().filter(move |key| key.target == target)
     }
 
-    // A MIDI wire has no audio latency and creates no mixer dependency.
+    // A MIDI wire has no audio latency and creates no mixer dependency. A trigger comes beside the
+    // detector's audio key, which stays (RenderSessionAndMonitor.cpp:475).
     pub fn mixer_document(
         &self,
         doc: &ProjectDocument,
     ) -> Result<Option<ProjectDocument>, RenderError> {
-        if self.notes.is_empty() {
+        let mut wires = self
+            .notes
+            .iter()
+            .filter(|key| !matches!(key.current, MidiKey::Trigger(_)))
+            .peekable();
+        if wires.peek().is_none() {
             return Ok(None);
         }
         let mut manifest = doc.manifest().clone();
-        for key in &self.notes {
+        for key in wires {
             let bus = match key.target.node {
                 NodeId::Master => &mut manifest["master"],
                 NodeId::Track(index) => &mut manifest["tracks"][index],
@@ -267,7 +334,9 @@ impl MidiKeys {
     pub fn capture(&mut self, wires: &[Option<Vec<MidiEvent>>], frames: usize) {
         for key in &mut self.notes {
             let mut cursor = 0;
-            for event in wires[key.source].as_deref().unwrap_or_default() {
+            let events = wires[key.source].as_deref().unwrap_or_default();
+            key.struck = events.iter().any(crate::instrument::is_activity_event);
+            for event in events {
                 let offset = (event.frame_offset as usize).clamp(cursor, frames);
                 key.fill(cursor, offset);
                 cursor = offset;
@@ -300,7 +369,13 @@ impl Key {
             order_len: 0,
             current,
             values: [current; MIX_FRAMES],
+            struck: false,
         }
+    }
+
+    /// Whether the last captured span brought any MIDI.
+    pub fn struck(&self) -> bool {
+        self.struck
     }
 
     pub fn span(&self, offset: usize, span: &mut usize) -> MidiKey {

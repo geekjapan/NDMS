@@ -1607,7 +1607,7 @@ fn short_wraps_release_and_replay_only_arrangement_switches_without_allocating()
         }
         let mut edges = Vec::with_capacity(16);
         let collect = |edges: &mut Vec<_>, event: MidiEvent| {
-            if let MidiEventKind::ArticulationAction(action) = event.kind {
+            if let MidiEventKind::ArticulationAction { action, .. } = event.kind {
                 edges.push((event.track, event.frame_offset, action));
             }
         };

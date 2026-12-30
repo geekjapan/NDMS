@@ -44,10 +44,17 @@ pub enum SampleDestination {
     },
 }
 
+pub(crate) struct Loadable {
+    pub reference: String,
+    pub name: String,
+    pub stored_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SampleLoadRequest {
     pub reference: String,
     pub display_name: String,
+    pub(crate) stored_name: String,
     pub destination: SampleDestination,
     pub root: u8,
     pub detect_root: bool,
@@ -71,7 +78,7 @@ pub(crate) fn load_tool(name: &str) -> bool {
 pub(crate) fn parse(
     name: &str,
     args: &Value,
-    approved: &std::collections::BTreeMap<String, String>,
+    approved: impl FnOnce(&str) -> Option<Loadable>,
 ) -> Result<SampleLoadRequest, String> {
     let source = if name == "set_mosaic_zone" {
         "sampleFile"
@@ -81,9 +88,7 @@ pub(crate) fn parse(
     let reference = args[source]
         .as_str()
         .ok_or("Specify an approved sample reference")?;
-    let display_name = approved
-        .get(reference)
-        .ok_or("Unknown approved sample reference")?;
+    let sample = approved(reference).ok_or("Unknown approved sample reference")?;
     let kind = if matches!(name, "add_grain_track" | "load_grain_sample") {
         SampleInstrumentKind::Grain
     } else {
@@ -141,8 +146,9 @@ pub(crate) fn parse(
         _ => (root, args["detectRoot"].as_bool().unwrap_or(false)),
     };
     Ok(SampleLoadRequest {
-        reference: reference.to_owned(),
-        display_name: display_name.clone(),
+        reference: sample.reference,
+        display_name: sample.name,
+        stored_name: sample.stored_name,
         destination,
         root,
         detect_root,
@@ -239,8 +245,57 @@ pub(crate) struct SampleMetadataGrant {
     kind: SampleInstrumentKind,
     instrument: DeviceId,
     backing: SampleBacking,
+    /// The audio as it was when the owner shared it, for a sample of an opened song.
+    read: Option<PreparedAudio>,
 }
 
+impl SampleMetadataGrant {
+    fn matches(&self, document: &ndms_project::ProjectDocument, path: &Path) -> bool {
+        if self.read.is_some() {
+            self.backing.path == path && document.prepared_audio(path).is_none()
+        } else {
+            self.backing.matches(document, path)
+        }
+    }
+}
+
+/// Read the sample that an opened song keeps in its folder.
+pub(crate) fn read_sample(
+    document: &ndms_project::ProjectDocument,
+    reference: &Path,
+) -> Result<PreparedAudio, &'static str> {
+    read_song_sample(document, reference).ok_or(SAMPLE_UNREADABLE)
+}
+
+fn read_song_sample(
+    document: &ndms_project::ProjectDocument,
+    reference: &Path,
+) -> Option<PreparedAudio> {
+    let (audio, channels) = if let Some((audio, channels)) = document.resident_sample(reference) {
+        (Arc::clone(audio), channels)
+    } else {
+        let file = std::fs::File::open(document.resolve_sample(reference.to_str()?).ok()?).ok()?;
+        let limit = PreparedAudio::MAX_VERIFIED_FRAMES as u64 * 2 * 4;
+        let (audio, channels) = Audio::read_wav_file_with_decoded_limit(&file, Some(limit)).ok()?;
+        (Arc::new(audio), channels)
+    };
+    PreparedAudio::stage(audio, channels).ok()
+}
+
+/// The root in the name that a sample was brought in with (ProjectService.cs:955-957).
+fn named_root(sampler: &Value) -> Option<u8> {
+    let name = [&sampler["ndmsPreparedSample"]["name"], &sampler["name"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|name| !name.is_empty());
+    // A saved name has no ending, but it may contain a dot.
+    match name {
+        Some(name) => ndms_instruments::detect_root(&format!("{name}.wav")),
+        None => ndms_instruments::detect_root(sampler["sample"].as_str()?),
+    }
+}
+
+const SAMPLE_UNREADABLE: &str = "The song's sample file could not be read";
 const METADATA_DENIED: &str = "Sample instrument metadata is not approved for this target";
 
 impl HostRequest {
@@ -278,7 +333,7 @@ impl HostRequest {
         };
         let work = target.and_then(|target| {
             session
-                .prepare_sample_assignment(stamp, target, root, &action.display_name)
+                .prepare_sample_assignment(stamp, target, root, &action.stored_name)
                 .map_err(tools::session_error)
         });
         match work {
@@ -517,6 +572,7 @@ impl PreparedSampleLoad {
                 kind,
                 instrument,
                 backing: self.backing,
+                read: None,
             });
         }
         let new_stamp = session.stamp();
@@ -542,35 +598,36 @@ pub(crate) fn info(
     } else {
         SampleInstrumentKind::Grain
     };
-    let (_, sample) = approved_sample(session, published, track, kind)
+    let (shared, sample) = approved_sample(session, published, track, kind)
         .ok_or_else(|| METADATA_DENIED.to_owned())?;
     Ok(
         json!({"hasSample":true,"sampleId":sample.sample_id,"rootNote":sample.root,
         "loop":sample.loop_enabled,"channels":sample.channels,"frames":sample.frames,
-        "sampleRate":sample.sample_rate,"name":if name == "get_sampler_info" {sample.name} else {String::new()}}),
+        "sampleRate":sample.sample_rate,"name":if name == "get_sampler_info" {shared.name} else {String::new()}}),
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SharedSample<'a> {
     pub(crate) asset: &'a PreparedAudio,
     pub(crate) detected_root: Option<u8>,
     /// The catalog name that the owner shared. Empty for a sample shared without one.
-    pub(crate) name: &'a str,
+    pub(crate) name: String,
 }
 
-struct SampleTarget<'a, 'host> {
+struct SampleTarget<'a> {
     kind: SampleInstrumentKind,
     instrument: DeviceId,
-    asset: &'a PreparedAudio,
-    grant: Option<&'host SampleMetadataGrant>,
+    sampler: &'a Value,
+    asset: Option<&'a PreparedAudio>,
+    grant: Option<&'a SampleMetadataGrant>,
 }
 
-fn sample_target<'a, 'host>(
+fn sample_target<'a>(
     session: &'a ProjectSession,
-    published: &'host crate::host_request::HostPublications,
+    published: &'a crate::host_request::HostPublications,
     track: TrackId,
-) -> Option<SampleTarget<'a, 'host>> {
+) -> Option<SampleTarget<'a>> {
     if !published.sample_info || published.sample_generation != Some(session.stamp().generation) {
         return None;
     }
@@ -581,18 +638,22 @@ fn sample_target<'a, 'host>(
         10 => SampleInstrumentKind::Grain,
         _ => return None,
     };
-    let reference = Path::new(node["sampler"]["sample"].as_str()?);
-    let asset = session.document().prepared_audio(reference)?;
+    let sampler = &node["sampler"];
+    let reference = sampler["sample"].as_str().filter(|path| !path.is_empty())?;
+    let reference = Path::new(reference);
     let grant = published.sample_receipts.get(&track).and_then(|grants| {
         grants.iter().find(|grant| {
             grant.kind == kind
                 && grant.instrument == instrument
-                && grant.backing.matches(session.document(), reference)
+                && grant.matches(session.document(), reference)
         })
     });
+    let prepared = session.document().prepared_audio(reference);
+    let asset = prepared.or_else(|| grant?.read.as_ref());
     Some(SampleTarget {
         kind,
         instrument,
+        sampler,
         asset,
         grant,
     })
@@ -614,11 +675,24 @@ impl crate::host_request::HostPublications {
         Some((target.kind, target.grant.is_some()))
     }
 
+    /// The current sample of a track when only its file in the song holds the audio.
+    pub(crate) fn unread_sample(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<PathBuf> {
+        let target = sample_target(session, self, track)?;
+        (target.grant.is_none() && target.asset.is_none())
+            .then(|| target.sampler["sample"].as_str().unwrap_or_default().into())
+    }
+
+    /// `read` is the audio of `unread_sample`.
     pub(crate) fn share_prepared_sample(
         &mut self,
         session: &ProjectSession,
         track: TrackId,
         shared: bool,
+        read: Option<PreparedAudio>,
     ) -> Result<(), &'static str> {
         let target = sample_target(session, self, track).ok_or(METADATA_DENIED)?;
         if target
@@ -631,17 +705,21 @@ impl crate::host_request::HostPublications {
             return Ok(());
         }
         let grant = if shared {
-            target.asset.check_backing().map_err(|_| METADATA_DENIED)?;
-            session
-                .sample_instrument_info(track, target.kind)
-                .ok()
-                .flatten()
-                .ok_or(METADATA_DENIED)?;
+            let reference = Path::new(target.sampler["sample"].as_str().unwrap_or_default());
+            let read = read.filter(|_| target.asset.is_none());
+            let asset = target.asset.or(read.as_ref()).ok_or(METADATA_DENIED)?;
+            asset.check_backing().map_err(|_| METADATA_DENIED)?;
+            sample_info(session, track, target.kind, read.as_ref()).ok_or(METADATA_DENIED)?;
             Some(SampleMetadataGrant {
                 catalog_reference: None,
                 kind: target.kind,
                 instrument: target.instrument,
-                backing: SampleBacking::from_asset(target.asset, None),
+                backing: SampleBacking {
+                    detected_root: named_root(target.sampler),
+                    path: reference.to_path_buf(),
+                    audio: Arc::downgrade(asset.audio()),
+                },
+                read,
             })
         } else {
             None
@@ -660,6 +738,19 @@ impl crate::host_request::HostPublications {
     }
 }
 
+fn sample_info(
+    session: &ProjectSession,
+    track: TrackId,
+    kind: SampleInstrumentKind,
+    read: Option<&PreparedAudio>,
+) -> Option<PreparedSampleInfo> {
+    match read {
+        Some(audio) => session.read_sample_info(track, kind, audio),
+        None => session.sample_instrument_info(track, kind),
+    }
+    .ok()?
+}
+
 pub(crate) fn approved_sample<'a>(
     session: &'a ProjectSession,
     published: &'a crate::host_request::HostPublications,
@@ -668,21 +759,18 @@ pub(crate) fn approved_sample<'a>(
 ) -> Option<(SharedSample<'a>, PreparedSampleInfo)> {
     let target = sample_target(session, published, track)?;
     let grant = target.grant.filter(|grant| grant.kind == kind)?;
-    target.asset.check_backing().ok()?;
-    let mut sample = session.sample_instrument_info(track, kind).ok()??;
+    let asset = target.asset?;
+    asset.check_backing().ok()?;
+    let mut sample = sample_info(session, track, kind, grant.read.as_ref())?;
     let name = if let Some(reference) = &grant.catalog_reference {
-        let name = published.sample_loads.get(reference)?;
-        if name != &sample.name {
-            return None;
-        }
-        name
+        published.loaded_sample_name(reference, &sample.name)?
     } else {
         sample.name.clear();
-        ""
+        String::new()
     };
     Some((
         SharedSample {
-            asset: target.asset,
+            asset,
             detected_root: grant.backing.detected_root,
             name,
         },
@@ -706,10 +794,19 @@ fn master_chamber_host_request_requires_current_approval_and_backing() {
     let stamp = session.stamp();
     let tool = "load_device_file";
     let reference = "ndms-sample:fixture";
-    let approved = std::collections::BTreeMap::from([(reference.into(), "Sample 1".into())]);
+    let approved: std::collections::BTreeMap<String, String> =
+        [(reference.into(), "Sample 1".into())].into();
     let args = |index, path| json!({"trackId":0,"deviceIndex":index,"path":path});
-    assert!(parse(tool, &args(0, "/synthetic-private.wav"), &approved).is_err());
-    assert!(parse(tool, &args(0, reference), &Default::default()).is_err());
+    let lookup = |path: &str| {
+        let name = approved.get(path)?.clone();
+        Some(Loadable {
+            reference: path.to_owned(),
+            stored_name: name.clone(),
+            name,
+        })
+    };
+    assert!(parse(tool, &args(0, "/synthetic-private.wav"), lookup).is_err());
+    assert!(parse(tool, &args(0, reference), |_| None).is_err());
     let asset = || {
         PreparedAudio::stage(
             Arc::new(Audio {
@@ -737,7 +834,7 @@ fn master_chamber_host_request_requires_current_approval_and_backing() {
                 rpc_id: json!(1),
                 tool,
                 action: HostAction::SampleLoad(
-                    parse(tool, &args(index, reference), &approved).unwrap(),
+                    parse(tool, &args(index, reference), lookup).unwrap(),
                 ),
                 stamp,
                 version,

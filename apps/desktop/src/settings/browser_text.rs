@@ -476,6 +476,26 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "{0} sample could not be analysed" => "解析できなかったサンプル {0}件",
         "{0} tracks" => "{0} トラック",
         "{0} track" => "{0} トラック",
+        "{0} zone" => "{0} ゾーン",
+        "{0} layer" => "{0} レイヤー",
+        "Imported {0} zone" => "{0} ゾーンを読み込みました",
+        "1 file · {0}" => "1 ファイル · {0}",
+        "Finding notes in the samples… {0} / {1}" => "サンプルの音高を調べています… {0} / {1}",
+        "There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples." => {
+            "ここに音声ファイルがありません。WAV・AIFF・FLAC・MP3 を使ってください。"
+        }
+        "Velocity layers" => "ベロシティレイヤー",
+        "Release samples" => "リリースサンプル",
+        "Saving the presets and loading the samples…" => {
+            "プリセットを保存してサンプルを読み込んでいます…"
+        }
+        "The first one opens on a new track." => "最初の 1 つを新しいトラックで開きます。",
+        "The first one replaces the program on {0}." => {
+            "最初の 1 つで {0} のプログラムを置き換えます。"
+        }
+        "The preset folder is not available." => "プリセットフォルダーを使えません。",
+        "{0} duplicate" => "重複 {0} 件",
+        "{0} note from sample analysis" => "解析による音高 {0} 件",
         "Sample folders" => "サンプルフォルダー",
         "Rescan" => "再走査",
         "Add {0} and create it if needed." => "{0} を追加します。なければ作成します。",
@@ -522,7 +542,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Choose an audio track and a valid position." => {
             "オーディオトラックと正しい位置を選択してください。"
         }
-        "An audio file is already being prepared." => "別のオーディオファイルを準備中です。",
         "Cannot open {0}. Choose an existing local folder or a supported file." => {
             "存在するフォルダーか、対応するファイルを指定してください。"
         }
@@ -609,6 +628,14 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "The device changed before saving the preset." => {
             "プリセットを保存する前に機器が変わりました。"
         }
+        "Replace the saved preset?" => "保存したプリセットを置き換えますか？",
+        "A preset with this name exists. It moves to Preset Trash, and you can restore it from there." => {
+            "同じ名前のプリセットがあります。プリセットのごみ箱へ移動し、そこから元に戻せます。"
+        }
+        "Replace preset" => "プリセットを置き換え",
+        "Preset replaced. The previous one is in Preset Trash." => {
+            "プリセットを置き換えました。前のプリセットはプリセットのごみ箱にあります。"
+        }
         "Saved preset restored." => "プリセットを元に戻しました。",
         "Saved preset moved to Preset Trash." => "プリセットをプリセットのごみ箱へ移動しました。",
         "The saved preset changed. Select it again." => {
@@ -647,6 +674,18 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "All channels" => "すべてのチャンネル",
         "Import preset" => "プリセットを読み込み",
         "Create track" => "トラックを作成",
+        "Drive" => "ドライブ",
+        "Custom" => "カスタム",
+        "Octaves" => "オクターブ",
+        "Down one octave" => "1 オクターブ下げる",
+        "Up one octave" => "1 オクターブ上げる",
+        "{0} notes · {1} oct · cycle {2} steps" => "{0} 音 · {1} オクターブ · 周期 {2} ステップ",
+        "{0} · Lock {1}" => "{0} · ロック {1}",
+        "Open in its own window" => "別ウィンドウで表示中",
+        "The editor is open in its own window. Click to bring it forward; close the window to bring the editor back to the card." => {
+            "エディターは別ウィンドウにあります。クリックで前面に出し、ウィンドウを閉じるとカードに戻ります。"
+        }
+        "This device is no longer in the rack." => "このデバイスはラックにありません。",
         _ => return None,
     })
 }

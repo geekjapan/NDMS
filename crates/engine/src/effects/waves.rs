@@ -680,7 +680,7 @@ impl State {
             effect.reset();
             job.failed = false;
         } else if reset {
-            effect.seek();
+            effect.reset_for_seek();
         }
         for &index in &effects.active_parameter_previews {
             let preview = &effects.parameter_previews[index];

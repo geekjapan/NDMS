@@ -24,7 +24,9 @@ impl ProjectView {
             .position(|track| track.id == id)
             .ok_or("unknown trackId")?;
         let track = &self.tracks[index];
-        if track.kind != "instrument" || !track.editable_instrument && track.instrument_kind != -2 {
+        if track.kind != "instrument"
+            || !track.editable_instrument && !matches!(track.instrument_kind, -2 | 20)
+        {
             return Err("track has no replaceable built-in instrument");
         }
         self.clear_instrument_view(id);

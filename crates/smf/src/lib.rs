@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TRACKS: usize = 4096;
-const MAX_EVENTS: usize = 200_000;
+/// As many as playback can schedule. MidiFileReader.cs:53 has no limit.
+const MAX_EVENTS: usize = 1_048_576;
 const MAX_BEAT: f64 = 100_000_000.0;
 const MIN_NOTE: f64 = 1.0 / 64.0;
 const DEFAULT_TEMPO: u32 = 500_000;
@@ -160,7 +161,6 @@ struct Note {
     /// MidiFileReader.cs:103, so it is not stored.
     channel: u8,
     velocity: u8,
-    release_velocity: u8,
 }
 
 impl Note {
@@ -174,7 +174,6 @@ impl Note {
             "length": self.duration(ppq),
             "pitch": self.pitch,
             "velocity": f32::from(self.velocity) / 127.0,
-            "releaseVelocity": f32::from(self.release_velocity) / 127.0,
         })
     }
 }
@@ -505,7 +504,6 @@ fn read_track(
                         pitch: key,
                         channel,
                         velocity,
-                        release_velocity: data[1],
                     });
                 }
             }
@@ -526,7 +524,6 @@ fn read_track(
                 pitch,
                 channel,
                 velocity,
-                release_velocity: 0,
             });
         }
     }

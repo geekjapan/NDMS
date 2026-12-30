@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, accesskit};
 use ndms_project::ProjectDocument;
+use ndms_session::{SessionLandingRule, SessionTakeLength};
 use serde_json::json;
 
 use super::*;
@@ -82,6 +83,22 @@ fn control<'a>(
         .find(|(_, node)| node.label() == Some(name))
         .map(|(id, node)| (*id, node))
         .unwrap_or_else(|| panic!("Missing control {name}"))
+}
+
+/// Turns the wheel over a cell. The grid takes some more frames to come to rest.
+fn wheel(tree: &accesskit::TreeUpdate, label: &str, delta: egui::Vec2) -> Vec<egui::Event> {
+    let bounds = control(tree, label).1.bounds().unwrap();
+    vec![
+        egui::Event::PointerMoved(egui::pos2(
+            bounds.x0.midpoint(bounds.x1) as f32,
+            bounds.y0.midpoint(bounds.y1) as f32,
+        )),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
 }
 
 fn activate(target: accesskit::NodeId) -> Vec<egui::Event> {
@@ -574,6 +591,20 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
     let (_, parameter) = session.cv_link(owner, 0).unwrap();
     assert_eq!((parameter.minimum, parameter.maximum), (-24.0, 24.0));
 
+    // The eighth row lies below a view this low, and the grid scrolls to it
+    // (SessionView.cs:40, SessionView.Axis.cs:99, 111).
+    let mut show = |events| {
+        frame(&ctx, events, |ui| {
+            panel.show_session(ui, &session, &runtime, TRACK_MENU)
+        })
+        .1
+    };
+    let tree = show(vec![]);
+    show(wheel(&tree, "Launch Scene 1", egui::vec2(0., -2000.)));
+    for _ in 0..20 {
+        show(vec![]);
+    }
+
     let mut propagation = [Duration::ZERO; ITERATIONS];
     let mut switching = [Duration::ZERO; ITERATIONS];
     for pass in 0..ITERATIONS {
@@ -837,6 +868,62 @@ fn session_scene_authoring_works_disconnected_and_undoes_each_action() {
         session.document().manifest()["session"]["scenes"][0]["name"],
         "Intro"
     );
+}
+
+#[test]
+fn f1933_an_empty_slots_panel_sets_beats_and_a_quantum_of_its_own() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let at = |length, rule| {
+        [
+            Command::SetSessionSlotTakeLength {
+                track,
+                scene: 3,
+                length,
+            },
+            Command::SetSessionSlotLandingRule {
+                track,
+                scene: 3,
+                rule,
+            },
+        ]
+    };
+    let bars = SessionTakeLength::Fixed { bars: 2, beats: 0 };
+    let next = SessionLandingRule::NextScene { quant_beats: -1. };
+    session.apply(session.stamp(), &at(bars, next)).unwrap();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    let open = "Edit slot on Bass in scene 4";
+    click_session(&ctx, &mut panel, &session, &runtime, open);
+    // New clip length, New MIDI clip, Take length, Bars, Beats, When the take lands, its beats.
+    for text in ["", "", "", "2", "3", "", "0.5"] {
+        if !text.is_empty() {
+            for input in [
+                keyboard(egui::Key::A, egui::Modifiers::COMMAND),
+                vec![egui::Event::Text(text.into())],
+            ] {
+                frame(&ctx, input, |ui| {
+                    panel.show_session(ui, &session, &runtime, TRACK_MENU)
+                });
+            }
+        }
+        frame(
+            &ctx,
+            keyboard(egui::Key::Tab, egui::Modifiers::NONE),
+            |ui| panel.show_session(ui, &session, &runtime, TRACK_MENU),
+        );
+    }
+    let save = "Save take settings";
+    let result = click_session(&ctx, &mut panel, &session, &runtime, save);
+    let bars = SessionTakeLength::Fixed { bars: 2, beats: 3 };
+    let next = SessionLandingRule::NextScene { quant_beats: 0.5 };
+    assert_eq!(result.commands, at(bars, next));
+    let before = session.stamp();
+    session.apply(before, &result.commands).unwrap();
+    panel.keep_selection_after_edit(before, &session, &result.commands);
+    let kept = SessionSelection::Slot { track, scene: 3 };
+    assert_eq!(panel.session_selection(&session), Some(kept));
 }
 
 #[test]

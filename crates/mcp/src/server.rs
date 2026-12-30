@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Protocol compatibility with Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -62,6 +63,8 @@ impl AnalysisStart {
 
 const MAX_BODY: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+/// A plug-in state that the owner lets clients restore may fill one request of the original.
+const MAX_STATE_BODY: usize = crate::plugin_tools::MAX_STATE_TEXT + 4096;
 const QUEUE_CAPACITY: usize = 8;
 
 type Reply = Response<Full<Bytes>>;
@@ -340,7 +343,8 @@ impl McpServer {
                 !grants.is_empty()
             });
             let revoked_preview = host.file_preview.take().is_some();
-            !std::mem::take(&mut host.sample_loads).is_empty() || revoked_preview
+            let revoked_folders = host.sample_folders.take().is_some();
+            !std::mem::take(&mut host.sample_loads).is_empty() || revoked_preview || revoked_folders
         });
         Ok(())
     }
@@ -352,8 +356,28 @@ impl McpServer {
         allow_info: bool,
         references: &[String],
     ) -> io::Result<()> {
+        self.publish_sample_loads(stamp, allow_info, references, false)
+    }
+
+    /// Publish every sample of the shared folders as loadable. The owner resolves a requested
+    /// reference and reviews the load. It has no effect while no folder is shared.
+    pub fn set_sample_folder_load_publication(
+        &mut self,
+        stamp: Stamp,
+        allow_info: bool,
+    ) -> io::Result<()> {
+        self.publish_sample_loads(stamp, allow_info, &[], true)
+    }
+
+    fn publish_sample_loads(
+        &mut self,
+        stamp: Stamp,
+        allow_info: bool,
+        references: &[String],
+        shared_folders: bool,
+    ) -> io::Result<()> {
         if (allow_info && !self.toolsets.includes("instruments"))
-            || (!references.is_empty()
+            || ((!references.is_empty() || shared_folders)
                 && !self.toolsets.includes("instruments")
                 && !self.toolsets.includes("session")
                 && !self.toolsets.includes("devices"))
@@ -386,10 +410,17 @@ impl McpServer {
                 .clone();
             approved.insert(reference.clone(), name);
         }
+        let folders = catalogs
+            .samples
+            .clone()
+            .filter(|catalog| shared_folders && catalog.has_folders());
         catalogs.host.update(|host| {
-            let generation = (allow_info || !approved.is_empty()).then_some(stamp.generation);
-            let loads_changed =
-                (host.sample_generation, &host.sample_loads) != (generation, &approved);
+            let generation = (allow_info || !approved.is_empty() || folders.is_some())
+                .then_some(stamp.generation);
+            let loads_changed = (host.sample_generation, &host.sample_loads)
+                != (generation, &approved)
+                || host.sample_folders.as_ref().map(Arc::as_ptr)
+                    != folders.as_ref().map(Arc::as_ptr);
             let changed = loads_changed || host.sample_info != allow_info;
             if loads_changed {
                 host.sample_loads_revision = host.sample_loads_revision.wrapping_add(1);
@@ -399,7 +430,12 @@ impl McpServer {
             } else {
                 Arc::make_mut(&mut host.sample_receipts).retain(|_, grants| {
                     grants.retain(|grant| match &grant.catalog_reference {
-                        Some(reference) => approved.contains_key(reference),
+                        Some(reference) => {
+                            approved.contains_key(reference)
+                                || folders.as_ref().is_some_and(|folders| {
+                                    folders.folder_sample_name(reference).is_some()
+                                })
+                        }
                         None => allow_info,
                     });
                     !grants.is_empty()
@@ -408,12 +444,13 @@ impl McpServer {
             host.sample_generation = generation;
             host.sample_info = allow_info;
             host.sample_loads = approved;
+            host.sample_folders = folders;
             changed
         });
         Ok(())
     }
 
-    /// The local owner's checkbox is available only for prepared audio outside a catalog grant.
+    /// The local owner's checkbox is available for the song's own samples outside a catalog grant.
     pub fn prepared_sample_sharing(
         &self,
         session: &ProjectSession,
@@ -426,18 +463,29 @@ impl McpServer {
             .prepared_sample_sharing(session, track)
     }
 
-    /// Authorize the current instrument and its exact prepared audio for this connection.
+    /// Authorize the current instrument and its exact audio for this connection.
+    /// This reads the file of a sample that is not in memory.
     pub fn share_prepared_sample(
         &mut self,
         session: &ProjectSession,
         track: TrackId,
         shared: bool,
     ) -> Result<(), &'static str> {
+        let unread = if shared {
+            let catalogs = self.catalogs.lock().expect("MCP catalog lock");
+            catalogs.host.unread_sample(session, track)
+        } else {
+            None
+        };
+        // Clients wait for the lock, so a long file is read without it.
+        let read = unread
+            .map(|reference| crate::sample_load::read_sample(session.document(), &reference))
+            .transpose()?;
         self.catalogs
             .lock()
             .expect("MCP catalog lock")
             .host
-            .share_prepared_sample(session, track, shared)
+            .share_prepared_sample(session, track, shared, read)
     }
 
     /// Publish only catalog references with audio already approved for audition by this owner.
@@ -554,11 +602,24 @@ impl McpServer {
         }
         let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
         catalogs.host.update(|host| {
-            if host.project_history.as_deref() == view.as_ref() {
+            let old = host.project_history.as_deref();
+            if old == view.as_ref() {
                 return false;
             }
+            // Every edit moves the stamp. That alone must not end approved work that may finish
+            // on a newer revision: each request checks its own stamp.
+            let changed = match (old, &view) {
+                (Some(old), Some(new)) => {
+                    old.stamp.generation != new.stamp.generation
+                        || crate::ProjectHistoryView {
+                            stamp: new.stamp,
+                            ..old.clone()
+                        } != *new
+                }
+                _ => true,
+            };
             host.project_history = view.map(Arc::new);
-            true
+            changed
         });
         Ok(())
     }
@@ -870,7 +931,7 @@ impl McpServer {
             let scoped = crate::SelectedMidiOutput {
                 project_uid: port.project_uid.clone(),
                 handle: port.handle,
-                name: String::new(),
+                name: port.name.clone(),
                 allow_edit: false,
             };
             Some((routing.generation, scoped, access))
@@ -895,6 +956,14 @@ impl McpServer {
             state.host.script_output = output;
         }
         state.midi_routes = view.map(Arc::new);
+    }
+
+    /// Publish how many events the outputs shared with MCP lost, by External MIDI track.
+    pub fn set_midi_output_drops(&mut self, dropped: BTreeMap<TrackId, u64>) {
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if *state.midi_dropped != dropped {
+            state.midi_dropped = Arc::new(dropped);
+        }
     }
 
     /// Set the active render rate for consolidation on the owner thread.
@@ -1339,6 +1408,7 @@ impl McpServer {
                 ProjectOwnerCommand::DeviceParameters(edit) => {
                     edit.commit(session, None, |_| false)
                 }
+                ProjectOwnerCommand::Tempo(bpm) => tools::set_tempo(session, bpm),
             },
             invoke,
             host,
@@ -1380,7 +1450,7 @@ impl McpServer {
         session: &mut ProjectSession,
         transport: TransportView,
         follows: impl Fn(&ProjectSession, &Command) -> bool,
-        owner: impl FnMut(
+        mut owner: impl FnMut(
             &mut ProjectSession,
             &mut TransportView,
             ProjectOwnerCommand,
@@ -1390,7 +1460,10 @@ impl McpServer {
         self.poll_owner(
             session,
             transport,
-            owner,
+            |session, transport, command| match command {
+                ProjectOwnerCommand::Tempo(bpm) => tools::set_tempo(session, bpm),
+                other => owner(session, transport, other),
+            },
             |session, request| {
                 request.finish(Err("Session recording is active".into()), session.stamp())
             },
@@ -1518,6 +1591,7 @@ impl McpServer {
                 host.sample_generation = None;
                 host.sample_info = false;
                 host.sample_loads.clear();
+                host.sample_folders = None;
                 host.sample_receipts = Arc::default();
                 true
             });
@@ -2023,12 +2097,16 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         return empty(StatusCode::NOT_ACCEPTABLE);
     }
     let observed = *state.stamp.lock().expect("MCP stamp lock");
-    let body = match timeout(
-        DEADLINE,
-        Limited::new(request.into_body(), MAX_BODY).collect(),
-    )
-    .await
-    {
+    let limit = {
+        let catalogs = state.catalogs.lock().expect("MCP catalog lock");
+        let plugins = catalogs.host.plugins.as_ref();
+        if plugins.is_some_and(|plugins| plugins.enabled("set_plugin_state")) {
+            MAX_STATE_BODY
+        } else {
+            MAX_BODY
+        }
+    };
+    let body = match timeout(DEADLINE, Limited::new(request.into_body(), limit).collect()).await {
         Ok(Ok(body)) => body.to_bytes(),
         Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
             return empty(StatusCode::PAYLOAD_TOO_LARGE);
@@ -2036,6 +2114,9 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
         Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
     };
+    if body.len() > MAX_BODY && !protocol::restores_plugin_state(&body) {
+        return empty(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     let catalogs = state.catalogs.lock().expect("MCP catalog lock").clone();
     let dispatch = {
         let publications = state.publications.lock().expect("MCP publications lock");
@@ -2047,6 +2128,7 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
             &catalogs,
         )
     };
+    let mut max_response = MAX_RESPONSE;
     let outcome = match dispatch {
         protocol::Dispatch::Notify => return empty(StatusCode::ACCEPTED),
         protocol::Dispatch::Reply(value) => value,
@@ -2103,12 +2185,21 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
                 None,
             )
         }
-        protocol::Dispatch::Project(call) => {
-            queue_call(state, call, observed, catalogs.host.version).await
+        protocol::Dispatch::Project(mut call) => {
+            if let Some(preset) = call.factory_mosaic() {
+                call.mosaic = render_mosaic(preset).await.map(Box::new);
+                if call.mosaic.is_none() {
+                    return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+            if call.reads_plugin_state() {
+                max_response = MAX_STATE_BODY;
+            }
+            queue_call(state, *call, observed, catalogs.host.version).await
         }
     };
     let payload = outcome.to_string();
-    if payload.len() > MAX_RESPONSE {
+    if payload.len() > max_response {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let (mime, payload) = if sse {
@@ -2124,6 +2215,22 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         .header(header::CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(payload)))
         .expect("valid HTTP headers")
+}
+
+/// Render a factory sound away from the project owner, one at a time, until the client leaves.
+async fn render_mosaic(
+    preset: &'static ndms_session::FactoryMosaicPreset,
+) -> Option<ndms_session::PreparedFactoryMosaicPreset> {
+    static RENDERS: Semaphore = Semaphore::const_new(1);
+    let _permit = RENDERS.acquire().await.expect("open Mosaic renderer");
+    let client = Arc::new(());
+    let waiting = Arc::downgrade(&client);
+    let prepared = tokio::task::spawn_blocking(move || {
+        ndms_session::PreparedFactoryMosaicPreset::prepare(preset, || waiting.strong_count() == 0)
+    })
+    .await;
+    drop(client);
+    prepared.ok()?.ok()
 }
 
 async fn queue_call(

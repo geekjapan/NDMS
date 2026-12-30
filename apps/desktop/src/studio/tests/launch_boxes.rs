@@ -130,14 +130,22 @@ fn copying_a_group_slot_places_each_clip_of_its_tracks_on_the_arrangement() {
             scene: 1,
         },
     );
+    let mut clipboard = Default::default();
     let copies = panel
-        .edit_selection(&session, Shortcut::EditCopyAcross, 6.)
+        .edit_selection(&session, &mut clipboard, Shortcut::EditCopyAcross, 6.)
         .unwrap();
-    let clips = [2, 3].map(|index| Command::SessionSlotToArrangement {
-        track: session.track_id(index).unwrap(),
-        scene: 1,
+    // SessionView.cs:732-739: Copy to Arrangement pastes the group's clips so existing clips stay.
+    let clips = [Command::PasteSessionSlots {
+        slots: [2, 3]
+            .into_iter()
+            .map(|index| {
+                let track = session.track_id(index).unwrap();
+                (track, 1, track)
+            })
+            .collect(),
         start_beat: 6.,
-    });
+        move_slots: false,
+    }];
     assert_eq!(copies, clips);
     session.apply(session.stamp(), &copies).unwrap();
     let starts = |session: &ProjectSession| {
@@ -158,7 +166,7 @@ fn copying_a_group_slot_places_each_clip_of_its_tracks_on_the_arrangement() {
         },
     );
     assert_eq!(
-        panel.edit_selection(&session, Shortcut::EditCopyAcross, 6.),
+        panel.edit_selection(&session, &mut clipboard, Shortcut::EditCopyAcross, 6.),
         Err("Select a Session clip first.")
     );
 }

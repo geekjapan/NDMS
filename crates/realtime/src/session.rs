@@ -348,6 +348,14 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    /// Strata keeps its own clock, so a queued loop command still runs after play, seek or stop.
+    pub(crate) fn outlives_transport(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceAction(ndms_engine::BuiltinDeviceAction::Audio { kind: 15, .. })
+        )
+    }
+
     pub(crate) fn interrupts_midi_preview(self) -> bool {
         match self {
             Self::Playback(action) => !matches!(
@@ -380,8 +388,12 @@ pub(crate) struct Request {
 
 impl Request {
     /// Whether the transport moved after this request. Devices keep no playhead
-    /// (Nota's EngineDeviceParams.cpp:151-153), so only a stop withdraws their commands.
+    /// (Nota's EngineDeviceParams.cpp:151-153), so only a stop withdraws their commands,
+    /// while Strata keeps its own clock across transport changes.
     pub fn moved_past(self, seek: u64, stop: u64) -> bool {
+        if self.command.outlives_transport() {
+            return false;
+        }
         match self.command {
             Command::DeviceAction(_) => stop.wrapping_sub(self.seek_version) as i64 > 0,
             _ => self.seek_version != seek,
@@ -801,16 +813,11 @@ impl SessionAudio {
     ) -> SessionOutcome {
         match request.command {
             Command::DeviceAction(action) => {
-                // A simultaneous transport stop wins over a queued Strata take.
-                let stopped_take = !playing
-                    && matches!(action,
-                        ndms_engine::BuiltinDeviceAction::Audio { kind: 15, action, .. } if action.id <= 1
-                    );
                 let allowed = self
                     .device_action
                     .compare_exchange(request.id.0, 0, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok();
-                if !allowed || stopped_take {
+                if !allowed {
                     SessionOutcome::Superseded
                 } else {
                     SessionOutcome::DeviceAction {

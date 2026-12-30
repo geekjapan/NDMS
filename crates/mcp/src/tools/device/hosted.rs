@@ -163,7 +163,11 @@ impl PluginParameterRequest {
             .ok()?;
             let slot = address.slot.map_or(-1, |s| s as i32);
             for item in &rack.mappings {
-                if item.chain == address.chain as i32 && item.device == slot {
+                // A value written past the macro stays until the macro moves (RackCore.cpp:333).
+                if item.chain == address.chain as i32
+                    && item.device == slot
+                    && !session.keeps_direct_parameter(root, device, item.parameter as usize)
+                {
                     let knob = rack.macro_values.get(item.macro_index as usize)?;
                     mapped.push((item.parameter as usize, item.value(*knob)));
                 }
@@ -204,7 +208,40 @@ pub trait PluginParameterHost {
 pub struct PreparedPluginParameters {
     response: Value,
     bytes: Option<Vec<u8>>,
+    written: Vec<usize>,
     count: usize,
+}
+
+/// A raw edit may name a control of the profile instead of a parameter ID.
+fn with_named_controls(
+    raw: &Value,
+    rows: &[Value],
+    profile: Option<&adapter::Profile>,
+) -> Result<Value, String> {
+    let mut raw = raw.clone();
+    let (Some(profile), Some(edits)) = (profile, raw.as_array_mut()) else {
+        return Ok(raw);
+    };
+    let field = |row: &'_ Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    let live: Vec<_> = rows
+        .iter()
+        .map(|row| (field(row, "id"), field(row, "name")))
+        .collect();
+    for (i, edit) in edits.iter_mut().enumerate() {
+        let Some(name) = edit["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && edit["index"].is_null())
+            .filter(|id| live.iter().all(|(known, _)| known != id))
+        else {
+            continue;
+        };
+        let index = profile
+            .resolve(name, live.iter().map(|(id, name)| (&**id, &**name)))
+            .map_err(|error| format!("Nothing changed. raw[{i}].id: {error}"))?;
+        edit["id"] = Value::Null;
+        edit["index"] = json!(index);
+    }
+    Ok(raw)
 }
 
 impl PluginParameterRequest {
@@ -227,8 +264,16 @@ impl PluginParameterRequest {
             }));
         }
         let count = rows.len();
+        // Nota names controls only on a track instrument.
+        let profile = (self.instrument && self.rack.is_none())
+            .then(|| adapter::find(self.plugin, &self.name))
+            .flatten();
+        let control = |row: &Value| {
+            profile?.category(row["id"].as_str().unwrap(), row["name"].as_str().unwrap())
+        };
         let mut bytes = None;
-        let range = match &self.operation {
+        let mut written = Vec::new();
+        let selected: Vec<usize> = match &self.operation {
             Operation::Map { parameter, .. } => {
                 if *parameter >= count {
                     return Err("Unknown plug-in parameter".into());
@@ -236,6 +281,7 @@ impl PluginParameterRequest {
                 return Ok(PreparedPluginParameters {
                     response: Value::Null,
                     bytes: None,
+                    written,
                     count,
                 });
             }
@@ -244,50 +290,49 @@ impl PluginParameterRequest {
                 limit,
                 group,
             } => {
-                let start = (*offset).min(count);
-                start
-                    ..if group
-                        .as_deref()
-                        .is_none_or(|g| g.eq_ignore_ascii_case("other"))
-                    {
-                        (start + limit).min(count)
-                    } else {
-                        start
-                    }
+                // A category narrows the list before it is cut into pages.
+                (0..count)
+                    .filter(|&index| {
+                        group.as_deref().is_none_or(|group| {
+                            control(&rows[index])
+                                .unwrap_or("other")
+                                .eq_ignore_ascii_case(group)
+                        })
+                    })
+                    .skip(*offset)
+                    .take(*limit)
+                    .collect()
             }
-            Operation::Read { raw } => 0..if *raw { count } else { 0 },
+            Operation::Read { raw } => (0..if *raw { count } else { 0 }).collect(),
             Operation::Write(raw) => {
-                let changes = raw::parse(raw, &rows)?;
-                if changes
-                    .iter()
-                    .any(|(i, _)| self.mapped.iter().any(|(mapped, _)| mapped == i))
-                {
-                    return Err("Edit the mapped macro or remove its mapping first".into());
-                }
+                let changes = raw::parse(&with_named_controls(raw, &rows, profile)?, &rows)?;
                 for (index, value) in changes {
                     host.set(ids[index], value as f32).map_err(failed)?;
+                    written.push(index);
                 }
                 bytes = Some(host.save().map_err(failed)?);
-                0..count
+                (0..count).collect()
             }
         };
         // Apply mappings after taking the snapshot. They belong to the rack, not the opaque state.
         for &(index, value) in &self.mapped {
-            if range.contains(&index) {
+            if selected.contains(&index) && !written.contains(&index) {
                 let min = rows[index]["min"].as_f64().unwrap() as f32;
                 let max = rows[index]["max"].as_f64().unwrap() as f32;
                 host.set(ids[index], value.clamp(min, max))
                     .map_err(failed)?;
             }
         }
-        for index in range.clone() {
+        for &index in &selected {
             let (value, display) = host.read(ids[index]).map_err(failed)?;
             if !value.is_finite() {
                 return Err("Invalid plug-in parameter value".into());
             }
             rows[index]["value"] = json!(value);
-            rows[index]["details"] =
-                json!({"category":"other","display":display,"namedEdit":false});
+            let category = control(&rows[index]);
+            rows[index]["details"] = json!({
+                "category":category.unwrap_or("other"),"display":display,"namedEdit":category.is_some()
+            });
         }
         let mut identity = identity(
             if self.instrument {
@@ -300,15 +345,17 @@ impl PluginParameterRequest {
         );
         identity["kind"] = Value::Null;
         identity["plugin"] = json!({"id":self.plugin,"name":self.name});
+        let mut listed =
+            || -> Vec<Value> { selected.iter().map(|&index| rows[index].take()).collect() };
         let response = match &self.operation {
-            Operation::Describe { group, .. } => {
+            Operation::Describe { offset, group, .. } => {
+                let end = offset.saturating_add(selected.len());
                 let mut notes = Vec::new();
                 if count == 0 {
                     notes.push("The plug-in reports no parameters.".to_owned());
-                } else if group.is_none() && range.end < count {
+                } else if group.is_none() && end < count {
                     notes.push(format!(
-                        "Pass offset {} to read the next page of {count} parameters.",
-                        range.end
+                        "Pass offset {end} to read the next page of {count} parameters."
                     ));
                 }
                 if self.rack.is_some() {
@@ -316,11 +363,11 @@ impl PluginParameterRequest {
                 }
                 json!({
                     "identity":identity,"profile":null,"parameterCount":count,
-                    "parameters":&rows[range],"notes":notes,"skill":null
+                    "parameters":listed(),"notes":notes,"skill":null
                 })
             }
             Operation::Read { raw: false } => state(identity, None, self.live),
-            _ => state(identity, Some(rows), self.live),
+            _ => state(identity, Some(listed()), self.live),
         };
         if response.to_string().len() > 1024 * 1024 {
             return Err("Plug-in state is too large. Use describe_device with paging.".into());
@@ -328,6 +375,7 @@ impl PluginParameterRequest {
         Ok(PreparedPluginParameters {
             response,
             bytes,
+            written,
             count,
         })
     }
@@ -400,6 +448,11 @@ impl PluginParameterRequest {
                 }
             };
             session.apply(stamp, &[command]).map_err(session_error)?;
+            if let Some(rack) = self.rack {
+                session
+                    .keep_direct_parameters(rack, self.device, prepared.written)
+                    .map_err(session_error)?;
+            }
         }
         Ok(prepared.response)
     }

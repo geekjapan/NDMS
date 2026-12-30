@@ -213,6 +213,18 @@ enum Device {
 }
 
 impl InputDevice {
+    /// Inspects the current system default input. It opens and requests as little as `select`.
+    pub fn select_default() -> Result<Self, IoError> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            backend::select(&backend::default_id().ok_or(IoError::NoDefaultInput)?)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Err(IoError::InputUnsupported)
+        }
+    }
+
     /// Inspects the specified device without creating an input stream or requesting permission.
     pub fn select(device_id: &str) -> Result<Self, IoError> {
         #[cfg(any(target_os = "windows", test))]

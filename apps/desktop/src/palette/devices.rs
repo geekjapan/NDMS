@@ -10,7 +10,7 @@ use ndms_plugins::{PluginDescriptor, PluginId};
 use ndms_session::preset::{self, PresetPatch, PresetTarget};
 use ndms_session::{Command, DeviceId, DeviceKind, SessionError, Stamp, TrackId, TrackKind};
 
-use crate::devices_editor::{chain_rows, registered_slug, stage_values};
+use crate::devices_editor::{chain_rows, device_owner, registered_slug, stage_values};
 use crate::{Action, Desktop, View, Workspace, browser::BrowserState};
 
 use super::{UsageKey, UserPresetId, semantic};
@@ -360,7 +360,7 @@ impl Target {
         {
             Some(track)
         } else {
-            workspace.selected_track()
+            workspace.selected_track_or_master()
         };
         let anchor = track
             .filter(|_| from_chain)
@@ -392,10 +392,7 @@ impl Target {
             None if instrument => return Ok(Destination::New),
             None => return Err("Select a track to add this effect."),
         };
-        let row = session
-            .track_index(track)
-            .ok_or("The original track was removed.")?;
-        let node = &session.document().manifest()["tracks"][row];
+        let (node, _) = device_owner(session, track).ok_or("The original track was removed.")?;
         let midi_track = node["type"] == 1;
         if instrument && (mode.new_track || !midi_track) {
             return Ok(Destination::New);
@@ -417,6 +414,9 @@ impl Target {
         if stage == DeviceKind::Midi && !midi_track {
             return Err("MIDI effects require an instrument track.");
         }
+        if track == TrackId::MASTER && stage == DeviceKind::Audio && builtin == 28 {
+            return Err("Custom devices on Master need their source reviewed first.");
+        }
         let anchor = self
             .anchor
             .map(|device| {
@@ -424,9 +424,7 @@ impl Target {
                     .into_iter()
                     .find_map(|kind| {
                         (0..stage_values(node, kind).len())
-                            .find(|&index| {
-                                session.device_id_at_track_index(row, kind, index) == Some(device)
-                            })
+                            .find(|&index| session.device_id(track, kind, index) == Some(device))
                             .map(|index| (device, kind, index))
                     })
                     .ok_or("The original device was removed.")
@@ -548,11 +546,8 @@ impl Destination {
     pub(super) fn confirmation(self, entry: &Entry, workspace: &Workspace) -> Option<String> {
         let (track, index) = match self {
             Self::Replace { track, index, .. } => {
-                let session = &workspace.session;
-                let row = session.track_index(track).expect("resolved track");
-                let value =
-                    &stage_values(&session.document().manifest()["tracks"][row], entry.stage)
-                        [index];
+                let (node, _) = device_owner(&workspace.session, track).expect("resolved track");
+                let value = &stage_values(node, entry.stage)[index];
                 let kind = crate::devices_editor::builtin_kind(entry.stage, value);
                 if !matches!(
                     (entry.stage, kind),
@@ -581,10 +576,7 @@ impl Destination {
         };
         let current = card_label(workspace, track, entry.stage, index)
             .unwrap_or_else(|| family(entry.stage).into());
-        let title = workspace
-            .song
-            .track(track)
-            .map_or("Track", |track| &track.title);
+        let title = target_name(workspace, track);
         let mut question = format!("Replace {current} with {} on {title}?", entry.name);
         if matches!(self, Self::Replace { .. }) {
             question.push_str(
@@ -641,12 +633,16 @@ impl Destination {
                 (track, detail)
             }
         };
-        let name = workspace
-            .song
-            .track(track)
-            .map_or("Track", |track| track.title.as_str());
-        format!("→ {name} · {detail}")
+        format!("→ {} · {detail}", target_name(workspace, track))
     }
+}
+
+fn target_name(workspace: &Workspace, track: TrackId) -> &str {
+    if track == TrackId::MASTER {
+        return "Master";
+    }
+    let track = workspace.song.track(track);
+    track.map_or("Track", |track| track.title.as_str())
 }
 
 fn card_label(
@@ -656,15 +652,10 @@ fn card_label(
     index: usize,
 ) -> Option<String> {
     let session = &workspace.session;
-    let row = session.track_index(track)?;
-    chain_rows(
-        session,
-        track,
-        &session.document().manifest()["tracks"][row],
-        stage,
-    )
-    .nth(index)
-    .map(|(_, name, _)| name)
+    let (node, _) = device_owner(session, track)?;
+    chain_rows(session, track, node, stage)
+        .nth(index)
+        .map(|(_, name, _)| name)
 }
 
 pub(crate) struct Insert {
@@ -1001,11 +992,13 @@ impl Desktop {
             }
         };
         let mut failure = None;
+        let commands = self.fill_custom_starters(&commands).into_owned();
         self.edit(ctx, |session| {
             let result = session.apply(insert.stamp, &commands);
             failure = result.as_ref().err().map(ToString::to_string);
             result
         });
+        self.playback.custom_approvals().forget_expected();
         let palette = self.palette.as_mut().unwrap();
         palette.device_notice = failure;
         if palette.device_notice.is_some() {
@@ -1015,6 +1008,8 @@ impl Desktop {
         let stamp = workspace.session.stamp();
         if new_track {
             workspace.arrangement.select_added_track(track);
+        } else if track == TrackId::MASTER {
+            workspace.arrangement.select_master();
         } else if workspace.selected_track() != Some(track) {
             workspace.arrangement.select(track);
         }

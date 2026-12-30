@@ -232,6 +232,43 @@ fn consort_feedback_cables_commit_once_and_survive_save_then_pull_from_jack() {
 }
 
 #[test]
+fn f1933_a_jacks_menu_opens_with_its_name_and_ends_with_its_cables() {
+    let mut harness = Harness::new(780.0);
+    let (summary, _) = harness.frame(vec![]);
+    harness.click(&summary, "Cables");
+    let (strip, _) = harness.frame(vec![]);
+    let from = position(&strip, "○ F");
+    let ext = position(&strip, "○ Ext");
+    let edits = harness.drag(ext, from);
+    harness.apply(&edits);
+    let (strip, _) = harness.frame(vec![]);
+    let at = position(&strip, "● F");
+    let mut events = vec![Event::PointerMoved(at)];
+    events.extend([true, false].map(|pressed| Event::PointerButton {
+        pos: at,
+        pressed,
+        button: PointerButton::Secondary,
+        modifiers: Modifiers::NONE,
+    }));
+    harness.frame(events);
+    let (menu, _) = harness.frame(vec![]);
+    let remove = "Remove Filt out → Ext in · +50%";
+    let rows = ["Output", "Patch to", remove].map(|row| position(&menu, row).y);
+    assert!(rows.is_sorted(), "{rows:?}");
+    let ink = menu
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == remove => {
+                Some(text.galley.job.sections[0].format.color)
+            }
+            _ => None,
+        });
+    assert_eq!(ink, Some(theme::color(theme::DANGER)));
+}
+
+#[test]
 fn consort_rejects_stale_drag_after_preset_or_project_revision() {
     let mut harness = Harness::new(780.0);
     let (summary, _) = harness.frame(vec![]);
@@ -734,4 +771,65 @@ fn consort_matrix_double_click_only_removes_the_same_cell() {
     assert_eq!(slot(&values, 2), [0., 0., 0.75]);
     h.session.undo(h.session.stamp()).unwrap();
     assert_eq!(instrument_values(&h.session), before);
+}
+
+/// ConsortInstrumentCard.cs:779-783 and :826: a control without effect is drawn faint and still
+/// takes edits (DeviceCardKit.cs:164-250).
+#[test]
+fn consort_modes_without_effect_stay_editable() {
+    let mut h = Harness::new(620.);
+    h.seed(&[("truepoly", 1.), ("voicemode", 0.), ("seqmode", 0.)]);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Voice / Output");
+    let (voices, _) = h.frame(vec![]);
+    h.click(&voices, "Sequencer");
+    for (label, id, value) in [("Para", "voicemode", 1.), ("3 oct", "arpoct", 1.)] {
+        let (panel, _) = h.frame(vec![]);
+        let (_, edits) = h.click(&panel, label);
+        assert_eq!(edits.len(), 1, "{label}");
+        h.apply(&edits);
+        assert_eq!(
+            instrument_values(&h.session)[parameter_index(id)],
+            value,
+            "{label}"
+        );
+    }
+}
+
+/// ConsortViews.cs:236-239 writes both ladders' cutoffs over the curve, and the card marks the
+/// patched clock, gate and sum jacks (ConsortInstrumentCard.cs:553, :625, :733).
+#[test]
+fn consort_names_both_cutoffs_and_marks_the_patched_jacks() {
+    let mut h = Harness::new(620.);
+    h.seed(&[
+        ("filtmode", 0.),
+        ("cutoff", 1. / 3.),
+        ("spacing", 0.5 + 1. / 6.),
+        // Clock out into the sum.
+        ("c1src", 12. / 63.),
+        ("c1dst", 22. / 63.),
+    ]);
+    let filled = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(circle)
+                    if circle.radius == 4. && circle.fill != Color32::TRANSPARENT)
+            })
+            .count()
+    };
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Filters");
+    let (filters, _) = h.frame(vec![]);
+    position(&filters, "HP 200 Hz · LP 399 Hz");
+    h.seed(&[("filtmode", 0.5)]);
+    let (filters, _) = h.frame(vec![]);
+    position(&filters, "L 200 Hz · R 399 Hz");
+    h.click(&filters, "Sequencer");
+    let (sequencer, _) = h.frame(vec![]);
+    assert_eq!(filled(&sequencer), 1);
+    h.click(&sequencer, "Matrix");
+    let (matrix, _) = h.frame(vec![]);
+    assert_eq!(filled(&matrix), 2);
 }

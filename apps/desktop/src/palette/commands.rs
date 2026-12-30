@@ -234,8 +234,12 @@ impl Desktop {
             EditCut | EditCopy | EditPaste | EditDuplicate | EditDelete | EditCopyAcross
                 if self.view == View::Session =>
             {
-                self.studio
-                    .selection_edit(session, id, self.playback.beat)?;
+                self.studio.selection_edit(
+                    session,
+                    &arrangement.clipboard,
+                    id,
+                    self.playback.beat,
+                )?;
                 Action::SessionEdit(stamp, id)
             }
             EditCut | EditCopy | EditPaste | EditPasteLinked => {
@@ -385,19 +389,21 @@ impl Desktop {
                 Action::ConsolidateClips
             }
             Consolidate => return Err("Select clips or a range in Arrangement first."),
-            PasteBounced
-                if self.arrangement_visible()
-                    && self
-                        .freeze_availability()
-                        .blocked(crate::freeze::Edit::Freeze)
-                        .is_none()
+            PasteBounced => {
+                let available = self.freeze_availability();
+                let selected = self.arrangement_visible()
                     && arrangement.selection.is_some_and(|selection| {
                         arrangement.can_paste_bounced(session, selection.track)
-                    }) =>
-            {
+                    });
+                // A selection made during a take would only lead to the next refusal.
+                if !selected && !available.recording {
+                    return Err("Select a range and a destination audio track first.");
+                }
+                if let Some(reason) = available.paste_blocked() {
+                    return Err(reason);
+                }
                 Action::PasteBounced(stamp, None)
             }
-            PasteBounced => return Err("Select a range and a destination audio track first."),
             ShowPlayhead if self.arrangement_visible() => Action::ShowPlayhead,
             ShowPlayhead => return Err("Show Arrangement to find the playhead."),
             ShowArrangement => Action::ShowWorkspaceView(View::Arrangement),

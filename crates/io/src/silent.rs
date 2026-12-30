@@ -81,6 +81,11 @@ impl StepClock {
             std::convert::identity,
         );
     }
+
+    /// The interleaved samples that the last step sent to the device.
+    pub fn block(&self) -> &[f32] {
+        &self.buffer
+    }
 }
 
 impl Output {
@@ -89,7 +94,32 @@ impl Output {
     /// that the renderer was prepared for.
     #[doc(hidden)]
     pub fn open_stepped(renderer: Renderer, stamp: GraphStamp) -> (Self, StepClock) {
-        let mut config = Self::negotiate_silent().config;
+        Self::open_stepped_as(Self::negotiate_silent().config, renderer, stamp)
+    }
+
+    /// The same clock as a synthetic device with its own outputs, so that a test can route
+    /// Main and Cue and read what each output receives.
+    #[doc(hidden)]
+    pub fn open_stepped_device(
+        device_id: &str,
+        channels: u16,
+        renderer: Renderer,
+        stamp: GraphStamp,
+    ) -> (Self, StepClock) {
+        let config = OutputConfig {
+            device_id: device_id.into(),
+            device_name: "Synthetic output".into(),
+            channels,
+            ..Self::negotiate_silent().config
+        };
+        Self::open_stepped_as(config, renderer, stamp)
+    }
+
+    fn open_stepped_as(
+        mut config: OutputConfig,
+        renderer: Renderer,
+        stamp: GraphStamp,
+    ) -> (Self, StepClock) {
         config.sample_rate = renderer.whole_sample_rate().unwrap_or(config.sample_rate);
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());

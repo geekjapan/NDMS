@@ -347,7 +347,6 @@ impl Editor {
                             });
                         }
                     });
-                    ui.separator();
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {
                         actions.push(Action::PanelCommands(
                             stamp,

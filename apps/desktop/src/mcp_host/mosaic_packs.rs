@@ -39,6 +39,7 @@ pub(super) struct Reviews {
     generation: Option<u64>,
     revision: u64,
     share: bool,
+    packs_changed: bool,
     pending: Option<HostRequest>,
     work: Option<mpsc::Receiver<Finished>>,
     message: Option<&'static str>,
@@ -128,10 +129,19 @@ impl Reviews {
         self.work = None;
     }
 
+    pub(super) fn presets_path(&self) -> Option<&std::path::Path> {
+        self.presets.as_deref().map(Directory::path)
+    }
+
+    pub(super) fn take_packs_changed(&mut self) -> bool {
+        std::mem::take(&mut self.packs_changed)
+    }
+
     fn refresh(&mut self, ctx: &Context) {
         let Some(root) = self.presets.clone() else {
             return;
         };
+        self.packs_changed = true;
         let ctx = ctx.clone();
         self.launch(move || {
             let entries = library::list(&root);
@@ -183,6 +193,7 @@ impl Reviews {
                 }
                 Ok(Finished::Scan(request, Ok(scan))) if self.share && !busy => {
                     if let Some(root) = self.presets.clone() {
+                        self.packs_changed = true;
                         request.commit_mosaic_scan(stamp, || {
                             let result = scan.commit(&root);
                             let entries = library::list(&root);

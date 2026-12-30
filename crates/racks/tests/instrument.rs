@@ -231,6 +231,59 @@ fn local_pitch_wheel_changes_only_the_selected_chain_or_nested_pad() {
     }
 }
 
+/// A Twin's step record takes what reaches the instrument (TwinVoices.cpp:259-267 at ea4778c2),
+/// so a pad of a nested drum rack records its tuned note (DrumRack.h:55-57, DrumRack.cpp:43-56).
+#[test]
+fn a_twin_on_a_chain_or_nested_pad_tells_the_notes_it_gets() {
+    let twin = || Child {
+        kind: 18,
+        ..Child::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    for (trigger, tune) in [(61, 5), (62, 0)] {
+        drum.chains.push(Chain {
+            instrument: twin(),
+            trigger,
+            tune,
+            ..Chain::default()
+        });
+    }
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(Chain {
+        instrument: twin(),
+        key: [0, 60],
+        ..Chain::default()
+    });
+    state.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let mut rack = prepare(&state, 128);
+    let root = rack.observe();
+    let mut nested = None;
+    rack.observe_nested_drums(|_, readback| nested = Some(readback));
+    let nested = nested.unwrap();
+    assert!(root.twin_input(1).is_none());
+    let inputs = [
+        root.twin_input(0),
+        nested.twin_input(0),
+        nested.twin_input(1),
+    ];
+    let inputs = inputs.map(Option::unwrap);
+    let mut cursors = inputs.map(|input| input.cursor());
+    let played = [note(0, 60, 100), note(8, 61, 90), note(16, 61, 0)];
+    let mut frames = [[0.0; 2]; 128];
+    no_allocations(|| rack.process(&mut frames, &played, context(0)));
+    let mut heard = [0, 1, 2].map(|i| inputs[i].read(&mut cursors[i]).unwrap());
+    // A chain without MIDI effects passes every release on.
+    heard[0].retain(|(pitch, velocity)| *velocity > 0 || *pitch == 60);
+    assert_eq!(heard, [vec![(60, 100)], vec![(66, 90), (66, 0)], vec![]]);
+}
+
 #[test]
 fn restores_native_key_split_macro_pan_and_levels() {
     let state = RackState::decode(RackKind::Instrument, CURRENT).unwrap();
@@ -280,6 +333,54 @@ fn restores_nested_drum_pcm_note_off_and_pad_choke() {
     );
     compare(&frames, include_bytes!("instrument/drum-v11.f32le"));
     no_allocations(|| rack.reset());
+}
+
+/// A Drum Rack passes controllers to every pad and leaves the pedal to it (DrumRack.h:29,
+/// RackInstrument.cpp:394-425).
+#[test]
+fn pads_hear_the_wheels_and_only_a_damper_hears_the_pedal() {
+    let play = |instrument: Child, extra: &[MidiEvent]| {
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            instrument,
+            trigger: 36,
+            tune: 12,
+            ..Chain::default()
+        });
+        let mut events = vec![note(0, 36, 100), note(1_024, 36, 0)];
+        events.extend(extra);
+        events.sort_by_key(|event| event.frame_offset);
+        let mut frames = vec![[0.0; 2]; 24_000];
+        prepare(&drum, 24_000).process(&mut frames, &events, context(0));
+        assert!(frames[..1_024].iter().any(|frame| *frame != [0.0; 2]));
+        frames
+    };
+    let synth = || Child {
+        kind: 0,
+        ..Child::default()
+    };
+    let keys = || Child {
+        kind: 16,
+        ..Child::default()
+    };
+    let at = |frame, controller, value| midi(frame, MidiEventKind::controller(controller, value));
+
+    let plain = play(synth(), &[]);
+    let bent = play(synth(), &[at(512, 128, 1.0)]);
+    assert_eq!(plain[..512], bent[..512]);
+    assert_ne!(plain[512..], bent[512..]);
+    let expression = MidiEventKind::Expression {
+        note_id: 36,
+        pitch: 48,
+        dimension: ndms_midi::ExpressionDimension::Pitch,
+        value: 2.0,
+    };
+    assert_ne!(play(synth(), &[midi(512, expression)]), plain);
+    assert_eq!(play(synth(), &[at(512, 64, 1.0)]), plain);
+
+    let plain = play(keys(), &[]);
+    let held = play(keys(), &[at(512, 64, 1.0)]);
+    assert_ne!(held[1_024..], plain[1_024..]);
 }
 
 #[test]
@@ -701,9 +802,10 @@ fn observed_effects_ring_on_unchanged_in_an_equal_rack() {
     assert!(restarted.is_empty(), "{restarted:?}");
 }
 
-/// A stop closes a first pass that a reset for the playhead leaves open.
+/// A reset for the playhead leaves a Strata take inside an instrument rack open,
+/// and a Strata stop command closes it while keeping the recorded audio.
 #[test]
-fn a_stop_closes_the_take_of_a_strata_inside_the_rack() {
+fn a_strata_command_closes_the_take_of_a_strata_inside_the_rack() {
     let state = RackState {
         chains: vec![Chain {
             instrument: Child {
@@ -730,7 +832,8 @@ fn a_stop_closes_the_take_of_a_strata_inside_the_rack() {
     assert!(recording());
     rack.reset();
     assert!(recording(), "a moved playhead leaves the take alone");
-    no_allocations(|| rack.finish_captures());
+    assert!(readback.effect_actions(0, 0).unwrap().enqueue(3, 0, 0.0));
+    no_allocations(|| rack.process(&mut frames, &[], context(2_400)));
     assert!(!recording());
     let stored = readback.effect(0, 0).unwrap().read_strata_loop(1 << 20);
     assert!(stored.unwrap().len() >= 2_400 * 8, "the take is kept");
@@ -797,4 +900,120 @@ fn an_observed_loop_and_echo_play_on_in_an_equal_rack() {
         before.effect(0, 0).unwrap().read_strata_loop(1 << 20)
     );
     assert!(after.chain_level(1).unwrap() > 0.0, "the echo rings on");
+}
+
+/// RackInstrument.h:95 and RackState.cpp:340-350. Nota adds up what the devices report and does
+/// not line the chains up. Its plug-ins run in its own process, so there is no time of a worker.
+#[test]
+fn f1858_chains_stay_where_nota_plays_them_next_to_a_slow_worker() {
+    use ndms_racks::{HostedInstrument, HostedInstrumentAddress, RackHosts};
+    use std::collections::VecDeque;
+
+    struct Click {
+        queue: VecDeque<[f32; 2]>,
+        worker: usize,
+    }
+    impl HostedInstrument for Click {
+        fn identifier(&self) -> &str {
+            "vst2:0000002a"
+        }
+        fn process(
+            &mut self,
+            frames: &mut [[f32; 2]],
+            events: &[MidiEvent],
+            _: ProcessContext<'_>,
+        ) {
+            for (at, frame) in frames.iter_mut().enumerate() {
+                let starts = events.iter().any(|event| {
+                    event.frame_offset as usize == at
+                        && matches!(event.kind, MidiEventKind::NoteOn { .. })
+                });
+                self.queue.push_back([f32::from(u8::from(starts)); 2]);
+                *frame = self.queue.pop_front().unwrap();
+            }
+        }
+        fn latency_frames(&self) -> usize {
+            self.queue.len()
+        }
+        fn pipeline_frames(&self) -> usize {
+            self.worker
+        }
+        fn reset(&mut self) {}
+    }
+
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains = vec![
+        Chain {
+            instrument: Child {
+                plugin_id: "vst2:0000002a".into(),
+                ..Child::default()
+            },
+            ..Chain::default()
+        };
+        2
+    ];
+    state.chains[1].gain = 0.5;
+    let project = ProjectDocument::new();
+    let tempo = TempoMap::constant(120.0).unwrap();
+    // The first plug-in reports 5 frames and has a worker that adds 8. The other one reports 3.
+    let render = |align_workers| {
+        let mut hosts = RackHosts {
+            align_workers,
+            ..Default::default()
+        };
+        for (chain, (reported, worker)) in [(5, 8), (3, 0)].into_iter().enumerate() {
+            hosts.instruments.insert(
+                HostedInstrumentAddress { drum: None, chain },
+                Box::new(Click {
+                    queue: vec![[0.0; 2]; reported + worker].into(),
+                    worker,
+                }),
+            );
+        }
+        let mut rack = InstrumentRack::prepare_with_hosted(
+            &project,
+            &state,
+            ndms_effects::PrepareSpec {
+                sample_rate: RATE,
+                max_block: 16,
+            },
+            &tempo,
+            Some(0),
+            hosts,
+        )
+        .unwrap();
+        rack.enable_part_tap(1).unwrap();
+        let (mut heard, mut taps) = (Vec::new(), Vec::new());
+        for block in 0..4 {
+            let mut frames = [[0.0; 2]; 16];
+            let events = [note(0, 60, 127)];
+            let events = if block == 0 { &events[..] } else { &[] };
+            rack.process(&mut frames, events, context(block * 16));
+            let sounds = |frames: &[[f32; 2]]| {
+                frames
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, frame)| frame[0] != 0.0)
+                    .map(|(at, frame)| (block as usize * 16 + at, frame[0]))
+                    .collect::<Vec<_>>()
+            };
+            heard.extend(sounds(&frames));
+            taps.extend(sounds(rack.part_output(1, true).unwrap()));
+        }
+        (rack.latency_frames(), rack.reported_latency(), heard, taps)
+    };
+    assert_eq!(
+        render(true),
+        (
+            5 + 8,
+            5,
+            vec![(3 + 8, 0.5), (5 + 8, 1.0)],
+            vec![(3 + 8, 1.0)]
+        )
+    );
+    // A live graph keeps the chains where they are, so that a plug-in can attach unheard.
+    assert_eq!(
+        render(false),
+        (13, 5, vec![(3, 0.5), (13, 1.0)], vec![(3, 1.0)])
+    );
 }

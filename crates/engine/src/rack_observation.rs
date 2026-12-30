@@ -62,6 +62,27 @@ impl Renderer {
         }
     }
 
+    /// Mark the callback under which every observed rack measures its devices.
+    pub(crate) fn measure_racks(&self, block: u32) {
+        self.effects.measure_racks(block);
+        for source in &self.tracks {
+            let TrackSource::Instrument(source) = source else {
+                continue;
+            };
+            source.chain.measure_racks(block);
+            if let TrackInstrument::Rack(rack, _) = &source.instrument {
+                if let Some(readback) = rack.readback() {
+                    readback.measure(block);
+                }
+                rack.visit_nested_drums(|_, drum| {
+                    if let Some(readback) = drum.readback() {
+                        readback.measure(block);
+                    }
+                });
+            }
+        }
+    }
+
     fn visit_racks(&mut self, mut register: impl FnMut(RackObserver)) {
         self.effects.observe_audio_racks(|node, index, readback| {
             register(RackObserver {

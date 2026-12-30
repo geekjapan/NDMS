@@ -713,10 +713,30 @@ impl Playback {
         &self,
         session: &ProjectSession,
     ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
-        self.hosted_permissions.iter().filter_map(|consent| {
-            let HostedOwner::Track { device, .. } = consent.owner else {
-                return None;
-            };
+        self.hosted_approvals(session, |owner| match owner {
+            HostedOwner::Track { device, .. } => Some(device),
+            HostedOwner::Master(_) | HostedOwner::Rack { .. } => None,
+        })
+    }
+
+    /// Approved plug-ins outside racks, on tracks and on Master.
+    pub(crate) fn insert_hosted_approvals(
+        &self,
+        session: &ProjectSession,
+    ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
+        self.hosted_approvals(session, |owner| match owner {
+            HostedOwner::Track { device, .. } | HostedOwner::Master(device) => Some(device),
+            HostedOwner::Rack { .. } => None,
+        })
+    }
+
+    fn hosted_approvals(
+        &self,
+        session: &ProjectSession,
+        device: impl Fn(HostedOwner) -> Option<DeviceId>,
+    ) -> impl Iterator<Item = ((u64, DeviceId, PluginId), Option<ApprovedBinary>)> {
+        self.hosted_permissions.iter().filter_map(move |consent| {
+            let device = device(consent.owner)?;
             resolve_consent(session, consent)?;
             Some((
                 (consent.generation, device, consent.id),
@@ -1700,7 +1720,7 @@ pub(super) mod tests {
         assert!(!cancellations[1].load(Ordering::Acquire));
         assert!(!cancellations[2].load(Ordering::Acquire));
 
-        // The oversized synthetic state makes playback preparation fail before launching any worker.
+        // The synthetic file is no plug-in, so a worker could only report that it failed.
         playback.hosted_load_action(&ctx, &session, current, track, devices[0], Action::Retry);
         assert!(matches!(
             playback.hosted_loads.statuses(&session)[&(track, devices[0])],

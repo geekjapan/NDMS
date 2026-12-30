@@ -249,21 +249,32 @@ mod tests {
             "target":3, "deviceIndex":-1, "pluginParamId":"test-param",
             "points":[{"beat":0.0,"value":0.0},{"beat":4.0,"value":1.0}]
         });
-        for track in [
-            json!({"type":0,"automation":[lane.clone()]}),
-            json!({"type":1,"instrument":{"kind":-1,"pluginId":"vst2:4e444732"},"automation":[lane.clone()]}),
-            json!({"type":1,"instrument":{"kind":0},"automation":[{
-                "target":2,"deviceIndex":-1,"paramIndex":0,"points":lane["points"]
-            }]}),
-            json!({"type":1,"instrument":{"kind":0},"automation":[{
-                "target":3,"deviceIndex":-1,"chain":0,"slot":0,
-                "pluginParamId":"test-param","points":lane["points"]
-            }]}),
+        // Nota gives a lane without a device no target (EngineAutomation.cpp:122). Only the
+        // missing plug-in itself keeps the song from playing here.
+        let missing = json!({"type":1,"instrument":{"kind":-1,"pluginId":"vst2:4e444732"},
+                             "automation":[lane.clone()]});
+        for (track, plays) in [
+            (json!({"type":0,"automation":[lane.clone()]}), true),
+            (missing, false),
+            (
+                json!({"type":1,"instrument":{"kind":0},"automation":[{
+                    "target":2,"deviceIndex":-1,"paramIndex":0,"points":lane["points"]
+                }]}),
+                true,
+            ),
+            (
+                json!({"type":1,"instrument":{"kind":0},"automation":[{
+                    "target":3,"deviceIndex":-1,"chain":0,"slot":0,
+                    "pluginParamId":"test-param","points":lane["points"]
+                }]}),
+                true,
+            ),
         ] {
             let document = ProjectDocument::new()
                 .with_manifest(json!({"formatVersion":39,"tracks":[track]}))
                 .unwrap();
-            assert!(Renderer::prepare(&document, 48_000).is_err(), "{track:?}");
+            let prepared = Renderer::prepare(&document, 48_000);
+            assert_eq!(prepared.is_ok(), plays, "{track:?}");
         }
     }
 
