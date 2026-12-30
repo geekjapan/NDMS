@@ -614,7 +614,10 @@ fn auto_shift_mcp_learn_action_starts_commits_and_cancels() {
             let body = result(&committed);
             assert_eq!(recent(&committed)["revision"], before.revision + 1);
             assert!(
-                body["summary"].as_str().unwrap().starts_with("A Major - manual"),
+                body["summary"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("A Major - manual"),
                 "expected committed A Major - manual, got {body}"
             );
         });
@@ -641,19 +644,23 @@ fn auto_shift_mcp_learn_action_starts_commits_and_cancels() {
                     if step == 4 {
                         renderer.process(&mut vec![[0.0; 2]; 48_000]);
                     }
-                    let outcome =
-                        renderer.run_builtin_device_action(BuiltinDeviceAction::Audio {
-                            effect: EffectId {
-                                node: track.map_or(NodeId::Master, NodeId::Track),
-                                slot: Some(slot),
-                            },
-                            kind,
-                            action,
-                        });
+                    let outcome = renderer.run_builtin_device_action(BuiltinDeviceAction::Audio {
+                        effect: EffectId {
+                            node: track.map_or(NodeId::Master, NodeId::Track),
+                            slot: Some(slot),
+                        },
+                        kind,
+                        action,
+                    });
                     let receipt = match outcome {
-                        BuiltinDeviceOutcome::Applied => Ok(DeviceActionReadback::State { live: true }),
+                        BuiltinDeviceOutcome::Applied => {
+                            Ok(DeviceActionReadback::State { live: true })
+                        }
                         BuiltinDeviceOutcome::AutoShiftLearn(learned) => {
-                            Ok(DeviceActionReadback::AutoShiftLearn { live: true, learned })
+                            Ok(DeviceActionReadback::AutoShiftLearn {
+                                live: true,
+                                learned,
+                            })
                         }
                         other => panic!("unexpected outcome {other:?}"),
                     };
@@ -672,7 +679,10 @@ fn auto_shift_mcp_learn_action_starts_commits_and_cancels() {
     assert!((params[1].as_f64().unwrap() - 0.25).abs() < 1e-5);
     assert_eq!(params[8].as_f64().unwrap(), 0.5);
     assert_eq!(
-        params.get(17).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+        params
+            .get(17)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
         0.0
     );
 

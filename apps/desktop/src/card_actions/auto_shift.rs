@@ -125,12 +125,7 @@ fn collect_racks(
             .and_then(|s| s.scale)
             .is_some();
         // Audio racks in the strip
-        for (slot, row) in bus["devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
+        for (slot, row) in bus["devices"].as_array().into_iter().flatten().enumerate() {
             if row["builtinKind"] != 5 || !row["pluginId"].is_null() || row["bypassed"] == true {
                 continue;
             }
@@ -144,16 +139,21 @@ fn collect_racks(
             else {
                 continue;
             };
-            collect_rack_chains(&state, readback, scale_source, |chain, child_slot, index, value| {
-                commands.push(Command::SetRackDeviceParameter {
-                    rack: rack_id,
-                    chain,
-                    kind: DeviceKind::Audio,
-                    slot: child_slot,
-                    index,
-                    value,
-                });
-            });
+            collect_rack_chains(
+                &state,
+                readback,
+                scale_source,
+                |chain, child_slot, index, value| {
+                    commands.push(Command::SetRackDeviceParameter {
+                        rack: rack_id,
+                        chain,
+                        kind: DeviceKind::Audio,
+                        slot: child_slot,
+                        index,
+                        value,
+                    });
+                },
+            );
         }
         // Instrument / Drum racks on track
         if let NodeId::Track(_) = node {
@@ -198,11 +198,8 @@ fn collect_racks(
                         else {
                             continue;
                         };
-                        let Some(bytes) = chain
-                            .instrument
-                            .payload
-                            .bytes()
-                            .filter(|b| !b.is_empty())
+                        let Some(bytes) =
+                            chain.instrument.payload.bytes().filter(|b| !b.is_empty())
                         else {
                             continue;
                         };
@@ -330,20 +327,13 @@ mod tests {
         .unwrap();
         let observer = effect.enable_observation().unwrap();
         let notes = [
-            440.0_f64,
-            493.883_30,
-            554.365_26,
-            587.329_54,
-            659.255_11,
-            739.988_85,
-            830.609_40,
+            440.0_f64, 493.883_30, 554.365_26, 587.329_54, 659.255_11, 739.988_85, 830.609_40,
         ];
         for block in 0..220 {
             let start_frame = block * 1024;
             let hz = notes[(block as usize / 4) % notes.len()];
             let mut frames: [[f32; 2]; 1024] = std::array::from_fn(|i| {
-                let phase =
-                    (start_frame + i as u64) as f64 * std::f64::consts::TAU * hz / 48_000.;
+                let phase = (start_frame + i as u64) as f64 * std::f64::consts::TAU * hz / 48_000.;
                 [0.35 * phase.sin() as f32; 2]
             });
             effect.process(

@@ -945,7 +945,11 @@ pub(super) mod tests {
         let ctx = editor::test_context();
         let mut song = session(10);
         let device = song
-            .device_id(song.track_id(0).unwrap(), ndms_session::DeviceKind::Audio, 0)
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
             .unwrap();
         // Start in Auto mode (SOURCE = 0.0), C Major.
         song.apply(
@@ -970,20 +974,13 @@ pub(super) mod tests {
         .unwrap();
         let observer = effect.enable_observation().unwrap();
         let notes = [
-            440.0_f64,
-            493.883_30,
-            554.365_26,
-            587.329_54,
-            659.255_11,
-            739.988_85,
-            830.609_40,
+            440.0_f64, 493.883_30, 554.365_26, 587.329_54, 659.255_11, 739.988_85, 830.609_40,
         ]; // A Major
         for block in 0..220 {
             let start_frame = block * 1024;
             let hz = notes[(block as usize / 4) % notes.len()];
             let mut frames: [[f32; 2]; 1024] = std::array::from_fn(|i| {
-                let phase =
-                    (start_frame + i as u64) as f64 * std::f64::consts::TAU * hz / 48_000.;
+                let phase = (start_frame + i as u64) as f64 * std::f64::consts::TAU * hz / 48_000.;
                 [0.35 * phase.sin() as f32; 2]
             });
             effect.process(

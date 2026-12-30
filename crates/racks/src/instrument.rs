@@ -399,9 +399,9 @@ impl InstrumentRack {
         for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
             if self.readback.is_some() {
                 if next.tails.len() == old.tails.len() {
-                std::mem::swap(&mut next.tails, &mut old.tails);
-            }
-            for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
+                    std::mem::swap(&mut next.tails, &mut old.tails);
+                }
+                for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
                     if let (AudioChild::Effect(next), AudioChild::Effect(old)) = (next, old)
                         && next.id() == Some("strata")
                     {
