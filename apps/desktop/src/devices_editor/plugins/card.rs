@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::mpsc::{SyncSender, TrySendError},
@@ -178,7 +179,7 @@ impl ParameterCard {
         let mut matches = Vec::new();
         ui.horizontal_wrapped(|ui| {
             let search = egui::TextEdit::singleline(&mut view.filter)
-                .hint_text("Filter parameters")
+                .hint_text(loc("Filter parameters"))
                 .desired_width(132.0);
             if ui.add(search).changed() {
                 view.page = 0;
@@ -319,7 +320,7 @@ fn parameter_cell(
                 return (None, None);
             }
             Some(None) => {
-                ui.label(theme::secondary("Unavailable"));
+                ui.label(theme::secondary(loc("Unavailable")));
                 return (None, None);
             }
         };

@@ -33,13 +33,14 @@ def process(*command, **options):
 
 @contextmanager
 def display(home):
-    # Never adopt a user's display, settings, session bus or audio server.
+    # Never adopt a user's display, settings, session bus, audio server or sound card.
     os.environ.clear()
     os.environ.update(
         PATH=os.defpath, HOME=str(home), XAUTHORITY=str(home / ".Xauthority"),
         XDG_RUNTIME_DIR=str(home), NDMS_DESKTOP_STATE_DIR=str(home / "state"),
         LANG="C.UTF-8", LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe",
-        PULSE_SERVER="unix:/tmp/no-pulse", DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/no-bus",
+        NDMS_NO_AUDIO_DEVICE="1", PULSE_SERVER="unix:/tmp/no-pulse",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/no-bus",
     )
     auth = Path(os.environ["XAUTHORITY"])
     auth.touch(mode=0o600)

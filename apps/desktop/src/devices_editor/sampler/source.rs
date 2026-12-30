@@ -3,17 +3,15 @@
 // Source analysis follows Nota SamplerModel at ea4778c2.
 
 use std::{
-    fs::File,
     path::Path,
     sync::{Arc, mpsc},
 };
 
 use eframe::egui::Context;
-use ndms_media::{Audio, WavReader};
+use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use ndms_racks::EmbeddedSample;
 
-const MAX_FRAMES: usize = 16_000_000;
 const BLOCK: usize = 64;
 type Key = (u64, SourceId);
 
@@ -139,25 +137,7 @@ impl Sample {
             let path = document
                 .resolve_sample(reference)
                 .map_err(|error| error.to_string())?;
-            let mut reader = File::open(path)
-                .map_err(|error| error.into())
-                .and_then(|file| WavReader::open_bounded(file, (MAX_FRAMES * 16) as u64))
-                .map_err(|error| error.to_string())?;
-            if reader.len() > MAX_FRAMES {
-                return Err("Sample exceeds the waveform editor's frame limit".into());
-            }
-            let mut frames = Vec::new();
-            frames
-                .try_reserve_exact(reader.len())
-                .map_err(|error| error.to_string())?;
-            frames.resize(reader.len(), [0.0; 2]);
-            reader
-                .read_frames(0, &mut frames)
-                .map_err(|error| error.to_string())?;
-            Arc::new(Audio {
-                sample_rate: reader.sample_rate(),
-                frames,
-            })
+            Arc::new(Audio::read(&path).map_err(|error| error.to_string())?)
         };
         Self::new(audio)
     }
@@ -166,7 +146,7 @@ impl Sample {
         let rate = sample.sample_rate.round();
         if !(1.0..=f64::from(u32::MAX)).contains(&rate)
             || !matches!(sample.channels, 1 | 2)
-            || !(1..=MAX_FRAMES as i64).contains(&sample.frames)
+            || sample.frames < 1
         {
             return Err("Invalid embedded sample format or length".into());
         }
@@ -183,8 +163,9 @@ impl Sample {
 
     pub(super) fn new(audio: Arc<Audio>) -> Result<Self, String> {
         let frames = &audio.frames;
-        if frames.is_empty() || frames.len() > MAX_FRAMES {
-            return Err("Sample has no frames or exceeds the waveform editor's frame limit".into());
+        // The zero crossings are kept as 32-bit frame numbers.
+        if frames.is_empty() || u32::try_from(frames.len()).is_err() {
+            return Err("Sample has no frames or is too long for the waveform editor".into());
         }
         let mut zeros = Vec::new();
         let mut previous = None;

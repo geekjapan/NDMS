@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align, Button, Context, Key, Layout, Rect, RichText, Sense, Stroke, Ui, ViewportBuilder,
     ViewportClass, ViewportId, pos2, vec2,
@@ -344,6 +345,10 @@ impl Desktop {
                 .or_else(|| workspace.assets.mosaic.active());
             self.device_editor
                 .set_mosaic_progress(&workspace.session, progress);
+            if self.device_editor.lists_mosaic_sounds() {
+                self.device_editor
+                    .set_mosaic_packs(self.browser.pack_presets(ctx));
+            }
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());
@@ -475,7 +480,7 @@ impl Desktop {
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let surface_meters = false;
         self.playback
-            .show_mixer_meters(mixer_visible || surface_meters);
+            .show_mixer_meters(mixer_visible || surface_meters || self.view != View::Modular);
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -532,11 +537,15 @@ impl Desktop {
                     .is_some_and(|w| w.session.stamp() == source.stamp)
             {
                 self.browser.stop_sample_player();
-                self.mosaic_import
-                    .open_local(source.stamp, source.path, source.from_library);
+                let (stamp, path, library) = (source.stamp, source.path, source.from_library);
+                match source.target {
+                    Some(target) => self.mosaic_import.place_local(stamp, path, library, target),
+                    None => self.mosaic_import.open_local(stamp, path, library),
+                }
             }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()
+                && !self.multisample_window(ctx)
                 && !self.mosaic_import_window(ctx)
             {
                 self.mcp_reviews(ctx);
@@ -761,7 +770,7 @@ impl Desktop {
                 ui.horizontal_centered(|ui| {
                     let compact_title = ui.available_width() < 1000.0;
                     mark(ui, 29.0);
-                    ui.label(strong("NDMS", 17.0));
+                    ui.label(strong(crate::settings::loc("NDMS"), 17.0));
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
@@ -897,6 +906,8 @@ impl Desktop {
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.metronome
             .poll_sounds(ctx, &mut self.settings.current, &mut self.playback);
+        // The recording setup changes the count-in as well.
+        self.settings.current.count_in_bars = self.recording.count_in_bars();
         let Some(workspace) = &self.workspace else {
             return;
         };
@@ -1065,7 +1076,7 @@ impl Desktop {
             if field.inner.is_some() || self.tempo_recording.in_progress() {
                 actions.push(Action::TempoGesture(stamp, field.inner));
             }
-            ui.label(secondary("BPM"));
+            ui.label(secondary(loc("BPM")));
         });
     }
 
@@ -1204,6 +1215,16 @@ impl Desktop {
                                 orientation: self.settings.current.session_grid,
                                 inspector: self.settings.current.session_inspector,
                                 track_headers: self.settings.preview().dock_placement.track_headers,
+                                assets: Some(&workspace.assets),
+                                mix: Some(crate::studio::SessionMix {
+                                    song: &workspace.song,
+                                    levels: mixer::compact::Readout::of(
+                                        &self.playback,
+                                        &workspace.session,
+                                    ),
+                                    beat: self.playback.beat,
+                                    playing: self.playback.playing,
+                                }),
                             },
                             &mixer::CueOutput::read(&self.playback),
                         )
@@ -1452,6 +1473,7 @@ impl Desktop {
                         recording: &self.live_midi_takes,
                         session_recording: &session_recording,
                         pending_audio_track: Some(audio_imports),
+                        mixer: mixer::compact::Readout::of(&self.playback, &workspace.session),
                     },
                     track_menu,
                     &mixer::CueOutput::read(&self.playback),
@@ -3026,6 +3048,8 @@ impl Desktop {
                         (tr("Preparing the audio graph…").into(), MUTED)
                     } else if let Some(message) = dropout {
                         (message, WARNING)
+                    } else if let Some(message) = self.playback.silent_clips() {
+                        (message, WARNING)
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {
                             self.playback.hosted_graph_ready(&workspace.session)
@@ -3462,7 +3486,7 @@ impl Desktop {
         }
         let language = self.settings.preview().ui_language();
         let [kept, _] = self.settings.current.kept_listeners();
-        egui::Window::new("Local MCP")
+        egui::Window::new(loc("Local MCP"))
             .open(&mut visible)
             .default_width(445.0)
             .vscroll(true)
@@ -3473,7 +3497,7 @@ impl Desktop {
                     .show(ui, can_start, kept.is_some(), language, actions);
                 if let Some(server) = self.mcp.server.as_mut() {
                     ui.separator();
-                    ui.strong("Optional access for this connection");
+                    ui.strong(loc("Optional access for this connection"));
                     self.mcp.host.show(
                         ui,
                         server,
@@ -3588,12 +3612,9 @@ impl Desktop {
                 ui.label(secondary(detail).monospace());
             });
             if self.device_editor.has_plugin_editor() {
-                ui.label(secondary(match language {
-                    Language::English => "The open plug-in editor may have unsaved settings.",
-                    Language::Japanese => {
-                        "開いているプラグインエディターに未保存の設定がある場合があります。"
-                    }
-                }));
+                ui.label(secondary(
+                    language.text("The open plug-in editor may have unsaved settings."),
+                ));
             }
             ui.add_space(9.0);
             ui.separator();
@@ -3890,14 +3911,9 @@ impl Desktop {
                         }));
                     }
                     if self.device_editor.has_plugin_editor() {
-                        ui.label(secondary(match language {
-                            Language::English => {
-                                "The open plug-in editor may have unsaved settings."
-                            }
-                            Language::Japanese => {
-                                "開いているプラグインエディターに未保存の設定がある場合があります。"
-                            }
-                        }));
+                        ui.label(secondary(
+                            language.text("The open plug-in editor may have unsaved settings."),
+                        ));
                     }
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
@@ -4602,8 +4618,8 @@ impl crate::McpSettings {
             }
             ui.horizontal(|ui| {
                 ui.label(digits(&endpoint, 12.0))
-                    .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
-                if ui.add(quiet_button("Copy endpoint")).clicked() {
+                    .on_hover_text(loc("Streamable HTTP endpoint on IPv4 loopback"));
+                if ui.add(quiet_button(loc("Copy endpoint"))).clicked() {
                     ui.ctx().copy_text(endpoint.clone());
                 }
             });
@@ -4627,7 +4643,7 @@ impl crate::McpSettings {
                 }
             });
             ui.add_space(8.0);
-            if ui.add(quiet_button("Stop local server")).clicked() {
+            if ui.add(quiet_button(loc("Stop local server"))).clicked() {
                 actions.push(Action::StopMcp);
             }
             Some(endpoint)
@@ -4644,23 +4660,23 @@ impl crate::McpSettings {
                 .num_columns(2)
                 .spacing([15.0, 8.0])
                 .show(ui, |ui| {
-                    let label = ui.label(secondary("Port"));
+                    let label = ui.label(secondary(loc("Port")));
                     ui.add(egui::DragValue::new(&mut self.port))
                         .labelled_by(label.id)
-                        .on_hover_text("Leave at 0 to choose an available port.");
+                        .on_hover_text(loc("Leave at 0 to choose an available port."));
                     ui.end_row();
-                    let label = ui.label(secondary("Toolsets"));
+                    let label = ui.label(secondary(loc("Toolsets")));
                     ui.horizontal(|ui| {
                         crate::theme::text_edit(
                             ui,
                             egui::TextEdit::singleline(&mut self.toolsets).desired_width(145.0),
                         )
                         .labelled_by(label.id)
-                        .on_hover_text("Enter a comma-separated list of toolsets.");
+                        .on_hover_text(loc("Enter a comma-separated list of toolsets."));
                         if ui.small_button("core").clicked() {
                             self.toolsets = "core".into();
                         }
-                        if ui.small_button("all").clicked() {
+                        if ui.small_button(crate::settings::loc("all")).clicked() {
                             self.toolsets = "all".into();
                         }
                     });
@@ -4673,7 +4689,7 @@ impl crate::McpSettings {
             )));
             if ui
                 .add_enabled(can_start, primary_button("Start local server"))
-                .on_disabled_hover_text("Open or create a project first.")
+                .on_disabled_hover_text(loc("Open or create a project first."))
                 .clicked()
             {
                 actions.push(Action::StartMcp);

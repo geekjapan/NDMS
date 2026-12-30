@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Zone map interaction follows MosaicViews.cs and MosaicInstrumentCard.cs at ea4778c2.
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
@@ -14,13 +15,16 @@ use ndms_session::{
 };
 
 use super::{parameters::Parameter, window::rack_command};
+use crate::browser::mosaic_packs::PackPreset;
 use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
 mod import;
-pub(crate) use import::FileImport;
+pub(crate) use import::{FileImport, open};
 mod map;
+pub(crate) use map::show_mapping;
 mod rail;
+mod sounds;
 #[cfg(test)]
 mod tests;
 mod waveform;
@@ -116,7 +120,7 @@ pub(super) fn init_button(ui: &mut Ui, language: Language) -> bool {
         "Reset Mosaic parameters and clear its program",
         "Mosaic のパラメーターを初期化してプログラムを解除",
     );
-    ui.button("Init").on_hover_text(help).clicked()
+    ui.button(loc("Init")).on_hover_text(help).clicked()
 }
 
 type ZoneCache = ((Stamp, Target), Result<Arc<MosaicLayout>, String>);
@@ -127,9 +131,21 @@ pub(super) struct Editor {
     loading: Option<((Stamp, Target), MosaicProgress)>,
     import: Option<import::Import>,
     waveform: waveform::Editor,
+    packs: sounds::Packs,
 }
 
 impl super::DeviceEditor {
+    /// Whether the last frame had a list of sounds, which the packs belong to.
+    pub(crate) fn lists_mosaic_sounds(&mut self) -> bool {
+        let shown = std::mem::take(&mut self.mosaic.packs.shown);
+        self.mosaic.packs.asked &= shown;
+        shown
+    }
+
+    pub(crate) fn set_mosaic_packs(&mut self, presets: &[Arc<PackPreset>]) {
+        self.mosaic.packs.presets = presets.to_vec();
+    }
+
     pub(crate) fn set_mosaic_progress(
         &mut self,
         session: &ProjectSession,
@@ -184,6 +200,21 @@ struct Selection {
 }
 
 impl Editor {
+    fn layout(
+        &mut self,
+        session: &ProjectSession,
+        key: (Stamp, Target),
+    ) -> Result<Arc<MosaicLayout>, String> {
+        match &self.cached {
+            Some((cached, layout)) if *cached == key => layout.clone(),
+            _ => {
+                let layout = key.1.layout(session).map(Arc::new);
+                self.cached = Some((key, layout.clone()));
+                layout
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -195,18 +226,12 @@ impl Editor {
     ) {
         let stamp = session.stamp();
         let key = (stamp, target);
-        if !self
-            .cached
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == key)
-        {
-            self.cached = Some((key, target.layout(session).map(Arc::new)));
-        }
-        let Some((_, Ok(layout))) = &self.cached else {
-            if let Some((_, Err(error))) = &self.cached {
+        let layout = &match self.layout(session, key) {
+            Ok(layout) => layout,
+            Err(error) => {
                 ui.colored_label(theme::color(theme::WARNING), error);
+                return;
             }
-            return;
         };
         let zones = &layout.zones;
         let mini = ndms_instruments::REGISTRATIONS
@@ -247,7 +272,7 @@ impl Editor {
             if !mini {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.selectable_value(&mut selection.groups, false, "Zones");
+                    ui.selectable_value(&mut selection.groups, false, loc("Zones"));
                     ui.selectable_value(&mut selection.groups, true, "Groups");
                     if !selection.groups {
                         for (release, label) in [(false, "Attack"), (true, "Release")] {
@@ -413,12 +438,12 @@ impl Editor {
                     );
                     ui.vertical(|ui| {
                         ui.set_width(RAIL_WIDTH);
-                        ui.label(theme::secondary("Voices"));
+                        ui.label(theme::secondary(loc("Voices")));
                         voices(ui, commands);
                     });
                 });
             } else {
-                ui.collapsing("Voices", |ui| voices(ui, commands));
+                ui.collapsing(loc("Voices"), |ui| voices(ui, commands));
                 zone_editor(ui, commands);
             }
             ui.data_mut(|data| data.insert_temp(id, selection));

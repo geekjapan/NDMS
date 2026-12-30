@@ -27,6 +27,7 @@ mod midi_drop;
 mod midi_inputs;
 mod midi_monitor;
 mod mixer;
+mod multisample;
 mod operation_progress;
 mod palette;
 mod playback;
@@ -682,6 +683,7 @@ struct Desktop {
     after_export: Option<Transition>,
     mcp: McpSettings,
     mosaic_import: mcp_host::mosaic_import::Imports,
+    multisample: multisample::Creator,
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
@@ -829,6 +831,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(&app.settings.current);
         app
     }
 
@@ -846,8 +849,6 @@ impl Desktop {
             self.replace(project_template::new(), ctx);
             self.show_welcome = self.settings.current.show_welcome_on_startup;
         }
-        #[cfg(all(target_os = "linux", not(test)))]
-        self.playback.probe_startup_output(ctx);
         if let Some(root) = state_root {
             #[cfg(any(all(windows, target_pointer_width = "64"), test))]
             if let Some([old, new]) = self.playback.restore_asio(&root, &mut self.devices) {
@@ -919,6 +920,7 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
+            multisample: Default::default(),
             remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
@@ -1081,7 +1083,6 @@ impl Desktop {
         let workspace = Workspace::new(document, ctx, self.settings.current.stream_wav);
         self.studio.load_routing_layout(&workspace.session);
         self.workspace = Some(workspace);
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         self.playback.schedule_output_resume(ctx);
         self.inspector = Inspector::Selection;
         self.dirty_since = None;
@@ -2007,7 +2008,7 @@ impl Desktop {
         }
     }
 
-    fn browser_device_drop(
+    pub(crate) fn browser_device_drop(
         &mut self,
         ctx: &Context,
         request: browser::device_drop::Request,
@@ -3985,8 +3986,17 @@ impl Desktop {
                     studio::StudioPlayback::StopSlot(track) => self.stop_slot_capture(Some(track)),
                     _ => (),
                 }
+                let ready = self.export.is_none()
+                    && self.freeze.is_none()
+                    && (self.play_ready()
+                        || self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|workspace| workspace.assets.validation.is_none()));
                 if let Some(workspace) = &self.workspace
-                    && let Err(error) = self.playback.studio_action(&workspace.session, action)
+                    && let Err(error) =
+                        self.playback
+                            .launch_session(ctx, &workspace.session, action, ready)
                 {
                     self.error("Session playback request failed", error);
                 }
@@ -5587,7 +5597,6 @@ impl Desktop {
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }
-        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some((message, error)) = self.playback.take_output_notice() {
             self.notice = Some(match self.notice.take() {
                 // At startup this follows a notice about plug-ins or recovery. Keep both.
@@ -6305,13 +6314,23 @@ impl Desktop {
                     && !browser_focused
                     && input.focused
                 {
-                    if track_headers_focused {
-                        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
+                    let track_keys = [
+                        EditSelectAll,
+                        EditCopy,
+                        EditCut,
+                        EditPaste,
+                        EditDuplicate,
+                        EditDelete,
+                    ];
+                    if track_headers_focused
+                        && let Some(key) = shortcuts.cell_key(input, &track_keys)
+                    {
+                        if key == EditSelectAll {
                             workspace
                                 .arrangement
                                 .select_all_headers(&workspace.session, &workspace.song);
                         }
-                        if let Some(edit) = arrangement::TrackEdit::shortcut(input) {
+                        if let Some(edit) = arrangement::TrackEdit::of(key) {
                             let tracks = workspace.arrangement.track_edit_targets(
                                 &workspace.session,
                                 &workspace.song,

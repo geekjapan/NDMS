@@ -3,6 +3,7 @@
 // controls follow MidiLearnOverlay.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::{collections::BTreeMap, sync::Arc};
 
 use eframe::egui::{self, Context, Id, Response, Sense, Stroke, StrokeKind, Ui};
@@ -138,10 +139,12 @@ pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
             transport || state.is_some(),
             egui::Button::new(label).selected(armed),
         )
-        .on_hover_text(
+        .on_hover_text(loc(
             "Select a parameter, then move a hardware control. Click again to exit MIDI Learn.",
-        )
-        .on_disabled_hover_text("Connect a controller or enable a gamepad to use MIDI Learn.");
+        ))
+        .on_disabled_hover_text(loc(
+            "Connect a controller or enable a gamepad to use MIDI Learn.",
+        ));
     if response.clicked() {
         toggle(ui.ctx());
     }
@@ -164,12 +167,12 @@ pub(crate) fn header(
     let pending = state.pending.filter(|(id, _)| *id == device);
     let mut intent = None;
     if pending.is_some() {
-        ui.small("Move a control or press a button.");
-        if ui.small_button("Cancel").clicked() {
+        ui.small(loc("Move a control or press a button."));
+        if ui.small_button(loc("Cancel")).clicked() {
             intent = Some(Intent::Cancel);
         }
     } else {
-        ui.small("Select a parameter to learn.");
+        ui.small(loc("Select a parameter to learn."));
     }
     if let Some(error) = state.error {
         ui.label(error);

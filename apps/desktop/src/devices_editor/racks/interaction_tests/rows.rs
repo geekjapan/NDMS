@@ -255,3 +255,87 @@ fn f1600_closed_rows_meter_only_the_current_graph_and_show_live_selector() {
         assert_eq!(painted_level(&show(&session, stage)), 0.);
     }
 }
+
+/// RackCard.Chains.cs 170-180 and RackCard.Macros.cs 133-140, Nota ea4778c2.
+#[test]
+fn f2154_double_click_renames_a_chain_or_macro_and_right_click_maps_the_macro() {
+    use crate::devices_editor::tests::frame_with_events;
+    use egui::{Event, Modifiers, PointerButton};
+
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "Macros").is_empty());
+    for (row, name) in [("Chain 1", "Dry path"), ("Macro 1", "Drive")] {
+        for _ in 0..2 {
+            assert!(click(&ctx, &mut editor, &session, track, row).is_empty());
+        }
+        for _ in 0..3 {
+            frame(&ctx, &mut editor, &session, track, None);
+        }
+        assert!(ctx.wants_keyboard_input(), "{row} has its name field open");
+        let (_, typed) = frame_with_events(
+            &ctx,
+            &mut editor,
+            &session,
+            track,
+            vec![Event::Text(name.into())],
+        );
+        assert!(typed.is_empty());
+        let key = |pressed| Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, edits) = frame_with_events(
+            &ctx,
+            &mut editor,
+            &session,
+            track,
+            vec![key(true), key(false)],
+        );
+        apply(&mut session, &edits);
+        load(&mut editor, &session, track);
+        // A later pair of clicks must not join this one.
+        for _ in 0..30 {
+            frame(&ctx, &mut editor, &session, track, None);
+        }
+    }
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.chains[0].name, "Dry path");
+    assert_eq!(state.macro_names[0], "Drive");
+
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let at = text_position(&shapes, "Drive");
+    for pressed in [true, false] {
+        frame_with_events(
+            &ctx,
+            &mut editor,
+            &session,
+            track,
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let maps = |shapes: &[egui::epaint::ClippedShape]| {
+        shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Map"))
+            .count()
+    };
+    assert_eq!(maps(&shapes), 2, "the menu offers what the open row offers");
+}

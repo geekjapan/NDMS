@@ -2,6 +2,7 @@
 // Cue strip behavior adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use ndms_io::ChannelPair;
 
 use super::*;
@@ -38,7 +39,7 @@ pub(crate) fn track_key(
 ) {
     let key = ui
         .add_sized(size, state_button("", cued, GREEN))
-        .on_hover_text("Route to Cue");
+        .on_hover_text(loc("Route to Cue"));
     key.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Checkbox,
@@ -95,11 +96,11 @@ pub(super) fn strip(
                 StripLayout::Full => 98.0,
                 StripLayout::Compact => 72.0,
             });
-            ui.label(strong("Cue", 13.0));
+            ui.label(strong(loc("Cue"), 13.0));
 
             let (text, hint) = match output {
                 Output::Disabled => (
-                    secondary("No Cue output").color(WARNING),
+                    secondary(loc("No Cue output")).color(WARNING),
                     "Set a separate Cue pair in audio output settings.".to_owned(),
                 ),
                 Output::Unavailable(pair) => {
@@ -123,11 +124,11 @@ pub(super) fn strip(
                 .on_hover_text(sources.join(", "));
 
             if monitor.click {
-                ui.label(secondary("Click"));
+                ui.label(secondary(loc("Click")));
             }
 
             let stamp = session.stamp();
-            let label = ui.label(secondary("Cue gain"));
+            let label = ui.label(secondary(loc("Cue gain")));
             let volume = session.document().manifest()["mixer"]["cueVolume"]
                 .as_f64()
                 .unwrap_or(1.0);

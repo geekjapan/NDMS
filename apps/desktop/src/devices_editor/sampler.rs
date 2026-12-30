@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Sampler card behavior follows Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -275,7 +276,7 @@ impl Editor {
                                     next,
                                 );
                             } else if sample.pending.is_some() {
-                                ui.small("Analyzing…");
+                                ui.small(loc("Analyzing…"));
                             }
                         });
                     }
@@ -424,7 +425,7 @@ impl Editor {
                     ],
                 );
             });
-            ui.collapsing("Wheels", |ui| {
+            ui.collapsing(loc("Wheels"), |ui| {
                 controls.sliders(
                     ui,
                     commands,
@@ -750,14 +751,17 @@ fn sample_page(
         }
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Snap to zero").clicked() {
+        if ui.button(loc("Snap to zero")).clicked() {
             for marker in 0..4 {
                 let frame = sample.snap(next.0[marker], next.limits(marker, n));
                 next = next.at(marker, frame, n);
             }
         }
         if ui
-            .add_enabled(sample.trim.is_some(), egui::Button::new("Trim silence"))
+            .add_enabled(
+                sample.trim.is_some(),
+                egui::Button::new(loc("Trim silence")),
+            )
             .clicked()
             && let Some([a, b]) = sample.trim
         {
@@ -1180,7 +1184,7 @@ fn root_keyboard(
     if ui
         .add_enabled(
             inferred.is_some(),
-            egui::Button::new("Detect from file name"),
+            egui::Button::new(loc("Detect from file name")),
         )
         .clicked()
         && let Some(note) = inferred

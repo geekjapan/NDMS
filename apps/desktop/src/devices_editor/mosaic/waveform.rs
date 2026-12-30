@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Waveform marker editing follows MosaicWaveSection.cs at ea4778c2.
 
+use crate::settings::loc;
 use std::{
     ops::RangeInclusive,
     sync::{
@@ -215,7 +216,7 @@ impl Sample {
     fn show(&self, ui: &mut Ui, (_, target, index): Selection, commands: &mut Vec<Command>) {
         let mut edit = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Loop");
+            ui.label(loc("Loop"));
             for (mode, label) in MODES {
                 if ui
                     .selectable_label(self.loop_mode == mode as u8, label)
