@@ -982,6 +982,11 @@ const BATCH_TOOLS: &[&str] = &[
     "set_track_solo",
 ];
 
+/// Whether a tool of this server has the name, in any toolset.
+pub fn is_tool_name(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name)
+}
+
 pub(crate) fn catalog(toolsets: &Toolsets) -> impl Iterator<Item = &'static Tool> {
     TOOLS
         .iter()

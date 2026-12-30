@@ -274,8 +274,10 @@ impl ScriptPanel {
         let id = midi_id(session, &review.bundle)?;
         let fingerprint = review.bundle.fingerprint();
         let inspection = review.inspection.as_ref()?;
+        let tool = inspection.tool.as_ref()?;
         if inspection.fingerprint != fingerprint
-            || inspection.tool.as_ref()?.can == ToolAccess::Destroy
+            || tool.can == ToolAccess::Destroy
+            || self.name_clash(&review.bundle, tool).is_some()
             || review.verify(session).is_err()
         {
             return None;

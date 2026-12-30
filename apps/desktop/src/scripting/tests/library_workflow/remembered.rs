@@ -367,7 +367,14 @@ fn f2327_library_mapping_never_falls_back_to_the_project_tool_with_the_same_id()
         .as_str()
         .unwrap()
         .to_owned();
-    let directory = legacy(&state, &id, "script", &TOOL.replace("135", "164"));
+    let directory = legacy(
+        &state,
+        &id,
+        "script",
+        &TOOL
+            .replace("Local tempo", "Library tempo")
+            .replace("135", "164"),
+    );
     let mut view = View::new(&state);
     view.click(&mut session, "Review Synthetic");
     view.click(&mut session, REMEMBER);
