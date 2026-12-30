@@ -195,6 +195,7 @@ impl Controls {
                         .add_enabled(enabled, eframe::egui::Button::new(label))
                         .clicked()
                     {
+                        self.lilt.cancel();
                         out.extend(groups.iter().map(|(&clip, notes)| {
                             Command::SetNoteLiltBypass {
                                 clip,
@@ -212,6 +213,7 @@ impl Controls {
                     )
                     .clicked()
                 {
+                    self.lilt.cancel();
                     out.extend(groups.iter().map(|(&clip, notes)| Command::RemoveNoteLilt {
                         clip,
                         notes: notes.clone(),

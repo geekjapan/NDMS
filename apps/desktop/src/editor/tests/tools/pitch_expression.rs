@@ -1134,3 +1134,169 @@ fn f0739_manual_vibrato_to_cc_writes_lane_opens_controller_view_and_rejects_conf
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.session.document().manifest(), &before);
 }
+
+/// Nota ClipPropsView.Lilt.cs:72-125 & PianoRollView.Lilt.cs:105-185: dragging a LILT knob
+/// previews the updated take live without touching undo history, keeps the note's seeds,
+/// commits once on release, and cancels cleanly on Escape.
+#[test]
+fn f0739_lilt_knob_drag_previews_live_keeps_seeds_and_commits_once_on_release() {
+    let mut roll = Roll::with_note_fixture(true, lilt_fixture);
+    roll.editor.pitch_expression.lilt.decoder = Some(fixture_decoders);
+    let before = roll.session.document().manifest().clone();
+    let original_bend = bend_events(&roll, 60);
+    assert!(roll.click(roll.at(0.875, 60), Modifiers::NONE).is_empty());
+
+    open_lilt(&mut roll);
+    assert!(roll.control("LILT controls ⏵").1.is_empty());
+    let _ = roll.frame(Vec::new());
+    let depth_rect = roll.editor.pitch_expression.lilt.slider_rects[1]
+        .expect("missing Depth (cents) slider rect");
+
+    let stamp = roll.session.stamp();
+    let press_pos = pos2(depth_rect.left() + 50.0, depth_rect.center().y);
+    let drag_mid = pos2(depth_rect.left() + 75.0, depth_rect.center().y);
+    let drag_end = pos2(depth_rect.left() + 90.0, depth_rect.center().y);
+
+    // Move over the slider first, then press and drag while holding the button down.
+    assert!(
+        roll.frame(vec![Event::PointerMoved(press_pos)])
+            .1
+            .is_empty()
+    );
+    assert!(
+        roll.frame(vec![Event::PointerButton {
+            pos: press_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }])
+        .1
+        .is_empty()
+    );
+    assert!(roll.frame(vec![Event::PointerMoved(drag_mid)]).1.is_empty());
+
+    let await_preview = |roll: &mut Roll, after_edit: u64| -> (u64, Vec<Command>) {
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let cmds = roll.frame(Vec::new()).1;
+            assert!(cmds.is_empty(), "must not commit while dragging: {cmds:?}");
+            if let Some((edit, live)) = roll.editor.piano_preview(stamp)
+                && edit > after_edit
+            {
+                return (edit, live.to_vec());
+            }
+            assert!(
+                std::time::Instant::now() < timeout,
+                "timed out waiting for LILT live preview (rect={depth_rect:?})"
+            );
+            std::thread::yield_now();
+        }
+    };
+
+    let (edit1, live1) = await_preview(&mut roll, 0);
+    assert!(!roll.session.can_undo());
+    assert_eq!(roll.session.document().manifest(), &before);
+    let candidate = roll.session.preview(stamp, &live1).unwrap();
+    let preview_note = &candidate.document().manifest()["tracks"][0]["midiClips"][0]["notes"][0];
+    let preview_settings = preview_note["mpe"]["liltSettings"].as_array().unwrap();
+    // Seeds [11, 12, 13, 14] and speed 5.5 stay intact; depth moved above 35.
+    assert_eq!(preview_settings[3].as_f64(), Some(11.0));
+    assert_eq!(preview_settings[5].as_f64(), Some(12.0));
+    assert_eq!(preview_settings[7].as_f64(), Some(13.0));
+    assert_eq!(preview_settings[9].as_f64(), Some(14.0));
+    assert_eq!(preview_settings[11].as_f64(), Some(5.5));
+    let depth1 = preview_settings[13].as_f64().unwrap();
+    assert!(depth1 > 35.0, "expected dragged depth > 35, got {depth1}");
+    // Verify the live MIDI timeline built from the preview differs from the committed song.
+    let preview_tempo = roll.session.playback_tempo().unwrap();
+    let preview_timeline =
+        MidiTimeline::prepare(candidate.document(), &preview_tempo, 48_000).unwrap();
+    let mut preview_bends = Vec::new();
+    preview_timeline.arrangement_events(0, 48_000, |event| {
+        if let MidiEventKind::Expression {
+            pitch: 60,
+            dimension: ExpressionDimension::Pitch,
+            value,
+            ..
+        } = event.kind
+        {
+            preview_bends.push((event.frame_offset, value));
+        }
+    });
+    assert_ne!(preview_bends, original_bend);
+
+    // Drag further while still holding; preview advances without committing.
+    assert!(roll.frame(vec![Event::PointerMoved(drag_end)]).1.is_empty());
+    let (edit2, _) = await_preview(&mut roll, edit1);
+    assert!(edit2 > edit1);
+    assert!(!roll.session.can_undo());
+
+    // Releasing commits once as a single undo step and clears the live preview.
+    let release_cmds = roll
+        .frame(vec![Event::PointerButton {
+            pos: drag_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }])
+        .1;
+    let committed = await_lilt(&mut roll, release_cmds);
+    assert_eq!(committed.len(), 1);
+    roll.apply(&committed);
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    let committed_settings = roll.notes(0)[0]["mpe"]["liltSettings"].as_array().unwrap();
+    assert_eq!(committed_settings[3].as_f64(), Some(11.0));
+    assert_eq!(committed_settings[5].as_f64(), Some(12.0));
+    assert_eq!(committed_settings[7].as_f64(), Some(13.0));
+    assert_eq!(committed_settings[9].as_f64(), Some(14.0));
+    assert!(committed_settings[13].as_f64().unwrap() >= depth1);
+    assert_ne!(bend_events(&roll, 60), original_bend);
+
+    // One undo restores the original take completely.
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    assert_eq!(bend_events(&roll, 60), original_bend);
+
+    // Pressing Escape during a drag cancels the preview without committing.
+    roll.choose(Key::Escape);
+    assert!(roll.click(roll.at(0.875, 60), Modifiers::NONE).is_empty());
+    let stamp2 = roll.session.stamp();
+    open_lilt(&mut roll);
+    assert!(roll.control("LILT controls ⏵").1.is_empty());
+    let _ = roll.frame(Vec::new());
+    let rect2 = roll.editor.pitch_expression.lilt.slider_rects[1].unwrap();
+    let p2 = pos2(rect2.left() + 35.0, rect2.center().y);
+    let d2 = pos2(rect2.left() + 70.0, rect2.center().y);
+    assert!(roll.frame(vec![Event::PointerMoved(p2)]).1.is_empty());
+    assert!(
+        roll.frame(vec![Event::PointerButton {
+            pos: p2,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }])
+        .1
+        .is_empty()
+    );
+    assert!(roll.frame(vec![Event::PointerMoved(d2)]).1.is_empty());
+    let timeout = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while roll.editor.piano_preview(stamp2).is_none() {
+        assert!(roll.frame(Vec::new()).1.is_empty());
+        assert!(std::time::Instant::now() < timeout);
+        std::thread::yield_now();
+    }
+    assert!(
+        roll.frame(vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }])
+        .1
+        .is_empty()
+    );
+    assert!(roll.editor.piano_preview(stamp2).is_none());
+    assert!(!roll.session.can_undo());
+    assert_eq!(roll.session.document().manifest(), &before);
+}

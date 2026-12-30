@@ -318,16 +318,19 @@ impl Editor {
             return self
                 .pattern
                 .preview(stamp)
-                .map(|(edit, commands)| (edit.wrapping_mul(3).wrapping_add(2), commands));
+                .map(|(edit, commands)| (edit.wrapping_mul(4).wrapping_add(2), commands));
+        }
+        if let Some((edit, commands)) = self.pitch_expression.lilt.preview(stamp) {
+            return Some((edit.wrapping_mul(4).wrapping_add(3), commands));
         }
         self.multi_clip.preview(stamp).map_or_else(
             || {
                 self.tools
                     .generate
                     .audition(stamp)
-                    .map(|(edit, commands)| (edit.wrapping_mul(3), commands))
+                    .map(|(edit, commands)| (edit.wrapping_mul(4), commands))
             },
-            |(edit, commands)| Some((edit.wrapping_mul(3).wrapping_add(1), commands)),
+            |(edit, commands)| Some((edit.wrapping_mul(4).wrapping_add(1), commands)),
         )
     }
 
@@ -1195,11 +1198,13 @@ impl Editor {
         }
         if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {
             let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
-            if let Some(edits) =
-                self.pitch_expression
-                    .lilt
-                    .poll(target, &self.selected_notes, accept)
-            {
+            if let Some(edits) = self.pitch_expression.lilt.poll(
+                ui.ctx(),
+                clips.as_ref(),
+                target,
+                &self.selected_notes,
+                accept,
+            ) {
                 commands.extend(edits);
             }
         } else {
