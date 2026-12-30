@@ -74,20 +74,20 @@ pub(super) fn show(
     if panel.on(1) {
         panel.choice(ui, 0, "Rate", RATES);
     } else {
-        let original = 1000.0 / f64::from(panel.p(2).clamp(0.1, 50.0));
+        let original = (1000.0 / f64::from(panel.p(2).clamp(0.1, 50.0))).clamp(20.0, 1000.0);
         let rate = loc("Rate");
         ui.push_id(2, |ui| {
             ui.horizontal(|ui| {
                 let (changed, response, touch) = crate::mixer::number_response_with_touch(
                     ui,
                     original,
-                    20.0..=10_000.0,
+                    20.0..=1000.0,
                     2.0,
                     0,
                     rate,
                 );
                 panel.automation(ui, &response, 2);
-                let to_hz = |ms: f64| (1000.0 / ms.round().clamp(20.0, 10_000.0)) as f32;
+                let to_hz = |ms: f64| (1000.0 / ms.round().clamp(20.0, 1000.0)) as f32;
                 record_touch(
                     ui,
                     panel.card,
@@ -104,8 +104,19 @@ pub(super) fn show(
         });
     }
     panel.number(ui, 3, "Gate", 100.0, "%", 0);
-    panel.number(ui, 7, "Swing", 100.0, "%", 0);
-    panel.number(ui, 4, "Octaves", 1.0, "", 0);
+    panel.number(ui, 7, "Swing", 50.0, "%", 0);
+    let octaves = panel.i(4);
+    ui.horizontal(|ui| {
+        for choice in 1..=4 {
+            let response = ui.selectable_label(octaves == choice, choice.to_string());
+            panel.automation(ui, &response, 4);
+            if response.clicked() {
+                panel.set(4, choice as f32);
+            }
+        }
+        let label = ui.add(egui::Label::new(loc("Octaves")).truncate());
+        cv_control(ui, &label, 4);
+    });
     panel.toggle(ui, 8, "Hold");
     if ui
         .add_enabled(live.is_some(), egui::Button::new(loc("Restart")))
@@ -333,15 +344,69 @@ fn draw_pattern(ui: &mut Ui, panel: &Panel<'_>, steps: usize) {
     } else {
         "Pattern · preview chord"
     });
+    let octs = panel.i(4).clamp(1, 8) as usize;
+    let cycle = pattern_cycle_len(panel, held.len(), octs);
+    if !panel.mini {
+        let tr = crate::settings::Translation::shared(ui.ctx());
+        ui.small(tr.format(
+            "{0} notes · {1} oct · cycle {2} steps",
+            &[
+                &held.len().to_string(),
+                &octs.to_string(),
+                &cycle.to_string(),
+            ],
+        ));
+    }
     let accent = panel.accent(ui);
     let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
     let (response, painter) =
         graphs::plot(ui, if panel.mini { 76.0 } else { 124.0 }, Sense::hover());
-    let r = response.rect.shrink(3.0);
-    let low = columns.iter().flatten().copied().min().unwrap_or(48);
-    let high = columns.iter().flatten().copied().max().unwrap_or(59);
-    let height = r.height() / (high - low + 1) as f32;
+    let full = response.rect.shrink(3.0);
+    let gutter = if panel.mini { 0.0 } else { 28.0 };
+    let r = Rect::from_min_max(
+        pos2((full.left() + gutter).min(full.right() - 1.0), full.top()),
+        full.right_bottom(),
+    );
+    let root_pc = held.iter().copied().min().unwrap_or(48).rem_euclid(12);
+    let mut rows: Vec<i32> = (0..octs)
+        .flat_map(|o| held.iter().map(move |&p| p + 12 * o as i32))
+        .chain(columns.iter().flatten().copied())
+        .filter(|p| (0..128).contains(p))
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows.reverse();
+    if rows.is_empty() {
+        rows.push(60);
+    }
+    let height = r.height() / rows.len() as f32;
     let width = r.width() / steps as f32;
+    let stripe = ui.visuals().faint_bg_color;
+    for (row_index, &p) in rows.iter().enumerate() {
+        let is_root = p.rem_euclid(12) == root_pc;
+        let top = r.top() + row_index as f32 * height;
+        if is_root {
+            painter.rect_filled(
+                Rect::from_min_size(pos2(r.left(), top), egui::vec2(r.width(), height)),
+                0.0,
+                stripe,
+            );
+        }
+        if !panel.mini && (rows.len() <= 8 || is_root) {
+            let ink = if is_root {
+                ui.visuals().text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            painter.text(
+                pos2(r.left() - 4.0, top + height * 0.5),
+                egui::Align2::RIGHT_CENTER,
+                pitch(p),
+                egui::FontId::proportional(9.0),
+                ink,
+            );
+        }
+    }
     for (i, notes) in columns.iter().enumerate() {
         let left = r.left() + i as f32 * width;
         let swing = if i % 2 == 1 {
@@ -365,7 +430,10 @@ fn draw_pattern(ui: &mut Ui, panel: &Panel<'_>, steps: usize) {
         let sub = width / ratchets as f32;
         let length = sub * panel.p(3) * panel.p(29 + i).max(0.05);
         for &p in notes {
-            let y = r.bottom() - ((p - low) as f32 + 0.9) * height;
+            let Some(row_index) = rows.iter().position(|&row| row == p) else {
+                continue;
+            };
+            let y = r.top() + (row_index as f32 + 0.1) * height;
             let color = if now {
                 accent
             } else {
@@ -383,7 +451,9 @@ fn draw_pattern(ui: &mut Ui, panel: &Panel<'_>, steps: usize) {
             }
         }
     }
-    if let Some(pointer) = response.hover_pos() {
+    if let Some(pointer) = response.hover_pos()
+        && pointer.x >= r.left()
+    {
         let slot = (((pointer.x - r.left()) / width) as usize).min(steps - 1);
         if !columns[slot].is_empty() {
             let title = columns[slot]
@@ -393,6 +463,22 @@ fn draw_pattern(ui: &mut Ui, panel: &Panel<'_>, steps: usize) {
                 .join(", ");
             response.on_hover_text(format!("Step {} · {title}", slot + 1));
         }
+    }
+}
+
+fn pattern_cycle_len(panel: &Panel<'_>, held: usize, octaves: usize) -> usize {
+    let mode = panel.i(5);
+    let order = panel.i(6);
+    let passes = match mode {
+        2 if octaves >= 2 => 2 * octaves - 2,
+        3 => 1,
+        _ => octaves,
+    };
+    let range = (held * passes).min(256);
+    if matches!(order, 2 | 7) {
+        (2 * range).saturating_sub(2).clamp(1, 256)
+    } else {
+        range.max(1)
     }
 }
 

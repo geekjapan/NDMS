@@ -41,7 +41,8 @@ pub trait PluginBackend {
             "backend has no parameter formatter".into(),
         ))
     }
-    fn take_last_touched(&self) -> Option<u32> {
+    /// The parameter that the plug-in's own editor changed last. The host's changes do not count.
+    fn take_last_touched(&mut self) -> Option<u32> {
         None
     }
     fn set_automatic_sleep(&mut self, _automatic: bool) -> Result<(), PluginError> {

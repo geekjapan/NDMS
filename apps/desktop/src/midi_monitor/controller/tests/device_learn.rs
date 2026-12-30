@@ -828,10 +828,9 @@ fn instrument_cards_learn_their_controls_and_the_small_card_has_no_button() {
         if !button {
             continue;
         }
-        assert!(
-            click(&mut monitor, &session, parameters[index].id),
-            "{kind}"
-        );
+        // The Synth's card shows the names of Synth.cpp:65-68 at ea4778c2.
+        let name = ndms_instruments::parameter_name(kind, index).unwrap_or(parameters[index].id);
+        assert!(click(&mut monitor, &session, name), "{kind}");
         for value in [0, 127] {
             let edits = poll(
                 &mut monitor.controller,

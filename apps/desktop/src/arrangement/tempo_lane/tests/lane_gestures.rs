@@ -152,6 +152,7 @@ fn tempo() -> (Harness, Rect) {
         {"beat": 0.0, "value": 100.0}, {"beat": 4.0, "value": 140.0}, {"beat": 8.0, "value": 100.0}
     ]}]});
     let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.rows_of_72();
     let canvas = ui.canvas();
     (ui, canvas)
 }

@@ -204,7 +204,7 @@ mod tests {
                         sink: stream.audio.remove(0),
                     }],
                     None,
-                    Some(clock.clone().after_count_in(count_in)),
+                    Some(clock.clone().after_count_in(count_in as u64)),
                 )
                 .unwrap();
 

@@ -4,58 +4,10 @@
 use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_engine::TwinInput;
-use ndms_racks::RackKind;
 use ndms_session::twin::{TwinEdit, TwinSequenceEdit};
 use std::sync::Arc;
 
 use super::Controls;
-
-/// The live keys of the track, as they reach this Twin.
-#[derive(Clone, Copy)]
-pub(in super::super) struct Keys<'a> {
-    pub input: &'a Arc<TwinInput>,
-    /// The racks in between, from the track inwards.
-    pub gates: &'a [Gate],
-}
-
-/// The notes that a rack hands to one of its chains.
-#[derive(Clone, Copy)]
-pub(in super::super) enum Gate {
-    Layer { key: [i32; 2], velocity: [i32; 2] },
-    Pad { trigger: i32, tune: i32 },
-}
-
-impl Gate {
-    pub(in super::super) fn new(rack: RackKind, chain: &ndms_racks::Chain) -> Self {
-        if rack == RackKind::Drum {
-            Self::Pad {
-                trigger: chain.trigger,
-                tune: chain.tune.clamp(-48, 48),
-            }
-        } else {
-            Self::Layer {
-                key: chain.key,
-                velocity: chain.velocity,
-            }
-        }
-    }
-
-    /// The pitch behind the gate. A release has velocity 0.
-    fn pass(self, pitch: u8, velocity: u8) -> Option<u8> {
-        let note = i32::from(pitch);
-        let within = |[low, high]: [i32; 2], value| (low..=high).contains(&value);
-        match self {
-            Self::Layer {
-                key,
-                velocity: range,
-            } => (within(key, note) && (velocity == 0 || within(range, i32::from(velocity))))
-                .then_some(pitch),
-            Self::Pad { trigger, tune } => {
-                (note == trigger).then(|| (note + tune).clamp(0, 127) as u8)
-            }
-        }
-    }
-}
 
 #[derive(Clone, Default)]
 struct Recorder {
@@ -67,25 +19,19 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn poll(&mut self, keys: Keys<'_>, length: u8) -> Option<Vec<(u8, Vec<u8>, u8)>> {
-        let input = keys.input;
+    fn poll(&mut self, input: &Arc<TwinInput>, length: u8) -> Option<Vec<(u8, Vec<u8>, u8)>> {
         let Some((previous, cursor)) = &mut self.reader else {
             self.reader = Some((input.clone(), input.cursor()));
             return Some(Vec::new());
         };
+        let mut played = previous.read(cursor)?;
         if !Arc::ptr_eq(previous, input) {
             *previous = input.clone();
             *cursor = 0;
+            played.extend(input.read(cursor)?);
         }
         let mut rows = Vec::new();
-        for (pitch, velocity) in input.read(cursor)? {
-            let Some(pitch) = keys
-                .gates
-                .iter()
-                .try_fold(pitch, |pitch, gate| gate.pass(pitch, velocity))
-            else {
-                continue;
-            };
+        for (pitch, velocity) in played {
             let bit = 1u128 << pitch;
             if velocity > 0 {
                 self.down |= bit;
@@ -114,7 +60,7 @@ pub(super) fn show(
     controls: &mut Controls<'_>,
     pattern: u8,
     length: u8,
-    keys: Option<Keys<'_>>,
+    input: Option<&Arc<TwinInput>>,
 ) -> Option<u8> {
     let key = ui.id().with(("record", pattern));
     let frame = ui.ctx().cumulative_frame_nr();
@@ -127,7 +73,7 @@ pub(super) fn show(
         .map(|(_, rec)| rec);
     if ui
         .add_enabled(
-            keys.is_some() || rec.is_some(),
+            input.is_some() || rec.is_some(),
             egui::Button::selectable(rec.is_some(), loc("Record")),
         )
         .on_hover_text(
@@ -145,8 +91,8 @@ pub(super) fn show(
     if rec.cursor >= length {
         rec.cursor = 0;
     }
-    if let Some(keys) = keys {
-        match rec.poll(keys, length) {
+    if let Some(input) = input {
+        match rec.poll(input, length) {
             Some(rows) if !rows.is_empty() => controls.edit(TwinEdit::Sequence {
                 pattern,
                 change: TwinSequenceEdit::Record(rows),

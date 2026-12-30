@@ -10,6 +10,7 @@ use std::sync::{
 
 use ndms_effects::{ActionSender, EffectObserver, Frame};
 use ndms_instruments::{Instrument, MosaicReadback, PitchWheel};
+use ndms_midi::MidiEvent;
 use ndms_midi_effects::{MidiChain, MidiEffectObserver};
 
 pub use activity::{BlockPeak, ChainDevice};
@@ -93,6 +94,7 @@ impl RackReadback {
         Some(self.0.voices.get(chain)?.sampler_position())
     }
 
+    /// Where an LFO of the chain's instrument is, with a negative phase while it rests.
     pub fn lfo_playback(
         &self,
         chain: usize,
@@ -100,6 +102,11 @@ impl RackReadback {
         lfo: usize,
     ) -> Option<ndms_instruments::LfoPlayback> {
         self.0.voices.get(chain)?.lfo_playback(part, lfo)
+    }
+
+    /// The notes a Twin on the chain gets, for its step record.
+    pub fn twin_input(&self, chain: usize) -> Option<&Arc<ndms_instruments::TwinInput>> {
+        self.0.voices.get(chain)?.twin_input()
     }
 
     /// Readback from the addressed MIDI effect instance.
@@ -164,8 +171,14 @@ impl RackReadback {
             .map_or(0, |voices| voices.held_notes(output))
     }
 
-    pub(crate) fn update_voices(&self, chain: usize, instrument: &Instrument, sampler: bool) {
-        self.0.voices[chain].update(instrument, sampler);
+    pub(crate) fn update_voices(
+        &self,
+        chain: usize,
+        instrument: &Instrument,
+        sampler: bool,
+        events: &[MidiEvent],
+    ) {
+        self.0.voices[chain].update(instrument, sampler, events);
     }
 
     pub(crate) fn select(&self, value: f32) {

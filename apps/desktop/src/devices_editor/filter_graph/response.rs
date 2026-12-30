@@ -13,7 +13,11 @@ pub(super) fn choices(slug: &str) -> &'static [&'static str] {
 pub(super) struct Filter {
     pub(super) cutoff: (usize, f64),
     pub(super) resonance: (usize, f64),
+    /// Decibels at the top and the bottom of the plot.
+    pub(super) decibels: [f64; 2],
     span: [f64; 2],
+    /// The Synth's envelope amount on the cutoff, -1 to 1.
+    pub(super) sweep: Option<f64>,
     model: Model,
 }
 
@@ -83,6 +87,12 @@ impl Filter {
             })
         };
 
+        let decibels = match slug {
+            "monolith" => [24.0, -36.0],
+            "twin" => [18.0, -36.0],
+            "sampler" | "mosaic" | "consort" | "pentad" => [18.0, -42.0],
+            _ => [12.0, -48.0],
+        };
         let (cutoff, resonance, span, model) = match (slug, selected) {
             ("volt", 0) => (
                 "fil1freq",
@@ -177,7 +187,9 @@ impl Filter {
                 return Some(Self {
                     cutoff,
                     resonance,
+                    decibels,
                     span: [20.0, 20_000.0],
+                    sweep: None,
                     model: Model::Twin {
                         mm_cutoff: 20.0 * 1000.0_f64.powf(side("mmcut")?),
                         mm_resonance: side("mmres")?,
@@ -190,10 +202,16 @@ impl Filter {
             }
             _ => return None,
         };
+        let sweep = (slug == "synth" && !matches!(model, Model::Svf { mode: 0, .. }))
+            .then(|| get("filenv").map(|value| (value - 0.5) * 2.0))
+            .flatten()
+            .filter(|amount| amount.abs() > 0.01);
         Some(Self {
             cutoff: parameter(cutoff)?,
             resonance: parameter(resonance)?,
+            decibels,
             span,
+            sweep,
             model,
         })
     }
@@ -218,16 +236,24 @@ impl Filter {
                 damping_range,
             } => {
                 let damping = 2.0 - damping_range * resonance;
-                let den = (1.0 - w * w).hypot(damping * w);
-                let gain = match mode {
-                    0 => 1.0,
-                    1 => 1.0 / den,
-                    2 => w * w / den,
-                    3 => w / den,
-                    4 => (1.0 - w * w).abs() / den,
-                    _ => (1.0 - w * w).hypot(2.0 * w) / den,
+                let gain = |w: f64| {
+                    let den = (1.0 - w * w).hypot(damping * w);
+                    let gain = match mode {
+                        0 => 1.0,
+                        1 => 1.0 / den,
+                        2 => w * w / den,
+                        3 => w / den,
+                        4 => (1.0 - w * w).abs() / den,
+                        _ => (1.0 - w * w).hypot(2.0 * w) / den,
+                    };
+                    gain.powi(stages)
                 };
-                gain.powi(stages)
+                // Up to four octaves, within the graph (SynthViz.cs:363-368 at ea4778c2).
+                let swept = self.sweep.map(|amount| {
+                    let opened = (cutoff * (amount * 4.0).exp2()).clamp(self.span[0], self.span[1]);
+                    gain(hz / opened)
+                });
+                return Response::new(gain(w), None, swept);
             }
             Model::Monolith { bass_compensation } => {
                 let low = ladder(w / 1.35, 4.2 * resonance, 4).scale(1.0 + 0.7 * resonance);
@@ -253,7 +279,8 @@ impl Filter {
                 high_pass,
                 bass_compensation,
             } => {
-                let feedback = 4.3 * resonance;
+                // ConsortViews.cs:215-225 at ea4778c2.
+                let feedback = 4.3 * 0.95 * resonance;
                 let gain = 1.0 + if bass_compensation { feedback } else { 0.0 };
                 let left =
                     ladder(w, feedback, 4).abs() * gain * if high_pass { w.powi(4) } else { 1.0 };
@@ -279,7 +306,8 @@ impl Filter {
                     Complex(mode - 2.0 - w_mm * w_mm, 0.0)
                 };
                 let mm = numerator.divide(Complex(1.0 - w_mm * w_mm, damping * w_mm));
-                let ld = ladder(w / 1.35, 4.0 * resonance, tap).scale(1.0 + 0.7 * resonance);
+                // TwinViews.cs:307-311 at ea4778c2.
+                let ld = ladder(w, 4.0 * resonance, tap);
                 let mm_routed = mm.scale(1.0 - balance);
                 let mixed = ld
                     .multiply(Complex(balance, 0.0).add(mm_routed.scale(1.0 - route)))

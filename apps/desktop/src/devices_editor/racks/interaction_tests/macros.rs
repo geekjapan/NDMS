@@ -458,7 +458,8 @@ fn mapping_instrument_and_midi_controls_uses_their_raw_slots_and_survives_foldin
     for label in ["Scale", "Chain 1", "Chain 1", "Pendulum"] {
         assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
     }
-    let rate = click(&ctx, &mut editor, &session, track, "rate · normalized");
+    // Pendulum names it so (PendulumSynth.cpp:91).
+    let rate = click(&ctx, &mut editor, &session, track, "Motion Rate");
     apply(&mut session, &rate);
     let both = session.rack_state(rack).unwrap();
     assert_eq!(

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering::Relaxed},
+};
 
 use ndms_effects::{ActionSender, DeviceTelemetryPolicy};
 use ndms_instruments::{
-    GRAIN_SCOPE_VALUES, Instrument, InstrumentScope, MosaicReadback, PitchWheel,
+    GRAIN_SCOPE_VALUES, Instrument, InstrumentScope, MosaicReadback, PitchWheel, TwinInput,
 };
+use ndms_midi::MidiEvent;
 use ndms_transport::Exchange;
 
 const MIDI_PITCHES: usize = 128;
@@ -21,6 +25,7 @@ pub(super) struct VoiceReadback {
     mosaic: Option<MosaicReadback>,
     pitch_wheel: Option<PitchWheel>,
     actions: Option<ActionSender>,
+    twin: Option<Arc<TwinInput>>,
 }
 
 impl VoiceReadback {
@@ -54,6 +59,7 @@ impl VoiceReadback {
                 .map(|_| GrainScope::new()),
             mosaic: instrument.and_then(Instrument::mosaic_readback).cloned(),
             actions,
+            twin: instrument.and_then(TwinInput::observe),
         }
     }
 
@@ -71,6 +77,10 @@ impl VoiceReadback {
         lfo: usize,
     ) -> Option<ndms_instruments::LfoPlayback> {
         self.synth_scope.as_ref()?.lfo_playback(part, lfo)
+    }
+
+    pub(super) fn twin_input(&self) -> Option<&Arc<TwinInput>> {
+        self.twin.as_ref()
     }
 
     pub(super) fn mosaic(&self) -> Option<&MosaicReadback> {
@@ -109,7 +119,10 @@ impl VoiceReadback {
         })
     }
 
-    pub(super) fn update(&self, instrument: &Instrument, sampler: bool) {
+    pub(super) fn update(&self, instrument: &Instrument, sampler: bool, events: &[MidiEvent]) {
+        if let Some(input) = &self.twin {
+            input.publish(events);
+        }
         self.active
             .store(instrument.active_voices().map_or(-1, |n| n as i32), Relaxed);
         let mut pitches = [0; MIDI_PITCHES];
@@ -140,6 +153,9 @@ impl VoiceReadback {
         }
         if let Some(grain) = &self.grain {
             grain.publish(&[0.0; 2]);
+        }
+        if let Some(input) = &self.twin {
+            input.interrupt();
         }
     }
 

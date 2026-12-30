@@ -13,7 +13,7 @@ mod session;
 
 pub use bus_capture::{BusCapture, BusCaptureFault, BusCaptureStartError};
 pub use click::ClickPreview;
-pub use count_in::{CountInError, CountInMixer};
+pub use count_in::{CountInClock, CountInError, CountInMixer, CountInTempo};
 pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
 
 use std::any::Any;
@@ -341,7 +341,9 @@ struct Graph {
 enum GraphPosition {
     Sample,
     Beat,
+    Tempo,
     ListenerTempo,
+    TakeTempo,
     StrataTempo {
         source_renderer: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -1038,6 +1040,16 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Beat)
     }
 
+    /// Install a tempo edit at the next block. The playhead keeps its sample, or its beat while a
+    /// manual tempo leads over the Tempo lane before or after the edit.
+    pub fn publish_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::Tempo)
+    }
+
     /// Replace a listener's temporary mix or transport on the current revision.
     /// The caller keeps track order, devices and media unchanged. A changed loop
     /// needs a seek at the current beat to arm the replacement window.
@@ -1085,6 +1097,20 @@ impl Control {
             return Err(PublishError::Recording);
         }
         self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
+    }
+
+    /// Install a tempo-only edit under the running take. Its bus and Session pass continue on the
+    /// next graph from the same rendered sample. A count-in that the callback has started keeps
+    /// the beats that are left and changes its speed.
+    pub fn publish_take_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        if self.count_in_pending() && !self.count_in.admit_tempo() {
+            return Err(PublishError::Recording);
+        }
+        self.publish_graph(stamp, renderer, GraphPosition::TakeTempo)
     }
 
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
@@ -1506,7 +1532,7 @@ impl Control {
             self.play();
             return Ok(());
         }
-        self.schedule_count_in(frames, mixer, None)
+        self.schedule_count_in(frames.into(), mixer, None)
     }
 
     /// Seek and count in on the matching Arrangement graph before the first recording sample.
@@ -1514,10 +1540,10 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
         frame: u64,
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
     ) -> Result<(), CountInError> {
-        self.arm_arrangement_take(stamp, frame, frames, mixer, false)
+        self.arm_arrangement_take(stamp, frame, clock, mixer, false)
             .map(|_| ())
     }
 
@@ -1526,7 +1552,7 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
         frame: u64,
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
         follow_session: bool,
     ) -> Result<Option<SessionPass>, CountInError> {
@@ -1538,12 +1564,15 @@ impl Control {
             .transpose()
             .map_err(|_| CountInError::IdExhausted)?;
         self.schedule_count_in(
-            frames,
+            clock.into(),
             mixer,
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
                 frame,
-                start: count_in::Start::Arrangement(session.map(|id| (stamp, id))),
+                start: count_in::Start::Arrangement {
+                    pass: session.map(|id| ((stamp, id), frame)),
+                    loops: false,
+                },
             }),
         )?;
         Ok(session.map(|id| self.session.pass(id)))
@@ -1557,14 +1586,14 @@ impl Control {
         stamp: GraphStamp,
         frame: u64,
         slot: (usize, usize),
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
     ) -> Result<(), CountInError> {
         if stamp != self.intent.stamp {
             return Err(CountInError::Stale);
         }
         self.schedule_count_in(
-            frames,
+            clock.into(),
             mixer,
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
@@ -1576,7 +1605,7 @@ impl Control {
 
     fn schedule_count_in(
         &mut self,
-        frames: u64,
+        clock: CountInClock,
         mixer: Box<CountInMixer>,
         boundary: Option<count_in::Boundary>,
     ) -> Result<(), CountInError> {
@@ -1584,9 +1613,10 @@ impl Control {
             return Err(CountInError::Closed);
         }
         let version = self.intent.count_in_version.wrapping_add(1);
-        self.count_in.request(version, mixer, boundary)?;
+        let frames = clock.frames();
+        self.count_in.request(version, clock, mixer, boundary)?;
         if let Some(boundary) =
-            boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement(_)))
+            boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement { .. }))
         {
             self.intent.position = SeekPosition::Frame(boundary.frame);
             self.intent.seek_version = self.intent.seek_version.wrapping_add(1);
@@ -2482,8 +2512,10 @@ impl AudioEndpoint {
                 Ok(true)
             };
             let cold_tempo = can_defer
-                && (matches!(graph.position, GraphPosition::ListenerTempo)
-                    || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+                && (matches!(
+                    graph.position,
+                    GraphPosition::ListenerTempo | GraphPosition::TakeTempo
+                ) || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
                     if source_renderer == current.render_stamp
                         && current.renderer.has_strata(effect)))
                 && !graph
@@ -2614,10 +2646,7 @@ impl AudioEndpoint {
                     _ => false,
                 };
             let position = if same_generation {
-                if matches!(
-                    graph.position,
-                    GraphPosition::Beat | GraphPosition::StrataTempo { .. }
-                ) {
+                if matches!(graph.position, GraphPosition::Beat) {
                     graph
                         .renderer
                         .arrangement_frame_at(current.renderer.session_beat())
@@ -2629,13 +2658,17 @@ impl AudioEndpoint {
                 self.playing = false;
                 0
             };
-            self.session.event(
-                current.stamp,
-                SessionEventKind::GraphReplaced {
-                    next: graph.stamp,
-                    frame: outgoing_position,
-                },
-            );
+            let carries_take =
+                same_generation && matches!(graph.position, GraphPosition::TakeTempo);
+            if !carries_take {
+                self.session.event(
+                    current.stamp,
+                    SessionEventKind::GraphReplaced {
+                        next: graph.stamp,
+                        frame: outgoing_position,
+                    },
+                );
+            }
             let continued_sound = if same_generation {
                 match graph.position {
                     GraphPosition::Session
@@ -2667,11 +2700,20 @@ impl AudioEndpoint {
                             }
                         }),
                     )),
-                    GraphPosition::ListenerTempo => Some(std::panic::catch_unwind(
+                    GraphPosition::Tempo
+                    | GraphPosition::ListenerTempo
+                    | GraphPosition::TakeTempo => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
-                            graph
-                                .renderer
-                                .continue_session_tempo_from(&mut current.renderer);
+                            if matches!(graph.position, GraphPosition::Tempo) {
+                                graph.renderer.seek_for_tempo_install(&current.renderer);
+                            } else {
+                                graph
+                                    .renderer
+                                    .continue_session_tempo_from(&mut current.renderer);
+                            }
+                            if self.playing {
+                                graph.renderer.wrap_passed_loop(&current.renderer);
+                            }
                         }),
                     )),
                     GraphPosition::StrataTempo {
@@ -2684,7 +2726,10 @@ impl AudioEndpoint {
                                     .renderer
                                     .continue_strata_tempo_from(&mut current.renderer, effect)
                             {
-                                graph.renderer.seek_for_graph_install(position);
+                                graph.renderer.seek_for_tempo_install(&current.renderer);
+                            }
+                            if self.playing {
+                                graph.renderer.wrap_passed_loop(&current.renderer);
                             }
                         },
                     ))),
@@ -2738,6 +2783,22 @@ impl AudioEndpoint {
             } else {
                 None
             };
+            if carries_take && matches!(continued_sound, Some(Ok(()))) {
+                // Whoever reads the event finds the count-in's change in its clock.
+                self.count_in.carry_tempo(
+                    graph.renderer.session_bpm() / current.renderer.session_bpm(),
+                    (graph.render_stamp, graph.renderer.position()),
+                    current.renderer.loop_armed(),
+                );
+                self.session.carry_tempo(
+                    current.stamp,
+                    &current.renderer,
+                    outgoing_position,
+                    graph.stamp,
+                    &graph.renderer,
+                );
+                self.bus.carry(current.render_stamp, graph.render_stamp);
+            }
             graph
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);
@@ -2782,11 +2843,8 @@ impl AudioEndpoint {
         let arrangement_running = self.playing && !stopped;
         let resting = !self.playing && !stopped;
         if intent.stamp.generation == active.generation {
-            self.count_in.sync(
-                intent.count_in_version,
-                intent.count_in_frames,
-                intent.count_in_enabled,
-            );
+            self.count_in
+                .sync(intent.count_in_version, intent.count_in_enabled);
             let playing = intent.playing && !self.count_in.is_active() && !self.count_in.rejected;
             if self.seek_version != intent.seek_version {
                 if !self.run_renderer(|renderer, session, stamp, _| {
@@ -2844,7 +2902,7 @@ impl AudioEndpoint {
         let arrangement_running = arrangement_running
             || matches!(
                 self.count_in.boundary().map(|b| b.start),
-                Some(count_in::Start::Arrangement(_))
+                Some(count_in::Start::Arrangement { .. })
             );
         for _ in 0..requests {
             let Some(request) = self.session.next(|request| {
@@ -2987,12 +3045,16 @@ impl AudioEndpoint {
                 && let Some(boundary) = boundary
             {
                 match boundary.start {
-                    count_in::Start::Arrangement(Some((stamp, id))) => {
+                    count_in::Start::Arrangement { pass, loops } => {
                         self.run_renderer(|renderer, session, _, _| {
-                            session.capture_slots(renderer, stamp, Some(id));
+                            if loops {
+                                renderer.enter_loop();
+                            }
+                            if let Some((pass, armed)) = pass {
+                                session.open_take(renderer, pass, armed);
+                            }
                         });
                     }
-                    count_in::Start::Arrangement(None) => {}
                     count_in::Start::Slot(track, scene) => {
                         let mut launched = false;
                         self.run_renderer(|renderer, _, _, _| {

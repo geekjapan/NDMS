@@ -164,8 +164,8 @@ fn new_track_drop_scrolls_past_the_source_and_leaves_implicit_partners_alone() {
         8. + HEADER + 2. * 28.,
         8. + OVERVIEW + sections::HEIGHT + RULER + ROW + 20.,
     );
-    // The Return row stays above Master at the bottom (ArrangementView.cs:223).
-    let end = pos2(start.x, 500. - 8. - 2. * ROW - 6.);
+    // The Return row stays above Master at the bottom (ArrangementView.cs:223), both at FOOTER_ROW.
+    let end = pos2(start.x, 500. - 8. - 2. * sizing::FOOTER_ROW - 6.);
     press(&mut app, &ctx, 0., start);
     for i in 1..=90 {
         frame(
@@ -305,9 +305,10 @@ fn render_sampler_drop(document: &ProjectDocument, bpm: u32) -> Vec<[f32; 2]> {
 }
 
 fn drop_on_instrument(app: &mut Desktop, ctx: &Context) {
+    // The middle of the title band, clear of the fade handles under it.
     let clip = pos2(
         8. + HEADER + 1.5 * 28.,
-        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 9.,
     );
     let sampler = clip + vec2(18., ROW);
     let start = ctx.input(|input| input.time) + 1.;
@@ -485,7 +486,8 @@ fn f0904_reverse_trim_reveals_the_original_samples_in_preview_and_after_undo_red
     press(&mut app, &ctx, 0., edge);
     frame(&mut app, &ctx, 0.1, vec![Event::PointerMoved(end)]);
     wait_for_peaks(&mut app, &ctx, 0.15, |o| {
-        has_separate_peaks(o, themed(AMBER).gamma_multiply(140. / 255.), x, 8.)
+        // The clip itself shows them (ArrangementView.LaneControl.cs 2359-2416).
+        has_separate_peaks(o, ink, x, 8.)
     });
     assert_eq!(session(&app).document().manifest(), &before);
     frame(&mut app, &ctx, 0.2, vec![pointer(end, false)]);
@@ -565,6 +567,8 @@ fn audio_edge_drag_trims_warp_and_loop_without_moving_the_source_or_its_markers(
         );
         let end = start + vec2((delta * 128.) as f32, 0.);
         for time in [0., 1.] {
+            // Rest on the edge first, so the clip's name tip does not open under the press.
+            frame(&mut app, &ctx, time, vec![Event::PointerMoved(start)]);
             press(&mut app, &ctx, time, start);
             frame(&mut app, &ctx, time + 0.25, vec![Event::PointerMoved(end)]);
             assert_eq!(session(&app).document().manifest(), &before);

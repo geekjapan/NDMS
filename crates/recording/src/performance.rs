@@ -4,9 +4,10 @@
 
 use std::ops::Range;
 
+use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::RecordingError;
+use crate::{RecordingError, SessionTempoAnchor};
 
 const EPS: f64 = 1e-9;
 const MAX_REPETITIONS: usize = 65_536;
@@ -17,6 +18,32 @@ pub struct SessionSpan {
     pub end_beat: f64,
     pub phase: f64,
     pub gain: f32,
+}
+
+impl SessionSpan {
+    /// The part in `frames` of a slot launched on frame `launch`. A tempo edit moves the playhead
+    /// from `start_beat` to `end_beat` in one step, while the slot runs on its own beat counter.
+    pub fn played(
+        launch: u64,
+        frames: Range<u64>,
+        capture: Option<ndms_midi::SlotCapture>,
+        start_beat: f64,
+        end_beat: f64,
+        (anchors, rate, fallback): (&[SessionTempoAnchor], u32, &TempoMap),
+    ) -> Self {
+        let beats = |frames| SessionTempoAnchor::played_beats(anchors, frames, rate, fallback);
+        Self {
+            start_beat,
+            end_beat: if end_beat > start_beat {
+                end_beat
+            } else {
+                // A slower tempo took the playhead back past the start.
+                start_beat + beats(frames.clone())
+            },
+            phase: capture.map_or(0.0, |capture| capture.phase()) + beats(launch..frames.start),
+            gain: capture.map_or(1.0, |capture| capture.gain()),
+        }
+    }
 }
 
 /// An exact transport-loop boundary on the uninterrupted Session recording clock.
