@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::{Duration, Instant};
-
 use super::*;
 
 fn key_click(ctx: &Context, desktop: &mut Desktop, label: &str) -> egui::FullOutput {
@@ -322,8 +320,11 @@ fn device_preview_respects_a_silent_output_and_leaves_the_song_clock_stopped() {
         .playback
         .prepare_test_output(&ctx, &workspace.session, None)
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !desktop.playback.studio_ready(&workspace.session) {
+    for _ in 0..600 {
+        if desktop.playback.studio_ready(&workspace.session) {
+            break;
+        }
+        desktop.playback.wait_for_prepared_graph();
         desktop.playback.tick(
             &ctx,
             &mut workspace.session,
@@ -332,27 +333,30 @@ fn device_preview_respects_a_silent_output_and_leaves_the_song_clock_stopped() {
             Default::default(),
             |launch| desktop.scripts.launched(&ctx, launch),
         );
-        assert!(
-            Instant::now() < deadline,
-            "software-only output did not start"
-        );
-        std::thread::sleep(Duration::from_millis(1));
+        assert_eq!(desktop.playback.error, None);
     }
+    assert!(
+        desktop.playback.studio_ready(&workspace.session),
+        "software-only output did not start"
+    );
     assert!(!desktop.playback.browser_preview_output_available());
     desktop.playback.beat = 7.5;
 
     key_click(&ctx, &mut desktop, "MIDI Effects");
     key_click(&ctx, &mut desktop, "Preview Arp");
     desktop.poll_panels(&ctx);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while desktop.browser.audition.is_some() {
+    for _ in 0..8 {
+        if let Some(audition) = &mut desktop.browser.audition {
+            audition.wait_until_prepared();
+        } else {
+            break;
+        }
         desktop.poll_panels(&ctx);
-        assert!(
-            Instant::now() < deadline,
-            "preview did not report silent output"
-        );
-        std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(
+        desktop.browser.audition.is_none(),
+        "preview did not report silent output"
+    );
     assert!(
         matches!(&desktop.browser.notice, Some(Err(error)) if error.contains("Connect an audio output"))
     );
@@ -427,14 +431,12 @@ fn browser_preview_auto_off_keeps_a_focused_selection_silent_and_prefetches_one_
         .next
         .clone()
         .expect("next visible preview");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while browser.preset_preview.cached(&next, generation).is_none() {
-        browser
-            .preset_preview
-            .warm(&ctx, browser.audition.as_ref(), generation);
-        assert!(Instant::now() < deadline, "neighbor did not render");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    browser.preset_preview.wait_until_warm_cached(
+        &ctx,
+        browser.audition.as_ref(),
+        &next,
+        generation,
+    );
     assert!(browser.audition.is_none());
     let output = desktop_draw(&ctx, &mut desktop, vec![]);
     let auto = control(&output, "Auto preview", accesskit::Action::Click).unwrap();

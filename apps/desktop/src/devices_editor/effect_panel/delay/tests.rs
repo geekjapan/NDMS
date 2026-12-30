@@ -248,6 +248,7 @@ fn sounding_effect(kind: u32) -> (Effect, EffectObserver) {
 
 #[test]
 fn bypass_scrolls_the_last_echo_history_until_the_resumed_card_has_a_new_hit() {
+    let _clock = ndms_effects::HeldMeterClock::hold();
     for (kind, label) in [(2, "8 kHz · Your tail"), (3, "Your echoes")] {
         let ctx = test_context();
         let mut song = session(kind);
@@ -334,6 +335,7 @@ fn process(effect: &mut Effect, frames: &mut [[f32; 2]]) {
 // Nota keeps one Reverb, and its rings, across parameter edits and bypass.
 #[test]
 fn measured_tail_survives_an_edit_while_its_graph_is_rebuilt() {
+    let _clock = ndms_effects::HeldMeterClock::hold();
     let ctx = test_context();
     let mut song = session(2);
     let device = song
@@ -406,6 +408,7 @@ fn an_edit_during_held_input_is_not_a_new_onset() {
 
 #[test]
 fn measured_tail_keeps_updating_behind_the_tone_tab_and_freeze() {
+    let _clock = ndms_effects::HeldMeterClock::hold();
     for frozen in [false, true] {
         let ctx = test_context();
         let mut song = session(2);
@@ -453,6 +456,7 @@ fn measured_tail_keeps_updating_behind_the_tone_tab_and_freeze() {
 #[test]
 fn bypassed_tail_history_outlives_a_pass_that_does_not_draw_the_card() {
     // Every window ends its own pass, so another window can finish one between two cards.
+    let _clock = ndms_effects::HeldMeterClock::hold();
     let ctx = test_context();
     let mut song = session(2);
     let device = song
@@ -475,6 +479,7 @@ fn bypassed_tail_history_outlives_a_pass_that_does_not_draw_the_card() {
 
 #[test]
 fn synthetic_audio_reaches_both_graphs_and_partial_scopes_leave_them_editable() {
+    let _clock = ndms_effects::HeldMeterClock::hold();
     for (kind, tab, history, spectrum) in [
         (2, "Tone · Mod", "8 kHz · Your tail", "Tail spectrum"),
         (3, "Filter", "Your echoes", "Echo spectrum"),

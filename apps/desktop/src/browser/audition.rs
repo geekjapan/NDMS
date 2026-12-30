@@ -1787,6 +1787,31 @@ impl Panel {
             .find(|item| &item.plan == plan && item.generation == generation)
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_until_warm_cached(
+        &mut self,
+        ctx: &Context,
+        active: Option<&Audition>,
+        plan: &Plan,
+        generation: u64,
+    ) {
+        for _ in 0..8 {
+            if self.cached(plan, generation).is_some() {
+                return;
+            }
+            self.warm(ctx, active, generation);
+            if let Some(warm) = &mut self.warm {
+                warm.wait_until_prepared();
+            } else {
+                break;
+            }
+        }
+        assert!(
+            self.cached(plan, generation).is_some(),
+            "neighbor did not render"
+        );
+    }
+
     pub(super) fn remember(&mut self, task: Audition) {
         self.cache
             .retain(|item| item.plan != task.plan || item.generation != task.generation);
