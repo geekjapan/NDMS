@@ -826,6 +826,7 @@ fn tools_and_profile_schemas_describe_the_callable_midi_interface() {
             let profile = &description["profile"];
             assert_eq!(description["identity"]["profile"], slug);
             assert_eq!(description["identity"]["profileVersion"], 1);
+            assert_eq!(description["skill"], slug);
             assert_eq!(description["parameterCount"], count);
             assert_eq!(description["parameters"].as_array().unwrap().len(), 1);
             assert_eq!(profile["slug"], slug);

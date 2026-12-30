@@ -64,6 +64,7 @@ macro_rules! parameters {
             Parameter { id: stringify!($field), default: $default, units: "normalized" }
         ),*];
 
+        #[derive(Clone, Copy)]
         struct Params { $($field: f32,)* }
         impl Params {
             const FIELDS: [fn(&mut Self) -> &mut f32; BASE_COUNT + 6] = [$(|p| &mut p.$field),*];
@@ -596,17 +597,11 @@ struct Patch {
 }
 
 impl Patch {
-    fn new(values: &[f32]) -> Result<Self, InstrumentError> {
+    fn new(values: &[f32]) -> Self {
         let slots = std::array::from_fn(|i| {
             let start = 2 + 3 * i;
             [values[start], values[start + 1], values[start + 2]]
         });
-        for [src, dst, _] in slots {
-            let (src, dst) = (steps(src, 63.), steps(dst, 63.));
-            if src != 0 && dst != 0 && (src >= SOURCES || dst >= DESTINATIONS) {
-                return Err(InstrumentError::Unsupported("Consort patch jack"));
-            }
-        }
         let mut patch = Self {
             slots,
             global: Vec::with_capacity(CABLES),
@@ -616,7 +611,7 @@ impl Patch {
             dirty: true,
         };
         patch.refresh();
-        Ok(patch)
+        patch
     }
 
     fn set(&mut self, index: usize, value: f32) {
@@ -798,8 +793,6 @@ pub(crate) struct Consort {
     voices: [Voice; VOICES],
     keys: sequence::Pitches,
     held: sequence::Pitches,
-    pedal_channels: u16,
-    deferred: u128,
     slots: [Slot; OSCILLATORS],
     slot_count: usize,
     rotate: usize,
@@ -812,8 +805,10 @@ pub(crate) struct Consort {
     transport_frames: u64,
     samples_per_beat: f64,
     transport_known: bool,
+    transport_fresh: bool,
     playing: bool,
     smoothed: Option<Smoothed>,
+    pitch_preview: Option<f32>,
     reset_expression: [f32; 3],
     circuit_dirty: bool,
     sequence_dirty: bool,
@@ -824,6 +819,12 @@ pub(crate) struct Consort {
     pink: [f32; 3],
     decimator: Decimator,
     delay: Delay,
+    /// Frames without a voice, a running sequence or an audible echo. Past the hangover the
+    /// synth sleeps: its LFO, noise and echoes stand still (`Consort::render`, `SilenceGate`).
+    quiet: u64,
+    asleep: bool,
+    /// Peak meters falling with a 0.3 s time constant (`peakL_`, `peakR_`).
+    peaks: [f32; 2],
 }
 
 impl Consort {
@@ -846,15 +847,13 @@ impl Consort {
         }));
         let sr = sample_rate;
         let slot_count = p.slot_count();
-        let patch = Patch::new(&values[107..145])?;
+        let patch = Patch::new(&values[107..145]);
         let sequence = Sequence::new(&p, &values[75..91], &values[91..107]);
         let mut synth = Self {
             circuit: voice::Circuit::new(&p, sr),
             voices: std::array::from_fn(|_| Voice::default()),
             keys: sequence::Pitches::default(),
             held: sequence::Pitches::default(),
-            pedal_channels: 0,
-            deferred: 0,
             slots: [Slot::default(); OSCILLATORS],
             slot_count,
             rotate: 0,
@@ -867,8 +866,10 @@ impl Consort {
             transport_frames: 0,
             samples_per_beat: sr * 0.5,
             transport_known: false,
+            transport_fresh: true,
             playing: false,
             smoothed: None,
+            pitch_preview: None,
             reset_expression: [p.bend, p.modwheel, p.aftertouch],
             circuit_dirty: false,
             sequence_dirty: false,
@@ -879,10 +880,33 @@ impl Consort {
             pink: [0.0; 3],
             decimator: Decimator::default(),
             delay: Delay::new(sr, &p),
+            quiet: 0,
+            asleep: false,
+            peaks: [0.0; 2],
             params: p,
         };
         synth.seed_voices();
         Ok(synth)
+    }
+
+    /// The quiet count goes on: a controller moved during sleep runs one block and the synth
+    /// sleeps again, as `SilenceGate::wake` leaves `quietSamples_` alone.
+    fn wake(&mut self) {
+        self.asleep = false;
+    }
+
+    /// Lets the meters fall over a finished span, takes its peaks in and returns the louder one.
+    fn hold_peaks(&mut self, peaks: &mut [f32; 2], span: &mut usize) -> f32 {
+        let frames = std::mem::take(span);
+        if frames == 0 {
+            return 0.0;
+        }
+        let fall = (-(frames as f64) / (0.3 * self.circuit.sample_rate)).exp() as f32;
+        for (held, peak) in self.peaks.iter_mut().zip(&*peaks) {
+            *held = peak.max(*held * fall);
+        }
+        let [left, right] = std::mem::take(peaks);
+        left.max(right)
     }
 
     // Several lanes may change at the same frame. Refresh voice coefficients once,
@@ -963,8 +987,6 @@ impl Consort {
         self.keys.clear();
         self.held.clear();
         self.sequence.clear();
-        self.pedal_channels = 0;
-        self.deferred = 0;
         self.slots.fill(Slot::default());
         self.rotate = 0;
     }
@@ -1189,6 +1211,10 @@ fn start_poly(
 }
 
 impl VoiceEngine for Consort {
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
             index,
@@ -1198,7 +1224,12 @@ impl VoiceEngine for Consort {
         )
     }
 
+    fn wake_from_idle(&mut self) {
+        self.wake();
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        self.wake();
         match index {
             75..=106 => self.sequence.set_step(index - 75, value),
             107 | 108 => self.patch.atten[index - 107] = (value - 0.5) * 2.,
@@ -1229,9 +1260,10 @@ impl VoiceEngine for Consort {
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {
-        // Native Consort.h scope through both ScEnvTele pairs. ScopeTiming supplies peaks and CPU.
+        // Native Consort.h scope through both ScEnvTele pairs. ScopeTiming supplies CPU.
         let rate = self.circuit.sample_rate;
         let mut values = [0.0; 29];
+        values[2..4].copy_from_slice(&self.peaks);
         values[5] = self.circuit.os as f32;
         values[6] = rate as f32;
         values[7] = self.sequence.play_step().map_or(-1.0, |step| step as f32);
@@ -1298,12 +1330,22 @@ impl VoiceEngine for Consort {
     }
 
     fn event(&mut self, event: &MidiEvent) {
+        let kind = event.kind.with_normalized_controller();
+        if matches!(
+            kind,
+            MidiEventKind::NoteOn { .. }
+                | MidiEventKind::NoteOff { .. }
+                | MidiEventKind::Controller { .. }
+                | MidiEventKind::AllNotesOff
+        ) {
+            // Consort takes no note expression, so that leaves it asleep.
+            self.wake();
+        }
         self.sync_controls();
-        match event.kind.with_normalized_controller() {
+        match kind {
             MidiEventKind::NoteOn {
                 pitch, velocity: v, ..
             } if pitch < 128 && v > 0.0 => {
-                self.deferred &= !(1 << pitch);
                 self.keys.push(pitch);
                 if self.sequence.settings.mode == 0 {
                     self.play_on(pitch, v);
@@ -1317,30 +1359,7 @@ impl VoiceEngine for Consort {
                 velocity: 0.0,
                 ..
             } if pitch < 128 => {
-                if self.pedal_channels != 0 {
-                    self.deferred |= 1 << pitch;
-                } else {
-                    self.key_off(pitch);
-                }
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                let mask = 1 << event.channel.min(15);
-                if value >= 0.5 {
-                    self.pedal_channels |= mask;
-                } else {
-                    self.pedal_channels &= !mask;
-                    if self.pedal_channels == 0 {
-                        let mut deferred = std::mem::take(&mut self.deferred);
-                        while deferred != 0 {
-                            self.key_off(deferred.trailing_zeros() as u8);
-                            deferred &= deferred - 1;
-                        }
-                    }
-                }
+                self.key_off(pitch);
             }
             MidiEventKind::AllNotesOff => {
                 for voice in &mut self.voices {
@@ -1349,25 +1368,19 @@ impl VoiceEngine for Consort {
                 self.clear_playback();
             }
             MidiEventKind::Controller {
-                controller: 128,
-                value,
-                ..
-            } => self.params.bend = 0.5 + value * 0.5,
-            MidiEventKind::Controller {
                 controller: 1,
                 value,
                 ..
             } => self.params.modwheel = value,
-            MidiEventKind::Controller {
-                controller: 129,
-                value,
-                ..
-            } => self.params.aftertouch = value,
             _ => {}
         }
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        if self.asleep {
+            self.transport_frames = self.transport_frames.saturating_add(output.len() as u64);
+            return;
+        }
         self.sync_controls();
         self.patch.refresh();
         let sr = self.circuit.sample_rate;
@@ -1375,24 +1388,37 @@ impl VoiceEngine for Consort {
         let sync = self.params.lfosync > 0.5 && self.transport_known;
         let division = lfo_division(self.params.lforate);
         let lfo_increment = if sync {
-            // The host can set automation after transport, before the first sample.
-            if self.playing && self.transport_frames == 0 {
-                self.lfo.phase = (self.transport_beat / division).rem_euclid(1.0);
+            // The host can set automation after transport, before the first sample. A clock that
+            // arrived during sleep is read on waking (`tFresh_`, `ConsortDsp.cpp:98-107`).
+            if self.playing && self.transport_fresh {
+                self.lfo.phase = (self.current_beat() / division).rem_euclid(1.0);
             }
             1.0 / (division * self.samples_per_beat)
         } else {
             f64::from(exp_map(self.params.lforate, 0.05, 30.0) as f32) / sr
         };
-        let target = Smoothed::targets(&self.params);
+        self.transport_fresh = false;
+        let target = Smoothed::targets(&Params {
+            bend: self.pitch_preview.unwrap_or(self.params.bend),
+            ..self.params
+        });
         let mut sm = self.smoothed.unwrap_or(target);
         let os = self.circuit.os;
         let poly = self.params.truepoly > 0.5;
         let voices = if poly { VOICES } else { 1 };
         let mut sources = [0.; SOURCES];
+        let mut loudest = 0.0_f32;
+        let mut peaks = [0.0_f32; 2];
+        let mut span = 0;
+        let frame_count = output.len() as u64;
         for frames in output.chunks_mut(64) {
             for (offset, output) in frames.iter_mut().enumerate() {
                 let event = self.sequence_tick();
                 if offset == 0 || event {
+                    loudest = loudest.max(self.hold_peaks(&mut peaks, &mut span));
+                    for voice in &mut self.voices[..voices] {
+                        voice.begin_span(&self.circuit);
+                    }
                     self.delay.update_bandwidth();
                     // Native global modulation reads the focus voice before rendering
                     // this span. Local patches still read the previous oscillator sample.
@@ -1502,19 +1528,28 @@ impl VoiceEngine for Consort {
                     (sm.feedback + global_patch[2]).clamp(0.0, 1.05),
                     (sm.delay_mix + global_patch[3]).clamp(0.0, 1.0),
                 );
-                for (out, sample) in output.iter_mut().zip(wet) {
+                for ((out, sample), peak) in output.iter_mut().zip(wet).zip(&mut peaks) {
                     let sample = sample * sm.volume;
                     if sample.is_finite() {
                         *out += sample;
+                        *peak = peak.max(sample.abs());
                     }
                 }
                 if !self.playing {
                     self.sequence.internal_beat += self.samples_per_beat.recip();
                 }
                 self.transport_frames = self.transport_frames.saturating_add(1);
+                span += 1;
             }
         }
         self.smoothed = Some(sm);
+        loudest = loudest.max(self.hold_peaks(&mut peaks, &mut span));
+        if loudest > 1e-5 || self.sequence.running() || self.active_voices() != Some(0) {
+            self.quiet = 0;
+        } else {
+            self.quiet = self.quiet.saturating_add(frame_count);
+            self.asleep = self.quiet > HANGOVER + self.delay.flight();
+        }
     }
 
     fn reset(&mut self) {
@@ -1526,6 +1561,7 @@ impl VoiceEngine for Consort {
         self.focus = 0;
         self.transport_beat = 0.0;
         self.transport_frames = 0;
+        self.transport_fresh = true;
         self.playing = false;
         [
             self.params.bend,
@@ -1539,6 +1575,7 @@ impl VoiceEngine for Consort {
         self.pink = [0.0; 3];
         self.decimator = Decimator::default();
         self.delay.reset();
+        self.peaks = [0.0; 2];
     }
 
     fn tail_frames(&self) -> u64 {
@@ -1609,6 +1646,7 @@ impl VoiceEngine for Consort {
         self.playing = playing;
         self.transport_beat = beat;
         self.transport_frames = 0;
+        self.transport_fresh = true;
     }
 }
 

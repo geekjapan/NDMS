@@ -33,7 +33,13 @@ pub(crate) fn header(ui: &mut Ui, name: &str, chip: Option<Color32>, badge: &str
         ui.painter().rect_filled(rect, 2.0, chip);
     }
     row.response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} · {badge}"))
+        let label = [name, badge].map(str::trim);
+        let label = label.into_iter().filter(|part| !part.is_empty());
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            label.collect::<Vec<_>>().join(" · "),
+        )
     });
     row.response.on_hover_text(name);
     ui.separator();
@@ -206,12 +212,28 @@ pub(crate) fn clipboard(
 pub(crate) fn delete(ui: &mut Ui, object: Object, label: &str, enabled: bool) -> bool {
     ui.separator();
     let key = object.key(ui.ctx(), Shortcut::EditDelete);
-    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key)
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, &key).clicked()
 }
 
 /// A command with its icon. Give a `key` only where pressing it performs the same command.
 pub(crate) fn item(ui: &mut Ui, icon: Glyph, label: &str, enabled: bool, key: &str) -> bool {
-    row(ui, icon, label, None, enabled, key)
+    row(ui, icon, label, None, enabled, key).clicked()
+}
+
+/// A command that is off while `blocked` holds the reason, which shows under the pointer.
+pub(crate) fn item_unless(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    blocked: Option<&str>,
+    key: &str,
+) -> bool {
+    let row = row(ui, icon, label, None, blocked.is_none(), key);
+    let clicked = row.clicked();
+    if let Some(reason) = blocked {
+        row.on_disabled_hover_text(reason);
+    }
+    clicked
 }
 
 pub(crate) fn submenu<R>(
@@ -232,8 +254,52 @@ pub(crate) fn submenu<R>(
     button
 }
 
+/// A submenu that shows its current value beside its name.
+pub(crate) fn value_submenu<R>(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    value: &str,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::Response {
+    let value = digits(value, 10.0).color(color(super::MUTED));
+    let button = ui
+        .menu_button((slot(), label, Atom::grow(), value), contents)
+        .response;
+    let left = button.rect.left_center() + egui::vec2(ui.spacing().button_padding.x, 0.0);
+    let ink = ui.style().interact(&button).text_color();
+    let icon_rect = Rect::from_center_size(left + egui::vec2(ICON / 2.0, 0.0), Vec2::splat(ICON));
+    glyph::paint(ui.painter(), icon_rect, icon, ink);
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
+    });
+    button
+}
+
+/// One of a submenu's choices, ticked when it is the current one.
+pub(crate) fn choice(ui: &mut Ui, label: &str, chosen: bool) -> bool {
+    let row = Button::new((slot(), label)).atom_ui(ui);
+    if chosen && let Some(rect) = row.rect(egui::Id::new("menu-icon")) {
+        let ink = ui.style().interact(&row.response).text_color();
+        glyph::paint(ui.painter(), rect, Glyph::Tick, ink);
+    }
+    let row = row.response;
+    row.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, row.enabled(), chosen, label)
+    });
+    if row.clicked() {
+        ui.close();
+    }
+    row.clicked()
+}
+
 fn slot() -> Atom<'static> {
     Atom::custom(egui::Id::new("menu-icon"), Vec2::splat(ICON))
+}
+
+/// A command at the end of a menu that removes something.
+pub(crate) fn danger(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    row(ui, Glyph::Trash, label, Some(color(DANGER)), enabled, "").clicked()
 }
 
 fn row(
@@ -243,7 +309,23 @@ fn row(
     ink: Option<Color32>,
     enabled: bool,
     key: &str,
-) -> bool {
+) -> egui::Response {
+    let row = command(ui, icon, label, ink, enabled, key);
+    if row.clicked() {
+        ui.close();
+    }
+    row
+}
+
+/// The row of a command, for a menu that decides itself when to close.
+pub(crate) fn command(
+    ui: &mut Ui,
+    icon: Glyph,
+    label: &str,
+    ink: Option<Color32>,
+    enabled: bool,
+    key: &str,
+) -> egui::Response {
     let mut text = RichText::new(label);
     if let Some(ink) = ink {
         text = text.color(ink);
@@ -265,8 +347,5 @@ fn row(
         ui.ctx()
             .accesskit_node_builder(row.id, |node| node.set_keyboard_shortcut(key));
     }
-    if row.clicked() {
-        ui.close();
-    }
-    row.clicked()
+    row
 }

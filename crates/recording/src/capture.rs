@@ -14,7 +14,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::preview::TakePreview;
 use crate::spool::{AudioFrame, Event, LockedJournal, Spool, Stop, write_parameter_checkpoint};
-use crate::{CaptureStats, ProjectLoop, Recording, RecordingConfig, RecordingError};
+use crate::{CaptureStats, LoopClock, ProjectLoop, Recording, RecordingConfig, RecordingError};
 
 const STOPPED: u64 = 1 << 63;
 
@@ -30,8 +30,12 @@ pub struct RecordingSpan {
 
 struct RollingBounds {
     begin: u64,
-    end: u64,
-    midi_passes: Option<crate::passes::Passes>,
+    midi_laps: Option<LoopClock>,
+}
+
+fn configured_laps(config: &RecordingConfig) -> Option<LoopClock> {
+    (config.loop_frames.is_some() && !config.midi.is_empty())
+        .then(|| LoopClock::new(config.midi_passes(), config.sample_rate))
 }
 
 type ResolveSpan = dyn Fn() -> Option<Result<RecordingSpan, RecordingError>> + Send;
@@ -39,7 +43,8 @@ type ResolveSpan = dyn Fn() -> Option<Result<RecordingSpan, RecordingError>> + S
 struct Shared {
     generation: u64,
     begin: u64,
-    end: u64,
+    /// The exclusive end of the accepted frames. A tempo edit can move the end of a take.
+    end: AtomicU64,
     arrangement_pickups: bool,
     rolling: OnceLock<RollingBounds>,
     active: AtomicU64,
@@ -58,7 +63,7 @@ impl Shared {
         Self {
             generation: config.generation,
             begin: config.begin(),
-            end: config.punch_out.unwrap_or(u64::MAX),
+            end: AtomicU64::new(config.punch_out.unwrap_or(u64::MAX)),
             arrangement_pickups: config.arrangement_pickups(),
             rolling: OnceLock::new(),
             active: AtomicU64::new(0),
@@ -99,9 +104,15 @@ impl Shared {
     }
 
     fn bounds(&self) -> std::ops::Range<u64> {
-        self.rolling
+        let begin = self
+            .rolling
             .get()
-            .map_or(self.begin..self.end, |rolling| rolling.begin..rolling.end)
+            .map_or(self.begin, |rolling| rolling.begin);
+        begin..self.end()
+    }
+
+    fn end(&self) -> u64 {
+        self.end.load(Ordering::Acquire)
     }
 
     fn accepts(&self, frame: u64) -> bool {
@@ -247,7 +258,10 @@ impl MidiInput {
         let mut dropped = 0;
         for &event in events {
             if self.tracks.binary_search(&event.track).is_err()
-                || matches!(event.kind, ndms_midi::MidiEventKind::ArticulationAction(_))
+                || matches!(
+                    event.kind,
+                    ndms_midi::MidiEventKind::ArticulationAction { .. }
+                )
             {
                 continue;
             }
@@ -322,7 +336,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || frame >= self.shared.end {
+        if !self.enabled || frame >= self.shared.end() {
             return false;
         }
         Self::push(
@@ -342,7 +356,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || wrap.frame >= self.shared.end || wrap.landing >= wrap.frame {
+        if !self.enabled || wrap.frame >= self.shared.end() || wrap.landing >= wrap.frame {
             return false;
         }
         Self::push(&mut self.producer, &self.shared, Event::SessionWrap(wrap))
@@ -361,7 +375,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || frame >= self.shared.end {
+        if !self.enabled || frame >= self.shared.end() {
             return false;
         }
         if !crate::spool::valid_session_tempo(beat, bpm) {
@@ -385,7 +399,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || change.frame >= self.shared.end || !change.valid() {
+        if !self.enabled || change.frame >= self.shared.end() || !change.valid() {
             return false;
         }
         Self::push(
@@ -405,7 +419,7 @@ impl SessionInput {
 }
 
 pub struct Recorder {
-    midi_passes: Option<crate::passes::Passes>,
+    midi_laps: Option<LoopClock>,
     preview_modes: std::collections::BTreeMap<u64, bool>,
     control_events: Producer<Event>,
     directory: PathBuf,
@@ -435,11 +449,7 @@ impl Recorder {
 
     /// A stable playback snapshot. A missed UI poll leaves the current schedule playing.
     pub fn midi_replay(&self, now: u64) -> Option<crate::MidiReplay> {
-        let passes = self
-            .shared
-            .rolling
-            .get()
-            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        let laps = self.midi_laps()?;
         let previews = self.previews.as_ref()?.try_lock().ok()?;
         let lanes: Vec<_> = previews
             .iter()
@@ -451,10 +461,10 @@ impl Recorder {
             .iter()
             .flat_map(TakePreview::notes)
             .any(|n| n.start <= now && n.end.is_none_or(|end| end > now));
-        let last = passes.pass_at(if held { now } else { latest });
+        let last = laps.lap_at(if held { now } else { latest });
         Some(crate::MidiReplay {
             lanes,
-            passes,
+            laps: laps.clone(),
             last,
             latest,
             replace: self.preview_replace_start(&previews, now),
@@ -464,16 +474,12 @@ impl Recorder {
 
     /// A Replace pass only supersedes earlier passes once a key goes down on any armed lane.
     pub fn preview_replace_start(&self, previews: &[TakePreview], now: u64) -> Option<u64> {
-        let passes = self
-            .shared
-            .rolling
-            .get()
-            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        let laps = self.midi_laps()?;
         previews
             .iter()
             .flat_map(TakePreview::notes)
             .filter(|note| note.start <= now)
-            .filter_map(|note| passes.capture_start(passes.pass_at(note.start)))
+            .filter_map(|note| laps.lap_start(laps.lap_at(note.start)))
             .filter(|&frame| {
                 frame > self.shared.bounds().start
                     && self
@@ -504,27 +510,68 @@ impl Recorder {
         position: u64,
         replace: bool,
     ) -> Result<(), RecordingError> {
-        let passes = self
-            .shared
-            .rolling
-            .get()
-            .map_or(self.midi_passes, |rolling| rolling.midi_passes);
-        let Some(passes) = passes else {
+        let Some(laps) = self.midi_laps() else {
             return Ok(());
         };
         let begin = self.shared.bounds().start;
         let frame = if position < begin {
             begin
         } else {
-            passes
-                .capture_start(passes.pass_at(position).saturating_add(1))
+            laps.lap_start(laps.lap_at(position).saturating_add(1))
                 .ok_or(RecordingError::TakeSize)?
         };
+        self.queue_loop_mode(frame, replace)
+    }
+
+    fn queue_loop_mode(&mut self, frame: u64, replace: bool) -> Result<(), RecordingError> {
         self.control_events
             .push(Event::LoopMode { frame, replace })
             .map_err(|_| RecordingError::Worker)?;
         self.preview_modes.insert(frame, replace);
         Ok(())
+    }
+
+    fn midi_laps(&self) -> Option<&LoopClock> {
+        (self.midi_laps.as_ref()).or_else(|| self.shared.rolling.get()?.midi_laps.as_ref())
+    }
+
+    /// Wrap the recorded notes at the loop end of an edited project tempo. A mode that waits for
+    /// the next lap waits for its new start.
+    pub fn follow_loop(&mut self, change: &crate::ProjectTempo) -> Result<(), RecordingError> {
+        let Some(mut laps) = self.midi_laps().cloned() else {
+            return Ok(());
+        };
+        laps.edit(change)?;
+        let waiting = self
+            .preview_modes
+            .split_off(&change.frame.saturating_add(1));
+        let next = [
+            Some(change.frame).filter(|&frame| laps.lap_start(laps.lap_at(frame)) == Some(frame)),
+            laps.lap_start(laps.lap_at(change.frame).saturating_add(1)),
+        ];
+        self.midi_laps = Some(laps);
+        if let (Some(replace), Some(frame)) = (
+            waiting.into_values().next_back(),
+            next.into_iter().flatten().next(),
+        ) {
+            self.queue_loop_mode(frame, replace)?;
+        }
+        Ok(())
+    }
+
+    /// Accept frames past the end that the take started with. `finish` cuts it at its stop frame.
+    pub fn open_end(&self) {
+        self.shared.end.store(u64::MAX, Ordering::Release);
+    }
+
+    /// Journal a project tempo edit that a take without a Session pass continues through.
+    pub fn project_tempo(&mut self, change: crate::ProjectTempo) -> Result<(), RecordingError> {
+        if !change.valid() {
+            return Err(RecordingError::Data("project tempo event"));
+        }
+        self.control_events
+            .push(Event::ProjectTempo(change))
+            .map_err(|_| RecordingError::Worker)
     }
 
     pub fn rolling_ready(&self) -> bool {
@@ -619,7 +666,7 @@ pub fn open_rolling(
     )
 }
 
-/// Open an Arrangement take with a MIDI preview for each recorded track.
+/// Open an Arrangement take with a preview for each recorded MIDI and audio track.
 /// A rolling take resolves its placement before the writer admits input.
 pub fn open_arrangement_with_midi_previews(
     recovery_parent: &Path,
@@ -638,6 +685,10 @@ pub fn open_arrangement_with_midi_previews(
             }
         })
         .collect::<Vec<_>>();
+    previews.extend(
+        (config.audio.iter())
+            .map(|route| TakePreview::wave(route.track, config.begin(), route.channels)),
+    );
     previews.sort_unstable_by_key(TakePreview::track);
     open_with_span(recovery_parent, config, manual_bpm, resolve, previews)
 }
@@ -750,10 +801,7 @@ fn open_with_span(
             enabled: config.session_slots,
         },
     };
-    let midi_passes = config
-        .loop_frames
-        .filter(|_| !config.midi.is_empty())
-        .map(|_| config.midi_passes());
+    let midi_laps = configured_laps(&config);
     let replace = config
         .midi
         .iter()
@@ -761,7 +809,8 @@ fn open_with_span(
     let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
     let preview_state = (!previews.is_empty()).then(|| Arc::new(Mutex::new(previews.clone())));
-    let refresh_preview = Duration::from_millis(if config.midi.is_empty() { 250 } else { 16 });
+    let summary = previews.iter().any(TakePreview::is_summary);
+    let refresh_preview = Duration::from_millis(if summary { 250 } else { 16 });
     let writer_preview = preview_state.clone();
     let (flush_requests, requests) = mpsc::channel::<mpsc::Sender<()>>();
     let worker = thread::Builder::new()
@@ -807,13 +856,11 @@ fn open_with_span(
                             config.project_loop = span.project_loop;
                             config.validate()?;
                             spool.anchor(&config, manual_bpm)?;
+                            let end = config.punch_out.unwrap_or(u64::MAX);
+                            writer_state.end.store(end, Ordering::Release);
                             let _ = writer_state.rolling.set(RollingBounds {
                                 begin: config.begin(),
-                                end: config.punch_out.unwrap_or(u64::MAX),
-                                midi_passes: config
-                                    .loop_frames
-                                    .filter(|_| !config.midi.is_empty())
-                                    .map(|_| config.midi_passes()),
+                                midi_laps: configured_laps(&config),
                             });
                             for preview in &mut previews {
                                 preview.place(config.begin());
@@ -833,10 +880,7 @@ fn open_with_span(
                             &mut slot_consumer,
                             &mut control_consumer,
                         ],
-                        writer_state
-                            .rolling
-                            .get()
-                            .map(|rolling| rolling.begin..rolling.end),
+                        writer_state.rolling.get().map(|_| writer_state.bounds()),
                         &mut previews,
                     )?;
                     if let Some(done) = flush {
@@ -871,7 +915,7 @@ fn open_with_span(
             source,
         })?;
     let recorder = Recorder {
-        midi_passes,
+        midi_laps,
         preview_modes: [(0, replace)].into(),
         control_events,
         directory,

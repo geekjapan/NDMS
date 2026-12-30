@@ -2,7 +2,7 @@
 
 use std::{
     cell::OnceCell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -15,23 +15,25 @@ use ndms_project::{ProjectDocument, ProjectError};
 use crate::{files, settings::Language, window_chrome, workspace_ui::RecentProjects};
 
 mod art;
+pub(crate) mod unfinished;
 
 pub(crate) struct Project {
     pub(crate) path: PathBuf,
     pub(crate) contents: Result<Opened, ProjectError>,
+    /// A save that stopped here before, ended just now.
+    pub(crate) unfinished: Option<unfinished::Found>,
 }
 
 pub(crate) struct Opened {
     pub(crate) document: ProjectDocument,
     /// Lets Save write back here while nobody else changes the project.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) working_copy: Option<ndms_history::WorkingCopy>,
     pub(crate) history: Result<(), HistoryError>,
 }
 
 impl Project {
     pub(crate) fn read(path: PathBuf) -> Self {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let unfinished = unfinished::restore(&path);
         if let Ok((document, copy)) = path
             .canonicalize()
             .map_err(drop)
@@ -44,28 +46,43 @@ impl Project {
                     working_copy: Some(copy),
                     history: Ok(()),
                 }),
+                unfinished,
             };
         }
         let contents = ProjectDocument::open(&path).map(|document| Opened {
             document,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             working_copy: None,
             history: ndms_history::read_history(&path).map(|_| ()),
         });
-        Self { path, contents }
+        Self {
+            path,
+            contents,
+            unfinished,
+        }
     }
 }
 
 pub(crate) struct Prepared {
     pub(crate) recent: RecentProjects,
     pub(crate) project: Option<Project>,
+    /// Saves of other projects that stopped before, ended just now.
+    pub(crate) unfinished: Vec<unfinished::Found>,
 }
 
 impl Prepared {
-    pub(crate) fn read(recent: Vec<PathBuf>, path: Option<PathBuf>) -> Self {
+    pub(crate) fn read(
+        recent: Vec<PathBuf>,
+        path: Option<PathBuf>,
+        state_root: Option<&Path>,
+    ) -> Self {
+        // A stopped save may have left a project without its folder, so this comes first.
+        let project = path.map(files::bundle_from_path).map(Project::read);
+        let mut unfinished = state_root.map_or_else(Vec::new, unfinished::restore_named);
+        unfinished.extend(recent.iter().filter_map(|path| unfinished::restore(path)));
         Self {
             recent: RecentProjects::read(recent),
-            project: path.map(files::bundle_from_path).map(Project::read),
+            project,
+            unfinished,
         }
     }
 }
@@ -87,10 +104,11 @@ impl Launch {
         let (send, prepared) = mpsc::channel();
         let context = ctx.clone();
         let saved = recent.clone();
+        let root = state_root.clone();
         std::thread::Builder::new()
             .name("ndms-startup".into())
             .spawn(move || {
-                let _ = send.send(Prepared::read(recent, path));
+                let _ = send.send(Prepared::read(recent, path, root.as_deref()));
                 drop(send);
                 context.request_repaint();
             })?;

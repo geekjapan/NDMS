@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ndms_engine::{ExternalMidiClock, Renderer, TrackMap};
 use ndms_io::{ExternalMidiSink, MidiInventory, MidiPortInfo};
-use ndms_session::{ProjectSession, external_midi_route};
+use ndms_session::{ProjectSession, TrackId, external_midi_route};
 use serde_json::Value;
 
 use super::{GraphChange, Playback};
@@ -94,6 +94,22 @@ impl Playback {
             attached: sink.is_some_and(|s| s.attached(track)),
             dropped: sink.map_or(0, |s| s.dropped(track)),
         }
+    }
+
+    /// The events that the outputs shared with MCP lost, by External MIDI track.
+    pub(crate) fn midi_output_drops(&self, session: &ProjectSession) -> BTreeMap<TrackId, u64> {
+        let generation = session.stamp().generation;
+        let output = &self.external_midi;
+        output
+            .sinks
+            .iter()
+            .filter(|(key, _)| key.0 == generation && output.mcp.contains(key))
+            .flat_map(|(&(_, id), sink)| {
+                selected_routes(session.document().manifest(), id)
+                    .filter_map(|(index, _)| Some((session.track_id(index)?, sink.dropped(index))))
+            })
+            .filter(|(_, dropped)| *dropped > 0)
+            .collect()
     }
 }
 

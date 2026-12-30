@@ -118,6 +118,9 @@ fn f0442_arrangement_midi_picker_preserves_routes_and_rejects_cycles() {
             {"type": 0, "name": "Audio"},
         ]),
     );
+    // The picker needs a taller row than the default.
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 72.);
     let label = "MIDI from for Lead";
     let frame = ui.frame(vec![]);
     let picker = control(&frame, label).1;
@@ -163,6 +166,8 @@ fn f0442_arrangement_midi_picker_preserves_routes_and_rejects_cycles() {
         &ui.ctx,
         false,
     ));
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 72.);
     assert_eq!(
         control(&ui.frame(vec![]), label).1.value(),
         Some("2 MIDI sources")
@@ -223,6 +228,104 @@ fn f0442_small_arrangement_header_fits_cue_and_keeps_midi_sources_in_the_menu() 
         ui.workspace().session.document().manifest()["tracks"][0]["midiFromTracks"],
         json!([])
     );
+}
+
+/// ArrangementView.AutoEditor.cs 87-96 places the target pill at the lane's top left (x+4, y+3, h=16).
+#[test]
+fn f1006_the_smallest_header_with_a_cue_key_still_picks_the_lanes_target() {
+    let mut ui = Harness::new(48.);
+    replace_project(
+        &mut ui,
+        json!([
+            {"type": 1, "name": "Lead", "cue": true},
+            {"type": 1, "name": "Keys"},
+        ]),
+    );
+    let mut drag = |label: &str, by: egui::Vec2| {
+        let frame = ui.frame(vec![]);
+        let from = bounds(control(&frame, label).1).center();
+        ui.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+        ui.frame(vec![Event::PointerMoved(from + by)]);
+        ui.frame(vec![pointer(from + by, false)]);
+    };
+    drag("Arrangement header width", vec2(-100., 0.));
+    drag("Arrangement row height for Lead", vec2(0., -80.));
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    let frame = ui.frame(vec![]);
+    let row = bounds(control(&frame, "Lead automation · Volume").1);
+    assert_eq!((row.left(), row.height()), (160., 30.));
+    let picker = bounds(control(&frame, "Lead automation destination").1);
+    let key = bounds(control(&frame, "Lead automation lane").1);
+    let cue = bounds(control(&frame, "Cue Lead").1);
+    assert_eq!(picker.min, row.min + vec2(4., 3.), "{picker:?} in {row:?}");
+    assert!((picker.height() - 16.).abs() <= 0.5, "{picker:?}");
+    assert!(picker.bottom() <= row.bottom() - 6., "{picker:?}");
+    assert!(!picker.intersects(key) && !picker.intersects(cue));
+}
+
+/// ArrangementView.cs 2449 and 3203-3228: the type follows the name on its line, and the name gives
+/// way to it. Lines 2513-2517: a row under 50 px drops it in a column narrower than 200 px.
+#[test]
+fn a_row_without_a_type_line_names_the_type_after_the_track() {
+    let mut ui = Harness::new(48.);
+    let long = "A track name that is longer than its header";
+    replace_project(
+        &mut ui,
+        json!([
+            {"type": 0, "name": "Vox"},
+            {"type": 1, "name": long},
+            {"type": 3, "name": "Bus"},
+            {"type": 2, "name": "Room", "returnIndex": 0}
+        ]),
+    );
+    // Each text of the header with the span it covers.
+    let line = |frame: &FullOutput, row: &str| {
+        let lane = bounds(control(frame, &format!("{row} arrangement lane")).1);
+        let mut line = Vec::new();
+        for shape in &frame.shapes {
+            if let Shape::Text(text) = &shape.shape {
+                let area = text.visual_bounding_rect();
+                if area.right() < lane.left() && lane.y_range().contains(area.center().y) {
+                    line.push((text.galley.text().to_owned(), area));
+                }
+            }
+        }
+        line
+    };
+    let find = |line: &[(String, egui::Rect)], text: &str| {
+        (line.iter().find(|(shown, _)| shown == text)).map(|(_, area)| *area)
+    };
+    let frame = ui.frame(vec![]);
+    for (name, kind) in [("Vox", "Audio"), (long, "MIDI")] {
+        let line = line(&frame, name);
+        let (name, kind) = (find(&line, name).unwrap(), find(&line, kind).expect(kind));
+        assert!((kind.center().y - name.center().y).abs() < 3.0);
+        // A long name ends after a whole letter, so its own end may fall short of its room.
+        let gap = kind.left() - name.right();
+        assert!((4.0..16.0).contains(&gap), "{name:?} {kind:?}");
+        let mute = bounds(control(&frame, "M").1);
+        assert!(kind.right() < mute.left());
+    }
+    assert!(find(&line(&frame, "Bus"), "Group").is_none());
+    assert!(find(&line(&frame, "Room"), "Return").is_none());
+
+    for (width, height, shown) in [(204., 30., true), (190., 30., false), (190., 54., true)] {
+        let ws = ui.app.workspace.as_mut().unwrap();
+        ws.arrangement.sizing.set_all_heights(&ws.song, height);
+        let frame = ui.frame(vec![]);
+        let grip = bounds(control(&frame, "Arrangement header width").1).center();
+        ui.frame(vec![Event::PointerMoved(grip), pointer(grip, true)]);
+        let to = pos2(width, grip.y);
+        ui.frame(vec![Event::PointerMoved(to)]);
+        ui.frame(vec![pointer(to, false)]);
+        let frame = ui.frame(vec![]);
+        let line = line(&frame, "Vox");
+        assert_eq!(
+            find(&line, "Audio").is_some(),
+            shown,
+            "{width} x {height}: {line:?}"
+        );
+    }
 }
 
 const LINK: &str = "Arrangement link tracks in Bus";
@@ -315,8 +418,12 @@ fn f1006_group_keys_stay_apart_in_pinned_order_at_every_header_size() {
                     let strip = [key("M"), key("S"), key("Cue Bus"), key(LINK)];
                     let mut keys = vec![fold, automation];
                     keys.extend(strip);
-                    if contains(&frame, "Bus automation destination") {
-                        keys.push(key("Bus automation destination"));
+                    if lanes {
+                        // The lane's target is at its top left (ArrangementView.AutoEditor.cs:96).
+                        let target = bounds(control(&frame, "Bus automation destination").1);
+                        let lane = bounds(control(&frame, "Bus automation · Pan").1);
+                        assert_eq!(target.min, lane.min + vec2(4., 3.), "{at}");
+                        assert!(!covered(target, row), "{at}: {target:?} in {row:?}");
                     }
                     for (i, &a) in keys.iter().enumerate() {
                         assert!(

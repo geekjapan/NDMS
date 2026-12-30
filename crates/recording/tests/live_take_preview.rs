@@ -11,7 +11,7 @@ use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_recording::{
     AudioRoute, MidiMode, MidiRoute, Recorder, RecordingConfig, RecordingSpan, Source, TakePreview,
-    open_held_take, open_with_take_preview,
+    WaveChannel, open_arrangement_with_midi_previews, open_held_take, open_with_take_preview,
 };
 
 fn config() -> RecordingConfig {
@@ -186,6 +186,63 @@ fn native_midi_preview_releases_only_matching_keys_and_channels() {
     );
     assert!(preview.peaks().is_empty());
     assert_eq!(recorder.finish(128).unwrap().takes().len(), 1);
+}
+
+/// Nota's audioRecordPeaksRange test keeps left 0.8 and right 0.2 apart (EngineRecordingAudio.cpp
+/// 768-787). The lanes here are not in track order, and one track records MIDI.
+#[test]
+fn arrangement_audio_previews_keep_the_channels_of_each_track_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = config();
+    for (track, channels) in [(5, 2), (1, 1)] {
+        config.audio.push(AudioRoute {
+            track,
+            channels,
+            source: Source::Internal,
+        });
+    }
+    config.midi.push(MidiRoute {
+        track: 3,
+        mode: MidiMode::Overdub,
+    });
+    let (mut stream, recorder) =
+        open_arrangement_with_midi_previews(temp.path(), config, None, None).unwrap();
+    let [stereo, mono] = &mut stream.audio[..] else {
+        panic!("one queue for each audio track");
+    };
+    // Frames before the punch-in at 64 are not part of the take.
+    stereo.push(4, 0, &[[0.99; 2]; 64]);
+    assert_eq!(stereo.push(4, 64, &[[0.8, -0.2]; 128]), 128);
+    assert_eq!(mono.push(4, 64, &[[0.5, 0.9]; 64]), 64);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let previews = loop {
+        let previews = recorder.take_previews().unwrap_or_default();
+        let ends: Vec<_> = previews.iter().map(TakePreview::wave_end).collect();
+        if ends == [Some(128), None, Some(192)] {
+            break previews;
+        }
+        assert!(Instant::now() < deadline, "{ends:?}");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        previews.iter().map(TakePreview::track).collect::<Vec<_>>(),
+        [1, 3, 5]
+    );
+    let [mono, _, stereo] = &previews[..] else {
+        panic!("three previews");
+    };
+    assert!(stereo.is_stereo() && !mono.is_stereo());
+    let levels = |channel| stereo.levels(channel, 0..192, 64..192).unwrap();
+    assert_eq!(levels(WaveChannel::Left), [0.8; 2]);
+    assert_eq!(levels(WaveChannel::Right), [-0.2; 2]);
+    assert!((levels(WaveChannel::Mix)[1] - 0.3).abs() < 1e-6);
+    assert_eq!(
+        mono.levels(WaveChannel::Mix, 64..128, 64..192),
+        Some([0.5; 2])
+    );
+    assert_eq!(mono.levels(WaveChannel::Mix, 0..64, 0..192), None);
+    assert!(stereo.peaks().is_empty() && stereo.notes().is_empty());
+    assert_eq!(recorder.finish(192).unwrap().takes()[0].audio.len(), 2);
 }
 
 #[test]

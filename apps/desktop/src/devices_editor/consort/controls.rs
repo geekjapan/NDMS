@@ -3,8 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
-use crate::devices_editor::parameters::{
-    focus::Scope, instrument_control, record_touch, units::Quantity,
+use crate::devices_editor::{
+    fields::dimmed,
+    parameters::{focus::Scope, instrument_control, record_touch, units::Quantity},
+    volt::wheel,
 };
 use crate::settings::loc;
 
@@ -228,6 +230,16 @@ impl Controls<'_, '_> {
             self.options(ui, mode);
             patch.indicator(ui, &[I(10)]);
             patch.indicator(ui, &[I(11)]);
+            // The two ladders, the second one `spacing` octaves off: ConsortViews.cs:188-243.
+            let second = (cutoff.value() + (spacing.value() - 0.5) * 0.6).clamp(-0.5, 1.5);
+            let [first, second] =
+                [cutoff.value(), second].map(|raw| units::Scale::Cutoff.format(raw));
+            let [low, high] = if mode.value() < 0.25 {
+                ["HP", "LP"]
+            } else {
+                ["L", "R"]
+            };
+            ui.label(theme::secondary(format!("{low} {first} · {high} {second}")));
         });
         crate::devices_editor::filter_graph::show(
             ui,
@@ -353,7 +365,13 @@ impl Controls<'_, '_> {
         );
     }
 
-    pub(super) fn voicing(&mut self, ui: &mut Ui, params: &[Parameter], scope: &[f32]) {
+    pub(super) fn voicing(
+        &mut self,
+        ui: &mut Ui,
+        params: &[Parameter],
+        scope: &[f32],
+        pitch_wheel: Option<wheel::Route<'_>>,
+    ) {
         let Some(
             [
                 tune,
@@ -382,7 +400,7 @@ impl Controls<'_, '_> {
             self.toggle(ui, poly, "True poly · 16");
             self.toggle(ui, unison, "Unison detune");
         });
-        ui.add_enabled_ui(poly.value() <= 0.5, |ui| {
+        dimmed(ui, poly.value() > 0.5, |ui| {
             ui.horizontal_wrapped(|ui| {
                 self.options(ui, mode);
                 self.toggle(ui, multi, "Multi trig");
@@ -409,28 +427,20 @@ impl Controls<'_, '_> {
             self.options(ui, oversample);
         });
         ui.horizontal_wrapped(|ui| {
-            use crate::devices_editor::volt::wheel;
-            if self
-                .chain
-                .session
-                .device_id(self.chain.track, self.card.stage, self.card.slot)
-                == Some(self.card.id)
-            {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(64., 0.),
-                    egui::Layout::top_down(egui::Align::Center),
-                    |ui| {
-                        let response = wheel::show(
-                            ui,
-                            self.chain.session,
-                            Some(wheel::Route::Track(self.chain.track, self.card.id)),
-                            1. + (bend.value() * 11.).round(),
-                            wheel::Pitch::Stored(pitch.value()),
-                        );
-                        instrument_control(ui, &response, self.card, self.chain, pitch.index);
-                    },
-                );
-            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(64., 0.),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    wheel::bend(
+                        ui,
+                        (self.card, self.chain),
+                        pitch_wheel,
+                        1. + (bend.value() * 11.).round(),
+                        (pitch.index, pitch.value(), pitch.value()),
+                        self.commands,
+                    );
+                },
+            );
             self.field(ui, pitch, "Bend");
             self.slider(ui, modulation, "Mod");
             self.field(ui, pressure, "Aftertouch");

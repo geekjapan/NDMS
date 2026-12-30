@@ -687,7 +687,7 @@ unsafe fn optional_write<T>(out: *mut T, value: T) {
     }
 }
 
-const MAX_STATE: usize = 128 * 1024 * 1024;
+const MAX_STATE: usize = ndms_project::MAX_RACK_STATE_BYTES;
 
 unsafe fn input_bytes<'a>(data: *const u8, size: i32) -> Result<&'a [u8]> {
     let size = index(size)?;

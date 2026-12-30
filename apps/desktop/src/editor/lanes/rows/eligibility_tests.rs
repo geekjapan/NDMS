@@ -10,6 +10,7 @@ use crate::song::{Assets, Song};
 
 const PATTERN_TARGET: LaneKey = Address(2, 0, 16);
 const PATTERN_RETRIG: LaneKey = Address(2, 0, 24);
+const PATTERN_COMPLEXITY: LaneKey = Address(2, 0, 26);
 const PATTERN_OUT: LaneKey = Address(2, 0, 27);
 
 fn session(track: Value) -> ProjectSession {
@@ -45,7 +46,7 @@ fn add_point(session: &mut ProjectSession, target: AutomationTarget, value: f64)
 }
 
 #[test]
-fn shutter_picker_offers_renderable_edits_with_retrig_disabled() {
+fn effect_pickers_offer_the_controls_that_nota_lists() {
     let mut session = shutter(false, json!([]));
     let song = song(&session);
     let owner = Owner::new(&session, song.tracks.first());
@@ -55,19 +56,44 @@ fn shutter_picker_offers_renderable_edits_with_retrig_disabled() {
         .find(|(key, _)| *key == PATTERN_TARGET)
         .unwrap();
     assert_eq!(target.name, "Pattern Target");
-    assert!(
-        !controls
-            .iter()
-            .any(|(key, _)| [PATTERN_RETRIG, PATTERN_OUT].contains(key))
-    );
+    // ArrangementView.Automation.cs:638-641 hides the two that make no sound.
+    for hidden in [PATTERN_COMPLEXITY, PATTERN_OUT] {
+        assert!(!controls.iter().any(|(key, _)| *key == hidden));
+    }
+    let retrig = controls
+        .iter()
+        .find(|(key, _)| *key == PATTERN_RETRIG)
+        .unwrap()
+        .1
+        .lane
+        .target;
 
     let target = target.lane.target;
     add_point(&mut session, target, 0.5);
+    add_point(&mut session, retrig, 1.);
     Renderer::prepare(session.document(), 48_000).unwrap();
+
+    // It lists the solo controls, and hides the editor's view and the latency modes.
+    for (kind, offered, hidden) in [(0, "Solo Band", "Phase Mode"), (21, "Solo", "View")] {
+        let session = self::session(json!({"type":0, "devices":[{"builtinKind":kind}]}));
+        let song = self::song(&session);
+        let names: Vec<_> = Owner::new(&session, song.tracks.first())
+            .controls(DeviceKind::Audio, 0)
+            .map(|(_, control)| control.name)
+            .collect();
+        assert!(
+            names.iter().any(|name| name == offered),
+            "{kind}: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == hidden),
+            "{kind}: {names:?}"
+        );
+    }
 }
 
 #[test]
-fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
+fn shutter_saved_lane_stays_editable_after_retrig_is_enabled() {
     let mut session = shutter(
         false,
         json!([{
@@ -97,14 +123,13 @@ fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
             }],
         )
         .unwrap();
-    let error = Renderer::prepare(session.document(), 48_000).err().unwrap();
-    assert!(error.to_string().contains("effect parameter 16 automation"));
+    Renderer::prepare(session.document(), 48_000).unwrap();
     lanes.begin(&session);
     let owner = Owner::new(&session, track);
     let row = lanes.rows.get_mut(&owner.id()).unwrap();
-    assert!(row.resolve(&owner, PATTERN_TARGET).is_none());
+    assert!(row.resolve(&owner, PATTERN_TARGET).is_some());
     assert!(
-        !owner
+        owner
             .controls(DeviceKind::Audio, 0)
             .any(|(key, _)| key == PATTERN_TARGET)
     );
@@ -133,7 +158,7 @@ fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
             .entry(owner.id())
             .or_default()
             .resolve(&owner, PATTERN_TARGET)
-            .is_none()
+            .is_some()
     );
 }
 
@@ -237,8 +262,9 @@ fn f1016_twin_picker_writes_renderable_named_lanes_and_excludes_the_view() {
         "automation":[{"target":2,"deviceIndex":-1,"paramIndex":pad_x,
             "points":[{"beat":1.0,"value":0.8}]}],
     }));
-    let error = Renderer::prepare(numeric.document(), 48_000).err().unwrap();
-    assert!(error.to_string().contains("instrument automation"));
+    // Nota gives a numbered lane without a device nothing to move (EngineAutomation.cpp:122).
+    let silent = Renderer::prepare(numeric.document(), 48_000).unwrap();
+    assert_eq!(silent.skipped_controls(), [""; 0]);
 }
 
 #[test]
@@ -538,6 +564,88 @@ fn rack_midi_picker_binds_the_second_arp_and_reopens_its_saved_lane() {
         assert_eq!(row.resolve(&owner, selected).unwrap().lane.target, target);
         assert_eq!(owner.points(selected).unwrap()[0]["value"], 7.);
         Renderer::prepare(session.document(), 48_000).unwrap();
+    }
+}
+
+/// RackCore.h:396 names a rack's parameters "Macro 1" to "Macro 8". The lane stores the ID of an
+/// instrument or effect rack's macro and counts a MIDI rack's (IRackAccess.cs:142,391).
+#[test]
+fn macros_of_every_rack_are_offered_and_reopen_their_saved_lanes() {
+    use ndms_racks::{RackKind, RackState};
+
+    for (stage, kind, code, master) in [
+        (DeviceKind::Instrument, RackKind::Instrument, 3, false),
+        (DeviceKind::Instrument, RackKind::Drum, 4, false),
+        (DeviceKind::Audio, RackKind::Audio, 5, false),
+        (DeviceKind::Audio, RackKind::Audio, 5, true),
+        (DeviceKind::Midi, RackKind::Midi, 6, false),
+    ] {
+        let name = format!("{kind:?}, Master {master}");
+        let rack = RackState {
+            macro_values: std::array::from_fn(|i| i as f32 / 8.),
+            ..RackState::empty(kind)
+        };
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut track = json!({"type":1,"instrument":{"kind":0}});
+        let mut master_node = json!({});
+        match stage {
+            DeviceKind::Instrument => track["instrument"] = json!({"kind":code,"state":state}),
+            DeviceKind::Midi => track["midiEffects"] = json!([{"kind":code,"state":state}]),
+            // The first device moves the rack to slot 1.
+            DeviceKind::Audio if master => {
+                master_node["devices"] =
+                    json!([{"builtinKind":4},{"builtinKind":code,"state":state}]);
+            }
+            DeviceKind::Audio => {
+                track["devices"] = json!([{"builtinKind":4},{"builtinKind":code,"state":state}]);
+            }
+        }
+        let slot = usize::from(stage == DeviceKind::Audio);
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({"formatVersion":39,"master":master_node,"tracks":[track]}))
+                .unwrap(),
+        );
+        let before = song(&session);
+        let owner = Owner::new(&session, before.tracks.first().filter(|_| !master));
+        let macros: Vec<_> = Row::default()
+            .controls(&owner, stage, slot)
+            .iter()
+            .map(|(_, control)| control.clone())
+            .collect();
+        assert_eq!(macros.len(), 8, "{name}");
+        for (index, control) in macros.iter().enumerate() {
+            assert_eq!(control.name, format!("Macro {}", index + 1), "{name}");
+            assert_eq!(control.lane.current, index as f64 / 8., "{name}");
+            assert_eq!(control.lane.range, [0., 1.], "{name}");
+        }
+
+        let target = macros[2].lane.target;
+        let key = owner.address(target).unwrap();
+        assert!(!owner.automated(key));
+        add_point(&mut session, target, 0.75);
+        let after = song(&session);
+        let owner = Owner::new(&session, after.tracks.first().filter(|_| !master));
+        let lane = &owner.node["automation"][0];
+        if stage == DeviceKind::Midi {
+            assert_eq!(
+                (&lane["target"], &lane["paramIndex"]),
+                (&json!(4), &json!(2))
+            );
+        } else {
+            assert_eq!(lane["pluginParamId"], "macro3", "{name}");
+        }
+        let mut row = Row::default();
+        assert_eq!(row.parameter(&owner), Some(key), "{name}");
+        assert_eq!(row.resolve(&owner, key).unwrap().lane.target, target);
+        assert_eq!(owner.points(key).unwrap()[0]["value"], 0.75, "{name}");
+        Renderer::prepare(session.document(), 48_000).unwrap();
+
+        session.undo(session.stamp()).unwrap();
+        let undone = song(&session);
+        let owner = Owner::new(&session, undone.tracks.first().filter(|_| !master));
+        assert!(!owner.automated(key), "{name}");
     }
 }
 

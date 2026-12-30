@@ -4,12 +4,16 @@ use std::any::Any;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{GraphStamp, Mailbox, SessionRequestId};
 
 const CAPACITY: usize = 4;
+/// The tempo that a count-in starts with, and those that replace it.
+const TEMPOS: usize = 256;
 
 /// Render into zeroed Main and optional Cue slices on the audio callback thread.
 /// The mixer must avoid blocking, allocation, and deallocation.
@@ -27,9 +31,130 @@ pub enum CountInError {
     IdExhausted,
 }
 
+/// The speed of a count-in from one of its frames on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CountInTempo {
+    /// Frames since the first count-in sample.
+    pub from: u64,
+    /// What was left there, in frames of the tempo that the count-in started with.
+    pub left: f64,
+    /// The speed relative to that tempo.
+    pub speed: f64,
+}
+
+struct Tempo {
+    from: AtomicU64,
+    left: AtomicU64,
+    speed: AtomicU64,
+}
+
+struct Tempos {
+    /// Only the audio callback appends. An entry never changes once `len` covers it.
+    entries: Box<[Tempo]>,
+    len: AtomicUsize,
+    started: AtomicBool,
+}
+
+/// The clock of one count-in, shared by the output, the inputs and the readout. It keeps the beats
+/// that are left when the tempo changes, as Nota does (RenderSessionAndMonitor.cpp 636-664 at
+/// ea4778c2).
+#[derive(Clone)]
+pub struct CountInClock(Arc<Tempos>);
+
+impl From<u64> for CountInClock {
+    fn from(frames: u64) -> Self {
+        Self::new(frames)
+    }
+}
+
+impl CountInClock {
+    /// How often one count-in can change its tempo.
+    pub const CHANGES: usize = TEMPOS - 1;
+
+    pub fn new(frames: u64) -> Self {
+        let entries = std::iter::repeat_with(|| Tempo {
+            from: AtomicU64::new(0),
+            left: AtomicU64::new(0),
+            speed: AtomicU64::new(1.0_f64.to_bits()),
+        });
+        let tempos = Tempos {
+            entries: entries.take(TEMPOS).collect(),
+            len: AtomicUsize::new(1),
+            started: AtomicBool::new(false),
+        };
+        tempos.entries[0]
+            .left
+            .store((frames as f64).to_bits(), Relaxed);
+        Self(Arc::new(tempos))
+    }
+
+    /// Whether the callback has picked the count-in up. Its tempo cannot change before.
+    pub fn started(&self) -> bool {
+        self.0.started.load(Acquire)
+    }
+
+    /// The tempo changes so far.
+    pub fn changes(&self) -> usize {
+        self.0.len.load(Acquire) - 1
+    }
+
+    pub fn change(&self, index: usize) -> Option<CountInTempo> {
+        (index < self.changes()).then(|| self.tempo(index + 1))
+    }
+
+    /// The frames from the first count-in sample to the first sample after it.
+    pub fn frames(&self) -> u64 {
+        let CountInTempo { from, left, speed } = self.current();
+        from + (left / speed).round() as u64
+    }
+
+    /// What was left at `frame`, in frames of the tempo that the count-in started with.
+    pub fn left_at(&self, frame: u64) -> f64 {
+        let CountInTempo { from, left, speed } = (0..self.0.len.load(Acquire))
+            .rev()
+            .map(|index| self.tempo(index))
+            .find(|tempo| tempo.from <= frame)
+            .expect("a count-in starts at frame 0");
+        (left - (frame - from) as f64 * speed).max(0.0)
+    }
+
+    pub fn current(&self) -> CountInTempo {
+        self.tempo(self.0.len.load(Acquire) - 1)
+    }
+
+    fn tempo(&self, index: usize) -> CountInTempo {
+        let entry = &self.0.entries[index];
+        CountInTempo {
+            from: entry.from.load(Relaxed),
+            left: f64::from_bits(entry.left.load(Relaxed)),
+            speed: f64::from_bits(entry.speed.load(Relaxed)),
+        }
+    }
+
+    /// Multiply the speed from `frame` on. `ended` leaves nothing of the count-in.
+    fn change_speed(&self, frame: u64, ratio: f64, ended: bool) {
+        let len = self.0.len.load(Relaxed);
+        let Some(entry) = self.0.entries.get(len) else {
+            return;
+        };
+        let left = if ended { 0.0 } else { self.left_at(frame) };
+        let speed = self.current().speed * ratio;
+        entry.from.store(frame, Relaxed);
+        entry.left.store(left.to_bits(), Relaxed);
+        entry.speed.store(speed.to_bits(), Relaxed);
+        self.0.len.store(len + 1, Release);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Start {
-    Arrangement(Option<(GraphStamp, SessionRequestId)>),
+    Arrangement {
+        /// The Session pass that opens with the take, and the frame that the take was armed on.
+        pass: Option<((GraphStamp, SessionRequestId), u64)>,
+        /// Whether the playhead was before the loop end at any tempo of the count-in. It then
+        /// wraps there, even if it starts past it.
+        loops: bool,
+    },
     Slot(usize, usize),
 }
 
@@ -42,6 +167,7 @@ pub(crate) struct Boundary {
 
 struct Request {
     version: u64,
+    clock: CountInClock,
     mixer: Box<CountInMixer>,
     boundary: Option<Boundary>,
     prefix_done: bool,
@@ -53,6 +179,8 @@ pub(crate) struct Control {
     outstanding: usize,
     progress: Arc<Mailbox<2>>,
     cached_progress: Cell<[u64; 2]>,
+    /// The clock of the newest request, and the tempo graphs published for it.
+    clock: Option<(CountInClock, usize)>,
 }
 
 pub(crate) struct Audio {
@@ -60,6 +188,7 @@ pub(crate) struct Audio {
     retired: Producer<Request>,
     active: Option<Request>,
     version: u64,
+    elapsed: u64,
     remaining: u64,
     pub(crate) rejected: bool,
     progress: Arc<Mailbox<2>>,
@@ -77,12 +206,14 @@ pub(crate) fn connect() -> (Control, Audio) {
             outstanding: 0,
             progress: Arc::clone(&progress),
             cached_progress: Cell::new([0, 0]),
+            clock: None,
         },
         Audio {
             pending: pending_in,
             retired: retired_out,
             active: None,
             version: 0,
+            elapsed: 0,
             remaining: 0,
             rejected: false,
             progress,
@@ -95,6 +226,7 @@ impl Control {
     pub(crate) fn request(
         &mut self,
         version: u64,
+        clock: CountInClock,
         mixer: Box<CountInMixer>,
         boundary: Option<Boundary>,
     ) -> Result<(), CountInError> {
@@ -102,11 +234,13 @@ impl Control {
         if self.outstanding == CAPACITY {
             return Err(CountInError::Full);
         }
+        self.clock = Some((clock.clone(), 0));
         self.pending
             .write_chunk_uninit(1)
             .expect("reserved count-in request slot")
             .fill_from_iter([Request {
                 version,
+                clock,
                 mixer,
                 boundary,
                 prefix_done: false,
@@ -127,6 +261,16 @@ impl Control {
         reported_version != version || remaining != 0
     }
 
+    /// Claim room for one more tempo of the running count-in.
+    pub(crate) fn admit_tempo(&mut self) -> bool {
+        let Some((clock, tempos)) = &mut self.clock else {
+            return false;
+        };
+        let admitted = clock.started() && *tempos < CountInClock::CHANGES;
+        *tempos += usize::from(admitted);
+        admitted
+    }
+
     pub(crate) fn remaining(&self, version: u64, frames: u64) -> u64 {
         let [reported_version, remaining] = self.progress();
         if reported_version == version {
@@ -144,7 +288,7 @@ impl Control {
 }
 
 impl Audio {
-    pub(crate) fn sync(&mut self, version: u64, frames: u64, enabled: bool) {
+    pub(crate) fn sync(&mut self, version: u64, enabled: bool) {
         if self.version != version || !enabled {
             self.cancel();
             self.rejected = false;
@@ -158,7 +302,8 @@ impl Audio {
             let request = self.pending.pop().expect("peeked count-in request");
             if request.version == version && enabled {
                 self.cancel();
-                self.remaining = frames;
+                self.elapsed = 0;
+                self.remaining = request.clock.frames();
                 self.active = Some(request);
             } else {
                 self.retire(request);
@@ -176,6 +321,31 @@ impl Audio {
 
     pub(crate) fn boundary(&self) -> Option<Boundary> {
         self.active.as_ref()?.boundary
+    }
+
+    /// Keep the beats that are left, and the start of the take, on a graph with another tempo.
+    /// The take goes on counting from the frame that it was armed on.
+    /// `loop_armed` tells whether the old graph would have wrapped at its loop end.
+    pub(crate) fn carry_tempo(
+        &mut self,
+        ratio: Option<f64>,
+        (stamp, frame): (GraphStamp, u64),
+        loop_armed: bool,
+    ) {
+        let Some(request) = &mut self.active else {
+            return;
+        };
+        if let Some(ratio) = ratio {
+            let ended = self.remaining == 0;
+            request.clock.change_speed(self.elapsed, ratio, ended);
+            self.remaining = request.clock.frames().saturating_sub(self.elapsed);
+        }
+        if let Some(boundary) = &mut request.boundary {
+            (boundary.stamp, boundary.frame) = (stamp, frame);
+            if let Start::Arrangement { loops, .. } = &mut boundary.start {
+                *loops |= loop_armed;
+            }
+        }
     }
 
     pub(crate) fn reject(&mut self) {
@@ -200,6 +370,8 @@ impl Audio {
         }
         let frames = main.len() as u64;
         let rendered = catch_unwind(AssertUnwindSafe(|| (active.mixer)(main, cue)));
+        active.clock.0.started.store(true, Release);
+        self.elapsed += frames;
         self.remaining -= frames;
         if rendered.is_err() {
             self.cancel();
@@ -208,7 +380,7 @@ impl Audio {
             if !has_tail
                 && matches!(
                     active.boundary.map(|b| b.start),
-                    Some(Start::Arrangement(Some(_)))
+                    Some(Start::Arrangement { pass: Some(_), .. })
                 )
             {
                 active.prefix_done = true;

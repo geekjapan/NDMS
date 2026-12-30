@@ -12,7 +12,9 @@ const MIN_ROW: f32 = 30.0;
 const MAX_ROW: f32 = 256.0;
 /// A group that is not the selected track (ArrangementView.cs:99).
 const GROUP_ROW: f32 = 26.0;
-const ROW_PRESETS: [f32; 3] = [MIN_ROW, 54.0, 128.0];
+const ROW_PRESETS: [f32; 3] = [MIN_ROW, ROW, 128.0];
+// Returns and Master stay low so the tracks get the room.
+pub(super) const FOOTER_ROW: f32 = MIN_ROW;
 const MIN_HEADER: f32 = 160.0;
 const MAX_HEADER: f32 = 480.0;
 const MIN_LANE: f32 = 240.0;
@@ -131,10 +133,36 @@ impl Rows {
     }
 }
 
+/// The pane of the Returns and Master, and where Master's row is in it.
+#[derive(Clone, Copy)]
+pub(super) struct Footer {
+    pub(super) view: Rect,
+    pub(super) master: Rect,
+    offset: f32,
+}
+
+impl Footer {
+    pub(super) fn scroll(&self, id: &str) -> egui::ScrollArea {
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .vertical_scroll_offset(self.offset)
+            // The Master lane is registered before the pane, which would take its drags.
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: false,
+                ..egui::scroll_area::ScrollSource::ALL
+            })
+            .max_height(self.view.height())
+            .auto_shrink([false, false])
+    }
+}
+
 pub(super) struct Sizing {
+    /// How far the footer is scrolled.
+    pub(super) footer_offset: f32,
     header: f32,
     master: f32,
     heights: BTreeMap<TrackId, f32>,
+    returns: BTreeSet<TrackId>,
     slim: BTreeSet<TrackId>,
     gesture: Option<Resize>,
     pub(super) changed: bool,
@@ -146,9 +174,11 @@ pub(super) struct Sizing {
 impl Default for Sizing {
     fn default() -> Self {
         Self {
+            footer_offset: 0.,
             header: HEADER,
-            master: ROW,
+            master: FOOTER_ROW,
             heights: BTreeMap::new(),
+            returns: BTreeSet::new(),
             slim: BTreeSet::new(),
             gesture: None,
             changed: false,
@@ -186,20 +216,23 @@ impl Sizing {
             .min((available - 1.0).max(0.0))
     }
 
-    pub(super) fn master_height(&self, body_height: f32) -> f32 {
-        let cap = (body_height * 0.5)
-            .min(body_height - ROW)
-            .max(MIN_ROW)
-            .min(body_height.max(0.0));
-        self.master.min(cap)
-    }
-
-    /// The Returns take what they need, up to half of the space together with Master
-    /// (CapFooterHeight), and always keep one low row in view.
-    pub(super) fn returns_height(&self, body: f32, master: f32, wanted: f32) -> f32 {
-        let most = (body * 0.5).floor() - master;
-        let room = (body - master - MIN_ROW).max(0.);
-        wanted.min(most.max(MIN_ROW)).min(room)
+    /// The Returns and Master take what they need, up to half of the height they share with the
+    /// tracks, and scroll past that (ArrangementView.cs:3331-3336).
+    pub(super) fn footer(&self, body: Rect, returns: f32) -> Footer {
+        let wanted = returns + self.master;
+        let most = (body.height() * 0.5).floor().max(MIN_ROW);
+        let height = wanted.min(most).min(body.height().max(0.));
+        let view = Rect::from_min_max(pos2(body.left(), body.bottom() - height), body.max);
+        let offset = self.footer_offset.clamp(0., wanted - height);
+        let master = Rect::from_min_size(
+            pos2(view.left(), view.top() - offset + returns),
+            vec2(view.width(), self.master),
+        );
+        Footer {
+            view,
+            master,
+            offset,
+        }
     }
 
     pub(super) fn set_master_height(&mut self, height: f32) -> bool {
@@ -210,6 +243,20 @@ impl Sizing {
         self.master = height;
         self.changed = true;
         true
+    }
+
+    pub(super) fn follow(&mut self, song: &Song) {
+        self.returns.clear();
+        let returns = song.tracks.iter().filter(|track| track.kind == "Return");
+        self.returns.extend(returns.map(|track| track.id));
+    }
+
+    fn default_height(&self, track: TrackId) -> f32 {
+        if self.returns.contains(&track) {
+            FOOTER_ROW
+        } else {
+            ROW
+        }
     }
 
     /// A group is a slim titled bar until it is the selected track (ArrangementView.cs:126).
@@ -234,7 +281,10 @@ impl Sizing {
     }
 
     fn height(&self, track: TrackId) -> f32 {
-        self.heights.get(&track).copied().unwrap_or(ROW)
+        self.heights
+            .get(&track)
+            .copied()
+            .unwrap_or_else(|| self.default_height(track))
     }
 
     fn set_header(&mut self, width: f32) -> bool {
@@ -247,11 +297,19 @@ impl Sizing {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn set_all_heights(&mut self, song: &Song, height: f32) {
+        self.follow(song);
+        let tracks: Vec<_> = song.tracks.iter().map(|track| track.id).collect();
+        self.set_heights(&tracks, height);
+        self.set_master_height(height);
+    }
+
     pub(super) fn set_heights(&mut self, tracks: &[TrackId], height: f32) -> bool {
         let mut changed = false;
         for &track in tracks {
             if self.height(track) != height {
-                if height == ROW {
+                if height == self.default_height(track) {
                     self.heights.remove(&track);
                 } else {
                     self.heights.insert(track, height);
@@ -308,14 +366,13 @@ impl Sizing {
         grip.max.y = grip.min.y + SEAM;
         let bottom =
             Rect::from_x_y_ranges(lane.x_range(), lane.bottom() - SEAM / 2.0..=lane.bottom());
-        for (grip, id, label, handle, direction, default) in [
+        for (grip, id, label, handle, direction) in [
             (
                 grip,
                 "arrangement-master-height",
                 "Arrangement row height for Master",
                 ResizeHandle::Master,
                 -1.,
-                ROW,
             ),
             (
                 bottom,
@@ -323,7 +380,6 @@ impl Sizing {
                 "Master lane height",
                 ResizeHandle::Lane,
                 1.,
-                MIN_ROW,
             ),
         ] {
             if !grip.is_positive() {
@@ -332,9 +388,9 @@ impl Sizing {
             let response = resize_handle(ui, grip, id, label, handle);
             let step = resize_key(ui, &response, egui::Key::ArrowUp, egui::Key::ArrowDown);
             if reset(&response) || step.is_some() {
-                if self
-                    .set_master_height(step.map_or(default, |step| self.master + direction * step))
-                {
+                if self.set_master_height(
+                    step.map_or(FOOTER_ROW, |step| self.master + direction * step),
+                ) {
                     ui.ctx().request_repaint();
                 }
             } else if response.drag_started_by(egui::PointerButton::Primary)
@@ -636,8 +692,7 @@ impl Arrangement {
             .find_map(|response| {
                 resize_key(ui, response, egui::Key::ArrowUp, egui::Key::ArrowDown)
             });
-        let reset_lane = reset(&lane_response);
-        let reset = reset_lane || reset(&header_response);
+        let reset = reset(&lane_response) || reset(&header_response);
         let start_drag =
             (header_response | lane_response).drag_started_by(egui::PointerButton::Primary);
         if !reset && step.is_none() && !start_drag {
@@ -675,15 +730,7 @@ impl Arrangement {
         };
         let start = self.sizing.height(track.id);
         if reset || step.is_some() {
-            let default = if reset_lane {
-                if track.kind == "Return" {
-                    MIN_ROW
-                } else {
-                    ROW_PRESETS[1]
-                }
-            } else {
-                ROW
-            };
+            let default = self.sizing.default_height(track.id);
             let height = step.map_or(default, |step| (start + step).clamp(MIN_ROW, MAX_ROW));
             if self.sizing.set_heights(&targets, height) {
                 ui.ctx().request_repaint();
@@ -730,7 +777,12 @@ fn resize_handle(
     handle: ResizeHandle,
 ) -> egui::Response {
     let horizontal = matches!(handle, ResizeHandle::Column);
-    let response = ui.interact(grip, ui.id().with(id), Sense::click_and_drag());
+    let sense = if egui::Popup::is_any_open(ui.ctx()) {
+        Sense::hover()
+    } else {
+        Sense::click_and_drag()
+    };
+    let response = ui.interact(grip, ui.id().with(id), sense);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
     let tooltip = match handle {
         ResizeHandle::Column => {

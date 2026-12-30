@@ -17,6 +17,8 @@ pub(super) struct OpenClip<'a> {
     pub(super) locked: bool,
     pub(super) hidden: bool,
     region: Option<ClipLoop>,
+    /// Shown alone, on its own beats. Several clips show what each repeat plays.
+    alone: bool,
     pub(super) source: Option<u64>,
 }
 
@@ -32,6 +34,7 @@ impl<'a> OpenClip<'a> {
             locked,
             hidden: false,
             region: midi_loop(target.data),
+            alone: false,
             source: target.data["clipSourceId"].as_u64().filter(|&id| id != 0),
         })
     }
@@ -46,10 +49,10 @@ impl<'a> OpenClip<'a> {
     }
 
     pub(super) fn source_bounds(self) -> Range<f64> {
-        self.region.map_or(
-            0.0..(self.target.clip.end - self.target.clip.start),
-            |region| region.begin..region.end,
-        )
+        match self.region {
+            Some(region) if !self.alone => region.begin..region.end,
+            _ => 0.0..source_length(self.target),
+        }
     }
 
     fn arrangement_windows(self) -> impl Iterator<Item = (f64, Range<f64>)> {
@@ -226,6 +229,8 @@ impl<'a> ClipSet<'a> {
                 .fold(earliest, f64::max);
             (origin, (end - origin).max(MIN_LENGTH))
         } else {
+            active.alone = true;
+            clips[0].alone = true;
             (primary.clip.start, source_length(primary))
         };
         Some(Self {
@@ -496,14 +501,14 @@ impl<'a> ClipSet<'a> {
         )
     }
 
-    pub(super) fn inline_lanes_aligned(&self) -> bool {
-        !self.multi()
-            || self.active.region.is_none_or(|region| {
-                let phase = region.offset.rem_euclid(region.end - region.begin);
-                let first = region.begin + phase;
-                first.abs() <= EPS
-                    && self.active.target.clip.end - self.active.target.clip.start
-                        <= region.end - first + EPS
+    /// The source beat at the left edge of the active clip. The lanes show the first pass of a
+    /// loop, under the notes of that pass.
+    pub(super) fn first_source_beat(&self) -> f64 {
+        self.active
+            .region
+            .filter(|_| self.multi())
+            .map_or(0.0, |region| {
+                region.begin + region.offset.rem_euclid(region.end - region.begin)
             })
     }
 
@@ -550,13 +555,32 @@ impl<'a> ClipSet<'a> {
         member: RollNote<'a>,
         delta: f64,
     ) -> Option<(OpenClip<'a>, f64)> {
+        self.landing(member, delta, member.note.end - member.note.start)
+    }
+
+    /// Where a copy starts, and the end of the clip it lands in (ClipSet.ShiftTarget).
+    fn copy_target(&self, member: RollNote<'a>, delta: f64) -> Option<(OpenClip<'a>, f64, f64)> {
+        let (clip, start) = self.landing(member, delta, 0.)?;
+        let end = if self.expand {
+            f64::INFINITY
+        } else {
+            clip.source_bounds().end
+        };
+        Some((clip, start, end))
+    }
+
+    /// The clip that takes a shifted note, with room for `length` after its start.
+    fn landing(
+        &self,
+        member: RollNote<'a>,
+        delta: f64,
+        length: f64,
+    ) -> Option<(OpenClip<'a>, f64)> {
         let from = member.clip;
-        let note = member.note;
-        let start = note.start + delta;
+        let start = member.note.start + delta;
         if self.expand {
             return Some((from, start.max(-from.target.clip.start)));
         }
-        let length = note.end - note.start;
         let source = from.source_bounds();
         if (source.start - EPS..source.end - EPS).contains(&start) {
             return (start + length <= source.end + EPS).then_some((from, start.max(source.start)));
@@ -728,6 +752,10 @@ enum DragKind {
 impl MultiClip {
     pub(super) fn dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    pub(super) fn copying(&self) -> bool {
+        self.copy.is_some()
     }
 
     pub(super) fn cancel_drag(&mut self) -> bool {
@@ -1017,6 +1045,13 @@ impl Editor {
             pos2(grid.canvas.left(), first_y),
             pos2(grid.canvas.right(), grid.canvas.top()),
         );
+        // The strip sits inside the already-allocated roll area, so keep the parent cursor below
+        // the roll for the lane divider and controller lanes.
+        let strip_area = Rect::from_min_max(
+            pos2(grid.canvas.left() - PIANO_GUTTER, first_y),
+            pos2(grid.canvas.right(), grid.canvas.top()),
+        );
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(strip_area));
         ui.painter().rect_filled(bounds, 0.0, themed(CONTROL));
         let tracks = clips.strip_tracks().collect::<Vec<_>>();
         for (row, &track) in tracks.iter().take(STRIP_ROWS).enumerate() {
@@ -1271,7 +1306,8 @@ impl Editor {
             source_start: start,
             remaining,
         } = clips.placement_near(beat, snapped)?;
-        let (length, velocity) = self.draw_defaults.unwrap_or_else(|| (edit.step(), 0.8));
+        let length = self.new_note_length(clips.active.target, false);
+        let velocity = self.draw_defaults.map_or(0.8, |(_, velocity)| velocity);
         Some(Command::CreateNote {
             clip: clip.target.id,
             pitch,
@@ -1458,12 +1494,15 @@ impl Editor {
         }
         let focused = response.has_focus() && controls_available;
         let gesture = self.multi_clip.dragging() || self.note_press.is_some() || stopped;
+        duplicate |= self.take_waiting_duplicate(clips.active.target);
         if focused && !gesture && !escape {
             duplicate |= shortcut_pressed(ui, Modifiers::COMMAND, Key::D);
         }
         if duplicate && controls_available && !escape {
             self.duplicate_feedback = if gesture || !out.is_empty() {
                 Some("Finish the current note edit before duplicating.")
+            } else if self.settle_before_duplicate(clips.active.target, out) {
+                None
             } else {
                 self.duplicate_roll_notes(clips, out).err()
             };
@@ -1664,63 +1703,49 @@ impl Editor {
             .map(|member| member.clip.target.clip.start + member.note.end)
             .fold(f64::NEG_INFINITY, f64::max);
         let shift = (last - first).max(self.edit_grid(clips.active.target).step());
-        let mut batches = std::collections::BTreeMap::<ClipId, (OpenClip<'_>, Vec<Value>)>::new();
+        struct Batch<'a> {
+            clip: OpenClip<'a>,
+            copies: Vec<overwrite::Copied>,
+            spans: [Vec<(f64, f64)>; 128],
+        }
+        let mut batches = std::collections::BTreeMap::<ClipId, Batch<'_>>::new();
         let mut commands = Vec::new();
         for member in members {
-            let Some((clip, start)) = clips.move_target(member, shift) else {
+            let Some((clip, start, end)) = clips.copy_target(member, shift) else {
                 continue;
             };
-            let mut copy = member.data().clone();
-            if copy
-                .get("start")
-                .map_or(start != 0.0, |old| old.as_f64() != Some(start))
-            {
-                copy["start"] = Value::from(start);
-            }
-            batches
-                .entry(clip.target.id)
-                .or_insert_with(|| (clip, Vec::new()))
-                .1
-                .push(copy);
-            commands.push(if clip.target.id == member.clip.target.id {
-                Command::DuplicateNote {
-                    note: member.id,
-                    start,
-                }
-            } else {
-                Command::TransferMidiNote {
-                    note: member.id,
-                    clip: clip.target.id,
-                    start,
-                    copy: true,
-                }
+            let pitch = member.data()["pitch"]
+                .as_f64()
+                .filter(|pitch| (0.0..=127.0).contains(pitch))
+                .ok_or(DUPLICATE_STALE)?;
+            let (command, copy, end) = self.copy_note(
+                member.clip.target,
+                (member.id, member.data()),
+                (clip.target.id, start, end),
+            )?;
+            commands.push(command);
+            let batch = batches.entry(clip.target.id).or_insert_with(|| Batch {
+                clip,
+                copies: Vec::new(),
+                spans: std::array::from_fn(|_| Vec::new()),
             });
+            batch.copies.push(copy);
+            batch.spans[pitch as usize].push((start, end));
         }
         if commands.is_empty() {
             return Err(DUPLICATE_OUTSIDE);
         }
         let mut pending = Vec::new();
-        for (id, (clip, values)) in batches {
-            let mut spans: [Vec<(f64, f64)>; 128] = std::array::from_fn(|_| Vec::new());
-            for value in &values {
-                let pitch = value["pitch"]
-                    .as_f64()
-                    .filter(|pitch| (0.0..=127.0).contains(pitch))
-                    .ok_or(DUPLICATE_STALE)?;
-                let (start, length) = MidiNoteGeometry::start_and_length(value);
-                let start = start.ok_or(DUPLICATE_STALE)?;
-                let end = start + length.ok_or(DUPLICATE_STALE)?;
-                spans[pitch as usize].push((start, end));
-            }
-            for pitch in &mut spans {
+        for (id, mut batch) in batches {
+            let (target, ids, spans) = (batch.clip.target, batch.clip.ids, &mut batch.spans);
+            for pitch in &mut *spans {
                 pitch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 if pitch.windows(2).any(|pair| pair[0].1 > pair[1].0 + EPS) {
                     return Err(DUPLICATE_OVERLAP);
                 }
             }
-            let original_ids =
-                overwrite::duplicate(clip.target, clip.ids, &spans, clips.expand, &mut commands)?;
-            pending.push((id, original_ids, values));
+            let original_ids = overwrite::duplicate(target, ids, spans, &mut commands)?;
+            pending.push((id, original_ids, batch.copies));
         }
         self.multi_clip.copy = Some(PendingCopies {
             before: clips.active.target.session.stamp(),
@@ -1799,7 +1824,7 @@ pub(super) fn paint_pitch(
 
 struct PendingCopies {
     before: Stamp,
-    clips: Vec<(ClipId, Vec<NoteId>, Vec<Value>)>,
+    clips: Vec<(ClipId, Vec<NoteId>, Vec<overwrite::Copied>)>,
 }
 
 impl PendingCopies {
@@ -1811,15 +1836,18 @@ impl PendingCopies {
             return None;
         }
         let mut selected = BTreeSet::new();
-        for (id, old, values) in self.clips {
+        for (id, old, copies) in self.clips {
             let clip = clips
                 .clips
                 .iter()
                 .find(|clip| clip.target.id == id && !clip.locked)?;
             let (original, appended) = clip.ids.split_at_checked(old.len())?;
             if original != old
-                || appended.len() != values.len()
-                || array(&clip.target.data["notes"]).get(old.len()..) != Some(values.as_slice())
+                || appended.len() != copies.len()
+                || !overwrite::Copied::found(
+                    &copies,
+                    array(&clip.target.data["notes"]).get(old.len()..),
+                )
             {
                 return None;
             }

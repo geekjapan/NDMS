@@ -870,7 +870,7 @@ fn arpeggiator_cc_drives_only_the_addressed_instrument_or_drum_rack_insert() {
 }
 
 #[test]
-fn invalid_instrument_rack_cc_paths_fail_preparation() {
+fn instrument_rack_cc_paths_without_a_target_leave_the_song_playing() {
     let folder = tempfile::tempdir().unwrap();
     let mut rack = RackState::empty(RackKind::Instrument);
     rack.chains.push(Chain {
@@ -889,14 +889,24 @@ fn invalid_instrument_rack_cc_paths_fail_preparation() {
         ..Chain::default()
     });
     let bytes = rack.encode().unwrap();
-    let mut track = instrument(3, "rack.bin", json!([]));
+    let mut track = instrument(3, "rack.bin", json!([note(57, 91, 17, 273)]));
     track["nestedCcRoutes"] = json!([{
         "host":-1, "chain":0, "index":0, "destDevice":-1, "destChain":0,
         "destSlot":0, "param":7, "depth":1
     }]);
     let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
-    assert!(Renderer::prepare(&doc, RATE).is_ok());
+    let render = |doc: &ProjectDocument| {
+        let mut renderer = Renderer::prepare(doc, RATE).unwrap();
+        let notices = renderer.skipped_controls().len();
+        (renderer.render(2048, 128).unwrap().frames, notices)
+    };
+    assert_eq!(render(&doc).1, 0);
+    let mut unlinked = doc.manifest().clone();
+    unlinked["tracks"][0]["nestedCcRoutes"] = json!([]);
+    let unlinked = render(&doc.with_manifest(unlinked).unwrap()).0;
+    assert!(unlinked.iter().any(|frame| frame[0].abs() > 0.001));
 
+    // Nota finds no device for these routes and plays on (RenderLiveMidi.cpp:239).
     for (field, value) in [
         ("destDevice", json!(-100000)),
         ("destDevice", json!(-1000)),
@@ -905,25 +915,13 @@ fn invalid_instrument_rack_cc_paths_fail_preparation() {
         ("destSlot", json!(8)),
         ("destSlot", json!(-1)),
         ("index", json!(4)),
+        ("param", json!(999)),
     ] {
         let mut manifest = doc.manifest().clone();
         manifest["tracks"][0]["nestedCcRoutes"][0][field] = value;
         let malformed = doc.with_manifest(manifest).unwrap();
-        assert!(
-            matches!(
-                Renderer::prepare(&malformed, RATE),
-                Err(RenderError::InvalidSetting(_))
-            ),
-            "accepted malformed CC route at {field}",
-        );
+        assert_eq!(render(&malformed), (unlinked.clone(), 1), "{field}");
     }
-    let mut manifest = doc.manifest().clone();
-    manifest["tracks"][0]["nestedCcRoutes"][0]["param"] = json!(999);
-    let unsupported = doc.with_manifest(manifest).unwrap();
-    assert!(matches!(
-        Renderer::prepare(&unsupported, RATE),
-        Err(RenderError::Unsupported { .. })
-    ));
 }
 
 #[test]
@@ -1621,6 +1619,91 @@ fn observing_midi_instrument_and_audio_racks_preserves_pcm_without_heap_operatio
 }
 
 #[test]
+fn level_follows_each_pad_of_a_drum_rack_before_and_after_its_inserts() {
+    use ndms_engine::{EffectId, NodeId};
+    use ndms_racks::EmbeddedSample;
+
+    // Nota keeps both taps of a part apart from the track fader and from pad mute
+    // (RenderSessionAndMonitor.cpp:460-469, RackInstrument.cpp:663-673).
+    const HALF: f32 = -6.0206;
+    let folder = tempfile::tempdir().unwrap();
+    let pad = |trigger, gain, insert| Chain {
+        trigger,
+        gain,
+        instrument: Child {
+            kind: 1,
+            ..Child::default()
+        },
+        sampler: Some(EmbeddedSample {
+            root: trigger,
+            loop_enabled: false,
+            channels: 1,
+            frames: 48_000,
+            sample_rate: 48_000.0,
+            samples: (0..48_000)
+                .map(|n| 0.4 * (std::f32::consts::TAU * (n % 48) as f32 / 48.0).sin())
+                .collect(),
+        }),
+        effects: vec![Child {
+            kind: 4,
+            params: vec![insert],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    };
+    let target = |part: i32, pre: bool, muted: bool| {
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains = vec![pad(36, 0.5, HALF), pad(38, 1.0, 0.0)];
+        drum.chains[0].mute = muted;
+        let bytes = drum.encode().unwrap();
+        let mut track = instrument(
+            4,
+            "drum.bin",
+            json!([note(36, 127, 0, 48_000), note(38, 127, 0, 48_000)]),
+        );
+        track["midiClips"][0]["lengthBeats"] = json!(2);
+        track["volume"] = json!(0.25);
+        let mut keyed = track.clone();
+        keyed["devices"] = json!([{"builtinKind":18,
+            "sidechainSource":1,"sidechainPart":part,"sidechainTapPre":pre}]);
+        let doc = project(
+            folder.path(),
+            json!([keyed, track]),
+            &[("drum.bin", &bytes)],
+        );
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        renderer.enable_effect_observation();
+        renderer.render(48_000, 256).unwrap();
+        let id = EffectId {
+            node: NodeId::Track(0),
+            slot: Some(0),
+        };
+        let mut scope = [0.0; 21];
+        assert_eq!(
+            renderer.effect_observer(id).unwrap().read_scope(&mut scope),
+            21
+        );
+        assert_eq!(scope[18], 1.0, "Level must hear a reference");
+        scope[3]
+    };
+    let source = target(1, true, false);
+    assert!(source > -60.0, "{source}");
+    for (part, pre, muted, expected) in [
+        (0, true, false, 0.0),
+        (0, false, false, 2.0 * HALF),
+        (1, false, false, 0.0),
+        (0, true, true, 0.0),
+        (0, false, true, 2.0 * HALF),
+    ] {
+        let actual = target(part, pre, muted) - source;
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "pad {part}, pre {pre}, muted {muted}: {actual} LU, not {expected}"
+        );
+    }
+}
+
+#[test]
 fn observed_rack_children_take_actions_in_the_callback_without_heap_traffic() {
     let root = tempfile::tempdir().unwrap();
     // Every effect that a chain can hold. Kind 5 is the rack and 28 needs a script.
@@ -1665,7 +1748,7 @@ fn observed_rack_children_take_actions_in_the_callback_without_heap_traffic() {
     assert_eq!(
         sent,
         [
-            0, 2, 3, 4, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 22, 23, 24, 25
+            0, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 22, 23, 24, 25
         ]
     );
     HEAP_OPS.set(Some(0));

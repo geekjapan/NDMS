@@ -11,7 +11,7 @@ use crate::editor::{SelectedClip, source_length, tools::Tool};
 
 const TICK: f64 = 1.0 / 1024.0;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::editor) enum LineShape {
     #[default]
     Line,
@@ -27,10 +27,21 @@ pub(in crate::editor) struct Controls<'a> {
     pub line_step: f64,
     pub shape: LineShape,
     pub single_click_adds_point: bool,
+    /// The source beat at the start of the clip.
+    pub source_start: f64,
+}
+
+/// The lane that a gesture or a selected point belongs to. Two lanes may show one controller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::editor::lanes) struct Scope {
+    pub clip: ClipId,
+    pub controller: u16,
+    pub lane: usize,
+    pub stamp: Stamp,
 }
 
 pub(in crate::editor) struct State {
-    scope: (ClipId, u16, Stamp),
+    scope: Scope,
     mode: Mode,
     anchor: Pos2,
     last: Pos2,
@@ -199,19 +210,19 @@ impl Lanes {
         ui: &Ui,
         response: &Response,
         target: SelectedClip<'_>,
-        cc: u16,
+        scope: Scope,
         plot: &Plot,
         rect: Rect,
         points: &[Point],
         controls: Controls<'_>,
         out: &mut Vec<Command>,
     ) -> Option<Vec<Point>> {
-        let scope = (target.id, cc, target.session.stamp());
-        let owns = |state: &State| state.scope.1 == cc;
+        let cc = scope.controller;
+        let owns = |state: &State| state.scope.lane == scope.lane;
         let coord = Coordinates {
             rect,
             plot,
-            start: target.clip.start,
+            start: target.clip.start - controls.source_start,
             end: source_length(target),
             grid: controls.grid,
         };
@@ -241,7 +252,10 @@ impl Lanes {
             if self.cc_gesture.as_ref().is_some_and(owns) {
                 self.cc_gesture = None;
             }
-            if self.cc_selection.is_some_and(|(key, _)| key.1 == cc) {
+            if self
+                .cc_selection
+                .is_some_and(|(key, _)| key.lane == scope.lane)
+            {
                 self.cc_selection = None;
             }
             return None;
@@ -254,7 +268,7 @@ impl Lanes {
             self.cc_gesture = None;
         }
         if response.has_focus()
-            && let Some((key, index)) = self.cc_selection.filter(|(key, _)| *key == scope)
+            && let Some((_, index)) = self.cc_selection.filter(|(key, _)| *key == scope)
         {
             if let Some(point) = points.get(index) {
                 let painter = ui.painter().with_clip_rect(rect);
@@ -266,7 +280,7 @@ impl Lanes {
             }
             if crate::arrangement::delete_pressed(ui) {
                 self.cc_selection = None;
-                result = Some(remove_at(points, key.1, index, coord.end));
+                result = Some(remove_at(points, cc, index, coord.end));
             }
         }
         if matches!(controls.tool, Tool::Split | Tool::Mute) && self.cc_gesture.is_none() {

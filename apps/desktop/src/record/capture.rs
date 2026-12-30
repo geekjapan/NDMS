@@ -44,6 +44,7 @@ mod live_edit;
 mod live_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
+mod slot_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(super) use midi::host_time;
 #[cfg(all(
@@ -62,11 +63,11 @@ use ndms_io::{
     ChannelPair, Input, InputChannels, InputDevice, InputRoute, InputStatus, OutputMonitor,
 };
 use ndms_realtime::{BusCapture, GraphStamp, SessionEvent, SessionEventKind};
-use ndms_recording::SessionWrap;
 use ndms_recording::{
     AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
     RecordingError, RecordingSpan as Range, SessionTempoAnchor, Source,
 };
+use ndms_recording::{SessionSpan, SessionWrap};
 use ndms_session::{ProjectSession, SessionTakePlan, Stamp};
 use ndms_transport::TempoMap;
 use serde_json::Value;
@@ -131,7 +132,7 @@ impl Settings {
         let id = self
             .audio_device
             .as_deref()
-            .ok_or("Select an audio input device.")?;
+            .ok_or("No audio input was found. Connect one or select it in Recording.")?;
         let port = self.input_port.as_ref();
         #[cfg(test)]
         let port = port.or(self.test_device.as_ref());
@@ -149,6 +150,11 @@ impl Settings {
 
 fn armed_audio(track: &Value) -> bool {
     track["armed"] == true && track["type"].as_i64().unwrap_or_default() == 0
+}
+
+/// Whether a take on this track reads an input of the audio device.
+pub(super) fn records_hardware(track: &Value) -> bool {
+    track["type"].as_i64().unwrap_or_default() == 0 && physical_input(track)
 }
 
 fn physical_input(track: &Value) -> bool {
@@ -623,6 +629,7 @@ fn slot_span(plan: &SessionTakePlan) -> Range {
 pub(super) struct ParameterPosition {
     pub(super) stamp: Stamp,
     pub(super) index: usize,
+    pub(super) frame: u64,
     pub(super) beat: f64,
     pub(super) next_beat: f64,
     pub(super) start_beat: f64,
@@ -734,8 +741,8 @@ struct Session {
     played: Vec<PlayedSlot>,
     clock: Vec<SessionTempoAnchor>,
     wraps: Vec<SessionWrap>,
-    /// Take frames ahead of the graph position since a tempo edit, modulo 2^64.
-    shift: u64,
+    /// Take frames ahead of the graph position since a wrap or a tempo edit, modulo 2^64.
+    offset: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -765,7 +772,7 @@ impl Session {
             played: Vec::new(),
             clock: Vec::new(),
             wraps: Vec::new(),
-            shift: 0,
+            offset: 0,
         }
     }
 
@@ -1143,7 +1150,7 @@ impl Capture {
                     span.start,
                     slot.and(span.punch_in),
                     clock.clone(),
-                    count_in.as_ref().map(|plan| plan.frames),
+                    count_in.as_ref().map(|plan| plan.count_in().clone()),
                 )
             })
             .transpose()
@@ -1159,7 +1166,7 @@ impl Capture {
             .map(|(channels, sink)| InputRoute { channels, sink })
             .collect();
         let audio_clock = match (&count_in, clock) {
-            (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.frames)),
+            (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.count_in().clone())),
             (_, clock) => clock,
         };
         let mut output_monitor = None;
@@ -1312,6 +1319,36 @@ impl Capture {
         tracks: &[usize],
         arrangement: bool,
     ) -> (Self, ndms_recording::MidiInput) {
+        let (capture, midi, _) =
+            Self::synthetic_preview(root, session, span, tracks, &[], arrangement);
+        (capture, midi)
+    }
+
+    /// Arrangement audio lanes, each with a track index and its channel count.
+    #[cfg(test)]
+    pub(super) fn synthetic_audio_preview(
+        root: &Path,
+        session: &ProjectSession,
+        span: Range,
+        lanes: &[(usize, u16)],
+    ) -> (Self, Vec<ndms_recording::AudioInput>) {
+        let (capture, _, audio) = Self::synthetic_preview(root, session, span, &[], lanes, true);
+        (capture, audio)
+    }
+
+    #[cfg(test)]
+    fn synthetic_preview(
+        root: &Path,
+        session: &ProjectSession,
+        span: Range,
+        tracks: &[usize],
+        lanes: &[(usize, u16)],
+        arrangement: bool,
+    ) -> (
+        Self,
+        ndms_recording::MidiInput,
+        Vec<ndms_recording::AudioInput>,
+    ) {
         let origin = Origin::from_session(session);
         let rate = 48_000;
         let config = RecordingConfig {
@@ -1322,9 +1359,16 @@ impl Capture {
             punch_out: span.punch_out,
             loop_frames: span.loop_frames,
             project_loop: span.project_loop,
-            audio_queue_frames: 0,
+            audio_queue_frames: 16_384,
             event_queue_capacity: 16,
-            audio: Vec::new(),
+            audio: lanes
+                .iter()
+                .map(|&(track, channels)| AudioRoute {
+                    track,
+                    channels,
+                    source: Source::Internal,
+                })
+                .collect(),
             midi: tracks
                 .iter()
                 .map(|&track| MidiRoute {
@@ -1375,7 +1419,14 @@ impl Capture {
                 placement: None,
             },
             stream.midi,
+            stream.audio,
         )
+    }
+
+    /// Block until the journal holds what has been captured. A stepped clock can outrun it.
+    #[cfg(test)]
+    pub(super) fn wait_for_journal(&self) {
+        assert!(self.rolling_waiting() || self.recorder.flush());
     }
 
     /// Block until the writer has placed a rolling take that the callback has started.
@@ -1410,6 +1461,82 @@ impl Capture {
         self.now = now;
     }
 
+    /// A slot take whose input the test pushes itself.
+    #[cfg(test)]
+    pub(super) fn open_synthetic_slot(
+        root: &Path,
+        origin: Origin,
+        session: &ProjectSession,
+        settings: &Settings,
+        target: Target,
+    ) -> Result<(Self, ndms_recording::CaptureStream), String> {
+        let Target::Slot(plan, _) = target else {
+            unreachable!("synthetic Session slot");
+        };
+        let span = slot_span(&plan);
+        let audio = plan.kind == ndms_session::SessionTakeKind::Audio;
+        let source = audio
+            .then(|| hardware_channels(&session.document().manifest()["tracks"][plan.track_index]))
+            .transpose()?;
+        let (stream, recorder) = ndms_recording::open_with_take_preview(
+            root,
+            RecordingConfig {
+                generation: origin.stamp.generation,
+                sample_rate: plan.rate,
+                start_frame: span.start,
+                punch_in: span.punch_in,
+                punch_out: span.punch_out,
+                loop_frames: None,
+                project_loop: None,
+                audio_queue_frames: if audio { 262_144 } else { 0 },
+                event_queue_capacity: 64,
+                audio: source
+                    .map(|(first, width)| {
+                        AudioSource::Physical(first, width).route(plan.track_index, settings)
+                    })
+                    .into_iter()
+                    .collect(),
+                midi: (!audio)
+                    .then_some(MidiRoute {
+                        track: plan.track_index,
+                        mode: MidiMode::Overdub,
+                    })
+                    .into_iter()
+                    .collect(),
+                session_slots: false,
+            },
+            origin.manual_bpm,
+        )
+        .map_err(|error| error.to_string())?;
+        let capture = Self {
+            origin,
+            recorder,
+            input: None,
+            bus: None,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            midi: None,
+            rate: plan.rate,
+            now: plan.capture_frame,
+            span,
+            parameter_tempo: None,
+            parameter_writes: BTreeMap::new(),
+            parameter_lap: None,
+            arrangement_beat: None,
+            count_in: None,
+            count_in_waiting: false,
+            rolling: None,
+            delay: 0,
+            stop: None,
+            report: CaptureReport::default(),
+            session: None,
+            monitoring: false,
+            tempo: Default::default(),
+            edits: Default::default(),
+            placement: None,
+        };
+        Ok((capture, stream))
+    }
+
     #[cfg(test)]
     pub(super) fn synthetic_slot(
         root: &Path,
@@ -1437,8 +1564,8 @@ impl Capture {
                 punch_out: span.punch_out,
                 loop_frames: None,
                 project_loop: None,
-                audio_queue_frames: if audio { 4_096 } else { 0 },
-                event_queue_capacity: 8,
+                audio_queue_frames: if audio { 262_144 } else { 0 },
+                event_queue_capacity: 64,
                 audio: source
                     .map(|(first, width)| {
                         AudioSource::Physical(first, width).route(plan.track_index, settings)
@@ -1527,14 +1654,9 @@ impl Capture {
         let Ok(tempo) = project.playback_tempo() else {
             return Vec::new();
         };
+        let laps = self.laps();
         let (tempo, anchors) = self.clock(&tempo);
-        let beat = |frame| {
-            if session.wraps.is_empty() {
-                SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo)
-            } else {
-                tempo.frame_to_beat(frame, self.rate)
-            }
-        };
+        let beat = |frame| SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo);
         let end = self
             .stop
             .map_or(session.frame, |(frame, _)| frame.min(session.frame));
@@ -1560,18 +1682,40 @@ impl Capture {
                 project.track_index(track).map(|_| (track, slot))
             })
             .flat_map(|(track, slot)| {
-                SessionWrap::spans(
-                    &session.wraps,
-                    slot.frames.0..slot.frames.1,
-                    begin..end,
-                    slot.capture,
-                    beat,
-                )
-                .map(move |span| super::SessionClipPreview {
-                    track,
-                    scene: slot.scene,
-                    span,
-                })
+                let (launch, stop) = slot.frames;
+                let frames = launch.max(begin)..stop.min(end);
+                let edited = laps.and_then(|(clock, opening)| {
+                    let spans = clock.slot_spans(opening, launch, frames.clone(), slot.capture);
+                    spans.ok()
+                });
+                let straight = laps.is_none() && session.wraps.is_empty();
+                let linear = (straight && !frames.is_empty()).then(|| {
+                    SessionSpan::played(
+                        launch,
+                        frames.clone(),
+                        slot.capture,
+                        beat(frames.start),
+                        beat(frames.end),
+                        (anchors, self.rate, tempo),
+                    )
+                });
+                let wrapped = (laps.is_none() && !session.wraps.is_empty()).then(|| {
+                    SessionWrap::spans(
+                        &session.wraps,
+                        launch..stop,
+                        begin..end,
+                        slot.capture,
+                        |frame| tempo.frame_to_beat(frame, self.rate),
+                    )
+                });
+                (linear.into_iter())
+                    .chain(wrapped.into_iter().flatten())
+                    .chain(edited.into_iter().flatten().map(|(span, _)| span))
+                    .map(move |span| super::SessionClipPreview {
+                        track,
+                        scene: slot.scene,
+                        span,
+                    })
             })
             .collect()
     }
@@ -1629,11 +1773,14 @@ impl Capture {
         let Some(session) = &mut self.session else {
             return;
         };
-        if session.pass.is_none()
+        if (session.pass.is_none() || session.waiting_for_snapshot && self.count_in.is_some())
             && let SessionEventKind::TakeTempo { next, frame, clock } = event.kind
         {
-            // Without a Session pass, the outgoing graph reports its own revision.
-            self.take_tempo_event(next, frame, clock);
+            // Without a Session pass, or before it opens, the outgoing graph reports its own
+            // revision. One that an earlier take left behind is not newer than this take.
+            if next.generation == session.stamp.generation && next > session.stamp {
+                self.take_tempo_event(next, frame, clock);
+            }
             return;
         }
         if event.stamp != session.stamp || session.incomplete {
@@ -1670,12 +1817,7 @@ impl Capture {
             }
             return;
         }
-        let offset = session
-            .wraps
-            .last()
-            .map_or(0, |wrap| wrap.frame - wrap.landing);
-        let shift = session.shift;
-        let offset = offset.wrapping_add(shift);
+        let offset = session.offset;
         match event.kind {
             SessionEventKind::TakeTempo { next, frame, clock } => {
                 self.take_tempo_event(next, frame, clock);
@@ -1683,6 +1825,11 @@ impl Capture {
             SessionEventKind::Wrapped { end, landing } => {
                 let frame = end.wrapping_add(offset);
                 let wrap = SessionWrap { frame, landing };
+                session.offset = frame.wrapping_sub(landing);
+                if self.tempo.played.is_some() {
+                    // The laps of an edited loop follow from its tempo edits.
+                    return;
+                }
                 session.wraps.push(wrap);
                 if self.stop.is_none_or(|(stop, _)| frame < stop)
                     && self.span.punch_out.is_none_or(|stop| frame < stop)
@@ -1718,24 +1865,28 @@ impl Capture {
                     }
                 }
             }
-            SessionEventKind::Tempo(mut tempo) => {
-                tempo.frame = tempo.frame.wrapping_add(shift);
-                if (!exclusive || tempo.frame >= self.span.start)
-                    && self.stop.is_none_or(|(frame, _)| tempo.frame < frame)
-                    && self.span.punch_out.is_none_or(|end| tempo.frame < end)
+            SessionEventKind::Tempo(tempo) => {
+                let frame = tempo.frame.wrapping_add(offset);
+                if (!exclusive || frame >= self.span.start)
+                    && self.stop.is_none_or(|(stop, _)| frame < stop)
+                    && self.span.punch_out.is_none_or(|end| frame < end)
                 {
-                    if session.sink.tempo(
-                        session.stamp.generation,
-                        tempo.frame,
-                        tempo.beat(),
-                        tempo.bpm(),
-                        false,
-                    ) {
-                        session.clock.push(SessionTempoAnchor {
-                            frame: tempo.frame,
-                            beat: tempo.beat(),
-                            bpm: tempo.bpm(),
-                        });
+                    // The step goes to the Tempo lane, which plays the take on one unbroken clock.
+                    // The playhead of a fixed tempo jumps instead (Transport.h 47-59).
+                    let beat = SessionTempoAnchor::anchored_beat(&session.clock, frame, self.rate)
+                        .or_else(|| {
+                            let project = self.parameter_tempo.as_ref()?;
+                            Some(project.frame_to_beat(frame, self.rate))
+                        })
+                        .unwrap_or_else(|| tempo.beat());
+                    let bpm = tempo.bpm();
+                    if session
+                        .sink
+                        .tempo(session.stamp.generation, frame, beat, bpm, false)
+                    {
+                        session
+                            .clock
+                            .push(SessionTempoAnchor::fixed(frame, beat, bpm));
                     } else {
                         session.invalidate();
                         if exclusive {
@@ -1750,7 +1901,11 @@ impl Capture {
             | SessionEventKind::TakeCarried { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
-                let frame = clock.frame;
+                if self.count_in.is_some() && self.tempo.played.is_some() {
+                    // A tempo changed in the count-in can put the playhead elsewhere.
+                    session.offset = self.span.start.wrapping_sub(clock.frame);
+                }
+                let frame = clock.frame.wrapping_add(session.offset);
                 if !session.waiting_for_snapshot || (exclusive && frame < self.span.start) {
                     self.report.problem = Some("Unexpected Session recording boundary.".into());
                     return;
@@ -1767,11 +1922,9 @@ impl Capture {
                     clock.bpm(),
                     true,
                 ) {
-                    session.clock.push(SessionTempoAnchor {
-                        frame,
-                        beat: clock.beat(),
-                        bpm: clock.bpm(),
-                    });
+                    session
+                        .clock
+                        .push(SessionTempoAnchor::fixed(frame, clock.beat(), clock.bpm()));
                     if let Some(tempo) = &mut self.parameter_tempo
                         && !tempo.has_tempo_lane()
                         && tempo.bpm_at(0.0) != clock.bpm()
@@ -1806,10 +1959,11 @@ impl Capture {
         frame: u64,
         clock: ndms_realtime::SessionTempo,
     ) {
+        let count_in = self.count_in_change();
         if let Some(session) = &mut self.session {
-            let frame = frame.wrapping_add(session.shift);
-            session.shift = frame.wrapping_sub(clock.frame);
-            self.reach_tempo(next, frame, clock.beat(), clock.bpm());
+            let frame = frame.wrapping_add(session.offset);
+            session.offset = frame.wrapping_sub(clock.frame);
+            self.reach_tempo(next, frame, clock.beat(), clock.bpm(), count_in);
         }
     }
 
@@ -1907,12 +2061,36 @@ impl Capture {
             && self.arrangement_beat().is_some()
     }
 
-    pub(super) fn loop_midi_replay(&self) -> Option<(ndms_recording::MidiReplay, u32)> {
+    /// The laps so far, their rate, and the tempo before the first edit of this take, if any.
+    pub(super) fn loop_midi_replay(
+        &self,
+    ) -> Option<(ndms_recording::MidiReplay, u32, Option<TempoMap>)> {
         let mut replay = self.recorder.midi_replay(self.now)?;
         if let Some(landing) = &self.origin.landing {
             replay.follow_tracks(landing.clone());
         }
-        Some((replay, self.rate))
+        let opening = self.laps().map(|(_, opening)| opening.clone());
+        Some((replay, self.rate, opening))
+    }
+
+    pub(super) fn arrangement_audio_previews(
+        &self,
+        session: &ProjectSession,
+    ) -> Vec<super::live_audio::AudioTake> {
+        if self.arrangement_beat().is_none()
+            || self.stopping()
+            || self.count_in_waiting
+            || self.awaiting_punch()
+            || self.origin.stamp != session.stamp()
+        {
+            return Vec::new();
+        }
+        (self.recorder.take_previews().into_iter().flatten())
+            .filter(ndms_recording::TakePreview::is_audio)
+            .filter_map(|preview| {
+                super::live_audio::AudioTake::new(session, preview, self.span, self.rate)
+            })
+            .collect()
     }
 
     pub(super) fn arrangement_midi_previews(
@@ -1947,13 +2125,20 @@ impl Capture {
         let replace = self.recorder.preview_replace_start(&previews, self.now);
         previews
             .into_iter()
+            .filter(|preview| !preview.is_audio())
             .filter_map(|preview| {
                 let beat = |frame| self.beat_at_sample(frame, tempo);
                 let track = self.project_track(session, preview.track())?;
+                let part = |frame| match self.laps() {
+                    Some((clock, _)) => clock.unrolled(frame),
+                    None => self.span.take_frame(frame, false),
+                };
+                let begin = self.span.punch_in.unwrap_or(self.span.start);
+                let part = (begin, self.cue(begin, tempo), part);
                 MidiTake::arrangement(
                     (session, track),
                     &preview,
-                    self.span,
+                    part,
                     now,
                     self.rate,
                     beat,
@@ -2105,11 +2290,34 @@ impl Capture {
         {
             return None;
         }
+        if let Some((clock, opening)) = self.laps() {
+            // The transport wraps at its own loop end inside an audio lap.
+            let audio = self.input.is_some() || self.bus.is_some();
+            let lap = if audio { take } else { clock.unrolled(frame)? };
+            let passed = lap.frame - lap.start;
+            let next_frame = frame.saturating_add(lap.remaining);
+            let next_beat = clock.reached(opening, frame.saturating_add(1));
+            return Some(ParameterPosition {
+                stamp: self.origin.stamp,
+                index: lap.index,
+                frame,
+                beat: if exclusive_end {
+                    next_beat
+                } else {
+                    clock.beat(opening, frame)
+                },
+                next_beat,
+                start_beat: clock.beat(opening, frame - passed),
+                end_beat: clock.reached(opening, next_frame),
+                next_frame,
+            });
+        }
         let (tempo, anchors) = self.clock(tempo);
         let beat = |frame| SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo);
         Some(ParameterPosition {
             stamp: self.origin.stamp,
             index: take.index,
+            frame,
             beat: beat(take.frame.saturating_add(u64::from(exclusive_end))),
             next_beat: beat(take.frame.saturating_add(1)),
             start_beat: beat(take.start),
@@ -2152,6 +2360,12 @@ impl Capture {
         self.origin.stamp == stamp
     }
 
+    pub(super) fn follow_history(&mut self, session: &ProjectSession) {
+        if self.origin.stamp != session.stamp() {
+            self.origin.follow(session);
+        }
+    }
+
     pub(super) fn keep_parameters(&mut self) {
         self.origin.parameters = std::mem::take(&mut self.parameter_writes);
     }
@@ -2160,13 +2374,15 @@ impl Capture {
         self.arrangement_beat
     }
 
-    pub(super) fn arrangement_retry_beat(&self) -> Option<f64> {
+    /// A take that joined running playback restarts where Play was pressed, on the beat that the
+    /// current tempo gives it. Any other restarts on the beat where it started playback.
+    pub(super) fn arrangement_retry_beat(&self, play_anchor: f64) -> Option<f64> {
         let beat = self.arrangement_beat?;
-        Some(
-            self.rolling
-                .as_ref()
-                .map_or(beat, |rolling| rolling.timing.plan.retry_beat),
-        )
+        Some(if self.rolling.is_some() {
+            play_anchor
+        } else {
+            beat
+        })
     }
 
     pub(super) fn set_loop_record_mode(&mut self, replace: bool) -> Result<(), RecordingError> {
@@ -2227,7 +2443,8 @@ impl Capture {
             self.report.count_in_cancelled = true;
             self.count_in_waiting = false;
             playback.stop_arrangement_bus(frame, beat);
-            self.stop_at(frame);
+            // A tempo changed in the count-in moves the beat, not the take's first frame.
+            self.stop_at(self.span.start);
         }
     }
 
@@ -2236,7 +2453,7 @@ impl Capture {
             return;
         }
         let Some(plan) = &self.count_in else { return };
-        match playback.arrangement_count_in_playing(plan, self.origin.stamp) {
+        match playback.arrangement_count_in_playing(plan, self.origin.stamp, self.tempo.followed) {
             Some(false) => {}
             Some(true) => self.complete_arrangement_count_in(),
             None => {
@@ -2339,7 +2556,11 @@ impl Capture {
         let Some(rolling) = &mut self.rolling else {
             return;
         };
-        let playing = playback.arrangement_rolling_playing(&rolling.timing.plan, self.tempo.graph);
+        let playing = playback.arrangement_rolling_playing(
+            &rolling.timing.plan,
+            self.origin.stamp,
+            self.tempo.followed,
+        );
         rolling.heard |= playing == Some(true);
         if self.stop.is_none()
             && (rolling.timing.plan.clock.rolling_cancelled()
@@ -2399,10 +2620,7 @@ impl Capture {
         } else {
             self.current_frame()
         };
-        let frame = self
-            .span
-            .punch_out
-            .map_or(frame, |punch_out| frame.min(punch_out));
+        let frame = self.fixed_end().map_or(frame, |end| frame.min(end));
         self.stop_at(frame);
     }
 
@@ -2865,7 +3083,9 @@ mod tests {
             control.queue_scene(graph_stamp, 0).unwrap();
             audio.process(&mut vec![[0.; 2]; 72_000]);
             assert_eq!(control.snapshot().position, 96_000);
-            assert!((control.snapshot().session_beat - 3.).abs() < 1e-8);
+            // Transport.h 47-59: two seconds at the scene's 60 BPM. The lane written below plays the
+            // opening second at 120 BPM.
+            assert!((control.snapshot().session_beat - 2.).abs() < 1e-8);
             while let Some(event) = control.poll_session_event() {
                 capture.session_event(event);
             }
@@ -5375,6 +5595,7 @@ mod tests {
                                 beat: 0.0,
                                 playing: true,
                                 recording: &[],
+                                audio_recording: &[],
                                 session_recording: &previews,
                                 pending_audio_track: None,
                                 mixer: Default::default(),
@@ -5704,6 +5925,9 @@ mod tests {
                 capture.session_event(event);
             }
             assert_eq!(capture.span.start, 16_000);
+            // The scene's 90 BPM puts sample 16,000 on beat 0.5 (Transport.h 47-59), which is a
+            // launch boundary. Play on, so that the first scene is heard in the pass.
+            audio.process(&mut vec![[0.; 2]; 4_000]);
             control.queue_scene(stamp, 1).unwrap();
             audio.process(&mut vec![[0.; 2]; 24_000]);
             assert_eq!(control.snapshot().session_bpm, 100.);
@@ -5738,7 +5962,7 @@ mod tests {
                 let [take] = pass.takes() else {
                     panic!("one complete pass")
                 };
-                assert_eq!((take.start_frame, take.frame_count), (16_000, 24_000));
+                assert_eq!((take.start_frame, take.frame_count), (16_000, 28_000));
             }
             let (saved, opening) = recovered
                 .commit_with_opening_tempo(
@@ -5756,7 +5980,7 @@ mod tests {
             for track in tracks {
                 let clips = track["midiClips"].as_array().unwrap();
                 assert_eq!(clips.len(), 2);
-                assert_eq!(clips[0]["startBeat"], 0.625);
+                assert_eq!(clips[0]["startBeat"], 0.5);
                 assert_eq!(clips[1]["startBeat"], 1.);
                 assert_eq!(clips[1]["notes"][0]["pitch"], 64);
             }

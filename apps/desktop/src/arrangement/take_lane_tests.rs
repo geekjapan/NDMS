@@ -202,6 +202,24 @@ fn f0889_take_lanes_disclose_comp_snap_and_context_edits_in_one_undo_each() {
     assert_ne!(comp_pcm, original_pcm);
     assert!((comp_pcm[9000][0] - 0.125).abs() < 1e-6);
 
+    let open = ui.frame(vec![]);
+    let pos = bounds(control(&open, "Take 2").1).left_center() + vec2(12., 0.);
+    click(&mut ui, pos, PointerButton::Secondary);
+    let shown = ui.frame(vec![]);
+    let tree = shown.platform_output.accesskit_update.as_ref().unwrap();
+    let named = |(_, node): &(_, egui::accesskit::Node)| node.value() == Some("Take 2");
+    assert!(tree.nodes.iter().any(named), "the menu names its take");
+    let row = |label: &str| bounds(control(&shown, label).1).center().y;
+    assert!(row("Use whole take") < row("Flatten takes"));
+    assert!(row("Flatten takes") < row("Delete take"));
+    ui.frame(vec![Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+
     menu(&mut ui, "Take 2", "Flatten takes");
     let flat = project(&ui);
     assert_eq!(flat["tracks"][0]["takes"], json!([]));

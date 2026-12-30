@@ -171,4 +171,45 @@ impl MosaicLayout {
         }
         Ok(output)
     }
+
+    /// Replace matched file records with bundled sample slots, keeping all zone settings and
+    /// preserving detected root notes from the original references.
+    pub fn relinked_files(
+        &self,
+        current: &str,
+        slots: &[Option<usize>],
+        offset: usize,
+    ) -> Result<String, InstrumentError> {
+        if slots.len() != self.file_references.len() {
+            return Err(InstrumentError::Invalid(
+                "Mosaic program changed before folder relink",
+            ));
+        }
+        let mut iter = slots.iter();
+        let output = map_mosaic_files::<InstrumentError>(current, |_| {
+            let Some(&entry) = iter.next() else {
+                return Err(InstrumentError::Invalid(
+                    "Mosaic program changed before folder relink",
+                ));
+            };
+            entry
+                .map(|slot| {
+                    let slot = slot
+                        .checked_add(offset)
+                        .filter(|&s| s < MAX_FILES)
+                        .ok_or(InstrumentError::Invalid("Mosaic sample slot"))?;
+                    Ok(format!("{MOSAIC_SAMPLE_PREFIX}{slot}"))
+                })
+                .transpose()
+        })?;
+        if iter.next().is_some() {
+            return Err(InstrumentError::Invalid(
+                "Mosaic program changed before folder relink",
+            ));
+        }
+        if output.len() > 8 * 1024 * 1024 {
+            return Err(InstrumentError::Invalid("Mosaic program is too large"));
+        }
+        Ok(output)
+    }
 }

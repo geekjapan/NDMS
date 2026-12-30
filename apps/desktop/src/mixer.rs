@@ -11,11 +11,12 @@ use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 use ndms_engine::MixerLevel;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ControllerTarget, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
 use crate::browser::device_drop;
+use crate::midi_monitor::target_menu;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
@@ -24,14 +25,14 @@ pub(crate) mod compact;
 mod cue;
 mod devices;
 mod folds;
-pub(crate) use folds::fold_button;
+pub(crate) use folds::fold_button_response;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
 mod numeric;
 mod sections;
-pub(crate) use numeric::{parse_gain, parse_parameter_quantity, select_all};
+pub(crate) use numeric::{parse_gain, parse_pan, parse_parameter_quantity, select_all};
 mod stereo_map;
 mod track_faders;
 
@@ -63,6 +64,32 @@ pub(crate) fn map_mix_previews(
     stamp: Stamp,
 ) -> impl Iterator<Item = (ndms_remote::Fader, f64)> {
     stereo_map::mix_previews(ctx, stamp).chain(track_faders::take_touch(ctx, stamp))
+}
+
+/// Let the output and an armed automation pass follow a master fader while it is held, as
+/// `CreateMasterFader` in Nota does for the bar and the menu.
+pub(crate) fn touch_master_volume(
+    ui: &Ui,
+    stamp: Stamp,
+    response: &egui::Response,
+    volume: f64,
+    original: f64,
+) {
+    if let Some((volume, released)) = pointer_touch(ui, response, volume, original) {
+        write_master_volume(ui, stamp, volume, released);
+    }
+}
+
+fn write_master_volume(ui: &Ui, stamp: Stamp, volume: f64, released: bool) {
+    if !released {
+        track_faders::preview_touch(ui, stamp, ndms_remote::Fader::MasterVolume, volume);
+    }
+    let command = Command::SetMasterVolume { volume };
+    crate::record::parameters::touch(ui.ctx(), stamp, command, released);
+}
+
+pub(crate) fn gain_text(gain: f64) -> String {
+    numeric::Scale::Gain.format(gain)
 }
 
 pub(crate) fn view_selector(ui: &mut Ui) {
@@ -815,7 +842,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &mute, track.id, false);
-                if project_focus(ui, mute).clicked() {
+                let mute = project_focus(ui, mute);
+                target_menu(&mute, ControllerTarget::Mute(track.id));
+                if mute.clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
                         value: !track.mute,
@@ -833,7 +862,9 @@ fn strip(
                     )
                 });
                 crate::midi_monitor::marks::mute(ui, &solo, track.id, true);
-                if project_focus(ui, solo).clicked() {
+                let solo = project_focus(ui, solo);
+                target_menu(&solo, ControllerTarget::Solo(track.id));
+                if solo.clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
                         value: !track.solo,
@@ -1497,12 +1528,7 @@ fn master(
                 stamp,
             );
             if let Some((volume, released)) = touch {
-                crate::record::parameters::touch(
-                    ui.ctx(),
-                    stamp,
-                    Command::SetMasterVolume { volume },
-                    released,
-                );
+                write_master_volume(ui, stamp, volume, released);
             }
             Control {
                 session,
@@ -2248,6 +2274,34 @@ mod tests {
         assert!(dock.session().document().manifest()["master"]["pan"].is_null());
     }
 
+    /// `MixerView` in Nota sets the master volume on every change of its fader.
+    #[test]
+    fn f1952_master_gain_is_heard_while_it_is_dragged_and_saved_once() {
+        let mut dock = Dock::new(ProjectDocument::new(), vec2(940.0, 620.0));
+        let output = dock.frame(vec![]);
+        let at = parity_tests::point(&output, "Master gain");
+        let to = at + vec2(-20., 0.);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let stamp = dock.session().stamp();
+        dock.frame(vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(to)]);
+        let held: Vec<_> = map_mix_previews(&dock.ctx, stamp).collect();
+        let [(ndms_remote::Fader::MasterVolume, volume)] = held[..] else {
+            panic!("{held:?}");
+        };
+        assert!(volume < 1.);
+        assert_eq!(dock.session().stamp(), stamp);
+        dock.frame(vec![pointer(to, false)]);
+        let saved = &dock.session().document().manifest()["transport"]["masterVolume"];
+        assert_eq!(saved.as_f64(), Some(volume));
+        assert_eq!(dock.session().stamp().revision, stamp.revision + 1);
+    }
+
     fn automation_menu(dock: &mut Dock, name: &str) -> egui::FullOutput {
         let output = dock.frame(vec![]);
         let pos = parity_tests::point(&output, name);
@@ -2711,7 +2765,8 @@ mod tests {
         assert_eq!(control(&menu, "Morph").1.description(), Some("Automated"));
         dock.frame(vec![click(&menu, "Show automation")]);
         let frame = dock.frame(vec![]);
-        control(&frame, "Twin automation · lo.morph");
+        // TwinParams.cpp:267 pluginParamName.
+        control(&frame, "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let pan = control(&frame, "Twin pan, left to right value").0;
@@ -2720,7 +2775,7 @@ mod tests {
         control(&frame, "Twin automation · Pan");
         let morph = control(&frame, "Morph").0;
         dock.frame(vec![action(morph, Action::Focus, None)]);
-        control(&dock.frame(vec![]), "Twin automation · lo.morph");
+        control(&dock.frame(vec![]), "Twin automation · Lower · Morph");
         assert_eq!(dock.session().stamp(), stamp);
 
         let frame = dock.frame(vec![]);

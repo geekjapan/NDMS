@@ -1112,9 +1112,10 @@ fn nested_hosted_automation_keeps_dry_waveform_when_unavailable_or_bypassed() {
         assert!(dry.iter().any(|frame| frame[0].abs() > 1e-4));
         close_pcm(&dry_offline_pcm(&doc), &dry);
 
+        // A lane past the chain's last insert finds no device (EngineAutomation.cpp:88).
         let mut wrong = doc.manifest().clone();
         wrong["tracks"][0]["automation"][0]["slot"] = json!(1);
-        assert!(Renderer::prepare(&doc.with_manifest(wrong).unwrap(), RATE).is_err());
+        close_pcm(&dry_offline_pcm(&doc.with_manifest(wrong).unwrap()), &dry);
 
         let mut malformed = doc.manifest().clone();
         malformed["tracks"][0]["automation"][0]["points"] = json!("bad");

@@ -20,6 +20,7 @@ common.output	Output
 common.paste	Paste
 common.paste_bounced_audio	Paste bounced audio
 common.pattern	Pattern
+common.pattern_n	{0} · {1}
 common.pitch	Pitch
 common.play_stop	Play / Stop
 common.quantize	Quantize
@@ -539,7 +540,33 @@ monitor.reset	Reset
 monitor.resume	Resume
 monitor.settings	Settings
 monitor.unavailable	Unavailable
+mosaic_create.analysis	{0} · analysis
+mosaic_create.by_name_stem	by name stem
+mosaic_create.create_1_preset	Create 1 preset
+mosaic_create.create_multisample	Create multisample
+mosaic_create.create_presets_n	Create {0} presets
+mosaic_create.duplicates	{0} duplicates	plural
+mosaic_create.edge_zone_stretch	Edge zone stretch
+mosaic_create.files	{0} files · {1}
+mosaic_create.gap_at_neighbours_stretched	Gap at {0} — neighbours stretched
+mosaic_create.low_confidence	low confidence
+mosaic_create.mapping	Mapping
+mosaic_create.midi_caps	{0} · MIDI
+mosaic_create.multisamples	Multisamples
+mosaic_create.next_to_gap	next to gap
+mosaic_create.no_repeat	No repeat
+mosaic_create.notes_from_sample_analysis	{0} notes from sample analysis	plural
+mosaic_create.nothing_to_map	nothing to map
 mosaic_create.octave	Octave
+mosaic_create.one_layer	one layer
+mosaic_create.presets_will_appear_in_nota	Presets will appear in Nota Mosaic → Packs → {0}
+mosaic_create.reading_the_files	Reading the files…
+mosaic_create.rnd	Rnd
+mosaic_create.round_robin	Round-robin
+mosaic_create.seq	Seq
+mosaic_create.stretched	stretched
+mosaic_create.the_names_are_taken_as	The names are taken as written (C4 = 60).
+mosaic_create.without_a_note_left_out	{0} without a note — left out
 palette.search.actions	Actions
 palette.targets.instrument	Instrument
 pattern.all_rows	All rows
@@ -672,6 +699,8 @@ preferences.waveform	Waveform
 preferences.wheel_over_a_note	Wheel over a note
 preview_player.rendering	Rendering
 progress.cancelling	Cancelling…
+record_input_pick.in_n	In {0}
+record_input_pick.in_pair	In {0}/{1}
 record_mode.overdub	Overdub
 remote.connect.allow	Allow
 remote.connect.automatic	Automatic
@@ -786,6 +815,7 @@ welcome.dismiss	Dismiss
 whats_new.all_changes	All changes
 custom.card.allow	Allow
 custom.editor.applied	Applied —
+device.arp.notes_oct_cycle_steps	{0} notes · {1} oct · cycle {2} steps
 device.aurora.import	Import…
 device.aurora.oct	Oct
 device.aurora.remove_imported_table	Remove imported table
@@ -866,11 +896,42 @@ device.fusion.smooth	Smooth
 device.fusion.solo	Solo
 device.fusion.voice	Voice
 device.lens.no_key	No key
+device.mosaic.blends_the_loops_end_into	Blends the loop's end into its start (forward loops)
+device.mosaic.click_a_key_to_make	Click a key to make it the selected zone's root
 device.mosaic.detect_from_file_name	Detect from file name
 device.mosaic.empty	Empty
+device.mosaic.import_cc_sets	CC sets
+device.mosaic.import_cc_sets_value	{0} · via set_cc
+device.mosaic.import_groups	Groups
+device.mosaic.import_ignored	Ignored
+device.mosaic.import_imported	Imported
+device.mosaic.import_include	#include
+device.mosaic.import_missing	Missing
+device.mosaic.import_nothing	nothing
+device.mosaic.import_paths_fixed	Paths ..\ → /
+device.mosaic.import_regions	Regions
+device.mosaic.import_report_btn	Report
+device.mosaic.imported_zones	Imported {0} zones	plural
+device.mosaic.imported_zones_ignored	{0}; ignored: {1}
+device.mosaic.install_pack	Install pack
+device.mosaic.layers	{0} layers	plural
+device.mosaic.loading	Loading {0}
+device.mosaic.locate_folder	Locate folder…
+device.mosaic.locate_the_samples	Locate the samples
+device.mosaic.make_the_note_in_the	Make the note in the zone's file name its root
+device.mosaic.move_start_and_end_to	Move Start and End to where the sound begins and fades out (−48 dB)
+device.mosaic.move_start_end_and_the	Move Start, End and the loop to the nearest zero crossing
+device.mosaic.none_of_its_samples_were	None of its {0} samples were found. Zone settings are kept — point Mosaic at the folder that holds them.
 device.mosaic.open_in_sample	Open in Sample
+device.mosaic.pack_is_not_installed	Pack “{0}” is not installed
+device.mosaic.pick_the_folder_that_holds	Pick the folder that holds the samples — Mosaic finds each file in it by its path or its name
+device.mosaic.settings_downloads_sample_packs	Settings → Downloads → Sample packs
 device.mosaic.snap_to_zero	Snap to zero
+device.mosaic.the_samples_arent_where_the	The samples aren't where the program says
+device.mosaic.this_preset_uses_samples_from	This preset uses {0} samples from the pack. Zone settings are kept, no sound until installed.
 device.mosaic.trim_silence	Trim silence
+device.mosaic.zones	{0} zones	plural
+device.mosaic.zones_n	{0} · {1} zones
 device.pentad.re_roll_the_vintage_seed	Re-roll the vintage seed
 device.plugin.close_editor	Close editor
 device.plugin.load.failed	Failed
@@ -889,6 +950,7 @@ device.rack.drum.pad	Pad
 device.rack.drum.remove_pad	Remove pad
 device.rack.macros.all	all
 device.rack.remove_device	Remove device
+device.random.held	{0} · Lock {1}
 device.random.preview	Preview
 device.reverb.mod	Mod
 device.rhythm.load_sample	Load sample
@@ -897,6 +959,7 @@ device.sampler.beats	beats
 device.sampler.bpm	BPM
 device.sampler.detect_bpm	Detect BPM
 device.sampler.detect_from_file_name	Detect from file name
+device.sampler.filter_drive	Drive
 device.sampler.gate	Gate %
 device.sampler.manual	Manual
 device.sampler.mod_wheel	Mod wheel

@@ -24,6 +24,7 @@ pub enum BuiltinDeviceAction {
 pub enum BuiltinDeviceOutcome {
     Applied,
     UtilityGain(Option<ndms_effects::UtilityGain>),
+    AutoShiftLearn(Option<ndms_effects::AutoShiftKey>),
     LevelMeasurement(ndms_effects::LevelMeasurement),
     Unmeasured,
     Unsupported,
@@ -78,6 +79,20 @@ impl Renderer {
                     return BuiltinDeviceOutcome::Unsupported;
                 }
                 return BuiltinDeviceOutcome::UtilityGain(self.effects.utility_gain_match(effect));
+            }
+            BuiltinDeviceAction::Audio {
+                effect,
+                kind: 10,
+                action,
+            } if action.id == 1 && !matches!(action.index, 1 | 2) => {
+                if !ndms_effects::accepts_builtin_action(10, action)
+                    || self.effects.effect_kind_id(effect) != Some("auto-shift")
+                {
+                    return BuiltinDeviceOutcome::Unsupported;
+                }
+                return BuiltinDeviceOutcome::AutoShiftLearn(
+                    self.effects.commit_auto_shift_learn(effect),
+                );
             }
             BuiltinDeviceAction::Audio {
                 effect,

@@ -17,13 +17,14 @@ use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNIN
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
-    MAX_SCENES, SessionClipDetail, SessionLayout, SlotClipboard, StudioInput, StudioLaunch,
-    StudioPlayback, StudioRuntime, index, label, project_tracks, scene_count, track_name,
+    MAX_SCENES, SessionClipDetail, SessionLayout, StudioInput, StudioLaunch, StudioPlayback,
+    StudioRuntime, index, label, project_tracks, scene_count, track_name,
 };
 
 use super::authoring::{SlotAddress, Target};
 use preview::Preview;
 
+pub(super) mod next_take;
 mod preview;
 mod sections;
 mod slot_length;
@@ -61,12 +62,14 @@ const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
 /// A fixed record length counts four beats to the bar in every meter, like the original.
 const RECORD_METER: slot_length::Meter = slot_length::Meter(4);
-/// A cell is this tall where the view has room for its rows (SessionView.cs CellH).
+/// A row keeps this height in every view (SessionView.cs:40).
 const CELL_HEIGHT: f32 = 58.0;
-/// The headers' height, and the least a row shrinks to.
-const LANE_HEIGHT: f32 = 34.0;
-/// Rows are only taller than that where this many fit into the view.
-const ROWS_IN_VIEW: usize = 8;
+/// The scene heads of the turned grid (SessionView.cs:41, SessionView.Axis.cs:58).
+const HEAD_HEIGHT: f32 = 44.0;
+/// Between two rows, and between the rows and the sections (SessionView.cs:42).
+const ROW_GAP: f32 = 3.0;
+/// The track headers above the grid.
+const HEADER_HEIGHT: f32 = 34.0;
 
 pub(super) struct SessionGrid {
     scene_count: usize,
@@ -104,6 +107,8 @@ struct TrackColumn {
     effective_color: usize,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
+    /// Empty slots that prepare their next take.
+    next_takes: BTreeMap<usize, next_take::NextTake>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -171,9 +176,8 @@ impl ClipSlot {
         let painter = ui
             .painter()
             .with_clip_rect(bounds.intersect(ui.clip_rect()));
-        let place = |least, most| by_height(bounds.height(), least, most);
         let row = Rect::from_min_size(
-            bounds.min + egui::vec2(7., place(1., 4.)),
+            bounds.min + egui::vec2(7., 4.),
             egui::vec2(bounds.width() - 13., 16.),
         );
         let length = painter.layout_no_wrap(length, theme::numeric(9.), theme::color(MUTED));
@@ -201,8 +205,8 @@ impl ClipSlot {
             );
         }
         let area = Rect::from_min_max(
-            egui::pos2(bounds.left() + 7., bounds.top() + place(18., 24.)),
-            bounds.max - egui::vec2(7., place(6., 9.)),
+            egui::pos2(bounds.left() + 7., bounds.top() + 24.),
+            bounds.max - egui::vec2(7., 9.),
         );
         self.preview
             .paint(&painter, area, tint, preview::CELL, assets, || {
@@ -339,7 +343,7 @@ impl SessionGrid {
                     _ => TrackKind::Return,
                 };
                 let source_slots = array(&track["sessionSlots"]);
-                let slots = source_slots
+                let slots: BTreeMap<_, _> = source_slots
                     .iter()
                     .filter(|_| kind.editable())
                     .filter_map(|slot| {
@@ -389,6 +393,13 @@ impl SessionGrid {
                     edit_link: track["editLink"] == true,
                     color: track["colorIndex"].as_i64().unwrap_or(-1),
                     effective_color: track_palette_index(source, track_index),
+                    next_takes: ["sessionTakeLengths", "sessionLandingRules"]
+                        .into_iter()
+                        .flat_map(|field| array(&track[field]))
+                        .map(|row| index(&row["scene"]).unwrap_or(0))
+                        .filter(|scene| *scene < scene_count && !slots.contains_key(scene))
+                        .map(|scene| (scene, next_take::NextTake::read(track, scene)))
+                        .collect(),
                     slots,
                     no_stop: array(&track["sessionNoStop"])
                         .iter()
@@ -484,10 +495,9 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         runtime: &StudioRuntime,
-        (session, held, clipboard, select_next, sections): (
+        (session, held, select_next, sections): (
             &ProjectSession,
             &mut Option<HeldSlot>,
-            &mut Option<SlotClipboard>,
             &mut bool,
             &mut Sections,
         ),
@@ -496,6 +506,7 @@ impl SessionGrid {
         (layout, selected, show_cue, fold_id): (SessionLayout<'_>, Option<Target>, bool, egui::Id),
     ) -> StudioInput {
         let SessionLayout {
+            clipboard,
             orientation,
             inspector,
             track_headers,
@@ -503,11 +514,6 @@ impl SessionGrid {
             mix,
         } = layout;
         let stamp = session.stamp();
-        if clipboard.is_some_and(|slot| {
-            session.session_clip_id(slot.source.track, slot.source.scene) != Some(slot.clip)
-        }) {
-            *clipboard = None;
-        }
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
         let shared = &Translation::shared(ui.ctx());
@@ -918,23 +924,21 @@ impl SessionGrid {
                         .truncate(),
                     );
                     for &track in tracks {
-                        lane_cell(ui, [track_width, LANE_HEIGHT], |ui| {
+                        lane_cell(ui, [track_width, HEADER_HEIGHT], |ui| {
                             ui.push_id(track.id, |ui| {
                                 controls.track_header(self, ui, track, track_width, true);
                             });
                         });
                     }
-                    lane_cell(ui, [track_width, LANE_HEIGHT], |ui| {
+                    lane_cell(ui, [track_width, HEADER_HEIGHT], |ui| {
                         ui.spacing_mut().item_spacing.x = EDIT_GAP;
                         controls.master_header(ui, track_width - 49. - EDIT_GAP);
                         controls.mixer_button(ui, None);
                     });
                 });
-                // The I/O section under the grid has its own monitoring row.
-                let monitored = controls.mix.is_some() && controls.sections.routing();
-                if !monitored && tracks.iter().any(|track| track.kind == TrackKind::Audio) {
+                if !controls.routed() && tracks.iter().any(|track| track.kind == TrackKind::Audio) {
                     ui.horizontal(|ui| {
-                        lane_cell(ui, [SCENE_WIDTH, LANE_HEIGHT], |ui| {
+                        lane_cell(ui, [SCENE_WIDTH, HEADER_HEIGHT], |ui| {
                             ui.add(
                                 Label::new(theme::secondary(
                                     controls.track_menu.language.text("Input monitoring"),
@@ -943,7 +947,7 @@ impl SessionGrid {
                             );
                         });
                         for &track in tracks {
-                            lane_cell(ui, [track_width, LANE_HEIGHT], |ui| {
+                            lane_cell(ui, [track_width, HEADER_HEIGHT], |ui| {
                                 ui.push_id(("monitor", track.id), |ui| {
                                     controls.monitor_track(ui, track, 28.);
                                 });
@@ -952,42 +956,41 @@ impl SessionGrid {
                     });
                 }
                 ui.separator();
-                // The sections take what the first scenes leave at their least height.
-                let rows = self.scene_count.min(ROWS_IN_VIEW);
-                let gap = ui.spacing().item_spacing.y;
-                let space = ui.available_height();
-                let room = space - rows as f32 * (LANE_HEIGHT + gap);
-                let below = controls.sections_below(self, ui, room);
-                let space = space - below.as_ref().map_or(0., |drawn| drawn.size + gap);
-                let row = row_height(space, gap, rows);
-                controls.row = row;
+                ui.spacing_mut().item_spacing.y = ROW_GAP;
+                // The sections that are on keep their height. The scenes scroll in what is left,
+                // down to nothing (SessionView.Axis.cs:99, 111).
+                let below = controls.drawn(self, ui);
+                let below_height = below.as_ref().map_or(0., |drawn| drawn.height() + ROW_GAP);
+                let space = (ui.available_height() - below_height).max(0.);
                 egui::ScrollArea::vertical()
                     .max_height(space)
+                    .min_scrolled_height(0.)
                     .id_salt("session-scenes")
                     .animated(false)
                     .auto_shrink([false, false])
-                    .show_rows(ui, row, self.scene_count, |ui, rows| {
+                    .show_rows(ui, CELL_HEIGHT, self.scene_count, |ui, rows| {
                         if let Some(scene) = controls
                             .navigation
                             .scene()
                             .filter(|scene| !rows.contains(scene))
                         {
-                            scroll_to_row(ui, row, scene, rows.start);
+                            let rows = scene as f32 - rows.start as f32;
+                            scroll_to_row(ui, rows * (CELL_HEIGHT + ROW_GAP), CELL_HEIGHT);
                         }
                         for scene in rows {
                             ui.push_id(scene, |ui| {
                                 ui.horizontal(|ui| {
-                                    lane_cell(ui, [SCENE_WIDTH, row], |ui| {
+                                    lane_cell(ui, [SCENE_WIDTH, CELL_HEIGHT], |ui| {
                                         controls.scene(self, ui, scene);
                                     });
                                     for &track in tracks {
-                                        lane_cell(ui, [track_width, row], |ui| {
+                                        lane_cell(ui, [track_width, CELL_HEIGHT], |ui| {
                                             ui.push_id(track.id, |ui| {
                                                 controls.slot(self, ui, track, scene, track_width);
                                             });
                                         });
                                     }
-                                    blank_cell(ui, [track_width, row]);
+                                    blank_cell(ui, [track_width, CELL_HEIGHT]);
                                 });
                             });
                         }
@@ -1019,172 +1022,185 @@ impl SessionGrid {
     ) {
         let language = controls.track_menu.language;
         let track_width = (ui.available_width() * 0.26).clamp(74.0, TRACK_WIDTH);
-        let monitor_room = if tracks.iter().any(|track| track.kind == TrackKind::Audio) {
-            2.0 * (MONITOR_WIDTH + EDIT_GAP)
-        } else {
-            0.0
-        };
+        let monitor_room =
+            if !controls.routed() && tracks.iter().any(|track| track.kind == TrackKind::Audio) {
+                2.0 * (MONITOR_WIDTH + EDIT_GAP)
+            } else {
+                0.0
+            };
         let end_width = 98.0 + controls.cue_room() + monitor_room;
-        // Below a few lanes the view stays empty, to drop a new track on.
-        let height = row_height(
-            ui.available_height(),
-            ui.spacing().item_spacing.y,
-            (tracks.len() + 2).max(ROWS_IN_VIEW),
-        );
-        // The sections stand beside the lanes where two scenes still fit.
+        // The sections stand beside the lanes at their full width, and the scenes scroll in what is
+        // left (SessionView.Axis.cs:100, 110). A lane is as tall as the tallest section.
         let gap = ui.spacing().item_spacing.x;
-        let room = ui.available_width() - track_width - end_width - 2. * (SCENE_WIDTH + 2. * gap);
-        let beside = controls.sections_beside(self, ui, room);
-        let beside_width = beside.as_ref().map_or(0., |drawn| drawn.size + gap);
-        controls.row = height;
-        let scroll = egui::ScrollArea::vertical()
+        let beside = controls.drawn(self, ui);
+        let beside_width = beside.as_ref().map_or(0., |drawn| drawn.width() + gap);
+        let lane = beside.as_ref().map_or(CELL_HEIGHT, sections::Drawn::lane);
+        ui.spacing_mut().item_spacing.y = ROW_GAP;
+        let area = egui::ScrollArea::vertical()
             .id_salt("session-lanes")
             .animated(false)
-            .auto_shrink([false, false])
-            .show_rows(ui, height, tracks.len() + 2, |ui, rows| {
-                if let Some(Target::Slot { track, .. }) = controls.navigation.request
-                    && let Some(row) = tracks
-                        .iter()
-                        .position(|item| item.id == track)
-                        .map(|index| index + 1)
-                    && !rows.contains(&row)
-                {
-                    scroll_to_row(ui, height, row, rows.start);
-                } else if matches!(controls.navigation.request, Some(Target::Scene(_)))
-                    && rows.start != 0
-                {
-                    scroll_to_row(ui, height, 0, rows.start);
-                }
-                let spacing = ui.spacing().item_spacing;
-                ui.horizontal_top(|ui| {
-                    let grid_width = (ui.available_width()
-                        - track_width
-                        - end_width
-                        - beside_width
-                        - 2.0 * spacing.x)
-                        .max(1.0);
-                    if side == TrackHeadersSide::Left {
-                        self.show_across_headers(ui, tracks, rows.clone(), controls, track_width);
-                    }
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(grid_width, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("session-scene-columns")
-                                .animated(false)
-                                .max_width(grid_width)
-                                .min_scrolled_width(0.0)
-                                .auto_shrink([false, true])
-                                .show_viewport(ui, |ui, viewport| {
-                                    let stride = SCENE_WIDTH + spacing.x;
-                                    let first = (viewport.min.x / stride).floor() as usize;
-                                    let end = ((viewport.max.x / stride).ceil() as usize + 1)
-                                        .min(self.scene_count);
-                                    let width = stride * self.scene_count as f32 - spacing.x;
-                                    ui.set_min_width(width);
-                                    if let Some(scene) = controls
-                                        .navigation
-                                        .scene()
-                                        .filter(|scene| !(first..end).contains(scene))
-                                    {
-                                        let point = ui.max_rect().min
-                                            + egui::vec2(scene as f32 * stride, 0.0);
-                                        ui.scroll_to_rect(
-                                            egui::Rect::from_min_size(
-                                                point,
-                                                egui::vec2(SCENE_WIDTH, height),
-                                            ),
-                                            Some(egui::Align::Center),
-                                        );
-                                    }
-                                    for row in rows.clone() {
-                                        let track =
-                                            row.checked_sub(1).and_then(|index| tracks.get(index));
-                                        ui.push_id((row == 0, track.map(|track| track.id)), |ui| {
-                                            ui.horizontal(|ui| {
-                                                if first > 0 {
-                                                    ui.add_space(first as f32 * stride);
-                                                }
-                                                for scene in first..end {
-                                                    ui.push_id(scene, |ui| {
-                                                        if let Some(track) = track {
-                                                            controls.slot(
-                                                                self,
-                                                                ui,
-                                                                track,
-                                                                scene,
-                                                                SCENE_WIDTH,
-                                                            );
-                                                        } else if row == 0 {
-                                                            controls.scene(self, ui, scene);
-                                                        } else {
-                                                            blank_cell(ui, [SCENE_WIDTH, height]);
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        });
-                                    }
-                                });
-                        },
+            .auto_shrink([false, false]);
+        let scroll = show_lanes(area, ui, lane, tracks.len() + 2, |ui, rows| {
+            if let Some(Target::Slot { track, .. }) = controls.navigation.request
+                && let Some(row) = tracks
+                    .iter()
+                    .position(|item| item.id == track)
+                    .map(|index| index + 1)
+                && !rows.contains(&row)
+            {
+                let offset = lane_top(row, lane) - lane_top(rows.start, lane);
+                scroll_to_row(ui, offset, lane);
+            } else if matches!(controls.navigation.request, Some(Target::Scene(_)))
+                && rows.start != 0
+            {
+                scroll_to_row(ui, -lane_top(rows.start, lane), HEAD_HEIGHT);
+            }
+            let spacing = ui.spacing().item_spacing;
+            ui.horizontal_top(|ui| {
+                let grid_width = (ui.available_width()
+                    - track_width
+                    - end_width
+                    - beside_width
+                    - 2.0 * spacing.x)
+                    .max(1.0);
+                if side == TrackHeadersSide::Left {
+                    self.show_across_headers(
+                        ui,
+                        tracks,
+                        rows.clone(),
+                        controls,
+                        [track_width, lane],
                     );
-                    if side == TrackHeadersSide::Right {
-                        self.show_across_headers(ui, tracks, rows.clone(), controls, track_width);
-                    }
-                    ui.vertical(|ui| {
-                        for row in rows.clone() {
-                            lane_cell(ui, [end_width, height], |ui| {
-                                if row > tracks.len() {
-                                    ui.add_space(45. + EDIT_GAP + controls.cue_room());
-                                    controls.mixer_button(ui, None);
-                                    return;
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(grid_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("session-scene-columns")
+                            .animated(false)
+                            .max_width(grid_width)
+                            .min_scrolled_width(0.0)
+                            .auto_shrink([false, true])
+                            .show_viewport(ui, |ui, viewport| {
+                                let stride = SCENE_WIDTH + spacing.x;
+                                let first = (viewport.min.x / stride).floor() as usize;
+                                let end = ((viewport.max.x / stride).ceil() as usize + 1)
+                                    .min(self.scene_count);
+                                let width = stride * self.scene_count as f32 - spacing.x;
+                                ui.set_min_width(width);
+                                if let Some(scene) = controls
+                                    .navigation
+                                    .scene()
+                                    .filter(|scene| !(first..end).contains(scene))
+                                {
+                                    let point =
+                                        ui.max_rect().min + egui::vec2(scene as f32 * stride, 0.0);
+                                    ui.scroll_to_rect(
+                                        egui::Rect::from_min_size(
+                                            point,
+                                            egui::vec2(SCENE_WIDTH, HEAD_HEIGHT),
+                                        ),
+                                        Some(egui::Align::Center),
+                                    );
                                 }
-                                let Some(track) = row.checked_sub(1).map(|index| tracks[index])
-                                else {
-                                    if monitor_room > 0.0 {
-                                        ui.add(
-                                            Label::new(theme::secondary(
-                                                language.text("Input monitoring"),
-                                            ))
-                                            .truncate(),
-                                        );
-                                    }
-                                    return;
-                                };
-                                ui.push_id((track.id, controls.stamp.revision), |ui| {
-                                    ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                                    if track.kind == TrackKind::Return {
-                                        ui.add_space(45. + EDIT_GAP);
-                                    } else {
-                                        controls.stop_track(self, ui, track);
-                                    }
-                                    controls.cue_track(ui, track);
-                                    controls.mixer_button(ui, Some(track));
-                                    controls.monitor_track(ui, track, 28.);
-                                });
+                                for row in rows.clone() {
+                                    let track =
+                                        row.checked_sub(1).and_then(|index| tracks.get(index));
+                                    controls.row = row_height(row, lane);
+                                    ui.push_id((row == 0, track.map(|track| track.id)), |ui| {
+                                        ui.horizontal(|ui| {
+                                            if first > 0 {
+                                                ui.add_space(first as f32 * stride);
+                                            }
+                                            for scene in first..end {
+                                                ui.push_id(scene, |ui| {
+                                                    if let Some(track) = track {
+                                                        controls.slot(
+                                                            self,
+                                                            ui,
+                                                            track,
+                                                            scene,
+                                                            SCENE_WIDTH,
+                                                        );
+                                                    } else if row == 0 {
+                                                        controls.scene(self, ui, scene);
+                                                    } else {
+                                                        blank_cell(ui, [SCENE_WIDTH, lane]);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    });
+                                }
                             });
-                        }
-                    });
-                    if let Some(drawn) = &beside {
-                        ui.vertical(|ui| {
-                            for row in rows {
-                                let lane = match row.checked_sub(1) {
-                                    None => sections::Lane::Heading,
-                                    Some(index) => {
-                                        tracks.get(index).map_or(sections::Lane::Master, |&track| {
-                                            sections::Lane::Track(track)
-                                        })
-                                    }
-                                };
-                                lane_cell(ui, [drawn.size, height], |ui| {
-                                    controls.show_beside(self, ui, lane, drawn);
-                                });
+                    },
+                );
+                if side == TrackHeadersSide::Right {
+                    self.show_across_headers(
+                        ui,
+                        tracks,
+                        rows.clone(),
+                        controls,
+                        [track_width, lane],
+                    );
+                }
+                ui.vertical(|ui| {
+                    for row in rows.clone() {
+                        lane_cell(ui, [end_width, row_height(row, lane)], |ui| {
+                            if row > tracks.len() {
+                                ui.add_space(45. + EDIT_GAP + controls.cue_room());
+                                controls.mixer_button(ui, None);
+                                return;
                             }
+                            let Some(track) = row.checked_sub(1).map(|index| tracks[index]) else {
+                                if monitor_room > 0.0 {
+                                    ui.add(
+                                        Label::new(theme::secondary(
+                                            language.text("Input monitoring"),
+                                        ))
+                                        .truncate(),
+                                    );
+                                }
+                                return;
+                            };
+                            ui.push_id((track.id, controls.stamp.revision), |ui| {
+                                ui.spacing_mut().item_spacing.x = EDIT_GAP;
+                                if track.kind == TrackKind::Return {
+                                    ui.add_space(45. + EDIT_GAP);
+                                } else {
+                                    controls.stop_track(self, ui, track);
+                                }
+                                controls.cue_track(ui, track);
+                                controls.mixer_button(ui, Some(track));
+                                if monitor_room > 0. {
+                                    controls.monitor_track(ui, track, 28.);
+                                }
+                            });
                         });
                     }
                 });
+                if let Some(drawn) = &beside {
+                    // A narrow view cuts the strip at its edge.
+                    let width = drawn.width().min(ui.available_width()).max(0.);
+                    ui.vertical(|ui| {
+                        for row in rows {
+                            let place = match row.checked_sub(1) {
+                                None => sections::Lane::Heading,
+                                Some(index) => {
+                                    tracks.get(index).map_or(sections::Lane::Master, |&track| {
+                                        sections::Lane::Track(track)
+                                    })
+                                }
+                            };
+                            lane_cell(ui, [width, row_height(row, lane)], |ui| {
+                                controls.show_beside(self, ui, place, drawn);
+                            });
+                        }
+                    });
+                }
             });
+        });
         let mut blank = scroll.inner_rect;
         blank.min.y += (scroll.content_size.y - scroll.state.offset.y).max(0.0);
         controls.take_kit_drop(ui, blank, None);
@@ -1204,11 +1220,11 @@ impl SessionGrid {
         tracks: &[&TrackColumn],
         rows: std::ops::Range<usize>,
         controls: &mut GridControls<'_>,
-        width: f32,
+        [width, lane]: [f32; 2],
     ) {
         ui.vertical(|ui| {
             for row in rows {
-                lane_cell(ui, [width, controls.row], |ui| {
+                lane_cell(ui, [width, row_height(row, lane)], |ui| {
                     if row > tracks.len() {
                         controls.master_header(ui, width);
                     } else if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
@@ -1313,8 +1329,7 @@ impl SessionGrid {
         if ui.is_rect_visible(body.rect) {
             paint_lines(
                 ui,
-                body.rect
-                    .shrink2(egui::vec2(7., by_height(controls.row, 2., 4.))),
+                body.rect.shrink2(egui::vec2(7., 4.)),
                 [(&*summary, theme::readable(10.), theme::color(MUTED), 0.)],
             );
             let mut bar = Rect::from_min_size(
@@ -1322,7 +1337,7 @@ impl SessionGrid {
                 egui::vec2(body.rect.width() - 14., 3.),
             );
             for color in colors.into_iter().rev() {
-                if bar.top() <= body.rect.top() + by_height(controls.row, 16., 24.) {
+                if bar.top() <= body.rect.top() + 24. {
                     break;
                 }
                 ui.painter().rect_filled(bar, 1., color);
@@ -1338,9 +1353,9 @@ impl SessionGrid {
         let mut cancel = queued && response.clicked() && ui.input(|input| input.modifiers.alt);
         for cell in [&response, &body] {
             cell.context_menu(|ui| {
-                if queued && ui.button(loc("Cancel launch")).clicked() {
+                menu::dense(ui);
+                if queued && menu::item(ui, Glyph::Close, loc("Cancel launch"), true, "") {
                     cancel = true;
-                    ui.close();
                 }
                 let across = (
                     Glyph::Arrow,
@@ -1517,7 +1532,7 @@ struct GridControls<'a> {
     launch: Option<&'a StudioLaunch>,
     stamp: Stamp,
     held: &'a mut Option<HeldSlot>,
-    clipboard: &'a mut Option<SlotClipboard>,
+    clipboard: Option<&'a crate::clip_transfer::ClipTransfer>,
     edit: &'a mut Option<Target>,
     input: &'a mut StudioInput,
     track_menu: TrackMenu<'a>,
@@ -1551,6 +1566,11 @@ impl GridControls<'_> {
         if !self.runtime.session_recording {
             device_drop::timeline_drop(ui, rect, self.session, track, scene, 0.0, true);
         }
+    }
+
+    /// Whether the I/O section is on, which has its own monitoring row.
+    fn routed(&self) -> bool {
+        self.mix.is_some() && self.sections.routing()
     }
 
     fn scene(&mut self, grid: &SessionGrid, ui: &mut Ui, scene: usize) {
@@ -1636,18 +1656,17 @@ impl GridControls<'_> {
             .style()
             .interact_selectable(&body, self.selected == Some(target))
             .text_color();
+        let [inset, below] = if self.row < CELL_HEIGHT {
+            [5., 15.]
+        } else {
+            [9., 18.]
+        };
         paint_lines(
             ui,
-            body.rect
-                .shrink2(egui::vec2(7., by_height(self.row, 3., 9.))),
+            body.rect.shrink2(egui::vec2(7., inset)),
             [
                 (&*title, theme::readable(11.), ink, 0.),
-                (
-                    &*detail,
-                    theme::numeric(9.),
-                    theme::color(MUTED),
-                    by_height(self.row, 14., 18.),
-                ),
+                (&*detail, theme::numeric(9.), theme::color(MUTED), below),
             ],
         );
         if let Some(color) = grid.scenes.get(&scene).and_then(|scene| scene.color) {
@@ -1703,6 +1722,15 @@ impl GridControls<'_> {
                 self.input,
                 (self.stamp, self.held),
                 [if launch_only { EDIT_WIDTH } else { width }, self.row],
+            );
+            next_take::paint(
+                ui,
+                grid,
+                grid.slot_meter(self.launch),
+                track,
+                scene,
+                launch.rect,
+                self.track_menu.language,
             );
             let body = filled.map(|slot| {
                 let response = ui
@@ -1789,11 +1817,8 @@ impl GridControls<'_> {
                 .as_ref()
                 .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if track.kind == TrackKind::Audio
-                && !track.slots.contains_key(&scene)
                 && !self.runtime.session_recording
-                && let Some(drop) = crate::browser::ClipSample::take(ui, launch.rect)
-                    .map(crate::browser::AudioDrop::Clip)
-                    .or_else(|| crate::browser::take_audio_drop(ui, rect).map(|(drop, _)| drop))
+                && let Some(drop) = crate::browser::take_slot_audio_drop(ui, rect)
             {
                 self.input.audio_drop = Some((drop, track.id, scene));
             }
@@ -1834,8 +1859,11 @@ impl GridControls<'_> {
         target: Target,
         (icon, label, id): (Glyph, &'static str, Shortcut),
     ) {
-        let able =
-            super::cell_edit::commands(self.session, *self.clipboard, target, id, 0.).is_ok();
+        let able = id == Shortcut::EditPaste
+            && self
+                .clipboard
+                .is_some_and(|clipboard| clipboard.holds_block())
+            || super::cell_edit::commands(self.session, self.clipboard, target, id, 0.).is_ok();
         let label = self.track_menu.language.text(label);
         let clicked = if id == Shortcut::EditDelete {
             menu::delete(ui, menu::Object::Clip, label, able)
@@ -1859,7 +1887,7 @@ impl GridControls<'_> {
 
     fn scene_menu(&mut self, ui: &mut Ui, grid: &SessionGrid, scene: usize) {
         use Shortcut::{
-            EditCopyAcross, EditDelete, EditDuplicate, InsertScene, LaunchScene, Rename,
+            EditCopyAcross, EditDelete, EditDuplicate, EditPaste, InsertScene, LaunchScene, Rename,
         };
         let target = Target::Scene(scene);
         let language = self.track_menu.language;
@@ -1929,6 +1957,7 @@ impl GridControls<'_> {
             let across = (Glyph::Arrow, "Copy scene to Arrangement", EditCopyAcross);
             self.cell_item(ui, target, across);
             ui.separator();
+            self.cell_item(ui, target, (Glyph::Paste, "Paste", EditPaste));
             let duplicate = (Glyph::Duplicate, "Duplicate scene", EditDuplicate);
             self.cell_item(ui, target, duplicate);
             self.cell_item(ui, target, (Glyph::Trash, "Delete scene", EditDelete));
@@ -1943,7 +1972,7 @@ impl GridControls<'_> {
         let tr = |label: &'static str| language.text(label);
         let live = self.launch.and_then(|launch| launch.slots.as_ref());
         let Some(slot) = column.slots.get(&scene) else {
-            self.empty_slot_menu(ui, column, scene);
+            self.empty_slot_menu(ui, grid, column, scene);
             return;
         };
         let place = format!("{} · {} {}", column.name, tr("Scene"), scene + 1);
@@ -2026,7 +2055,7 @@ impl GridControls<'_> {
             let across = (Glyph::Arrow, "Copy to Arrangement", EditCopyAcross);
             self.cell_item(ui, target, across);
             ui.separator();
-            self.add_track_menu(ui, track);
+            self.add_track_menu(ui, Some(track));
             ui.separator();
             for item in [
                 (Glyph::Copy, "Copy", EditCopy),
@@ -2040,7 +2069,13 @@ impl GridControls<'_> {
         });
     }
 
-    fn empty_slot_menu(&mut self, ui: &mut Ui, column: &TrackColumn, scene: usize) {
+    fn empty_slot_menu(
+        &mut self,
+        ui: &mut Ui,
+        grid: &SessionGrid,
+        column: &TrackColumn,
+        scene: usize,
+    ) {
         let track = column.id;
         let target = Target::Slot { track, scene };
         let language = self.track_menu.language;
@@ -2088,19 +2123,20 @@ impl GridControls<'_> {
                 enabled,
             });
         }
-        ui.separator();
         ui.add_enabled_ui(editable, |ui| {
+            self.next_take_menu(ui, grid, column, scene);
+            ui.separator();
             self.cell_item(ui, target, (Glyph::Paste, "Paste", Shortcut::EditPaste));
             ui.separator();
-            self.add_track_menu(ui, track);
+            self.add_track_menu(ui, Some(track));
         });
     }
 
-    fn add_track_menu(&mut self, ui: &mut Ui, after: TrackId) {
+    fn add_track_menu(&mut self, ui: &mut Ui, after: Option<TrackId>) {
         let track_menu = self.track_menu;
         let label = track_menu.language.text("Add track");
         menu::submenu(ui, Glyph::Plus, label, |ui| {
-            track_menu.items(ui, Some(after), &mut self.input.add_track);
+            track_menu.items(ui, after, &mut self.input.add_track);
         });
     }
 
@@ -2278,6 +2314,11 @@ impl GridControls<'_> {
         if header.double_clicked() {
             self.input.open_mixer = true;
         }
+        header.context_menu(|ui| {
+            let master = self.track_menu.language.text("Master");
+            menu::header(ui, master, None, master);
+            self.add_track_menu(ui, None);
+        });
     }
 
     fn mixer_button(&mut self, ui: &mut Ui, track: Option<&TrackColumn>) {
@@ -2556,20 +2597,47 @@ impl GridNavigation {
     }
 }
 
-/// The height that shows `rows` rows in the space left, within the limits above.
-fn row_height(space: f32, gap: f32, rows: usize) -> f32 {
-    ((space + gap) / rows.max(1) as f32 - gap)
-        .floor()
-        .clamp(LANE_HEIGHT, CELL_HEIGHT)
+/// A row of the turned grid: the scene heads, then the lanes (SessionView.Axis.cs:54, 58).
+fn row_height(row: usize, lane: f32) -> f32 {
+    if row == 0 { HEAD_HEIGHT } else { lane }
 }
 
-/// A length that is `least` in the lowest row and `most` in a full one.
-fn by_height(row: f32, least: f32, most: f32) -> f32 {
-    egui::remap_clamp(row, LANE_HEIGHT..=CELL_HEIGHT, least..=most)
+fn lane_top(row: usize, lane: f32) -> f32 {
+    row.checked_sub(1).map_or(0., |above| {
+        HEAD_HEIGHT + ROW_GAP + above as f32 * (lane + ROW_GAP)
+    })
 }
 
-fn scroll_to_row(ui: &Ui, height: f32, row: usize, first: usize) {
-    let offset = (row as f32 - first as f32) * (height + ui.spacing().item_spacing.y);
+/// `ScrollArea::show_rows` for the turned grid, whose first row has a height of its own.
+fn show_lanes(
+    area: egui::ScrollArea,
+    ui: &mut Ui,
+    lane: f32,
+    rows: usize,
+    contents: impl FnOnce(&mut Ui, std::ops::Range<usize>),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    area.show_viewport(ui, |ui, viewport| {
+        ui.set_height(lane_top(rows, lane) - ROW_GAP);
+        let row_at = |y: f32| match y - lane_top(1, lane) {
+            below if below < 0. => 0,
+            below => 1 + (below / (lane + ROW_GAP)) as usize,
+        };
+        let first = row_at(viewport.min.y).min(rows - 1);
+        let end = (row_at(viewport.max.y) + 2).min(rows);
+        let top = ui.max_rect().top();
+        let place = Rect::from_x_y_ranges(
+            ui.max_rect().x_range(),
+            top + lane_top(first, lane)..=top + lane_top(end, lane),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+            ui.skip_ahead_auto_ids(first);
+            contents(ui, first..end);
+        });
+    })
+}
+
+/// Scrolls to the row `offset` below the first one drawn.
+fn scroll_to_row(ui: &Ui, offset: f32, height: f32) {
     let point = ui.max_rect().min + egui::vec2(0.0, offset);
     ui.scroll_to_rect(
         egui::Rect::from_min_size(point, egui::vec2(1.0, height)),
@@ -2987,11 +3055,9 @@ fn show_track(
             TrackKind::Return => "Return",
             TrackKind::Group => "Group",
         });
-        TrackMenu::caption(
-            ui,
-            format!("{} · {kind} · {}", track.name, track.number),
-            Some(theme::track_color(track.effective_color)),
-        );
+        let badge = format!("{kind} · {}", track.number);
+        let chip = theme::track_color(track.effective_color);
+        menu::header(ui, &track.name, Some(chip), &badge);
         if let Some(color_index) =
             theme::track_palette::pick(ui, track_menu.language, Some(track.color))
         {
@@ -3013,8 +3079,8 @@ fn show_track(
         } else {
             "Delete tracks"
         };
-        let label = RichText::new(language.text(label)).color(theme::color(theme::DANGER));
-        if TrackMenu::command(ui, label, "", true).clicked() {
+        let danger = (Glyph::Trash, Some(theme::color(theme::DANGER)));
+        if TrackMenu::command(ui, danger, language.text(label), "", true).clicked() {
             input.delete_track = Some(track.id);
             ui.close();
         }

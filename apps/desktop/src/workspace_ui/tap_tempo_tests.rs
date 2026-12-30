@@ -86,6 +86,29 @@ fn pointer(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
+fn click(ui: &mut TransportUi, time: f64, pos: Pos2) -> FullOutput {
+    ui.frame(time, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+    ui.frame(time + 0.01, vec![pointer(pos, false)])
+}
+
+fn bounds(output: &FullOutput, label: &str) -> Option<Rect> {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()?
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            let rect = node.bounds()?;
+            (node.label().or(node.value()) == Some(label)).then(|| {
+                Rect::from_min_max(
+                    pos2(rect.x0 as f32, rect.y0 as f32),
+                    pos2(rect.x1 as f32, rect.y1 as f32),
+                )
+            })
+        })
+}
+
 fn key(key: Key, pressed: bool, repeat: bool) -> Event {
     Event::Key {
         key,
@@ -103,7 +126,7 @@ fn lit_dots(output: &FullOutput, tap: Rect) -> usize {
 }
 
 #[test]
-fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_and_undo_history() {
+fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_time_and_undo_history() {
     let mut ui = TransportUi::new(ProjectDocument::new());
     ui.app.dispatch(Action::Seek(7.25), &ui.ctx);
     ui.app.playback.playing = true;
@@ -133,9 +156,11 @@ fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_and_undo_history() {
         assert_eq!(ui.bpm(), 100.0);
     }
     assert!(ui.app.playback.playing);
-    assert_eq!(ui.app.playback.beat, 7.25);
+    // The playhead keeps its time, and Undo brings its beat back: reference Transport.h 47-59.
+    assert!((ui.app.playback.beat - 7.25 * 100.0 / 120.0).abs() < 1e-9);
 
     ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!((ui.app.playback.beat - 7.25).abs() < 1e-9);
     assert_eq!(ui.bpm(), 120.0);
     assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
     ui.app.dispatch(Action::Redo, &ui.ctx);
@@ -282,7 +307,18 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
     );
 
     assert!(ui.app.recording.capturing());
-    assert_eq!(ui.bpm(), 138.0);
+    // Nota EngineRecordingMidi.cpp 402-407: tapping during a running Arrangement take writes a
+    // step to the master Tempo lane rather than changing base_bpm.
+    let map = ui
+        .app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert_eq!(map.clock_bpm(ui.app.playback.beat), 138.0);
     assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
     ui.app.dispatch(Action::Stop, &ui.ctx);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
@@ -291,7 +327,16 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(ui.bpm(), 138.0);
+    let map = ui
+        .app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .playback_tempo()
+        .unwrap();
+    assert!(map.has_tempo_lane());
+    assert_eq!(map.clock_bpm(ui.app.playback.beat), 138.0);
 }
 
 #[test]
@@ -342,7 +387,16 @@ fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_temp
         ui.frame(0.3, vec![pointer(to, false)]);
         ui.app.recording_tick(&ui.ctx);
         assert!(ui.app.recording.capturing());
-        let bpm = ui.bpm();
+        let map = ui
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap();
+        assert_eq!(map.has_tempo_lane(), !held);
+        let bpm = map.clock_bpm(ui.app.playback.beat);
         assert_eq!(bpm > 120.0, !held, "{bpm} BPM");
 
         ui.app.dispatch(Action::Stop, &ui.ctx);
@@ -352,7 +406,16 @@ fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_temp
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert_eq!(ui.bpm(), bpm);
+        let after = ui
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .playback_tempo()
+            .unwrap()
+            .clock_bpm(ui.app.playback.beat);
+        assert_eq!(after, bpm);
     }
 }
 
@@ -420,23 +483,6 @@ fn f1952_transport_overflow_fits_and_executes_shed_controls() {
         data.insert_temp(egui::Id::new("app-menu-test-platform"), true);
     });
     let open = "More transport controls";
-    fn bounds(output: &FullOutput, label: &str) -> Option<Rect> {
-        output
-            .platform_output
-            .accesskit_update
-            .as_ref()?
-            .nodes
-            .iter()
-            .find_map(|(_, node)| {
-                let rect = node.bounds()?;
-                (node.label().or(node.value()) == Some(label)).then(|| {
-                    Rect::from_min_max(
-                        pos2(rect.x0 as f32, rect.y0 as f32),
-                        pos2(rect.x1 as f32, rect.y1 as f32),
-                    )
-                })
-            })
-    }
     for width in [420.0, 470.0, 655.0, 940.0, 2200.0] {
         ui.width = width;
         ui.frame(f64::from(width), vec![]);
@@ -460,10 +506,6 @@ fn f1952_transport_overflow_fits_and_executes_shed_controls() {
     ui.width = 470.0;
     ui.frame(2201.0, vec![]);
     let output = ui.frame(2201.1, vec![]);
-    let click = |ui: &mut TransportUi, time, pos| {
-        ui.frame(time, vec![Event::PointerMoved(pos), pointer(pos, true)]);
-        ui.frame(time + 0.01, vec![pointer(pos, false)])
-    };
     click(&mut ui, 2201.2, bounds(&output, open).unwrap().center());
     let output = ui.frame(2201.3, vec![]);
     let tap = bounds(&output, "Tap tempo").unwrap().center();
@@ -537,6 +579,230 @@ fn f1952_transport_overflow_fits_and_executes_shed_controls() {
     let output = ui.frame(2203.4, vec![]);
     assert!(bounds(&output, "Time signature · 4/4").is_none());
     assert!(bounds(&output, "Interface scale 100%").is_some());
+}
+
+/// `MainWindow.axaml.cs` 971: one fader for the bar and the menu, applied on every change.
+#[test]
+fn f1952_the_master_faders_of_the_bar_and_the_menu_are_heard_while_they_are_dragged() {
+    for (width, name) in [(2600.0, "Master volume"), (470.0, "Master")] {
+        let mut ui = TransportUi::new(ProjectDocument::new());
+        // The menu must fit, so that the pointer reaches its last rows.
+        (ui.width, ui.height) = (width, 1600.0);
+        ui.frame(1.0, vec![]);
+        let slider = |output: &FullOutput, name: &str| {
+            let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+            let node = tree.nodes.iter().find(|(_, node)| {
+                node.label() == Some(name)
+                    && (name.starts_with("More") || node.supports_action(AccessAction::SetValue))
+            });
+            node.and_then(|(_, node)| node.bounds()).map(|rect| {
+                Rect::from_min_max(
+                    pos2(rect.x0 as f32, rect.y0 as f32),
+                    pos2(rect.x1 as f32, rect.y1 as f32),
+                )
+            })
+        };
+        let output = ui.frame(1.1, vec![]);
+        if name == "Master" {
+            let more = slider(&output, "More transport controls").expect("the ⋯ menu");
+            let at = more.center();
+            ui.frame(1.2, vec![Event::PointerMoved(at), pointer(at, true)]);
+            ui.frame(1.21, vec![pointer(at, false)]);
+            ui.frame(1.3, vec![]);
+        }
+        let output = ui.frame(1.4, vec![]);
+        let rail = slider(&output, name).unwrap_or_else(|| panic!("{name}"));
+        let at = |part: f32| pos2(rail.left() + part * rail.width(), rail.center().y);
+        let stamp = |ui: &TransportUi| ui.app.workspace.as_ref().unwrap().session.stamp();
+        let before = stamp(&ui);
+        let held =
+            |ui: &TransportUi| crate::mixer::map_mix_previews(&ui.ctx, before).collect::<Vec<_>>();
+        let touches = |ui: &TransportUi| {
+            ui.ctx
+                .data_mut(|data| {
+                    data.remove_temp::<Vec<(ndms_session::Stamp, Command, bool)>>(egui::Id::new(
+                        "ndms-automation-record-touches",
+                    ))
+                })
+                .unwrap_or_default()
+        };
+        let _ = touches(&ui);
+        ui.frame(
+            2.0,
+            vec![Event::PointerMoved(at(0.6)), pointer(at(0.6), true)],
+        );
+        let mut volumes = Vec::new();
+        for (step, part) in [0.4, 0.2].into_iter().enumerate() {
+            ui.frame(2.1 + step as f64 * 0.1, vec![Event::PointerMoved(at(part))]);
+            let [(ndms_remote::Fader::MasterVolume, volume)] = held(&ui)[..] else {
+                panic!("{name}: the output does not follow the fader");
+            };
+            let recorded = touches(&ui);
+            assert!(
+                recorded.iter().any(|(s, command, released)| {
+                    *s == before
+                        && !released
+                        && matches!(command, &Command::SetMasterVolume { volume: v } if v == volume)
+                }),
+                "{name}: automation write does not see the drag ({recorded:?})"
+            );
+            volumes.push(volume);
+        }
+        assert!(
+            volumes[0] > volumes[1] && volumes[1] < 1.,
+            "{name} {volumes:?}"
+        );
+        assert_eq!(stamp(&ui), before, "{name}: saved before the release");
+        ui.frame(2.4, vec![pointer(at(0.2), false)]);
+        let released = touches(&ui);
+        assert!(
+            released.iter().any(|(s, command, done)| {
+                *s == before
+                    && *done
+                    && matches!(command, &Command::SetMasterVolume { volume: v } if v == volumes[1])
+            }),
+            "{name}: automation write does not see the release ({released:?})"
+        );
+        assert!(held(&ui).is_empty(), "{name}");
+        assert_eq!(stamp(&ui).revision, before.revision + 1, "{name}");
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        let saved = &session.document().manifest()["transport"]["masterVolume"];
+        assert_eq!(saved.as_f64(), Some(volumes[1]), "{name}");
+    }
+}
+
+#[test]
+fn f1952_master_fader_keeps_fine_volume_and_cancels_on_escape() {
+    let fine = 0.7079457843841379_f64;
+    let doc = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "transport": { "masterVolume": fine },
+            "tracks": [{ "type": 0, "name": "Track 1" }]
+        }))
+        .unwrap();
+    let mut ui = TransportUi::new(doc);
+    (ui.width, ui.height) = (2600.0, 1600.0);
+    let stamp = |ui: &TransportUi| ui.app.workspace.as_ref().unwrap().session.stamp();
+    let saved = |ui: &TransportUi| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["masterVolume"]
+            .as_f64()
+    };
+    let initial = stamp(&ui);
+    for t in [1.0, 1.1, 1.2] {
+        ui.frame(t, vec![]);
+    }
+    assert_eq!(stamp(&ui), initial, "drawing must not round fine volume");
+    assert_eq!(saved(&ui), Some(fine));
+
+    // Undoing back to a fine volume must stay undone and keep redo available.
+    ui.app.dispatch(
+        Action::PanelCommands(initial, vec![Command::SetMasterVolume { volume: 0.5 }]),
+        &ui.ctx,
+    );
+    ui.frame(1.3, vec![]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    let after_undo = stamp(&ui);
+    for t in [1.4, 1.5] {
+        ui.frame(t, vec![]);
+    }
+    assert_eq!(stamp(&ui), after_undo);
+    assert_eq!(saved(&ui), Some(fine));
+    assert!(ui.app.workspace.as_ref().unwrap().session.can_redo());
+
+    // Pressing Escape while dragging cancels without saving.
+    let output = ui.frame(1.6, vec![]);
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    let rail = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some("Master volume") && node.supports_action(AccessAction::SetValue)
+        })
+        .and_then(|(_, node)| node.bounds())
+        .map(|rect| {
+            Rect::from_min_max(
+                pos2(rect.x0 as f32, rect.y0 as f32),
+                pos2(rect.x1 as f32, rect.y1 as f32),
+            )
+        })
+        .expect("bar master slider");
+    let at = |part: f32| pos2(rail.left() + part * rail.width(), rail.center().y);
+    ui.frame(
+        2.0,
+        vec![Event::PointerMoved(at(0.5)), pointer(at(0.5), true)],
+    );
+    ui.frame(2.1, vec![Event::PointerMoved(at(0.2))]);
+    ui.frame(2.2, vec![key(Key::Escape, true, false)]);
+    ui.frame(
+        2.3,
+        vec![key(Key::Escape, false, false), pointer(at(0.2), false)],
+    );
+    assert_eq!(stamp(&ui), after_undo, "Escape must not save the drag");
+    assert_eq!(saved(&ui), Some(fine));
+}
+
+/// `MainWindow.TransportOverflow.cs` 148, 173, 189 and 276.
+#[test]
+fn f1952_the_menu_shows_the_values_and_the_keys_of_its_entries() {
+    let mut ui = TransportUi::new(ProjectDocument::new());
+    (ui.width, ui.height) = (470.0, 1600.0);
+    ui.frame(1.0, vec![]);
+    let output = ui.frame(1.1, vec![]);
+    let more = bounds(&output, "More transport controls").unwrap();
+    click(&mut ui, 1.2, more.center());
+    ui.frame(1.3, vec![]);
+    let output = ui.frame(1.4, vec![]);
+    let row = |entry: &str| {
+        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some((text.galley.text(), text.visual_bounding_rect())),
+            _ => None,
+        });
+        let texts: Vec<_> = texts.collect();
+        let (_, at) = texts
+            .iter()
+            .find(|(text, _)| text.starts_with(entry))
+            .unwrap_or_else(|| panic!("{entry}"));
+        let line = texts.iter().filter(|(_, rect)| {
+            (rect.center().y - at.center().y).abs() < 6.0 && rect.left() >= at.left()
+        });
+        line.map(|(text, _)| (*text).to_owned()).collect::<Vec<_>>()
+    };
+    assert!(row("Grid")[0].starts_with("Grid · Auto · 1/"));
+    assert!(row("Tap tempo").contains(&"120 BPM".to_owned()));
+    for (entry, shortcut) in [
+        ("Loop ", Shortcut::Loop),
+        ("Follow", Shortcut::Follow),
+        ("Snap to grid", Shortcut::GridSnap),
+        ("Automation", Shortcut::AutomationMode),
+        ("Mixer", Shortcut::ShowMixer),
+        ("MIDI Learn", Shortcut::MidiLearn),
+    ] {
+        let keys = ui.app.settings.current.label(&ui.ctx, shortcut);
+        // CommandCatalog.cs 90 and 96: these two have no key until the user sets one.
+        let unset = matches!(shortcut, Shortcut::Follow | Shortcut::MidiLearn);
+        assert_eq!(keys.is_empty(), unset, "{entry}");
+        assert!(
+            unset || row(entry).contains(&keys),
+            "{entry}: {:?}",
+            row(entry)
+        );
+        // A screen reader hears the name of the entry alone.
+        let name = entry.trim_end();
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let names = tree.nodes.iter().filter_map(|(_, node)| node.label());
+        let names: Vec<_> = names.filter(|label| label.contains(name)).collect();
+        assert!(
+            names.contains(&name) || name == "Loop",
+            "{entry}: {names:?}"
+        );
+    }
 }
 
 #[test]

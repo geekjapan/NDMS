@@ -362,16 +362,18 @@ fn continue_effects(
     old: &mut [AudioChild],
     link: &ChainSource<'_>,
     driven: impl Fn(usize, u32) -> bool,
+    mut on_continued: impl FnMut(usize, usize),
 ) -> bool {
     let mut changed = false;
     match link.effects {
         Some(links) => {
             for (slot, (next, link)) in next.iter_mut().zip(links).enumerate() {
                 if let Some((from, edit)) = link
-                    && next.continue_from(&mut old[*from], edit, |param| driven(slot, param))
-                        == Some(true)
+                    && let Some(effect_changed) =
+                        next.continue_from(&mut old[*from], edit, |param| driven(slot, param))
                 {
-                    changed = true;
+                    on_continued(slot, *from);
+                    changed |= effect_changed;
                 }
             }
         }
@@ -379,8 +381,11 @@ fn continue_effects(
             // An empty edit does not allocate.
             let edit = EffectEdit::default();
             for (slot, (next, old)) in next.iter_mut().zip(old).enumerate() {
-                if next.continue_from(old, &edit, |param| driven(slot, param)) == Some(true) {
-                    changed = true;
+                if let Some(effect_changed) =
+                    next.continue_from(old, &edit, |param| driven(slot, param))
+                {
+                    on_continued(slot, slot);
+                    changed |= effect_changed;
                 }
             }
         }
@@ -430,7 +435,13 @@ impl AudioRack {
                                 })
                         })
                 };
-                if continue_effects(&mut next.devices, &mut old.devices, &link, child_driven) {
+                if continue_effects(
+                    &mut next.devices,
+                    &mut old.devices,
+                    &link,
+                    child_driven,
+                    |_, _| {},
+                ) {
                     changed = true;
                 }
             }
@@ -516,7 +527,7 @@ impl InstrumentRack {
                         let nested_macro = |param: usize| {
                             macros.iter().enumerate().any(|(m, bindings)| {
                                 macro_driven(m)
-                                    && bindings.iter().flatten().any(|&(_, target)| {
+                                    && bindings.iter().any(|&(_, target)| {
                                         matches!(target, crate::instrument::MacroTarget::Drum(c, p) if (c, p) == (index, param))
                                     })
                             })
@@ -555,12 +566,24 @@ impl InstrumentRack {
                 effect_driven(address, param)
                     || macros.iter().enumerate().any(|(m, bindings)| {
                         macro_driven(m)
-                            && bindings.iter().flatten().any(|&(_, target)| {
+                            && bindings.iter().any(|&(_, target)| {
                                 matches!(target, crate::instrument::MacroTarget::Audio(c, s, p) if (c, s, p) == (index, slot, param))
                             })
                     })
             };
-            continue_effects(&mut next.effects, &mut old.effects, &link, child_driven);
+            continue_effects(
+                &mut next.effects,
+                &mut old.effects,
+                &link,
+                child_driven,
+                |slot, from| {
+                    if let (Some(next_tail), Some(old_tail)) =
+                        (next.tails.get_mut(slot), old.tails.get(from))
+                    {
+                        *next_tail = *old_tail;
+                    }
+                },
+            );
         }
     }
 }

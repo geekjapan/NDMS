@@ -43,9 +43,11 @@ pub(super) fn apply(
                 }
             } else {
                 if let Some(value) = volume {
+                    // RackCore.h:284 stores any gain.
+                    let limit = f64::from(f32::MAX);
                     changed |= set(
                         &mut dest.gain,
-                        bounded(*value, 0.0, 4.0, "chain gain outside 0..4")?,
+                        bounded(*value, -limit, limit, "chain gain is not finite")?,
                     );
                 }
                 if let Some(value) = pan {

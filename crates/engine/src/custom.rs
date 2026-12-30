@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use crate::EffectId;
-use ndms_custom::{Approval, Instance, Kind, Parameter, Program, ProgramDigest, SavedState};
+use ndms_custom::{
+    Approval, Instance, Kind, Parameter, PassedNotes, Program, ProgramDigest, SavedState,
+};
 use ndms_effects::{ProcessContext as AudioContext, Processor};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -220,12 +222,7 @@ impl CustomPrograms {
     /// Pin the outgoing grant for one staged live edit. Identical program bytes alone
     /// do not authorize a swap against a later approval of the same device.
     pub fn expect_predecessor(&mut self, instance: u64, old: &Approval) -> Result<(), CustomError> {
-        if self.predecessor.is_some()
-            || !self
-                .entries
-                .get(&instance)
-                .is_some_and(|entry| entry.program.kind() != Kind::Midi)
-        {
+        if self.predecessor.is_some() || !self.entries.contains_key(&instance) {
             return Err(CustomError::Invalid("invalid replacement target"));
         }
         self.predecessor = Some((instance, old.clone()));
@@ -394,6 +391,7 @@ pub struct CustomTelemetry {
     touches: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     automated: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     taps: [Tap; TAPS],
+    silent_samples: u8,
 }
 
 impl Default for CustomTelemetry {
@@ -410,6 +408,7 @@ impl Default for CustomTelemetry {
             touches: std::array::from_fn(|_| AtomicU32::new(0)),
             automated: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             taps: std::array::from_fn(|_| Tap::default()),
+            silent_samples: 0,
         }
     }
 }
@@ -448,6 +447,19 @@ impl Tap {
 }
 
 impl CustomTelemetry {
+    /// `slots` has one bit for each sample slot whose WAV could not be loaded.
+    pub fn with_silent_samples(slots: u8) -> Self {
+        Self {
+            silent_samples: slots,
+            ..Self::default()
+        }
+    }
+
+    pub fn silent_samples(&self) -> impl Iterator<Item = usize> {
+        let slots = self.silent_samples;
+        (0..8).filter(move |slot| slots & (1 << slot) != 0)
+    }
+
     /// Replace the live touches on this grant. Offline graphs have private telemetry.
     pub fn preview_parameters(&self, values: impl Iterator<Item = (u8, f32)>) {
         let mut touched = 0;
@@ -629,6 +641,19 @@ impl CustomDevice {
                 || (old.is_approved()
                     && self.id == old.id
                     && self.latency_frames() == old.latency_frames()))
+    }
+
+    /// Start after the MIDI effect that `old` ran, or after notes that passed without one.
+    pub(crate) fn end_midi_notes_of(&mut self, old: &mut Self) {
+        if let (Some(next), Some(old)) = (&mut self.runtime, &mut old.runtime) {
+            next.end_midi_notes_of(old);
+        }
+    }
+
+    pub(crate) fn end_passed_midi_notes(&mut self, passed: &mut PassedNotes) {
+        if let Some(next) = &mut self.runtime {
+            next.end_passed_midi_notes(passed);
+        }
     }
 
     pub(crate) fn fade_in_after_approval(&mut self) {
@@ -833,15 +858,21 @@ impl CustomDevice {
         context: ProcessContext,
         emit: impl FnMut(MidiEvent),
     ) -> Result<(), CustomError> {
-        self.process_midi_with_track_panic(frames, events, context, false, emit)
+        self.process_midi_limited(
+            frames,
+            events,
+            context,
+            (ndms_custom::MAX_MIDI_NOTES_PER_BLOCK, false),
+            emit,
+        )
     }
 
-    pub(crate) fn process_midi_with_track_panic(
+    pub(crate) fn process_midi_limited(
         &mut self,
         frames: usize,
         events: &[MidiEvent],
         context: ProcessContext,
-        track_panic: bool,
+        limits: (usize, bool),
         emit: impl FnMut(MidiEvent),
     ) -> Result<(), CustomError> {
         let started = self.before();
@@ -849,7 +880,7 @@ impl CustomDevice {
             .runtime
             .as_mut()
             .ok_or(ndms_custom::Error::Unapproved)?
-            .process_midi_with_track_panic(frames, events, context, track_panic, emit);
+            .process_midi_limited(frames, events, context, limits, emit);
         self.finish_block(started, &result, frames, context.beat);
         result.map_err(Into::into)
     }

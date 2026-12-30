@@ -23,7 +23,7 @@ impl Roll {
         let song = Song::read(&self.session, &self.assets);
         let frame = self.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(self.tick) / 60.),
                 events,
                 modifiers,
@@ -349,30 +349,61 @@ fn scrolled_track_ruler_discards_a_stale_drag_and_trims_only_the_active_clip() {
 }
 
 #[test]
-fn ruler_stops_at_the_last_note_and_does_not_snap_a_stationary_click() {
+fn ruler_right_edge_hides_later_notes_and_does_not_snap_a_stationary_click() {
     let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    let notes = roll.notes(0).to_vec();
     let edge = roll.at(4., 64) - vec2(4., PITCH_ROW * 0.5 + TIME_HEADER - 3.);
-    let end = edge - vec2(roll.reference.width() * 2., 0.);
-    roll.transport_frame(1., vec![Event::PointerMoved(edge), click(edge, true)]);
-    roll.transport_frame(1., vec![Event::PointerMoved(end)]);
-    let (_, edits) = roll.transport_frame(1., vec![click(end, false)]);
-    assert!(matches!(
-        edits.as_slice(),
-        [Command::ResizeMidiClip {
-            length_beats: 3.25,
-            ..
-        }]
-    ));
-    roll.apply(&edits);
+    let beat = roll.reference.width();
+    let drag = |roll: &mut Roll, from: Pos2, to: Pos2, modifiers: Modifiers| {
+        roll.ruler_frame(
+            1.,
+            vec![Event::PointerMoved(from), click(from, true)],
+            Modifiers::NONE,
+        );
+        roll.ruler_frame(1., vec![Event::PointerMoved(to)], modifiers);
+        let (_, edits) = roll.ruler_frame(1., vec![click(to, false)], modifiers);
+        let [Command::ResizeMidiClip { length_beats, .. }] = edits.as_slice() else {
+            panic!("{edits:?}")
+        };
+        let length = *length_beats;
+        roll.apply(&edits);
+        length
+    };
+    // PianoRollView.cs:2275-2278 bounds the right edge by LoopResize.MinTrimLength alone.
+    // The last note ends at 3.25, and the clip may still end before it.
+    let end = edge - vec2(beat * 2., 0.);
+    assert_eq!(drag(&mut roll, edge, end, Modifiers::NONE), 2.);
+    // ClipArrangementOps.cpp:430 trimClip keeps every note.
+    assert_eq!(roll.notes(0), &notes);
     let dir = tempfile::tempdir().unwrap();
     let saved =
         ndms_storage::save_as(roll.session.document(), &dir.path().join("trim.nota")).unwrap();
-    roll.session = ProjectSession::new(ProjectDocument::open(saved.root()).unwrap());
-    roll.selection.track = roll.session.track_id(0).unwrap();
-    assert_eq!(
-        roll.session.document().manifest()["tracks"][0]["midiClips"][0]["lengthBeats"],
-        3.25
+    let shorter = std::mem::replace(
+        &mut roll.session,
+        ProjectSession::new(ProjectDocument::open(saved.root()).unwrap()),
     );
+    let clip = &roll.session.document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(clip["lengthBeats"], 2.);
+    assert_eq!(clip["notes"].as_array().unwrap().len(), 3);
+    roll.session = shorter;
+
+    // Extending the clip again shows the notes it hid.
+    assert_eq!(drag(&mut roll, end, edge, Modifiers::NONE), 4.);
+    assert_eq!(roll.notes(0), &notes);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+
+    // LoopResize.cs:12 leaves one grid step with snap and 1/10000 beat without it.
+    // The adaptive grid steps by 1/8 beat at this zoom.
+    let past_start = edge - vec2(beat * 6., 0.);
+    assert_eq!(drag(&mut roll, edge, past_start, Modifiers::NONE), 0.125);
+    roll.undo();
+    let free = drag(&mut roll, edge, past_start, Modifiers::ALT);
+    assert!((free - 0.0001).abs() < 1e-9, "{free}");
+    roll.undo();
+
     roll.transport_frame(1., vec![Event::PointerMoved(edge), click(edge, true)]);
     let (seek, edits) = roll.transport_frame(1., vec![click(edge, false)]);
     assert!(edits.is_empty() && seek.is_none());
@@ -430,7 +461,7 @@ fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
         let mut edits = Vec::new();
         let output = roll.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(roll.tick) / 60.),
                 events,
                 ..Default::default()

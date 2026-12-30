@@ -104,7 +104,7 @@ impl Panel {
                                 scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
                                 actions: None,
                             },
-                            None,
+                            super::Host::Track(None),
                         );
                     });
                     self.cable.set(cable.map(|(index, _)| index));

@@ -31,10 +31,7 @@ impl Capture {
     pub(in crate::record) fn follow_edit(&mut self, project: &ProjectSession) {
         self.origin.follow(project);
         let stamp = self.origin.stamp;
-        self.tempo.graph = Some(GraphStamp {
-            generation: stamp.generation,
-            revision: stamp.revision,
-        });
+        self.tempo.followed = true;
         let order = self.origin.take_order(project);
         self.edits.published.push((stamp.revision, order));
     }

@@ -13,6 +13,7 @@ use std::{
     path::Path,
     ptr::{self, NonNull, addr_of},
     slice,
+    sync::{Mutex, PoisonError},
 };
 use vst::{
     api::{
@@ -29,7 +30,9 @@ mod editor;
 const MAX_INPUTS: i32 = 64;
 const MAX_PARAMETERS: i32 = 1024;
 const MAX_EVENTS: usize = 1024;
-const MAX_CHUNK: usize = 32 * 1024;
+const MAX_SHELL_PLUGINS: usize = 512;
+const SCAN_RATE: u32 = 48_000;
+const MAX_CHUNK: usize = PluginState::MAX_BYTES - NOTA_STATE_HEADER;
 const STATE_TAG: &[u8; 4] = b"NDP2";
 const NOTA_STATE_TAG: &[u8; 4] = b"NV2S";
 const NOTA_STATE_HEADER: usize = NOTA_STATE_TAG.len() + 5 * size_of::<u32>();
@@ -52,11 +55,21 @@ thread_local! {
     static HOST: Cell<*const HostContext> = const { Cell::new(ptr::null()) };
 }
 
+/// The parameter each loaded effect reported last. An editor may report from its own thread,
+/// where [`HOST`] is not set.
+static TOUCHES: Mutex<Vec<(usize, Option<u32>)>> = Mutex::new(Vec::new());
+
+fn touches<T>(change: impl FnOnce(&mut Vec<(usize, Option<u32>)>) -> T) -> T {
+    change(&mut TOUCHES.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 struct HostContext {
     id: i32,
     sample_rate: u32,
     level: Cell<i32>,
     time: UnsafeCell<TimeInfo>,
+    /// The host changes a parameter now, so a report from this thread is not a touch.
+    setting: Cell<bool>,
 }
 
 impl HostContext {
@@ -69,6 +82,7 @@ impl HostContext {
                 sample_rate: f64::from(sample_rate),
                 ..TimeInfo::default()
             }),
+            setting: Cell::new(false),
         }
     }
 
@@ -107,6 +121,19 @@ extern "C" fn host_callback(
     if matches!(opcode, Ok(HostOp::CanDo)) && editor::can_resize(data) {
         return 1;
     }
+    if matches!(opcode, Ok(HostOp::Automate)) {
+        let own = HOST.with(|host| unsafe { host.get().as_ref() }.is_some_and(|h| h.setting.get()));
+        if !own {
+            touches(|effects| {
+                if let Some((_, touched)) =
+                    effects.iter_mut().find(|(at, _)| *at == effect as usize)
+                {
+                    *touched = u32::try_from(index).ok();
+                }
+            });
+        }
+        return 0;
+    }
     HOST.with(|host| {
         // Foreign callbacks on other threads cannot use the worker's control state.
         let Some(host) = (unsafe { host.get().as_ref() }) else {
@@ -123,7 +150,8 @@ extern "C" fn host_callback(
                 isize::from(
                     capability == c"sendVstTimeInfo"
                         || capability == c"sendVstEvents"
-                        || capability == c"sendVstMidiEvent",
+                        || capability == c"sendVstMidiEvent"
+                        || capability == c"shellCategory",
                 )
             }
             _ => 0,
@@ -186,6 +214,7 @@ impl Effect {
             processing: false,
             editor: None,
         };
+        touches(|effects| effects.push((effect.as_ptr() as usize, None)));
         if plugin.dispatch(OpCode::GetApiVersion, 0, 0, ptr::null_mut(), 0.0) < 2400 {
             return Err(PluginError::Rejected(
                 "VST2.4-compatible plugin required".into(),
@@ -209,13 +238,45 @@ impl Effect {
     }
 
     fn string(&self, op: OpCode, index: i32) -> String {
+        self.text(op, index).1
+    }
+
+    fn text(&self, op: OpCode, index: i32) -> (isize, String) {
         let mut bytes = [0u8; 256];
-        self.dispatch(op, index, 0, bytes.as_mut_ptr().cast(), 0.0);
+        let reply = self.dispatch(op, index, 0, bytes.as_mut_ptr().cast(), 0.0);
         let end = bytes
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+        let text = String::from_utf8_lossy(&bytes[..end]).trim().to_owned();
+        (reply, text)
+    }
+
+    /// The plug-ins that this shell names and its library can create.
+    fn shell_plugins(&self, path: &Path) -> Vec<PluginDescriptor> {
+        let mut found: Vec<PluginDescriptor> = Vec::new();
+        for _ in 0..MAX_SHELL_PLUGINS {
+            let (native_id, name) = self.text(OpCode::ShellGetNextPlugin, 0);
+            let native_id = native_id as u32;
+            if native_id == 0 && name.is_empty() {
+                break;
+            }
+            let id = PluginId::Vst2(native_id);
+            if found.iter().any(|known| known.id == id) {
+                continue;
+            }
+            // Opening refuses a plug-in that reports another ID, so such a plug-in is not offered.
+            if let Ok(mut descriptor) =
+                Self::load(path, Some(native_id), SCAN_RATE).and_then(|plugin| plugin.descriptor())
+                && descriptor.id == id
+            {
+                if !name.is_empty() {
+                    descriptor.name = name;
+                }
+                found.push(descriptor);
+            }
+        }
+        found
     }
 
     fn descriptor(&self) -> Result<PluginDescriptor, PluginError> {
@@ -304,12 +365,19 @@ impl Drop for Effect {
     fn drop(&mut self) {
         self.close_editor();
         self.stop();
+        touches(|effects| effects.retain(|(at, _)| *at != self.effect.as_ptr() as usize));
         self.dispatch(OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
     }
 }
 
 pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
-    let plugin = Effect::load(path, None, 48_000)?;
+    let plugin = Effect::load(path, None, SCAN_RATE)?;
+    if plugin.category() == Some("Shell") {
+        let found = plugin.shell_plugins(path);
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
     Ok(vec![plugin.descriptor()?])
 }
 
@@ -564,7 +632,7 @@ impl Vst2Unit {
         if length < 0 || data.is_null() {
             return Err(PluginError::InvalidState);
         }
-        if length as usize > MAX_CHUNK - STATE_TAG.len() - 1 {
+        if length as usize > MAX_CHUNK {
             return Ok(NativeChunk::Oversized);
         }
         Ok(NativeChunk::Bytes(
@@ -856,10 +924,19 @@ impl PluginBackend for Vst2Unit {
         let set = self
             .set_parameter_fn
             .ok_or(PluginError::Protocol("VST2 parameter setter missing"))?;
-        self.plugin
-            .host
-            .invoke(|| set(self.plugin.effect.as_ptr(), id as i32, value));
+        let host = &self.plugin.host;
+        host.setting.set(true);
+        host.invoke(|| set(self.plugin.effect.as_ptr(), id as i32, value));
+        host.setting.set(false);
         Ok(())
+    }
+
+    fn take_last_touched(&mut self) -> Option<u32> {
+        let effect = self.plugin.effect.as_ptr() as usize;
+        touches(|effects| {
+            let (_, touched) = effects.iter_mut().find(|(at, _)| *at == effect)?;
+            touched.take()
+        })
     }
 
     fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
@@ -880,23 +957,14 @@ impl PluginBackend for Vst2Unit {
         let program_count = self.program_count();
         let program = self.active_program(program_count)?.unwrap_or(-1) as i32;
         let chunk = if self.chunks {
-            const MAX_NOTA_CHUNK: usize = MAX_CHUNK - NOTA_STATE_HEADER;
             match self.native_chunk(0)? {
-                NativeChunk::Bytes(bank) if bank.len() <= MAX_NOTA_CHUNK => Some((3, bank)),
+                NativeChunk::Bytes(bank) => Some((3, bank)),
                 bank => match (bank, self.native_chunk(1)?) {
-                    (_, NativeChunk::Bytes(preset)) if preset.len() <= MAX_NOTA_CHUNK => {
-                        Some((1, preset))
-                    }
+                    (_, NativeChunk::Bytes(preset)) => Some((1, preset)),
                     (NativeChunk::Empty, NativeChunk::Empty) => None,
-                    (NativeChunk::Bytes(bank), _) if program_count <= 1 => {
-                        let mut bytes = STATE_TAG.to_vec();
-                        bytes.push(1);
-                        bytes.extend(bank);
-                        return PluginState::from_bytes(self.info.descriptor.id, bytes);
-                    }
                     _ => {
                         return Err(PluginError::Rejected(
-                            "VST2 state exceeds the 32 KiB limit".into(),
+                            "VST2 state exceeds the 128 MiB limit".into(),
                         ));
                     }
                 },

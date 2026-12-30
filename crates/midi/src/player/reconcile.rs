@@ -406,12 +406,13 @@ impl MidiTimeline {
             | MidiEventKind::Expression {
                 ref mut note_id, ..
             } => *note_id = self.edit.voice(*note_id),
-            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id })
-                if !self.edit.switches.is_empty() =>
-            {
+            MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { pitch, note_id },
+                addressed,
+            } if !self.edit.switches.is_empty() => {
                 let note_id = self.edit.switch(&event, pitch, note_id);
-                let release = ArticulationAction::KeyOff { pitch, note_id };
-                event.kind = MidiEventKind::ArticulationAction(release);
+                let action = ArticulationAction::KeyOff { pitch, note_id };
+                event.kind = MidiEventKind::ArticulationAction { action, addressed };
             }
             _ => {}
         }
@@ -594,8 +595,10 @@ impl MidiPlayer {
             .filter(|_| pending);
         for (order, mut event) in held.chain(scheduled).chain(released).enumerate() {
             event = old.playback_event(event);
-            let MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id }) =
-                event.kind
+            let MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { pitch, note_id },
+                ..
+            } = event.kind
             else {
                 continue;
             };

@@ -383,6 +383,7 @@ fn local_strata_actions_validate_layers_and_do_not_expand_the_mcp_commands() {
 ))]
 mod capture {
     use super::*;
+    mod places;
     use ndms_engine::RackAddress;
     use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 
@@ -499,6 +500,72 @@ mod capture {
         assert_eq!(session.document().manifest(), &before);
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &after);
+    }
+
+    #[test]
+    fn master_utility_reset_clears_the_meters_while_the_song_is_stopped() {
+        for gain in [0.0, 6.0] {
+            let ctx = Context::default();
+            let mut app = Desktop::empty(None, vec![]);
+            let document = ndms_project::ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion":39,
+                    "tracks":[{"type":1,"instrument":{"kind":0},
+                        "midiClips":[{"startBeat":0,"lengthBeats":64,"notes":[
+                            {"pitch":60,"start":0,"length":32,"velocity":0.8}
+                        ]}]}],
+                    "master":{"devices":[{"builtinKind":4,"params":[gain]}]}
+                }))
+                .unwrap();
+            app.workspace = Some(Workspace::new(document, &ctx, false));
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback
+                .prepare_test_output(&ctx, session, Some(0.0))
+                .unwrap();
+            let master = ndms_session::TrackId::MASTER;
+            let level = |app: &Desktop| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                let meters = app.playback.device_meters(session)?;
+                let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+                meters
+                    .effect(session, master, 0)?
+                    .1
+                    .read_desktop_scope(&mut scope);
+                Some(scope[35])
+            };
+            wait(&mut app, &ctx, |app| {
+                level(app).is_some_and(|db| (-60.0..0.0).contains(&db))
+            });
+            app.playback.stop();
+            wait(&mut app, &ctx, |app| ready(app) && !app.playback.playing);
+            assert!(level(&app).unwrap() > -60.0);
+
+            let session = &app.workspace.as_ref().unwrap().session;
+            let before = session.document().manifest().clone();
+            let request = EffectTarget {
+                stamp: session.stamp(),
+                track: master,
+                device: session.master_audio_device_id(0).unwrap(),
+                slot: 0,
+                request: EffectRequest::DeviceAction(ndms_effects::DeviceAction {
+                    id: 1,
+                    index: 0,
+                    value: 0.0,
+                }),
+            };
+            app.card_request(&ctx, request).unwrap();
+            wait(&mut app, &ctx, |app| {
+                ready(app) && level(app).is_some_and(|db| db < -100.0)
+            });
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            let params = &session.document().manifest()["master"]["devices"][0]["params"];
+            assert_eq!(params[0], 0.0);
+            assert_eq!(session.can_undo(), gain != 0.0);
+            if gain != 0.0 {
+                session.undo(session.stamp()).unwrap();
+            }
+            assert_eq!(session.document().manifest(), &before);
+        }
     }
 
     #[test]
@@ -752,7 +819,77 @@ mod capture {
     }
 
     #[test]
-    fn stopping_transport_stores_the_last_block_and_layer_edits_work_without_output() {
+    fn a_stopped_transport_records_a_first_loop_that_sets_the_tempo_and_keeps_playing() {
+        let ctx = Context::default();
+        let mut app = desk(&ctx, 15);
+        let request = strata_request(&app, 0, 0, 0.0);
+        let (track, device) = (request.track, request.device);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session
+            .apply(
+                session.stamp(),
+                // Close the take at once and let it set the tempo.
+                &[(3, 0.0), (5, 1.0)].map(|(index, value)| Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                }),
+            )
+            .unwrap();
+        let before = session.stamp();
+        app.playback
+            .prepare_test_output(&ctx, session, None)
+            .unwrap();
+        wait(&mut app, &ctx, ready);
+        let scope = |app: &Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let mut scope = [0.0; 35];
+            if let Some(meters) = app.playback.device_meters(session) {
+                let observer = meters.effect(session, track, 0).unwrap().1;
+                assert_eq!(observer.read_scope(&mut scope), scope.len());
+            }
+            scope
+        };
+        let instance = scope(&app)[34];
+        let send = |app: &mut Desktop, id, value| {
+            let request = strata_request(app, id, 0, value);
+            app.card_request(&ctx, request).unwrap();
+        };
+        send(&mut app, 0, 0.0);
+        wait(&mut app, &ctx, |app| scope(app)[0] == 1.0);
+        // One bar must stay inside Strata's 20 to 300 BPM range.
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(app.strata_busy());
+        send(&mut app, 2, 0.0);
+        wait(&mut app, &ctx, ready);
+        assert!(!app.playback.playing);
+        assert_eq!(app.playback.beat, 0.0);
+        let playing = scope(&app);
+        assert_eq!((playing[0], playing[3], playing[34]), (2.0, 1.0, instance));
+
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp().revision, before.revision + 1);
+        assert_ne!(session.document().manifest()["transport"]["bpm"], 120.0);
+        send(&mut app, 7, -6.0);
+        wait(&mut app, &ctx, ready);
+        let edited = scope(&app);
+        assert_eq!((edited[0], edited[7], edited[34]), (2.0, -6.0, instance));
+        send(&mut app, 3, 0.0);
+        wait(&mut app, &ctx, |app| scope(app)[0] == 4.0);
+
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let saved = session.strata_state(device).unwrap().unwrap();
+        let info =
+            ndms_session::StrataStateInfo::read(&mut saved.as_slice(), saved.len() as u64).unwrap();
+        assert_eq!((info.layers.len(), info.layers[0].gain_db), (1, -6.0));
+        session.undo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.strata_state(device).unwrap(), None);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 120.0);
+    }
+
+    #[test]
+    fn stopping_transport_keeps_the_take_open_and_layer_edits_work_without_output() {
         let (mut app, ctx) = running();
         let record = strata_request(&app, 0, 0, 0.0);
         let track = record.track;
@@ -772,6 +909,14 @@ mod capture {
         std::thread::sleep(Duration::from_millis(1050));
         app.playback.stop();
         app.tick_strata(&ctx);
+        // RenderBlockLoop.cpp:618 keeps running inserts, so only a Strata command closes the take.
+        let stopped = Instant::now();
+        wait(&mut app, &ctx, |_| {
+            stopped.elapsed() > Duration::from_millis(100)
+        });
+        assert!(app.strata_busy());
+        let close = strata_request(&app, 3, 0, 0.0);
+        app.card_request(&ctx, close).unwrap();
         wait(&mut app, &ctx, ready);
         assert!(!app.playback.playing);
         app.playback.replace_project();
@@ -851,6 +996,9 @@ mod capture {
         assert!(!app.palette_available());
         std::thread::sleep(Duration::from_millis(50));
         app.dispatch(crate::Action::Stop, &ctx);
+        assert!(!app.playback.playing && app.strata_busy());
+        let close = strata_request(&app, 3, 0, 0.0);
+        app.card_request(&ctx, close).unwrap();
         wait(&mut app, &ctx, ready);
         let session = &app.workspace.as_ref().unwrap().session;
         assert!(session.strata_state(device).unwrap().is_some());
@@ -1033,18 +1181,22 @@ mod capture {
             let position = scopes(&app)[1][2];
             wait(&mut app, &ctx, |app| scopes(app)[1][2] != position);
 
-            // A take that is still open when the transport stops is stored too.
+            // RenderBlockLoop.cpp:618 runs the device after a transport stop, so the take goes on
+            // until Strata itself stops.
             send(&mut app, 1, 0, 0.0);
             wait(&mut app, &ctx, |app| scopes(app)[1][3] == 2.0);
             app.playback.stop();
             app.tick_strata(&ctx);
+            wait(&mut app, &ctx, |app| !app.playback.playing);
+            assert!(app.strata_busy(), "{address:?} closed the take");
+            send(&mut app, 3, 0, 0.0);
             wait(&mut app, &ctx, ready);
             let two = loops(&app)[1].clone();
             let info =
                 ndms_session::StrataStateInfo::read(&mut two.as_slice(), two.len() as u64).unwrap();
             assert_eq!(info.layers.len(), 2);
             send(&mut app, 5, 0, 0.0);
-            finish(&mut app, &ctx, false);
+            wait(&mut app, &ctx, ready);
             assert!(loops(&app).iter().all(Vec::is_empty));
             let session = &mut app.workspace.as_mut().unwrap().session;
             session.undo(session.stamp()).unwrap();
@@ -1139,8 +1291,19 @@ mod capture {
         });
         std::thread::sleep(Duration::from_millis(70));
         app.playback.stop();
+        let close = strata_request(&app, 3, 0, 0.0);
+        app.card_request(&ctx, close).unwrap();
         let start = Instant::now();
         while app.card_job.is_none() {
+            let workspace = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                &ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                256.0,
+                Default::default(),
+                |_| {},
+            );
             app.tick_strata(&ctx);
             assert!(app.strata_busy() && start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(4));

@@ -368,6 +368,179 @@ fn f1933_menus_show_the_keys_the_user_chose() {
     );
 }
 
+#[test]
+fn f1933_a_scene_pastes_only_clips_copied_in_the_arrangement() {
+    use crate::arrangement::{ClipClipboardAction, ClipEdit};
+
+    let disabled = |menu: &FullOutput| {
+        let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+        control(tree, "Paste").1.is_disabled()
+    };
+    let mut grid = Grid::new();
+    grid.pick(CLIP);
+    grid.output(vec![Event::Copy], Modifiers::COMMAND);
+    assert!(
+        disabled(&grid.menu_of("Edit scene 1")),
+        "a slot needs a slot"
+    );
+    grid.key(Key::Escape, Modifiers::NONE);
+
+    let ctx = grid.ctx.clone();
+    grid.pick(CLIP);
+    grid.key(Key::C, Modifiers::COMMAND | Modifiers::SHIFT);
+    grid.app.view = crate::View::Arrangement;
+    let stamp = grid.session().stamp();
+    for action in [
+        crate::Action::ClipEdit(stamp, ClipEdit::SelectAll),
+        crate::Action::ClipClipboard(ClipClipboardAction::Copy),
+    ] {
+        grid.app.dispatch(action, &ctx);
+    }
+    grid.app.view = crate::View::Session;
+    let copied = grid.session().document().manifest().clone();
+
+    let shown = grid.output(vec![], Modifiers::NONE);
+    let tree = shown.platform_output.accesskit_update.as_ref().unwrap();
+    grid.output(
+        wheel(tree, "Edit scene 1", egui::vec2(0., -200.)),
+        Modifiers::NONE,
+    );
+    grid.output(vec![], Modifiers::NONE);
+    let menu = grid.menu_of("Edit scene 3");
+    assert!(!disabled(&menu));
+    assert_rows(
+        &menu,
+        &["Copy scene to Arrangement", "Paste", "Duplicate scene"],
+    );
+    assert_separated(&menu, "Copy scene to Arrangement", "Paste");
+    assert_keys(&grid, &menu, &[("Paste", Shortcut::EditPaste)]);
+    grid.click("Paste");
+    grid.output(vec![], Modifiers::NONE);
+    assert_eq!(grid.slots(0), [(0, "Lead".into()), (2, "Lead".into())]);
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &copied);
+
+    let session = &grid.app.workspace.as_ref().unwrap().session;
+    let scene = SessionSelection::Scene(1);
+    grid.app.studio.set_session_selection(session, scene);
+    grid.output(vec![Event::Paste("text".into())], Modifiers::COMMAND);
+    grid.output(vec![], Modifiers::NONE);
+    assert_eq!(grid.slots(0), [(0, "Lead".into()), (1, "Lead".into())]);
+}
+
+#[test]
+fn f1933_an_empty_slot_sets_its_take_length_and_where_its_take_goes_next() {
+    let mut grid = Grid::new();
+    let slot = "Edit slot on Keys in scene 3";
+    let before = grid.session().document().manifest().clone();
+    let pick = |grid: &mut Grid, submenu: &str, row: &str| {
+        grid.menu_of(slot);
+        grid.click(submenu);
+        grid.output(vec![], Modifiers::NONE);
+        grid.output(vec![], Modifiers::NONE);
+        grid.click(row);
+        grid.output(vec![], Modifiers::NONE)
+    };
+    let saved =
+        |grid: &Grid, rows: &str| grid.session().document().manifest()["tracks"][0][rows].clone();
+    let menu = grid.menu_of(slot);
+    assert_rows(
+        &menu,
+        &[
+            "Remove stop button",
+            "Take length",
+            "When the take lands",
+            "Paste",
+        ],
+    );
+    text(&menu, "Global (Open)");
+    text(&menu, "Off");
+    grid.key(Key::Escape, Modifiers::NONE);
+
+    let cell = pick(&mut grid, "Take length", "2 bars");
+    assert_eq!(
+        saved(&grid, "sessionTakeLengths"),
+        json!([{"scene": 2, "mode": 2, "bars": 2, "beats": 0}])
+    );
+    text(&cell, "2 bars");
+    let track = grid.session().track_id(0).unwrap();
+    let picked = Some(SessionSelection::Slot { track, scene: 2 });
+    assert_eq!(grid.app.studio.session_selection(grid.session()), picked);
+    let cell = pick(&mut grid, "When the take lands", "Launch Opening");
+    assert_eq!(
+        saved(&grid, "sessionLandingRules"),
+        json!([{"scene": 2, "action": 2, "targetScene": 0, "quantBeats": -1.0}])
+    );
+    text(&cell, "→ Opening");
+
+    let menu = grid.menu_of(slot);
+    text(&menu, "2 bars");
+    grid.click("Take length");
+    grid.output(vec![], Modifiers::NONE);
+    let submenu = grid.output(vec![], Modifiers::NONE);
+    let tree = submenu.platform_output.accesskit_update.as_ref().unwrap();
+    let rows: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == accesskit::Role::RadioButton)
+        .map(|(_, node)| (node.label().unwrap_or_default(), node.toggled()))
+        .collect();
+    assert_eq!(rows.len(), 8, "{rows:?}");
+    for (label, toggled) in rows {
+        let chosen = label == "2 bars";
+        assert_eq!(toggled, Some(accesskit::Toggled::from(chosen)), "{label}");
+    }
+    grid.key(Key::Escape, Modifiers::NONE);
+
+    grid.undo();
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &before);
+    let cell = grid.output(vec![], Modifiers::NONE);
+    let tree = cell.platform_output.accesskit_update.as_ref().unwrap();
+    let box_rect = control(tree, slot).1.bounds().unwrap();
+    let inside = |pos: egui::Pos2| {
+        f64::from(pos.x) >= box_rect.x0
+            && f64::from(pos.x) <= box_rect.x1
+            && f64::from(pos.y) >= box_rect.y0
+            && f64::from(pos.y) <= box_rect.y1
+    };
+    assert!(shapes(&cell).into_iter().all(|shape| !matches!(
+        shape,
+        Shape::Text(text) if text.galley.text() == "2 bars" && inside(text.pos)
+    )));
+}
+
+#[test]
+fn f1933_the_session_master_menu_names_it_and_adds_a_track() {
+    let mut grid = Grid::new();
+    let before = grid.session().document().manifest().clone();
+    let menu = grid.menu_of("Master");
+    let tree = menu.platform_output.accesskit_update.as_ref().unwrap();
+    let header = Some("Master · Master");
+    assert!(tree.nodes.iter().any(|(_, node)| node.value() == header));
+    assert_rows(&menu, &["Master", "Add track"]);
+    grid.click("Add track");
+    grid.output(vec![], Modifiers::NONE);
+    let submenu = grid.output(vec![], Modifiers::NONE);
+    let tree = submenu.platform_output.accesskit_update.as_ref().unwrap();
+    // The song has a track called "Audio", so the row to press must be the only one of its name.
+    let row = Some("Instrument");
+    let rows = tree.nodes.iter().filter(|(_, node)| node.label() == row);
+    assert_eq!(rows.count(), 1);
+    grid.click("Instrument");
+    grid.output(vec![], Modifiers::NONE);
+    let tracks = |grid: &Grid| {
+        array(&grid.session().document().manifest()["tracks"])
+            .iter()
+            .map(|track| track["type"].as_u64())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tracks(&grid).len(), array(&before["tracks"]).len() + 1);
+    assert_eq!(tracks(&grid).last(), Some(&Some(1)));
+    grid.undo();
+    assert_eq!(grid.session().document().manifest(), &before);
+}
+
 /// SessionView.Grid.cs 330-342 at ea4778c2.
 #[test]
 fn f2154_session_header_double_click_renames_the_track() {

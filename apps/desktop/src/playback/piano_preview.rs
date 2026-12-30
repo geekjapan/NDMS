@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use eframe::egui::Context;
 use ndms_engine::{MidiPreview, MixTarget, NodeId, WarpClipId};
 use ndms_realtime::{Control, GraphStamp, PublishError};
-use ndms_session::{AutomationTarget, ClipId, Command, ProjectSession};
+use ndms_session::{AutomationTarget, ClipEnvelopeLane, ClipId, Command, ProjectSession};
 use ndms_transport::TempoMap;
 
 use crate::editor::{AutomationChange, AutomationPreview};
@@ -30,6 +30,12 @@ enum Edit {
     Clip {
         target: WarpClipId,
         clip: ClipId,
+        edit: u64,
+    },
+    MidiClip {
+        track: usize,
+        clip: ClipId,
+        lane: ClipEnvelopeLane,
         edit: u64,
     },
     Automation {
@@ -76,6 +82,14 @@ impl Key {
                 ) => a == b && source == next,
                 (Edit::Clip { clip: a, .. }, Edit::Clip { clip: b, .. }) => a == b,
                 (
+                    Edit::MidiClip { clip: a, lane, .. },
+                    Edit::MidiClip {
+                        clip: b,
+                        lane: next,
+                        ..
+                    },
+                ) => a == b && lane == next,
+                (
                     Edit::SlotNotes {
                         track: a, scene: x, ..
                     },
@@ -120,13 +134,22 @@ impl<'a> Request<'a> {
         edit: u64,
         command: &'a Command,
     ) -> Option<Self> {
+        let edit = if let Some(target) = session.active_audio_clip_address(clip) {
+            Edit::Clip { target, clip, edit }
+        } else {
+            let Command::SetClipEnvelope { lane, .. } = command else {
+                return None;
+            };
+            Edit::MidiClip {
+                track: session.active_midi_clip_track(clip)?,
+                clip,
+                lane: *lane,
+                edit,
+            }
+        };
         Some(Self {
             session,
-            edit: Edit::Clip {
-                target: session.active_audio_clip_address(clip)?,
-                clip,
-                edit,
-            },
+            edit,
             commands: std::slice::from_ref(command),
         })
     }
@@ -344,6 +367,17 @@ impl PianoPreview {
                                         target,
                                     )
                                 }
+                                // Velocity changes the notes, so it stages the whole schedule.
+                                Edit::MidiClip {
+                                    track,
+                                    lane: ClipEnvelopeLane::Volume,
+                                    ..
+                                } => MidiPreview::prepare_midi_clip_volume(
+                                    candidate.document(),
+                                    key.rate,
+                                    manual_tempo,
+                                    track,
+                                ),
                                 Edit::Automation {
                                     source: AutomationSource::Mixer(target),
                                     ..
@@ -678,5 +712,87 @@ mod tests {
         audio.process(&mut samples);
         assert_eq!(samples[0], before);
         assert!(!session.can_undo());
+    }
+
+    // ClipEnvelopeEditor writes every step of a drag live, so a held note follows the pointer.
+    #[test]
+    fn midi_clip_envelope_previews_change_the_sound_and_leave_no_edit() {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"instrument":{"kind":0},"midiClips":[
+                    {"startBeat":0,"lengthBeats":32,"notes":[
+                        {"pitch":60,"start":0,"length":30,"velocity":0.8}
+                    ]}
+                ]},
+                {"type":1,"instrument":{"kind":0},"midiClips":[
+                    {"startBeat":0,"lengthBeats":32,"notes":[
+                        {"pitch":67,"start":0,"length":30,"velocity":0.8}
+                    ]}
+                ]}
+            ]}))
+            .unwrap();
+        let session = ProjectSession::new(doc);
+        let clip = session
+            .clip_id(session.track_id(0).unwrap(), ClipKind::Midi, 0)
+            .unwrap();
+        for lane in [ClipEnvelopeLane::Volume, ClipEnvelopeLane::Velocity] {
+            let command = Command::SetClipEnvelope {
+                clip,
+                lane,
+                points: vec![ndms_session::ClipEnvelopePoint {
+                    beat: 0.0,
+                    value: 0.25,
+                    curve: 0.0,
+                }],
+            };
+            let render = |document: &ProjectDocument| {
+                let renderer = Renderer::prepare(document, 48_000).unwrap();
+                let (mut control, audio) = connect(renderer, stamp(&session));
+                control.play();
+                (control, audio)
+            };
+            // Restarting from the top gives every take the same attack.
+            let take = |control: &mut ndms_realtime::Control,
+                        audio: &mut ndms_realtime::AudioEndpoint| {
+                control.seek_beat(0.0);
+                let mut sound = vec![[0.0; 2]; 4_800];
+                for block in sound.chunks_mut(480) {
+                    audio.process(block);
+                }
+                sound
+            };
+            let (mut control, mut audio) = render(session.document());
+            let before = take(&mut control, &mut audio);
+            let written = session
+                .preview(session.stamp(), std::slice::from_ref(&command))
+                .unwrap();
+            let (mut other, mut plain) = render(written.document());
+            let expected = take(&mut other, &mut plain);
+            assert!(before != expected);
+            let ctx = Context::default();
+            let mut preview = PianoPreview::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                preview
+                    .update(
+                        &ctx,
+                        Some(&mut control),
+                        Request::clip(&session, clip, 1, &command),
+                    )
+                    .unwrap();
+                if take(&mut control, &mut audio) == expected {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "clip preview never reached playback"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!control.midi_preview_rejected());
+            preview.update(&ctx, Some(&mut control), None).unwrap();
+            assert!(take(&mut control, &mut audio) == before);
+            assert!(!session.can_undo());
+        }
     }
 }

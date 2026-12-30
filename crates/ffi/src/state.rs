@@ -1430,6 +1430,13 @@ impl Engine {
         Ok(result)
     }
 
+    /// Replace the document by one that the running graph already plays.
+    pub(crate) fn keep_document(&mut self, document: ProjectDocument) -> Result<(), NotaResult> {
+        self.revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
+        self.document = document;
+        Ok(())
+    }
+
     pub(crate) fn update_manifest<T>(
         &mut self,
         checkpoint: bool,
@@ -3265,6 +3272,20 @@ impl Engine {
         };
         if let Some(sender) = sender {
             sender.enqueue(action, index, value);
+        }
+    }
+
+    /// The observer of the graph that plays now, if there is one.
+    pub(crate) fn current_midi_effect_observer(
+        &self,
+        track: usize,
+        slot: usize,
+    ) -> Option<&ndms_engine::MidiEffectObserver> {
+        if self.runtime.running() {
+            self.runtime.midi_effect_observer(track, slot)
+        } else {
+            self.cached_session_renderer()?
+                .midi_effect_observer(track, slot)
         }
     }
 

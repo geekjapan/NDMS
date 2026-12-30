@@ -5,6 +5,7 @@
 mod lfo_preview;
 pub(crate) mod midi;
 mod mono_clip;
+mod played;
 mod sidechain;
 mod spectrum;
 mod state_io;

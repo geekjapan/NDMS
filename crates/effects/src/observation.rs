@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
 use crate::{CompressorObserver, Processor};
@@ -141,6 +141,7 @@ pub struct EffectObserver(Source, Option<LayerWaves>, Arc<Connection>);
 
 struct Connection {
     state: AtomicU8,
+    heard: AtomicBool,
     previous: OnceLock<EffectObserver>,
 }
 
@@ -154,9 +155,25 @@ impl EffectObserver {
     fn new(source: Source, layers: Option<LayerWaves>) -> Self {
         let connection = Connection {
             state: AtomicU8::new(LIVE),
+            heard: AtomicBool::new(false),
             previous: OnceLock::new(),
         };
         Self(source, layers, Arc::new(connection))
+    }
+
+    /// A reading that was taken once and does not change.
+    pub(crate) fn taken(scope: &[f32]) -> Self {
+        let shared = SharedScope {
+            gain: AtomicU32::new(0),
+            revision: AtomicUsize::new(0),
+            cpu: None,
+            layout: ScopeLayout::Fixed(scope.len()),
+            scope: scope.iter().map(|v| AtomicU32::new(v.to_bits())).collect(),
+            lfo: [const { AtomicU64::new(0) }; 3],
+        };
+        let observer = Self::new(Source::Shared(Arc::new(shared)), None);
+        observer.2.heard.store(true, Ordering::Relaxed);
+        observer
     }
 
     fn state(&self) -> u8 {
@@ -183,6 +200,12 @@ impl EffectObserver {
             observer = observer.2.previous.get()?;
         }
         Some(observer)
+    }
+
+    /// Whether the effect has processed a block since it was prepared.
+    pub fn has_heard(&self) -> bool {
+        self.connected()
+            .is_some_and(|observer| observer.2.heard.load(Ordering::Relaxed))
     }
 
     /// Whether both handles read the same prepared effect, rather than a rebuilt one.
@@ -221,7 +244,7 @@ impl EffectObserver {
         let LayerSource::Strata(shared) = &self.connected()?.1.as_ref()?.0 else {
             return None;
         };
-        shared.audio(index)
+        shared.live().audio(index)
     }
 
     /// Whether this reads a Strata, whose loops live in the observer itself.
@@ -234,7 +257,7 @@ impl EffectObserver {
         let LayerSource::Strata(shared) = &self.connected()?.1.as_ref()?.0 else {
             return None;
         };
-        shared.status()
+        shared.live().status()
     }
 
     /// Snapshot a closed Strata loop in the native v1 format, off the audio thread.
@@ -242,7 +265,7 @@ impl EffectObserver {
         let LayerSource::Strata(shared) = &self.connected()?.1.as_ref()?.0 else {
             return None;
         };
-        shared.state(Some(max_bytes))
+        shared.live().state(Some(max_bytes))
     }
 
     /// Read the latest layer samples, excluding unwritten ring slots.
@@ -436,6 +459,7 @@ impl Observation {
         if self.readback.state() == WAITING {
             self.readback.2.state.store(LIVE, Ordering::Relaxed);
         }
+        self.readback.2.heard.store(true, Ordering::Relaxed);
         if let (Some(timer), Source::Shared(shared)) = (&mut self.cpu, &self.readback.0)
             && let Some((_, cpu)) = &shared.cpu
         {
@@ -566,7 +590,7 @@ impl LayerWaves {
         let state = match &self.0 {
             LayerSource::Ring(state) => state,
             LayerSource::Static(read) => return read(layer, output),
-            LayerSource::Strata(state) => return state.wave(layer, output),
+            LayerSource::Strata(state) => return state.live().wave(layer, output),
         };
         let Some(ring) = state.layers.get(layer as usize) else {
             return 0;

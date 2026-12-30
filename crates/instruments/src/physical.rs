@@ -9,7 +9,7 @@ use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{
-    Adsr, Envelope, Expression, FilterCoefficients, FilterState, Key, Stage, Sustain, exp_map,
+    Adsr, Envelope, Expression, FilterCoefficients, FilterState, Key, Stage, exp_map,
     expression_coeff, pitch_ratio, steps, subtractive_env, velocity, xorshift32,
 };
 use crate::units::physical::{CONTACT, DECAY, MODES, NOISE_HZ, NOTE_OFF, TUNE_SEMITONES, VOICES};
@@ -450,7 +450,6 @@ pub(crate) struct Physical {
     fundamental: f32,
     peak: f32,
     noise_trace: [f32; 2],
-    sustain: Sustain,
     rng: u32,
 }
 
@@ -490,7 +489,6 @@ impl Physical {
             expression: [0.0; 3],
             expression_coeff: expression_coeff(rate),
             voices: std::array::from_fn(|_| Voice::default()),
-            sustain: Sustain::default(),
             rng: SEED,
         })
     }
@@ -500,10 +498,6 @@ impl Physical {
             return;
         }
         let velocity = velocity.clamp(0.0, 1.0);
-        if let Some(released) = self.sustain.take_for_pitch(key.pitch) {
-            self.release(released);
-        }
-        self.sustain.forget(key);
         if self.params[36] >= 0.5 {
             for voice in &mut self.voices {
                 if voice.strike != Strike::Silent {
@@ -576,7 +570,6 @@ impl Physical {
         }
         self.last_voice = None;
         self.noise_trace = [4., 0.];
-        self.sustain = Sustain::default();
         self.expression = [0.0; 3];
     }
 }
@@ -661,36 +654,16 @@ impl VoiceEngine for Physical {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let channel = event.channel.min(15);
-        let key = |id, pitch| Key { id, pitch, channel };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
-            }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                if !self.sustain.defer(key) {
-                    self.release(key);
-                }
-            }
-            MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
-            } => self.note_on(key(note_id, pitch), velocity),
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
                 ..
-            } => {
-                // Instrument has already combined the pedal sources across channels.
-                self.sustain.pedal(0, value);
-                while let Some(released) = self.sustain.release_next() {
-                    self.release(released);
-                }
             }
+            | MidiEventKind::NoteOff { pitch, .. } => self.release(Key { pitch }),
+            MidiEventKind::NoteOn {
+                pitch, velocity, ..
+            } => self.note_on(Key { pitch }, velocity),
             MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
@@ -713,10 +686,7 @@ impl VoiceEngine for Physical {
             } => self.expression[2] = value - 0.5,
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
-                    if voice.strike == Strike::Held
-                        && voice.key.pitch == pitch
-                        && voice.key.channel == channel
-                    {
+                    if voice.strike == Strike::Held && voice.key.pitch == pitch {
                         voice.expression.set(
                             ExpressionDimension::Pressure,
                             velocity(value),
@@ -726,13 +696,13 @@ impl VoiceEngine for Physical {
                 }
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
+                ..
             } => {
                 for voice in &mut self.voices {
-                    if voice.strike == Strike::Held && voice.key == key(note_id, pitch) {
+                    if voice.strike == Strike::Held && voice.key.pitch == pitch {
                         voice.expression.set(dimension, value, self.expression);
                     }
                 }

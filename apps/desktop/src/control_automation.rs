@@ -13,7 +13,10 @@ use serde_json::Value;
 
 use crate::{
     devices_editor::HostedFocus,
-    theme::{AMBER, DANGER, MUTED, color as themed},
+    theme::{
+        AMBER, MUTED, color as themed,
+        menu::{self, Glyph},
+    },
 };
 
 const REQUEST: &str = "control-automation-request";
@@ -196,7 +199,7 @@ impl Control<'_> {
             if matches!(self.target, AutomationTarget::RackCustom { .. }) {
                 crate::custom_devices::rack_lane(lane) == Some(self.key)
             } else if let Some(name) = name {
-                named_slot(lane, -1) && lane["pluginParamId"] == name
+                named_slot(lane, self.key.1) && lane["pluginParamId"] == name
             } else {
                 AutomationLaneKey::from_lane(lane) == Some(self.key)
                     && lane["pluginParamId"].is_null()
@@ -413,20 +416,16 @@ fn items(
     resettable: bool,
 ) -> Option<Choice> {
     let mut selected = None;
-    if ui.button(loc("Show automation")).clicked() {
+    if menu::item(ui, Glyph::Automation, loc("Show automation"), true, "") {
         selected = Some(Choice::Show);
     }
-    if overridden && ui.button(loc("Re-enable automation")).clicked() {
+    if overridden && menu::item(ui, Glyph::Cycle, loc("Re-enable automation"), true, "") {
         selected = Some(Choice::Resume);
     }
     if resettable && ui.button(loc("Reset to default")).clicked() {
         selected = Some(Choice::Reset);
     }
-    if automated
-        && ui
-            .button(egui::RichText::new(loc("Delete automation")).color(themed(DANGER)))
-            .clicked()
-    {
+    if automated && menu::danger(ui, loc("Delete automation"), true) {
         selected = Some(Choice::Delete);
     }
     if let Some(control) = control {

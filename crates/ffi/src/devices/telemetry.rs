@@ -12,7 +12,8 @@ use ndms_effects::{EFFECT_SCOPE_CAPACITY, Effect, builtin_id, builtin_parameters
 use ndms_engine::{EffectId, NodeId};
 use serde_json::{Value, json};
 
-use super::{Node, audio_code, device, device_mut, node_index, state_io::load_bytes};
+use super::{Node, audio_code, device, device_mut, node_index};
+use super::{sidechain::key_source, state_io::load_bytes};
 use crate::{NotaEngine, NotaResult, access, state::Engine};
 
 const CHAMBER: u32 = 20;
@@ -144,7 +145,8 @@ pub unsafe extern "C" fn nota_device_text(
 ) -> i32 {
     access(handle, 0, 0, |engine| {
         let text = authored_effect(engine, track, index, |kind| builtin_id(kind).is_some())
-            .and_then(|effect| {
+            .and_then(|mut effect| {
+                effect.set_key_source(key_source(engine, track, index).map(i64::from));
                 let observer = effect_id(engine, track, index).and_then(|effect_id| {
                     if engine.runtime.running() {
                         engine.runtime.effect_observer(effect_id)

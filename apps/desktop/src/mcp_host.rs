@@ -10,13 +10,14 @@ use ndms_mcp::{
     ExportDepth, ExportFormat as RequestedFormat, ExportKind, ExportRequest, HostAction,
     HostOutcome, HostRequest, HostRequestError, McpServer, SessionActionKind,
 };
+use ndms_project::ProjectDocument;
 use ndms_session::ProjectSession;
 
 use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
 pub(crate) mod appearance;
 #[cfg(test)]
-pub(crate) use appearance::http_tests::call as test_call;
+pub(crate) use appearance::http_tests::{call as test_call, click_review as test_click_review};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod controllers;
 #[cfg(all(
@@ -48,7 +49,6 @@ mod midi;
 mod midi_effects_tests;
 mod mixer;
 pub(crate) mod mosaic_import;
-#[cfg(unix)]
 pub(crate) mod mosaic_packs;
 mod multisample;
 mod plugins;
@@ -81,6 +81,7 @@ pub(super) struct Grants {
     session: bool,
     launch: bool,
     diagnostics: bool,
+    process_cpu: ndms_engine::system_usage::ProcessCpu,
     mixer: mixer::Grants,
     allow_export: bool,
     device_actions: bool,
@@ -107,7 +108,6 @@ pub(super) struct Grants {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(super) controllers: controllers::Grants,
     presets: presets::PresetGrants,
-    #[cfg(unix)]
     mosaic: mosaic_packs::Reviews,
     plugins: plugins::Grants,
     pending: Option<HostRequest>,
@@ -117,6 +117,9 @@ pub(super) struct Grants {
 }
 
 impl Grants {
+    pub(crate) fn shares_session(&self) -> bool {
+        self.session
+    }
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_export_for_test(&mut self) {
         self.allow_export = true;
@@ -128,6 +131,26 @@ impl Grants {
             return true;
         }
         self.midi.sharing
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn mosaic_packs_folder(&self) -> Option<&Path> {
+        self.mosaic.presets_path()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn mosaic_packs_folder(&self) -> Option<&Path> {
+        None
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_mosaic_packs_changed(&mut self) -> bool {
+        self.mosaic.take_packs_changed()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn take_mosaic_packs_changed(&mut self) -> bool {
+        false
     }
 
     pub(super) fn show(
@@ -232,7 +255,6 @@ impl Grants {
                     .then_some(self.script_catalogs && self.script_project.is_some()),
             );
         }
-        #[cfg(unix)]
         if server.has_toolset("instruments") {
             self.mosaic.controls(ui);
         }
@@ -301,7 +323,7 @@ impl Grants {
         playback: &Playback,
         recording: &crate::record::RecordingState,
         session: &ProjectSession,
-        history_enabled: bool,
+        history: history::Saves,
     ) -> io::Result<()> {
         server.set_session_runtime(if self.session {
             playback.session_view(session).map(|mut view| {
@@ -312,7 +334,7 @@ impl Grants {
             None
         })?;
         server.set_engine_diagnostics(if self.diagnostics {
-            playback.diagnostics(session)
+            playback.diagnostics(session, self.process_cpu.core_percent())
         } else {
             None
         })?;
@@ -365,7 +387,7 @@ impl Grants {
         server.set_recorder_requests_enabled(self.allow_recorder);
         server.set_factory_kit_requests_enabled(self.factory_kits.enabled());
         server.set_loop_record_mode_view(recording.loop_record_replace());
-        self.history.sync(server, session, history_enabled)
+        self.history.sync(server, session, history)
     }
 
     pub(super) fn export_parent(&self, request: &HostRequest) -> Option<&Path> {
@@ -417,6 +439,11 @@ impl Grants {
     }
 }
 
+fn has_stems(document: &ProjectDocument) -> bool {
+    let tracks = document.manifest()["tracks"].as_array();
+    tracks.is_some_and(|tracks| tracks.iter().any(|track| track["type"] != 2))
+}
+
 fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
     let format = match (spec.format, spec.depth) {
         (RequestedFormat::Wav, ExportDepth::Float32) => ExportFormat::WavF32,
@@ -448,6 +475,9 @@ fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
 
 impl Desktop {
     pub(super) fn stop_mcp(&mut self) {
+        if self.mcp.server.is_some() {
+            crate::daily_log::info("MCP server stopped");
+        }
         {
             self.scripts.clear_host_tools();
             self.scripts.clear_mcp_publication();
@@ -507,10 +537,14 @@ impl Desktop {
             .midi
             .view(&self.settings.selected_midi_sources(), idle);
         server.set_midi_route_view_and_scripts(midi_view, self.mcp.host.midi.script_access(idle));
+        server.set_midi_output_drops(if self.mcp.host.midi.sharing {
+            self.playback.midi_output_drops(&workspace.session)
+        } else {
+            Default::default()
+        });
     }
 
     pub(super) fn sync_script_views(&mut self) {
-        #[cfg(unix)]
         self.scripts.sync_multisample_destination(
             self.mcp
                 .server
@@ -532,7 +566,10 @@ impl Desktop {
                 .map(|workspace| workspace.session.stamp());
             if let Some(stamp) = stamp
                 && self.scripts.has_multisample_selection()
-                && self.analysis.sync_sample_loads(server, stamp).is_err()
+                && self
+                    .analysis
+                    .sync_sample_loads(server, stamp, self.browser.shares_sample_folders())
+                    .is_err()
             {
                 let _ = server.set_sample_load_publication(stamp, false, &[]);
             }
@@ -613,7 +650,11 @@ impl Desktop {
         self.analysis.sync_mcp(server)?;
         self.analysis
             .sync_analysis_requests(server, session.stamp());
-        self.analysis.sync_sample_loads(server, session.stamp())?;
+        self.analysis.sync_sample_loads(
+            server,
+            session.stamp(),
+            self.browser.shares_sample_folders(),
+        )?;
         self.mosaic_import.sync(server, session.stamp())?;
         self.downloads.sync_mcp(server, session.stamp())?;
         self.mcp.host.sync(
@@ -621,7 +662,10 @@ impl Desktop {
             &self.playback,
             &self.recording,
             session,
-            self.settings.current.record_version_history,
+            history::Saves {
+                record: self.settings.current.record_version_history,
+                in_place: history::saves_in_place(workspace),
+            },
         )?;
         self.mcp.host.appearance.sync(server, &mut self.settings);
         self.mcp.host.preview.sync(
@@ -640,7 +684,6 @@ impl Desktop {
                 .script_project
                 .filter(|_| self.mcp.host.script_catalogs),
         );
-        #[cfg(unix)]
         self.mcp.host.mosaic.sync(server, session.stamp())?;
         {
             let drafts = self.mcp.host.script_drafts && server.has_toolset("scripting");
@@ -726,12 +769,11 @@ impl Desktop {
             HostAction::Analysis(_) => self
                 .analysis
                 .submit_mcp_analysis(request, &workspace.session),
-            HostAction::SampleLoad(_) => {
-                self.mcp
-                    .host
-                    .samples
-                    .submit(request, &self.analysis, &workspace.session)
-            }
+            HostAction::SampleLoad(_) => self.mcp.host.samples.submit(
+                request,
+                samples::Shared::new(&self.analysis, &self.browser),
+                &workspace.session,
+            ),
             HostAction::FilePreview(_) | HostAction::RhythmAudition(_) => self
                 .mcp
                 .host
@@ -746,12 +788,7 @@ impl Desktop {
             HostAction::MosaicImport(_) => self.mosaic_import.submit(request, stamp),
             HostAction::FactoryKit(_) => self.mcp.host.factory_kits.submit(request, stamp),
             HostAction::ProjectHistory(_) => self.mcp.host.history.submit(request, stamp),
-            HostAction::MosaicPack(_) => {
-                #[cfg(unix)]
-                self.mcp.host.mosaic.submit(request, stamp);
-                #[cfg(not(unix))]
-                request.finish(Err(HostRequestError::Unavailable), stamp);
-            }
+            HostAction::MosaicPack(_) => self.mcp.host.mosaic.submit(request, stamp),
             HostAction::SavePreset(_) => self.mcp.host.presets.submit(request, &workspace.session),
             HostAction::ScriptDraft(_) => {
                 {
@@ -784,6 +821,12 @@ impl Desktop {
                 }
             }
             HostAction::PluginEditor(_) => self.mcp.host.plugins.submit(request, stamp),
+            // Nothing to write, so nothing to approve (AudioExporter.cs:89-123).
+            HostAction::Export(spec)
+                if spec.kind == ExportKind::Stems && !has_stems(workspace.session.document()) =>
+            {
+                request.finish(Ok(HostOutcome::ExportedStems { count: 0 }), stamp);
+            }
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
             }
@@ -826,7 +869,6 @@ impl Desktop {
                 self.revision_changed(ctx);
             }
         }
-        #[cfg(unix)]
         if self.scripts.take_generated_multisample() {
             self.mcp.host.mosaic.refresh_generated(ctx);
         }
@@ -858,7 +900,6 @@ impl Desktop {
         ) {
             return;
         }
-        #[cfg(unix)]
         {
             let (shown, changed) = self.mcp.host.mosaic.show(
                 ctx,
@@ -914,7 +955,7 @@ impl Desktop {
         }
         let (showed, changed) = self.mcp.host.samples.show(
             ctx,
-            &self.analysis,
+            samples::Shared::new(&self.analysis, &self.browser),
             &mut workspace.session,
             self.recording.busy(),
             self.playback.beat,
@@ -936,10 +977,9 @@ impl Desktop {
         }
         let (showed, changed) = self.mcp.host.multisample.show(
             ctx,
-            &self.analysis,
+            samples::Shared::new(&self.analysis, &self.browser),
             &mut workspace.session,
             self.recording.busy(),
-            #[cfg(unix)]
             &mut self.mcp.host.mosaic,
         );
         if showed {

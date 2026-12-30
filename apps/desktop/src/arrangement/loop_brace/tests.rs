@@ -189,10 +189,9 @@ fn f0142_brace_previews_then_commits_one_meter_snapped_edit_and_keeps_seek() {
     assert_eq!(ui.app.playback.beat, 2.25);
     ui.release(at(8.0), Modifiers::NONE);
     assert_eq!(ui.region(), (true, 0.0, 7.5));
-    ui.app.dispatch(Action::Undo, &ui.ctx);
-    assert_eq!(ui.region(), (false, 0.0, 0.0));
+    // The loop is no step to undo (EngineTransport.cpp:191-202).
     assert!(!ui.session().can_undo());
-    ui.app.dispatch(Action::Redo, &ui.ctx);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(ui.region(), (true, 0.0, 7.5));
 
     ui.drag(at(0.0), at(4.4), Modifiers::NONE);
@@ -221,8 +220,9 @@ fn f0142_brace_previews_then_commits_one_meter_snapped_edit_and_keeps_seek() {
     let clear = ui.control("Clear loop region");
     ui.click(clear.center(), click, Modifiers::NONE);
     assert_eq!(ui.region(), (false, 0.0, 0.0));
+    assert!(!ui.session().can_undo());
     ui.app.dispatch(Action::Undo, &ui.ctx);
-    assert_eq!(ui.region(), (false, 7.5, 14.125));
+    assert_eq!(ui.region(), (false, 0.0, 0.0));
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn f0142_transport_and_command_l_use_selection_and_saved_meter_bounds() {
     let path = temp.path().join("Loop.nota");
     assert!(ui.app.save_to(&ui.ctx, &path, false));
     ui.app.dispatch(Action::Undo, &ui.ctx);
-    assert_eq!(ui.region(), (true, 4.0, 7.0));
+    assert_eq!(ui.region(), (false, 4.0, 7.0));
     let mut reopened = Harness::new(ProjectDocument::open(&path).unwrap(), 2);
     assert_eq!(reopened.region(), (false, 4.0, 7.0));
     assert!(reopened.control("Loop 2.1–2.7").is_positive());

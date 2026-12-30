@@ -144,7 +144,11 @@ pub enum MidiEventKind {
     Articulation {
         index: u16,
     },
-    ArticulationAction(ArticulationAction),
+    ArticulationAction {
+        action: ArticulationAction,
+        /// Whether the map names the channel. Without one the action follows its note.
+        addressed: bool,
+    },
     AddressedPedal {
         controller: u8,
         value: u8,
@@ -266,7 +270,10 @@ impl MidiEventKind {
         match self {
             MidiEventKind::AllNotesOff => 0,
             MidiEventKind::NoteOff { .. }
-            | MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { .. }) => 1,
+            | MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { .. },
+                ..
+            } => 1,
             Self::Controller {
                 after_notes: true, ..
             } => 7,
@@ -280,7 +287,7 @@ impl MidiEventKind {
                 value: 0,
             } => 2,
             MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
-            MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
+            MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction { .. } => 3,
             Self::Controller { .. }
             | MidiEventKind::ControlChange { .. }
             | MidiEventKind::AddressedPedal { .. }
@@ -673,7 +680,7 @@ impl MidiTimeline {
             emit(MidiEvent {
                 frame_offset: (entry.frame - start_frame) as u32,
                 kind: match entry.event.kind {
-                    MidiEventKind::ArticulationAction(action) => action.as_midi(),
+                    MidiEventKind::ArticulationAction { action, .. } => action.as_midi(),
                     kind => kind,
                 },
                 ..entry.event

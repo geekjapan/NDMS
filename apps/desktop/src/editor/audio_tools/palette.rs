@@ -23,7 +23,7 @@ enum Hold {
 
 pub(super) struct Palette {
     primary: Tool,
-    secondary: Tool,
+    pub(super) secondary: Tool,
     hold: Hold,
     focus_wave: bool,
     slot: bool,
@@ -42,8 +42,9 @@ impl Default for Palette {
 }
 
 impl Palette {
+    /// The piano roll shares the secondary tool, and it has more tools.
     fn offers(&self, tool: Tool) -> bool {
-        !self.slot || tool != Tool::Split
+        TOOLS.iter().any(|(offered, ..)| *offered == tool) && (!self.slot || tool != Tool::Split)
     }
 
     pub(super) fn release(&mut self) {
@@ -66,8 +67,17 @@ impl AudioTools {
         if self.adsr() {
             Tool::Select
         } else {
-            self.palette.active()
+            self.roll.unwrap_or_else(|| self.palette.active())
         }
+    }
+
+    /// Draw draws. The tools that act on notes select points (EnvCanvas.OnPointerPressed).
+    pub(in crate::editor) fn pick_roll_tool(&mut self, tool: Tool) {
+        self.roll = Some(if tool == Tool::Draw {
+            tool
+        } else {
+            Tool::Select
+        });
     }
 
     pub(super) fn palette(&mut self, ui: &mut Ui, slot: bool) {

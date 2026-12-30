@@ -27,9 +27,9 @@ pub use rhythm_audition::RhythmAudition;
 mod multisample;
 pub use multisample::{
     GeneratedMultisamplePreset, MAX_MULTISAMPLE_SOURCES, MAX_SCRIPT_MULTISAMPLE_SOURCES,
-    MultisampleOptions, MultisampleRequest, MultisampleSheet, MultisampleSource, MultisampleWork,
-    NoteOrigin, PreparedMultisample, ScriptMultisampleCatalog, SheetFile, SheetInstrument,
-    generated_preset_reference, multisample_note_name, multisample_pitch,
+    MultisampleFile, MultisampleOptions, MultisampleRequest, MultisampleSheet, MultisampleSource,
+    MultisampleWork, NoteOrigin, PreparedMultisample, ScriptMultisampleCatalog, SheetFile,
+    SheetInstrument, generated_preset_reference, multisample_note_name, multisample_pitch,
     multisample_pitches_wanted, multisample_title,
 };
 mod factory_kit;
@@ -102,7 +102,7 @@ pub use tools::twin::{
 };
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,
-    SessionSlotView, Toolsets,
+    SessionSlotView, Toolsets, is_tool_name,
 };
 pub use tools::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
 pub use tools::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
@@ -119,5 +119,7 @@ pub use ndms_session::TransportCommand;
 /// Actions that must run on the project owner thread.
 pub enum ProjectOwnerCommand {
     Transport(TransportCommand),
-    DeviceParameters(DeviceParameterEdit),
+    DeviceParameters(Box<DeviceParameterEdit>),
+    /// Move the tempo by hand, in BPM. AUTO REC writes the move to the Master's tempo lane.
+    Tempo(f64),
 }
