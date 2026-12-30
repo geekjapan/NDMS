@@ -328,7 +328,7 @@ fn checkout_rejects_mismatched_sample_names_and_keeps_separate_size_limits() {
 
     fs::File::create(source.join(&reference))
         .unwrap()
-        .set_len(128 * 1024 * 1024 + 45)
+        .set_len(ndms_project::MAX_CUSTOM_SAMPLE_BYTES as u64 + 45)
         .unwrap();
     assert!(matches!(
         checkout_version(&source, &version.id, &rejected),

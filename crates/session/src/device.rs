@@ -54,6 +54,17 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             append_master(edit, row)?;
         }
+        PlaceMasterEffect { index } => {
+            let last = edit.ids.master_audio_devices_mut().last().copied();
+            let device = last.ok_or(SessionError::InvalidEdit("the Master has no effect"))?;
+            apply(
+                edit,
+                &MoveMasterDeviceCard {
+                    device,
+                    index: *index,
+                },
+            )?;
+        }
         MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
             let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
                 let slot = edit
@@ -274,8 +285,8 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             edit.validate_audio_routes |= validate;
         }
         SetDeviceFolded { device, folded } => {
-            let position = position(edit, *device)?;
-            set_bool(get_mut(edit, position)?, "folded", *folded)?;
+            let location = Location::resolve(&edit.ids, *device)?;
+            set_bool(location.get_mut(edit)?, "folded", *folded)?;
         }
         SetTrackSidechain {
             track,
@@ -462,7 +473,10 @@ fn set_sample_root(
 }
 
 /// Add an audio effect at the end of the Master chain.
-fn append_master(edit: &mut Candidate<'_>, row: Value) -> Result<Location, SessionError> {
+pub(crate) fn append_master(
+    edit: &mut Candidate<'_>,
+    row: Value,
+) -> Result<Location, SessionError> {
     let master = object(&mut edit.manifest, "project")?
         .entry("master")
         .or_insert_with(|| json!({}));
@@ -817,7 +831,7 @@ pub(crate) fn insert(
     Ok(())
 }
 
-fn effect_row(kind: DeviceKind, builtin_kind: i32) -> Result<Value, SessionError> {
+pub(crate) fn effect_row(kind: DeviceKind, builtin_kind: i32) -> Result<Value, SessionError> {
     let params = defaults(kind, builtin_kind)
         .ok_or(SessionError::InvalidEdit("effect kind is unavailable"))?;
     let key = if kind == DeviceKind::Audio {

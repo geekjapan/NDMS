@@ -195,6 +195,10 @@ pub(crate) fn read_latches(ctx: &Context, stamp: Stamp) -> Vec<(AutomationTarget
 }
 
 pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: bool) {
+    // A recorded gesture is heard through its pass instead.
+    if !released && !graph_recording(ctx, stamp) {
+        crate::devices_editor::audition(ctx, stamp, command.clone());
+    }
     ctx.data_mut(|data| {
         let id = Id::new(TOUCHES);
         let mut touches = data

@@ -196,7 +196,7 @@ impl Control<'_> {
             if matches!(self.target, AutomationTarget::RackCustom { .. }) {
                 crate::custom_devices::rack_lane(lane) == Some(self.key)
             } else if let Some(name) = name {
-                named_slot(lane, -1) && lane["pluginParamId"] == name
+                named_slot(lane, self.key.1) && lane["pluginParamId"] == name
             } else {
                 AutomationLaneKey::from_lane(lane) == Some(self.key)
                     && lane["pluginParamId"].is_null()

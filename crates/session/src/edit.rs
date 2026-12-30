@@ -978,6 +978,7 @@ impl<'a> Candidate<'a> {
             | ReplaceBuiltinInstrument { .. }
             | InsertDevice { .. }
             | AppendMasterBuiltinEffect { .. }
+            | PlaceMasterEffect { .. }
             | MoveDevice { .. }
             | MoveMasterDeviceCard { .. }
             | MoveDeviceToTrack { .. }
@@ -1199,6 +1200,10 @@ impl<'a> Candidate<'a> {
             } => {
                 if existing.is_none() {
                     match index {
+                        Some(index) if *track == TrackId::MASTER => {
+                            crate::hosted::append_master(self, *plugin_id, plugin_name)?;
+                            crate::device::apply(self, &PlaceMasterEffect { index: *index })?;
+                        }
                         Some(index) => crate::hosted::insert(
                             self,
                             *track,

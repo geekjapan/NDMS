@@ -14,8 +14,9 @@ use crate::staged_state::contents_match;
 use crate::{ProjectDocument, ProjectError, StagedState, is_missing};
 
 const SCRIPT_LIMIT: usize = 256 * 1024;
-/// Maximum PCM byte count in a custom sample, excluding its 44-byte WAV header.
-pub const MAX_CUSTOM_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum PCM byte count in a custom sample, excluding its 44-byte WAV header:
+/// 660 seconds of mono 32-bit float at 384 kHz (Nota CustomInstrument.cpp:104).
+pub const MAX_CUSTOM_SAMPLE_BYTES: usize = 660 * 384_000 * 4;
 const SAMPLE_LIMIT: usize = MAX_CUSTOM_SAMPLE_BYTES + 44;
 
 /// Shares sidecar reads across the retained snapshots of one save transaction.
