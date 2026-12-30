@@ -32,6 +32,7 @@ enum Kind {
     Warn,
     Error,
     Summary,
+    Notice,
 }
 
 impl Kind {
@@ -41,7 +42,7 @@ impl Kind {
             Self::Error => theme::DANGER,
             Self::Warn => theme::WARNING,
             Self::Summary => theme::INK,
-            Self::Log => theme::MUTED,
+            Self::Log | Self::Notice => theme::MUTED,
         }
     }
 }
@@ -102,7 +103,7 @@ impl Console {
             .map_or_else(String::new, |took| format!(" · {} ms", took.as_millis()));
         self.push(&format!("{}{short}{took}", &result[..end]), Kind::Summary);
         if end < result.len() {
-            self.push("Output shortened to 8 KiB.", Kind::Log);
+            self.push("Output shortened to 8 KiB.", Kind::Notice);
         }
     }
 
@@ -163,6 +164,10 @@ impl Console {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for row in &self.rows {
+                    if row.kind == Kind::Notice {
+                        ui.label(theme::secondary(&row.text));
+                        continue;
+                    }
                     let label = RichText::new(format!("{}  {}", row.time, row.text)).monospace();
                     let label = label.color(row.kind.ink());
                     ui.label(if row.kind == Kind::Summary {
