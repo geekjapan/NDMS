@@ -167,6 +167,7 @@ open	Clip scope
 open	Close custom device review
 open	Close library
 open	Close pairing
+open	Close patch window
 open	Close the review and keep the draft with your edits.
 open	Closing the old Remote connections…
 open	Closing the panel ends access and temporary try-ons.
@@ -488,6 +489,7 @@ open	Open clips
 open	Open local index…
 open	Open or create a project first.
 open	Open or create a project to connect an output.
+open	Open patch window
 open	Open saved project…
 open	Open script library
 open	Open the project page in the browser.
@@ -633,6 +635,7 @@ open	Revoke model status
 open	Route to Cue
 open	Routes off the grid
 open	Routing unavailable for this endpoint.
+open	Run
 open	Run only. Paths, labels and notes stay private. No MCP access.
 open	Run with reviewed sources
 open	Run with selected plug-in state
@@ -1211,6 +1214,7 @@ raw	Detune works in Unison
 raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
+raw	Dice range −{range} to +{range} semitones
 raw	Dim amber shows added content below Nyquist.
 raw	Discard draft
 raw	Discard selection
@@ -1222,6 +1226,8 @@ raw	Disconnect {}
 raw	Disconnected
 raw	Disk WAV · {} clips · {} KiB cache · {} underruns · {} read errors
 raw	Dismiss editor and discard its unsaved settings
+raw	Distribution {}
+raw	Distribution: Gauss, Even or Walk. Click for the next, Shift-click for the previous
 raw	Documentation
 raw	Done editing card
 raw	Double-click to add a note. Drag either edge to resize.
@@ -1973,6 +1979,7 @@ raw	Reset gain
 raw	Reset match
 raw	Reset meters
 raw	Reset peak
+raw	Reset peaks
 raw	Reset phase
 raw	Reset queue is busy
 raw	Reset spread and scale
@@ -2105,6 +2112,7 @@ raw	Share folder · {label}
 raw	Share the current desktop appearance
 raw	Share version IDs and dates with this local script
 raw	Shift + wheel
+raw	Shift {} (off)
 raw	Shift {} ({interval})
 raw	Short-term · 3 s
 raw	Show XL editor above
@@ -2118,7 +2126,6 @@ raw	Side panel
 raw	Side {label} · {} / {SLOTS} routes
 raw	Sidechain
 raw	Sidechain collision
-raw	Sidechain source
 raw	Signal
 raw	Signal history window
 raw	Skip
@@ -2202,6 +2209,7 @@ raw	The picture may show private names or paths. Applies to this editor session.
 raw	The preset with this name would move to Preset Trash.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
+raw	The shape of the roll: how often each step comes up
 raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
 raw	These samples could not be read, so their zones are silent.
 raw	This approval applies only to the open project.
@@ -2216,6 +2224,7 @@ raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
 raw	Toggle repeat
+raw	Tool patch
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
 raw	Transfer curve
@@ -2459,6 +2468,7 @@ raw	{pair} unavailable
 raw	{pitch:+.1} → {:+.1} st by repeat {later}
 raw	{rate} Hz
 raw	{rate} kbps
+raw	{rate} · ms
 raw	{reduction:.1} dB GR
 raw	{routes} active routes per voice
 raw	{routing} · {:.1} s IR

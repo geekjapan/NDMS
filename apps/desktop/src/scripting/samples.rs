@@ -850,6 +850,7 @@ mod tests {
                     draft: None,
                     result: json!("played Kick"),
                     log: vec![],
+                    warnings: vec![],
                 },
                 effect: CompletionEffect::PreparingVoice {
                     stamp,

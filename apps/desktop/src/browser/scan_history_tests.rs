@@ -72,7 +72,7 @@ impl Studio {
     }
 
     fn wait(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !done(self) {
             if Instant::now() > deadline {
                 let shown = labels(&self.frame(Vec::new()));

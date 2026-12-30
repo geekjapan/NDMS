@@ -162,3 +162,122 @@ fn f2327_midi_run_context_menu_learns_midi_edges_and_keeps_tool_id_on_reopen() {
     assert_eq!(triggers[1].id, library_id);
     assert_eq!(triggers[1].value, None);
 }
+
+// F2327-4: learned MIDI user tools and script MIDI listeners keep working while Settings is open,
+// even while regular controller/mixer mappings stay paused.
+#[test]
+fn f2327_midi_tools_and_listeners_still_trigger_while_settings_is_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("synthetic.nota");
+    std::fs::create_dir(&root).unwrap();
+    let id = "2ccb2eb5-0561-4051-a9ec-45b007cdb9d9";
+    std::fs::write(
+        root.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "name": "Synth"}],
+            "scripting": {"items":[{"id": id, "file":"scripting/synthetic.js", "name": "Tool"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session = ProjectSession::new(ndms_project::ProjectDocument::open(&root).unwrap());
+    let mut controller = Controller::default();
+    controller.preferences.source = Some(source());
+    controller.test = Some(TestPort::default());
+    controller.sync_project(Some(&session));
+    let ctx = Context::default();
+
+    // Learn Note 60 to the user tool and CC 7 to Master volume.
+    let pick = learn::Pick {
+        stamp: session.stamp(),
+        id: id.to_owned(),
+    };
+    learn::prepare(&ctx, Some(pick.clone()));
+    controller.learn_target(LearnTarget::Tool(pick));
+    controller
+        .test
+        .as_mut()
+        .unwrap()
+        .queued
+        .push_back([0x90, 60, 100]);
+    let _ = controller.poll_with_hosted(
+        &ctx,
+        (Some(&session), None),
+        (true, false),
+        (None, None),
+        &mut |_, _, _, _| {},
+        Some((&[], &mut { PACKET_LIMIT })),
+    );
+    controller.learn_target(LearnTarget::Master);
+    controller
+        .test
+        .as_mut()
+        .unwrap()
+        .queued
+        .push_back([0xB0, 7, 64]);
+    let _ = controller.poll_with_hosted(
+        &ctx,
+        (Some(&session), None),
+        (true, false),
+        (None, None),
+        &mut |_, _, _, _| {},
+        Some((&[], &mut { PACKET_LIMIT })),
+    );
+    // Release Note 60 so the next press is a rising edge.
+    controller
+        .test
+        .as_mut()
+        .unwrap()
+        .queued
+        .push_back([0x80, 60, 0]);
+    let _ = controller.poll_with_hosted(
+        &ctx,
+        (Some(&session), None),
+        (true, false),
+        (None, None),
+        &mut |_, _, _, _| {},
+        Some((&[], &mut { PACKET_LIMIT })),
+    );
+
+    // Simulate Settings open: editing=false, tools_enabled=true.
+    controller.tools_enabled = true;
+    controller
+        .test
+        .as_mut()
+        .unwrap()
+        .queued
+        .extend([[0x90, 60, 100], [0xB0, 7, 90]]);
+    let mut incoming = Vec::new();
+    let (commands, hosted, launches, tools) = controller.poll_with_hosted(
+        &ctx,
+        (Some(&session), None),
+        (false, false),
+        (None, None),
+        &mut |note, ch, num, val| incoming.push((note, ch, num, val)),
+        Some((&[], &mut { PACKET_LIMIT })),
+    );
+    assert!(commands.is_empty(), "regular mixer mappings stay paused");
+    assert!(hosted.is_empty() && launches.is_empty());
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].id, id);
+    assert!(incoming.iter().any(|&(note, _, num, _)| note && num == 60));
+
+    // When recording or modal blocks tools_enabled too, tools stay silent.
+    controller.tools_enabled = false;
+    controller
+        .test
+        .as_mut()
+        .unwrap()
+        .queued
+        .extend([[0x80, 60, 0], [0x90, 60, 100]]);
+    let (_, _, _, tools) = controller.poll_with_hosted(
+        &ctx,
+        (Some(&session), None),
+        (false, false),
+        (None, None),
+        &mut |_, _, _, _| {},
+        Some((&[], &mut { PACKET_LIMIT })),
+    );
+    assert!(tools.is_empty());
+}

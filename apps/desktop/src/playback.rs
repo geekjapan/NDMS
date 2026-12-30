@@ -30,6 +30,7 @@ pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
+mod played_parameters;
 pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
@@ -578,6 +579,15 @@ impl DeviceMeters {
     ) -> Option<&ndms_effects::ActionSender> {
         let (index, reader) = self.instrument_reader(session, track)?;
         reader.instrument_actions(index)
+    }
+
+    pub(crate) fn pitch_wheel(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::PitchWheel> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.pitch_wheel(index)
     }
 
     pub(crate) fn pendulum(
@@ -2551,7 +2561,8 @@ impl Playback {
             && self.external_midi.graph_dirty
             && (exclusive || asio_id(&self.route.settings).is_some())
         {
-            self.update_graph(ctx, session);
+            self.external_midi.graph_dirty = false;
+            self.reconnect_for_external_midi(ctx, session);
             return Err("The updated playback graph is still loading.".into());
         }
         if !needs_reconnect
@@ -2910,6 +2921,19 @@ impl Playback {
             }
             change = GraphChange::Replace;
         }
+        let target = stamp(session);
+        if self.pending.is_none()
+            && self.hosted_install.is_none()
+            && self.unpublished_non_routing_edit.is_none()
+            && self.listener_graph.transport.is_empty()
+            && !self.external_midi.graph_dirty
+            && self
+                .output
+                .as_mut()
+                .is_some_and(|output| output.control().requested_stamp() >= target)
+        {
+            return true;
+        }
         if matches!(
             change,
             GraphChange::Presentation | GraphChange::PreserveRender
@@ -3118,6 +3142,30 @@ impl Playback {
         if self.output.is_none() {
             self.hosted_workers.clear();
             self.hosted_loads.disconnect();
+        }
+    }
+
+    fn reconnect_for_external_midi(&mut self, ctx: &Context, session: &ProjectSession) {
+        let start_at = self.playing.then_some(self.beat);
+        #[cfg(test)]
+        if self.test_silent_route {
+            if let Err(error) = self.prepare_test_output(ctx, session, start_at) {
+                self.setup_failed(error);
+            }
+            return;
+        }
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        let result = if self.route.mode.is_exclusive() {
+            self.resume_wasapi_exclusive(ctx, session, start_at)
+        } else if asio_id(&self.route.settings).is_some() {
+            self.resume_asio(ctx, session, start_at)
+        } else {
+            self.open_shared_output(ctx, session, self.route.clone(), start_at)
+        };
+        #[cfg(not(any(all(windows, target_pointer_width = "64"), test)))]
+        let result = self.open_shared_output(ctx, session, self.route.clone(), start_at);
+        if let Err(error) = result {
+            self.setup_failed(error);
         }
     }
 
@@ -3630,7 +3678,7 @@ impl Playback {
             && self.hosted_install.is_none()
         {
             self.external_midi.graph_dirty = false;
-            self.update_graph(ctx, session);
+            self.reconnect_for_external_midi(ctx, session);
         }
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         // The panel rechecks the listener's grants and transport before publishing its result.
@@ -6978,5 +7026,39 @@ mod tempo_recording_tests {
         assert_eq!(committed.session_bpm, 60.0);
         assert!(committed.session_beat >= still_playing.session_beat);
         assert!(committed.position > still_playing.position);
+    }
+
+    #[test]
+    fn unchanged_stamp_graph_update_does_not_publish_a_stale_graph() {
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        let mut playback = Playback::default();
+        playback
+            .prepare_test_output(&ctx, &session, Some(0.0))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !playback.studio_ready(&session) {
+            playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // A no-op edit leaves the session stamp unchanged; requesting a graph update for the
+        // already-published stamp must not leave a stale publish job in flight.
+        playback.update_graph_for_change(&ctx, &session, GraphChange::SessionGates);
+        playback.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            if !playback.preparing {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(playback.studio_ready(&session));
     }
 }

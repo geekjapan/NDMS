@@ -480,6 +480,12 @@ pub enum Command {
         sample: PreparedDeviceSample,
     },
     #[serde(skip)]
+    AddMosaicZone {
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
+        sample: PreparedDeviceSample,
+    },
+    #[serde(skip)]
     EditAuroraWavetable {
         device: DeviceId,
         osc: usize,
@@ -1666,6 +1672,21 @@ impl Command {
             track,
             voice,
             sample: PreparedDeviceSample::new(asset, 60, name),
+        }
+    }
+
+    /// Add a new zone with owner-approved audio to a native Mosaic instrument (F2315-9).
+    pub fn add_mosaic_zone(
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
+        asset: PreparedAudio,
+        root: u8,
+        name: String,
+    ) -> Self {
+        Self::AddMosaicZone {
+            track,
+            changes,
+            sample: PreparedDeviceSample::new(asset, root, name),
         }
     }
 

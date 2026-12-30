@@ -17,7 +17,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocity};
+use crate::dsp::{Held, Key, exp2_fast, expression_coeff, steps, velocity};
 use crate::pentad::dsp::{Decimator, STEEP, hash32};
 use crate::{AutomationBounds, InstrumentError, VoiceEngine};
 
@@ -598,7 +598,6 @@ pub(crate) struct Twin {
     parts: [Part; 2],
     voices: [Voice; VOICES],
     last_key: Option<u8>,
-    sustain: Sustain,
     sequence: Sequence,
     quiet_frames: usize,
     upper_quiet_frames: Option<usize>,
@@ -665,7 +664,6 @@ impl Twin {
             parts,
             voices,
             last_key: None,
-            sustain: Sustain::default(),
             sequence,
             quiet_frames: 0,
             upper_quiet_frames: None,
@@ -708,10 +706,6 @@ impl Twin {
         }
     }
 
-    fn global_expression(&self) -> [f32; 3] {
-        [self.wheel * self.bend_range, self.pressure, self.slide]
-    }
-
     fn start(&mut self, index: usize, note: Note) {
         let part = note.part;
         let first = self
@@ -746,7 +740,6 @@ impl Twin {
         });
         self.parts[0].reset(0);
         self.parts[1].reset(1);
-        self.sustain = Sustain::default();
         self.sequence.silence();
         self.quiet_frames = 0;
         self.upper_quiet_frames = None;
@@ -923,11 +916,7 @@ impl Twin {
         for event in events[..count].iter().flatten() {
             match *event {
                 SequenceEvent::On(pitch, velocity, held) => {
-                    let key = Key {
-                        id: u64::MAX - u64::from(pitch),
-                        pitch,
-                        channel: 0,
-                    };
+                    let key = Key { pitch };
                     for part in parts.clone() {
                         let mut note = Note {
                             part,
@@ -1008,10 +997,10 @@ impl Twin {
                 }
             } else {
                 let fallback = self.parts[part].held.last();
-                for voice in &mut self.voices[slice.clone()] {
+                let length = if ctl.mode == 3 { slice.len() } else { 1 };
+                for voice in &mut self.voices[slice.start..slice.start + length] {
                     if let Some(note) = &mut voice.pending
                         && !note.sequence
-                        && note.key == key
                     {
                         if let Some(key) = fallback {
                             note.key = key;
@@ -1019,44 +1008,26 @@ impl Twin {
                             voice.pending = None;
                         }
                     }
-                }
-                // The last key still held takes the voices back, also from the sequencer.
-                let stack = if ctl.mode == 3 { slice.len() } else { 1 };
-                for voice in &mut self.voices[slice][..stack] {
-                    match fallback {
-                        Some(key) if voice.active => voice.tune(key, ctl.glide > 0.0),
-                        None if voice.gate && !voice.sequence => voice.release(velocity),
-                        _ => {}
+                    if let Some(key) = fallback {
+                        if voice.active {
+                            voice.tune(key, ctl.glide > 0.0);
+                        }
+                    } else if voice.gate && !voice.sequence {
+                        voice.release(velocity);
                     }
                 }
             }
         }
     }
 
-    fn release_key(&mut self, key: Key, velocity: f32) {
-        if self.sustain.defer(key) {
-            for voice in &mut self.voices {
-                if voice.gate && !voice.sequence && voice.note == key {
-                    voice.release_velocity = velocity;
-                }
-            }
-        } else {
-            self.note_off(key, velocity);
-        }
-    }
-
-    fn express(&mut self, pitch: u8, key: Option<u64>, dimension: ExpressionDimension, value: f32) {
+    fn express(&mut self, pitch: u8, dimension: ExpressionDimension, value: f32) {
         for voice in &mut self.voices {
             let global = self.parts[voice.part].expression;
-            // A note the sequencer plays has no key of its own. It follows any key of its pitch.
-            let matches = |note: Key, sequence: bool| {
-                note.pitch == pitch && (sequence || key.is_none_or(|id| note.id == id))
-            };
-            if voice.gate && voice.pending.is_none() && matches(voice.note, voice.sequence) {
+            if voice.gate && voice.note.pitch == pitch && voice.pending.is_none() {
                 voice.expr.set(dimension, value, global);
             }
             if let Some(note) = &mut voice.pending
-                && matches(note.key, note.sequence)
+                && note.key.pitch == pitch
             {
                 let index = match dimension {
                     ExpressionDimension::Pitch => 0,
@@ -1070,6 +1041,7 @@ impl Twin {
 
     fn update(&mut self) {
         self.initialized = true;
+        let expression = [self.wheel * self.bend_range, self.pressure, self.slide];
         let rate = self.rate;
         let tempo = self.samples_per_beat;
         let (mut pad, wheel, mod_wheel) = (self.pad, self.wheel, self.mod_wheel);
@@ -1081,7 +1053,6 @@ impl Twin {
                 pad[target] = value;
             }
         }
-        let expression = self.global_expression();
         let playing_parts = if self.layout.mode == 0 { 1 } else { 2 };
         for (part_index, part) in self.parts.iter_mut().enumerate() {
             let plays = part_index < playing_parts;
@@ -1293,7 +1264,19 @@ pub(super) fn mod_fx_preview(
     Ok(voices)
 }
 
+impl Twin {
+    pub(crate) fn exchange_patterns(&mut self, other: &mut Self) {
+        self.sequence.exchange_patterns(&mut other.sequence);
+        self.quiet_frames = 0;
+        other.quiet_frames = 0;
+    }
+}
+
 impl VoiceEngine for Twin {
+    fn twin_mut(&mut self) -> Option<&mut Twin> {
+        Some(self)
+    }
+
     fn editor_actions_survive_seek(&self) -> bool {
         true
     }
@@ -1418,46 +1401,18 @@ impl VoiceEngine for Twin {
 
     fn event(&mut self, event: &MidiEvent) {
         self.commit_controls();
-        let key = |id, pitch| Key {
-            id,
-            pitch,
-            channel: event.channel,
-        };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: value,
-            } if value > 0.0 => {
-                let key = key(note_id, pitch);
-                self.sustain.forget(key);
-                self.note_on(key, value);
-            }
-            MidiEventKind::NoteOff {
-                note_id,
-                pitch,
-                velocity: value,
-            } => {
-                self.release_key(key(note_id, pitch), velocity(value));
-            }
-            MidiEventKind::NoteOn { note_id, pitch, .. } => {
-                self.release_key(key(note_id, pitch), 0.0);
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
                 ..
-            } => {
-                self.sustain.pedal(event.channel, value);
-                while let Some(key) = self.sustain.release_next() {
-                    let release_velocity = self
-                        .voices
-                        .iter()
-                        .find(|voice| voice.gate && !voice.sequence && voice.note == key)
-                        .map_or(0.0, |voice| voice.release_velocity);
-                    self.note_off(key, release_velocity);
-                }
-            }
+            } if value > 0.0 => self.note_on(Key { pitch }, value),
+            MidiEventKind::NoteOff {
+                pitch,
+                velocity: value,
+                ..
+            } => self.note_off(Key { pitch }, velocity(value)),
+            MidiEventKind::NoteOn { pitch, .. } => self.note_off(Key { pitch }, 0.0),
             MidiEventKind::Controller {
                 controller: 1,
                 value,
@@ -1479,14 +1434,14 @@ impl VoiceEngine for Twin {
                 ..
             } => self.pressure = value,
             MidiEventKind::PolyPressure { pitch, value } => {
-                self.express(pitch, None, ExpressionDimension::Pressure, velocity(value))
+                self.express(pitch, ExpressionDimension::Pressure, velocity(value))
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
-            } => self.express(pitch, Some(note_id), dimension, value),
+                ..
+            } => self.express(pitch, dimension, value),
             MidiEventKind::AllNotesOff => self.silence(),
             _ => {}
         }

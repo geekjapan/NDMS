@@ -3478,6 +3478,7 @@ dependencies = [
 name = "ndms-plugin-host"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "image",
  "libc",
  "libloading 0.8.9",
@@ -3857,6 +3858,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "libc",
  "objc2 0.6.5",
  "objc2-core-audio",

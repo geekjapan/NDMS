@@ -18,18 +18,17 @@ pub(super) const METER_ROOM: f32 = 6. + compact::METER_WIDTH + 4.;
 pub(super) struct HeaderMix<'a> {
     pub(super) values: Vec<[f64; 2]>,
     returns: Vec<(u8, &'a Track)>,
-    levels: Option<&'a [Option<MixerLevel>]>,
+    levels: &'a [Option<MixerLevel>],
     playing: bool,
 }
 
 impl<'a> HeaderMix<'a> {
-    /// `levels` is None where the view draws its own level lines.
     pub(super) fn read(
         ui: &Ui,
         session: &ProjectSession,
         song: &'a Song,
         beat: f64,
-        levels: Option<&'a [Option<MixerLevel>]>,
+        levels: &'a [Option<MixerLevel>],
         playing: bool,
     ) -> Self {
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
@@ -52,7 +51,6 @@ impl<'a> HeaderMix<'a> {
     }
 
     pub(super) fn meter(&self, ui: &mut Ui, header: Rect, session: &ProjectSession, track: &Track) {
-        let Some(levels) = self.levels else { return };
         let inset = ((header.height() - 12.) / 2.).clamp(3., 6.);
         let right = header.right() - 4.;
         let rect = Rect::from_min_max(
@@ -65,7 +63,7 @@ impl<'a> HeaderMix<'a> {
             session,
             Some(track.id),
             &format!("Arrangement {}", track.title),
-            levels.get(track.number - 1).copied().flatten(),
+            self.levels.get(track.number - 1).copied().flatten(),
             self.playing,
         );
     }

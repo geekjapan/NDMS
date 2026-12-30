@@ -114,6 +114,14 @@ impl RackReadback {
         self.0.midi.get(chain)?.get(index)?.as_ref()
     }
 
+    /// Every observed MIDI effect with its chain and slot.
+    pub fn midi_effects(&self) -> impl Iterator<Item = ((usize, usize), &MidiEffectObserver)> {
+        self.0.midi.iter().enumerate().flat_map(|(chain, row)| {
+            let slots = row.iter().enumerate();
+            slots.filter_map(move |(slot, observer)| Some(((chain, slot), observer.as_ref()?)))
+        })
+    }
+
     pub fn bind_device_telemetry(&self, policy: &ndms_effects::DeviceTelemetryPolicy) {
         for voice in &self.0.voices {
             voice.bind_device_telemetry(policy);

@@ -22,6 +22,7 @@ use crate::{
     files,
 };
 
+mod auto_shift;
 pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;

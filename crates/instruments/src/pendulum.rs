@@ -10,7 +10,7 @@ use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, MeterMarker};
 use serde_json::Value;
 
-use crate::dsp::{Key, Stage, Sustain, pitch_ratio, rate, sin_phase_fast, steps};
+use crate::dsp::{Stage, pitch_ratio, rate, sin_phase_fast, steps};
 use crate::units::pendulum::{
     ATTACK, DECAY, DETUNE_CENTS, FREE_SECONDS, NOTE_SECONDS, RELEASE, TONE_HZ, VOICES,
 };
@@ -240,7 +240,6 @@ pub(crate) struct Pendulum {
     held: [u8; HELD],
     held_count: usize,
     physical_count: usize,
-    sustain: Sustain,
     rng: u32,
 }
 
@@ -274,7 +273,6 @@ impl Pendulum {
             held: [0; HELD],
             held_count: 0,
             physical_count: 0,
-            sustain: Sustain::default(),
             rng: SEED,
         };
         for (index, value) in params.into_iter().enumerate() {
@@ -411,7 +409,6 @@ impl Pendulum {
         self.held_count = 0;
         self.physical_count = 0;
         self.voices.fill(Voice::default());
-        self.sustain = Sustain::default();
         for ball in &mut self.balls {
             ball.last_degree = None;
             ball.pitch = None;
@@ -467,35 +464,15 @@ impl VoiceEngine for Pendulum {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let channel = event.channel.min(15);
-        let key = |id, pitch| Key { id, pitch, channel };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
-            }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                if self.controls.latch || !self.sustain.defer(key) {
-                    self.note_off(pitch);
-                }
-            }
-            MidiEventKind::NoteOn { pitch, .. } => {
-                if self.sustain.take_for_pitch(pitch).is_some() {
-                    self.note_off(pitch);
-                }
-                self.note_on(pitch);
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
                 ..
-            } => {
-                self.sustain.pedal(channel, value);
-                while let Some(released) = self.sustain.release_next() {
-                    self.note_off(released.pitch);
-                }
+            }
+            | MidiEventKind::NoteOff { pitch, .. } => self.note_off(pitch),
+            MidiEventKind::NoteOn { pitch, .. } => {
+                self.note_on(pitch);
             }
             MidiEventKind::Controller {
                 controller: 120 | 123,

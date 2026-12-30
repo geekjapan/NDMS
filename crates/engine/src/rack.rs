@@ -238,6 +238,13 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn pitch_wheel(&mut self) -> Option<ndms_instruments::PitchWheel> {
+        match self {
+            Self::Leaf(leaf) => leaf.enable_pitch_wheel(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn observe_synth_scope(&mut self) -> Option<ndms_instruments::InstrumentScope> {
         match self {
             Self::Leaf(leaf) => leaf.observe_synth_scope(),
@@ -476,6 +483,12 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn reset_voices_for_stop(&mut self) {
+        match self {
+            Self::Rack(rack, _) => rack.reset_voices_for_stop(),
+            _ => self.reset(),
+        }
+    }
     pub(crate) fn process(
         &mut self,
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),

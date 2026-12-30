@@ -63,6 +63,8 @@ pub use mosaic_authoring::{
 mod note_journal;
 mod prepared_sample;
 pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
+mod played;
+pub use played::{MidiEffectAddress, RackMidiEffect};
 mod program_authoring;
 mod properties;
 mod rack_edit;
@@ -310,6 +312,7 @@ pub struct ProjectSession {
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
+    played: played::Played,
 }
 
 /// Owned by one request, including while it waits for approval between edits.
@@ -424,6 +427,8 @@ impl History {
 #[derive(Debug)]
 pub struct EditPreview {
     stamp: Stamp,
+    /// The state the edit was made on.
+    base: Snapshot,
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
@@ -626,6 +631,7 @@ impl ProjectSession {
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
+            played: Default::default(),
         }
     }
 
@@ -650,6 +656,7 @@ impl ProjectSession {
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
+            played: Default::default(),
         }
     }
 
@@ -977,7 +984,8 @@ impl ProjectSession {
     /// Whether content and runtime identities match the current save point.
     pub fn is_saved_revision(&self) -> bool {
         self.saved_identity.as_ref().is_some_and(|(revision, ids)| {
-            self.stamp.revision == *revision || (ids == &self.current.ids && !self.is_dirty())
+            (self.stamp.revision == *revision && !self.played.unsaved())
+                || (ids == &self.current.ids && !self.is_dirty())
         })
     }
 
@@ -985,11 +993,13 @@ impl ProjectSession {
     pub fn mark_recovered(&mut self) {
         self.saved = note_journal::Saved::Unsaved;
         self.saved_identity = None;
+        self.played.mark_saved();
     }
 
     pub fn mark_saved(&mut self) {
         self.saved = note_journal::Saved::current();
         self.saved_identity = Some((self.stamp.revision, self.current.ids.clone()));
+        self.played.mark_saved();
     }
 
     /// Rebase retained revisions after a successful Save As of the current project.
@@ -1405,6 +1415,7 @@ impl ProjectSession {
         continuing: bool,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(preview.stamp)?;
+        let preview = self.follow_played(preview)?;
         for asset in &preview.prepared_samples {
             asset.check_backing()?;
         }
@@ -1750,6 +1761,7 @@ impl Snapshot {
         };
         Ok(EditPreview {
             stamp: expected,
+            base: self.clone(),
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
