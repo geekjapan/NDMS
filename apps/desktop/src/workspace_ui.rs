@@ -345,6 +345,10 @@ impl Desktop {
                 .or_else(|| workspace.assets.mosaic.active());
             self.device_editor
                 .set_mosaic_progress(&workspace.session, progress);
+            if self.device_editor.lists_mosaic_sounds() {
+                self.device_editor
+                    .set_mosaic_packs(self.browser.pack_presets(ctx));
+            }
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());
@@ -533,11 +537,15 @@ impl Desktop {
                     .is_some_and(|w| w.session.stamp() == source.stamp)
             {
                 self.browser.stop_sample_player();
-                self.mosaic_import
-                    .open_local(source.stamp, source.path, source.from_library);
+                let (stamp, path, library) = (source.stamp, source.path, source.from_library);
+                match source.target {
+                    Some(target) => self.mosaic_import.place_local(stamp, path, library, target),
+                    None => self.mosaic_import.open_local(stamp, path, library),
+                }
             }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()
+                && !self.multisample_window(ctx)
                 && !self.mosaic_import_window(ctx)
             {
                 self.mcp_reviews(ctx);

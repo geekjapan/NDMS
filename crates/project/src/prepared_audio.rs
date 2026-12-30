@@ -392,14 +392,32 @@ impl ProjectDocument {
     pub fn prune_prepared_audio(
         &mut self,
         manifest: &serde_json::Value,
-        introduced: std::collections::BTreeSet<String>,
+        mut introduced: std::collections::BTreeSet<String>,
     ) {
-        for reference in introduced {
-            if !super::references(manifest, &reference) {
-                let path = Path::new(&reference);
-                self.prepared_audio.remove(path);
-                self.sample_files.retain(|entry| entry.path != path);
+        // One pass over the project, however many samples the edit introduced. Only values name a
+        // sample. A key does not.
+        fn keep_named(value: &serde_json::Value, unused: &mut std::collections::BTreeSet<String>) {
+            match value {
+                serde_json::Value::String(reference) => {
+                    unused.remove(reference);
+                }
+                serde_json::Value::Object(entries) => {
+                    entries.values().for_each(|value| keep_named(value, unused));
+                }
+                serde_json::Value::Array(entries) => {
+                    entries.iter().for_each(|value| keep_named(value, unused));
+                }
+                _ => {}
             }
+        }
+
+        keep_named(manifest, &mut introduced);
+        let unused: std::collections::BTreeSet<_> = introduced.iter().map(Path::new).collect();
+        if !unused.is_empty() {
+            self.prepared_audio
+                .retain(|path, _| !unused.contains(path.as_path()));
+            self.sample_files
+                .retain(|entry| !unused.contains(entry.path.as_path()));
         }
     }
 

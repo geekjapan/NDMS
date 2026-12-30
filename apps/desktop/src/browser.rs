@@ -16,7 +16,7 @@ pub(crate) mod kit_samples;
 mod library;
 mod modular;
 pub(crate) mod mosaic;
-mod mosaic_packs;
+pub(crate) mod mosaic_packs;
 mod navigation;
 mod presets;
 mod projects;
@@ -1347,8 +1347,7 @@ impl BrowserState {
                                 _ => DeviceKind::Midi,
                             };
                             if stage == DeviceKind::Instrument {
-                                let folder = self.sample_pack_folder().cloned();
-                                self.devices.packs.update(ui.ctx(), folder.as_deref());
+                                self.update_packs(ui.ctx());
                             }
                             let (changed, edits, saved) = self.devices.show(
                                 ui,
@@ -2012,7 +2011,7 @@ impl BrowserState {
                         }
                         let sense = if !row.selectable() {
                             Sense::hover()
-                        } else if row.file.is_some() {
+                        } else if row.file.is_some() || self.maps_folder(row.path) {
                             Sense::click_and_drag() - Sense::focusable_noninteractive()
                         } else {
                             Sense::click() - Sense::focusable_noninteractive()
@@ -2132,6 +2131,22 @@ impl BrowserState {
                                     Some(folders::Action::AddShown(row.path.to_owned()));
                                 ui.close();
                             }
+                            if row.file.is_none()
+                                && self.maps_folder(row.path)
+                                && ui
+                                    .button("Create multisample…")
+                                    .on_hover_text("Map the samples of this folder by their names")
+                                    .clicked()
+                            {
+                                crate::multisample::Request {
+                                    stamp: session.stamp(),
+                                    inputs: vec![row.path.to_owned()],
+                                    card: None,
+                                    from_library: true,
+                                }
+                                .queue(ui.ctx());
+                                ui.close();
+                            }
                             if self.preferences.roots.iter().any(|root| root == row.path)
                                 && let Some(action) = self.folder_buttons(ui, row.path)
                             {
@@ -2196,6 +2211,9 @@ impl BrowserState {
                                 file_path.unwrap_or(&entry.path).display()
                             ));
                         } else {
+                            if self.maps_folder(row.path) {
+                                response.dnd_set_drag_payload(mosaic::Folder(row.path.to_owned()));
+                            }
                             if self.files.mode == Mode::Tree && response.double_clicked() {
                                 toggle = Some(row.path.to_owned());
                             }
@@ -2294,7 +2312,9 @@ impl BrowserState {
         }
         if let Some(path) = insert {
             if mosaic::supported(&path) {
-                mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+                let alt = ui.input(|input| input.modifiers.alt);
+                let target = device_drop::Target::activation(session, selected_track, alt);
+                mosaic::Instrument::new(&path, session.stamp()).place(ui.ctx(), target);
             } else if is_midi(&path) {
                 self.midi_open = Some(path);
             } else {
@@ -5017,6 +5037,7 @@ mod tests {
     }
 
     include!("browser/mosaic_tests.rs");
+    include!("browser/multisample_tests.rs");
 
     #[test]
     fn factory_sound_drag_publishes_one_pad_as_audio_and_sampler_input() {
