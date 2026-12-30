@@ -52,6 +52,7 @@ impl OutputRoute {
             mode: OutputMode::WasapiSharedFallback(format!(
                 "WASAPI exclusive output failed. {reason}"
             )),
+            attempt: None,
         }
     }
 }
@@ -143,8 +144,6 @@ impl super::Playback {
         self.prepare_open(ctx, session, plan, negotiation, route, start_at)
     }
 
-    /// Play in shared mode on the requested device, then on the system default in its own
-    /// format, then on the silent clock.
     pub(super) fn open_wasapi_shared_fallback(
         &mut self,
         ctx: &eframe::egui::Context,
@@ -154,39 +153,7 @@ impl super::Playback {
     ) -> Result<(), String> {
         // Only a new launch or connection tries exclusive mode again.
         self.route = route.clone();
-        let devices = (!self.output_pairs.is_empty())
-            .then(host::devices)
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let mode = route.mode.clone();
-        let default = OutputRoute {
-            mode: mode.clone(),
-            ..Default::default()
-        };
-        let mut opened = None;
-        for (mut route, status) in [
-            (route, "Using WASAPI shared output."),
-            (default.clone(), "Using the WASAPI default output."),
-        ] {
-            let pairs_device = self.apply_saved_device_pairs(&mut route.settings, &devices);
-            if let Ok(negotiation) = host::shared(&route.settings) {
-                Self::verify_pairs_device(pairs_device, &negotiation)?;
-                opened = Some((route, negotiation, status));
-                break;
-            }
-        }
-        let (route, negotiation, status) = opened.unwrap_or_else(|| {
-            (
-                default,
-                ndms_io::Output::negotiate_silent(),
-                "Playback is silent. Connect an audio output to hear it.",
-            )
-        });
-        if let OutputMode::WasapiSharedFallback(reason) = mode {
-            self.exclusive_notice = Some(format!("{}. {status}", reason.trim_end_matches('.')));
-        }
-        let plan = self.hosted_plan(session)?;
-        self.prepare_open(ctx, session, plan, negotiation, route, start_at)
+        self.open_shared_output(ctx, session, route, start_at)
     }
 }
 
@@ -378,6 +345,7 @@ mod tests {
                 ..Default::default()
             },
             mode: OutputMode::WasapiExclusive,
+            attempt: None,
         };
         let fallback = route
             .wasapi_fallback(&IoError::UnsupportedOutputConfig)

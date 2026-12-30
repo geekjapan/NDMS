@@ -1125,7 +1125,8 @@ fn child_window_applies_preset_to_rhythm_voice_effect_only() {
         ],
     )]);
     test.open_control("Rhythm");
-    test.open_control("FX");
+    // The tab counts the voice's effects. RhythmInstrumentCard.cs 364, Nota ea4778c2.
+    test.open_control("FX 1");
     test.open_control("Utility");
     test.open_control("Utility: Open this device in a separate window");
     let (tree, _) = test.until_visible("Dock device editor");
@@ -1707,7 +1708,9 @@ fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
     assert_eq!(test.session().rack_state(rack_id).unwrap(), rack);
     test.open_control("Mosaic: Dedicated device editor");
     test.until_visible("Dock device editor");
-    test.open_control("Next preset");
+    // The list is Init, the program that is no preset, then the factory sounds
+    // (RackCardView.cs:445-453, DeviceChainView.Instruments.cs:156-168).
+    test.open_control("Previous preset");
 
     let after = test.session().rack_state(rack_id).unwrap();
     assert_eq!(rows(&test), json!([before_rows[1], before_rows[2]]));
@@ -1774,7 +1777,7 @@ fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
     test.open_control("Chain");
     test.open_control("Mosaic: Dedicated device editor");
     test.until_visible("Dock device editor");
-    test.open_control("Next preset");
+    test.open_control("Previous preset");
     let after = test.session().rack_state(rack_id).unwrap();
     assert_eq!(&after.chains[..2], &kept_layers.chains[..2]);
     assert_eq!(rows(&test), json!([before_rows[1]]));
@@ -1824,6 +1827,84 @@ fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
     assert!(reopened.document().manifest()["tracks"][2]["instrument"]["mosaicSamples"].is_null());
     test.dispatch(vec![Action::Undo]);
     assert_eq!(rows(&test), json!([before_rows[1]]));
+}
+
+#[test]
+fn f1760_the_window_of_a_rack_mosaic_loads_a_factory_sound_into_its_chain() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let state = ndms_instruments::with_mosaic_program(None, "mosaic 1\nname Kept\n").unwrap();
+    let mut rack = RackState::empty(RackKind::Instrument);
+    for name in ["Keep layer", "Sound layer"] {
+        rack.chains.push(Chain {
+            name: name.into(),
+            instrument: Child {
+                kind: 17,
+                payload: Payload::Bytes(state.clone()),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+    }
+    let (document, reference) = project()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 1, "name": "Layers", "instrument": {"kind": 3, "state": reference}
+    }));
+    let mut test = DesktopTest::with_project(document.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack_id = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let before = test.session().rack_state(rack_id).unwrap();
+    let name = |test: &DesktopTest, chain| {
+        test.session()
+            .rack_mosaic_layout_at(rack_id, None, chain)
+            .unwrap()
+            .name
+    };
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Sound layer");
+    test.open_control("Mosaic: Dedicated device editor");
+    test.until_visible("Dock device editor");
+    test.until_visible("Kept");
+    let stamp = test.session().stamp();
+    // Init comes before the program that is no preset, and the last sound before Init.
+    test.open_control("Previous preset");
+    assert_eq!(name(&test, 1), "");
+    test.open_control("Previous preset");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while test.session().stamp().revision == stamp.revision + 1 {
+        assert!(Instant::now() < deadline, "the sound never loaded");
+        std::thread::sleep(Duration::from_millis(5));
+        let (_, actions) = test.frame(vec![]);
+        test.dispatch(actions);
+    }
+    assert_eq!(test.session().stamp().revision, stamp.revision + 2);
+    assert_eq!(name(&test, 1), "Warm Pad Filtered");
+    test.until_visible("Warm Pad Filtered");
+    let after = test.session().rack_state(rack_id).unwrap();
+    assert_eq!(after.chains[0], before.chains[0]);
+    let values =
+        ndms_instruments::parameter_values(17, after.chains[1].instrument.payload.bytes()).unwrap();
+    let cutoff = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 17)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "cutoff")
+        .unwrap();
+    assert_eq!(values[cutoff], 0.55);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(name(&test, 1), "");
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack_id).unwrap(), before);
 }
 
 #[test]

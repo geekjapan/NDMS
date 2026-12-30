@@ -9,11 +9,13 @@ use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::{Strip, StudioInput};
-use crate::{devices_editor::ModularCardSize, settings::Language, theme};
+use crate::settings::{Language, loc};
+use crate::{devices_editor::ModularCardSize, theme};
 
 pub(crate) mod activity;
 mod cables;
 mod cv;
+mod keys;
 mod layout;
 mod midi;
 mod model;
@@ -60,6 +62,7 @@ pub(in crate::studio) struct Editor {
     signals: Signals,
     selected_paths: bool,
     fit: bool,
+    panning: bool,
     canvas_transform: egui::emath::TSTransform,
     summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
@@ -81,15 +84,9 @@ fn track_summary(strip: &Strip<'_>, language: Language) -> String {
     let cv = array(&data["cvLinks"]).len();
     let nodes = 2 + midi + devices + mods;
     let source = if instrument {
-        super::label(&data["instrument"]["name"]).unwrap_or(match language {
-            Language::English => "Instrument",
-            Language::Japanese => "楽器",
-        })
+        super::label(&data["instrument"]["name"]).unwrap_or(language.text("Instrument"))
     } else {
-        match language {
-            Language::English => "Audio in",
-            Language::Japanese => "オーディオ入力",
-        }
+        language.text("Audio in")
     };
     let name = &strip.name;
     match language {
@@ -252,24 +249,15 @@ impl Editor {
             .projection
             .as_ref()
             .expect("current routing projection");
-        let [find, audio, midi, cv, paths, no_match] = match language {
-            Language::English => [
-                "Find device or track",
-                "Audio",
-                "MIDI",
-                "CV",
-                "Selected paths",
-                "No matching nodes",
-            ],
-            Language::Japanese => [
-                "デバイス・トラックを検索",
-                "オーディオ",
-                "MIDI",
-                "CV",
-                "選択した経路",
-                "一致するノードなし",
-            ],
-        };
+        let [find, audio, midi, cv, paths, no_match] = [
+            "Find device or track",
+            "Audio",
+            "MIDI",
+            "CV",
+            "Selected paths",
+            "No matching nodes",
+        ]
+        .map(|label| language.text(label));
         let mut scroll_to = self.reveal.take().filter(|id| {
             graph.nodes.iter().any(|node| {
                 node.id == *id
@@ -282,10 +270,7 @@ impl Editor {
         }
         ui.horizontal_wrapped(|ui| {
             if self.view == View::Global {
-                let caption = match language {
-                    Language::English => "Track summaries",
-                    Language::Japanese => "トラックの要約",
-                };
+                let caption = language.text("Track summaries");
                 if ui.checkbox(&mut self.summaries, caption).changed() {
                     self.patch = None;
                     self.cv = cv::Editor::default();
@@ -296,10 +281,7 @@ impl Editor {
                 }
             }
             if !self.detached {
-                let fit = match language {
-                    Language::English => "Fit",
-                    Language::Japanese => "全体表示",
-                };
+                let fit = language.text("Fit");
                 ui.toggle_value(&mut self.fit, fit);
             }
             let label = ui.label(find);
@@ -425,6 +407,7 @@ impl Editor {
             r.union(Rect::from_min_size(p.position, p.size))
         });
         let fitted = self.fit && !self.detached && bounds.is_positive();
+        let panned = shortcuts::pan(ui, ui.available_rect_before_wrap(), &mut self.panning);
         let mut canvas;
         let mut transform = egui::emath::TSTransform::IDENTITY;
         let mut min = min;
@@ -440,6 +423,7 @@ impl Editor {
             scroll_offset = (half - available * 0.5).max(Vec2::ZERO);
             &mut canvas
         } else {
+            scroll_offset = (scroll_offset - panned).max(Vec2::ZERO);
             ui
         };
         self.canvas_transform = transform;
@@ -447,6 +431,10 @@ impl Editor {
         let viewport = egui::ScrollArea::both()
             .id_salt("routing-graph-scroll")
             .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: !self.panning,
+                ..egui::scroll_area::ScrollSource::ALL
+            })
             .scroll_offset(scroll_offset)
             .show(ui, |ui| {
                 let size = (max - min + Vec2::splat(16.0)).max(available);
@@ -503,14 +491,14 @@ impl Editor {
                 );
                 for cable in &drawn {
                     let wire = cable.wire;
-                    let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
+                    let color = if wire.from.0.is_missing() {
                         theme::role("Danger")
                     } else {
                         wire.from.1.color() // ModularView.cs:2572
                     };
                     let color = if scope.is_none()
                         && wire.from.1 != Jack::Cv
-                        && !matches!(wire.from.0, NodeId::MissingMidi(..))
+                        && !wire.from.0.is_missing()
                     {
                         color.gamma_multiply(activity::opacity(
                             cards.activity,
@@ -558,7 +546,14 @@ impl Editor {
                             input,
                         );
                     } else if matches!(wire.to.1, Jack::CvA | Jack::CvB) {
-                        cv::inspect_input(ui, session, graph, wire.to, language, input);
+                        cv::inspect_input(
+                            ui,
+                            session,
+                            graph,
+                            (wire.to, scope.is_none()),
+                            language,
+                            input,
+                        );
                     } else if let Some(track) = graph.midi_target(session, wire) {
                         midi::inspect(ui, session, strips, track, language, input);
                     } else {
@@ -592,7 +587,9 @@ impl Editor {
                     });
                     let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
                     let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
-                    let title_text = if matches!(node.id, NodeId::MissingMidi(..))
+                    let title_text = if matches!(node.id, NodeId::MissingKey(..)) {
+                        std::borrow::Cow::Borrowed(loc("Missing source"))
+                    } else if matches!(node.id, NodeId::MissingMidi(..))
                         && language == Language::Japanese
                     {
                         std::borrow::Cow::Owned(
@@ -705,12 +702,17 @@ impl Editor {
                         );
                     }
 
-                    if header_response.clicked() {
+                    if header_response.clicked() && !self.panning {
                         self.focused = Some(node.id);
                         input.select_track = node.owner;
                     }
-                    let moved = header_response.drag_delta();
-                    let resized = grip_response.drag_delta();
+                    let [moved, resized] = [&header_response, &grip_response].map(|response| {
+                        if self.panning {
+                            Vec2::ZERO
+                        } else {
+                            response.drag_delta()
+                        }
+                    });
                     if moved != Vec2::ZERO || resized != Vec2::ZERO {
                         let positions = if scope.is_some() {
                             &mut layout.track_positions
@@ -880,7 +882,7 @@ impl Editor {
                                 } else {
                                     Align2::LEFT_CENTER
                                 },
-                                jack.name(),
+                                loc(jack.name()),
                                 theme::readable(11.0),
                                 theme::role("TextTertiary"),
                             );
@@ -910,7 +912,7 @@ impl Editor {
                                     } else {
                                         response.drag_started_by(egui::PointerButton::Primary)
                                     };
-                                if starts_patch {
+                                if starts_patch && !self.panning {
                                     self.cv = cv::Editor::default();
                                     self.patch = Some((stamp, port));
                                 }
@@ -923,7 +925,7 @@ impl Editor {
                                     response.clone().on_hover_text(hint);
                                 }
                                 if cv_source {
-                                    if response.clicked() {
+                                    if response.clicked() && !self.panning {
                                         self.patch = None;
                                         self.cv.start(graph, node, port);
                                     }
@@ -950,7 +952,7 @@ impl Editor {
                                         }
                                     }
                                     if !connected {
-                                        ui.label("No connection");
+                                        ui.label(crate::settings::loc("No connection"));
                                     }
                                 });
                             } else if !outputs
@@ -970,10 +972,7 @@ impl Editor {
                                         )),
                                         Sense::click(),
                                     )
-                                    .on_hover_text(match language {
-                                        Language::English => "Inspect MIDI sources",
-                                        Language::Japanese => "MIDI 送信元を確認",
-                                    });
+                                    .on_hover_text(language.text("Inspect MIDI sources"));
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
@@ -999,10 +998,7 @@ impl Editor {
                                         ui.id().with((port, "cv-inspector", stamp.revision)),
                                         Sense::click(),
                                     )
-                                    .on_hover_text(match language {
-                                        Language::English => "Inspect CV routes",
-                                        Language::Japanese => "CV 配線を確認",
-                                    });
+                                    .on_hover_text(language.text("Inspect CV routes"));
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
@@ -1021,18 +1017,18 @@ impl Editor {
                                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                     .show(|ui| {
                                         if !connected {
-                                            ui.label(match language {
-                                                Language::English => {
-                                                    "Drag a compatible CV output here"
-                                                }
-                                                Language::Japanese => {
-                                                    "対応する CV 出力をここにドラッグ"
-                                                }
-                                            });
+                                            ui.label(
+                                                language.text("Drag a compatible CV output here"),
+                                            );
                                         }
                                         if jack != Jack::Cv {
                                             cv::inspect_input(
-                                                ui, session, graph, port, language, input,
+                                                ui,
+                                                session,
+                                                graph,
+                                                (port, scope.is_none()),
+                                                language,
+                                                input,
                                             );
                                         }
                                         for wire in

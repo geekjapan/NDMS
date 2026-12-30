@@ -7,6 +7,7 @@ use super::{
     compact::{Controls, PERCENT, Scale},
     fraction, frequency, tabs,
 };
+use crate::settings::loc;
 use crate::{
     browser::{BrowserAudio, ClipSample},
     devices_editor::parameters::cv_control_region,
@@ -340,7 +341,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
                 {
                     panel.set(IR, 1.0);
                 }
-                if target.is_some() && ui.button("Load impulse response…").clicked() {
+                if target.is_some() && ui.button(loc("Load impulse response…")).clicked() {
                     panel.load_ir(None);
                 }
             });
@@ -564,7 +565,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
             }
         }
         if reverse {
-            ui.small("Reversed");
+            ui.small(loc("Reversed"));
         }
         if scope(panel, 8).is_some_and(|v| v >= 0.5) {
             ui.small("Building IR…");
@@ -705,7 +706,7 @@ fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
         ui.small(format!("Damping {:.0} Hz", hz));
         if frozen {
-            ui.small("Frozen");
+            ui.small(loc("Frozen"));
         }
     });
     if !frozen {

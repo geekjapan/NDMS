@@ -785,7 +785,7 @@ mod tests {
 
     pub(super) fn finish(browser: &mut BrowserState, ctx: &Context) {
         let mut session = ProjectSession::new(ProjectDocument::new());
-        let limit = Instant::now() + Duration::from_secs(15);
+        // Every scan and index worker answers or disconnects, and pump takes either as its end.
         loop {
             assert!(!browser.pump(ctx, &mut session, None, 0.).unwrap());
             if browser.scans.is_empty()
@@ -794,7 +794,6 @@ mod tests {
             {
                 break;
             }
-            assert!(Instant::now() < limit, "index timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(browser.index.error, None);

@@ -2,6 +2,7 @@
 // Cue strip behavior adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use ndms_io::ChannelPair;
 
 use super::*;
@@ -38,7 +39,7 @@ pub(crate) fn track_key(
 ) {
     let key = ui
         .add_sized(size, accent_key("", cued))
-        .on_hover_text("Route to Cue");
+        .on_hover_text(loc("Route to Cue"));
     key.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Checkbox,
@@ -100,11 +101,11 @@ pub(super) fn strip(
                 StripLayout::Full => 98.0,
                 StripLayout::Compact => 72.0,
             });
-            ui.label(strong("Cue", 13.0));
+            ui.label(strong(loc("Cue"), 13.0));
 
             let (text, hint) = match output {
                 Output::Disabled => (
-                    secondary("No Cue output").color(crate::theme::role("Warning")),
+                    secondary(loc("No Cue output")).color(crate::theme::role("Warning")),
                     "Set a separate Cue pair in audio output settings.".to_owned(),
                 ),
                 Output::Unavailable(pair) => {
@@ -129,11 +130,11 @@ pub(super) fn strip(
                 .on_hover_text(sources.join(", "));
 
             if monitor.click {
-                ui.label(secondary("Click"));
+                ui.label(secondary(loc("Click")));
             }
 
             let stamp = session.stamp();
-            let label = ui.label(secondary("Cue gain"));
+            let label = ui.label(secondary(loc("Cue gain")));
             let volume = session.document().manifest()["mixer"]["cueVolume"]
                 .as_f64()
                 .unwrap_or(1.0);
@@ -170,6 +171,7 @@ fn slider(ui: &mut Ui, layout: StripLayout, original: f64, label: Id, stamp: Sta
         "Cue gain",
         stamp,
     );
+    crate::midi_monitor::marks::cue_level(ui, &rail);
     let opening = numeric::open_on_alt(ui, &rail, &field);
     let reset = crate::midi_monitor::cue_learn::level_menu(&rail, field.id)
         | crate::midi_monitor::cue_learn::level_menu(&field, field.id)

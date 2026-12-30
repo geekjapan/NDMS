@@ -59,7 +59,7 @@ pub(super) fn show(
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut tab, Tab::Balls, "Balls");
-            ui.selectable_value(&mut tab, Tab::Voice, "Voice");
+            ui.selectable_value(&mut tab, Tab::Voice, crate::settings::loc("Voice"));
         });
         ui.data_mut(|data| data.insert_temp(tab_id, tab));
         let mut controls = Controls {
@@ -159,7 +159,7 @@ pub(super) fn show(
                     voices(ui, live);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Wave");
+                    ui.label(crate::settings::loc("Wave"));
                     let selected = selection(controls.value(15) as f32, WAVES.len());
                     for (index, wave) in WAVES.iter().enumerate() {
                         let response = ui.selectable_label(index == selected, *wave);
@@ -206,7 +206,8 @@ pub(super) fn show(
                 let key = ui.id().with("last-humanize");
                 let human = controls.value(20);
                 ui.horizontal_wrapped(|ui| {
-                    let response = ui.selectable_label(human > 0.005, "Humanize");
+                    let response =
+                        ui.selectable_label(human > 0.005, crate::settings::loc("Humanize"));
                     instrument_control(ui, &response, card, chain, 20);
                     if response.clicked() {
                         let value = if human > 0.005 {

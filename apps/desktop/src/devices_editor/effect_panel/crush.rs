@@ -2,6 +2,7 @@
 // Adapted from Nota CrushViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::f64::consts::TAU;
 
 use eframe::egui::{self, Color32, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
@@ -57,7 +58,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         },
         |ui, panel| {
             if tab == 0 {
-                ui.strong("Grit");
+                ui.strong(loc("Grit"));
                 panel.dials(
                     ui,
                     &[
@@ -335,7 +336,7 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
         ui.horizontal_wrapped(|ui| {
             // CrushViews.cs:272-273
             ui.colored_label(role("VizInk"), "Signal");
-            ui.colored_label(role("TextTertiary").gamma_multiply_u8(0x66), "Added")
+            ui.colored_label(role("TextTertiary").gamma_multiply_u8(0x66), loc("Added"))
                 .on_hover_text("Dim grey shows added content below Nyquist.");
             ui.colored_label(role("TextTertiary"), "Images")
                 .on_hover_text("Added content above the reduced Nyquist. Outlines show energy removed by the effect.");

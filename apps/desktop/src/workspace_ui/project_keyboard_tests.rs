@@ -300,8 +300,15 @@ fn keyboard_focus_scrolls_the_welcome_recent_list_to_the_last_project() {
             let (name, bounds) = focused_button(&output).expect("last project still focused");
             assert_eq!(name, "Project 8");
             assert_outline(&output, name, bounds);
+            // The row says that it is opening for one frame. The project opens on the next.
+            let mut opened = keyboard.press(Key::Enter);
+            for _ in 0..2 {
+                if opened.is_empty() {
+                    opened = keyboard.frame(None).1;
+                }
+            }
             assert!(matches!(
-                keyboard.press(Key::Enter).as_slice(),
+                opened.as_slice(),
                 [Action::Transition(Transition::Open(path))] if *path == last
             ));
             return;

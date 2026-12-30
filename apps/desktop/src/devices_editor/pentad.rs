@@ -16,6 +16,7 @@ use super::{
     parameters::{self, Parameter},
     volt::{Live, wheel},
 };
+use crate::settings::loc;
 use crate::theme;
 use eframe::egui::{self, Ui};
 use ndms_session::Command;
@@ -298,7 +299,7 @@ impl Panel<'_> {
                 .add(if vertical { slider.vertical() } else { slider })
                 .on_hover_text(name);
             if vertical {
-                ui.label(theme::secondary("Mod"));
+                ui.label(theme::secondary(loc("Mod")));
             }
             let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
             if focused {
@@ -356,8 +357,8 @@ impl Panel<'_> {
     fn center(&mut self, ui: &mut Ui, tab: &mut Center, live: &Live<'_>) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(tab, Center::Oscillators, "Oscillators");
-            ui.selectable_value(tab, Center::Filter, "Filter");
-            ui.selectable_value(tab, Center::Env, "Env");
+            ui.selectable_value(tab, Center::Filter, loc("Filter"));
+            ui.selectable_value(tab, Center::Env, loc("Env"));
             ui.selectable_value(tab, Center::PolyMod, "Poly Mod");
         });
         ui.separator();
@@ -499,7 +500,7 @@ impl Panel<'_> {
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::strong("LFO", 12.));
+            ui.label(theme::strong(loc("LFO"), 12.));
             self.wave(ui, "lfotri", Wave::Triangle);
             self.wave(ui, "lfosaw", Wave::Saw);
             self.wave(ui, "lfosquare", Wave::Square);
@@ -523,7 +524,7 @@ impl Panel<'_> {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::secondary("LFO"));
+            ui.label(theme::secondary(loc("LFO")));
             self.slider(ui, "wmmix", true);
             ui.label(theme::secondary("Noise"));
         });
@@ -531,9 +532,9 @@ impl Panel<'_> {
 
     fn right(&mut self, ui: &mut Ui, tab: &mut Right, scope: &[f32]) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(tab, Right::Mixer, "Mixer");
-            ui.selectable_value(tab, Right::Output, "Output");
-            ui.selectable_value(tab, Right::Voices, "Voices");
+            ui.selectable_value(tab, Right::Mixer, loc("Mixer"));
+            ui.selectable_value(tab, Right::Output, loc("Output"));
+            ui.selectable_value(tab, Right::Voices, loc("Voices"));
         });
         ui.separator();
         ui.push_id("right", |ui| match tab {
@@ -605,7 +606,7 @@ impl Panel<'_> {
         use std::hash::{BuildHasher, RandomState};
         let response = ui
             .small_button("Re-roll")
-            .on_hover_text("Re-roll the vintage seed");
+            .on_hover_text(loc("Re-roll the vintage seed"));
         let change = response.clicked().then(|| {
             let old = fields::seed(self.value("seed"));
             let random = RandomState::new().hash_one(old) as u32 & fields::MAX_SEED;

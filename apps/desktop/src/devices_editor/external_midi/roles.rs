@@ -2,6 +2,7 @@
 // Project role management follows Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 
 fn push(commands: &mut Vec<Command>, edit: RoleEdit) {
     commands.push(Command::EditMidiOutputRole { edit });
@@ -79,7 +80,7 @@ impl Roles {
                                 }
                             }
                             if followers.is_empty() {
-                                ui.weak("Unused");
+                                ui.weak(loc("Unused"));
                             } else {
                                 ui.label(format!("Used by {}", followers.join(", ")));
                             }
@@ -98,7 +99,7 @@ impl Roles {
                         .unwrap();
                     push(commands, RoleEdit::Create { id, name });
                 }
-                ui.button("Close").clicked()
+                ui.button(loc("Close")).clicked()
             })
             .inner
         });
@@ -130,15 +131,15 @@ impl Roles {
                     );
                     self.rename = None;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(loc("Cancel")).clicked() {
                     self.rename = None;
                 }
             } else {
                 ui.strong(name(role));
-                if ui.button("Rename").clicked() {
+                if ui.button(loc("Rename")).clicked() {
                     self.rename = Some((id.into(), name(role).into()));
                 }
-                if ui.add_enabled(unused, Button::new("Delete")).clicked() {
+                if ui.add_enabled(unused, Button::new(loc("Delete"))).clicked() {
                     push(commands, RoleEdit::Delete { id: id.into() });
                 }
             }
@@ -176,13 +177,13 @@ impl Roles {
             ui.label(format!("Move {} to {to}?", followers.join(", ")));
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy && connected, Button::new("Rebind"))
+                    .add_enabled(!busy && connected, Button::new(loc("Rebind")))
                     .clicked()
                     && let Some((_, edit)) = self.pending.take()
                 {
                     push(commands, edit);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(loc("Cancel")).clicked() {
                     self.pending = None;
                 }
             });

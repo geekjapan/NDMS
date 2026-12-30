@@ -2,6 +2,7 @@
 // The Signal, Mod and Global controls follow BassInstrumentCard.cs at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::Ui;
 use ndms_session::Command;
 
@@ -116,7 +117,7 @@ fn signal(ui: &mut Ui, fields: &mut Fields<'_>, spectrum: Option<(f64, &[f32])>)
         ui.label(theme::strong("Sub", 12.0));
         let shape = (fields.value("subwave") * 2.0).round() as usize;
         fields.waves(ui, "subwave", "Sub", &SUB_WAVES, shape);
-        ui.label(theme::secondary("Oct"));
+        ui.label(theme::secondary(loc("Oct")));
         fields.chips(ui, "suboctave", "Sub octave", &["−1", "−2"]);
     });
     row(ui, |ui| {
@@ -177,7 +178,7 @@ fn modulation(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
     }
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.label(theme::strong("LFO", 12.0));
+        ui.label(theme::strong(loc("LFO"), 12.0));
         fields.chips(ui, "lfowave", "LFO", &["Sin", "Tri", "Saw", "Sqr", "S&H"]);
         ui.label(theme::secondary(if fields.value("modwheel") > 0.001 {
             "→ cutoff · pitch · wheel"
@@ -197,7 +198,7 @@ fn modulation(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
 fn global(ui: &mut Ui, fields: &mut Fields<'_>) {
     let poly = !fields.on("mono");
     ui.horizontal_wrapped(|ui| {
-        ui.label(theme::strong("Global", 12.0));
+        ui.label(theme::strong(loc("Global"), 12.0));
         fields.chips(ui, "mono", "", &["Poly", "Mono"]);
     });
     row(ui, |ui| {

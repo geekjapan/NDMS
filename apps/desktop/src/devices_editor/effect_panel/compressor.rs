@@ -2,6 +2,7 @@
 // Compressor views follow Nota CompViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Sense, Shape, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, Scale};
@@ -82,12 +83,12 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         |ui, panel| {
             match tab {
                 1 => {
-                    ui.label("Timing");
+                    ui.label(loc("Timing"));
                     controls.toggle(ui, panel, 9, "Auto-release");
                     panel.dials(ui, &[Dial::new(7, "Lookahead")]);
                 }
                 2 => {
-                    ui.label("Key");
+                    ui.label(loc("Key"));
                     ui.horizontal_wrapped(|ui| {
                         controls.toggle(ui, panel, 19, "External key");
                         controls.toggle(ui, panel, 15, "Listen");
@@ -95,7 +96,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                     panel.dials(ui, &[Dial::new(16, "SC gain")]);
                 }
                 _ => {
-                    ui.label("Dynamics");
+                    ui.label(loc("Dynamics"));
                     controls.segments(ui, panel, 8, "Detection", &["Peak", "RMS", "Auto"]);
                     ui.horizontal_wrapped(|ui| {
                         controls.toggle(ui, panel, 10, "Auto gain");
@@ -310,7 +311,7 @@ fn gain_history(ui: &mut Ui, readings: &mut meter::Readings, height: f32) {
         })
         .collect();
     p.add(Shape::line(points, Stroke::new(1.5, role("VizInk"))));
-    ui.label("Gain reduction");
+    ui.label(loc("Gain reduction"));
 }
 
 fn motion(ui: &mut Ui, panel: &Panel<'_>) {

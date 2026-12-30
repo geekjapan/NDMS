@@ -2,6 +2,7 @@
 // Grid settings and resolution follow Nota SnapGrid.cs and PhraseLines.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use crate::settings::{
     Preferences, Shortcut,
     Shortcut::{GridAdaptive, GridNarrower, GridSnap, GridTriplets, GridWider},
@@ -327,9 +328,9 @@ pub(crate) fn meter_accent_editor(ui: &mut Ui, marker: MeterMarker) -> Option<Me
     };
     let mut accents = marker.grid_accents;
     ui.horizontal(|ui| {
-        ui.strong("Grid accents");
+        ui.strong(loc("Grid accents"));
         if ui
-            .add_enabled(accents != 0, egui::Button::new("Clear"))
+            .add_enabled(accents != 0, egui::Button::new(loc("Clear")))
             .clicked()
         {
             accents = 0;
@@ -337,7 +338,7 @@ pub(crate) fn meter_accent_editor(ui: &mut Ui, marker: MeterMarker) -> Option<Me
     });
     let mut resized = false;
     ui.horizontal(|ui| {
-        let label = ui.label("Grid subdivisions");
+        let label = ui.label(loc("Grid subdivisions"));
         let value = ui
             .add(egui::DragValue::new(&mut count).range(1..=32))
             .labelled_by(label.id);

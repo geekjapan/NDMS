@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Grid, ScrollArea, Sense, Stroke, Ui, Vec2, pos2};
 
 use super::{Chain, PERCENT, Unit, row, theme, wheel};
@@ -196,7 +197,7 @@ pub(super) fn matrix(ui: &mut Ui, controls: &mut Fields<'_>) {
         .id_salt("aurora-matrix")
         .show(ui, |ui| {
             Grid::new("routes").striped(true).show(ui, |ui| {
-                ui.label("Source");
+                ui.label(loc("Source"));
                 for name in MOTION {
                     ui.label(*name);
                 }
@@ -244,7 +245,7 @@ pub(super) fn global(
     let amount = controls.value("modwheel");
     let modulates = "Mod wheel · a source in the matrix";
     controls.wheels(ui, pitch_wheel, pitch, amount, modulates);
-    ui.collapsing("Global", |ui| {
+    ui.collapsing(loc("Global"), |ui| {
         ui.horizontal_wrapped(|ui| {
             controls.chips(ui, "mono", "", &["Poly", "Mono"]);
         });
@@ -254,7 +255,7 @@ pub(super) fn global(
             controls.number(ui, "outpan", "Pan", Unit::Pan);
         });
     });
-    egui::CollapsingHeader::new("Macros")
+    egui::CollapsingHeader::new(loc("Macros"))
         .id_salt(show_macros)
         .default_open(show_macros)
         .show(ui, |ui| {
@@ -293,7 +294,7 @@ pub(super) fn global(
                         .button(text)
                         .on_hover_text("Click for next target, right-click for previous");
                     let mut next = cycle(&button, current, MACRO_TARGETS.len());
-                    let menu = ui.menu_button("Target", |ui| {
+                    let menu = ui.menu_button(loc("Target"), |ui| {
                         for (i, (name, _)) in MACRO_TARGETS.iter().enumerate() {
                             if ui.selectable_value(&mut next, i, *name).clicked() {
                                 ui.close();

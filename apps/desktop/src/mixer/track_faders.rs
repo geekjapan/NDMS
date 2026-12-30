@@ -4,8 +4,6 @@
 
 use std::sync::{Arc, Weak};
 
-use eframe::egui::accesskit::{Action, ActionData};
-
 use ndms_engine::{MixTarget, MixerAutomation, NodeId, prepare_mixer_automation};
 use ndms_project::ProjectDocument;
 use ndms_remote::Fader;
@@ -21,6 +19,11 @@ pub(super) fn take_touch(ctx: &egui::Context, stamp: Stamp) -> Option<(Fader, f6
         .flatten()
         .filter(|(owner, ..)| *owner == stamp)
         .map(|(_, fader, value)| (fader, value))
+}
+
+/// Hold a fader in the running mix until its edit is committed.
+pub(super) fn preview_touch(ui: &Ui, stamp: Stamp, fader: Fader, value: f64) {
+    ui.data_mut(|data| data.insert_temp(Id::new(TOUCH), Some((stamp, fader, value))));
 }
 
 pub(super) fn automated(
@@ -171,7 +174,7 @@ impl Target {
                 Self::Gain => Fader::Volume(track),
                 Self::Pan => Fader::Pan(track),
             };
-            ui.data_mut(|data| data.insert_temp(Id::new(TOUCH), Some((stamp, fader, value))));
+            preview_touch(ui, stamp, fader, value);
             return None;
         }
         (preview?.start == value
@@ -326,37 +329,7 @@ pub(super) fn compact_gain(
             10.0_f64.powf(db / 20.0).min(1.5)
         };
     } else {
-        let focused = response.has_focus();
-        if focused {
-            ui.memory_mut(|memory| {
-                memory.set_focus_lock_filter(
-                    response.id,
-                    egui::EventFilter {
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        ..Default::default()
-                    },
-                );
-            });
-        }
-        let (steps, typed) = ui.input(|input| {
-            let mut up = input.num_accesskit_action_requests(response.id, Action::Increment);
-            let mut down = input.num_accesskit_action_requests(response.id, Action::Decrement);
-            if focused {
-                up += input.num_presses(egui::Key::ArrowRight)
-                    + input.num_presses(egui::Key::ArrowUp);
-                down += input.num_presses(egui::Key::ArrowLeft)
-                    + input.num_presses(egui::Key::ArrowDown);
-            }
-            let typed = input
-                .accesskit_action_requests(response.id, Action::SetValue)
-                .filter_map(|request| match request.data {
-                    Some(ActionData::NumericValue(value)) if value.is_finite() => Some(value),
-                    _ => None,
-                })
-                .last();
-            (up as f64 - down as f64, typed)
-        });
+        let (steps, typed) = numeric::keyboard_steps(ui, &response);
         if let Some(typed) = typed {
             value = typed.clamp(0.0, 1.5);
             response.mark_changed();
@@ -423,18 +396,7 @@ pub(super) fn compact_gain(
         info.current_text_value = Some(format!("{value:.2} ×\n{readings}"));
         info
     });
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_min_numeric_value(0.0);
-        node.set_max_numeric_value(1.5);
-        node.set_numeric_value_step(0.01);
-        node.add_action(Action::SetValue);
-        if value < 1.5 {
-            node.add_action(Action::Increment);
-        }
-        if value > 0.0 {
-            node.add_action(Action::Decrement);
-        }
-    });
+    numeric::describe_steps(ui, &response, value, [0.0, 1.5]);
     let response = response.on_hover_text(format!(
         "Drag to set gain. Double-click to reset.\n{readings}"
     ));

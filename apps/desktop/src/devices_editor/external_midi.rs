@@ -8,6 +8,7 @@ use crate::playback::{
     Playback,
     external_midi::{Status, outputs},
 };
+use crate::settings::loc;
 use ndms_io::{MidiInventory, MidiPortInfo};
 use ndms_session::{
     ExternalMidiDestination as Destination, MidiOutputRoleEdit as RoleEdit, external_midi_role,
@@ -145,7 +146,7 @@ impl Editor {
                         select(Destination::Role { id: id.to_owned() });
                     }
                 }
-                if ui.button("Manage roles…").clicked() {
+                if ui.button(loc("Manage roles…")).clicked() {
                     self.roles = Some(Roles::default());
                     ui.close();
                 }
@@ -157,7 +158,7 @@ impl Editor {
                     ui.add_enabled(false, egui::Button::selectable(true, &label));
                 }
                 if self.ports.is_empty() {
-                    ui.weak("No outputs connected");
+                    ui.weak(loc("No outputs connected"));
                 }
                 for port in &self.ports {
                     let id = port.id.to_string();
@@ -171,7 +172,7 @@ impl Editor {
                     }
                 }
                 let none = role.is_none() && route.is_some() && output.is_empty();
-                if ui.selectable_label(none, "None").clicked() && !none {
+                if ui.selectable_label(none, loc("None")).clicked() && !none {
                     select(Destination::None);
                 }
             })
@@ -209,7 +210,7 @@ impl Editor {
         {
             self.connection(ui, chain, id);
         } else {
-            ui.label(theme::secondary("Not connected"));
+            ui.label(theme::secondary(loc("Not connected")));
         }
         if let Some(roles) = &mut self.roles
             && roles.show(ui.ctx(), chain, &self.ports, self.busy, commands)

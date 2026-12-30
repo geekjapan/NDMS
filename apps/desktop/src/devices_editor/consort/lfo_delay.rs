@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
+use crate::settings::loc;
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -31,7 +32,7 @@ pub(super) fn show(
         return;
     };
     ui.horizontal_wrapped(|ui| {
-        ui.strong("LFO");
+        ui.strong(loc("LFO"));
         patch.indicator(ui, &[O(1)]);
         patch.indicator(ui, &[I(1)]);
         controls.options(ui, wave);

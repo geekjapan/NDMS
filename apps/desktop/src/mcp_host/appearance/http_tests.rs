@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ndms_project::ProjectDocument;
@@ -42,7 +42,6 @@ pub(crate) fn call(
     app.tick_mcp(ctx);
     app.sync_mcp_grants().unwrap();
     let address = app.mcp.server.as_ref().unwrap().local_addr();
-    let timeout = Duration::from_secs(10);
     thread::scope(|scope| {
         let handle = scope.spawn(move || {
             request(
@@ -51,8 +50,7 @@ pub(crate) fn call(
                 json!({"name":tool,"arguments":arguments}),
             )
         });
-        let deadline = Instant::now() + timeout;
-        while !handle.is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() {
             app.tick_mcp(ctx);
             review(app);
             thread::sleep(Duration::from_millis(2));
@@ -63,7 +61,8 @@ pub(crate) fn call(
 
 pub(in crate::mcp_host) fn request(address: SocketAddr, method: &str, params: Value) -> Value {
     assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
-    let timeout = Duration::from_secs(10);
+    // The server ends an unanswered owner review after 90 seconds. Wait for that answer.
+    let timeout = Duration::from_secs(100);
     let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
     let mut stream = TcpStream::connect_timeout(&address, timeout).unwrap();
     stream.set_read_timeout(Some(timeout)).unwrap();
@@ -91,16 +90,19 @@ pub(in crate::mcp_host) fn publishes(app: &mut Desktop, name: &str) -> bool {
         .any(|tool| tool["name"] == name)
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn result(reply: &Value) -> Value {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn assert_disabled(reply: &Value) {
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
     assert_eq!(reply["error"]["message"], "Unknown or disabled tool");
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn assert_declined(reply: &Value) {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::collections::BTreeSet;
 
 use eframe::egui::{self, DragValue, Rect, Sense, Ui, pos2, vec2};
@@ -18,7 +19,7 @@ pub(super) fn show(ui: &mut Ui, draft: &mut Draft, offset: Option<f64>) {
     let default = draft.map["defaultArticulationId"].as_u64().unwrap_or(0);
     let next = next_id(&draft.map);
     let mut set_default = default;
-    egui::ComboBox::from_label("Default articulation")
+    egui::ComboBox::from_label(loc("Default articulation"))
         .selected_text(
             entries
                 .iter()
@@ -26,7 +27,7 @@ pub(super) fn show(ui: &mut Ui, draft: &mut Draft, offset: Option<f64>) {
                 .map_or_else(|| "None".into(), articulation_label),
         )
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut set_default, 0, "None");
+            ui.selectable_value(&mut set_default, 0, loc("None"));
             for entry in entries {
                 if let Some(id) = entry["id"].as_u64() {
                     ui.selectable_value(&mut set_default, id, articulation_label(entry));
@@ -34,12 +35,14 @@ pub(super) fn show(ui: &mut Ui, draft: &mut Draft, offset: Option<f64>) {
             }
         })
         .response
-        .on_hover_text("This articulation plays when a note has no available articulation.");
+        .on_hover_text(loc(
+            "This articulation plays when a note has no available articulation.",
+        ));
     let mut edit = None;
     ui.horizontal_wrapped(|ui| {
         let can_add = next.is_some() && entries.len() < MAX_ARTICULATIONS;
         if ui
-            .add_enabled(can_add, egui::Button::new("Add articulation"))
+            .add_enabled(can_add, egui::Button::new(loc("Add articulation")))
             .clicked()
         {
             edit = Some(Change::Add);
@@ -47,7 +50,7 @@ pub(super) fn show(ui: &mut Ui, draft: &mut Draft, offset: Option<f64>) {
         if ui
             .add_enabled(
                 can_add && entries.get(draft.selected).is_some_and(Value::is_object),
-                egui::Button::new("Copy articulation"),
+                egui::Button::new(loc("Copy articulation")),
             )
             .clicked()
         {
@@ -56,7 +59,7 @@ pub(super) fn show(ui: &mut Ui, draft: &mut Draft, offset: Option<f64>) {
         if ui
             .add_enabled(
                 !entries.is_empty(),
-                egui::Button::new("Remove articulation"),
+                egui::Button::new(loc("Remove articulation")),
             )
             .clicked()
         {
@@ -199,7 +202,7 @@ fn next_id(map: &Value) -> Option<u16> {
 
 fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: Option<f64>) {
     if !entry.is_object() {
-        ui.colored_label(role("Warning"), "Invalid articulation");
+        ui.colored_label(role("Warning"), loc("Invalid articulation"));
         return;
     }
     text(ui, &mut entry["name"], "Articulation name");
@@ -207,13 +210,15 @@ fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: 
     let mut active = enabled(entry);
     if ui
         .checkbox(&mut active, "Enabled")
-        .on_hover_text("Disabled articulations fall back to the default during playback.")
+        .on_hover_text(loc(
+            "Disabled articulations fall back to the default during playback.",
+        ))
         .changed()
     {
         entry["enabled"] = json!(active);
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label("Colour");
+        ui.label(loc("Colour"));
         let mut colour = swatch(entry).to_srgba_unmultiplied();
         if ui
             .color_edit_button_srgba_unmultiplied(&mut colour)
@@ -222,12 +227,12 @@ fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: 
             let [r, g, b, a] = colour;
             entry["colorArgb"] = json!(u32::from_be_bytes([a, r, g, b]));
         }
-        if ui.small_button("Reset colour").clicked() {
+        if ui.small_button(loc("Reset colour")).clicked() {
             entry["colorArgb"] = Value::Null;
         }
         let mut selected = entry["groupId"].as_u64().unwrap_or(0);
         let previous = selected;
-        egui::ComboBox::from_label("Group")
+        egui::ComboBox::from_label(loc("Group"))
             .selected_text(
                 groups
                     .iter()
@@ -235,7 +240,7 @@ fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: 
                     .map_or("No group", |(_, label)| label.as_str()),
             )
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut selected, 0, "No group");
+                ui.selectable_value(&mut selected, 0, loc("No group"));
                 for (id, label) in groups {
                     ui.selectable_value(&mut selected, *id, label);
                 }
@@ -245,7 +250,7 @@ fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: 
         }
     });
     let trigger = entry["trigger"].as_str().unwrap_or("latching");
-    egui::ComboBox::from_label("Trigger")
+    egui::ComboBox::from_label(loc("Trigger"))
         .selected_text(match trigger { "latching" => "Latching", "momentary" => "Momentary", other => other })
         .show_ui(ui, |ui| {
             for (kind, label) in [("latching", "Latching"), ("momentary", "Momentary")] {
@@ -253,7 +258,7 @@ fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: 
                     entry["trigger"] = json!(kind);
                 }
             }
-        }).response.on_hover_text("Latching sends the switch when the technique changes. Momentary holds the switch with each note.");
+        }).response.on_hover_text(loc("Latching sends the switch when the technique changes. Momentary holds the switch with each note."));
     ui.horizontal_wrapped(|ui| {
         milliseconds(
             ui,
@@ -272,7 +277,7 @@ fn edit_entry(ui: &mut Ui, entry: &mut Value, groups: &[(u64, String)], offset: 
     });
     let extra = number(&entry["noteOffsetMs"]);
     if !active {
-        ui.label("Disabled");
+        ui.label(loc("Disabled"));
     } else if let Some(track) = offset {
         ui.label(timing("Effective note offset", track, extra));
     } else {
@@ -337,12 +342,12 @@ fn order_controls(ui: &mut Ui, item: &str, index: usize, len: usize) -> Option<u
 }
 
 fn edit_actions(ui: &mut Ui, field: &mut Value, colour: egui::Color32) {
-    ui.label("MIDI actions");
+    ui.label(loc("MIDI actions"));
     let len = array(field).len();
     if ui
         .add_enabled(
             len < MAX_ACTIONS && (field.is_null() || field.is_array()),
-            egui::Button::new("Add MIDI action"),
+            egui::Button::new(loc("Add MIDI action")),
         )
         .clicked()
     {
@@ -362,7 +367,7 @@ fn edit_actions(ui: &mut Ui, field: &mut Value, colour: egui::Color32) {
     for (index, action) in actions.iter_mut().enumerate() {
         if !action.is_object() {
             // ArticulationMapManager.cs:786,817
-            ui.colored_label(role("Warning"), "Invalid MIDI action");
+            ui.colored_label(role("Warning"), loc("Invalid MIDI action"));
             continue;
         }
         ui.push_id(index, |ui| {
@@ -382,7 +387,7 @@ fn edit_actions(ui: &mut Ui, field: &mut Value, colour: egui::Color32) {
                         }
                     })
                     .response
-                    .on_hover_text("Actions are sent in this order.");
+                    .on_hover_text(loc("Actions are sent in this order."));
                 let mut channel = action["channel"].as_u64().unwrap_or(0);
                 if ui
                     .add(
@@ -396,9 +401,9 @@ fn edit_actions(ui: &mut Ui, field: &mut Value, colour: egui::Color32) {
                                 }
                             }),
                     )
-                    .on_hover_text(
+                    .on_hover_text(loc(
                         "0 follows the note's channel. 1–16 explicitly select a MIDI channel.",
-                    )
+                    ))
                     .changed()
                 {
                     action["channel"] = json!((channel != 0).then_some(channel));
@@ -433,7 +438,7 @@ fn edit_actions(ui: &mut Ui, field: &mut Value, colour: egui::Color32) {
                 if let Some(to) = order_controls(ui, "action", index, count) {
                     change = Some((index, Some(to)));
                 }
-                if ui.small_button("Remove action").clicked() {
+                if ui.small_button(loc("Remove action")).clicked() {
                     change = Some((index, None));
                 }
             });

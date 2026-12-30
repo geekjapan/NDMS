@@ -1165,3 +1165,25 @@ fn shutter_map_offers_pattern_out_only_as_a_source_and_changes_the_synth_audio()
             .any(|(_, node)| node.label() == Some("Pattern Out"))
     );
 }
+
+#[test]
+fn f2154_a_click_on_a_cv_out_leads_to_the_choice_of_a_parameter() {
+    let mut session = ProjectSession::new(project(json!([{
+        "type":1, "name":"Track", "modulators":[{"id":3,"kind":4}],
+        "instrument":{"kind":6,"name":"Volt"}
+    }])));
+    let mut graph = Surface::new(&session);
+    let out = graph.click(&session, "Macro 3 · CV out");
+    assert!(out.commands.is_empty());
+    graph.frame(&session, vec![]);
+    let input = graph.click(&session, "Volt · CV parameter input");
+    assert!(input.commands.is_empty());
+    graph.frame(&session, vec![]);
+    graph.frame(&session, vec![egui::Event::Text("filter 1 freq".into())]);
+    let choice = graph.click(&session, "Filter 1 Freq");
+    assert_eq!(choice.commands.len(), 1);
+    session.apply(session.stamp(), &choice.commands).unwrap();
+    let links = &session.document().manifest()["tracks"][0]["cvLinks"];
+    assert_eq!(links.as_array().unwrap().len(), 1);
+    assert_eq!(links[0]["source"], 3);
+}

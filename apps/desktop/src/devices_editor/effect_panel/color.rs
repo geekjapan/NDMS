@@ -2,6 +2,7 @@
 // Adapted from Nota ColorDeviceBody and ColorSpectrumView at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Stroke, Ui};
 
 use super::{Panel, compact::Controls, physical::Dial};
@@ -109,8 +110,8 @@ fn display(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, compact: boo
         .filter(|mask| (0.0..=4095.0).contains(mask))
         .unwrap_or(0.) as u16;
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(role("Accent"), "Dry");
-        ui.colored_label(tuned_ink(), "Tuned");
+        ui.colored_label(role("Accent"), loc("Dry"));
+        ui.colored_label(tuned_ink(), loc("Tuned"));
         if midi_mask != 0 {
             let notes = NOTES
                 .iter()
@@ -168,7 +169,7 @@ fn note_source(ui: &mut Ui, panel: &mut Panel<'_>, owner: TrackId, current: Opti
         .truncate()
         .selected_text(caption)
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut selected, None, "Manual notes");
+            ui.selectable_value(&mut selected, None, loc("Manual notes"));
             let routes = panel.session.sidechain_routes();
             for (index, track) in tracks.iter().enumerate() {
                 if track["type"] != 1 || panel.session.track_id(index) == Some(owner) {

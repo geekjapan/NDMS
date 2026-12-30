@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Patch document and port conventions adapted from Nota DAW Team and contributors (2026).
 
+use crate::settings::loc;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, LazyLock};
@@ -526,7 +527,7 @@ impl Editor {
                 .collect();
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Find a block")
+                    .hint_text(loc("Find a block"))
                     .desired_width(120.),
             );
             let query = self.search.trim().to_lowercase().replace([' ', '_'], "");
@@ -565,7 +566,7 @@ impl Editor {
                     }
                 });
             if ui
-                .add_enabled(!matches.is_empty(), egui::Button::new("Add block"))
+                .add_enabled(!matches.is_empty(), egui::Button::new(loc("Add block")))
                 .clicked()
             {
                 match graph.add(&self.palette, tools) {
@@ -599,7 +600,7 @@ impl Editor {
             changed |= self.inspector(ui, &mut graph, &id, session, tools);
         }
         if !graph.wires().is_empty() {
-            ui.collapsing("Connections", |ui| {
+            ui.collapsing(loc("Connections"), |ui| {
                 let mut remove = None;
                 for (index, wire) in graph.wires().iter().enumerate() {
                     ui.push_id(index, |ui| {
@@ -607,7 +608,7 @@ impl Editor {
                             let from = wire["from"].as_str().unwrap_or_default();
                             let to = wire["to"].as_str().unwrap_or_default();
                             ui.label(format!("{from} → {to}"));
-                            if ui.button("Remove connection").clicked() {
+                            if ui.button(loc("Remove connection")).clicked() {
                                 remove = Some(index);
                             }
                         });
@@ -646,7 +647,7 @@ impl Editor {
         if let Some(error) = self.error {
             ui.colored_label(theme::role("Danger"), error);
         }
-        if ui.button("Show as script").clicked() {
+        if ui.button(loc("Show as script")).clicked() {
             self.show_script = true;
         }
         if self.preview.is_none() && (!source.is_empty() || self.show_script) {
@@ -702,7 +703,7 @@ impl Editor {
         let kind = block["type"].as_str().expect("checked block type");
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{id} · {kind}"));
-            if ui.button("Remove block").clicked() {
+            if ui.button(loc("Remove block")).clicked() {
                 self.selected = None;
             }
         });
@@ -713,7 +714,7 @@ impl Editor {
         let Some((schema, inputs)) = block_ports(kind, tools) else {
             ui.colored_label(
                 theme::role("Danger"),
-                "This block is unavailable in the tool patch compiler.",
+                loc("This block is unavailable in the tool patch compiler."),
             );
             return false;
         };
@@ -721,7 +722,7 @@ impl Editor {
             let cancel = ui
                 .horizontal_wrapped(|ui| {
                     ui.label(format!("Connect {origin}.{port} to an input"));
-                    ui.button("Cancel connection").clicked()
+                    ui.button(loc("Cancel connection")).clicked()
                 })
                 .inner;
             if cancel {
@@ -808,7 +809,7 @@ impl Editor {
                             .desired_width(135.)
                             .char_limit(32 * 1024),
                     );
-                    if ui.button("Apply value").clicked()
+                    if ui.button(loc("Apply value")).clicked()
                         || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         match input.parse(text) {
@@ -817,7 +818,7 @@ impl Editor {
                         }
                     }
                 }
-                if ui.button("Clear value").clicked() {
+                if ui.button(loc("Clear value")).clicked() {
                     update = Some((field.clone(), None));
                 }
             });

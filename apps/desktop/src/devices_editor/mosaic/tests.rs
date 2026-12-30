@@ -9,7 +9,9 @@ use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::json;
 
 use super::*;
+mod drops;
 mod picker;
+mod sounds;
 use crate::devices_editor::{
     DeviceEditor,
     tests::{find_text_position, frame_with_events_at_height, test_context, text_position},
@@ -854,6 +856,52 @@ fn mosaic_waveform_edits_four_markers_with_undo_and_persistence() {
     let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
     assert_eq!(read(&reopened, 0), expected);
     assert_eq!(read(&reopened, 1), defaults);
+}
+
+/// MosaicWaveSection.cs 73 and 74 writes "Loading…" inside the view, whose size is fixed.
+#[test]
+fn f1121_what_follows_the_mosaic_waveform_stays_in_place_when_it_arrives() {
+    use crate::devices_editor::tests::find_text_position;
+    use ndms_session::MosaicLoop;
+
+    let cases = [
+        (MosaicLoop::Off, ["Sample start", "Sample end"]),
+        (MosaicLoop::PingPong, ["Sample end", "Loop end"]),
+    ];
+    for (mode, markers) in cases {
+        let mut h = Harness::new();
+        let edit = Command::EditMosaic {
+            track: h.track,
+            edit: MosaicEdit::Zone {
+                index: 0,
+                changes: Some(MosaicZoneEdit {
+                    loop_mode: Some(mode),
+                    ..Default::default()
+                }),
+            },
+        };
+        h.session.apply(h.session.stamp(), &[edit]).unwrap();
+        // Tall enough for the whole card.
+        let mut draw = || {
+            let (ctx, editor) = (&h.ctx, &mut h.editor);
+            frame_with_events_at_height(ctx, editor, &h.session, h.track, vec![], 4000.0)
+                .0
+                .shapes
+        };
+        let loading = draw();
+        text_position(&loading, "Loading waveform…");
+        let below = |shapes: &[_]| markers.map(|text| text_position(shapes, text).y);
+        let before = below(&loading);
+        let loaded = loop {
+            let shapes = draw();
+            if find_text_position(&shapes, "Loading waveform…").is_none() {
+                break shapes;
+            }
+            std::thread::yield_now();
+        };
+        assert!(find_text_position(&loaded, "Waveform unavailable").is_none());
+        assert_eq!(below(&loaded), before);
+    }
 }
 
 #[test]

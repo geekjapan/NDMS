@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 use ndms_mcp::{ControllerAction, HostRequestError};
@@ -35,7 +36,7 @@ impl Inputs {
         let Some(inventory) = prefs.midi_devices() else {
             return;
         };
-        ui.small("Choose performance inputs in MIDI settings. Sharing here includes their names, notes and CCs. Listening changes also affect playback and recording.");
+        ui.small(loc("Choose performance inputs in MIDI settings. Sharing here includes their names, notes and CCs. Listening changes also affect playback and recording."));
         for port in inventory
             .inputs
             .iter()

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{Context, Ui};
@@ -51,7 +52,7 @@ impl Draft {
                 }
                 Err(TryRecvError::Empty) => {
                     ui.spinner();
-                    ui.label("Checking syntax…");
+                    ui.label(loc("Checking syntax…"));
                     return;
                 }
                 Err(TryRecvError::Disconnected) => Err("Syntax check stopped.".into()),
@@ -60,7 +61,7 @@ impl Draft {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Check syntax")
-                .on_hover_text("Compile without running or saving")
+                .on_hover_text(loc("Compile without running or saving"))
                 .clicked()
             {
                 self.error_line = None;
@@ -71,9 +72,8 @@ impl Draft {
             }
             if let Some(Check::Finished(result)) = &self.check {
                 match result {
-                    Ok(()) => {
-                        ui.colored_label(theme::role("Success"), "Syntax checked. Nothing ran.")
-                    }
+                    Ok(()) => ui
+                        .colored_label(theme::role("Success"), loc("Syntax checked. Nothing ran.")),
                     Err(error) => ui.colored_label(theme::role("Danger"), display_source(error)),
                 };
             }

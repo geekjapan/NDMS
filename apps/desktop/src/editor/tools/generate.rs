@@ -6,6 +6,7 @@ mod generators;
 mod random;
 mod transforms;
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 
@@ -351,8 +352,8 @@ impl Generate {
         }
         ui.horizontal_wrapped(|ui| {
             let kind = self.generator;
-            ui.selectable_value(&mut self.generator, true, "Generators");
-            ui.selectable_value(&mut self.generator, false, "Transforms");
+            ui.selectable_value(&mut self.generator, true, loc("Generators"));
+            ui.selectable_value(&mut self.generator, false, loc("Transforms"));
             if kind != self.generator {
                 self.tool = None;
                 self.cancel();
@@ -411,13 +412,13 @@ impl Generate {
                         .prefix("Seed "),
                 );
                 changed |= response
-                    .on_hover_text("Repeat a tool result with the same seed")
+                    .on_hover_text(loc("Repeat a tool result with the same seed"))
                     .changed();
-                if ui.button("New seed").clicked() {
+                if ui.button(loc("New seed")).clicked() {
                     this.seed = random::reroll_seed(max_seed);
                     changed = true;
                 }
-                if ui.button("Reset").clicked()
+                if ui.button(loc("Reset")).clicked()
                     && let Some(tool) = this.tool
                 {
                     this.values.remove(&tool);
@@ -427,7 +428,9 @@ impl Generate {
                 changed |= ui
                     .selectable_value(&mut this.add, false, "Replace")
                     .changed();
-                changed |= ui.selectable_value(&mut this.add, true, "Add").changed();
+                changed |= ui
+                    .selectable_value(&mut this.add, true, loc("Add"))
+                    .changed();
             });
             if let Some(index) = this.tool {
                 let tool = &catalog::TOOLS[index];
@@ -521,9 +524,9 @@ impl Generate {
         ui.horizontal_wrapped(|ui| {
             let can_apply = matches!(&self.preview, Some(Ok(preview)) if !preview.edits.is_empty());
             apply = ui
-                .add_enabled(can_apply, egui::Button::new("Apply"))
+                .add_enabled(can_apply, egui::Button::new(loc("Apply")))
                 .clicked();
-            if ui.button("Cancel").clicked() {
+            if ui.button(loc("Cancel")).clicked() {
                 self.close();
             }
             match &self.preview {
@@ -568,7 +571,7 @@ impl Generate {
         selected: &mut BTreeSet<NoteId>,
     ) -> bool {
         let mut changed = false;
-        ui.collapsing("Clip scope", |ui| {
+        ui.collapsing(loc("Clip scope"), |ui| {
             changed |= ui
                 .checkbox(&mut self.whole_selection, "Whole selected clips")
                 .changed();

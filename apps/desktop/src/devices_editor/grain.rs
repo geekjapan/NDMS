@@ -2,6 +2,7 @@
 // Adapted from Nota's GrainInstrumentCard.cs and GrainWaveViz.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, Layout, Ui};
@@ -205,14 +206,14 @@ impl Editor {
                 });
             };
             let rail = |ui: &mut Ui, controls: &mut Controls<'_>| {
-                ui.label(theme::strong("Read", 12.0));
+                ui.label(theme::strong(loc("Read"), 12.0));
                 controls.select(ui, "scanmode", "Mode", MODES);
                 ui.horizontal_wrapped(|ui| {
                     controls.number(ui, "position", "Position", Scale::PERCENT);
                     controls.number(ui, "scan", "Scan speed", Scale::Linear(-4.0, 4.0, "×", 2));
                     controls.number(ui, "spray", "Spray", Scale::PERCENT);
                 });
-                ui.label(theme::strong("Output", 12.0));
+                ui.label(theme::strong(loc("Output"), 12.0));
                 ui.horizontal_wrapped(|ui| {
                     controls.number(ui, "volume", "Volume", Scale::PERCENT);
                     controls.number(ui, "drywet", "Dry/Wet", Scale::PERCENT);

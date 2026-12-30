@@ -493,8 +493,8 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize, 
     });
     if any {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(role("TextTertiary"), "Input");
-            ui.colored_label(role("TextSecondary"), "Output");
+            ui.colored_label(role("TextTertiary"), crate::settings::loc("Input"));
+            ui.colored_label(role("TextSecondary"), crate::settings::loc("Output"));
         });
     } else {
         ui.label("No live spectrum");
@@ -732,7 +732,7 @@ fn time(ui: &mut Ui, panel: &Panel<'_>, band: usize, height: f32) {
     if any {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(role("TextTertiary"), "Band input");
-            ui.colored_label(role("TextPrimary"), "Detector");
+            ui.colored_label(role("TextPrimary"), crate::settings::loc("Detector"));
         });
     } else {
         ui.label("No live detector envelope");

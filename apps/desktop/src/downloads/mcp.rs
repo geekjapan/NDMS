@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     collections::BTreeSet,
     io,
@@ -66,7 +67,7 @@ impl Downloads {
         let old_sources = self.mcp.sources.clone();
         let old_install = self.mcp.install;
         let old_remove = self.mcp.remove;
-        ui.label("MCP downloads");
+        ui.label(loc("MCP downloads"));
         ui.horizontal_wrapped(|ui| {
             for source in [
                 DownloadSource::Skills,
@@ -91,7 +92,7 @@ impl Downloads {
             }
         });
         if self.mcp.sources.contains(&DownloadSource::Skills) {
-            ui.small("Shares the catalog listing and verified reference text from the Nota skill registry.");
+            ui.small(loc("Shares the catalog listing and verified reference text from the Nota skill registry."));
         }
         let local = self.catalog.as_ref().is_some_and(local_catalog);
         let any = !self.mcp.sources.is_empty() && self.store.is_some();
@@ -110,7 +111,9 @@ impl Downloads {
             egui::Checkbox::new(&mut self.mcp.remove, "Review removal requests"),
         );
         if any && !local {
-            ui.label("Select a catalog file in Downloads to review install requests.");
+            ui.label(loc(
+                "Select a catalog file in Downloads to review install requests.",
+            ));
         }
         if old_sources != self.mcp.sources
             || old_install != self.mcp.install
@@ -344,7 +347,7 @@ impl Downloads {
                 } else {
                     "MCP install request"
                 });
-                ui.label("Select the packages you want to approve.");
+                ui.label(loc("Select the packages you want to approve."));
                 egui::ScrollArea::vertical()
                     .max_height(330.)
                     .show(ui, |ui| {
@@ -387,7 +390,7 @@ impl Downloads {
                         button
                     };
                     let accept = ui.add_enabled(count > 0, button).clicked();
-                    let decline = ui.button("Decline").clicked();
+                    let decline = ui.button(loc("Decline")).clicked();
                     (accept, decline)
                 })
                 .inner
@@ -402,7 +405,7 @@ impl Downloads {
             return true;
         }
         if let Some(worker) = &self.mcp.worker {
-            egui::Window::new("MCP package operation")
+            egui::Window::new(loc("MCP package operation"))
                 .id(Id::new("mcp-download-progress"))
                 .collapsible(false)
                 .show(ctx, |ui| {
@@ -418,7 +421,7 @@ impl Downloads {
                     } else {
                         ui.spinner();
                     }
-                    if ui.button("Cancel operation").clicked() {
+                    if ui.button(loc("Cancel operation")).clicked() {
                         worker.cancel.cancel();
                     }
                 });

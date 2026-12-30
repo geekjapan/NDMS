@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::time::Instant;
 
 use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
@@ -81,29 +82,34 @@ impl Status {
         let action = match self {
             Self::Loading => {
                 ui.spinner();
-                ui.label(secondary("Loading plug-in for playback…"));
-                ui.button("Cancel").clicked().then_some(Action::GiveUp)
+                ui.label(secondary(loc("Loading plug-in for playback…")));
+                ui.button(loc("Cancel")).clicked().then_some(Action::GiveUp)
             }
             Self::TimedOut => {
-                ui.colored_label(role("Warning"), "Plug-in isn't responding.");
-                match ui.button("Keep waiting").clicked() {
+                ui.colored_label(role("Warning"), loc("Plug-in isn't responding."));
+                match ui.button(loc("Keep waiting")).clicked() {
                     true => Some(Action::KeepWaiting),
-                    false => ui.button("Give up").clicked().then_some(Action::GiveUp),
+                    false => ui
+                        .button(loc("Give up"))
+                        .clicked()
+                        .then_some(Action::GiveUp),
                 }
             }
             Self::Ready => {
-                ui.label(secondary("Plug-in ready for playback."));
+                ui.label(secondary(loc("Plug-in ready for playback.")));
                 return None;
             }
             Self::Attaching => {
                 ui.spinner();
-                ui.label(secondary("Connecting plug-in to playback…"));
+                ui.label(secondary(loc("Connecting plug-in to playback…")));
                 None
             }
             Self::Failed(reason) => {
-                ui.colored_label(role("Warning"), "Plug-in couldn't load for playback.");
+                ui.colored_label(role("Warning"), loc("Plug-in couldn't load for playback."));
                 ui.label(secondary(reason));
-                ui.button("Try again").clicked().then_some(Action::Retry)
+                ui.button(loc("Try again"))
+                    .clicked()
+                    .then_some(Action::Retry)
             }
         };
         ui.label(secondary(if instrument {
@@ -2476,6 +2482,7 @@ pub(super) mod tests {
             inserts: inserts.clone(),
             custom: Default::default(),
             policy: StreamingPolicy::Memory,
+            warps: Default::default(),
             lookahead: None,
             render_workers: None,
         };

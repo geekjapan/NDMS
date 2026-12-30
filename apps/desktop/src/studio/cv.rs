@@ -48,17 +48,19 @@ pub(super) fn show(
         .and_then(|track| Some((track, session.track_index(track)?)))
         .and_then(|(id, index)| Some((id, project_tracks(session).get(index)?)));
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
-        ui.label(theme::strong("CV sends", 13.0));
+        ui.label(theme::strong(crate::settings::loc("CV sends"), 13.0));
         let mut displayed = false;
         if let Some((track, node)) = selected {
             displayed |= show_links(ui, session, ports, CvOwner::Track { track }, node, input);
         }
         if !array(&master["cvLinks"]).is_empty() {
-            ui.label(theme::secondary("Master CV sends"));
+            ui.label(theme::secondary(crate::settings::loc("Master CV sends")));
             displayed |= show_links(ui, session, ports, CvOwner::Master, master, input);
         }
         if !displayed {
-            ui.label(theme::secondary("No CV sends on this track."));
+            ui.label(theme::secondary(crate::settings::loc(
+                "No CV sends on this track.",
+            )));
         }
     });
 }
@@ -120,8 +122,10 @@ fn show_links(
                 });
             } else {
                 ui.label(
-                    theme::secondary("Routing unavailable for this endpoint.")
-                        .color(theme::role("Warning")),
+                    theme::secondary(crate::settings::loc(
+                        "Routing unavailable for this endpoint.",
+                    ))
+                    .color(theme::role("Warning")),
                 );
             }
         });

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_session::{AutomationTarget, DeviceKind, RackCustomParameter, RackEdit, Stamp, TrackId};
 use std::sync::Arc;
@@ -103,7 +104,7 @@ impl RackEditor<'_> {
             self.session.custom_rack_layout(self.rack),
             fingerprint,
         ));
-        ui.collapsing("Edit source", |ui| {
+        ui.collapsing(loc("Edit source"), |ui| {
             let mut draft = ui
                 .data_mut(|data| data.remove_temp::<String>(draft_id))
                 .unwrap_or_else(|| review.source.clone());
@@ -130,7 +131,7 @@ impl RackEditor<'_> {
                     source: draft.clone(),
                 });
             }
-            if !ui.button("Discard edits").clicked() && draft != review.source {
+            if !ui.button(loc("Discard edits")).clicked() && draft != review.source {
                 ui.data_mut(|data| data.insert_temp(draft_id, draft));
             }
         });

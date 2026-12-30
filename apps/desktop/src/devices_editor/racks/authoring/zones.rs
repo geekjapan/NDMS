@@ -2,13 +2,13 @@
 // Rack range and probe interactions follow Nota DAW at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{self, Color32, Key, Rect, Sense, Stroke, Ui, vec2};
+use eframe::egui::{self, Color32, Sense, Stroke, Ui, vec2};
 use ndms_engine::RackControl;
 use ndms_racks::RackKind;
 use ndms_session::{RackEdit, Stamp};
 
 use super::{ChainDetails, RackControls, RackEditor};
-use crate::devices_editor::Audition;
+use crate::devices_editor::range_bar::{Bar, Scale, at, bar, x};
 use crate::theme;
 
 const MAX: f32 = 127.0;
@@ -30,7 +30,7 @@ impl RackControls {
                 ui.label(theme::secondary("Selector follows input level"));
                 self.selector
             } else {
-                let label = ui.label(theme::secondary("Selector"));
+                let label = ui.label(theme::secondary(crate::settings::loc("Selector")));
                 // RackBars.cs:132
                 let ink = theme::role("VizInk");
                 let bar = bar(
@@ -40,6 +40,7 @@ impl RackControls {
                     Bar::Point(self.selector),
                     1.0 / MAX,
                     [ink, ink, theme::role("TextPrimary")],
+                    Scale::SELECTOR,
                 );
                 bar.hold(edit.held(RackControl::Selector), 0);
                 bar.response.labelled_by(label.id).context_menu(|ui| {
@@ -205,6 +206,7 @@ fn zone(
         Bar::Ordered(original.map(|v| v as f32 / MAX)),
         1.0 / MAX,
         inks,
+        Scale::SELECTOR,
     );
     graph.response.labelled_by(label.id);
     let bounds = graph.values.map(|v| (v * MAX).round() as i32);
@@ -219,196 +221,4 @@ fn zone(
         (graph.committed.is_some() && bounds[i] != original[i]).then_some(bounds[i] as u8)
     });
     (bounds, committed)
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Bar {
-    Point(f32),
-    Ordered([f32; 2]),
-    Range([f32; 2]),
-}
-
-#[derive(Clone, Copy)]
-struct Drag {
-    stamp: Stamp,
-    frame: u64,
-    edge: usize,
-    values: [f32; 2],
-}
-
-pub(super) struct BarResponse {
-    pub(super) response: egui::Response,
-    pub(super) axis: Rect,
-    pub(super) values: [f32; 2],
-    pub(super) committed: Option<[f32; 2]>,
-    held: bool,
-}
-
-impl BarResponse {
-    /// Let playback hear a point while the pointer holds it.
-    pub(super) fn hold(&self, audition: Audition, index: usize) {
-        if self.held {
-            let value = f64::from(self.values[0]);
-            audition.number_touch(&self.response.ctx, index, value, false);
-        }
-    }
-}
-
-pub(super) fn bar(
-    ui: &mut Ui,
-    stamp: Stamp,
-    name: &str,
-    bar: Bar,
-    step: f32,
-    [wash, ink, text]: [Color32; 3],
-) -> BarResponse {
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width().max(1.0), 16.0),
-        Sense::click_and_drag(),
-    );
-    let key = response.id.with(name);
-    let axis = rect.shrink2(vec2(4.0_f32.min(rect.width() * 0.25), 0.0));
-    let frame = ui.ctx().cumulative_frame_nr();
-    let original = match bar {
-        Bar::Point(value) => [value; 2],
-        Bar::Ordered(bounds) | Bar::Range(bounds) => bounds,
-    };
-    let point = matches!(bar, Bar::Point(_));
-    let previous = ui.data_mut(|data| {
-        let drag = data.get_temp::<Drag>(key);
-        data.remove::<Drag>(key);
-        drag
-    });
-    let canceled = ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
-    let mut drag =
-        previous.filter(|d| !canceled && d.stamp == stamp && frame.saturating_sub(d.frame) <= 1);
-    let choose = |raw: f32| {
-        if point {
-            0
-        } else if original[0] == original[1] {
-            usize::from(raw >= original[1])
-        } else {
-            usize::from((raw - original[1]).abs() < (raw - original[0]).abs())
-        }
-    };
-    if !canceled
-        && response.drag_started_by(egui::PointerButton::Primary)
-        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-    {
-        drag = Some(Drag {
-            stamp,
-            frame,
-            edge: choose(at(axis, origin.x)),
-            values: original,
-        });
-    }
-    let update = |values: &mut [f32; 2], edge, raw: f32| {
-        let snapped = (raw / step).round() * step;
-        let value = snapped.clamp(0.0, 1.0);
-        if point {
-            *values = [value; 2];
-        } else {
-            values[edge] = match bar {
-                Bar::Ordered(_) if edge == 0 => value.min(values[1]),
-                Bar::Ordered(_) => value.max(values[0]),
-                _ => value,
-            };
-        }
-    };
-    let mut values = original;
-    let mut committed = None;
-    let mut held = false;
-    if let Some(mut drag) = drag
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        update(&mut drag.values, drag.edge, at(axis, pos.x));
-        values = drag.values;
-        if response.dragged_by(egui::PointerButton::Primary) {
-            drag.frame = frame;
-            held = true;
-            ui.data_mut(|data| data.insert_temp(key, drag));
-        } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-            committed = (values != original).then_some(values);
-        }
-    } else if !canceled
-        && response.clicked()
-        && point
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        update(&mut values, 0, at(axis, pos.x));
-        committed = (values != original).then_some(values);
-    } else if response.has_focus() && !canceled {
-        let (edge, delta) = ui.input(|i| {
-            let edge = usize::from(!point && i.modifiers.shift);
-            let delta =
-                i.num_presses(Key::ArrowRight) as f32 - i.num_presses(Key::ArrowLeft) as f32;
-            (edge, delta)
-        });
-        if delta != 0.0 {
-            let raw = values[edge] + delta * step;
-            update(&mut values, edge, raw);
-            committed = (values != original).then_some(values);
-        }
-    }
-    // RackBars.cs:132
-    let ink = if point && held {
-        theme::role("Accent")
-    } else {
-        ink
-    };
-    let [a, b] = values.map(|v| x(axis, v));
-    let line = Rect::from_x_y_ranges(a.min(b)..=a.max(b), rect.top() + 2.0..=rect.bottom() - 2.0);
-    ui.painter().rect_filled(rect, 3, theme::color(theme::WELL));
-    ui.painter().rect_filled(line, 2, wash);
-    for edge in [a, b].into_iter().take(if point { 1 } else { 2 }) {
-        ui.painter()
-            .vline(edge, line.y_range(), Stroke::new(3.0, ink));
-    }
-    if response.has_focus() {
-        ui.painter()
-            .rect_stroke(rect, 3, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
-    }
-    let format_value = |value: f32| {
-        if step == 1.0 / MAX {
-            format!("{:.0}", value * MAX)
-        } else {
-            format!("{:.1}%", value * 100.0)
-        }
-    };
-    let value = if point {
-        format_value(values[0])
-    } else {
-        format!("{}–{}", format_value(values[0]), format_value(values[1]))
-    };
-    if rect.width() > 84.0 {
-        ui.painter().text(
-            rect.right_center() - egui::vec2(8.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
-            &value,
-            egui::FontId::monospace(10.0),
-            text,
-        );
-    }
-    let summary = format!("{name}: {value}");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, &summary));
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(format!(
-            "{summary}\nDrag a handle or use ← →. Shift + ← → adjusts the second handle."
-        ));
-    BarResponse {
-        response,
-        axis,
-        values,
-        committed,
-        held,
-    }
-}
-
-fn at(axis: Rect, x: f32) -> f32 {
-    ((x - axis.left()) / axis.width()).clamp(0.0, 1.0)
-}
-
-fn x(axis: Rect, value: f32) -> f32 {
-    axis.left() + value.clamp(0.0, 1.0) * axis.width()
 }
