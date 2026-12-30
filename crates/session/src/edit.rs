@@ -1230,6 +1230,22 @@ impl<'a> Candidate<'a> {
                 },
                 *replace_bend,
             )?,
+            GenerateNoteVibratoController {
+                clip,
+                notes,
+                controller,
+                depth_percent,
+                delay_ms,
+                fade_ms,
+            } => pitch_expression::generate_controller(
+                self,
+                *clip,
+                notes,
+                *controller,
+                *depth_percent,
+                *delay_ms / 1000.0,
+                *fade_ms / 1000.0,
+            )?,
             StoreNoteLilt { clip, takes } => lilt::store(self, *clip, takes)?,
             SetNoteLiltBypass {
                 clip,
@@ -1426,6 +1442,7 @@ impl<'a> Candidate<'a> {
                     | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
                     | GenerateNoteVibrato { .. }
+                    | GenerateNoteVibratoController { .. }
                     | StoreNoteLilt { .. }
                     | SetNoteLiltBypass { .. }
                     | RemoveNoteLilt { .. }

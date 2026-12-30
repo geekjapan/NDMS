@@ -984,6 +984,16 @@ pub enum Command {
         fade_ms: f64,
         replace_bend: bool,
     },
+    /// Write a manual vibrato depth envelope to an unused continuous MIDI CC lane on `clip`
+    /// (Nota PianoRollView.Vibrato.cs:63-99).
+    GenerateNoteVibratoController {
+        clip: ClipId,
+        notes: Vec<NoteId>,
+        controller: u8,
+        depth_percent: f64,
+        delay_ms: f64,
+        fade_ms: f64,
+    },
     #[serde(skip)]
     StoreNoteLilt {
         clip: ClipId,

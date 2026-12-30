@@ -1959,7 +1959,6 @@ impl Language {
             "Refresh input devices" => "入力デバイスを更新",
             "Select a device" => "デバイスを選択",
             "System default" => "システムの既定",
-            "Selected device unavailable" => "選択したデバイスは利用できません",
             "Select an audio input device to configure its channels." => {
                 "チャンネルを設定するオーディオ入力デバイスを選択してください。"
             }
@@ -2059,6 +2058,19 @@ impl Language {
             "None" => "なし",
             "Clear input" => "入力を解除",
             "Selected device unavailable" => "選択したデバイスは利用できません",
+            "Depth (cents)" => "深さ (セント)",
+            "Depth (%)" => "深さ (%)",
+            "MIDI CC" => "MIDI コントローラー",
+            "Generate vibrato" => "ビブラートを生成",
+            "Use −1 for per-note pitch. Choose a CC for an instrument that responds to a vibrato depth controller." => {
+                "ノートごとのピッチには −1 を使います。ビブラート深さ CC に対応する音源には CC を選んでください。"
+            }
+            "Choose an unused continuous CC and non-overlapping notes in the active clip." => {
+                "現在のクリップ内で重なっていないノートと、未使用の連続 CC を選んでください。"
+            }
+            "No eligible notes. Select a sustained, editable note with no existing bend." => {
+                "対象のノートがありません。十分な長さがあり編集可能なノートを選んでください。"
+            }
             "Move project to Trash?" => "プロジェクトをゴミ箱に移動しますか？",
             "You can restore the project from Project Trash in the Projects tab." => {
                 "プロジェクトタブのプロジェクトのゴミ箱から復元できます。"

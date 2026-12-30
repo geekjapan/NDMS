@@ -17,6 +17,8 @@ pub(super) struct Controls {
     phase: f64,
     delay: f64,
     fade: f64,
+    controller: i32,
+    vibrato_message: Option<String>,
     output: Option<BendOutput>,
     pub(super) lilt: lilt::Lilt,
 }
@@ -29,6 +31,8 @@ impl Default for Controls {
             phase: 0.0,
             delay: 50.0,
             fade: 50.0,
+            controller: -1,
+            vibrato_message: None,
             output: None,
             lilt: lilt::Lilt::default(),
         }
@@ -40,13 +44,19 @@ fn selected<'a>(clips: &ClipSet<'a>, notes: &BTreeSet<NoteId>) -> Vec<RollNote<'
 }
 
 impl Controls {
+    #[cfg(test)]
+    pub(super) fn set_controller_for_test(&mut self, controller: i32) {
+        self.controller = controller;
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         clips: &ClipSet<'_>,
         notes: &BTreeSet<NoteId>,
         out: &mut Vec<Command>,
-    ) {
+    ) -> Option<u16> {
+        let mut opened_cc = None;
         let menu =
             ui.menu_button(loc("Pitch expression"), |ui| {
                 let target = clips.active.target;
@@ -58,30 +68,89 @@ impl Controls {
                         .or_insert_with(Vec::new)
                         .push(note.id);
                 }
-                ui.add(Slider::new(&mut self.depth, 0.0..=100.0).text("Depth (cents)"));
-                ui.add(Slider::new(&mut self.rate, 4.0..=8.0).text("Rate (Hz)"));
-                ui.add(Slider::new(&mut self.phase, -1.0..=1.0).text("Phase (rad)"));
+                let pitch_output = self.controller < 0;
+                ui.add(Slider::new(&mut self.depth, 0.0..=100.0).text(if pitch_output {
+                    loc("Depth (cents)")
+                } else {
+                    loc("Depth (%)")
+                }));
+                ui.add_enabled_ui(pitch_output, |ui| {
+                    ui.add(Slider::new(&mut self.rate, 4.0..=8.0).text("Rate (Hz)"));
+                    ui.add(Slider::new(&mut self.phase, -1.0..=1.0).text("Phase (rad)"));
+                });
                 ui.add(Slider::new(&mut self.delay, 0.0..=1000.0).text("Delay (ms)"));
                 ui.add(Slider::new(&mut self.fade, 10.0..=1000.0).text("Fade (ms)"));
-                for (label, replace_bend) in [
-                    ("Generate vibrato", false),
-                    ("Replace bend with vibrato", true),
-                ] {
-                    if ui.button(label).clicked() {
-                        out.extend(groups.iter().map(|(&clip, notes)| {
-                            Command::GenerateNoteVibrato {
-                                clip,
-                                notes: notes.clone(),
-                                depth_cents: self.depth,
-                                rate_hz: self.rate,
-                                phase: self.phase,
-                                delay_ms: self.delay,
-                                fade_ms: self.fade,
-                                replace_bend,
-                            }
-                        }));
-                        ui.close();
+                ui.add(Slider::new(&mut self.controller, -1..=119).text(loc("MIDI CC")))
+                    .on_hover_text(loc(
+                        "Use −1 for per-note pitch. Choose a CC for an instrument that responds to a vibrato depth controller.",
+                    ));
+                if pitch_output {
+                    for (label, replace_bend) in [
+                        ("Generate vibrato", false),
+                        ("Replace bend with vibrato", true),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.vibrato_message = None;
+                            out.extend(groups.iter().map(|(&clip, notes)| {
+                                Command::GenerateNoteVibrato {
+                                    clip,
+                                    notes: notes.clone(),
+                                    depth_cents: self.depth,
+                                    rate_hz: self.rate,
+                                    phase: self.phase,
+                                    delay_ms: self.delay,
+                                    fade_ms: self.fade,
+                                    replace_bend,
+                                }
+                            }));
+                            ui.close();
+                        }
                     }
+                } else if ui.button(loc("Generate vibrato")).clicked() {
+                    let cc = self.controller as u8;
+                    let all_in_active = !selected.is_empty()
+                        && selected
+                            .iter()
+                            .all(|note| note.clip.target.id == target.id);
+                    if !all_in_active {
+                        self.vibrato_message = Some(
+                            loc("Choose an unused continuous CC and non-overlapping notes in the active clip.")
+                                .into(),
+                        );
+                    } else {
+                        let cmd = Command::GenerateNoteVibratoController {
+                            clip: target.id,
+                            notes: selected.iter().map(|note| note.id).collect(),
+                            controller: cc,
+                            depth_percent: self.depth,
+                            delay_ms: self.delay,
+                            fade_ms: self.fade,
+                        };
+                        match target
+                            .session
+                            .preview(target.session.stamp(), std::slice::from_ref(&cmd))
+                        {
+                            Ok(_) => {
+                                self.vibrato_message = None;
+                                out.push(cmd);
+                                opened_cc = Some(u16::from(cc));
+                                ui.close();
+                            }
+                            Err(err) => {
+                                let msg = if err.to_string().contains("long enough")
+                                    || err.to_string().contains("no eligible")
+                                {
+                                    loc("No eligible notes. Select a sustained, editable note with no existing bend.")
+                                } else {
+                                    loc("Choose an unused continuous CC and non-overlapping notes in the active clip.")
+                                };
+                                self.vibrato_message = Some(msg.into());
+                            }
+                        }
+                    }
+                }
+                if let Some(message) = &self.vibrato_message {
+                    ui.label(message);
                 }
                 ui.separator();
                 let mut editable = selected.iter().filter(|note| note.data()["muted"] != true);
@@ -152,7 +221,9 @@ impl Controls {
             });
         if menu.inner.is_none() {
             self.output = None;
+            self.vibrato_message = None;
         }
+        opened_cc
     }
 }
 

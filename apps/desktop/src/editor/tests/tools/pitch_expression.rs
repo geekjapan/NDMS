@@ -1049,3 +1049,88 @@ fn f0739_session_slot_shows_mpe_lane_toggle_and_edits_below_the_roll() {
     assert!(labels.contains(&"Pressure"));
     assert!(labels.contains(&"Slide"));
 }
+
+/// Nota ClipPropsView.cs:159-192 & PianoRollView.Vibrato.cs:63-99: selecting a CC writes
+/// a manual vibrato envelope to that CC lane and selects it below the piano roll.
+#[test]
+fn f0739_manual_vibrato_to_cc_writes_lane_opens_controller_view_and_rejects_conflicts() {
+    let mut roll = Roll::new();
+    // Lengthen note 2 (pitch 62 at beat 2.0, currently length 0.5) to 1.0 beat so it is
+    // isolated and long enough (0.5s > 0.05 + 2*0.05 = 0.15s at 120 BPM).
+    let note2 = roll.ids(0)[2];
+    roll.apply(&[Command::SetNoteLength {
+        note: note2,
+        length: 1.0,
+    }]);
+    let before = roll.session.document().manifest().clone();
+    assert!(roll.click(roll.at(3.0, 62), Modifiers::NONE).is_empty());
+
+    // Set MIDI CC to 1 (Mod wheel) directly on the editor controls, open Pitch expression,
+    // verify "Replace bend with vibrato" is hidden, and click "Generate vibrato".
+    roll.editor.pitch_expression.set_controller_for_test(1);
+    let (menu_out, _) = roll.control("Pitch expression");
+    let menu_labels: Vec<_> = menu_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect();
+    assert!(!menu_labels.contains(&"Replace bend with vibrato"));
+
+    let commands = roll.control("Generate vibrato").1;
+    assert_eq!(commands.len(), 1);
+    assert!(roll.editor.controller_lanes.roll_open);
+    assert!(!roll.editor.lanes.roll_expression);
+    roll.apply(&commands);
+
+    let lane = &roll.session.document().manifest()["tracks"][0]["midiClips"][0]["controllers"][0];
+    assert_eq!(lane["ctl"], 1);
+    let beats: Vec<f64> = lane["beats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let values: Vec<f64> = lane["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    // Default depth 25%, delay 50ms (0.1 beat), fade 50ms (0.1 beat) on note [2.75, 3.75] at 120 BPM.
+    let expected_beats = [2.85, 2.95, 3.65, 3.75];
+    let expected_values = [0.0, 0.25, 0.25, 0.0];
+    assert_eq!(beats.len(), 4);
+    for (g, e) in beats.iter().zip(expected_beats) {
+        assert!((g - e).abs() < 1e-9, "{beats:?} vs {expected_beats:?}");
+    }
+    for (g, e) in values.iter().zip(expected_values) {
+        assert!((g - e).abs() < 1e-9, "{values:?} vs {expected_values:?}");
+    }
+
+    // Re-running on the same now-occupied CC lane emits no command and shows the error message.
+    assert!(roll.control("Pitch expression").1.is_empty());
+    let (err_out, err_cmds) = roll.control("Generate vibrato");
+    assert!(err_cmds.is_empty());
+    let err_texts: Vec<_> = err_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .collect();
+    assert!(
+        err_texts.contains(
+            &"Choose an unused continuous CC and non-overlapping notes in the active clip."
+        )
+    );
+
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
