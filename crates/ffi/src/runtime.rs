@@ -1175,6 +1175,7 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     pub(crate) fn start_negotiated(
         &mut self,
         negotiation: OutputNegotiation,
