@@ -542,52 +542,56 @@ impl DeviceEditor {
                             self.bypass_checkbox(ui, card, chain, name, edits);
                         }
                     });
-                    if target.child.is_none() {
+                    let mosaic = (stage == DeviceKind::Instrument && builtin == mosaic::KIND)
+                        .then_some(match target.child {
+                            None => Some(mosaic::Target::Track {
+                                track: chain.track,
+                                device: card.id,
+                            }),
+                            Some(ChildAddress::Rack {
+                                outer_chain, chain, ..
+                            }) => Some(mosaic::Target::Rack {
+                                rack: card.id,
+                                outer_chain,
+                                chain,
+                            }),
+                            Some(ChildAddress::Rhythm { .. }) => None,
+                        })
+                        .flatten();
+                    if let Some(target) = mosaic {
+                        self.mosaic
+                            .sounds(ui, session, target, (language, false), edits);
+                    } else if target.child.is_none() {
                         edits.extend(controls::track_preset(ui, card, chain));
                     } else if let Some(address) = target.child
                         && let Some(preset) =
                             controls::child_preset(ui, language, stage, builtin, preset_id)
                         && let Some(patch) = preset.patch(true)
                     {
-                        if preset.id == "mosaic/Init" {
-                            if let ChildAddress::Rack {
-                                outer_chain, chain, ..
-                            } = address
-                            {
-                                let mosaic = mosaic::Target::Rack {
-                                    rack: card.id,
-                                    outer_chain,
-                                    chain,
-                                };
-                                edits.push(mosaic.command(ndms_session::MosaicEdit::ResetCard));
-                                preset_id = None;
-                            }
+                        let values = patch
+                            .values
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(index, value)| Some((index, value?)))
+                            .filter(|(index, _)| address.supports_parameter(builtin, *index))
+                            .collect();
+                        if stage == DeviceKind::Instrument && builtin == super::sampler::KIND {
+                            address.write_sampler(card, None, None, values, edits);
                         } else {
-                            let values = patch
-                                .values
-                                .into_iter()
-                                .enumerate()
-                                .filter_map(|(index, value)| Some((index, value?)))
-                                .filter(|(index, _)| address.supports_parameter(builtin, *index))
-                                .collect();
-                            if stage == DeviceKind::Instrument && builtin == super::sampler::KIND {
-                                address.write_sampler(card, None, None, values, edits);
-                            } else {
-                                address.write(card, chain, values, None, edits);
-                                if let Some(source) = patch.grain_source
-                                    && let ChildAddress::Rack {
-                                        outer_chain, chain, ..
-                                    } = address
-                                {
-                                    edits.push(rack_command(
-                                        card.id,
-                                        outer_chain,
-                                        RackEdit::LoadGrainSource { chain, source },
-                                    ));
-                                }
+                            address.write(card, chain, values, None, edits);
+                            if let Some(source) = patch.grain_source
+                                && let ChildAddress::Rack {
+                                    outer_chain, chain, ..
+                                } = address
+                            {
+                                edits.push(rack_command(
+                                    card.id,
+                                    outer_chain,
+                                    RackEdit::LoadGrainSource { chain, source },
+                                ));
                             }
-                            preset_id = Some(&preset.id);
                         }
+                        preset_id = Some(&preset.id);
                     }
                     egui::TopBottomPanel::bottom(ui.id().with("device-window-status")).show_inside(
                         ui,

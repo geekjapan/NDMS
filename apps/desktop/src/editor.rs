@@ -3353,6 +3353,7 @@ impl Editor {
                 if let Some(gain) = numeric_edit(ui, "Gain", *gain, 0.0..=8.0, 0.01) {
                     out.push(Command::SetClipGain { clip, gain });
                 }
+                clip_pitch(ui, clip, number(&target.data["pitchSemitones"], 0.0), out);
                 let mut reversed = *reverse;
                 if ui
                     .checkbox(&mut reversed, crate::settings::loc("Reverse"))
@@ -4448,6 +4449,33 @@ fn number(value: &Value, default: f64) -> f64 {
         .as_f64()
         .filter(|value| value.is_finite())
         .unwrap_or(default)
+}
+
+/// Whole steps around the clip's rounded pitch (AudioClipEditorView.cs:381, 766).
+fn clip_pitch(ui: &mut Ui, clip: ClipId, semitones: f64, out: &mut Vec<Command>) {
+    let pitch = semitones.round();
+    ui.horizontal(|ui| {
+        ui.label(secondary("Pitch"));
+        for (glyph, name, step) in [("−", "Lower pitch", -1.), ("+", "Raise pitch", 1.)] {
+            let next = (pitch + step).clamp(-48., 48.);
+            let response = ui
+                .add_enabled(next != pitch, egui::Button::new(glyph))
+                .on_hover_text(name);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
+            });
+            if response.clicked() {
+                out.push(Command::SetClipPitch {
+                    clip,
+                    semitones: next,
+                });
+            }
+            if step < 0. {
+                let sign = if pitch > 0. { "+" } else { "" };
+                ui.label(format!("{sign}{pitch} st").replace('-', "−"));
+            }
+        }
+    });
 }
 
 fn numeric_edit(

@@ -189,7 +189,7 @@ fn trim(session: &mut ProjectSession, index: usize, start_beat: f64, length: f64
         track: session.track_id(0).unwrap(),
         index,
         start_beat,
-        length_beats: Some(length),
+        length_beats: length,
     };
     session.apply(session.stamp(), &[command]).unwrap();
 }

@@ -42,6 +42,8 @@ pub(crate) enum Source {
     Pack(Arc<PackPreset>),
     /// A factory or pack preset of Mosaic whose samples are being prepared.
     Mosaic(Box<Source>, MosaicLoad),
+    /// An SF2 or SFZ file, read before anything in the project changes (SoundFontInsert.cs).
+    SoundFont(PreparedFactoryMosaicPreset),
     User(PresetPatch, String),
     Whole(WholeDevice),
     SavedInstrument(crate::custom_devices::library::Drag),
@@ -121,12 +123,15 @@ impl Source {
     }
 
     pub(crate) fn queue(self, ctx: &Context, stamp: Stamp, target: Target) {
+        self.on(stamp, target).queue(ctx);
+    }
+
+    pub(crate) fn on(self, stamp: Stamp, target: Target) -> Request {
         Request {
             stamp,
             source: self,
             target,
         }
-        .queue(ctx);
     }
 
     pub(crate) fn stage(&self) -> DeviceKind {
@@ -138,7 +143,9 @@ impl Source {
             Self::Mosaic(preset, _) => preset.stage(),
             Self::User(patch, _) => patch.kind,
             Self::Whole(device) => device.kind(),
-            Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) => DeviceKind::Instrument,
+            Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) | Self::SoundFont(_) => {
+                DeviceKind::Instrument
+            }
         }
     }
 
@@ -155,7 +162,7 @@ impl Source {
             Self::Builtin(_, kind) => Some(*kind),
             Self::Rhythm(_) => Some(RHYTHM),
             Self::Factory(preset) => Some(preset.builtin_kind),
-            Self::Pack(_) => Some(MOSAIC),
+            Self::Pack(_) | Self::SoundFont(_) => Some(MOSAIC),
             Self::Mosaic(preset, _) => preset.builtin(),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Whole(device) => Some(device.builtin()),
@@ -180,14 +187,15 @@ impl Source {
     }
 
     fn mosaic(&self) -> Result<Option<PreparedFactoryMosaicPreset>, String> {
-        if let Self::Mosaic(_, load) = self {
-            return load
+        match self {
+            Self::Mosaic(_, load) => load
                 .get()
                 .ok_or("Mosaic is still preparing samples.")?
                 .clone()
-                .map(Some);
+                .map(Some),
+            Self::SoundFont(preset) => Ok(Some(preset.clone())),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 
     fn patch(&self) -> Result<Option<TaggedPatch>, String> {
@@ -334,10 +342,20 @@ impl Target {
     }
 
     pub(super) fn instrument_activation(browser: &super::BrowserTarget<'_>, alt: bool) -> Self {
+        let selected = browser.selected_track.filter(|_| !browser.master_selected);
+        Self::activation(browser.session, selected, alt)
+    }
+
+    /// `DeviceInsertService.ActivationTarget`: the selected track when it plays a plain
+    /// instrument, otherwise a new one.
+    pub(super) fn activation(
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+        alt: bool,
+    ) -> Self {
         if !alt
-            && !browser.master_selected
-            && let Some(track) = browser.selected_track
-            && unfrozen_track_node(browser.session, track).is_some_and(|node| {
+            && let Some(track) = selected
+            && unfrozen_track_node(session, track).is_some_and(|node| {
                 node["type"] == 1 && !matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4))
             })
         {
@@ -1125,8 +1143,9 @@ pub(crate) fn drop_on(
     stage: Option<DeviceKind>,
     insert_at: Option<f32>,
 ) -> bool {
-    if matches!(target, Target::NewTrack { .. })
-        && super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp())
+    if stage.is_none_or(|stage| stage == DeviceKind::Instrument)
+        && target.accepts(session, &Source::Builtin(DeviceKind::Instrument, MOSAIC))
+        && super::mosaic::Instrument::place_on(ui, rect, session.stamp(), target)
     {
         return true;
     }
@@ -1159,7 +1178,25 @@ pub(crate) fn timeline_drop(
     beat: f64,
     place_after: bool,
 ) -> bool {
-    if super::mosaic::Instrument::drop_to_new_track(ui, rect, session.stamp()) {
+    let on_track = Target::Track {
+        track,
+        scene,
+        placement: Placement::End,
+    };
+    let instrument = if track_node(session, track).is_some_and(|node| {
+        node["type"] != 1
+            || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
+    }) {
+        Target::NewTrack {
+            beat,
+            after: place_after.then_some(track),
+        }
+    } else {
+        on_track
+    };
+    if instrument.accepts(session, &Source::Builtin(DeviceKind::Instrument, MOSAIC))
+        && super::mosaic::Instrument::place_on(ui, rect, session.stamp(), instrument)
+    {
         return true;
     }
     if TrackDrop::drop_on(ui, rect, session, track) {
@@ -1169,21 +1206,10 @@ pub(crate) fn timeline_drop(
     let Some(drag) = hovered(ui, rect, session.stamp()) else {
         return false;
     };
-    let target = if drag.source.stage() == DeviceKind::Instrument
-        && track_node(session, track).is_some_and(|node| {
-            node["type"] != 1
-                || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
-        }) {
-        Target::NewTrack {
-            beat,
-            after: place_after.then_some(track),
-        }
+    let target = if drag.source.stage() == DeviceKind::Instrument {
+        instrument
     } else {
-        Target::Track {
-            track,
-            scene,
-            placement: Placement::End,
-        }
+        on_track
     };
     drop_on(ui, rect, session, target, None, None)
 }

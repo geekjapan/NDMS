@@ -392,15 +392,25 @@ fn f2392_a_sample_edit_never_creates_an_approval() {
 
 #[test]
 fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
-    use crate::browser::{BrowserAudio, kit_samples};
+    use crate::browser::{BrowserAudio, ClipSample, kit_samples};
     use eframe::egui::{self, Event};
+    use ndms_session::ClipKind;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let path = root.join("source.nota");
     project(&path);
     let wav = root.join("named.wav");
     sparse_wav(&wav, 8_000, 8_000 * 2);
-    for kind in ["file", "library", "factory"] {
+    std::fs::create_dir_all(path.join("samples")).unwrap();
+    sparse_wav(&path.join("samples/song.wav"), 8_000, 8_000 * 3);
+    let manifest = path.join("project.json");
+    let mut song: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    song["tracks"].as_array_mut().unwrap().push(serde_json::json!({"type":0, "audioClips":[
+        {"sample":"samples/song.wav","startBeat":4,"sourceOffsetFrames":4000,"lengthFrames":16_000}
+    ]}));
+    std::fs::write(&manifest, song.to_string()).unwrap();
+    for kind in ["file", "library", "clip", "factory"] {
         let mut editor = Editor::open(&path);
         editor.click("Custom Instrument");
         editor.click("Inspect saved source");
@@ -418,6 +428,14 @@ fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
                 ..Default::default()
             }),
             "library" => egui::DragAndDrop::set_payload(&editor.ctx, BrowserAudio(wav.clone())),
+            // CustomSampleRows.cs:104 takes a clip's exported file like any other sample.
+            "clip" => {
+                let session = editor.session();
+                let clip = session
+                    .clip_id(session.track_id(1).unwrap(), ClipKind::Audio, 0)
+                    .unwrap();
+                egui::DragAndDrop::set_payload(&editor.ctx, ClipSample { stamp, clip });
+            }
             _ => {
                 let sound =
                     kit_samples::Sound::find(Path::new("Nota Kits/Volta/Kick.wav")).unwrap();

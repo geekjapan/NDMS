@@ -836,7 +836,7 @@ impl Inspector {
                             }
                         });
                         if declared.is_some()
-                            && let Some((source, _)) = crate::browser::take_audio_drop(ui, row.response.rect)
+                            && let Some(source) = crate::browser::take_sample_drop(ui, row.response.rect)
                         {
                             self.request = Some(Action::LoadSample { stamp, device, slot: slot as u8, source });
                             ui.ctx().request_repaint();
