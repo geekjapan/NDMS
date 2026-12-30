@@ -99,7 +99,8 @@ fn f0691_keyboard_alone_records_only_armed_all_inputs_channel_one() {
     frame(&mut app, &ctx, vec![key(Key::A, false)]);
     let saved = finish(app, &ctx);
     let tracks = saved["tracks"].as_array().unwrap();
-    for i in [0, 4] {
+    // MidiInputFilter.h:33: All-Inputs passes non-hardware inputs regardless of channel mask.
+    for i in [0, 1, 4] {
         let notes = tracks[i]["midiClips"][0]["notes"].as_array().unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0]["pitch"], 60);
@@ -107,7 +108,7 @@ fn f0691_keyboard_alone_records_only_armed_all_inputs_channel_one() {
         assert!(notes[0]["length"].as_f64().unwrap() > 0.);
     }
     assert!(
-        tracks[1..4]
+        tracks[2..4]
             .iter()
             .all(|track| track["midiClips"].is_null())
     );
@@ -172,9 +173,13 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
             .all(|i| tracks[i]["midiClips"].is_null())
     );
     let notes = tracks[1]["midiClips"][0]["notes"].as_array().unwrap();
-    assert_eq!(notes.len(), 1);
+    // MidiInputFilter.h:33: All-Inputs accepts non-hardware inputs regardless of channel mask,
+    // so both channel 2 (pitch 66) and channel 1 (pitch 67) record on track 1.
+    assert_eq!(notes.len(), 2);
     assert_eq!(notes[0]["pitch"], 66);
     assert_eq!(notes[0]["channel"], 2);
+    assert_eq!(notes[1]["pitch"], 67);
+    assert_eq!(notes[1]["channel"], 1);
 }
 
 #[test]
@@ -758,14 +763,16 @@ fn f0863_a_changed_track_input_keeps_the_keys_other_tracks_hold() {
             .all(|track| pressed(app, track) == Some(1 << 60))
     });
 
-    // Channel 1 carries the computer keyboard.
+    // MidiInputFilter.h:33: a port-list input excludes the computer keyboard.
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
     app.dispatch(
         Action::PanelCommands(
             stamp,
             vec![ndms_session::Command::SetTrackMidiInput {
                 track: a,
-                input: ndms_session::MidiInputRouting::All(!1),
+                input: ndms_session::MidiInputRouting::from_track(
+                    &json!({"midiInputUid": "physical"}),
+                ),
             }],
         ),
         &ctx,

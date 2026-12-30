@@ -110,8 +110,9 @@ impl Inputs {
             match open(id) {
                 Ok(subscription) => {
                     self.retry_at.remove(&id);
+                    let mpe = subscription.mpe(binding.preferences);
                     self.ports
-                        .insert(id, (subscription, Port::new(id, binding)));
+                        .insert(id, (subscription, Port::with_mpe(id, binding, mpe)));
                 }
                 Err(_) => {
                     self.retry_at.insert(id, now + Duration::from_secs(1));
@@ -226,13 +227,18 @@ fn bindings(
 }
 
 impl Port {
+    #[cfg(test)]
     fn new(id: i32, binding: Binding) -> Self {
         let preferences = binding.preferences;
-        Self {
+        Self::with_mpe(
             id,
             binding,
-            mpe: Mpe::new(preferences.enabled, preferences.bend_range.semitones()),
-        }
+            Mpe::new(preferences.enabled, preferences.bend_range.semitones()),
+        )
+    }
+
+    fn with_mpe(id: i32, binding: Binding, mpe: Mpe) -> Self {
+        Self { id, binding, mpe }
     }
 
     fn packet(&mut self, live: &mut Live<'_>, packet: Packet) -> Result<(), LiveMidiSubmitError> {

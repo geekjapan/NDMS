@@ -885,10 +885,16 @@ impl Capture {
                     }
                     let channels = input.channels_for(None);
                     if channels != 0 {
-                        virtual_masks.push((index, channels));
-                        if settings.gamepad && channels & 1 != 0 {
+                        // MidiInputFilter.h:33: All-Inputs accepts non-hardware inputs regardless
+                        // of channel mask.
+                        virtual_masks.push((index, u16::MAX));
+                        if settings.gamepad {
                             pad_masks.push((index, 1));
                         }
+                    } else if physical {
+                        // RenderLiveMidi.cpp:722-727: Remote still records on port-filtered tracks
+                        // while keyboard (mask 0) does not.
+                        virtual_masks.push((index, 0));
                     }
                     if physical || channels != 0 {
                         midi_routes.push(MidiRoute {

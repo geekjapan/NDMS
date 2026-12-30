@@ -699,9 +699,10 @@ fn keyboard_tracks<'a>(
         .iter()
         .enumerate()
         .filter_map(move |(index, track)| {
+            // MidiInputFilter.h:33: in All-Inputs mode, non-hardware inputs pass on any channel mask.
             (track["type"] == 1
                 && enabled(index, track["armed"] == true)
-                && ndms_session::MidiInputRouting::from_track(track).channels_for(None) & 1 != 0)
+                && ndms_session::MidiInputRouting::from_track(track).channels_for(None) != 0)
                 .then_some(index)
         })
 }

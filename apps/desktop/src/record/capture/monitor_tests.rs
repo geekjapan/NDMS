@@ -851,3 +851,302 @@ fn f0863_arming_and_a_new_input_keep_the_graph_and_every_other_note() {
     studio.key(Player::Port, false);
     assert_silent(&mut studio);
 }
+
+/// IoOps.h:173 / MpeInput.cpp: a port's MPE zone configuration and per-channel pitch-bend range
+/// survive project edits and carry into subsequent takes until MPE preferences change.
+#[test]
+fn f0739_mpe_zone_and_bend_range_survive_edits_and_takes() {
+    let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+    studio.app.recording.settings.midi_replace = true;
+    assert!(studio.app.settings.current.midi_mpe.enabled);
+    assert_eq!(
+        studio.app.settings.current.midi_mpe.bend_range.semitones(),
+        48
+    );
+
+    // Lower zone = 4 members (channels 2..=5), bend range = 12 semitones, then null RPN.
+    for bytes in [
+        [0xb0, 101, 0],
+        [0xb0, 100, 6],
+        [0xb0, 6, 4],
+        [0xb1, 101, 0],
+        [0xb1, 100, 0],
+        [0xb1, 6, 12],
+        [0xb1, 101, 127],
+        [0xb1, 100, 127],
+    ] {
+        studio.send(PORT, bytes);
+        studio.step();
+    }
+    studio.run(5);
+
+    // Edit the project to rebuild the graph; MPE state on the open port must survive.
+    let stamp = studio.app.workspace.as_ref().unwrap().session.stamp();
+    studio.app.dispatch(
+        Action::PanelCommands(
+            stamp,
+            vec![ndms_session::Command::CreateTrack {
+                kind: ndms_session::TrackKind::Audio,
+                name: "Extra".into(),
+            }],
+        ),
+        &studio.ctx,
+    );
+    studio.run(5);
+
+    // Record two consecutive takes without resending RPNs.
+    for take_index in 0..2 {
+        studio.record();
+        studio.run(5);
+        // Channel 2 (index 1) is inside the 4-member zone with ±12 semitone range.
+        // Half-up bend (MSB 96 -> raw 12288, normalized ~+0.5) should record ~+6 semitones.
+        studio.send(PORT, [0xe1, 0, 64]);
+        studio.send(PORT, [0x91, 60, 100]);
+        studio.run(5);
+        studio.send(PORT, [0xe1, 0, 96]);
+        studio.run(10);
+        studio.send(PORT, [0x81, 60, 0]);
+        studio.run(5);
+        // Channel 6 (index 5) is outside the 4-member zone, so pitch bend is a track controller
+        // (wheel 128), not per-note MPE bend.
+        studio.send(PORT, [0x95, 64, 100]);
+        studio.run(5);
+        studio.send(PORT, [0xe5, 0, 96]);
+        studio.run(10);
+        studio.send(PORT, [0x85, 64, 0]);
+        studio.run(5);
+        studio.stop();
+
+        let session = &studio.app.workspace.as_ref().unwrap().session;
+        let clips = crate::song::array(&session.document().manifest()["tracks"][0]["midiClips"]);
+        assert_eq!(clips.len(), 1);
+        let clip = &clips[0];
+        let notes = crate::song::array(&clip["notes"]);
+        let mpe_note = notes
+            .iter()
+            .find(|note| note["pitch"] == 60)
+            .expect("channel 2 note");
+        let bend = crate::song::array(&mpe_note["mpe"]["bend"]);
+        let peak = bend
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter_map(Value::as_f64)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (peak - 6.0).abs() < 0.25,
+            "take {take_index}: expected ~6 semitones (12st range), got {peak} in {mpe_note}"
+        );
+        assert!(
+            mpe_note["mpe"]["bendRoute"].is_null(),
+            "take {take_index}: F0739 recorded note must not carry bendRoute: {mpe_note}"
+        );
+        let non_mpe_note = notes
+            .iter()
+            .find(|note| note["pitch"] == 64)
+            .expect("channel 6 note");
+        assert!(
+            non_mpe_note["mpe"]["bend"].is_null(),
+            "take {take_index}: channel 6 outside 4-member zone must not record MPE bend: {non_mpe_note}"
+        );
+        let controllers = crate::song::array(&clip["controllers"]);
+        assert!(
+            controllers.iter().any(|curve| curve["ctl"] == 128),
+            "take {take_index}: channel 6 outside zone must record pitch wheel ctl 128: {controllers:?}"
+        );
+        studio.app.dispatch(Action::Undo, &studio.ctx);
+        studio.run(2);
+    }
+
+    // Changing MPE preferences resets the learned range to the new preference (24 semitones).
+    studio.app.settings.current.midi_mpe.bend_range = crate::settings::MpeBendRange::Semitones24;
+    studio.run(5);
+    studio.record();
+    studio.run(5);
+    studio.send(PORT, [0xe1, 0, 64]);
+    studio.send(PORT, [0x91, 60, 100]);
+    studio.run(5);
+    studio.send(PORT, [0xe1, 0, 96]);
+    studio.run(10);
+    studio.send(PORT, [0x81, 60, 0]);
+    studio.run(5);
+    studio.stop();
+    let session = &studio.app.workspace.as_ref().unwrap().session;
+    let clips = crate::song::array(&session.document().manifest()["tracks"][0]["midiClips"]);
+    assert_eq!(clips.len(), 1);
+    let note = &crate::song::array(&clips[0]["notes"])[0];
+    let bend = crate::song::array(&note["mpe"]["bend"]);
+    let peak = bend
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter_map(Value::as_f64)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        (peak - 12.0).abs() < 0.25,
+        "after preference change to 24st, expected ~12 semitones, got {peak} in {note}"
+    );
+}
+
+/// RenderMidiAndSynth.cpp:450 / RenderLiveMidi.cpp:722-727: track-targeted Nota Remote events
+/// sound, apply expression, and record regardless of the track's MIDI input port or channel mask.
+#[test]
+fn f0820_remote_phone_sounds_expresses_and_records_regardless_of_track_midi_input() {
+    let tracks = json!([
+        track(json!({"midiInputUid": crate::record::midi_source_uid(PORT)})),
+        track(json!({"midiInputChannel": 2})),
+    ]);
+    let mut studio = Studio::new(tracks, json!({}));
+    let send_remote = |studio: &mut Studio, track_index: usize, action: ndms_remote::HostAction| {
+        let session = &studio.app.workspace.as_ref().unwrap().session;
+        let event = ndms_remote::RemoteEvent {
+            host_time: Some(host_time()),
+            connection: 11,
+            generation: session.stamp().generation,
+            action,
+        };
+        studio
+            .app
+            .playback
+            .remote_input(session, &event, &mut studio.app.recording);
+        assert_eq!(studio.app.playback.error, None);
+        studio.window(vec![]);
+        let _ = track_index;
+    };
+
+    // At rest: phone notes sound on both the port-filtered track and the channel-2-only track.
+    for track_index in [0, 1] {
+        let track_id = studio
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .track_id(track_index)
+            .unwrap();
+        let from = studio.clock.heard().len();
+        send_remote(
+            &mut studio,
+            track_index,
+            ndms_remote::HostAction::NoteOn {
+                track: track_id,
+                pitch: 60,
+                velocity: 100.0 / 127.0,
+            },
+        );
+        studio.run(8);
+        assert!(
+            loudness(&studio.clock.heard()[from..]) > 1e-3,
+            "track {track_index} did not sound from Remote"
+        );
+        send_remote(
+            &mut studio,
+            track_index,
+            ndms_remote::HostAction::NoteOff {
+                track: track_id,
+                pitch: 60,
+            },
+        );
+        studio.run(20);
+        assert_silent(&mut studio);
+    }
+
+    // During recording: phone notes and expression record on both tracks.
+    studio.record();
+    studio.run(5);
+    for (track_index, pitch) in [(0, 62), (1, 65)] {
+        let track_id = studio
+            .app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .track_id(track_index)
+            .unwrap();
+        send_remote(
+            &mut studio,
+            track_index,
+            ndms_remote::HostAction::NoteOn {
+                track: track_id,
+                pitch,
+                velocity: 100.0 / 127.0,
+            },
+        );
+        studio.run(5);
+        send_remote(
+            &mut studio,
+            track_index,
+            ndms_remote::HostAction::Expression {
+                track: track_id,
+                pitch,
+                dimension: 1,
+                value: 0.75,
+            },
+        );
+        studio.run(8);
+        send_remote(
+            &mut studio,
+            track_index,
+            ndms_remote::HostAction::NoteOff {
+                track: track_id,
+                pitch,
+            },
+        );
+        studio.run(5);
+    }
+    studio.stop();
+    let session = &studio.app.workspace.as_ref().unwrap().session;
+    for (track_index, pitch) in [(0, 62), (1, 65)] {
+        let clip = &session.document().manifest()["tracks"][track_index]["midiClips"][0];
+        let notes = crate::song::array(&clip["notes"]);
+        assert_eq!(notes.len(), 1, "track {track_index}: {clip}");
+        assert_eq!(notes[0]["pitch"], pitch);
+        assert!(
+            !crate::song::array(&notes[0]["mpe"]["pressure"]).is_empty(),
+            "track {track_index} missing phone expression: {}",
+            notes[0]
+        );
+    }
+}
+
+/// MidiInputFilter.h:33: in All-Inputs mode, non-hardware inputs (computer keyboard and gamepad)
+/// pass regardless of the track's channel mask; in port-list mode they do not.
+#[test]
+fn f0824_keyboard_and_gamepad_sound_and_record_when_all_inputs_excludes_channel_one() {
+    let tracks = json!([
+        track(json!({"midiInputChannel": 2})),
+        track(json!({"midiInputUid": crate::record::midi_source_uid(PORT)})),
+    ]);
+    for player in [Player::Keyboard, Player::Gamepad] {
+        let mut studio = Studio::new(tracks.clone(), json!({}));
+        studio.connect_pad();
+        // At rest: track 0 (All Inputs, ch 2) sounds.
+        let from = studio.key(player, true);
+        studio.run(8);
+        assert!(
+            loudness(&studio.clock.heard()[from..]) > 1e-3,
+            "{player:?} silent at rest on All-Inputs ch 2 track"
+        );
+        studio.key(player, false);
+        studio.run(20);
+        assert_silent(&mut studio);
+
+        // During recording: track 0 records, track 1 (port list) stays empty.
+        studio.record();
+        studio.run(5);
+        studio.key(player, true);
+        studio.run(10);
+        studio.key(player, false);
+        studio.run(5);
+        studio.stop();
+        let session = &studio.app.workspace.as_ref().unwrap().session;
+        let t0 = crate::song::array(&session.document().manifest()["tracks"][0]["midiClips"]);
+        let t1 = crate::song::array(&session.document().manifest()["tracks"][1]["midiClips"]);
+        assert_eq!(t0.len(), 1, "{player:?} did not record on All-Inputs ch 2");
+        assert_eq!(crate::song::array(&t0[0]["notes"]).len(), 1);
+        assert!(
+            t1.is_empty(),
+            "{player:?} should not record on port-list track"
+        );
+    }
+}

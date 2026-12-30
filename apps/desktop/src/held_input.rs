@@ -44,10 +44,14 @@ impl Input {
         }
     }
 
+    pub(crate) fn is_phone(self) -> bool {
+        self.device >> 61 == PHONES >> 61
+    }
+
     /// Who plays this input. Phones address a track, so all of them are one player
     /// (render/RenderLiveMidi.cpp:610).
     pub(crate) fn player(self) -> Self {
-        let phone = self.device >> 61 == PHONES >> 61;
+        let phone = self.is_phone();
         Self {
             device: if phone { PHONES } else { self.device },
             ..self
@@ -84,7 +88,6 @@ pub(crate) struct Press {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dial {
     Controller(u8),
-    Registered(u8, u8),
     Bend,
     Pressure,
 }
@@ -116,15 +119,8 @@ impl Down {
                 controller: 120 | 123,
                 ..
             } => return self.keys.retain(|&(_, owner, _)| owner != input),
-            // Data entry sets the parameter that 101 and 100 selected.
-            MidiEventKind::ControlChange { controller: 6, .. } => {
-                let (Some(high), Some(low)) = (self.dial(input, 101), self.dial(input, 100)) else {
-                    return;
-                };
-                Dial::Registered(high, low)
-            }
             MidiEventKind::ControlChange {
-                controller: 38 | 96..=99 | 121..,
+                controller: 6 | 38 | 96..=101 | 121..,
                 ..
             } => return,
             MidiEventKind::ControlChange { controller, .. } => Dial::Controller(controller),
@@ -160,23 +156,10 @@ impl Down {
 
     /// The messages that set the controllers again, each with when it was moved.
     pub(crate) fn controllers(&self) -> Vec<(u64, (Input, MidiEventKind))> {
-        let mut messages = Vec::new();
-        for &(at, input, dial, kind) in &self.dials {
-            if let Dial::Registered(high, low) = dial {
-                for (controller, value) in [(101, high), (100, low)] {
-                    let select = MidiEventKind::ControlChange { controller, value };
-                    messages.push((at, (input, select)));
-                }
-                messages.push((at, (input, kind)));
-            }
-        }
-        messages.extend(
-            self.dials
-                .iter()
-                .filter(|(_, _, dial, _)| !matches!(dial, Dial::Registered(..)))
-                .map(|&(at, input, _, kind)| (at, (input, kind))),
-        );
-        messages
+        self.dials
+            .iter()
+            .map(|&(at, input, _, kind)| (at, (input, kind)))
+            .collect()
     }
 
     fn lift(&mut self, input: Input, pitch: u8) {
@@ -184,18 +167,6 @@ impl Down {
             owner != input
                 || !matches!(kind, MidiEventKind::NoteOn { pitch: held, .. } if held == pitch)
         });
-    }
-
-    fn dial(&self, input: Input, controller: u8) -> Option<u8> {
-        self.dials.iter().find_map(|&(_, owner, dial, kind)| {
-            if (owner, dial) != (input, Dial::Controller(controller)) {
-                return None;
-            }
-            match kind {
-                MidiEventKind::ControlChange { value, .. } => Some(value),
-                _ => None,
-            }
-        })
     }
 }
 
