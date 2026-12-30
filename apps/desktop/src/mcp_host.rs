@@ -684,7 +684,7 @@ impl Desktop {
         match request.action() {
             HostAction::Controller(_) => {
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-                self.route_mcp_controller(request);
+                self.route_mcp_controller(ctx, request);
                 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
                 request.finish(Err(HostRequestError::Unavailable), stamp);
             }

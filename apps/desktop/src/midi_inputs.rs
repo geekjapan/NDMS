@@ -102,37 +102,36 @@ impl Source {
             _ => false,
         };
         match event {
-            Delivery::Midi(MidiInputPoll::Event(packet)) => {
-                if !claimed {
-                    let word = packet.words()[0];
-                    if let Some((channel, kind)) = decode(word) {
-                        self.down
-                            .fold(packet.host_time, true, Input { device: 0, channel }, kind);
-                    }
-                    let [header, command, first, second] = word.to_be_bytes();
-                    if header >> 4 == 2 && first < 128 && second < 128 {
-                        let status = command & 0xf0;
-                        let channel = command & 15;
-                        let (_, mpe) = self.mpe.get_or_insert_with(|| {
-                            let prefs = MpeInputPreferences::default();
-                            (prefs, Mpe::new(prefs.enabled, prefs.bend_range.semitones()))
-                        });
-                        if status == 0xb0 && matches!(first, 120 | 123) {
-                            mpe.clear_notes(channel);
-                        } else {
-                            mpe.message(
-                                ChannelMessage {
-                                    status,
-                                    channel,
-                                    first,
-                                    second,
-                                },
-                                |_| {},
-                            );
-                        }
+            Delivery::Midi(MidiInputPoll::Event(packet)) if !claimed => {
+                let word = packet.words()[0];
+                if let Some((channel, kind)) = decode(word) {
+                    self.down
+                        .fold(packet.host_time, true, Input { device: 0, channel }, kind);
+                }
+                let [header, command, first, second] = word.to_be_bytes();
+                if header >> 4 == 2 && first < 128 && second < 128 {
+                    let status = command & 0xf0;
+                    let channel = command & 15;
+                    let (_, mpe) = self.mpe.get_or_insert_with(|| {
+                        let prefs = MpeInputPreferences::default();
+                        (prefs, Mpe::new(prefs.enabled, prefs.bend_range.semitones()))
+                    });
+                    if status == 0xb0 && matches!(first, 120 | 123) {
+                        mpe.clear_notes(channel);
+                    } else {
+                        mpe.message(
+                            ChannelMessage {
+                                status,
+                                channel,
+                                first,
+                                second,
+                            },
+                            |_| {},
+                        );
                     }
                 }
             }
+            Delivery::Midi(MidiInputPoll::Event(_)) => {}
             Delivery::SurfaceClaimed(_)
             | Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
                 self.down.clear();

@@ -1455,6 +1455,10 @@ impl Controller {
             .map(|(pick, _)| pick)
     }
 
+    pub(super) fn gamepad_connected(&self) -> bool {
+        self.gamepads.connected()
+    }
+
     pub(super) fn learn_input_available(&self) -> bool {
         self.gamepads.connected()
             || (self.input.is_some() || self.test.is_some()) && !self.listening_paused
@@ -2130,14 +2134,17 @@ impl Controller {
                             signal.control.number,
                             signal.feedback_value(),
                         );
-                        let seen = self.activity.entry(signal.control).or_default();
-                        *seen = (
-                            signal.feedback_value(),
-                            seen.1.saturating_add(1),
-                            packet.host_time,
-                        );
-                        if self.activity.len() > 256 {
-                            self.activity.clear();
+                        // MidiLearnService.cs:277: scripts receive releases, but discovery ignores note-off.
+                        if signal.learnable() {
+                            let seen = self.activity.entry(signal.control).or_default();
+                            *seen = (
+                                signal.feedback_value(),
+                                seen.1.saturating_add(1),
+                                packet.host_time,
+                            );
+                            if self.activity.len() > 256 {
+                                self.activity.clear();
+                            }
                         }
                     }
                     if let (Some(session), Some(port)) = (session, &source) {

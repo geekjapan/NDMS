@@ -808,6 +808,9 @@ impl Language {
             "Add stop button" => "停止ボタンを追加",
             "Remove stop button" => "停止ボタンを外す",
             "Duplicate below" => "下に複製",
+            "Share local gamepad MIDI Learn mappings and allow gamepad MIDI Learn" => {
+                "ローカルのゲームパッド MIDI Learn 割り当てを共有し、ゲームパッドでの学習を許可する"
+            }
             "Delete clip" => "クリップを削除",
             "Choose a folder for the stems" => "ステムの保存先フォルダーを選択",
             "The open plug-in editor may have unsaved settings." => {
@@ -4108,6 +4111,13 @@ impl Settings {
         self.performance_midi_connections.extend(connections);
     }
 
+    pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
+        self.current.set_performance_midi_input(id, enabled);
+        if let Some(draft) = &mut self.draft {
+            draft.set_performance_midi_input(id, enabled);
+        }
+    }
+
     pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
         self.midi_refreshed = Some(std::time::Instant::now());
         self.current.midi_inventory = Some(Arc::new(MidiSnapshot::refresh(
@@ -4430,6 +4440,11 @@ impl Settings {
 
     pub fn is_open(&self) -> bool {
         self.draft.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_test(&self) -> Option<&Preferences> {
+        self.draft.as_ref()
     }
 
     #[cfg(test)]

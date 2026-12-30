@@ -510,6 +510,13 @@ impl Binding {
         }
     }
 
+    pub fn gamepad_control(&self, session: Option<&ProjectSession>) -> Option<PadControl> {
+        match self.source()? {
+            Source::Gamepad(control) if self.in_project(session) => Some(control),
+            _ => None,
+        }
+    }
+
     /// The control on screen that this mapping moves.
     pub(super) fn control(&self, session: &ProjectSession) -> Option<OnScreen> {
         match &self.scope {

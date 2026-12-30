@@ -64,6 +64,28 @@ fn position(target: Target, session: &ProjectSession) -> Option<(Key, f64)> {
     }
 }
 
+pub(in crate::midi_monitor) fn mapping_label(
+    target: SongMidiTarget,
+    name: &str,
+    session: &ProjectSession,
+) -> String {
+    match target {
+        SongMidiTarget::Mixer(t) => label(t, session),
+        SongMidiTarget::Device {
+            device, parameter, ..
+        } => session
+            .song_midi_device(device)
+            .map(|(t, stage, _)| {
+                format!(
+                    "{} · {stage:?} · {} · {name}",
+                    track_name(session, t).unwrap_or_default(),
+                    parameter.saturating_add(1)
+                )
+            })
+            .unwrap_or_else(|| name.to_owned()),
+    }
+}
+
 fn label(target: Target, session: &ProjectSession) -> String {
     let strip = match target {
         Target::Arm(t) => Some((t, "Arm".into())),
@@ -559,21 +581,7 @@ impl Controller {
         {
             ui.push_id(("song-midi", i), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let title = match target {
-                        SongMidiTarget::Mixer(t) => label(*t, session),
-                        SongMidiTarget::Device {
-                            device, parameter, ..
-                        } => session
-                            .song_midi_device(*device)
-                            .map(|(t, stage, _)| {
-                                format!(
-                                    "{} · {stage:?} · {} · {name}",
-                                    track_name(session, t).unwrap_or_default(),
-                                    parameter.saturating_add(1)
-                                )
-                            })
-                            .unwrap_or_else(|| name.clone()),
-                    };
+                    let title = mapping_label(*target, name, session);
                     let mut m = *binding;
                     let mut source = gamepad::source_label(m.source);
                     if let LaunchSource::Phone {
