@@ -84,8 +84,15 @@ pub(crate) fn install(ctx: &Context, prefs: &Preferences) {
             .iter()
             .map(|&(id, _, _, scope, default)| (id, scope, default))
             .chain(
-                [EditDuplicate, EditSelectAll, EditDelete]
-                    .map(|id| (id, Roll, id.clip_default().unwrap())),
+                [
+                    EditDuplicate,
+                    EditSelectAll,
+                    EditDelete,
+                    EditCut,
+                    EditCopy,
+                    EditPaste,
+                ]
+                .map(|id| (id, Roll, id.clip_default().unwrap())),
             )
         {
             let key = key(scope, default);
@@ -129,5 +136,5 @@ pub(crate) fn accept_input(input: &InputState) -> bool {
         && !input
             .events
             .iter()
-            .any(|event| matches!(event, Event::Ime(_) | Event::WindowFocused(false)))
+            .any(|event| *event == Event::WindowFocused(false) || crate::holds_ime_input(event))
 }

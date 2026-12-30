@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::{path::Path, sync::Arc};
 
 use ndms_project::ProjectDocument;
@@ -181,23 +184,30 @@ fn malformed_and_mixed_theme_requests_fail_even_when_the_script_catches_errors()
         r#"nota.revert_try_on(); tool({can:'change',run(){}});"#,
         r#"tool({can:'change',run(){}}); nota.revert_try_on();"#,
     ] {
-        let run = prepare(&host, &session, source)
-            .with_theme_actions(true, true, true, Arc::downgrade(&lease))
-            .unwrap()
-            .with_history_actions(&session)
-            .unwrap()
-            .with_playback_controls(&session, 1)
-            .unwrap()
-            .with_midi_controller_controls(
-                session.stamp(),
-                "controller-0123456789abcdef".into(),
-                false,
-                None,
-                Arc::downgrade(&lease),
-            )
-            .unwrap();
+        let stage = |source: &str| {
+            let run = prepare(&host, &session, source)
+                .with_theme_actions(true, true, true, Arc::downgrade(&lease))
+                .unwrap()
+                .with_history_actions(&session)
+                .unwrap()
+                .with_playback_controls(&session, 1)
+                .unwrap()
+                .with_midi_controller_controls(
+                    session.stamp(),
+                    "controller-0123456789abcdef".into(),
+                    false,
+                    None,
+                    Arc::downgrade(&lease),
+                )
+                .unwrap();
+            host.execute(run, &cancel)
+        };
+        if source.contains("try {") && !source.contains("can:'read'") {
+            refused(source, stage);
+            continue;
+        }
         assert!(
-            matches!(host.execute(run, &cancel), Err(ScriptError::Rejected(_))),
+            matches!(stage(source), Err(ScriptError::Rejected(_))),
             "{source}"
         );
     }

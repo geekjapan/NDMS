@@ -17,7 +17,7 @@ pub(crate) enum RecordSource {
     Unknown,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct TrackInputs {
     first: u16,
     width: u8,

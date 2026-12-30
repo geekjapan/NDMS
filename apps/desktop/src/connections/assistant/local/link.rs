@@ -186,7 +186,7 @@ impl Link {
     }
 
     pub fn proxy(&self, address: &ModelAddress) -> Option<Proxy> {
-        self.network.proxy(address)
+        address.proxy(&self.network)
     }
 
     /// What the user allows: the server and the way there.

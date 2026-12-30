@@ -9,6 +9,7 @@ pub(super) use windows::Installation;
 pub(crate) use windows::apply_pending;
 
 use ndms_catalog::Cancellation;
+use ndms_network::Network;
 use serde_json::Value;
 #[cfg(any(not(windows), test))]
 use std::path::PathBuf;
@@ -170,19 +171,17 @@ impl ReleaseFile {
         })
     }
 
-    fn open(&self) -> io::Result<Box<dyn Read>> {
-        let agent = ureq::Agent::config_builder()
-            .https_only(true)
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_body(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build()
-            .new_agent();
+    fn open(&self, network: &Network) -> io::Result<Box<dyn Read>> {
         let get = |url: &str| {
-            agent
+            let config = ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_recv_body(Some(Duration::from_secs(15)))
+                .timeout_global(Some(Duration::from_secs(600)));
+            network
+                .agent(url, config)
                 .get(url)
                 .header("User-Agent", "NDMS-update")
                 .call()
@@ -527,6 +526,7 @@ impl Download {
         let worker = std::thread::Builder::new()
             .name("NDMS update".into())
             .spawn(move || {
+                let network = Network::default();
                 let staging = install.staging()?;
                 if stop.check().is_err() {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -537,7 +537,7 @@ impl Download {
                 let image = if let Some(receipt) = &asset.receipt {
                     let mut bytes = Vec::new();
                     download(
-                        receipt.open()?,
+                        receipt.open(&network)?,
                         &mut bytes,
                         receipt.size,
                         &stop,
@@ -557,10 +557,10 @@ impl Download {
                 #[cfg(test)]
                 let input: Box<dyn Read> = match fixture {
                     Some(path) => Box::new(File::open(path)?),
-                    None => asset.image.open()?,
+                    None => asset.image.open(&network)?,
                 };
                 #[cfg(not(test))]
-                let input = asset.image.open()?;
+                let input = asset.image.open(&network)?;
                 download(input, File::create_new(&image)?, size, &stop, &progress)?;
                 if stop.check().is_err() {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -647,8 +647,20 @@ fn download(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::settings::updates) fn open_an_asset(network: &Network) {
+        let asset = asset(&"0".repeat(64), 1);
+        let url = asset["browser_download_url"].as_str().unwrap().to_owned();
+        let file = ReleaseFile {
+            url,
+            size: 1,
+            digest: "0".repeat(64),
+        };
+        assert!(file.open(network).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     use crate::settings::updates::{Check, Updates, compare};
 

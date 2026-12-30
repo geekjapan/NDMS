@@ -629,8 +629,6 @@ pub(super) struct Voice {
     pub note: Key,
     pub order: u64,
     pub pending: Option<Note>,
-    /// Its part was rearranged. The note ends with the next control interval.
-    pub leaving: bool,
     pub fade: usize,
     pub expr: Expression,
     pub release_velocity: f32,
@@ -708,7 +706,6 @@ impl Voice {
             note: Key::default(),
             order: 0,
             pending: None,
-            leaving: false,
             fade: 0,
             expr: Expression::default(),
             release_velocity: 0.0,

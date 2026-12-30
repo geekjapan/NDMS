@@ -25,6 +25,8 @@ pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
 pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
+mod root_name;
+pub use root_name::detect_root;
 mod sampler;
 mod sampler_program;
 mod synth;
@@ -639,6 +641,8 @@ impl Instrument {
             instrument
                 .prepare_previews(parameter_values(registration.kind, state).unwrap_or_default());
         }
+        // Audio holds a control without allocating.
+        instrument.previewed = Vec::with_capacity(instrument.control_values.len());
         Ok(instrument)
     }
 

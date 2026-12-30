@@ -82,3 +82,26 @@ fn independent_wall_deadline_kills_a_worker_waiting_for_input() {
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     assert!(start.elapsed() >= Duration::from_secs(4));
 }
+
+#[test]
+fn a_listening_worker_waits_for_its_next_event_and_ends_with_its_pipe() {
+    let mut child = worker()
+        .env(ndms_scripts::LISTENER_WORKER, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Longer than the deadline of a single run.
+    thread::sleep(Duration::from_millis(5500));
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdin.take());
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "worker stayed");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success(), "{status}");
+}

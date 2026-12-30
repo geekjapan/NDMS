@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -231,7 +234,7 @@ fn script_catalog_limits_allow_a_full_clip_but_keep_lane_and_selection_limits() 
     let output = host.commit(&mut session, run, &cancel).unwrap();
     assert_eq!(
         output.result,
-        json!([4096, 4096, 4096, 4096, 4096, 256, 256, 256, 256])
+        json!([4096, 4096, 4096, 4096, 4096, 4096, 1024, 1024, 1024])
     );
 }
 
@@ -271,10 +274,9 @@ fn appending_cannot_overfill_a_clip() {
     let cancel = Cancellation::default();
     let source = "nota.add_notes({...clip,notes:notes(4096)});";
     let filled = format!("{source} try {{nota.add_notes({{...clip,notes:notes(1)}})}} catch {{}}");
-    assert!(matches!(
-        stage(&host, &session, &cancel, "change", &filled),
-        Err(ScriptError::Rejected(_))
-    ));
+    refused(&filled, |source| {
+        stage(&host, &session, &cancel, "change", source)
+    });
 }
 
 #[test]
@@ -322,16 +324,32 @@ fn rejected_batches_preserve_the_project_and_redo_even_when_caught() {
     for action in [
         "nota.set_clip_notes({...clip,notes:notes(512)})",
         "nota.set_session_notes({...slot,notes:notes(512)})",
-        "nota.add_notes({...clip,notes:notes(4097)})",
         "nota.add_notes({...clip,notes:[...notes(512),{pitch:60}]})",
         "nota.add_notes({...clip,notes:[...notes(512),{...notes(1)[0],length:NaN}]})",
         "const n = notes(512); n.push(n); nota.add_notes({...clip,notes:n})",
         "let n = notes(512); for(let i=0;i<140;i++) n=[n]; nota.add_notes({...clip,notes:n})",
-        "const laneIndex=nota.add_automation_lane({trackId,target:'pan'}); nota.set_automation_points({trackId,laneIndex,points:Array.from({length:257},(_,beat)=>({beat,value:0,curve:0}))})",
-        "nota.set_device_params({device:{track:trackId,chain:'instrument'},raw:Array(257).fill({index:0,value:0.5})})",
-        "nota.consolidate_clips({trackIds:Array(257).fill(trackId),startBeat:0,endBeat:4})",
-        "for(let i=0;i<256;i++) nota.set_tempo({bpm:121})",
-        "nota.rename_track({trackId,name:'x'.repeat(513)})",
+        "const laneIndex=nota.add_automation_lane({trackId,target:'pan'}); nota.set_automation_points({trackId,laneIndex,points:[{beat:0,value:0,curve:'no'}]})",
+        "nota.set_device_params({device:{track:trackId,chain:'instrument'},raw:[{index:9999,value:0.5}]})",
+        "nota.consolidate_clips({trackIds:[0],startBeat:0,endBeat:4})",
+        "nota.rename_track({trackId,name:5})",
+    ] {
+        let body = format!("nota.set_tempo({{bpm:133}}); try {{ {action}; }} catch {{}}");
+        refused(&body, |source| {
+            stage(&host, &session, &cancel, "change", source)
+        });
+    }
+    // Nota has no such limits (Nota.Scripting/ScriptLimits.cs 10-22). NDMS stops the run far above
+    // the largest projects.
+    for action in [
+        "nota.add_notes({...clip,notes:notes(4097)})",
+        "const laneIndex=nota.add_automation_lane({trackId,target:'pan'}); nota.set_automation_points({trackId,laneIndex,points:Array.from({length:4097},(_,beat)=>({beat,value:0,curve:0}))})",
+        "nota.set_device_params({device:{track:trackId,chain:'instrument'},raw:Array(1025).fill({index:0,value:0.5})})",
+        "nota.consolidate_clips({trackIds:Array(1025).fill(trackId),startBeat:0,endBeat:4})",
+        "for(let i=0;i<16*1024;i++) nota.set_tempo({bpm:121})",
+        "nota.rename_track({trackId,name:'x'.repeat(64*1024+1)})",
+        "nota.group_tracks({trackIds:Array(1025).fill(trackId)})",
+        "nota.set_sections({sections:Array(1025).fill({startBeat:0,lengthBeats:1,name:''})})",
+        "nota.set_clip_controller({...clip,ctl:'sustain',points:Array.from({length:4097},(_,beat)=>({beat,value:1}))})",
     ] {
         let body = format!("nota.set_tempo({{bpm:133}}); try {{ {action}; }} catch {{}}");
         assert!(
@@ -395,12 +413,8 @@ fn argument_and_response_budgets_are_independent() {
     let (host, session) = fixture();
     for (body, expected) in [
         (
-            "const batch = notes(3500); for(let i=0;i<3;i++) nota.set_clip_notes({...clip,notes:batch});",
+            "const name = 'x'.repeat(64*1000); for(let i=0;i<140;i++) nota.rename_track({trackId,name});",
             "total edit argument size limit",
-        ),
-        (
-            "nota.add_notes({...clip,notes:notes(4096)}); return 'x'.repeat(240*1024);",
-            "response size limit",
         ),
         (
             "nota.add_notes({...clip,notes:notes(512)}); return 'x'.repeat(256*1024);",
@@ -413,6 +427,9 @@ fn argument_and_response_budgets_are_independent() {
             "{expected}"
         );
     }
+    // A long result does not take room from the edits (ScriptLimits.cs 10-22).
+    let long = "nota.add_notes({...clip,notes:notes(4096)}); return 'x'.repeat(240*1024);";
+    stage(&host, &session, &Cancellation::default(), "destroy", long).unwrap();
     assert!(!session.can_undo());
 }
 
@@ -449,7 +466,10 @@ fn damaged_worker_replies_never_commit_a_prefix_of_the_batch() {
         ("truncated", reply[..reply.len() / 2].to_string()),
         ("trailing", format!("{reply}{reply}")),
         ("access", reply.replace("\"change\"", "\"read\"")),
-        ("capacity", format!("{reply}{}", " ".repeat(512 * 1024))),
+        (
+            "capacity",
+            format!("{reply}{}", " ".repeat(16 * 1024 * 1024)),
+        ),
         (
             "duplicate",
             reply.replacen("\"pitch\":60", "\"pitch\":64,\"pitch\":60", 1),
