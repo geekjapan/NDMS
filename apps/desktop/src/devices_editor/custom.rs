@@ -744,18 +744,19 @@ impl Inspector {
             return;
         }
         let has_faceplate = saved && {
-            let (shown, apply_live) = self.faceplate.show(
+            let (shown, review_source) = self.faceplate.show(
                 ui,
                 session,
                 device,
                 selection.telemetry.as_deref(),
                 commands,
             );
-            if let Some(source) = apply_live {
-                self.request = Some(Action::ApplyCard {
+            if let Some(source) = review_source {
+                self.request = Some(Action::ReviewReplacement {
                     stamp,
                     device,
                     source,
+                    samples: None,
                 });
             }
             shown
@@ -1061,18 +1062,8 @@ fn validate(source: &str, expected: Kind) -> Result<(), String> {
 
 fn starter(kind: Kind) -> &'static str {
     match kind {
-        Kind::Audio => {
-            "export default device({
-  process(left, right) { return [left, right]; },
-});"
-        }
-        Kind::Midi => {
-            "export default device({
-  kind: 'midi',
-  onNote(note) { send(note); },
-  onNoteOff(note) { send(note); },
-});"
-        }
+        Kind::Audio => crate::custom_devices::starter::AUDIO,
+        Kind::Midi => crate::custom_devices::starter::MIDI,
         Kind::Instrument => crate::custom_devices::starter::INSTRUMENT,
     }
 }

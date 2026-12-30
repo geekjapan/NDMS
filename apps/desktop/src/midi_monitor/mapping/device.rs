@@ -245,9 +245,15 @@ impl Target {
             .filter(|(_, node)| kind(self.stage, node) == Some(self.kind))
     }
 
-    pub(super) fn child_edit(self, value: f64) -> Option<ndms_session::Command> {
+    pub(super) fn child_edit(
+        self,
+        session: &ProjectSession,
+        value: f64,
+    ) -> Option<ndms_session::Command> {
         Some(match self.child? {
-            ChildPath::Custom(path) => path.command(self.id, value),
+            ChildPath::Custom(path) => {
+                path.command(session, self.track, self.id, self.index, value)?
+            }
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
             ChildPath::Macros => ndms_session::Command::EditRack {

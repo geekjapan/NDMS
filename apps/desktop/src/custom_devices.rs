@@ -128,11 +128,6 @@ pub(crate) enum Action {
         samples: Option<SampleSlots>,
     },
     ApplyReviewed(Box<ReplacementReview>),
-    ApplyCard {
-        stamp: Stamp,
-        device: Device,
-        source: String,
-    },
     Revoke {
         stamp: Stamp,
         device: Target,
@@ -198,40 +193,11 @@ struct BundleIdentity {
     samples: Option<[[u8; 32]; 8]>,
 }
 
-/// Whether `after` differs from `before` only in its `"card"` faceplate layout.
-fn same_dsp_except_card(before: &str, after: &str, kind: Kind) -> bool {
-    let Ok(mut after_doc) = serde_json::from_str::<Value>(after) else {
-        return false;
-    };
-    let wrapped;
-    let before_str = if ndms_session::device_patch::DevicePatch::looks_like(before) {
-        before
-    } else {
-        let Ok(next) = ndms_session::device_patch::faceplate::write(before, kind, json!({})) else {
-            return false;
-        };
-        wrapped = next;
-        &wrapped
-    };
-    let Ok(mut before_doc) = serde_json::from_str::<Value>(before_str) else {
-        return false;
-    };
-    let (Some(before_obj), Some(after_obj)) =
-        (before_doc.as_object_mut(), after_doc.as_object_mut())
-    else {
-        return false;
-    };
-    before_obj.remove("card");
-    after_obj.remove("card");
-    before_obj == after_obj
-}
-
 /// An edit that the user makes on an approved device in this app.
 #[derive(Clone, Copy)]
 pub(crate) enum OwnEdit {
     Samples,
     Rename,
-    Card,
 }
 
 struct Consent {
@@ -581,10 +547,6 @@ impl Approvals {
                 review.identity.samples == before.identity.samples
                     && library::is_renamed(&before.source, &review.source)
             }
-            OwnEdit::Card => {
-                review.identity.samples == before.identity.samples
-                    && same_dsp_except_card(&before.source, &review.source, kind)
-            }
         };
         let key = review.key().ok().filter(|_| own)?;
         grant.covered.insert(key);
@@ -606,7 +568,6 @@ impl Approvals {
             | Action::Approve { stamp, .. }
             | Action::Remember { stamp, .. }
             | Action::ReviewReplacement { stamp, .. }
-            | Action::ApplyCard { stamp, .. }
             | Action::Revoke { stamp, .. }
             | Action::ClearFault { stamp, .. } => *stamp,
             Action::ApplyReviewed(..) => {
@@ -672,7 +633,7 @@ impl Approvals {
                         && self.remembered.keys.contains(&key),
                 })
             }
-            Action::ReviewReplacement { .. } | Action::ApplyCard { .. } => {
+            Action::ReviewReplacement { .. } => {
                 Err("Review the draft through the device editor.".into())
             }
             Action::ApplyReviewed(..) => unreachable!("handled before dispatch"),

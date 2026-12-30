@@ -1043,40 +1043,23 @@ fn f2379_editing_card_stays_in_draft_and_keeps_approved_device_running() {
             .is_some()
     );
 
-    // Applying the card saves the new layout while preserving approval via OwnEdit::Card.
+    // Review and apply card… routes through replacement review while keeping the running device
+    // approved until the user confirms.
     let (output, _) = run(&mut app, vec![]);
-    let apply_pos = text_position(&output.shapes, "Apply card");
-    let (_, apply_live) = run(
+    let review_pos = text_position(&output.shapes, "Review and apply card…");
+    let (_, review_source) = run(
         &mut app,
         vec![
-            Event::PointerMoved(apply_pos),
-            button(apply_pos, true),
-            button(apply_pos, false),
+            Event::PointerMoved(review_pos),
+            button(review_pos, true),
+            button(review_pos, false),
         ],
     );
-    let new_source = apply_live.expect("Apply card should request Action::ApplyCard");
-    let edit = Command::SetCustomDeviceSource {
-        device: target.id,
-        source: new_source,
-    };
+    let new_source = review_source.expect("Review and apply card… should emit replacement source");
+    let parsed: Value = serde_json::from_str(&new_source).unwrap();
+    assert_eq!(parsed["card"]["controls"][0]["x"], 40.0);
+    // Still approved while reviewing the replacement.
     let session = &app.workspace.as_ref().unwrap().session;
-    let preview = session
-        .preview(session.stamp(), std::slice::from_ref(&edit))
-        .unwrap();
-    assert!(
-        app.playback
-            .custom_approvals()
-            .cover_own_edit(
-                session,
-                target.id,
-                preview.document(),
-                crate::custom_devices::OwnEdit::Card,
-            )
-            .is_some()
-    );
-    app.dispatch(crate::Action::Commands(vec![edit]), &ctx);
-    let session = &app.workspace.as_ref().unwrap().session;
-    assert_ne!(session.stamp(), stamp);
     let current = Review::read(session, target).unwrap();
     assert!(
         app.playback

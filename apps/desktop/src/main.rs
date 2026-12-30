@@ -3323,28 +3323,6 @@ impl Desktop {
             self.dispatch(crate::Action::Commands(vec![clear]), ctx);
             return Ok(None);
         }
-        if let Action::ApplyCard {
-            stamp,
-            device,
-            source,
-        } = action
-        {
-            let edit = ndms_session::Command::SetCustomDeviceSource {
-                device: device.id,
-                source,
-            };
-            let preview = session
-                .preview(stamp, std::slice::from_ref(&edit))
-                .map_err(|error| error.to_string())?;
-            self.playback.custom_approvals().cover_own_edit(
-                session,
-                device.id,
-                preview.document(),
-                custom_devices::OwnEdit::Card,
-            );
-            self.dispatch(crate::Action::Commands(vec![edit]), ctx);
-            return Ok(None);
-        }
         if let Action::Export {
             stamp,
             device,

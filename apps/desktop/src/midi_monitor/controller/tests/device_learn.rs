@@ -2088,7 +2088,11 @@ fn f2356_f2392_custom_learn_reopens_only_for_the_same_program_and_never_approves
     grant(&mut reopened, stage, &ctx);
     let stamp = reopened.workspace.as_ref().unwrap().session.stamp();
     send(&mut reopened, &ctx, &[[0xB1, 33, 0]]);
-    assert_eq!(reopened.workspace.as_ref().unwrap().session.stamp(), stamp);
+    // Nota CustomDeviceBody.cs:46 binds MIDI Learn to the parameter slot, so an approved
+    // script edit keeps the learned CC driving slot 0.
+    assert_ne!(reopened.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!((level(&reopened) - 0.0).abs() < 1e-5);
+    let stamp = reopened.workspace.as_ref().unwrap().session.stamp();
     reopened
         .midi_monitor
         .controller

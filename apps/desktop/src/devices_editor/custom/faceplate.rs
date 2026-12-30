@@ -142,6 +142,7 @@ impl Editor {
             self.draft = None;
         }
         let mut apply_clicked = false;
+        let mut review_clicked = false;
         let mut discard_clicked = false;
         let was_editing = self.editing;
         let dirty = self.draft.as_ref().is_some_and(|draft| draft.dirty);
@@ -169,11 +170,19 @@ impl Editor {
                 let can_apply = dirty || ui.ctx().memory(|m| m.focused().is_some());
                 let apply = ui
                     .add_enabled(can_apply, egui::Button::new("Apply card"))
-                    .on_hover_text(
-                        "Save the edited card layout to the device without stopping playback.",
-                    );
+                    .on_hover_text("Save the edited card layout to the project.");
                 if project_focus(ui, apply).clicked() {
                     apply_clicked = true;
+                }
+                if telemetry.is_some() {
+                    let review = ui
+                        .add_enabled(can_apply, egui::Button::new("Review and apply card…"))
+                        .on_hover_text(
+                            "Review and approve the edited card layout without stopping playback.",
+                        );
+                    if project_focus(ui, review).clicked() {
+                        review_clicked = true;
+                    }
                 }
                 let discard = ui.add_enabled(dirty, egui::Button::new("Discard card changes"));
                 if project_focus(ui, discard).clicked() {
@@ -256,16 +265,16 @@ impl Editor {
                     }
                 }
             }
-            let mut apply_live = None;
-            if apply_clicked && draft.dirty {
+            let mut review_source = None;
+            if (apply_clicked || review_clicked) && draft.dirty {
                 match faceplate::write(
                     &snapshot.review.source,
                     snapshot.program().kind,
                     draft.card.clone(),
                 ) {
                     Ok(source) => {
-                        if telemetry.is_some() {
-                            apply_live = Some(source);
+                        if review_clicked {
+                            review_source = Some(source);
                         } else {
                             commands.push(Command::SetCustomDeviceSource {
                                 device: device.id,
@@ -285,7 +294,7 @@ impl Editor {
             if !self.editing {
                 self.draft = None;
             }
-            (true, apply_live)
+            (true, review_source)
         } else if snapshot.placed {
             live(ui, session, snapshot, telemetry, commands);
             (true, None)
