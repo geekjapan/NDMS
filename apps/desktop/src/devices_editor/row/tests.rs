@@ -719,3 +719,67 @@ fn f0463_a_place_narrower_than_a_card_stacks_them_and_opens_the_selected_one() {
     dock.click("Remove Utility");
     assert_eq!(dock.effects(), [1, 9]);
 }
+
+/// RackCard.Chains.cs:478-548 lays the devices of a chain from left to right in small cards, and
+/// RackCard.Clipboard.cs:231-320 moves one of them between the others.
+#[test]
+fn f0463_the_devices_of_a_chain_stand_side_by_side_and_move_along_it() {
+    use ndms_session::RackEdit;
+
+    let song = json!({"formatVersion": 39, "tracks": [
+        {"type": 0, "name": "Rack", "devices": [{"builtinKind": 5}]}]});
+    let mut dock = Dock::new(song, 1000.0);
+    let rack = dock
+        .session
+        .device_id(dock.track, DeviceKind::Audio, 0)
+        .unwrap();
+    let add = |builtin_kind| RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind,
+    };
+    let chain = RackEdit::AddChain {
+        instrument_kind: None,
+    };
+    for edit in [chain, add(1), add(4), add(3)] {
+        let edit = Command::EditRack { rack, edit };
+        let stamp = dock.session.stamp();
+        dock.session.apply_manual(stamp, &[edit]).unwrap();
+    }
+    let kinds = |dock: &Dock| {
+        let state = dock.session.rack_state(rack).unwrap();
+        state.chains[0]
+            .effects
+            .iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>()
+    };
+    let titles = ["Compressor", "Utility", "Delay"];
+    let read = |dock: &mut Dock, title: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(rect) = find(&dock.draw(vec![]).0, title) {
+                return rect;
+            }
+            assert!(std::time::Instant::now() < deadline, "missing {title:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let row = read(&mut dock, "Chain 1").center();
+    dock.edit(vec![Event::PointerMoved(row), press(row, true)]);
+    dock.edit(vec![press(row, false)]);
+    let cards = titles.map(|title| read(&mut dock, title));
+    assert!(
+        cards
+            .windows(2)
+            .all(|pair| pair[0].right() < pair[1].left())
+    );
+    assert!(cards.iter().all(|card| card.top() == cards[0].top()));
+    assert!(cards.iter().all(|card| card.width() <= 96.0), "{cards:?}");
+
+    // The Delay goes before the Compressor as one edit.
+    dock.drag(cards[2].center(), cards[0].left_center() + vec2(2.0, 0.0));
+    assert_eq!(kinds(&dock), [3, 1, 4]);
+    dock.undo();
+    assert_eq!(kinds(&dock), [1, 4, 3]);
+}

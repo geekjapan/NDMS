@@ -19,6 +19,7 @@ use crate::theme;
 
 mod authoring;
 mod child_interaction;
+mod lane;
 pub(crate) use authoring::drum::take_audition as take_drum_audition;
 use authoring::{ChainControls, ConfirmRackEdit, RackControls, RackEditor};
 
@@ -484,6 +485,7 @@ impl RackDetails {
         }
         self.controls.show_status(ui, readback);
     }
+    /// The devices of a chain from left to right (RackCard.Chains.cs:478-548).
     fn show_children(
         &self,
         ui: &mut Ui,
@@ -493,9 +495,25 @@ impl RackDetails {
         dock: Option<DockControls>,
         open: &mut Option<ChildOpen>,
     ) {
+        lane::show(ui, (edit.device(), outer_chain, index), |ui, in_lane| {
+            self.show_lane(ui, in_lane, index, edit, outer_chain, dock, open);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_lane(
+        &self,
+        ui: &mut Ui,
+        in_lane: bool,
+        index: usize,
+        edit: &mut RackEditor<'_>,
+        outer_chain: Option<usize>,
+        dock: Option<DockControls>,
+        open: &mut Option<ChildOpen>,
+    ) {
         let chain = &self.chains[index];
         for (slot, child) in chain.devices.iter().enumerate() {
-            ui.push_id(slot, |ui| {
+            lane::card(ui, in_lane, slot, child, |ui| {
                 let Some(address) = child.address else {
                     ui.add(egui::Label::new(theme::secondary(&child.name)).wrap());
                     return;
@@ -562,6 +580,7 @@ impl RackDetails {
                         index,
                         child,
                         address,
+                        in_lane,
                         edit,
                         body,
                     );

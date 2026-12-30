@@ -9,7 +9,7 @@ use ndms_session::{
     DeviceSnapshot, RackEdit, Stamp,
 };
 
-use super::{ChainDetails, ChildAddress, ChildDetails, RackEditor, authoring::CHILD_LIMIT};
+use super::{ChainDetails, ChildAddress, ChildDetails, RackEditor, authoring::CHILD_LIMIT, lane};
 use crate::devices_editor::clipboard::{self, Action};
 use crate::devices_editor::transfer::HeaderDrag;
 
@@ -87,10 +87,12 @@ pub(super) fn header(
     index: usize,
     child: &ChildDetails,
     address: ChildAddress,
+    in_lane: bool,
     edit: &mut RackEditor<'_>,
     body: impl FnOnce(&mut Ui, &mut RackEditor<'_>),
 ) {
     let location = location(ui, edit);
+    let width = ui.max_rect().x_range();
     if !drag_valid(ui) && egui::DragAndDrop::has_payload_of_type::<Drag>(ui.ctx()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
     }
@@ -125,19 +127,16 @@ pub(super) fn header(
                 && drag.chain == index
                 && drag.kind == address.kind
             {
-                let after = pointer.y > title.rect.center().y;
+                let card = egui::Rect::from_x_y_ranges(width, title.rect.y_range());
+                let after = if in_lane {
+                    pointer.x > card.center().x
+                } else {
+                    pointer.y > card.center().y
+                };
                 let gap = address.slot + usize::from(after);
                 let destination = gap - usize::from(drag.slot < gap);
                 if destination != drag.slot {
-                    ui.painter().hline(
-                        title.rect.x_range(),
-                        if after {
-                            title.rect.bottom()
-                        } else {
-                            title.rect.top()
-                        },
-                        egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
-                    );
+                    lane::insertion_line(ui, card, in_lane, after);
                     if released {
                         egui::DragAndDrop::clear_payload(ui.ctx());
                         edit.apply_checked(
