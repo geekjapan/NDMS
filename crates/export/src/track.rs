@@ -43,9 +43,13 @@ pub fn bounce_range_with_progress<R: FreezeRenderer>(
     let options = capture_options(doc, track, range, sample_rate, cancel)?;
     let mut render = Offline::with_renderer(doc, &options, cancel, &mut prepare)?;
     render.renderer.prepare_freeze(track)?;
-    capture(render, progress, |renderer, output, tap| {
+    let pipeline = render.renderer.pipeline_frames(track);
+    render.range.end += pipeline as u64;
+    let mut audio = capture(render, progress, |renderer, output, tap| {
         renderer.freeze_block(output, track, tap)
-    })
+    })?;
+    audio.frames.drain(..pipeline);
+    Ok(audio)
 }
 
 /// An uncommitted frozen playback snapshot. The original document remains editable.
@@ -55,6 +59,8 @@ pub struct FrozenTrack {
     track: usize,
     latency: usize,
     audio: Arc<Audio>,
+    /// The end of the print that plug-in workers still held when `audio` was full.
+    late: Vec<[f32; 2]>,
 }
 
 impl FrozenTrack {
@@ -81,14 +87,16 @@ impl FrozenTrack {
         )?)
     }
 
-    /// A plain audio clip cannot preserve delay compensation from the frozen graph.
-    pub fn into_audio(self) -> Result<Arc<Audio>, ExportError> {
-        if self.latency != 0 {
-            return Err(ExportError::Invalid(
-                "live freeze of a capture with plug-in or routing latency is unavailable",
-            ));
+    /// The audio for a plain clip. As in Nota, the clip keeps the latency that plug-ins report,
+    /// because it has no compensation of its own. The time that workers add is left out.
+    pub fn into_audio(self) -> Arc<Audio> {
+        if self.late.is_empty() {
+            return self.audio;
         }
-        Ok(self.audio)
+        let mut audio = Arc::unwrap_or_clone(self.audio);
+        audio.frames.drain(..self.late.len());
+        audio.frames.extend(self.late);
+        Arc::new(audio)
     }
 
     pub fn unfreeze(self) -> ProjectDocument {
@@ -142,14 +150,18 @@ pub fn freeze_track_with_progress<R: FreezeRenderer>(
     }
     let mut render = Offline::with_renderer(doc, &options, cancel, &mut prepare)?;
     let latency = render.renderer.prepare_freeze(track)?;
-    let audio = capture(render, progress, |renderer, output, tap| {
+    let end = render.len() as usize;
+    render.range.end += render.renderer.pipeline_frames(track) as u64;
+    let mut audio = capture(render, progress, |renderer, output, tap| {
         renderer.freeze_block(output, track, tap)
     })?;
+    let late = audio.frames.split_off(end);
     Ok(FrozenTrack {
         original: doc.clone(),
         track,
         latency,
         audio: Arc::new(audio),
+        late,
     })
 }
 
@@ -211,7 +223,14 @@ fn capture<R: ExportRenderer>(
 
 /// A fresh offline graph with a pre-fader tap that ignores the track's mute/solo suppression.
 pub trait FreezeRenderer: ExportRenderer {
+    /// Returns the latency of the captured track.
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError>;
+
+    /// The part of that latency that no plug-in reports.
+    fn pipeline_frames(&self, _track: usize) -> usize {
+        0
+    }
+
     fn freeze_block(
         &mut self,
         output: &mut [[f32; 2]],
@@ -244,6 +263,10 @@ impl FreezeRenderer for Renderer {
 impl FreezeRenderer for ndms_engine::HostedOfflineRenderer {
     fn prepare_freeze(&mut self, track: usize) -> Result<usize, RenderError> {
         self.prepare_track_capture(track)
+    }
+
+    fn pipeline_frames(&self, track: usize) -> usize {
+        self.track_tap_pipeline(track)
     }
 
     fn freeze_block(

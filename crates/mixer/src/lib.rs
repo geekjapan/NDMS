@@ -113,8 +113,6 @@ pub enum MixerError {
     Unsupported(String),
     #[error("mixer routing contains a cycle")]
     Cycle,
-    #[error("sidechain feedback requires previous-block processing")]
-    SidechainFeedback,
     #[error("could not allocate mixer buffers: {0}")]
     Allocation(#[from] std::collections::TryReserveError),
     #[error("mixer latency exceeds the supported frame range")]
@@ -763,6 +761,17 @@ impl Mixer {
             self.last_beat = self.beats[last_block_size - 1];
             self.has_processed = true;
         }
+    }
+
+    /// Whether a key closes a loop through an instrument part.
+    pub fn loops_part_keys(&self) -> bool {
+        self.graph.loops_part_keys()
+    }
+
+    /// Hand over the parts of the block just processed, for keys that close a loop.
+    /// While `loops_part_keys` holds, call it after every internal block.
+    pub fn publish_part_keys<'a>(&mut self, read: impl Fn(RackKeyPart) -> Option<&'a [Frame]>) {
+        self.graph.publish_parts(read);
     }
 
     /// Listening gain for clicks rendered outside the normal Cue mix.

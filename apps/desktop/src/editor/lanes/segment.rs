@@ -48,7 +48,8 @@ impl Plot<'_> {
         let [lo, hi] = self.lane.range;
         pos2(
             self.scale.x(p.time),
-            self.rect.bottom() - self.rect.height() * ((p.value - lo) / (hi - lo)) as f32,
+            self.rect.bottom()
+                - self.rect.height() * ((p.value - lo) / (hi - lo)).clamp(0., 1.) as f32,
         )
     }
 

@@ -390,6 +390,7 @@ impl HostedOfflineRenderer {
             rack_instruments,
             offline_mode,
         )?;
+        hosted.synchronous = hosted.clock.is_some();
         Ok(Self {
             renderer: Renderer::prepare_hosted(
                 document,
@@ -467,6 +468,11 @@ impl HostedOfflineRenderer {
         self.renderer
             .track_tap_latency(track)
             .ok_or_else(|| RenderError::InvalidSetting("invalid capture track".into()))
+    }
+
+    /// Frames that the plug-in workers add to a track capture beyond its reported latency.
+    pub fn track_tap_pipeline(&self, track: usize) -> usize {
+        self.renderer.tap_pipeline.get(track).copied().unwrap_or(0)
     }
 
     pub fn process_freeze_tap(
@@ -614,6 +620,8 @@ pub(crate) struct HostedInserts {
     racks: HashMap<EffectId, ndms_racks::RackHosts>,
     pub(crate) clock: Option<Arc<HostedClock>>,
     pub(crate) allow_unavailable_rack_children: bool,
+    /// The graph waits for its hosts, so a track can be printed from it.
+    pub(crate) synchronous: bool,
 }
 
 impl HostedInserts {
@@ -964,6 +972,11 @@ impl HostedProcessor {
 
     pub(crate) fn latency_frames(&self) -> usize {
         self.dry.samples.len()
+    }
+
+    /// The latency of the plug-in itself, without the block that its worker holds.
+    pub(crate) fn reported_latency(&self) -> usize {
+        self.latency_frames() - BLOCK_FRAMES
     }
 
     pub(crate) fn is_prepared_live(&self) -> bool {
