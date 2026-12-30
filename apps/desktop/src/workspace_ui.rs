@@ -1175,21 +1175,6 @@ impl Desktop {
                             }
                         }
                         runtime.connectable &= session_can_start;
-                        if self.show_mixer
-                            && !self.detached
-                            && self.settings.current.session_grid == SessionGridOrientation::Down
-                        {
-                            let rows = crate::studio::scene_count(&workspace.session)
-                                .min(INITIAL_SCENE_ROWS)
-                                as f32;
-                            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-                            let gaps = rows + 4.;
-                            let shortfall = (gaps + 2.) * row - ui.available_height();
-                            if shortfall > 0. {
-                                ui.spacing_mut().item_spacing.y =
-                                    (ui.spacing().item_spacing.y - shortfall / gaps).max(1.);
-                            }
-                        }
                         self.studio.show_session_with_layout(
                             ui,
                             &workspace.session,
