@@ -674,7 +674,6 @@ preview_player.rendering	Rendering
 progress.cancelling	Cancelling…
 record_input_pick.in_n	In {0}
 record_input_pick.in_pair	In {0}/{1}
-record_input_pick.stereo_pairs	Stereo pairs
 record_mode.overdub	Overdub
 remote.connect.allow	Allow
 remote.connect.automatic	Automatic
