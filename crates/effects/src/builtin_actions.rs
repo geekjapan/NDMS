@@ -7,7 +7,7 @@ use crate::DeviceAction;
 /// Numbered built-in commands advertised by describe_device.
 pub fn builtin_actions(kind: u32) -> &'static [&'static str] {
     match kind {
-        0 | 12 | 16 => &["Reset meters"],
+        0 | 12 | 13 | 16 => &["Reset meters"],
         2 => &["Kill the reverb tail", "Reset the reverb"],
         3 => &["Clear the delay loop", "Reset the delay"],
         4 => &[
