@@ -2,6 +2,7 @@
 // Auto Shift views follow Nota AutoShiftViews and AutoShiftDeviceBody at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, ComboBox, FontId, Rect, Stroke, Ui};
 
 use super::{Panel, physical::Dial, tabs_with_default};
@@ -370,9 +371,9 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
         }
     } else {
-        ui.weak("Listening…");
+        ui.weak(loc("Listening…"));
     }
-    if ui.button("Cancel").clicked() {
+    if ui.button(loc("Cancel")).clicked() {
         panel.device_action(1, 2, 0.0);
     }
 }
@@ -486,11 +487,11 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
                 note_name(note as i32)
             ));
         } else {
-            ui.weak("No note held");
+            ui.weak(loc("No note held"));
         }
     }
     if let Some(track) = panel.key_owner() {
-        let label = ui.label("MIDI from");
+        let label = ui.label(loc("MIDI from"));
         if let Some(command) = super::super::sidechain::effect(
             ui,
             panel.session,

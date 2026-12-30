@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 use egui::text::{CCursor, CCursorRange};
 
 pub(super) struct Rename {
@@ -96,7 +97,7 @@ impl Lane {
                     } else {
                         "Custom name"
                     });
-                    ui.add_enabled(!section.automatic, Button::new("Reset to default"))
+                    ui.add_enabled(!section.automatic, Button::new(loc("Reset to default")))
                         .clicked()
                 })
                 .inner;

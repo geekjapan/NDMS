@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A chord lands when the last key lifts, as in TwinSeq.cpp at ea4778c2.
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_engine::TwinInput;
 use ndms_racks::RackKind;
@@ -127,7 +128,7 @@ pub(super) fn show(
     if ui
         .add_enabled(
             keys.is_some() || rec.is_some(),
-            egui::Button::selectable(rec.is_some(), "Record"),
+            egui::Button::selectable(rec.is_some(), loc("Record")),
         )
         .on_hover_text(
             "Play a chord, then release every key to advance. Arm this track for live MIDI.",

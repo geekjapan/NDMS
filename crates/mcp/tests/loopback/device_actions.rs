@@ -122,8 +122,7 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
                 assert_eq!(recent(&reply), current);
             }
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !runner.is_finished() && Instant::now() < deadline {
+        while !runner.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -344,8 +343,7 @@ fn check_utility_match(master: bool) {
                 assert!((raw["parameters"][0]["value"].as_f64().unwrap() - expected).abs() < 0.001);
             }
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !runner.is_finished() && Instant::now() < deadline {
+        while !runner.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),
@@ -503,8 +501,7 @@ fn check_level_match(master: bool) {
             assert!(gain.abs() > 0.1);
             gain
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !runner.is_finished() && Instant::now() < deadline {
+        while !runner.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

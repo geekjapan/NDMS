@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller lane layout adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 use eframe::egui::{
@@ -113,8 +114,11 @@ impl Lanes {
         let mut add = false;
         ui.horizontal(|ui| {
             add = ui
-                .add_enabled(available.is_some(), eframe::egui::Button::new("+ lane"))
-                .on_hover_text("Add controller lane")
+                .add_enabled(
+                    available.is_some(),
+                    eframe::egui::Button::new(loc("+ lane")),
+                )
+                .on_hover_text(loc("Add controller lane"))
                 .clicked();
         });
         if controls.tool == crate::editor::tools::Tool::Line {
@@ -170,7 +174,7 @@ impl Lanes {
                                         selectable(ui, &mut chosen, id);
                                     }
                                     ui.separator();
-                                    ui.label("Other CC");
+                                    ui.label(loc("Other CC"));
                                     for id in (0..128).filter(|id| {
                                         valid(*id) && !existing.contains(id) && !COMMON.contains(id)
                                     }) {
@@ -179,7 +183,7 @@ impl Lanes {
                                 });
                             let hide = ui
                                 .small_button("×")
-                                .on_hover_text("Hide lane and keep its data");
+                                .on_hover_text(loc("Hide lane and keep its data"));
                             hide.widget_info(|| {
                                 WidgetInfo::labeled(
                                     WidgetType::Button,
@@ -291,7 +295,9 @@ fn resize_height(
     });
     let grip = grip
         .on_hover_and_drag_cursor(CursorIcon::ResizeVertical)
-        .on_hover_text("Drag to resize. Up and Down resize the focused divider.");
+        .on_hover_text(loc(
+            "Drag to resize. Up and Down resize the focused divider.",
+        ));
     ui.painter()
         .hline(area.x_range(), area.center().y, Stroke::new(1.0, SUBTLE));
     if grip.clicked() || grip.drag_started_by(PointerButton::Primary) {

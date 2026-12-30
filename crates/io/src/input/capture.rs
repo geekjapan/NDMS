@@ -714,7 +714,6 @@ mod tests {
     #[test]
     fn rolling_audio_uses_the_callback_anchor_for_punch_latency_and_recovery() {
         use ndms_recording::{RecordingSpan, open_rolling, recover};
-        use std::time::{Duration, Instant};
 
         let tmp = tempfile::tempdir().unwrap();
         let clock = crate::RecordingClock::default();
@@ -781,14 +780,15 @@ mod tests {
         drop(capture);
         drop(recorder);
 
-        let until = Instant::now() + Duration::from_secs(2);
-        let recording = loop {
-            match recover(&path) {
-                Ok(recording) => break recording,
-                Err(error) => assert!(Instant::now() < until, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
+        // The detached writer keeps the journal locked until its last sync.
+        let journal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("lock"))
+            .unwrap();
+        journal.lock().unwrap();
+        journal.unlock().unwrap();
+        let recording = recover(&path).unwrap();
         let take = &recording.takes()[0];
         assert!(recording.interrupted());
         assert_eq!(take.start_frame, 10_001);

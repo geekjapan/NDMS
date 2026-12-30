@@ -2,6 +2,7 @@
 // Rack card drag and clipboard gestures follow Nota RackCard.Clipboard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Button, Response, Ui, collapsing_header::CollapsingState};
 use ndms_racks::RackKind;
 use ndms_session::{
@@ -195,7 +196,9 @@ pub(super) fn chain_row(
         let can_paste = snapshots(ui, location.stamp, rack_kind, chain, index)
             .next()
             .is_some();
-        paste |= ui.add_enabled(can_paste, Button::new("Paste")).clicked();
+        paste |= ui
+            .add_enabled(can_paste, Button::new(loc("Paste")))
+            .clicked();
         if paste {
             ui.close();
         }

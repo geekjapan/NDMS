@@ -387,7 +387,11 @@ use std::{
     net::{TcpListener, TcpStream},
 };
 
-pub(super) fn reply(mut stream: TcpStream, message: Value) {
+pub(super) fn reply(stream: TcpStream, message: Value) {
+    try_reply(stream, message).unwrap();
+}
+
+fn try_reply(mut stream: TcpStream, message: Value) -> std::io::Result<()> {
     let body = json!({"choices":[{"message":message}]}).to_string();
     write!(
         stream,
@@ -395,14 +399,14 @@ pub(super) fn reply(mut stream: TcpStream, message: Value) {
         body.len(),
         body
     )
-    .unwrap();
+}
+
+fn suggestion(id: &str, name: &str, args: Value) -> Value {
+    json!({"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
 }
 
 pub(super) fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
-    reply(
-        stream,
-        json!({"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
-    );
+    reply(stream, suggestion(id, name, args));
 }
 
 impl Fixture {
@@ -580,7 +584,15 @@ fn delayed_tool_reply_cannot_cross_cancel_edit_or_expiry() {
             _ => unreachable!(),
         }
         let stamp = f.session.stamp();
-        suggest(stream, "late", "set_tempo", json!({"bpm":175}));
+        let late = suggestion("late", "set_tempo", json!({"bpm":175}));
+        if let Err(error) = try_reply(stream, late) {
+            // The panel can hang up before the model answers a request that has ended.
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            assert!(
+                matches!(error.kind(), BrokenPipe | ConnectionReset),
+                "{error}"
+            );
+        }
         f.wait_for_model_idle();
         let view = f.frame(vec![]);
         for text in ["Review tool call", "Apply as one edit", "Set tempo"] {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Linux portal requests distinguish an explicit cancel from an unavailable backend.
+use crate::settings::loc;
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -298,8 +299,8 @@ impl WindowApp for Window {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(ui.available_height() * 0.35);
                                 ui.spinner();
-                                ui.label("Opening the system file dialog…");
-                                ui.button("Cancel").clicked()
+                                ui.label(loc("Opening the system file dialog…"));
+                                ui.button(loc("Cancel")).clicked()
                             })
                             .inner
                         })

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Source choices follow Nota's SidechainSourcePicker and F0442 (ea4778c2).
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eframe::egui::{ComboBox, Id, Ui};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use eframe::egui::{Id, Ui};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::Value;
 
 use super::{array, track_name};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Route {
     source: Option<usize>,
     part: i64,
@@ -82,10 +83,10 @@ pub(super) fn rack_row(bus: &Value, host: i32, chain: usize, slot: usize) -> Opt
     })
 }
 
-pub(super) struct Change {
-    pub(super) source: Option<TrackId>,
-    pub(super) part: Option<u8>,
-    pub(super) pre: Option<bool>,
+pub(crate) struct Change {
+    pub(crate) source: Option<TrackId>,
+    pub(crate) part: Option<u8>,
+    pub(crate) pre: Option<bool>,
 }
 
 impl Change {
@@ -158,7 +159,7 @@ pub(super) fn card(
     card: super::Card<'_>,
     commands: &mut Vec<Command>,
 ) {
-    let label = ui.label(crate::theme::secondary("Sidechain source"));
+    let label = ui.label(crate::theme::secondary(loc("Sidechain source")));
     let change = effect(
         ui,
         session,
@@ -190,6 +191,174 @@ pub(super) fn card(
             index: 19,
             value: 1.,
         });
+    }
+}
+
+/// The key of an instrument that listens to another track.
+pub(crate) fn instrument(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    device: DeviceId,
+    row: &Value,
+    label: (Id, &str),
+) -> Option<Command> {
+    let change = picker(ui, session, track, Route::track(row), label, true, false)?;
+    Some(Command::SetInstrumentSidechain {
+        device,
+        source: change.source,
+        part: change.part,
+    })
+}
+
+/// The place of a detector inside a rack, as the rack's owner stores it.
+#[derive(Clone, Copy)]
+pub(crate) struct Nested {
+    pub(crate) host: i32,
+    pub(crate) chain: usize,
+    pub(crate) slot: usize,
+    pub(crate) kind: i32,
+    /// Whether the detector can take a part and a tap. The keys of Auto Shift, Color and Shifter
+    /// are the notes of a whole track.
+    pub(crate) parts: bool,
+}
+
+impl Nested {
+    fn route(self, session: &ProjectSession, owner: TrackId) -> Option<Route> {
+        let manifest = session.document().manifest();
+        let bus = if owner == TrackId::MASTER {
+            &manifest["master"]
+        } else {
+            &manifest["tracks"][session.track_index(owner)?]
+        };
+        let row = rack_row(bus, self.host, self.chain, self.slot);
+        Some(Route::rack(row, self.kind))
+    }
+}
+
+pub(crate) fn nested(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    owner: TrackId,
+    at: Nested,
+    label: (Id, &str),
+) -> Option<RackEdit> {
+    let route = at.route(session, owner)?;
+    let change = picker(ui, session, owner, route, label, at.parts, at.parts)?;
+    Some(RackEdit::SetSidechain {
+        chain: at.chain,
+        slot: at.slot,
+        source: change.source,
+        part: change.part,
+        tap_pre: change.pre,
+    })
+}
+
+/// A key as the popup of its cable edits it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Key {
+    route: Route,
+    /// The level in front of an audio detector.
+    gain: Option<f64>,
+    parts: bool,
+    tap: bool,
+}
+
+/// What a popup shows, and the key it was opened for.
+#[derive(Clone, Copy)]
+struct Draft {
+    from: Key,
+    to: Key,
+}
+
+fn draft_id() -> Id {
+    Id::new("sidechain-key-draft")
+}
+
+/// Starts the next popup from the saved key.
+pub(crate) fn forget_draft(ui: &Ui) {
+    ui.data_mut(|data| data.remove::<Draft>(draft_id()));
+}
+
+impl Key {
+    pub(crate) fn effect(row: &Value) -> Option<Self> {
+        let kind = super::builtin_kind(DeviceKind::Audio, row)?;
+        let audio = kind == -1
+            || DeviceKind::builtin_sidechain_part(kind, |index| {
+                row["params"][index].as_f64().map(|value| value as f32)
+            });
+        Some(Self {
+            route: Route::track(row),
+            gain: audio.then(|| row["sidechainGain"].as_f64().unwrap_or(0.)),
+            parts: audio,
+            tap: audio,
+        })
+    }
+
+    pub(crate) fn instrument(row: &Value) -> Self {
+        Self {
+            route: Route::track(row),
+            gain: None,
+            parts: true,
+            tap: false,
+        }
+    }
+
+    pub(crate) fn nested(session: &ProjectSession, owner: TrackId, at: Nested) -> Option<Self> {
+        Some(Self {
+            route: at.route(session, owner)?,
+            gain: None,
+            parts: at.parts,
+            tap: at.parts,
+        })
+    }
+
+    /// Edits a copy. Returns the changed route and level once they are applied, after Nota
+    /// ModularView.GlobalSidechain.cs 83-150 at ea4778c2.
+    pub(crate) fn inspect(
+        self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        owner: TrackId,
+        label: (Id, &str),
+        apply: &str,
+    ) -> Option<(Change, Option<f64>)> {
+        let mut to = ui
+            .data(|data| data.get_temp::<Draft>(draft_id()))
+            .filter(|draft| draft.from == self)
+            .map_or(self, |draft| draft.to);
+        if let Some(change) = picker(ui, session, owner, to.route, label, to.parts, to.tap) {
+            to.route.source = change.source.and_then(|source| session.track_index(source));
+            to.route.part = change.part.map_or(-1, i64::from);
+            to.route.pre = change.pre.unwrap_or(to.route.pre);
+        }
+        if let Some(gain) = to.gain
+            && to.route.source.is_some()
+        {
+            ui.label("Key gain dB");
+            let next = crate::mixer::number(ui, gain, -120.0..=120.0, 1.0, 1, "Key gain dB");
+            to.gain = next.map(|next| next.clamp(-120.0, 120.0)).or(to.gain);
+        }
+        ui.data_mut(|data| data.insert_temp(draft_id(), Draft { from: self, to }));
+
+        let source = to.route.source.and_then(|index| session.track_id(index));
+        let part = u8::try_from(to.route.part).ok();
+        let routable = source.is_some() == to.route.source.is_some()
+            && part.is_some() == (to.route.part != -1);
+        let button = eframe::egui::Button::new(apply);
+        if !ui.add_enabled(routable, button).clicked() {
+            return None;
+        }
+        ui.close();
+        (to != self).then(|| {
+            let change = Change {
+                source,
+                part,
+                pre: (to.route.pre != self.route.pre && source.is_some()).then_some(to.route.pre),
+            };
+            let gain = to.gain.filter(|_| to.gain != self.gain && source.is_some());
+            (change, gain)
+        })
     }
 }
 
@@ -245,7 +414,7 @@ pub(super) fn hosted(
         let mix = row["sidechainMix"].as_f64().unwrap_or(1.);
         ui.label("Key dB");
         let next_gain = number(ui, gain, -24.0..=24.0, 0.1, 1, "Sidechain gain");
-        ui.label("Mix %");
+        ui.label(loc("Mix %"));
         let next_mix = number(ui, mix * 100., 0.0..=100.0, 1., 1, "Sidechain mix");
         if next_gain.is_some() || next_mix.is_some() {
             commands.push(Command::SetHostedSidechainLevels {
@@ -268,38 +437,33 @@ pub(super) fn picker(
 ) -> Option<Change> {
     let tracks = array(&session.document().manifest()["tracks"]);
     let stamp = session.stamp();
-    let combo = ComboBox::from_id_salt(("sidechain-source", stamp.generation, stamp.revision));
     let catalog = (parts && current.part >= 0).then(|| part_catalog(ui, session));
     let part_info = |index| catalog.as_ref().and_then(|parts| parts.get(&index));
     let caption = current.caption(tracks, internal, current.source.and_then(part_info));
 
     let mut change = None;
-    combo
-        .selected_text(caption)
-        .width(ui.available_size_before_wrap().x.clamp(80.0, 185.0))
-        .truncate()
-        .height(220.0)
-        .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(current.source.is_none(), internal)
-                .clicked()
-                && current.source.is_some()
-            {
-                change = Some(Change {
-                    source: None,
-                    part: None,
-                    pre: None,
-                });
-            }
-            change = change
-                .take()
-                .or_else(|| sources(ui, session, owner, current, parts, ""));
-            if change.is_some() {
-                ui.close();
-            }
-        })
-        .response
-        .labelled_by(label);
+    let width = ui.available_size_before_wrap().x.clamp(80.0, 185.0);
+    let salt = ("sidechain-source", stamp.generation, stamp.revision);
+    crate::theme::menu::choice_field(ui, salt, &caption, width, |ui| {
+        if ui
+            .selectable_label(current.source.is_none(), internal)
+            .clicked()
+            && current.source.is_some()
+        {
+            change = Some(Change {
+                source: None,
+                part: None,
+                pre: None,
+            });
+        }
+        change = change
+            .take()
+            .or_else(|| sources(ui, session, owner, current, parts, ""));
+        if change.is_some() {
+            ui.close();
+        }
+    })
+    .labelled_by(label);
 
     if tap
         && let Some(index) = current.source
