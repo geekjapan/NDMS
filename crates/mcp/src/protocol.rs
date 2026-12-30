@@ -26,7 +26,7 @@ pub(crate) enum Dispatch {
         name: &'static str,
         arguments: Value,
     },
-    Project(Call),
+    Project(Box<Call>),
 }
 
 pub(crate) enum Reference {
@@ -276,7 +276,7 @@ pub(crate) fn dispatch(
                         None,
                     ));
                 }
-                return Dispatch::Project(Call {
+                return Dispatch::Project(Box::new(Call {
                     id,
                     target: Target::User {
                         name: name.into(),
@@ -287,7 +287,7 @@ pub(crate) fn dispatch(
                     toolsets: *toolsets,
                     transfer_catalog: None,
                     mosaic: None,
-                });
+                }));
             } else {
                 return invalid("Unknown or disabled tool");
             };
@@ -308,7 +308,7 @@ pub(crate) fn dispatch(
             }
             if tool.name == "preview_theme" {
                 return match crate::ThemePreview::parse(&arguments) {
-                    Ok(Ok(preview)) => Dispatch::Project(Call {
+                    Ok(Ok(preview)) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -320,7 +320,7 @@ pub(crate) fn dispatch(
                         toolsets: *toolsets,
                         transfer_catalog: None,
                         mosaic: None,
-                    }),
+                    })),
                     Ok(Err(validation)) => Dispatch::Reply(tool_response(id, Ok(validation), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
                 };
@@ -380,7 +380,7 @@ pub(crate) fn dispatch(
                     return Dispatch::Reply(tool_response(id, Ok(library.query()), None));
                 }
                 return match crate::mosaic_packs::parse(tool.name, &arguments, library) {
-                    Ok(Some(action)) => Dispatch::Project(Call {
+                    Ok(Some(action)) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -392,7 +392,7 @@ pub(crate) fn dispatch(
                         toolsets: *toolsets,
                         transfer_catalog: None,
                         mosaic: None,
-                    }),
+                    })),
                     Ok(None) => Dispatch::Reply(tool_response(id, Ok(json!(-1)), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message.into()), None)),
                 };
@@ -408,7 +408,7 @@ pub(crate) fn dispatch(
             }
             if matches!(tool.name, "try_on_theme" | "revert_try_on" | "save_theme") {
                 return match crate::ThemeAction::from_call(tool.name, &arguments) {
-                    Ok(action) => Dispatch::Project(Call {
+                    Ok(action) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -420,7 +420,7 @@ pub(crate) fn dispatch(
                         toolsets: *toolsets,
                         transfer_catalog: None,
                         mosaic: None,
-                    }),
+                    })),
                     Err(result) => Dispatch::Reply(tool_response(id, Ok(result), None)),
                 };
             }
@@ -430,7 +430,7 @@ pub(crate) fn dispatch(
             ) || (tool.name == "set_mosaic_zone" && arguments["sampleFile"].is_string())
             {
                 return match host_request::parse(tool.name, &arguments, toolsets, &catalogs.host) {
-                    Ok(action) => Dispatch::Project(Call {
+                    Ok(action) => Dispatch::Project(Box::new(Call {
                         id,
                         target: Target::Host {
                             tool,
@@ -442,7 +442,7 @@ pub(crate) fn dispatch(
                         toolsets: *toolsets,
                         transfer_catalog: None,
                         mosaic: None,
-                    }),
+                    })),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
                 };
             }
@@ -471,7 +471,7 @@ pub(crate) fn dispatch(
             } else {
                 target
             };
-            return Dispatch::Project(Call {
+            return Dispatch::Project(Box::new(Call {
                 id,
                 target,
                 arguments,
@@ -484,7 +484,7 @@ pub(crate) fn dispatch(
                     .filter(|_| tool.name == "move_device_to_track")
                     .cloned(),
                 mosaic: None,
-            });
+            }));
         }
         _ => return Dispatch::Reply(error(id, -32601, "Method not found")),
     };

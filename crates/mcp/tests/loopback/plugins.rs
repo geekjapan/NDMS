@@ -290,7 +290,7 @@ fn f2252_large_plugin_states_round_trip_only_while_the_owner_shares_them() {
     let states: Vec<Vec<u8>> = (0..20)
         .map(|i| {
             (0..if i == 0 { 5_000_000 } else { 40_000 })
-                .map(|n: u32| (n * 31 >> 3) as u8 ^ i)
+                .map(|n: u32| ((n * 31) >> 3) as u8 ^ i)
                 .collect()
         })
         .collect();

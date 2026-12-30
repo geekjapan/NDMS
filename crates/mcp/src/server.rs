@@ -2151,7 +2151,7 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
             if call.reads_plugin_state() {
                 max_response = MAX_STATE_BODY;
             }
-            queue_call(state, call, observed, catalogs.host.version).await
+            queue_call(state, *call, observed, catalogs.host.version).await
         }
     };
     let payload = outcome.to_string();

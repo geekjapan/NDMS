@@ -291,10 +291,8 @@ impl Load {
         } else {
             track.filter(|&id| project.native_instrument_kind(id) == Some(17))
         };
-        if track_id > 0 && existing.is_none() {
-            if matches!(edit, Edit::ImportSf2 { .. }) {
-                return Err("a positive SoundFont destination must be a native Mosaic track");
-            }
+        if track_id > 0 && existing.is_none() && matches!(edit, Edit::ImportSf2 { .. }) {
+            return Err("a positive SoundFont destination must be a native Mosaic track");
         }
         let program = preset.and_then(|preset| preset.program()).map(|p| p.text);
         if program.is_some() || selected.is_some() {
@@ -343,10 +341,10 @@ impl Load {
             }
             if let Some(text) =
                 program.or_else(|| selected.as_ref().map(|input| input.program.clone()))
+                && !keep_program(project, track, text)
+                && selected.is_some()
             {
-                if !keep_program(project, track, text) && selected.is_some() {
-                    return Err("the selected instrument exceeds the Mosaic script snapshot limit");
-                }
+                return Err("the selected instrument exceeds the Mosaic script snapshot limit");
             }
         }
         let zones = selected.as_ref().map(|input| {
