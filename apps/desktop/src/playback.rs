@@ -2056,6 +2056,7 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
     ) -> Result<(), String> {
+        self.dropouts.clear_carry();
         let preference = device_settings::Preference::native(&route);
         let resume = self.playing.then_some(self.beat);
         self.output_notice = None;
@@ -2404,7 +2405,7 @@ impl Playback {
     ) {
         let route = self.output_opened(route);
         self.transport_changed();
-        self.dropouts = Default::default();
+        self.dropouts.on_stream_installed();
         self.stop_audio_tests();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
@@ -2712,6 +2713,13 @@ impl Playback {
 
     pub fn replace_project(&mut self) {
         self.stop();
+        let current = self
+            .output
+            .as_ref()
+            .map_or(self.dropouts.carried(), |output| {
+                self.dropouts.count(output.xrun_count())
+            });
+        self.dropouts.carry_across_project(current);
         let mapped_output = self.mapped_output.take();
         self.disconnect_output();
         self.mapped_output = mapped_output;
