@@ -297,7 +297,7 @@ fn wait_for_ir(effect: &mut Effect, observer: &ndms_effects::EffectObserver) -> 
         if scope[8] == 0.0 {
             return (scope, frames);
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        effect.wait_for_update();
     }
     panic!("Chamber did not finish rebuilding its impulse response");
 }

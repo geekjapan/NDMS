@@ -10,6 +10,8 @@
     )
 ))]
 
+mod common;
+
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -306,19 +308,25 @@ fn listeners_can_inspect_authored_slots_but_cannot_clear_them() {
         .start_listeners(&session, &review, &inspection)
         .unwrap();
 
-    let run = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":0}))
-        .unwrap()
-        .unwrap();
-    let staged = host.execute(run, listener.cancellation()).unwrap();
+    let staged = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "bar", json!({"bar":0}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .unwrap();
     let result = listener.apply_event(&host, &mut session, staged).unwrap();
     assert_eq!(result.log, ["Synthetic slot"]);
 
-    let run = listener
-        .prepare_event(&host, &session, "bar", json!({"bar":1}))
-        .unwrap()
-        .unwrap();
-    let result = host.execute(run, listener.cancellation()).map(|_| ());
+    let result = common::in_time(|| {
+        let run = listener
+            .prepare_event(&host, &session, "bar", json!({"bar":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, listener.cancellation())
+    })
+    .map(|_| ());
     assert!(
         matches!(result, Err(ScriptError::Rejected(_))),
         "{result:?}"

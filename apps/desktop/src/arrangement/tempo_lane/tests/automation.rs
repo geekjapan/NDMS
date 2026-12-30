@@ -74,7 +74,8 @@ fn f0988_return_and_master_automation_are_independent_and_survive_save() {
     let master_gain = manifest["masterVolumeAutomation"][0]["value"]
         .as_f64()
         .unwrap();
-    assert!((master_gain - 3.0).abs() < 0.01);
+    // The lane shows 0 to 2 (ArrangementView.Automation.cs:56).
+    assert!((master_gain - 1.5).abs() < 0.01);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Audio.nota");
     ndms_storage::save_as(ui.session().document(), &root).unwrap();
@@ -411,13 +412,28 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
         "masterVolumeAutomation":[{"beat":0.0,"value":1.0}]
     });
     let mut ui = Harness::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    // Both Returns fit above Master, which stays at the bottom (ArrangementView.cs:223).
+    ui.app.show_mixer = false;
     ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
     ui.frame(vec![], Modifiers::NONE);
 
     open_picker(&mut ui, "Echo automation · Gain");
     let frame = ui.frame(vec![], Modifiers::NONE);
     let pin = rect(&frame, "Audio FX 2 · Gain, automated");
-    assert!(pin.bottom() <= rect(&frame, "Volume").top());
+    // The choice in the open list, not a closed picker that shows the same name.
+    let volume = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some("Volume")
+        })
+        .and_then(|(_, node)| node.bounds())
+        .expect("Volume in the open list");
+    assert!(f64::from(pin.bottom()) <= volume.y0);
     ui.click(pin.center(), PointerButton::Primary);
 
     open_picker(&mut ui, "Room automation · Volume");

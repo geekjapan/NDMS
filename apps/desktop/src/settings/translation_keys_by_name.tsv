@@ -837,3 +837,29 @@ patch.device.convert	Convert to code
 patch.device.start	Start a patch
 patch.inspect.not_wired	Not wired
 patch.show_script	Show as script
+common.sends	Sends
+arrangement.lane_control.make_repeat_unique	Make this repeat unique
+arrangement.loop_edit_rejected	The loop does not fit before the next clip.
+arrangement.loop_from_range	Loop from time range
+arrangement.loop_invalid_values	Enter a start before the end and a whole number of repeats.
+arrangement.loop_keep_length	Keep length
+arrangement.loop_offset_beats	Offset (beats)
+arrangement.loop_repeat_count	Repeat count
+arrangement.loop_reset_offset	Reset loop offset
+arrangement.loop_settings	Loop settings…
+arrangement.loop_source_end	Source end (beats)
+arrangement.loop_source_start	Source start (beats)
+arrangement.make_linked_clips_unique	Make linked clips unique
+arrangement.select_linked_clips	Select linked clips
+session.grid.arr	ARR
+session.grid.back_to_arrangement_for_this	Return this track to the Arrangement
+session.grid.queued_alt_click_to_cancel	Queued · Alt-click to cancel
+session.inspector.legato	Legato
+session.inspector.select_next_scene_on_launch	Select next scene on launch
+session.inspector.velocity_amount_how_far_the	How far the launch velocity sets the clip's level, in percent.
+session.toolbar.show_sends	Show sends
+session.bars	{0} bars	plural
+session.bars_n	{0}.{1} bars
+session.beats	{0} beats
+session.mixer.monitor	Input monitoring
+session.one_beat	1 beat

@@ -97,6 +97,12 @@ pub(super) fn take_intent(ctx: &Context) -> Option<Intent> {
     })
 }
 
+/// A click on the outlined knob of a parameter.
+pub(super) fn learn(ui: &egui::Ui, address: Address, name: &str) {
+    let id = egui::Id::new("hosted-midi-card-intent");
+    ui.data_mut(|data| data.insert_temp(id, Intent::Learn(address, name.to_owned())));
+}
+
 pub(crate) fn card_controls(ui: &mut egui::Ui, address: Address, name: &str, readable: bool) {
     let controls = ui.data(|data| {
         data.get_temp::<CardControls>(egui::Id::new("hosted-midi-card-controls"))

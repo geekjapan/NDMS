@@ -114,6 +114,41 @@ impl Outline {
             .take(self.parents.len())
     }
 
+    /// The groups around a visible row, outermost first and its own included, and how many of
+    /// them end with it.
+    pub(super) fn trays(&self, song: &Song, track: &Track) -> (Vec<usize>, usize) {
+        let chain = |index: usize| {
+            let own = (song.tracks[index].kind == "Group").then_some(index);
+            let mut groups: Vec<_> = own.into_iter().chain(self.ancestors(index)).collect();
+            groups.reverse();
+            groups
+        };
+        let groups = chain(track.number - 1);
+        let next = self.position(track) + 1;
+        let shared = if next < self.regular_count {
+            let next = chain(self.rows[next]);
+            groups.iter().zip(&next).take_while(|(a, b)| a == b).count()
+        } else {
+            0
+        };
+        let closing = groups.len() - shared;
+        (groups, closing)
+    }
+
+    /// The tracks in a group, those of its nested groups included but not the groups themselves.
+    pub(super) fn tracks_inside(&self, song: &Song, group: &Track) -> usize {
+        song.tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, track)| {
+                track.kind != "Group"
+                    && self
+                        .ancestors(*index)
+                        .any(|owner| owner == group.number - 1)
+            })
+            .count()
+    }
+
     // Group membership is separate from the track's explicit Main output.
     fn move_to(
         &self,
@@ -170,7 +205,8 @@ impl Outline {
                     .position(|&parent| parent == Some(target));
                 (Some(target), first_child.unwrap_or(target + 1), row + 1)
             } else {
-                let after = usize::from(y - rows.top(row) >= rows.height(row) / 2.0);
+                // As in Nota, the track takes the target's own index.
+                let after = usize::from(source < target);
                 (self.parents[target], target + after, row + after)
             }
         };
@@ -474,7 +510,11 @@ impl Arrangement {
             }
             if let Some(position) = selected.iter().position(|&id| id == track.id) {
                 selected.remove(position);
-                primary = selected.last().copied();
+                primary = outline
+                    .rows
+                    .iter()
+                    .map(|&index| song.tracks[index].id)
+                    .find(|id| selected.contains(id));
             } else {
                 selected.push(track.id);
             }

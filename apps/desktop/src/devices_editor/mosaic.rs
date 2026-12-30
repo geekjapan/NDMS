@@ -15,13 +15,16 @@ use ndms_session::{
 };
 
 use super::{parameters::Parameter, window::rack_command};
+use crate::browser::mosaic_packs::PackPreset;
 use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
 mod import;
-pub(crate) use import::FileImport;
+pub(crate) use import::{FileImport, open};
 mod map;
+pub(crate) use map::show_mapping;
 mod rail;
+mod sounds;
 #[cfg(test)]
 mod tests;
 mod waveform;
@@ -128,9 +131,21 @@ pub(super) struct Editor {
     loading: Option<((Stamp, Target), MosaicProgress)>,
     import: Option<import::Import>,
     waveform: waveform::Editor,
+    packs: sounds::Packs,
 }
 
 impl super::DeviceEditor {
+    /// Whether the last frame had a list of sounds, which the packs belong to.
+    pub(crate) fn lists_mosaic_sounds(&mut self) -> bool {
+        let shown = std::mem::take(&mut self.mosaic.packs.shown);
+        self.mosaic.packs.asked &= shown;
+        shown
+    }
+
+    pub(crate) fn set_mosaic_packs(&mut self, presets: &[Arc<PackPreset>]) {
+        self.mosaic.packs.presets = presets.to_vec();
+    }
+
     pub(crate) fn set_mosaic_progress(
         &mut self,
         session: &ProjectSession,
@@ -185,6 +200,21 @@ struct Selection {
 }
 
 impl Editor {
+    fn layout(
+        &mut self,
+        session: &ProjectSession,
+        key: (Stamp, Target),
+    ) -> Result<Arc<MosaicLayout>, String> {
+        match &self.cached {
+            Some((cached, layout)) if *cached == key => layout.clone(),
+            _ => {
+                let layout = key.1.layout(session).map(Arc::new);
+                self.cached = Some((key, layout.clone()));
+                layout
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -196,18 +226,12 @@ impl Editor {
     ) {
         let stamp = session.stamp();
         let key = (stamp, target);
-        if !self
-            .cached
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == key)
-        {
-            self.cached = Some((key, target.layout(session).map(Arc::new)));
-        }
-        let Some((_, Ok(layout))) = &self.cached else {
-            if let Some((_, Err(error))) = &self.cached {
+        let layout = &match self.layout(session, key) {
+            Ok(layout) => layout,
+            Err(error) => {
                 ui.colored_label(theme::color(theme::WARNING), error);
+                return;
             }
-            return;
         };
         let zones = &layout.zones;
         let mini = ndms_instruments::REGISTRATIONS
@@ -380,8 +404,9 @@ impl Editor {
                         });
                     });
                     let wave = ui.push_id(selected, |ui| {
+                        let selection = (stamp, target, selected);
                         self.waveform
-                            .show(ui, session, (stamp, target, selected), commands);
+                            .show(ui, session, selection, zone.loop_mode, commands);
                     });
                     if open_sample {
                         wave.response.scroll_to_me(Some(egui::Align::Min));

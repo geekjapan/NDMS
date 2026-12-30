@@ -35,6 +35,8 @@ struct Selection {
     pad: Option<(i32, usize)>,
     fold: bool,
     rename: bool,
+    /// The name field has just been opened.
+    rename_starts: bool,
 }
 
 impl Default for Selection {
@@ -45,6 +47,7 @@ impl Default for Selection {
             pad: None,
             fold: false,
             rename: false,
+            rename_starts: false,
         }
     }
 }
@@ -304,14 +307,16 @@ pub(in crate::devices_editor::racks) fn show(
             let chain = &rack.chains[index];
             ui.push_id(("pad-detail", key), |ui| {
                 if selection.rename {
-                    if let Some(name) =
-                        edit_name(ui, "Pad name", &chain.controls.name, edit.stamp, false)
-                    {
-                        edit.apply(RackEdit::SetChainName { chain: index, name });
+                    let start = std::mem::take(&mut selection.rename_starts);
+                    let name = edit_name(ui, "Pad name", &chain.controls.name, edit.stamp, start);
+                    let done = ui.input(|input| {
+                        input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Escape)
+                    });
+                    if ui.button("Cancel rename").clicked() || done || name.is_some() {
                         selection.rename = false;
                     }
-                    if ui.button("Cancel rename").clicked() {
-                        selection.rename = false;
+                    if let Some(name) = name {
+                        edit.apply(RackEdit::SetChainName { chain: index, name });
                     }
                 }
                 if selection.view == View::Pads {
@@ -510,6 +515,7 @@ fn pad_menu(
                 selection.view = View::Pads;
             }
             selection.rename = true;
+            selection.rename_starts = true;
             ui.close();
         }
         ui.menu_button(crate::settings::loc("Choke group"), |ui| {

@@ -475,6 +475,8 @@ track_inspector.midi_from	MIDI from
 track_inspector.name	Track name
 welcome.later	Later
 welcome.no_recent_projects	No recent projects
+welcome.opening	Opening…
 welcome.open_project	Open project…
 welcome.recent_projects	Recent projects
+welcome.show_on_startup	Show on startup
 welcome.whats_new	What's New

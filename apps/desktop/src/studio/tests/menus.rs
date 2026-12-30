@@ -434,10 +434,13 @@ fn f2154_alt_click_cancels_a_queued_slot() {
     let (_, tree) = frame(&ctx, vec![], |ui| {
         panel.show_session(ui, &session, &runtime, TRACK_MENU)
     });
-    let bounds = control(&tree, "Cancel Held note on Bass in scene 1")
-        .1
-        .bounds()
-        .unwrap();
+    let bounds = control(
+        &tree,
+        "Launch Held note on Bass in scene 1 (Queued · Alt-click to cancel)",
+    )
+    .1
+    .bounds()
+    .unwrap();
     let pos = egui::pos2(
         ((bounds.x0 + bounds.x1) * 0.5) as f32,
         ((bounds.y0 + bounds.y1) * 0.5) as f32,

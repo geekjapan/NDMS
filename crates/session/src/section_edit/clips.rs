@@ -836,19 +836,7 @@ fn slice_audio(
         return Err(SessionError::MalformedField("joinedEdges"));
     }
     if !clip["loop"].is_null() {
-        let offset = number(&clip["loop"], "offset", Some(0.))?;
-        set_number(&mut clip["loop"], "offset", offset + begin, 0.)?;
-        set_number(&mut clip["loop"], "duration", to - from, 0.)?;
-        if clip["loopTiming"].is_null() {
-            clip["loopTiming"] = json!({"duration":span.end-span.start,"fades":(!edges & 3)});
-        }
-        let original = number(&clip["loopTiming"], "offset", Some(0.))?;
-        set_number(&mut clip["loopTiming"], "offset", original + begin, 0.)?;
-        // Kept timing says when the clip starts, so a half that starts later cannot keep it
-        // (retainedGeometryChanged, Track.h:142).
-        if cut_head && let Some(fields) = clip.as_object_mut() {
-            fields.remove("retainedTiming");
-        }
+        crate::clip_edit::slice_audio_loop(clip, begin, to - from)?;
         return Ok(true);
     }
     let mut source_start = tempo.seconds_at(span.start);

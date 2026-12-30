@@ -165,6 +165,7 @@ fn slider(ui: &mut Ui, layout: StripLayout, original: f64, label: Id, stamp: Sta
         "Cue gain",
         stamp,
     );
+    crate::midi_monitor::marks::cue_level(ui, &rail);
     let opening = numeric::open_on_alt(ui, &rail, &field);
     let reset = crate::midi_monitor::cue_learn::level_menu(&rail, field.id)
         | crate::midi_monitor::cue_learn::level_menu(&field, field.id)

@@ -367,9 +367,9 @@ fn unsupported_plugin_manifests_are_reference_only() {
     let fixture = index("1.0", &archive);
     for (field, value) in [
         ("archive", json!("msi")),
-        ("url", json!("test.tar.bz2")),
+        ("url", json!("test.tar.zst")),
         ("inner", json!("nested.exe")),
-        ("inner", json!("nested.tar.bz2")),
+        ("inner", json!("nested.tar.zst")),
         ("inner", json!("../nested.zip")),
         ("inner", json!(["nested.zip"])),
         ("bundles", json!([])),
@@ -447,6 +447,9 @@ fn xz(bytes: &[u8]) -> Vec<u8> {
     out.write_all(bytes).unwrap();
     out.finish().unwrap()
 }
+
+/// `two_bundles()` with the modules of macOS and Linux, packed by the `bzip2` tool.
+const BZ2: &[u8] = include_bytes!("fixtures/two-bundles.tar.bz2");
 
 fn zst(bytes: &[u8]) -> Vec<u8> {
     ruzstd::encoding::compress_to_vec(bytes, ruzstd::encoding::CompressionLevel::Fastest)
@@ -545,7 +548,7 @@ fn f1687_every_registry_archive_installs_its_declared_bundles() {
             false,
         )
     };
-    for (name, inner, bytes) in [
+    let cases = [
         ("a.zip", None, zip(&files, false)),
         ("a.zip", None, zip(&windows, false)),
         ("a.tar", None, plain.clone()),
@@ -567,7 +570,14 @@ fn f1687_every_registry_archive_installs_its_declared_bundles() {
             Some("in.deb"),
             gz(&tar(&[("in.deb", &deb("data.tar", &plain))])),
         ),
-    ] {
+    ];
+    let bzip2 = [
+        ("a.tar.bz2", None, BZ2.to_vec()),
+        ("a.deb", None, deb("data.tar.bz2", BZ2)),
+        ("a.zip", Some("in.tar.bz2"), nested("in.tar.bz2", BZ2)),
+    ];
+    let bzip2 = bzip2.into_iter().filter(|_| !cfg!(windows));
+    for (name, inner, bytes) in cases.into_iter().chain(bzip2) {
         let case = format!("{name} {inner:?}");
         let dir = tempfile::tempdir_in(root.path()).unwrap();
         let (store, key, installed) = install(dir.path(), name, &bytes, |asset| {
@@ -740,7 +750,13 @@ fn f1687_unsafe_or_incomplete_archives_install_nothing() {
             b"!<arch>\n".to_vec(),
         ),
         ("damaged package", "damaged", "a.deb", None, tar(&files)),
-        ("bzip2 data", "bzip2", "a.tar", None, b"BZh91AY&SY".to_vec()),
+        (
+            "truncated bzip2 data",
+            "unexpected end of file",
+            "a.tar",
+            None,
+            b"BZh91AY&SY".to_vec(),
+        ),
         (
             "missing nested archive",
             "no such nested",

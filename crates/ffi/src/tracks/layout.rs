@@ -551,7 +551,14 @@ fn remap_sidechain(
     part: &str,
     map: &[Option<usize>],
 ) -> Result<(), NotaResult> {
-    if remap_key(row, source, 0, -1, map)? && row.get(part).is_some() {
+    // A key that has lost its track stays lost when another track takes the old place.
+    let lost = row[source]
+        .as_u64()
+        .is_some_and(|index| index >= map.len() as u64);
+    if lost {
+        row[source] = json!(-1);
+    }
+    if (lost || remap_key(row, source, 0, -1, map)?) && row.get(part).is_some() {
         row[part] = json!(-1);
     }
     Ok(())

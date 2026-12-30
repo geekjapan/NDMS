@@ -13,6 +13,8 @@ pub(crate) struct Instrument {
     pub path: PathBuf,
     pub stamp: Stamp,
     pub from_library: bool,
+    /// Where the file goes once it is read. Without one, the import window asks.
+    pub target: Option<device_drop::Target>,
 }
 
 impl Instrument {
@@ -21,6 +23,7 @@ impl Instrument {
             path: path.into(),
             stamp,
             from_library: true,
+            target: None,
         }
     }
 
@@ -29,6 +32,7 @@ impl Instrument {
             path,
             stamp,
             from_library: false,
+            target: None,
         }
     }
 
@@ -56,9 +60,24 @@ impl Instrument {
         Some((*source).clone())
     }
 
-    pub(super) fn drop_to_new_track(ui: &Ui, rect: egui::Rect, stamp: Stamp) -> bool {
+    /// A SoundFont row lands where any other instrument would (DeviceInsertService.cs).
+    pub(super) fn place(self, ctx: &Context, target: device_drop::Target) {
+        Self {
+            target: Some(target),
+            ..self
+        }
+        .queue(ctx);
+    }
+
+    /// Takes a SoundFont row, or one SF2 / SFZ file from outside, dropped on `target`.
+    pub(super) fn place_on(
+        ui: &Ui,
+        rect: egui::Rect,
+        stamp: Stamp,
+        target: device_drop::Target,
+    ) -> bool {
         if let Some(source) = Self::drop_on(ui, rect, stamp) {
-            source.queue(ui.ctx());
+            source.place(ui.ctx(), target);
             return true;
         }
         if !ui.is_enabled() || !ui.input(|i| {
@@ -71,14 +90,34 @@ impl Instrument {
             && ui.ctx().layer_id_at(point) == Some(ui.layer_id())
             && let Some(path) = ui.input_mut(|i| i.raw.dropped_files.pop()?.path)
         {
-            Self::external(path, stamp).queue(ui.ctx());
+            Self::external(path, stamp).place(ui.ctx(), target);
             return true;
         }
         false
     }
 }
 
+/// A folder row on its way to a Mosaic card.
+pub(crate) struct Folder(pub PathBuf);
+
 impl BrowserState {
+    pub(crate) fn approved_folders(&self) -> Vec<PathBuf> {
+        self.roots().cloned().collect()
+    }
+
+    /// Where the presets of this computer are kept.
+    pub(crate) fn preset_storage(&self) -> Option<PathBuf> {
+        self.state_root.clone()
+    }
+
+    /// Whether the samples of a folder row can become a multisample.
+    pub(super) fn maps_folder(&self, row: &Path) -> bool {
+        row.is_absolute()
+            && !kit_samples::is_folder(row)
+            && !self.folders.unavailable.contains(row)
+            && self.in_approved_folder(row)
+    }
+
     pub(super) fn show_mosaic_files(&mut self, ui: &mut Ui, stamp: Stamp, blocked: bool) {
         let mut select = None;
         ui.collapsing(loc("Mosaic · SF2 / SFZ"), |ui| {

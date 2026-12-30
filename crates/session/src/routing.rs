@@ -102,7 +102,15 @@ fn remap_sidechain(
     positions: &[Option<usize>],
 ) -> Result<(), SessionError> {
     let node = object(node, source)?;
-    if remap_key(node, source, 0, -1, positions)? && node.contains_key(part) {
+    // A key that has lost its track stays lost when another track takes the old place.
+    let lost = node
+        .get(source)
+        .and_then(Value::as_u64)
+        .is_some_and(|index| index >= positions.len() as u64);
+    if lost {
+        node.insert(source.into(), json!(-1));
+    }
+    if (lost || remap_key(node, source, 0, -1, positions)?) && node.contains_key(part) {
         node.insert(part.into(), json!(-1));
     }
     Ok(())
@@ -324,7 +332,8 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         SetTrackMidiInput { track, input } => input.apply(edit.track_mut(*track)?)?,
         SetTrackRecordInput { track, input } => {
             let source = match input {
-                RecordInput::Hardware { first, width } => {
+                RecordInput::Hardware { first, width }
+                | RecordInput::SavedChannels { first, width } => {
                     if *first == 0
                         || !matches!(*width, 1 | 2)
                         || first.checked_add(u16::from(*width) - 1).is_none()
@@ -333,17 +342,21 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                             "invalid hardware input channel or width",
                         ));
                     }
-                    0
+                    if matches!(input, RecordInput::Hardware { .. }) {
+                        Some(0)
+                    } else {
+                        None
+                    }
                 }
-                RecordInput::SavedHardware => 0,
-                RecordInput::Master => -1,
+                RecordInput::SavedHardware => Some(0),
+                RecordInput::Master => Some(-1),
                 RecordInput::Track { track: source } => {
                     if source == track {
                         return Err(SessionError::InvalidEdit(
                             "recording input cannot route to itself",
                         ));
                     }
-                    edit.track_index(*source)? as i64 + 2
+                    Some(edit.track_index(*source)? as i64 + 2)
                 }
             };
             let node = edit.track_mut(*track)?;
@@ -353,10 +366,15 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 ));
             }
             let saved = &node["recordInput"];
-            if saved.as_i64() != Some(source) && !(source == 0 && saved.is_null()) {
+            if let Some(source) = source
+                && saved.as_i64() != Some(source)
+                && !(source == 0 && saved.is_null())
+            {
                 object(node, "track")?.insert("recordInput".into(), json!(source));
             }
-            if let RecordInput::Hardware { first, width } = input {
+            if let RecordInput::Hardware { first, width }
+            | RecordInput::SavedChannels { first, width } = input
+            {
                 let node = object(node, "track")?;
                 node.insert("inputFirst".into(), json!(first));
                 node.insert("inputWidth".into(), json!(width));
@@ -519,69 +537,11 @@ pub fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
         }
         main.push(edges);
     }
-    let mut hosted_keys = Vec::new();
-    let mut immediate_keys = Vec::new();
-    for (target, node) in tracks.iter().enumerate() {
-        let instrument = &node["instrument"];
-        let flux = (node["type"].as_u64() == Some(1)
-            && instrument["kind"].as_i64() == Some(11)
-            && instrument["bypassed"].as_bool() != Some(true))
-        .then_some(instrument);
-        for device in items(&node["devices"]).iter().chain(flux) {
-            if let Some(source) = device["sidechainSource"]
-                .as_u64()
-                .map(|index| index as usize)
-            {
-                let destinations = main
-                    .get_mut(source)
-                    .ok_or(SessionError::InvalidEdit("missing sidechain track"))?;
-                if source != target
-                    && crate::device::hosted_sidechain(device)
-                    && device["sidechainPart"].as_i64().unwrap_or(-1) == -1
-                {
-                    hosted_keys.push((source, target));
-                } else {
-                    immediate_keys.push((source, target));
-                    destinations.push(target);
-                }
-            }
-        }
-        for key in items(&node["nestedSidechains"]) {
-            if let Some(source) = key["source"].as_u64().map(|index| index as usize) {
-                main.get_mut(source)
-                    .ok_or(SessionError::InvalidEdit("missing nested sidechain track"))?
-                    .push(target);
-                immediate_keys.push((source, target));
-            }
-        }
-    }
+    // Keys take no part in this check. One may close a loop, and the mixer then feeds the
+    // detector the previous block (Nota EngineRouting.cpp:147-174). One may also name a track
+    // that is gone, which counts as no key (EngineRouting.cpp:140).
     validate_dag(&groups, "group membership has a cycle or missing track")?;
-    let error = "audio routing has a cycle or missing track";
-    validate_dag(&main, error)?;
-    if hosted_keys.is_empty() || immediate_keys.is_empty() {
-        return Ok(());
-    }
-    // Only whole-track hosted keys can close a loop using the previous block.
-    for (source, target) in hosted_keys {
-        main[source].push(target);
-    }
-    let mut seen = vec![false; tracks.len()];
-    let mut pending = Vec::new();
-    immediate_keys.sort_unstable();
-    for listeners in immediate_keys.chunk_by(|a, b| a.0 == b.0) {
-        let source = listeners[0].0;
-        seen.fill(false);
-        pending.extend(listeners.iter().map(|&(_, target)| target));
-        while let Some(node) = pending.pop() {
-            if node == source {
-                return Err(SessionError::InvalidEdit(error));
-            }
-            if !std::mem::replace(&mut seen[node], true) {
-                pending.extend(main[node].iter().copied());
-            }
-        }
-    }
-    Ok(())
+    validate_dag(&main, "audio routing has a cycle or missing track")
 }
 
 fn validate_dag(edges: &[Vec<usize>], message: &'static str) -> Result<(), SessionError> {

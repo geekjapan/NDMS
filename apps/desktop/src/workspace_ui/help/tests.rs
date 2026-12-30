@@ -318,7 +318,8 @@ fn f2138_a_language_file_reaches_every_view_and_leaves_the_rest_in_english() {
         move |label: &str| text(&output, label).is_some()
     };
     let english = shown(&mut view);
-    assert!(english("Pan law") && english("Master"));
+    // The master row takes its name from "common.master" too (ArrangementView.cs:3391).
+    assert!(english("Pan law") && english("マスター"));
 
     view.app.settings.current.import_test_translation(&path);
     let french = shown(&mut view);

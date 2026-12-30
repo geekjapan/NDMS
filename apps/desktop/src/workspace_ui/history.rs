@@ -2,13 +2,15 @@
 // Based on Nota's HistoryView.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::{BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use eframe::egui::{
     self, Button, Context, Label, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
-use ndms_history::{HistoryIndex, VersionAnnotation};
+use ndms_history::{HistoryIndex, Version, VersionAnnotation, VersionChanges};
+use ndms_project::ProjectDocument;
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::settings::Translation;
@@ -16,6 +18,7 @@ use crate::theme::{AMBER, DANGER, SUBTLE, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Modal, Transition, files};
 
 mod graph;
+mod summary;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
@@ -31,6 +34,12 @@ pub(crate) struct HistoryBrowser {
     draft: Option<Draft>,
     confirm_switch: bool,
     error: Option<String>,
+    /// What each version that was on screen changed. None when it cannot be worked out.
+    changes: HashMap<String, Option<VersionChanges>>,
+    /// The newest project format that this build opens.
+    max_format: u32,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    retained: Vec<ndms_history::RetainedCopy>,
 }
 
 struct Draft {
@@ -49,6 +58,8 @@ pub(crate) enum Choice {
     CopyToFolder(String),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Switch(String),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Reveal(PathBuf),
     Annotate(String, VersionAnnotation),
     Remove(Removal),
     Close,
@@ -57,6 +68,7 @@ pub(crate) enum Choice {
 #[derive(Default)]
 pub(crate) struct DockControls {
     language: Translation,
+    can_edit: bool,
     can_switch: bool,
     can_clear: bool,
 }
@@ -89,19 +101,29 @@ impl Docked {
                 .as_ref()
                 .is_none_or(|(path, drawn)| path != root || *drawn != stamp)
         {
+            let same = !refresh && self.source.as_ref().is_some_and(|(path, _)| path == root);
             self.source = Some((root.to_owned(), stamp));
-            self.view = Some(if root.as_os_str().is_empty() {
-                Ok(HistoryBrowser::new(HistoryIndex::default()))
+            // An edit of the song leaves the list and its selection alone.
+            if same
+                && let Some(Ok(view)) = &mut self.view
+                && view.source.is_some()
+                && ndms_history::read_history(root).is_ok_and(|index| index == view.index)
+            {
+                view.source = self.source.clone();
             } else {
-                ndms_history::read_history(root)
-                    .map(|index| HistoryBrowser::new(index).for_project(root.to_owned(), stamp))
-                    .map_err(|error| {
-                        format!(
-                            "{} — {error}",
-                            language.text("Could not read version history")
-                        )
-                    })
-            });
+                self.view = Some(if root.as_os_str().is_empty() {
+                    Ok(HistoryBrowser::new(HistoryIndex::default()))
+                } else {
+                    ndms_history::read_history(root)
+                        .map(|index| HistoryBrowser::new(index).for_project(root.to_owned(), stamp))
+                        .map_err(|error| {
+                            format!(
+                                "{} — {error}",
+                                language.text("Could not read version history")
+                            )
+                        })
+                });
+            }
         }
         self.choice = egui::ScrollArea::vertical()
             .id_salt("browser-history")
@@ -130,24 +152,69 @@ impl HistoryBrowser {
             draft: None,
             confirm_switch: false,
             error: None,
+            changes: HashMap::new(),
+            max_format: ProjectDocument::new().original_version(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            retained: Vec::new(),
         }
     }
 
     pub(crate) fn for_project(mut self, path: PathBuf, stamp: ndms_session::Stamp) -> Self {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.retained = ndms_history::retained_copies(&path).unwrap_or_default();
+        }
         self.source = Some((path, stamp));
         self
     }
 
+    /// Read what the versions about to be drawn changed, each of them once.
+    fn describe(&mut self, versions: impl IntoIterator<Item = usize>) {
+        let Some((root, _)) = &self.source else {
+            return;
+        };
+        let missing: Vec<_> = versions
+            .into_iter()
+            .map(|version| self.index.versions[version].id.as_str())
+            .filter(|id| !self.changes.contains_key(*id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut found =
+            self.index
+                .summarize_versions(root, missing.iter().copied(), self.max_format);
+        let read: Vec<_> = missing
+            .into_iter()
+            .map(|id| (id.to_owned(), found.remove(id)))
+            .collect();
+        self.changes.extend(read);
+    }
+
+    fn changes(&self, version: &Version, language: &Translation) -> Vec<String> {
+        match self.changes.get(&version.id) {
+            Some(Some(changes)) => summary::parts(changes, language),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The name, else the first line of the note, else what changed, else the number.
     fn title(&self, version: usize, language: &Translation) -> String {
         let saved = &self.index.versions[version];
         saved
             .label
             .as_deref()
             .or_else(|| saved.note.as_deref().and_then(|note| note.lines().next()))
-            .map_or_else(
-                || format!("{} {}", language.text("Version"), version + 1),
-                str::to_owned,
-            )
+            .map(str::to_owned)
+            .or_else(|| {
+                let changes = self.changes(saved, language);
+                (!changes.is_empty()).then(|| changes[..changes.len().min(2)].join(" · "))
+            })
+            .unwrap_or_else(|| format!("{} {}", language.text("Version"), version + 1))
+    }
+
+    fn can_open(&self, version: &Version) -> bool {
+        version.project_format <= self.max_format
     }
 
     fn show(&mut self, ui: &mut Ui, controls: &DockControls) -> Option<Choice> {
@@ -163,7 +230,7 @@ impl HistoryBrowser {
     ) -> Option<Choice> {
         let language = &controls.language;
         let can_switch = controls.can_switch;
-        let can_remove = can_switch && self.source.is_some();
+        let can_remove = controls.can_edit && self.source.is_some();
         let tr = |s: &'static str| language.text(s);
         ui.label(strong(tr("Version history"), 21.0));
         if let Some(Removal::All) = &self.remove {
@@ -202,8 +269,14 @@ impl HistoryBrowser {
                 .inner;
         }
         if let Some(Removal::Selected(ids)) = &self.remove {
-            ui.label(tr("Remove these versions from the history? The current version and audio will be kept."));
+            let ids = ids.clone();
             let ids_set: HashSet<_> = ids.iter().collect();
+            self.describe(
+                (0..self.index.versions.len())
+                    .filter(|&row| ids_set.contains(&self.index.versions[row].id))
+                    .collect::<Vec<_>>(),
+            );
+            ui.label(tr("Remove these versions from the history? The current version and audio will be kept."));
             egui::ScrollArea::vertical()
                 .max_height(185.0)
                 .show(ui, |ui| {
@@ -306,11 +379,62 @@ impl HistoryBrowser {
         if let Some(error) = &self.error {
             ui.label(RichText::new(error).color(DANGER));
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(choice) = self.retained(ui, language) {
+            return Some(choice);
+        }
         (modal && ui.add(quiet_button(tr("Close"))).clicked()).then_some(Choice::Close)
+    }
+
+    /// The complete copies that saves left beside the project.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn retained(&self, ui: &mut Ui, language: &Translation) -> Option<Choice> {
+        use ndms_history::RetainedKind;
+
+        if self.retained.is_empty() {
+            return None;
+        }
+        let tr = |s: &'static str| language.text(s);
+        let heading = format!(
+            "{} · {}",
+            tr("Copies beside the project"),
+            self.retained.len()
+        );
+        let now = chrono::Local::now();
+        let mut chosen = None;
+        egui::CollapsingHeader::new(heading)
+            .id_salt("retained-copies")
+            .show(ui, |ui| {
+                ui.label(secondary(tr("Remove a replaced project or an earlier copy yourself when you no longer need it. NDMS never does.")));
+                egui::ScrollArea::vertical()
+                    .id_salt("retained-list")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for copy in &self.retained {
+                            let mut kind = Cow::from(tr(match copy.kind {
+                                RetainedKind::Saved => "Before a save",
+                                RetainedKind::Replaced => "Replaced project",
+                                RetainedKind::Unrecorded => "Earlier copy or unfinished save",
+                            }));
+                            if let Some(time) = &copy.created_at {
+                                kind.to_mut().push_str(" · ");
+                                kind.to_mut().push_str(&summary::long_time(time, now));
+                            }
+                            ui.label(kind);
+                            ui.add(Label::new(secondary(copy.path.display().to_string())).wrap());
+                            let show = format!("Show in {}", crate::file_reveal::manager_name());
+                            if ui.add(quiet_button(show)).clicked() {
+                                chosen = Some(Choice::Reveal(copy.path.clone()));
+                            }
+                        }
+                    });
+            });
+        chosen
     }
 
     fn rows(&mut self, ui: &mut Ui, language: &Translation, can_remove: bool) {
         const HEIGHT: f32 = 24.0;
+        const TIME: f32 = 74.0;
         let tr = |s: &'static str| language.text(s);
         let shown: Vec<_> = if self.starred_only {
             self.graph
@@ -326,6 +450,7 @@ impl HistoryBrowser {
             ui.label(secondary(tr("No starred versions.")));
             return;
         }
+        let now = chrono::Local::now();
         let lane_width = if self.starred_only {
             12.0
         } else {
@@ -348,6 +473,11 @@ impl HistoryBrowser {
             list = list.vertical_scroll_offset(row as f32 * stride);
         }
         list.show_rows(ui, HEIGHT, shown.len(), |ui, visible| {
+            let drawn: Vec<_> = shown[visible.clone()]
+                .iter()
+                .map(|&row| self.graph.rows[row].version)
+                .collect();
+            self.describe(drawn);
             let origin = ui.cursor().min - vec2(0.0, visible.start as f32 * stride);
             let point = |row: usize, lane: usize| {
                 origin
@@ -398,14 +528,30 @@ impl HistoryBrowser {
                 ui.horizontal(|ui| {
                     ui.allocate_exact_size(vec2(graph_width, HEIGHT), Sense::hover());
                     let response = ui.add_sized(
-                        [ui.available_width(), HEIGHT],
+                        [(ui.available_width() - TIME).max(TIME), HEIGHT],
                         Button::selectable(self.selected.contains(&row), caption).truncate(),
                     );
+                    ui.label(secondary(summary::short_time(&version.created_at, now)));
                     let response = super::project_focus(ui, response);
                     if response.clicked() {
                         clicked = Some(display_row);
                     }
-                    let response = response.on_hover_text(&version.created_at);
+                    let response = response.on_hover_ui(|ui| {
+                        let title = self.title(item.version, language);
+                        let changes = self.changes(version, language).join(" · ");
+                        for line in [
+                            Some(title.as_str()),
+                            Some(changes.as_str()),
+                            version.note.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .filter(|&(index, line)| !line.is_empty() && (index == 0 || line != title))
+                        {
+                            ui.label(line.1);
+                        }
+                    });
                     if can_remove {
                         response.context_menu(|ui| {
                             let ids = if self.selected.contains(&row) {
@@ -469,12 +615,36 @@ impl HistoryBrowser {
             return None;
         }
         let row = *self.selected.first()?;
+        let described = [Some(row), self.graph.rows[row].parent]
+            .into_iter()
+            .flatten()
+            .map(|row| self.graph.rows[row].version)
+            .collect::<Vec<_>>();
+        self.describe(described);
         let item = &self.graph.rows[row];
         let version = &self.index.versions[item.version];
         let tr = |s: &'static str| language.text(s);
+        let title = self.title(item.version, language);
+        let changes = self.changes(version, language).join(" · ");
         ui.separator();
-        ui.add(Label::new(strong(self.title(item.version, language), 15.0)).truncate());
-        ui.label(secondary(&version.created_at));
+        ui.add(Label::new(strong(&title, 15.0)).truncate());
+        let mut saved = summary::long_time(&version.created_at, chrono::Local::now());
+        if !version.app_version.is_empty() {
+            // NDMS writes its own name here, Nota only its number.
+            let nota = if version.app_version.starts_with("NDMS") {
+                ""
+            } else {
+                "Nota "
+            };
+            saved.push_str(&format!(" · {nota}{}", version.app_version));
+        }
+        if version.added_bytes > 0 {
+            saved.push_str(&format!(
+                " · +{}",
+                crate::browser::format_size(version.added_bytes)
+            ));
+        }
+        ui.label(secondary(saved));
         if let Some(draft) = &mut self.draft {
             let name = ui.label(tr("Version name"));
             ui.add(TextEdit::singleline(&mut draft.label).desired_width(f32::INFINITY))
@@ -518,7 +688,7 @@ impl HistoryBrowser {
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.confirm_switch {
-            ui.label(tr("Switch this working copy to the selected version? The previous copy will be kept beside it."));
+            ui.label(tr("Switch this project to the selected version? What the version history does not hold stays in a copy beside it."));
             return ui
                 .horizontal_wrapped(|ui| {
                     if ui.add(quiet_button(tr("Cancel"))).clicked() {
@@ -530,13 +700,23 @@ impl HistoryBrowser {
                 })
                 .inner;
         }
-        if let Some(note) = &version.note {
+        if !changes.is_empty() && changes != title {
+            egui::ScrollArea::vertical()
+                .id_salt("saved-changes")
+                .max_height(56.0)
+                .show(ui, |ui| ui.label(secondary(&changes)));
+        }
+        if let Some(note) = version.note.as_ref().filter(|&note| *note != title) {
             egui::ScrollArea::vertical()
                 .id_salt("saved-note")
                 .max_height(56.0)
                 .show(ui, |ui| ui.label(note));
         }
-        if let Some(parent) = item.parent {
+        let can_open = self.can_open(version);
+        if !can_open {
+            ui.label(secondary(tr("Saved by a newer Nota.")));
+        }
+        if let Some(parent) = item.parent.filter(|_| changes.is_empty()) {
             let before = &self.index.versions[self.graph.rows[parent].version];
             for change in version.changed_sidecars(before) {
                 use ndms_history::VersionSidecar;
@@ -564,14 +744,23 @@ impl HistoryBrowser {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.add(quiet_button(tr("Open copy…"))).clicked() {
+            // A key that does not fit goes to the next line whole.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if ui
+                .add_enabled(can_open, quiet_button(tr("Open copy…")))
+                .clicked()
+            {
                 return Some(Choice::Copy(version.id.clone()));
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if ui.add(quiet_button(copy_folder_label(language))).clicked() {
+            if ui
+                .add_enabled(can_open, quiet_button(copy_folder_label(language)))
+                .clicked()
+            {
                 return Some(Choice::CopyToFolder(version.id.clone()));
             }
             if can_switch
+                && can_open
                 && self.index.head.as_ref() != Some(&version.id)
                 && ui
                     .add(quiet_button(tr("Switch to this version…")))
@@ -678,48 +867,111 @@ impl Desktop {
         backup: &std::path::Path,
         ctx: &egui::Context,
     ) {
-        if let Some(workspace) = &self.workspace {
+        let mut copy = None;
+        if let Some(workspace) = &mut self.workspace {
             self.midi_monitor
                 .invalidate_device_locations(&workspace.session);
+            copy = workspace.working_copy.take();
         }
         self.replace(document, ctx);
         self.restore_custom_approvals();
-        self.status(format!(
-            "{} {}",
-            self.settings
-                .current
-                .ui_language()
-                .text("Previous copy saved at"),
-            backup.display()
-        ));
+        // The session that read the previous tree is gone.
+        let kept = match copy.map(|copy| copy.settle_previous(backup)) {
+            Some(Ok(kept)) => kept,
+            _ => Some(backup.to_owned()),
+        };
+        let language = self.settings.current.ui_language();
+        self.status(match kept {
+            Some(kept) => format!(
+                "{} {}",
+                language.text("Previous copy saved at"),
+                kept.display()
+            ),
+            None => format!(
+                "{} {}",
+                language.text("Switched to"),
+                self.current_version(language)
+            ),
+        });
         self.update_save_location(false);
     }
 
+    /// The open version by name and time.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn history_switch_target(&self) -> Option<&ndms_history::WorkingCopy> {
-        self.workspace
-            .as_ref()
-            .filter(|w| {
-                !w.session.is_dirty()
-                    && !self.scripts.unsaved_drafts()
-                    && !self.parameter_recording_pending()
-                    && !self.recording.busy()
-                    && self.export.is_none()
-                    && self.after_export.is_none()
-                    && self.pending_project_save.is_none()
+    fn current_version(&self, language: crate::settings::Language) -> String {
+        let Some(index) = self
+            .path()
+            .and_then(|path| ndms_history::read_history(path).ok())
+        else {
+            return self.title();
+        };
+        let head = index.head.as_ref();
+        let Some(version) = index.versions.iter().find(|v| Some(&v.id) == head) else {
+            return self.title();
+        };
+        let time = summary::long_time(&version.created_at, chrono::Local::now());
+        match &version.label {
+            Some(label) => format!("{} “{label}” ({time})", language.text("the version")),
+            None => format!("{} {time}", language.text("the version of")),
+        }
+    }
+
+    /// Restore a version into the open project. Unsaved edits were saved or given up before.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn switch_version(&mut self, ctx: &Context, id: &str) {
+        const FAILED: &str = "Could not switch versions";
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let Some(copy) = &mut workspace.working_copy else {
+            self.error(FAILED, "Save the project first.");
+            return;
+        };
+        let root = workspace.session.document().root();
+        let switched = copy.make_private().and_then(|kept| {
+            let index = ndms_history::read_history(root)?;
+            let (document, backup) = copy.switch_version(&index, id)?;
+            Ok((document, backup, kept))
+        });
+        match switched {
+            Ok((document, backup, kept)) => {
+                self.adopt_switched_version(document, &backup, ctx);
+                if let Some(kept) = kept.filter(|kept| kept.exists())
+                    && let Some(notice) = &mut self.notice
+                {
+                    notice
+                        .message
+                        .push_str(&format!(" · Previous copy in {}", kept.display()));
+                }
+            }
+            Err(error) => self.error(FAILED, error),
+        }
+    }
+
+    /// Whether versions of the open project can be removed now.
+    fn history_editable(&self) -> bool {
+        !self.recording.busy()
+            && self.export.is_none()
+            && self.after_export.is_none()
+            && self.pending_project_save.is_none()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                return workspace.working_copy.is_some();
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                workspace.path().is_some()
             })
-            .and_then(|w| w.working_copy.as_ref())
     }
 
     pub(super) fn history_dock_controls(&self) -> DockControls {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let can_switch = self.history_switch_target().is_some();
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let can_switch = false;
+        let can_edit = self.history_editable();
+        // Switching replaces the project folder in one step, which needs a working copy.
+        let can_switch = can_edit && cfg!(any(target_os = "macos", target_os = "linux"));
         DockControls {
             language: self.settings.preview().translation(),
+            can_edit,
             can_switch,
             can_clear: can_switch
+                && !self.dirty()
                 && !self.settings.current.record_version_history
                 && self.freeze.is_none()
                 && self.check_version_copy().is_ok(),
@@ -769,8 +1021,13 @@ impl Desktop {
             );
             return;
         }
-        let result =
-            egui::Modal::new("version-history".into()).show(ctx, |ui| browser.show(ui, &controls));
+        // Pin the top, so that the rows stay under the pointer when a selection adds details.
+        let id = egui::Id::new("version-history");
+        let top = ctx.content_rect().height() * 0.06;
+        let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, vec2(0.0, top));
+        let result = egui::Modal::new(id)
+            .area(area)
+            .show(ctx, |ui| browser.show(ui, &controls));
         let keep = match result.inner {
             Some(choice) => self.apply_history_choice(ctx, actions, &mut browser, choice),
             None => !result.should_close(),
@@ -835,19 +1092,13 @@ impl Desktop {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Choice::Switch(id) => {
                 browser.confirm_switch = false;
-                if let Some(copy) = self.history_switch_target() {
-                    match copy.switch_version(&browser.index, &id) {
-                        Ok((document, backup)) => {
-                            self.adopt_switched_version(document, &backup, ctx);
-                            return false;
-                        }
-                        Err(error) => {
-                            browser.error = Some(format!(
-                                "{} — {error}",
-                                language.text("Could not switch versions")
-                            ))
-                        }
-                    }
+                self.request_transition(Transition::SwitchVersion(id), ctx);
+                return false;
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Choice::Reveal(path) => {
+                if let Err(error) = crate::file_reveal::reveal_project(&path) {
+                    browser.error = Some(error);
                 }
             }
             Choice::Annotate(id, annotation) => {
@@ -888,9 +1139,15 @@ impl Desktop {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if browser.source.is_some()
                     && self.history_dock_controls().can_clear
-                    && let Some(copy) = self.history_switch_target()
+                    && let Some(copy) = self
+                        .workspace
+                        .as_mut()
+                        .and_then(|workspace| workspace.working_copy.as_mut())
                 {
-                    match copy.clear_history(&browser.index) {
+                    match copy
+                        .make_private()
+                        .and_then(|_| copy.clear_history(&browser.index))
+                    {
                         Ok((saved, backup)) => {
                             self.browser.history.invalidate();
                             if self.adopt_saved_copy(ctx, saved, Some(&backup))
@@ -915,15 +1172,23 @@ impl Desktop {
                 }
             }
             Choice::Remove(Removal::Selected(ids)) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if browser.source.is_some()
-                    && self.history_switch_target().is_some()
-                    && let Some(copy) = self
-                        .workspace
-                        .as_mut()
-                        .and_then(|w| w.working_copy.as_mut())
+                    && self.history_editable()
+                    && let Some(workspace) = &mut self.workspace
                 {
-                    match copy.remove_versions(&browser.index, &ids) {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let removed = workspace
+                        .working_copy
+                        .as_mut()
+                        .expect("editable history has a working copy")
+                        .remove_versions(&browser.index, &ids);
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    let removed = ndms_history::remove_versions(
+                        workspace.session.document().root(),
+                        &browser.index,
+                        &ids,
+                    );
+                    match removed {
                         Ok(index) => {
                             browser.graph = graph::Graph::new(&index.versions);
                             browser.index = index;
@@ -938,8 +1203,6 @@ impl Desktop {
                         }
                     }
                 }
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                let _ = ids;
             }
             Choice::Close => return false,
         }

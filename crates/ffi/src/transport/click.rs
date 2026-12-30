@@ -684,7 +684,7 @@ pub unsafe extern "C" fn nota_click_sound_prepare(path: *const c_char) -> *mut N
         let metadata = preview.metadata();
         let max_frames = 2 * usize::try_from(metadata.sample_rate).unwrap_or_default();
         if !matches!(metadata.sample_rate, 1..=384_000)
-            || !matches!(metadata.channels, 1..=8)
+            || !matches!(metadata.source_channels, 1..=8)
             || metadata
                 .frames
                 .is_some_and(|frames| frames > max_frames as u64)

@@ -37,7 +37,7 @@ use crate::{
 
 /// Runs discovery in the scanner worker for the approved set only.
 pub fn scan(worker: &Path, timeout: Duration) -> Result<Vec<PluginDescriptor>, PluginError> {
-    let mut process = Worker::spawn(worker, timeout)?;
+    let mut process = Worker::spawn(worker, Wait::limited(timeout))?;
     let Reply::Catalog(catalog) = process.request(&Request::Scan)? else {
         return Err(PluginError::Protocol("expected a catalog"));
     };
@@ -52,7 +52,7 @@ pub fn probe(worker: &Path, id: PluginId, timeout: Duration) -> Result<PluginInf
             "binary plugins require explicit approval",
         ));
     }
-    let mut process = Worker::spawn(worker, timeout)?;
+    let mut process = Worker::spawn(worker, Wait::limited(timeout))?;
     let Reply::Info(info) = process.request(&Request::Probe { id })? else {
         return Err(PluginError::Protocol("expected plugin information"));
     };
@@ -89,7 +89,8 @@ fn scan_approved_binary(
         cancellation.check()?;
     }
     let format = approval.format();
-    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout, false)?;
+    let (mut process, path) =
+        Worker::spawn_binary(worker, approval, Wait::limited(timeout), false)?;
     if let Some(cancellation) = cancellation {
         // Register before sending the only request that loads the approved binary.
         cancellation.register(&process)?;
@@ -119,7 +120,8 @@ pub fn probe_binary(
     timeout: Duration,
 ) -> Result<PluginInfo, PluginError> {
     check_format(id, approval)?;
-    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout, false)?;
+    let (mut process, path) =
+        Worker::spawn_binary(worker, approval, Wait::limited(timeout), false)?;
     let Reply::Info(info) = process.request(&Request::ProbeBinary { id, path })? else {
         return Err(PluginError::Protocol("expected plugin information"));
     };
@@ -147,6 +149,10 @@ fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginErr
 
 /// The longest that closing live playback waits for a worker to detach or close.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(40);
+/// How often a request without a time limit looks for a cancelled render.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+/// The longest that an offline render waits for the exit of a worker that already hung up.
+const EXIT_GRACE: Duration = Duration::from_secs(3);
 
 /// A single in-progress control open. Cancellation interrupts a blocked worker
 /// without borrowing its IPC stream or retaining the process after it exits.
@@ -279,7 +285,39 @@ impl PluginHost {
         sample_rate: impl Into<f64>,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
-        Self::open_approved(worker, id, None, sample_rate.into(), timeout, false, None)
+        Self::open_approved(
+            worker,
+            id,
+            None,
+            sample_rate.into(),
+            Wait::limited(timeout),
+            false,
+            None,
+        )
+    }
+
+    /// Open an instance that belongs to one offline render. The render waits for it as long
+    /// as it needs, as in-process hosting does. Setting `cancelled` ends any pending request
+    /// with [`PluginError::Cancelled`] and leaves no worker behind.
+    pub fn open_for_render(
+        worker: &Path,
+        id: PluginId,
+        approval: Option<&ApprovedBinary>,
+        sample_rate: impl Into<f64>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, PluginError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(PluginError::Cancelled);
+        }
+        Self::open_approved(
+            worker,
+            id,
+            approval,
+            sample_rate.into(),
+            Wait::until(cancelled),
+            false,
+            None,
+        )
     }
 
     pub fn open_binary(
@@ -294,7 +332,7 @@ impl PluginHost {
             id,
             Some(approval),
             sample_rate.into(),
-            timeout,
+            Wait::limited(timeout),
             false,
             None,
         )
@@ -313,7 +351,7 @@ impl PluginHost {
             id,
             Some(approval),
             sample_rate.into(),
-            timeout,
+            Wait::limited(timeout),
             true,
             None,
         )
@@ -332,7 +370,7 @@ impl PluginHost {
             id,
             approval,
             sample_rate.into(),
-            timeout,
+            Wait::limited(timeout),
             false,
             Some(cancellation),
         )
@@ -352,17 +390,16 @@ impl PluginHost {
             id,
             Some(approval),
             sample_rate.into(),
-            timeout,
+            Wait::limited(timeout),
             true,
             Some(cancellation),
         )
     }
 
     pub fn set_request_timeout(&mut self, timeout: Duration) -> Result<(), PluginError> {
-        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
-            return Err(PluginError::InvalidRequest("invalid worker timeout"));
-        }
-        self.process.timeout = timeout;
+        let wait = Wait::limited(timeout);
+        wait.validate()?;
+        self.process.wait = wait;
         Ok(())
     }
 
@@ -371,7 +408,7 @@ impl PluginHost {
         id: PluginId,
         approval: Option<&ApprovedBinary>,
         sample_rate: f64,
-        timeout: Duration,
+        wait: Wait,
         editor: bool,
         cancellation: Option<&OpenCancellation>,
     ) -> Result<Self, PluginError> {
@@ -383,7 +420,7 @@ impl PluginHost {
         }
         let (mut process, request) = if let Some(approval) = approval {
             check_format(id, approval)?;
-            let (process, path) = Worker::spawn_binary(worker, approval, timeout, editor)?;
+            let (process, path) = Worker::spawn_binary(worker, approval, wait, editor)?;
             (
                 process,
                 Request::OpenBinary {
@@ -399,7 +436,7 @@ impl PluginHost {
                 ));
             }
             (
-                Worker::spawn(worker, timeout)?,
+                Worker::spawn(worker, wait)?,
                 Request::Open { id, sample_rate },
             )
         };
@@ -407,7 +444,7 @@ impl PluginHost {
         if let Some(cancellation) = cancellation {
             cancellation.register(&process)?;
         }
-        let OpenReply::Info(opened) = process.request_with_timeout(&request, timeout)? else {
+        let OpenReply::Info(opened) = process.request_with_limit(&request, None)? else {
             return Err(PluginError::Protocol("expected plugin information"));
         };
         let info = opened.info;
@@ -648,13 +685,13 @@ impl PluginHost {
         if claimed.len() > MAX_EDITOR_KEYS {
             return Err(PluginError::InvalidRequest("too many editor key claims"));
         }
-        let Reply::EditorEvents { window, events } = self.process.request_with_timeout(
+        let Reply::EditorEvents { window, events } = self.process.request_with_limit(
             &Request::ServiceEditor {
                 claimed: claimed.to_vec(),
             },
             // A visible AppKit window can spend the first turn negotiating its size.
             // Keep the control deadline bounded by both two seconds and the caller's limit.
-            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
         )?
         else {
             return Err(PluginError::Protocol("expected native editor events"));
@@ -741,6 +778,79 @@ impl PluginHost {
     }
 }
 
+/// How long a caller waits for its worker.
+#[derive(Clone)]
+struct Wait {
+    /// The limit of one request. An offline render has none.
+    limit: Option<Duration>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl Wait {
+    fn limited(limit: Duration) -> Self {
+        Self {
+            limit: Some(limit),
+            cancelled: None,
+        }
+    }
+
+    fn until(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            limit: None,
+            cancelled: Some(cancelled),
+        }
+    }
+
+    fn validate(&self) -> Result<(), PluginError> {
+        if self
+            .limit
+            .is_some_and(|limit| limit.is_zero() || Instant::now().checked_add(limit).is_none())
+        {
+            return Err(PluginError::InvalidRequest("invalid worker timeout"));
+        }
+        Ok(())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
+    }
+
+    fn deadline(&self, limit: Option<Duration>) -> Deadline<'_> {
+        let limit = [self.limit, limit].into_iter().flatten().min();
+        Deadline {
+            at: limit.map(|limit| Instant::now() + limit),
+            cancelled: self.cancelled.as_deref(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Deadline<'a> {
+    at: Option<Instant>,
+    cancelled: Option<&'a AtomicBool>,
+}
+
+impl Deadline<'_> {
+    /// The time to wait before asking again, or an error once the wait is over.
+    fn remaining(&self) -> io::Result<Duration> {
+        let mut remaining = self.at.map_or(Duration::MAX, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        if let Some(cancelled) = self.cancelled {
+            if cancelled.load(Ordering::Acquire) {
+                remaining = Duration::ZERO;
+            }
+            remaining = remaining.min(CANCEL_POLL);
+        }
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(remaining)
+    }
+}
+
 struct Worker {
     #[cfg(unix)]
     socket: UnixStream,
@@ -749,7 +859,7 @@ struct Worker {
     #[cfg(windows)]
     artifact_lock: Option<crate::approval::LaunchLock>,
     child: Arc<Mutex<Child>>,
-    timeout: Duration,
+    wait: Wait,
     _approval: Option<ApprovedBinary>,
 }
 
@@ -758,24 +868,20 @@ impl Worker {
         self.child.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn spawn(executable: &Path, timeout: Duration) -> Result<Self, PluginError> {
+    fn spawn(executable: &Path, wait: Wait) -> Result<Self, PluginError> {
         #[cfg(unix)]
         let executable = executable.canonicalize()?;
         #[cfg(windows)]
         let pinned = crate::WorkerExecutable::new(&std::path::absolute(executable)?)?;
         #[cfg(windows)]
         let executable = pinned.path();
-        Self::launch(
-            Command::new(executable).arg(WORKER_ARGUMENT),
-            timeout,
-            false,
-        )
+        Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), wait, false)
     }
 
     fn spawn_binary(
         executable: &Path,
         approval: &ApprovedBinary,
-        timeout: Duration,
+        wait: Wait,
         editor: bool,
     ) -> Result<(Self, PathBuf), PluginError> {
         #[cfg(unix)]
@@ -788,11 +894,7 @@ impl Worker {
         let path = approval.validate_for_launch()?.to_owned();
         #[cfg(windows)]
         let (path, artifact_lock) = approval.lock_for_launch()?;
-        let mut worker = Self::launch(
-            Command::new(executable).arg(WORKER_ARGUMENT),
-            timeout,
-            editor,
-        )?;
+        let mut worker = Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), wait, editor)?;
         #[cfg(windows)]
         {
             worker.artifact_lock = Some(artifact_lock);
@@ -801,14 +903,8 @@ impl Worker {
         Ok((worker, path))
     }
 
-    fn launch(
-        command: &mut Command,
-        timeout: Duration,
-        _editor: bool,
-    ) -> Result<Self, PluginError> {
-        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
-            return Err(PluginError::InvalidRequest("invalid worker timeout"));
-        }
+    fn launch(command: &mut Command, wait: Wait, _editor: bool) -> Result<Self, PluginError> {
+        wait.validate()?;
         #[cfg(unix)]
         let (socket, child) = launch_unix(command, _editor)?;
         #[cfg(windows)]
@@ -816,7 +912,7 @@ impl Worker {
         Ok(Self {
             socket,
             child: Arc::new(Mutex::new(child)),
-            timeout,
+            wait,
             #[cfg(windows)]
             artifact_lock: None,
             _approval: None,
@@ -824,15 +920,15 @@ impl Worker {
     }
 
     fn request(&mut self, request: &Request) -> Result<Reply, PluginError> {
-        self.request_with_timeout(request, self.timeout)
+        self.request_with_limit(request, None)
     }
 
-    fn request_with_timeout<I: serde::de::DeserializeOwned>(
+    fn request_with_limit<I: serde::de::DeserializeOwned>(
         &mut self,
         request: &Request,
-        timeout: Duration,
+        limit: Option<Duration>,
     ) -> Result<Response<I>, PluginError> {
-        let deadline = Instant::now() + timeout.min(self.timeout);
+        let deadline = self.wait.deadline(limit);
         #[cfg(unix)]
         let mut socket = DeadlineSocket {
             io: &mut self.socket,
@@ -855,7 +951,7 @@ impl Worker {
                 ) =>
             {
                 self.terminate();
-                Err(PluginError::Timeout)
+                Err(self.timed_out())
             }
             Ok(None) => self.disconnected(PluginError::Protocol("worker closed the connection")),
             Err(error) => self.disconnected(error),
@@ -869,8 +965,18 @@ impl Worker {
         }
     }
 
+    fn timed_out(&self) -> PluginError {
+        if self.wait.cancelled() {
+            PluginError::Cancelled
+        } else {
+            PluginError::Timeout
+        }
+    }
+
     fn finish(&mut self) -> Result<(), PluginError> {
-        let deadline = Instant::now() + self.timeout;
+        // The worker owes no more audio here, so even an unlimited render stops waiting.
+        let wait = self.wait.clone();
+        let deadline = wait.deadline(wait.limit.is_none().then_some(EXIT_GRACE));
         loop {
             if let Some(status) = self.child().try_wait()? {
                 return if status.success() {
@@ -879,11 +985,10 @@ impl Worker {
                     Err(PluginError::WorkerExit(status))
                 };
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let Ok(remaining) = deadline.remaining() else {
                 self.terminate();
-                return Err(PluginError::Timeout);
-            }
+                return Err(self.timed_out());
+            };
             thread::sleep(remaining.min(Duration::from_millis(2)));
         }
     }
@@ -947,19 +1052,11 @@ fn launch_unix(command: &mut Command, _editor: bool) -> io::Result<(UnixStream, 
 #[cfg(unix)]
 struct DeadlineSocket<'a> {
     io: &'a mut UnixStream,
-    deadline: Instant,
+    deadline: Deadline<'a>,
 }
 
 #[cfg(unix)]
 impl DeadlineSocket<'_> {
-    fn remaining(&self) -> io::Result<Duration> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Ok(remaining)
-    }
-
     fn wait_ready(&self, events: libc::c_short) -> io::Result<()> {
         let mut fd = libc::pollfd {
             fd: self.io.as_raw_fd(),
@@ -967,7 +1064,7 @@ impl DeadlineSocket<'_> {
             revents: 0,
         };
         loop {
-            let millis = self.remaining()?.as_millis().saturating_add(1);
+            let millis = self.deadline.remaining()?.as_millis().saturating_add(1);
             let timeout = millis.min(i32::MAX as u128) as i32;
             // The borrowed socket keeps this single descriptor open for the poll call.
             let result = unsafe { libc::poll(&mut fd, 1, timeout) };
@@ -1035,7 +1132,7 @@ mod tests {
         let opening = OpenCancellation::default();
         let mut worker = Worker::launch(
             Command::new("/bin/sleep").arg("30"),
-            Duration::from_secs(30),
+            Wait::limited(Duration::from_secs(30)),
             false,
         )
         .unwrap();
@@ -1056,13 +1153,47 @@ mod tests {
     #[test]
     fn unresponsive_worker_is_terminated_and_reaped() {
         let mut sleeper = Command::new("/bin/sleep");
-        let mut worker =
-            Worker::launch(sleeper.arg("30"), Duration::from_millis(120), false).unwrap();
+        let limit = Wait::limited(Duration::from_millis(120));
+        let mut worker = Worker::launch(sleeper.arg("30"), limit, false).unwrap();
         assert!(matches!(
             worker.request(&Request::Scan),
             Err(PluginError::Timeout)
         ));
         assert!(!worker.child().try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn a_render_waits_for_its_worker_until_it_is_cancelled() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut worker = Worker::launch(
+            Command::new("/bin/sleep").arg("30"),
+            Wait::until(Arc::clone(&cancelled)),
+            false,
+        )
+        .unwrap();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                cancelled.store(true, Ordering::Release);
+            });
+            assert!(matches!(
+                worker.request(&Request::Scan),
+                Err(PluginError::Cancelled)
+            ));
+        });
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!worker.child().try_wait().unwrap().unwrap().success());
+
+        let refused = PluginHost::open_for_render(
+            Path::new("/does/not/exist"),
+            PluginId::AppleLowPass,
+            None,
+            48_000,
+            cancelled,
+        );
+        assert!(matches!(refused, Err(PluginError::Cancelled)));
     }
 
     #[test]
@@ -1074,7 +1205,10 @@ mod tests {
 
         let mut local = DeadlineSocket {
             io: &mut local,
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Deadline {
+                at: Some(Instant::now() + Duration::from_secs(1)),
+                cancelled: None,
+            },
         };
         assert!(matches!(wire::read(&mut local).unwrap(), Some(Reply::Done)));
         assert!(wire::read::<Reply>(&mut local).unwrap().is_none());
@@ -1085,7 +1219,7 @@ mod tests {
         let mut failure = Command::new("/bin/sh");
         let mut worker = Worker::launch(
             failure.args(["-c", "exit 17"]),
-            Duration::from_secs(1),
+            Wait::limited(Duration::from_secs(1)),
             false,
         )
         .unwrap();

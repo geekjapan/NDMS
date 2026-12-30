@@ -99,6 +99,33 @@ impl SessionTakePlan {
         Self::at(session, track, scene, rate, capture_frame, None, true)
     }
 
+    /// The same take, started on the frame where playback launches its slot. The frame counts
+    /// on the plan's clock, so it runs on while the song loops.
+    pub fn launched_at(self, session: &ProjectSession, frame: u64) -> Result<Self, SessionError> {
+        let at = |count_in_frames| {
+            Self::at(
+                session,
+                self.track,
+                self.scene,
+                self.rate,
+                frame,
+                count_in_frames,
+                false,
+            )
+        };
+        let mut plan = at(None)?;
+        if plan.start_frame != frame {
+            // The launch is off the quantum grid.
+            plan = at(Some(0))?;
+        }
+        Ok(Self {
+            stamp: self.stamp,
+            capture_frame: self.capture_frame,
+            looped_frames: self.looped_frames,
+            ..plan
+        })
+    }
+
     fn at(
         session: &ProjectSession,
         track: TrackId,

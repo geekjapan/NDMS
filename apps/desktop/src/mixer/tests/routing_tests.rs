@@ -255,20 +255,11 @@ fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
             Some(accesskit::Toggled::True)
         );
 
-        dock.frame(vec![click(&edited, "Undo")]);
-        let restored = dock.frame(vec![]);
-        assert_eq!(
-            control(&restored, "Cue gain value").1.numeric_value(),
-            Some(1.0)
-        );
-        dock.frame(vec![click(&restored, "Undo")]);
-        let undone = dock.frame(vec![]);
-        assert!(!has_text(&undone, "Cue gain value"));
+        // Cue and its level are for listening, so they add no step (MixerView.Cue.cs:102).
         assert!(!dock.session().can_undo());
-        dock.frame(vec![click(&undone, "Redo")]);
-        let cued = dock.frame(vec![]);
-        assert!(has_text(&cued, "Reset Cue meter peak hold"));
-        dock.frame(vec![click(&cued, "Redo")]);
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        let kept = dock.frame(vec![]);
+        assert!(has_text(&kept, "Reset Cue meter peak hold"));
         assert_eq!(
             control(&dock.frame(vec![]), "Cue gain value")
                 .1
@@ -468,6 +459,64 @@ fn check_return_export(solo: bool) {
             fs::read_to_string(bundle.join("project.json")).unwrap(),
             original
         );
+    }
+}
+
+#[test]
+fn f0383_the_master_strip_names_the_pair_main_plays_on() {
+    use crate::playback::MainOutput;
+
+    let session = ProjectSession::new(ProjectDocument::new());
+    let song = Song::read(&session, &crate::song::Assets::empty(false));
+    let pair = ndms_io::ChannelPair { left: 2, right: 3 };
+    for compact in [false, true] {
+        let ctx = egui::Context::default();
+        install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        if compact {
+            ctx.data_mut(|data| {
+                data.insert_persisted(Id::new("mixer-strip-layout"), StripLayout::Compact)
+            });
+        }
+        let frame = |main, height| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, height))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let readback = Readback {
+                            folded_groups: &HashSet::new(),
+                            beat: 0.0,
+                            master: None,
+                            cue: Default::default(),
+                            main,
+                        };
+                        show_with_stereo(
+                            ui,
+                            &song,
+                            &session,
+                            None,
+                            (&[], None),
+                            false,
+                            None,
+                            Some(readback),
+                            CueOutput::Disabled,
+                        );
+                    });
+                },
+            )
+        };
+        for (main, text) in [
+            (MainOutput::First, "Output"),
+            (MainOutput::Moved(pair), "→ Output 3/4"),
+            (MainOutput::FellBack(pair), "3/4 unavailable"),
+        ] {
+            assert!(has_text(&frame(main, 400.0), text), "{text}");
+            // The row belongs to the I/O section, which a short mixer hides.
+            assert!(!has_text(&frame(main, 150.0), text), "{text}");
+        }
     }
 }
 
@@ -866,6 +915,7 @@ fn f0418_cue_strip_shows_click_sources_and_its_own_stereo_peak_hold() {
                                     level,
                                     playing: true,
                                 },
+                                main: Default::default(),
                             }),
                             active,
                         );

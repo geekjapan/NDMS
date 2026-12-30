@@ -859,6 +859,38 @@ impl Language {
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
             "{0} clips" => "{0} 個のクリップ",
+            "Clip name" => "クリップの名前",
+            "Loop settings…" => "ループの設定…",
+            "Reset loop offset" => "ループの開始位置をリセット",
+            "Loop from time range" => "時間範囲からループを作成",
+            "Make this repeat unique" => "この繰り返しだけを独立させる",
+            "Select linked clips" => "リンクしたクリップをすべて選択",
+            "Make linked clips unique" => "リンクしたクリップをすべて独立させる",
+            "Make unique" => "リンクを解除して独立させる",
+            "Source start (beats)" => "ソースの開始(拍)",
+            "Source end (beats)" => "ソースの終了(拍)",
+            "Offset (beats)" => "開始位置(拍)",
+            "Repeat count" => "繰り返し回数",
+            "Queued" => "起動待ち",
+            "Active" => "再生中",
+            "Linked" => "リンク",
+            "Type value…" => "数値を入力…",
+            "Velocity amount" => "ベロシティの効き",
+            "Queued · Alt-click to cancel" => "起動待ち · Alt+クリックで取り消し",
+            "{0} bars" => "{0} 小節",
+            "{0} bar" => "{0} 小節",
+            "{0}.{1} bars" => "{0}.{1} 小節",
+            "{0} beats" => "{0} 拍",
+            "1 beat" => "1 拍",
+            "Loop clip" => "クリップをループ",
+            "Keep length" => "長さを保つ",
+            "Enter a start before the end and a whole number of repeats." => {
+                "開始は終了より前に、繰り返し回数は整数で入力してください。"
+            }
+            "The loop does not fit before the next clip." => {
+                "次のクリップまでにループが収まりません。"
+            }
+            "{count} clips" => "{count} 個のクリップ",
             "Activate" => "有効にする",
             "Deactivate" => "無効にする",
             "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
@@ -2188,6 +2220,9 @@ impl Language {
                 "Nota プロジェクトを選ぶと、アレンジとミックスを表示できます。"
             }
             "Recent projects" => "最近のプロジェクト",
+            "Show on startup" => "起動時に表示",
+            "Show the start screen on startup" => "起動時に開始画面を表示",
+            "Opening…" => "開いています…",
             "No recent projects" => "最近のプロジェクトはありません",
             "Project format" => "プロジェクト形式",
             "Arrangement clips" => "アレンジのクリップ",
@@ -2252,9 +2287,34 @@ impl Language {
             "Version" => "版",
             "Current version" => "現在の版",
             "Switch to this version…" => "この版に切り替える…",
-            "Switch this working copy to the selected version? The previous copy will be kept beside it." => {
-                "作業コピーを選んだ版に切り替えますか？ 切り替え前のコピーも同じ場所に残ります。"
+            "Switch this project to the selected version? What the version history does not hold stays in a copy beside it." => {
+                "このプロジェクトを選んだ版に切り替えますか？ 版履歴に残っていない内容は、同じ場所のコピーに残します。"
             }
+            "Switched to" => "切り替えました:",
+            "the version" => "版",
+            "the version of" => "版",
+            "First save" => "最初の保存",
+            "Added" => "追加",
+            "Edited" => "編集",
+            "New audio" => "新しい音声素材",
+            "Devices on" => "デバイスの変更",
+            "Mix of" => "ミックスの変更",
+            "Sections" => "セクション",
+            "Freeze" => "フリーズ",
+            "Modular layout" => "モジュラー配置",
+            "Saved by a newer Nota." => "より新しい Nota で保存された版です。",
+            "Copies beside the project" => "プロジェクトの隣にあるコピー",
+            "Remove a replaced project or an earlier copy yourself when you no longer need it. NDMS never does." => {
+                "置き換えたプロジェクトと以前のコピーは、NDMS が自動で消すことはありません。不要になったらご自身で削除してください。"
+            }
+            "Before a save" => "保存前の状態",
+            "Replaced project" => "置き換えたプロジェクト",
+            "Earlier copy or unfinished save" => "以前のコピー、または完了しなかった保存",
+            "Replace this project?" => "このプロジェクトを置き換えますか？",
+            "Another project is here. It will stay complete in a copy beside the new one." => {
+                "ここには別のプロジェクトがあります。元の内容は、新しいプロジェクトの隣にコピーとしてすべて残ります。"
+            }
+            "The replaced project is in" => "置き換えたプロジェクトの保存先:",
             "Switch version" => "切り替える",
             "Previous copy saved at" => "切り替え前のコピーの保存先",
             "Could not switch versions" => "版を切り替えられませんでした",
@@ -2536,6 +2596,28 @@ impl Language {
             "Follow off" => "フォロー無効",
             "Record · open" => "録音 · 長さ未指定",
             "Return to Arrangement" => "アレンジに戻る",
+            "Legato" => "レガート",
+            "Select next scene on launch" => "起動時に次のシーンを選ぶ",
+            "Show I/O" => "I/O を表示",
+            "Show sends" => "センドを表示",
+            "Show mixer section" => "ミキサー欄を表示",
+            "There is no room for this section. Make the view larger." => {
+                "この欄を表示する余地がありません。表示を広げてください。"
+            }
+            "Sends" => "センド",
+            "Input" => "入力",
+            "Output" => "出力",
+            "Disconnected" => "未接続",
+            "Mute" => "ミュート",
+            "Solo" => "ソロ",
+            "Start at the position of the clip that was playing on this track." => {
+                "このトラックで再生中だったクリップの位置から始めます。"
+            }
+            "Velocity" => "ベロシティ",
+            "How far the launch velocity sets the clip's level, in percent." => {
+                "起動時のベロシティを音量に反映する割合です。"
+            }
+            "Return this track to the Arrangement" => "このトラックをアレンジに戻す",
             "Stop All" => "すべて停止",
             "Queue stops for all Session tracks." => "セッションの全トラックの停止を予約します。",
             "New scene" => "シーンを追加",
@@ -2708,6 +2790,7 @@ pub struct Preferences {
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
+    pub(crate) show_welcome_on_startup: bool,
     pub(crate) show_graphics_fps: bool,
     // The graphics preferences are loaded separately before eframe initializes.
     #[serde(skip)]
@@ -2786,6 +2869,7 @@ impl Default for Preferences {
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
+            show_welcome_on_startup: true,
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
@@ -3642,6 +3726,11 @@ impl Page {
                     ui,
                     &mut draft.fade_audio_on_split,
                     tr("Fade audio clips when splitting"),
+                );
+                settings_switch(
+                    ui,
+                    &mut draft.show_welcome_on_startup,
+                    tr("Show the start screen on startup"),
                 );
                 settings_switch(
                     ui,
