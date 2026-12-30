@@ -5,7 +5,8 @@
 use crate::{Block, Note, Output, Settings};
 
 const MAX_HELD: usize = 128;
-const MAX_PENDING: usize = 256;
+/// Every waiting edge belongs to a voice that a held key owns.
+const MAX_PENDING: usize = MAX_HELD * 7;
 
 struct Held {
     note: Note,
@@ -89,8 +90,10 @@ impl Chord {
         let strum = f64::from(p[6].clamp(0.0, 200.0)) * 0.001 * block.sample_rate;
 
         for note in input {
-            // A key-up at the same frame as a pending strum edge cancels that edge.
-            self.emit_pending_before(block, block.clock + u64::from(note.offset), out);
+            // An edge due on the key-up's own frame still sounds, and the key-up ends it there
+            // (MidiChord.cpp:127). A later one is cancelled. The pinned device still sends it if it
+            // falls in the same block, after its release, and nothing ever stops it.
+            self.emit_pending_before(block, block.clock + u64::from(note.offset) + 1, out);
             let held = self
                 .held
                 .iter()
@@ -181,21 +184,15 @@ impl Chord {
                     self.sounded += 1;
                 } else {
                     let at = start.saturating_add(delay.round() as u64);
-                    if at == start || (!note.replayed && at < block.end()) {
-                        out.push(Note {
-                            offset: block.frame_offset(at),
-                            ..chord_note
-                        });
+                    if at == start {
+                        out.push(chord_note);
                         self.sounded += 1;
-                    } else if self.pending.len() < MAX_PENDING {
+                    } else {
                         self.pending.push(Pending {
                             at,
                             note: chord_note,
                             chord: self.generation,
                         });
-                    } else {
-                        *out.overflowed = true;
-                        continue;
                     }
                     self.voices.push(Voice {
                         note: chord_note,

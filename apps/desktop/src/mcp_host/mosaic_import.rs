@@ -19,6 +19,7 @@ use ndms_mcp::{
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::Desktop;
+use crate::browser::device_drop::{Source, Target};
 use crate::devices_editor::MosaicFileImport;
 
 /// One Mosaic program holds up to 4096 samples.
@@ -319,9 +320,20 @@ enum Completion {
     Mcp(Result<Box<PreparedMosaicImport>, HostRequestError>),
 }
 
+/// A dropped file normally reads faster than this, and then no window appears.
+const QUIET_READ: std::time::Duration = std::time::Duration::from_millis(300);
+
+struct Local {
+    selection: Selection,
+    draft: MosaicFileImport,
+    target: Option<Target>,
+    library: bool,
+    started: std::time::Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct Imports {
-    local: Option<(Selection, MosaicFileImport)>,
+    local: Option<Local>,
     selection: Option<Selection>,
     grants: BTreeMap<MosaicImportFormat, Grant>,
     pending: Option<HostRequest>,
@@ -336,7 +348,24 @@ impl Imports {
         }
     }
 
+    /// Reads an instrument file in a window that picks a preset for a new track.
     pub(crate) fn open_local(&mut self, stamp: Stamp, source: PathBuf, library: bool) {
+        self.read_local(stamp, source, library, None);
+    }
+
+    /// Reads an instrument file and puts it on `target`, as the browser does with any
+    /// other instrument.
+    pub(crate) fn place_local(
+        &mut self,
+        stamp: Stamp,
+        source: PathBuf,
+        library: bool,
+        target: Target,
+    ) {
+        self.read_local(stamp, source, library, Some(target));
+    }
+
+    fn read_local(&mut self, stamp: Stamp, source: PathBuf, library: bool, target: Option<Target>) {
         if self.selection.is_some()
             || self.pending.is_some()
             || self.job.is_some()
@@ -354,7 +383,13 @@ impl Imports {
             options: String::new(),
             error: None,
         };
-        self.local = Some((selection, MosaicFileImport::new(stamp, source, library)));
+        self.local = Some(Local {
+            selection,
+            draft: MosaicFileImport::new(stamp, source, library),
+            target,
+            library,
+            started: std::time::Instant::now(),
+        });
     }
 
     fn review_local(
@@ -362,25 +397,56 @@ impl Imports {
         ctx: &Context,
         session: &mut ProjectSession,
     ) -> Option<Result<ndms_session::TrackId, String>> {
-        let (selection, mut draft) = self.local.take()?;
-        if selection.stamp != session.stamp() {
-            return None;
+        let mut local = self.local.take()?;
+        if local.selection.stamp != session.stamp() {
+            return local
+                .target
+                .map(|_| Err("The project changed before the instrument was placed.".into()));
         }
+        if let Some(target) = local.target {
+            match local.draft.placed(ctx) {
+                Some(Ok(preset)) => {
+                    Source::SoundFont(preset).queue(ctx, local.selection.stamp, target);
+                    return None;
+                }
+                // A file from outside may still need its samples chosen.
+                Some(Err(error)) if local.library => return Some(Err(error)),
+                Some(Err(_)) => {}
+                None => {
+                    if let Some(wait) = QUIET_READ.checked_sub(local.started.elapsed()) {
+                        ctx.request_repaint_after(wait);
+                        self.local = Some(local);
+                        return None;
+                    }
+                }
+            }
+        }
+        let Local {
+            selection,
+            mut draft,
+            target,
+            ..
+        } = local;
         let mut result = None;
         let response = egui::Modal::new("mosaic-file-picker".into()).show(ctx, |ui| {
             ui.set_width(340.);
             ui.heading(loc("Import a Mosaic instrument"));
             ui.label(selection.inputs.name());
             let close = draft.review(ui, session, &mut result);
-            let manual = ui
-                .link("Enter a preset name, number or CC manually…")
-                .clicked();
+            let manual = target.is_none()
+                && ui
+                    .link("Enter a preset name, number or CC manually…")
+                    .clicked();
             (close, manual)
         });
         if response.inner.1 {
             self.selection = Some(selection);
         } else if !response.inner.0 && !response.should_close() {
-            self.local = Some((selection, draft));
+            self.local = Some(Local {
+                selection,
+                draft,
+                ..local
+            });
         }
         result
     }

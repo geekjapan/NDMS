@@ -10,7 +10,6 @@ use crate::{Action, Desktop, Workspace};
 use eframe::egui::{Context, Event, RawInput};
 use serde_json::json;
 
-const RATE: f64 = 48_000.0;
 /// 120 BPM.
 const BEAT: usize = 24_000;
 const PORT: i32 = 42;
@@ -743,6 +742,7 @@ fn f0863_a_take_starts_with_the_input_that_moved_a_controller_last() {
         let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
         for &(port, bytes) in &moves {
             studio.send(port, bytes);
+            studio.step();
         }
         studio.run(5);
         studio.record();

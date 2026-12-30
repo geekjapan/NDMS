@@ -2161,6 +2161,11 @@ impl Capture {
         self.count_in.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn test_take_host_time(&self) -> Option<u64> {
+        self.count_in.as_ref()?.clock.host_time()
+    }
+
     /// Whether the callback has rendered the first block of this take or of its count-in.
     #[cfg(test)]
     fn test_take_has_begun(&self) -> bool {

@@ -8,12 +8,13 @@ use ndms_session::{
     preset::{self, FactoryPreset, PresetPatch, PresetTarget, factory_catalog},
 };
 
-use super::{Card, Chain, kind, mosaic};
+use super::{Card, Chain, kind};
 use crate::{settings::Language, theme};
 
-enum Choice {
+#[derive(Clone, Copy)]
+pub(in crate::devices_editor) enum Choice {
     Init,
-    Factory(&'static FactoryPreset),
+    Preset(usize),
 }
 
 pub(in crate::devices_editor) fn track_preset(
@@ -30,30 +31,29 @@ pub(in crate::devices_editor) fn track_preset(
     } else {
         tag.name
     };
+    let presets = factory_presets(card.stage, builtin);
+    let own_init = presets.iter().position(|preset| preset.name() == "Init");
+    let selected = if tag.id.is_empty() {
+        own_init
+    } else {
+        presets.iter().position(|preset| preset.id == tag.id)
+    };
     let choice = picker(
         ui,
         chain.language,
-        card.stage,
-        builtin,
-        &tag.id,
+        &names(&presets),
+        selected,
+        own_init.is_none(),
+        false,
         &caption,
-        true,
     )?;
     let (patch, tag) = match choice {
         Choice::Init => (
             PresetPatch::factory(card.stage, builtin, &Default::default(), true)?,
             Default::default(),
         ),
-        Choice::Factory(preset) if preset.id == "mosaic/Init" => {
-            return Some(
-                mosaic::Target::Track {
-                    track: chain.track,
-                    device: card.id,
-                }
-                .command(ndms_session::MosaicEdit::ResetCard),
-            );
-        }
-        Choice::Factory(preset) => {
+        Choice::Preset(index) => {
+            let preset = presets[index];
             let tag = if preset.name() == "Init" {
                 Default::default()
             } else {
@@ -82,81 +82,107 @@ pub(super) fn child_preset(
     let caption = current
         .and_then(|id| id.split_once('/'))
         .map_or("Init", |(_, name)| name);
+    let presets = factory_presets(stage, builtin);
+    let selected = presets
+        .iter()
+        .position(|preset| Some(preset.id.as_str()) == current);
     match picker(
         ui,
         language,
-        stage,
-        builtin,
-        current.unwrap_or_default(),
-        caption,
+        &names(&presets),
+        selected,
         false,
+        false,
+        caption,
     )? {
-        Choice::Factory(preset) => Some(preset),
+        Choice::Preset(index) => Some(presets[index]),
         Choice::Init => None,
     }
 }
 
-fn picker(
-    ui: &mut Ui,
-    language: Language,
-    stage: DeviceKind,
-    builtin: i32,
-    current: &str,
-    caption: &str,
-    track_device: bool,
-) -> Option<Choice> {
-    let presets: Vec<_> = factory_catalog()
+fn factory_presets(stage: DeviceKind, builtin: i32) -> Vec<&'static FactoryPreset> {
+    factory_catalog()
         .iter()
         .filter(|preset| preset.kind == stage && preset.builtin_kind == builtin)
-        .collect();
-    let first = *presets.first()?;
-    let last = *presets.last()?;
-    let own_init = presets.iter().position(|preset| preset.name() == "Init");
-    let add_init = track_device && own_init.is_none();
-    let selected = if track_device && current.is_empty() {
-        own_init
-    } else {
-        presets.iter().position(|preset| preset.id == current)
-    };
+        .collect()
+}
+
+fn names<'a>(presets: &[&'a FactoryPreset]) -> Vec<&'a str> {
+    presets.iter().map(|preset| preset.name()).collect()
+}
+
+/// The preset list with its step buttons. `add_init` puts an Init entry before the presets;
+/// stepping past either end then stops there. A `compact` list has the steps in its menu, as on
+/// Nota's small cards (`DeviceCardKit.PresetKey`).
+pub(in crate::devices_editor) fn picker(
+    ui: &mut Ui,
+    language: Language,
+    presets: &[&str],
+    selected: Option<usize>,
+    add_init: bool,
+    compact: bool,
+    caption: &str,
+) -> Option<Choice> {
+    let last = presets.len().checked_sub(1)?;
+    let steps = [
+        (
+            "‹",
+            localized(language, "Previous preset", "前のプリセット"),
+            match selected {
+                Some(0) if add_init => Choice::Init,
+                Some(i) if i > 0 => Choice::Preset(i - 1),
+                _ => Choice::Preset(last),
+            },
+        ),
+        (
+            "›",
+            localized(language, "Next preset", "次のプリセット"),
+            match selected {
+                Some(i) if i < last => Choice::Preset(i + 1),
+                Some(_) if add_init => Choice::Init,
+                _ => Choice::Preset(0),
+            },
+        ),
+    ];
     ui.scope(|ui| {
-        let previous = localized(language, "Previous preset", "前のプリセット");
-        let next = localized(language, "Next preset", "次のプリセット");
         let mut choice = None;
         ui.horizontal(|ui| {
-            if named_button(ui, "‹", previous).clicked() {
-                choice = Some(match selected {
-                    Some(0) if add_init => Choice::Init,
-                    Some(i) if i > 0 => Choice::Factory(presets[i - 1]),
-                    _ => Choice::Factory(last),
-                });
+            let [previous, next] = &steps;
+            if !compact && named_button(ui, previous.0, previous.1).clicked() {
+                choice = Some(previous.2);
             }
-            let button_room = ui.spacing().interact_size.x
-                + ui.spacing().item_spacing.x
-                + ui.spacing().button_padding.x * 2.0;
+            let button_room = if compact {
+                0.0
+            } else {
+                ui.spacing().interact_size.x
+                    + ui.spacing().item_spacing.x
+                    + ui.spacing().button_padding.x * 2.0
+            };
             egui::ComboBox::from_id_salt("window-preset")
                 .selected_text(caption)
-                .height(260.0)
+                .height(if compact { 340.0 } else { 260.0 })
                 .width((ui.available_width() - button_room).clamp(12.0, 156.0))
                 .truncate()
                 .show_ui(ui, |ui| {
-                    if add_init {
-                        if ui
-                            .selectable_label(current.is_empty() && caption == "Init", "Init")
-                            .clicked()
-                        {
-                            choice = Some(Choice::Init);
+                    let mut row = |ui: &mut Ui, selected, text: &str, value| {
+                        if ui.selectable_label(selected, text).clicked() {
+                            choice = Some(value);
                             ui.close();
+                        }
+                    };
+                    if compact {
+                        for (_, name, value) in steps {
+                            row(ui, false, name, value);
                         }
                         ui.separator();
                     }
+                    if add_init {
+                        let init = selected.is_none() && caption == "Init";
+                        row(ui, init, "Init", Choice::Init);
+                        ui.separator();
+                    }
                     for (index, preset) in presets.iter().enumerate() {
-                        if ui
-                            .selectable_label(selected == Some(index), preset.name())
-                            .clicked()
-                        {
-                            choice = Some(Choice::Factory(preset));
-                            ui.close();
-                        }
+                        row(ui, selected == Some(index), preset, Choice::Preset(index));
                     }
                 })
                 .response
@@ -165,12 +191,8 @@ fn picker(
                     "Factory presets",
                     "ファクトリープリセット",
                 ));
-            if named_button(ui, "›", next).clicked() {
-                choice = Some(match selected {
-                    Some(i) if i + 1 < presets.len() => Choice::Factory(presets[i + 1]),
-                    Some(_) if add_init => Choice::Init,
-                    _ => Choice::Factory(first),
-                });
+            if !compact && named_button(ui, next.0, next.1).clicked() {
+                choice = Some(next.2);
             }
         });
         choice

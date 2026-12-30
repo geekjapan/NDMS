@@ -141,7 +141,7 @@ impl Playback {
             if self.route.mode.is_exclusive() {
                 return Err("Reconnect WASAPI exclusive output in Audio and MIDI devices.".into());
             }
-            if asio_id(&self.route.settings).is_some() {
+            if !self.uses_shared_output() {
                 return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
             }
             self.open_shared_output(ctx, session, self.route.clone(), None)?;

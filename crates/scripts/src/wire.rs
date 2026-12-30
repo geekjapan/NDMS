@@ -2158,11 +2158,9 @@ impl Edit {
     pub(crate) fn new_track(&self) -> Option<(TrackKind, &'static str)> {
         Some(match self {
             Self::AddAudioTrack {} => (TrackKind::Audio, ""),
-            Self::AddInstrumentTrack { .. } => {
-                (TrackKind::Instrument, TrackKind::DEFAULT_INSTRUMENT_NAME)
-            }
-            Self::AddReturnTrack {} => (TrackKind::Return, "Return"),
-            Self::AddGroupTrack {} => (TrackKind::Group, "Group"),
+            Self::AddInstrumentTrack { .. } => (TrackKind::Instrument, ""),
+            Self::AddReturnTrack {} => (TrackKind::Return, ""),
+            Self::AddGroupTrack {} => (TrackKind::Group, ""),
             _ => return None,
         })
     }

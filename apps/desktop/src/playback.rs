@@ -76,8 +76,8 @@ use ndms_engine::{
     PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
 };
 use ndms_engine::{
-    HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
-    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy,
+    HybridCounters, HybridObserver, LiveSources, MixerLevel, MixerMeterReader, Renderer,
+    StereoMaster, StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy, WarpStore,
 };
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
@@ -173,6 +173,7 @@ struct GraphBindings {
     target: GraphStamp,
     change: GraphChange,
     duration: u64,
+    silent_clips: Vec<String>,
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
@@ -297,6 +298,7 @@ pub struct HostedPlan {
     inserts: Vec<HostedBinding>,
     custom: custom_devices::Plan,
     policy: StreamingPolicy,
+    warps: WarpStore,
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
 }
@@ -958,6 +960,8 @@ pub struct Playback {
     click_sounds_dirty: bool,
     external_midi: external_midi::Output,
     streaming: StreamingPolicy,
+    warps: WarpStore,
+    silent_clips: Vec<String>,
     disk_observer: Option<StreamingObserver>,
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
@@ -1198,7 +1202,10 @@ impl HostedPlan {
                 Vec::new(),
                 self.custom.programs(),
                 self.policy,
-                mosaic,
+                LiveSources {
+                    mosaic,
+                    warps: Some(&self.warps),
+                },
             )
             .map(|renderer| PreparedGraph {
                 renderer,
@@ -1317,7 +1324,10 @@ impl HostedPlan {
             inserts,
             self.custom.programs(),
             self.policy,
-            mosaic,
+            LiveSources {
+                mosaic,
+                warps: Some(&self.warps),
+            },
         )
         .map(|renderer| {
             // Continuations also need the new strip's latency after a sibling attaches.
@@ -1354,7 +1364,10 @@ impl HostedPlan {
             rate,
             self.custom.programs(),
             self.policy,
-            Some(mosaic),
+            LiveSources {
+                mosaic: Some(mosaic),
+                warps: Some(&self.warps),
+            },
         )
         .map(|renderer| PreparedGraph {
             renderer,
@@ -2007,6 +2020,7 @@ impl Playback {
             inserts: inserts?,
             custom: custom_devices::Plan::default(),
             policy: self.streaming,
+            warps: self.warps.clone(),
             lookahead: self.lookahead.clone(),
             render_workers: self.render_workers,
         })
@@ -2148,23 +2162,22 @@ impl Playback {
         let document = Playback::live_recording_document(session)?;
         let master = StereoMaster::with_gate(self.stereo_gate.clone());
         let prepared = negotiation.and_then(|negotiation| {
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
-            let mut renderer = Renderer::prepare_with_loading_hosted_sources(
+            let mut renderer = Renderer::prepare_with_mosaic_loading(
                 document.as_ref(),
                 negotiation.config().sample_rate,
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
                 Vec::new(),
                 &Default::default(),
                 plan.policy,
+                LiveSources {
+                    mosaic: None,
+                    warps: Some(&plan.warps),
+                },
             )?;
-            #[cfg(not(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            )))]
-            let mut renderer =
-                Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
+            let silent_clips = renderer.silent_clips().to_vec();
             renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
             renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
             let observer =
@@ -2184,10 +2197,21 @@ impl Playback {
                 device_meters,
                 cv,
                 observer,
+                silent_clips,
             ))
         });
         let connected = prepared.and_then(
-            |(negotiation, renderer, peaks, meters, stereo, device_meters, cv, observer)| {
+            |(
+                negotiation,
+                renderer,
+                peaks,
+                meters,
+                stereo,
+                device_meters,
+                cv,
+                observer,
+                silent_clips,
+            )| {
                 if let Some(output) = &mut self.output {
                     output.reconnect_prepared_with_stereo(
                         negotiation,
@@ -2202,10 +2226,18 @@ impl Playback {
                         master.clone(),
                     )?);
                 }
-                Ok((peaks, meters, stereo, device_meters, cv, observer))
+                Ok((
+                    peaks,
+                    meters,
+                    stereo,
+                    device_meters,
+                    cv,
+                    observer,
+                    silent_clips,
+                ))
             },
         );
-        let (peaks, meters, stereo, device_meters, cv, observer) = match connected {
+        let (peaks, meters, stereo, device_meters, cv, observer, silent_clips) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -2222,6 +2254,7 @@ impl Playback {
             }
         };
         self.install_stream_state(target, route, Vec::new());
+        self.silent_clips = silent_clips;
         self.hybrid_observer = observer.map(|observer| (target, observer));
         self.track_peaks = Some((target, peaks));
         self.mixer_reader = Some((target, meters));
@@ -2736,6 +2769,7 @@ impl Playback {
         self.route.attempt = None;
         self.playing = false;
         self.peak = [0.0; 2];
+        self.silent_clips.clear();
         self.disk_observer = None;
         self.hybrid_observer = None;
         self.track_peaks = None;
@@ -3098,6 +3132,7 @@ impl Playback {
         self.held_mix.clear();
         self.hosted_workers = bindings.workers;
         self.render_extent = Some((target, bindings.duration));
+        self.silent_clips = bindings.silent_clips;
         self.disk_observer = bindings.disk_observer;
         if self.hybrid_observer.is_some()
             && let Some(counters) = &self.lookahead
@@ -3311,6 +3346,7 @@ impl Playback {
         };
         let cv_monitors = cv_monitors::CvMonitors::observe(&renderer, session);
         let duration = renderer.duration_frames();
+        let silent_clips = renderer.silent_clips().to_vec();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
@@ -3369,6 +3405,7 @@ impl Playback {
                         target,
                         change,
                         duration,
+                        silent_clips,
                         workers,
                         disk_observer,
                         hybrid_observer,
@@ -3488,6 +3525,7 @@ impl Playback {
                         self.listener_graph = ListenerGraph::default();
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
+                        self.silent_clips = silent_clips;
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
@@ -4117,6 +4155,11 @@ impl Playback {
                 .as_deref()
                 .filter(|_| self.custom_permissions.has_deferred_live_audio())
         })
+    }
+
+    /// Clips that the playing graph leaves out, with the reason.
+    pub fn silent_clips(&self) -> Option<String> {
+        (!self.silent_clips.is_empty()).then(|| self.silent_clips.join(" · "))
     }
 
     pub fn hosted_graph_ready(&self, session: &ProjectSession) -> bool {

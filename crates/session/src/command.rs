@@ -209,10 +209,20 @@ pub enum TrackOutput {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecordInput {
-    Hardware { first: u16, width: u8 },
+    Hardware {
+        first: u16,
+        width: u8,
+    },
     SavedHardware,
+    /// Pick the device channels for later. The track keeps the source it records now.
+    SavedChannels {
+        first: u16,
+        width: u8,
+    },
     Master,
-    Track { track: TrackId },
+    Track {
+        track: TrackId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1025,6 +1035,11 @@ pub enum Command {
     SetClipReversed {
         clip: ClipId,
         reversed: bool,
+    },
+    /// Without warp this also changes the speed, and so the length on the timeline.
+    SetClipPitch {
+        clip: ClipId,
+        semitones: f64,
     },
     SetClipActive {
         clip: ClipId,

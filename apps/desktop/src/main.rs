@@ -28,6 +28,7 @@ mod midi_drop;
 mod midi_inputs;
 mod midi_monitor;
 mod mixer;
+mod multisample;
 mod operation_progress;
 mod palette;
 mod playback;
@@ -683,6 +684,7 @@ struct Desktop {
     after_export: Option<Transition>,
     mcp: McpSettings,
     mosaic_import: mcp_host::mosaic_import::Imports,
+    multisample: multisample::Creator,
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
@@ -919,6 +921,7 @@ impl Desktop {
             after_export: None,
             mcp: McpSettings::default(),
             mosaic_import: Default::default(),
+            multisample: Default::default(),
             remote: connections::RemotePanel::new(state_root),
             remote_visible: false,
             remote_clock: None,
@@ -2006,7 +2009,7 @@ impl Desktop {
         }
     }
 
-    fn browser_device_drop(
+    pub(crate) fn browser_device_drop(
         &mut self,
         ctx: &Context,
         request: browser::device_drop::Request,

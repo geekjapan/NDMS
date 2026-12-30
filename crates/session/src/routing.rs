@@ -332,7 +332,8 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         SetTrackMidiInput { track, input } => input.apply(edit.track_mut(*track)?)?,
         SetTrackRecordInput { track, input } => {
             let source = match input {
-                RecordInput::Hardware { first, width } => {
+                RecordInput::Hardware { first, width }
+                | RecordInput::SavedChannels { first, width } => {
                     if *first == 0
                         || !matches!(*width, 1 | 2)
                         || first.checked_add(u16::from(*width) - 1).is_none()
@@ -341,17 +342,21 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                             "invalid hardware input channel or width",
                         ));
                     }
-                    0
+                    if matches!(input, RecordInput::Hardware { .. }) {
+                        Some(0)
+                    } else {
+                        None
+                    }
                 }
-                RecordInput::SavedHardware => 0,
-                RecordInput::Master => -1,
+                RecordInput::SavedHardware => Some(0),
+                RecordInput::Master => Some(-1),
                 RecordInput::Track { track: source } => {
                     if source == track {
                         return Err(SessionError::InvalidEdit(
                             "recording input cannot route to itself",
                         ));
                     }
-                    edit.track_index(*source)? as i64 + 2
+                    Some(edit.track_index(*source)? as i64 + 2)
                 }
             };
             let node = edit.track_mut(*track)?;
@@ -361,10 +366,15 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 ));
             }
             let saved = &node["recordInput"];
-            if saved.as_i64() != Some(source) && !(source == 0 && saved.is_null()) {
+            if let Some(source) = source
+                && saved.as_i64() != Some(source)
+                && !(source == 0 && saved.is_null())
+            {
                 object(node, "track")?.insert("recordInput".into(), json!(source));
             }
-            if let RecordInput::Hardware { first, width } = input {
+            if let RecordInput::Hardware { first, width }
+            | RecordInput::SavedChannels { first, width } = input
+            {
                 let node = object(node, "track")?;
                 node.insert("inputFirst".into(), json!(first));
                 node.insert("inputWidth".into(), json!(width));
