@@ -12,7 +12,7 @@ use eframe::egui::Color32;
 use ndms_effects::ParameterInfo;
 use ndms_remote::{
     ClipContent, ClipPreview, ControlBinding, ControlDevice, ControlKnob, ControlPage,
-    DisplayDevice, DisplayProfile, DisplayReadback, RemoteHub, TrackControls,
+    DisplayDevice, DisplayProfile, DisplayReadback, RemoteHub, TrackControls, percent, value_text,
 };
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, SessionTakeKind, Stamp, TrackId};
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ use crate::{
     Workspace, custom_devices,
     devices_editor::device_label,
     devices_editor::filter_graph::{SPECTRUM_SAMPLES, display_bands},
+    midi_monitor::EditedPages,
     playback::{DeviceMeters, Playback},
     record::RemoteSlotTake,
     settings::{SessionGridOrientation, Settings},
@@ -44,6 +45,7 @@ pub(super) struct Presentation {
     live_clip: Option<(RecordingSlot, Instant)>,
     spectra: BTreeMap<DeviceId, Spectrum>,
     plugin: Option<LoadedPlugin>,
+    pages: EditedPages,
 }
 
 /// One instrument's output on a phone display. It rises at once and falls slowly.
@@ -135,11 +137,15 @@ struct UserTheme {
 }
 
 impl UserTheme {
-    fn from_draft(draft: &ndms_mcp::ThemeDraft) -> Self {
+    fn from_draft(draft: &ndms_mcp::ThemeDraft, accent: (theme::Accent, [u8; 3])) -> Self {
         let data = draft.data();
         let scale = data["radius"]["scale"].as_f64().unwrap_or(1.0);
+        let worn = theme::worn_accent(&data["colors"], accent);
         Self {
             colors: THEME_COLORS.map(|(token, ..)| {
+                if let Some(color) = accent_token(worn, token) {
+                    return Some(color);
+                }
                 let digits = data["colors"][token].as_str()?.strip_prefix('#')?;
                 let value = u32::from_str_radix(digits, 16).ok()?;
                 let alpha = if digits.len() == 8 {
@@ -164,6 +170,16 @@ impl UserTheme {
     }
 }
 
+/// Both of the phone's picks wear the accent (Nota MainWindow.Remote.cs 116-125).
+fn accent_token(worn: Option<[Color32; 2]>, token: &str) -> Option<Color32> {
+    let [accent, soft] = worn?;
+    match token {
+        "Accent" => Some(accent),
+        "AccentSoft" => Some(soft),
+        _ => None,
+    }
+}
+
 #[derive(PartialEq)]
 struct Appearance {
     classic: bool,
@@ -171,6 +187,7 @@ struct Appearance {
     dark_pick: Option<theme::Palette>,
     light_pick: Option<theme::Palette>,
     user: [Option<UserTheme>; 2],
+    accent: (theme::Accent, [u8; 3]),
     skin: Option<([Color32; THEME_COLORS.len()], [u8; 2])>,
     track_colors: [Color32; theme::track_palette::SIZE + 2],
 }
@@ -183,6 +200,7 @@ impl Appearance {
             dark_pick: None,
             light_pick: None,
             user: [None, None],
+            accent: (theme::Accent::Orange, [0; 3]),
             skin: skin_radii.map(|radii| {
                 (
                     THEME_COLORS.map(|(_, stock, _)| theme::worn_surface(stock, classic)),
@@ -205,12 +223,15 @@ impl Appearance {
         let mut appearance = Self::new(prefs.classic, preview);
         appearance.dark_pick = prefs.appearance.dark;
         appearance.light_pick = Some(prefs.appearance.light);
+        appearance.accent = (prefs.appearance.accent, prefs.appearance.custom_accent);
         appearance.light = prefs
             .appearance
             .active(ctx.system_theme())
             .is_some_and(theme::Palette::is_light);
-        appearance.user =
-            [false, true].map(|light| settings.user_theme(light).map(UserTheme::from_draft));
+        appearance.user = [false, true].map(|light| {
+            let draft = settings.user_theme(light)?;
+            Some(UserTheme::from_draft(draft, appearance.accent))
+        });
         appearance
     }
 }
@@ -228,15 +249,17 @@ impl Presentation {
             orientation,
             take,
             plugin,
+            pages,
         }: RemoteSessionPresentation<'_>,
     ) {
         let session = &workspace.session;
         let stamp = session.stamp();
-        if self.controls != Some(stamp) || self.plugin != plugin {
-            let (tracks, displays) = device_controls(session, plugin.as_ref());
+        if self.controls != Some(stamp) || self.plugin != plugin || self.pages != pages {
+            let (tracks, displays) = device_controls(session, plugin.as_ref(), &pages);
             hub.set_controls_with_displays(stamp, tracks, displays);
             self.controls = Some(stamp);
             self.plugin = plugin;
+            self.pages = pages;
         }
         let elapsed =
             Duration::try_from_secs_f64(ctx.input(|input| input.time)).unwrap_or_default();
@@ -461,8 +484,12 @@ fn theme_packet(appearance: &Appearance) -> Value {
         } else {
             appearance.dark_pick
         };
+        let worn = theme::worn_accent(theme::theme_colors(pick, classic), appearance.accent);
         let colors = std::array::from_fn(|index| {
             let token = THEME_COLORS[index].0;
+            if let Some(color) = accent_token(worn, token) {
+                return css(color);
+            }
             let alternate = pick.and_then(|pick| pick.data(classic)["colors"][token].as_str());
             alternate.unwrap_or(&fallback[index]).to_owned()
         });
@@ -881,14 +908,14 @@ fn knob(
     value: f64,
     min: f64,
     max: f64,
-    automated: bool,
 ) -> ControlKnob {
     let normalized = ((value - min) / (max - min)).clamp(0.0, 1.0);
     ControlKnob {
+        text: value_text(&name, [min, max], normalized),
         name,
         normalized,
-        text: format!("{:.0}%", normalized * 100.0),
-        automated,
+        units: Some([min, max]),
+        automated: false,
         binding: ControlBinding::DeviceParameter {
             device,
             parameter,
@@ -967,7 +994,8 @@ fn authored_controls(
         .collect();
     let profile = DisplayProfile {
         kind,
-        authored_pages: result.len(),
+        pictures: (0..result.len()).map(Some).collect(),
+        unpaged: vec![],
     };
     let remaining = knobs
         .into_iter()
@@ -976,6 +1004,68 @@ fn authored_controls(
         .collect();
     result.extend(pages(remaining));
     (result, profile)
+}
+
+/// Lay a device out on the pages that the musician arranged for its type, which come before the
+/// bundled ones (Nota DevicePageCatalog.cs 160-169).
+fn arrange(
+    session: &ProjectSession,
+    device: &mut ControlDevice,
+    profile: Option<&mut DisplayProfile>,
+    edited: &EditedPages,
+) {
+    let index = |knob: &ControlKnob| match knob.binding {
+        ControlBinding::DeviceParameter { parameter, .. } => Some(parameter),
+        ControlBinding::HostedParameter { parameter, .. } => Some(parameter as usize),
+        ControlBinding::RackMacro { index, .. } => Some(index),
+        ControlBinding::CustomParameter { .. } => None,
+    };
+    let knobs = device.pages.iter().flat_map(|page| &page.knobs);
+    let knobs: Vec<_> = knobs.cloned().collect();
+    let params: Vec<_> = (knobs.iter())
+        .filter_map(|knob| Some((index(knob)?, knob.name.clone())))
+        .collect();
+    // A plug-in tells its parameters only while it is loaded.
+    if params.is_empty() {
+        return;
+    }
+    let Some(pages) = edited.of(session, device.device, &params) else {
+        return;
+    };
+    let mut used = BTreeSet::new();
+    let bundled = std::mem::take(&mut device.pages);
+    let slot = |parameter: Option<usize>| {
+        let found = knobs.iter().find(|knob| index(knob) == parameter);
+        let knob = found.filter(|_| parameter.is_some());
+        knob.cloned()
+            .unwrap_or_else(|| ControlKnob::empty(device.device))
+    };
+    device.pages = (pages.into_iter().enumerate())
+        .map(|(page, (name, slots))| {
+            used.extend(slots.iter().flatten().copied());
+            ControlPage {
+                name: name
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(|| (page + 1).to_string(), |name| short(&name)),
+                knobs: slots.into_iter().take(8).map(slot).collect(),
+            }
+        })
+        .collect();
+    let Some(profile) = profile else {
+        return;
+    };
+    // A page keeps the picture of its name, else of its place (Nota DeviceDisplays.cs 37-43).
+    let drawn = profile.pictures.len();
+    let picture = |(place, page): (usize, &ControlPage)| {
+        let mut named = bundled[..drawn].iter();
+        named
+            .position(|known| known.name.eq_ignore_ascii_case(&page.name))
+            .or((place < drawn).then_some(place))
+    };
+    profile.pictures = device.pages.iter().enumerate().map(picture).collect();
+    profile.unpaged = (knobs.into_iter())
+        .filter(|knob| index(knob).is_none_or(|index| !used.contains(&index)))
+        .collect();
 }
 
 fn rack(session: &ProjectSession, id: DeviceId, name: String) -> Option<ControlDevice> {
@@ -992,7 +1082,8 @@ fn rack(session: &ProjectSession, id: DeviceId, name: String) -> Option<ControlD
                 short(&name)
             },
             normalized: f64::from(value),
-            text: format!("{:.0}%", value * 100.0),
+            text: percent(value.into()),
+            units: None,
             automated: false,
             binding: ControlBinding::RackMacro { device: id, index },
         })
@@ -1052,7 +1143,8 @@ fn other_device(
             .map(|control| ControlKnob {
                 name: short(&control.name),
                 normalized: control.current,
-                text: format!("{:.0}%", control.current * 100.0),
+                text: percent(control.current),
+                units: None,
                 automated: false,
                 binding: ControlBinding::CustomParameter {
                     device: id,
@@ -1080,15 +1172,13 @@ fn other_device(
 fn device_controls(
     session: &ProjectSession,
     plugin: Option<&LoadedPlugin>,
+    edited: &EditedPages,
 ) -> (Vec<TrackControls>, BTreeMap<DeviceId, DisplayProfile>) {
     let mut displays = BTreeMap::new();
     let tracks = array(&session.document().manifest()["tracks"])
         .iter()
         .enumerate()
         .filter_map(|(track_index, row)| {
-            if row["type"] == 2 {
-                return None;
-            }
             let track = session.track_id(track_index)?;
             let mut devices = Vec::new();
             let mut xy = None;
@@ -1127,7 +1217,6 @@ fn device_controls(
                             f64::from(value),
                             f64::from(info.min),
                             f64::from(info.max),
-                            false,
                         ))
                     })
                     .collect();
@@ -1160,15 +1249,13 @@ fn device_controls(
                         .zip(values)
                         .enumerate()
                         .map(|(index, (parameter, value))| {
-                            knob(
-                                id,
-                                index,
-                                parameter.id.into(),
-                                f64::from(value),
-                                0.0,
-                                1.0,
-                                false,
-                            )
+                            let value = f64::from(value);
+                            // Nota prints an instrument's parameters in percent, whatever the name.
+                            ControlKnob {
+                                text: percent(value.clamp(0.0, 1.0)),
+                                units: None,
+                                ..knob(id, index, parameter.id.into(), value, 0.0, 1.0)
+                            }
                         })
                         .collect();
                     if registration.slug == "flux" {
@@ -1246,7 +1333,6 @@ fn device_controls(
                                 .unwrap_or(f64::from(info.default)),
                             f64::from(info.minimum),
                             f64::from(info.maximum),
-                            false,
                         )
                     })
                     .collect();
@@ -1289,6 +1375,9 @@ fn device_controls(
                     pages,
                 });
             }
+            for device in &mut devices {
+                arrange(session, device, displays.get_mut(&device.device), edited);
+            }
             Some(TrackControls { track, devices, xy })
         })
         .collect();
@@ -1325,7 +1414,7 @@ mod tests {
                     "devices":vec![json!({"builtinKind":7,"params":[0.5,0.5]}); 40]}]}))
                 .unwrap(),
         );
-        let (tracks, _) = device_controls(&session, None);
+        let (tracks, _) = device_controls(&session, None, &EditedPages::default());
         assert_eq!(tracks[0].devices.len(), 73);
     }
 
@@ -1463,7 +1552,7 @@ mod tests {
         let session = project();
         let track = session.track_id(1).unwrap();
         let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-        let (grids, displays) = device_controls(&session, None);
+        let (grids, displays) = device_controls(&session, None, &EditedPages::default());
         assert_eq!(
             displays.get(&id).map(|profile| profile.kind),
             Some(DisplayDevice::Audio("auto-filter"))
@@ -1502,7 +1591,7 @@ mod tests {
         );
         let track = session.track_id(0).unwrap();
         let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
-        let (controls, _) = device_controls(&session, None);
+        let (controls, _) = device_controls(&session, None, &EditedPages::default());
         let (name, axes) = controls[0].xy.as_ref().unwrap();
         assert_eq!(name, "Nota Flux");
         assert_eq!(
@@ -1583,7 +1672,7 @@ mod tests {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let hub = RemoteHub::new();
         let track = session.track_id(0).unwrap();
-        let (tracks, displays) = device_controls(session, None);
+        let (tracks, displays) = device_controls(session, None, &EditedPages::default());
         hub.set_controls_with_displays(session.stamp(), tracks, displays);
         hub.set_display_readbacks(session.stamp(), readbacks);
         let packet = hub.render_display(track, 0, page).unwrap();
@@ -1615,7 +1704,7 @@ mod tests {
                     }]}))
                     .unwrap(),
             );
-            let (tracks, _) = device_controls(&session, None);
+            let (tracks, _) = device_controls(&session, None, &EditedPages::default());
             let pages = &tracks[0].devices[0].pages;
             for (i, source) in expected.iter().enumerate() {
                 let ids: Vec<_> = array(&source["params"])
@@ -1645,7 +1734,7 @@ mod tests {
             17,
             &[("S1 Drive", 1.0), ("S2 Drive", 0.8), ("S3 Drive", 0.6)],
         );
-        let (tracks, _) = device_controls(&forge, None);
+        let (tracks, _) = device_controls(&forge, None, &EditedPages::default());
         let stages = &tracks[0].devices[0].pages[1];
         assert_eq!(stages.name, "Stages");
         assert_eq!(
@@ -1664,7 +1753,7 @@ mod tests {
         let disabled = f0808_audio(27, &[("Pre", 1.0), ("Post", 0.5), ("Pre enabled", 0.0)]);
         let enabled = f0808_audio(27, &[("Pre", 1.0), ("Post", 0.5), ("Pre enabled", 1.0)]);
         let post = f0808_audio(27, &[("Pre", 0.5), ("Post", 1.0), ("Pre enabled", 0.0)]);
-        let (tracks, _) = device_controls(&enabled, None);
+        let (tracks, _) = device_controls(&enabled, None, &EditedPages::default());
         let pages = &tracks[0].devices[0].pages;
         assert_eq!(pages[1].name, "Spectral");
         assert_eq!(pages[1].knobs[0].name, "Pre");
@@ -1693,7 +1782,7 @@ mod tests {
             let track = session.track_id(0).unwrap();
             let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
             let stamp = session.stamp();
-            let (tracks, displays) = device_controls(&session, None);
+            let (tracks, displays) = device_controls(&session, None, &EditedPages::default());
             hub.set_controls_with_displays(stamp, tracks, displays);
             hub.set_display_readbacks(
                 stamp,
@@ -1787,7 +1876,7 @@ mod tests {
                 })
                 .collect(),
         };
-        let (tracks, displays) = device_controls(&session, Some(&loaded));
+        let (tracks, displays) = device_controls(&session, Some(&loaded), &EditedPages::default());
         assert!(tracks[1].devices.is_empty());
         let chain = &tracks[0].devices;
         let shown: Vec<_> = chain
@@ -1827,7 +1916,7 @@ mod tests {
         assert_eq!((gain.name.as_str(), gain.normalized), ("gain", 0.5));
         let turned = gain.binding.command(0.75).unwrap();
         session.apply(session.stamp(), &[turned]).unwrap();
-        let (tracks, _) = device_controls(&session, None);
+        let (tracks, _) = device_controls(&session, None, &EditedPages::default());
         assert_eq!(tracks[0].devices[3].pages[0].knobs[0].normalized, 0.75);
         // Losing the editor keeps the plug-in's place in the chain.
         assert_eq!(tracks[0].devices[2].pages[0].name, "Load on computer");
@@ -1984,7 +2073,7 @@ mod tests {
                 ]}))
                 .unwrap(),
         );
-        let (tracks, _) = device_controls(&session, None);
+        let (tracks, _) = device_controls(&session, None, &EditedPages::default());
         assert_eq!(tracks[0].devices[0].pages[2].name, "Mod");
         let initial = f0808_display(&session, 2);
         f0808_set_instrument(&mut session, 5, "env2attack", 0.9);
@@ -2019,7 +2108,7 @@ mod tests {
                 ]}))
                 .unwrap(),
         );
-        let (tracks, _) = device_controls(&session, None);
+        let (tracks, _) = device_controls(&session, None, &EditedPages::default());
         let filter = &tracks[0].devices[0].pages[2];
         assert_eq!(filter.name, "Filter");
         assert_eq!(
@@ -2137,8 +2226,8 @@ mod tests {
                     ("1 On", 0.0),
                 ],
             );
-            let (tracks, displays) = device_controls(&on, None);
-            let authored = displays.values().next().unwrap().authored_pages;
+            let (tracks, displays) = device_controls(&on, None, &EditedPages::default());
+            let authored = displays.values().next().unwrap().pictures.len();
             let page = tracks[0].devices[0]
                 .pages
                 .iter()
@@ -2152,6 +2241,150 @@ mod tests {
             assert_eq!(&main[8 * 128..], &remaining[8 * 128..]);
             assert_ne!(&remaining[8 * 128..], &f0808_display(&off, page)[8 * 128..]);
         }
+    }
+
+    /// Nota ControlParams.cs 146-175.
+    #[test]
+    fn f0808_effects_print_their_own_units_and_the_rest_percent() {
+        let document = |tracks: Value| {
+            let manifest = json!({"formatVersion": 39, "tracks": tracks});
+            ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap())
+        };
+        let session = document(json!([{
+            "type": 1, "instrument": {"kind": 0}, "midiEffects": [{"kind": 2}, {"kind": 4}],
+            "devices": [
+                {"builtinKind": 7, "params": [0.6, 0.255]},
+                {"builtinKind": 0, "params": ndms_effects::builtin_parameters(0).unwrap()
+                    .iter().map(|parameter| match parameter.name {
+                        "1 Freq" => 1250.0,
+                        "2 Freq" => 440.4,
+                        "1 Gain" => -6.25,
+                        _ => f64::from(parameter.default),
+                    }).collect::<Vec<_>>()},
+            ]
+        }]));
+        let (tracks, _) = device_controls(&session, None, &EditedPages::default());
+        let text = |device: usize, name: &str| {
+            let pages = &tracks[0].devices[device].pages;
+            let mut knobs = pages.iter().flat_map(|page| &page.knobs);
+            let knob = knobs.find(|knob| knob.name == name).unwrap();
+            assert_eq!(knob.text, knob.text_at(knob.normalized), "{name}");
+            knob.text.clone()
+        };
+        // 30 Hz times 600 to the 0.6.
+        assert_eq!(text(3, "Freq"), "1.4 kHz");
+        assert_eq!(text(3, "Res"), "26 %");
+        assert_eq!(text(4, "1 Freq"), "1.3 kHz");
+        assert_eq!(text(4, "2 Freq"), "440 Hz");
+        assert_eq!(text(4, "1 Gain"), "-6.3 dB");
+        // A whole number of a wide range, and a value of a narrow one.
+        assert_eq!(text(0, "Transpose"), "0");
+        assert_eq!(text(1, "Out High"), "100 %");
+        assert_eq!(text(4, "1 Q"), "0.71");
+        // An instrument tells no units.
+        assert!(text(2, "cutoff").ends_with(" %"));
+        assert!(text(2, "gain").ends_with(" %"));
+    }
+
+    /// Nota DevicePageCatalog.cs 160-169, DeviceWalk.cs 38-53 and DeviceDisplays.cs 37-43.
+    #[test]
+    fn f0808_a_phone_follows_the_pages_arranged_on_the_computer() {
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion": 39, "tracks": [{
+                    "type": 1, "instrument": {"kind": 0},
+                    "devices": [{"builtinKind": 7, "params": [0.6, 0.2]}, {"builtinKind": 1}]
+                }]}))
+                .unwrap(),
+        );
+        let edited = EditedPages::from_types(json!({
+            "builtin:fx:auto-filter": [
+                {"name": "Mod", "params": ["Res", null, "Freq", "Gone"]},
+                {"params": ["Gain"]},
+                {"name": "Third", "params": []},
+            ],
+            "builtin:inst:synth": [{"name": "Mine", "params": ["id:release", "id:cutoff"]}],
+        }));
+        let (tracks, displays) = device_controls(&session, None, &edited);
+        let [synth, filter, compressor] = &tracks[0].devices[..] else {
+            panic!("three devices");
+        };
+        let names = |page: &ControlPage| -> Vec<_> {
+            page.knobs.iter().map(|knob| knob.name.clone()).collect()
+        };
+        assert_eq!(synth.pages.len(), 1);
+        assert_eq!(names(&synth.pages[0]), ["release", "cutoff"]);
+        let titles: Vec<_> = filter.pages.iter().map(|page| page.name.as_str()).collect();
+        assert_eq!(titles, ["Mod", "2", "Third"]);
+        // An empty slot and a parameter that is not there keep their knob.
+        assert_eq!(names(&filter.pages[0]), ["Res", "", "Freq", ""]);
+        assert_eq!(names(&filter.pages[1]), ["Gain"]);
+        assert_eq!(compressor.pages[0].name, "Main");
+        // The pictures go with the page's name, else with its place.
+        let profile = &displays[&filter.device];
+        assert_eq!(profile.pictures, [Some(1), Some(1), None]);
+        assert!(profile.unpaged.iter().any(|knob| knob.name == "Drive"));
+        assert!(profile.unpaged.iter().all(|knob| knob.name != "Freq"));
+    }
+
+    /// Nota RemoteHub.State.cs 502 leaves out only the devices of groups.
+    #[test]
+    fn f0808_a_return_shows_its_devices() {
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion": 39, "tracks": [
+                    {"type": 1, "instrument": {"kind": 0}},
+                    {"type": 2, "name": "Echo", "devices": [{"builtinKind": 7, "params": [0.6, 0.2]}]}
+                ]}))
+                .unwrap(),
+        );
+        let (tracks, _) = device_controls(&session, None, &EditedPages::default());
+        let echo = session.track_id(1).unwrap();
+        let echo = tracks.iter().find(|track| track.track == echo).unwrap();
+        assert_eq!(echo.devices[0].pages[0].knobs[0].name, "Freq");
+    }
+
+    /// Nota MainWindow.Remote.cs 109-131: the worn theme and both of the phone's picks take the
+    /// accent, and a new accent sends them again. The colors are those that Nota's Accent.cs prints
+    /// for these themes, as in `theme::accent`.
+    #[test]
+    fn f0787_the_phone_wears_the_chosen_accent() {
+        use theme::{Accent, Palette};
+        let look = |accent, light, user| Appearance {
+            dark_pick: Some(Palette::StudioDark),
+            light_pick: Some(light),
+            accent,
+            user,
+            ..Appearance::new(false, None)
+        };
+        let colors = |look: &Appearance| {
+            let packet = theme_packet(look);
+            ["dark", "light"].map(|side| {
+                let worn = &packet["th"][packet[side].as_str().unwrap()]["c"];
+                ["Accent", "AccentSoft"].map(|token| worn[token].as_str().unwrap().to_owned())
+            })
+        };
+        let own = look((Accent::Orange, [0; 3]), Palette::EmberPaper, [None, None]);
+        let violet = look((Accent::Violet, [0; 3]), Palette::EmberPaper, [None, None]);
+        assert!(own != violet, "a new accent is a new look");
+        assert_eq!(
+            colors(&violet),
+            [["#BEA8FE", "#413A4D"], ["#8C6FD4", "#E2DAF2"]]
+        );
+        // A rust too close to one theme's record red leaves that theme its own accent.
+        let rust = (Accent::Custom, [0x88, 0x33, 0x11]);
+        let [dark, light] = colors(&look(rust, Palette::EmberPaper, [None, None]));
+        assert_eq!(dark, ["#8D3716", "#4A3A32"]);
+        assert_eq!(light, colors(&own)[1]);
+        // A theme file wears it too.
+        let file = |accent| UserTheme::from_draft(&theme::templates().studio, accent);
+        let plain = (Accent::Orange, [0; 3]);
+        let user = |accent| look(accent, Palette::StudioLight, [Some(file(accent)), None]);
+        let [filed, _] = colors(&user((Accent::Violet, [0; 3])));
+        let studio = theme::theme_colors(None, false);
+        let worn = theme::worn_accent(studio, (Accent::Violet, [0; 3])).unwrap();
+        assert_eq!(filed, worn.map(css));
+        assert_ne!(colors(&user(plain))[0], filed);
     }
 
     #[test]

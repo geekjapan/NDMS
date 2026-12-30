@@ -13,7 +13,7 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 use serde_json::{Value, json};
 
 use super::{
-    Card, Chain, device_name, kind, mosaic,
+    Card, Chain, builtin_kind, device_name, mosaic,
     parameters::{Parameter, parameters, rack_parameter_groups},
     registered_slug, sampler,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
@@ -305,7 +305,11 @@ impl RackInspector {
 }
 
 pub(super) fn rack_kind(card: Card<'_>) -> Option<RackKind> {
-    match (card.stage, kind(card)) {
+    builtin_rack(card.stage, card.value)
+}
+
+pub(super) fn builtin_rack(stage: DeviceKind, value: &Value) -> Option<RackKind> {
+    match (stage, builtin_kind(stage, value)) {
         (DeviceKind::Instrument, Some(3)) => Some(RackKind::Instrument),
         (DeviceKind::Instrument, Some(4)) => Some(RackKind::Drum),
         (DeviceKind::Audio, Some(5)) => Some(RackKind::Audio),

@@ -203,6 +203,10 @@ impl AnalysisPanel {
         )
     }
 
+    pub(super) fn manual_search_status(&self) -> AssetStatus {
+        self.models.installed.status(Package::Manual)
+    }
+
     pub(crate) fn installed_search_folder(&self) -> Option<&Path> {
         let installed = &self.models.installed;
         (!self.removing(Package::Manual)

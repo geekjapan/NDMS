@@ -5,7 +5,7 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Action {
+pub(super) enum Action {
     Move,
     Length,
     Velocity,
@@ -23,7 +23,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct NoteShape {
     clip: ClipId,
     start: f64,
@@ -38,6 +38,7 @@ pub(super) struct Held {
     action: Action,
     anchor: NoteShape,
     current: NoteShape,
+    shaped: bool,
 }
 
 impl Editor {
@@ -100,6 +101,7 @@ impl Editor {
                 action,
                 anchor,
                 current: anchor,
+                shaped: false,
             });
             self.note_press = None;
             response.request_focus();
@@ -129,6 +131,7 @@ impl Editor {
         }
         let delta = pos - held.pos;
         let a = held.anchor;
+        let before = held.current;
         let n = &mut held.current;
         let bounds = if clips.expand {
             -owner.target.clip.start..f64::INFINITY
@@ -167,6 +170,7 @@ impl Editor {
                 };
             }
         }
+        held.shaped |= *n != before;
         let command = Command::CreateNote {
             clip: n.clip,
             pitch: n.pitch,
@@ -185,7 +189,10 @@ impl Editor {
         );
         if released {
             out.push(command);
-            self.draw_defaults = Some((n.length, n.velocity));
+            // A click takes the last length and velocity over, and a drag sets them.
+            if held.shaped {
+                self.draw_defaults = Some((n.length, n.velocity));
+            }
             self.roll_sound = None;
         } else {
             if self.clip_panel.hear {

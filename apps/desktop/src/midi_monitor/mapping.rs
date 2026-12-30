@@ -1334,7 +1334,9 @@ impl LearnTarget {
                 device::Target::for_macro(session, rack, index).map(Self::Device)
             }
             // The card names the parameter of a plug-in itself.
-            profiles::Target::Send(..) | profiles::Target::Hosted(_) => None,
+            profiles::Target::Send(..)
+            | profiles::Target::RackGain(..)
+            | profiles::Target::Hosted(_) => None,
         }
     }
 
@@ -1583,6 +1585,8 @@ pub(super) struct Edits {
     pub tools: Vec<tool_learn::Trigger>,
     pub launch_mappings: Vec<Command>,
     pub rack_mix: BTreeMap<super::rack_learn::Target, (bool, bool)>,
+    /// Rack volume and chain gain on the fader's travel, 0 to 1.
+    pub rack_gains: BTreeMap<(DeviceId, Option<usize>), (f64, f64)>,
     pub song_mappings: Vec<Command>,
     /// A learned transport button that a gamepad pressed.
     pub transport: Option<profiles::ProfileAction>,
@@ -1723,6 +1727,12 @@ impl Edits {
                     .into_iter()
                     .filter(|(_, (old, new))| old != new)
                     .map(|(target, (_, new))| target.mix(new)),
+            )
+            .chain(
+                self.rack_gains
+                    .into_iter()
+                    .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
+                    .map(|((rack, chain), (_, new))| device::rack_gain(rack, chain, new)),
             )
             .chain(
                 self.cue_level

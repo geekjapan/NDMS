@@ -26,19 +26,21 @@ impl ProjectSession {
             }
             let (index, host, chain, solo) = address(row)?;
             let track = self.track_id(index)?;
-            let (stage, slot) = match host {
-                -1 => (DeviceKind::Instrument, 0),
-                0.. => (DeviceKind::Audio, host as usize),
-                -99_999..=-1000 => (
-                    DeviceKind::Midi,
-                    usize::try_from(-1000_i64 - i64::from(host)).ok()?,
-                ),
-                _ => return None,
-            };
+            let (stage, slot) = rack_slot(host.into())?;
             let rack = self.device_id(track, stage, slot)?;
             Some((track, rack, chain, solo, LaunchMapping::read(row)?))
         })
     }
+}
+
+/// The device chain and slot behind a rack address (MidiLearn.cs 80-82).
+pub(crate) fn rack_slot(host: i64) -> Option<(DeviceKind, usize)> {
+    Some(match host {
+        -1 => (DeviceKind::Instrument, 0),
+        0.. => (DeviceKind::Audio, usize::try_from(host).ok()?),
+        -99_999..=-1000 => (DeviceKind::Midi, usize::try_from(-1000 - host).ok()?),
+        _ => return None,
+    })
 }
 
 fn address(row: &Value) -> Option<(usize, i32, usize, bool)> {
@@ -109,7 +111,7 @@ pub(super) fn follow(
             | RackEdit::DuplicateChild { .. }
             | RackEdit::SetChainInstrument { .. }
     );
-    if (chains.is_none() && !moves_children) || batch.document.midi_map_rows().is_empty() {
+    if (chains.is_none() && !moves_children) || !batch.has_controller_rows() {
         return Ok(());
     }
     batch.sync_track_sidecars()?;
@@ -190,6 +192,7 @@ pub(crate) fn remap_chains(
         return Ok(());
     }
     let (track, host) = (scope.track, scope.host);
+    crate::controller_overrides::remap_chains(document, track, host, old_to_new)?;
     remap(document, |row, (owner, rack, chain, _)| {
         if (owner, rack) != (track, host) {
             return true;
@@ -209,16 +212,14 @@ pub(crate) fn remap_devices(
     kind: DeviceKind,
     old_to_new: &[Option<usize>],
 ) -> Result<(), SessionError> {
+    crate::controller_overrides::remap_devices(document, track, kind, old_to_new)?;
     crate::song_midi::remap_devices(document, track, kind, old_to_new)?;
     remap(document, |row, (owner, host, _, _)| {
         if owner != track {
             return true;
         }
-        let slot = match (kind, host) {
-            (DeviceKind::Instrument, -1) => 0,
-            (DeviceKind::Audio, 0..) => host as usize,
-            (DeviceKind::Midi, -99_999..=-1000) => (-1000 - host) as usize,
-            _ => return true,
+        let Some((_, slot)) = rack_slot(host.into()).filter(|(stage, _)| *stage == kind) else {
+            return true;
         };
         if let Some(Some(new)) = old_to_new.get(slot) {
             row["DeviceIndex"] = json!(match kind {
@@ -248,10 +249,23 @@ fn remap(
     Ok(())
 }
 
+/// The controller rows of a device that is moving to another chain.
+#[derive(Default)]
+pub(crate) struct DeviceRows {
+    learned: Vec<Value>,
+    overrides: crate::controller_overrides::Moved,
+}
+
+impl DeviceRows {
+    pub(crate) fn has_learned(&self) -> bool {
+        !self.learned.is_empty()
+    }
+}
+
 pub(crate) fn take_device_rows(
     edit: &mut Candidate<'_>,
     source: DevicePosition,
-) -> Result<Vec<Value>, SessionError> {
+) -> Result<DeviceRows, SessionError> {
     let host = crate::rack_edit::host(source)?;
     let matches = |row: &Value| {
         address(row).is_some_and(|(track, rack, _, _)| (track, rack) == (source.track, host))
@@ -259,32 +273,45 @@ pub(crate) fn take_device_rows(
                 pos.track == source.track && pos.kind == source.kind && pos.index == source.index
             })
     };
-    if edit.document.midi_map_rows().is_empty() {
-        return Ok(Vec::new());
+    if !edit.has_controller_rows() {
+        return Ok(DeviceRows::default());
     }
     edit.sync_track_sidecars()?;
-    if !edit.document.midi_map_rows().iter().any(matches) {
-        return Ok(Vec::new());
+    let mut rows = DeviceRows::default();
+    if edit.document.controller_overrides().is_some() {
+        rows.overrides =
+            crate::controller_overrides::take_device(edit.document.to_mut(), source.track, host)?;
     }
-    Ok(crate::launch_mapping::editable(edit.document.to_mut())?
-        .extract_if(.., |row| matches(row))
-        .collect())
+    if edit.document.midi_map_rows().iter().any(matches) {
+        rows.learned = crate::launch_mapping::editable(edit.document.to_mut())?
+            .extract_if(.., |row| matches(row))
+            .collect();
+    }
+    Ok(rows)
 }
 
 pub(crate) fn append_device_rows(
     edit: &mut Candidate<'_>,
     dest: DevicePosition,
-    mut moved: Vec<Value>,
+    mut moved: DeviceRows,
 ) -> Result<(), SessionError> {
-    if !moved.is_empty() {
-        let host = crate::rack_edit::host(dest)?;
-        for row in &mut moved {
+    let host = crate::rack_edit::host(dest)?;
+    if !moved.overrides.is_empty() {
+        crate::controller_overrides::append_device(
+            edit.document.to_mut(),
+            dest.track,
+            host,
+            moved.overrides,
+        )?;
+    }
+    if !moved.learned.is_empty() {
+        for row in &mut moved.learned {
             row["TrackIndex"] = json!(dest.track);
             if !crate::song_midi::move_slot(row, dest) {
                 row["DeviceIndex"] = json!(host);
             }
         }
-        crate::launch_mapping::editable(edit.document.to_mut())?.append(&mut moved);
+        crate::launch_mapping::editable(edit.document.to_mut())?.append(&mut moved.learned);
     }
     Ok(())
 }

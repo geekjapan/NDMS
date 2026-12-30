@@ -193,20 +193,23 @@ impl Controller {
 }
 
 fn current_menu(ui: &Ui, session: &ProjectSession) -> Option<Arc<Menu>> {
-    open_menu(ui.ctx()).filter(|menu| menu.stamp == session.stamp())
+    published(ui.ctx()).filter(|menu| menu.stamp == session.stamp())
 }
 
-fn open_menu(ctx: &Context) -> Option<Arc<Menu>> {
+fn published(ctx: &Context) -> Option<Arc<Menu>> {
     ctx.data(|data| data.get_temp::<Option<Arc<Menu>>>(egui::Id::new(MENU)))
         .flatten()
 }
 
-/// Whether a connected controller could drive a control whose menu opens now.
-pub(in crate::midi_monitor) fn has_target_menu(ctx: &Context) -> bool {
-    open_menu(ctx).is_some()
+fn choose(ui: &mut Ui, menu: Arc<Menu>, action: Option<Action>) {
+    if let Some(action) = action {
+        let id = egui::Id::new(MENU);
+        ui.data_mut(|data| data.insert_temp(id, Some(Edit { menu, action })));
+        ui.close();
+    }
 }
 
-fn submenu(ui: &mut Ui, menu: &Arc<Menu>, contents: impl FnOnce(&mut Ui) -> Option<Action>) {
+fn submenu(ui: &mut Ui, menu: Arc<Menu>, contents: impl FnOnce(&mut Ui) -> Option<Action>) {
     if ui.min_rect().height() > 0. {
         ui.separator();
     }
@@ -221,18 +224,7 @@ fn submenu(ui: &mut Ui, menu: &Arc<Menu>, contents: impl FnOnce(&mut Ui) -> Opti
         })
         .inner
         .flatten();
-    if let Some(action) = selected {
-        ui.data_mut(|data| {
-            data.insert_temp(
-                egui::Id::new(MENU),
-                Some(Edit {
-                    menu: menu.clone(),
-                    action,
-                }),
-            )
-        });
-        ui.close();
-    }
+    choose(ui, menu, selected);
 }
 
 fn page_parameter(menu: &Menu, parameter: &PageParameter<'_>) -> Option<pages::Parameter> {
@@ -247,8 +239,26 @@ pub(in crate::midi_monitor) fn knob_menu(ui: &mut Ui, parameter: &PageParameter<
     if let Some(menu) = current_menu(ui, parameter.session)
         && let Some(parameter) = page_parameter(&menu, parameter)
     {
-        submenu(ui, &menu, |ui| {
+        submenu(ui, menu.clone(), |ui| {
             parameter.menu(ui, menu.available).map(Action::Page)
+        });
+    }
+}
+
+/// The submenu that a control's own menu ends with.
+pub(in crate::midi_monitor) fn target_item(ui: &mut Ui, target: Target) {
+    if let Some(menu) = published(ui.ctx()) {
+        submenu(ui, menu.clone(), |ui| assignment(ui, &menu, target));
+    }
+}
+
+/// The same choices for a control that has no menu of its own.
+pub(in crate::midi_monitor) fn target_menu(response: &egui::Response, target: Target) {
+    if let Some(menu) = published(&response.ctx) {
+        crate::midi_monitor::context_menu(response, |ui| {
+            ui.weak(&menu.name);
+            let action = assignment(ui, &menu, target);
+            choose(ui, menu, action);
         });
     }
 }
@@ -273,60 +283,52 @@ pub(in crate::midi_monitor) fn controller_menu(
         }
         _ => return,
     };
-    assignments(ui, &menu, target);
+    submenu(ui, menu.clone(), |ui| assignment(ui, &menu, target));
 }
 
-/// The Controller submenu of a button or fader without an automation menu.
-pub(in crate::midi_monitor) fn target_menu(ui: &mut Ui, target: Target) {
-    if let Some(menu) = open_menu(ui.ctx()) {
-        assignments(ui, &menu, target);
-    }
-}
-
-fn assignments(ui: &mut Ui, menu: &Arc<Menu>, target: Target) {
-    submenu(ui, menu, |ui| {
-        let mut change = None;
-        let mut bound = false;
-        for row in &menu.controls {
-            if row.target == Some(target) {
-                let label = row.address.label();
-                ui.label(if row.pinned {
-                    format!("Pinned · {label}")
-                } else {
-                    label
-                });
-                bound = true;
-            }
-        }
-        if !bound {
-            ui.weak(crate::settings::loc("Not bound"));
-        } else if ui.button(crate::settings::loc("Unbind")).clicked() {
-            change = Some(Change::Unbind);
-        }
-        if menu.controls.iter().any(|row| row.pinnable) {
-            ui.menu_button(crate::settings::loc("Bind to"), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(300.)
-                    .show(ui, |ui| {
-                        for row in menu.controls.iter().filter(|row| row.pinnable) {
-                            let label = row.address.label();
-                            if ui.button(&label).clicked() {
-                                change = Some(Change::Pin {
-                                    profile: menu.profile.clone(),
-                                    control: row.address.key(),
-                                    label,
-                                });
-                                ui.close();
-                            }
-                        }
-                    });
+/// What drives the target now, and the ways to change that.
+fn assignment(ui: &mut Ui, menu: &Menu, target: Target) -> Option<Action> {
+    let mut change = None;
+    let mut bound = false;
+    for row in &menu.controls {
+        if row.target == Some(target) {
+            let label = row.address.label();
+            ui.label(if row.pinned {
+                format!("Pinned · {label}")
+            } else {
+                label
             });
+            bound = true;
         }
-        if menu.changed.contains(&target)
-            && ui.button(crate::settings::loc("Back to default")).clicked()
-        {
-            change = Some(Change::Reset);
-        }
-        change.map(|value| Action::Assignment(target, value))
-    });
+    }
+    if !bound {
+        ui.weak(crate::settings::loc("Not bound"));
+    } else if ui.button(crate::settings::loc("Unbind")).clicked() {
+        change = Some(Change::Unbind);
+    }
+    if menu.controls.iter().any(|row| row.pinnable) {
+        ui.menu_button(crate::settings::loc("Bind to"), |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(300.)
+                .show(ui, |ui| {
+                    for row in menu.controls.iter().filter(|row| row.pinnable) {
+                        let label = row.address.label();
+                        if ui.button(&label).clicked() {
+                            change = Some(Change::Pin {
+                                profile: menu.profile.clone(),
+                                control: row.address.key(),
+                                label,
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    }
+    if menu.changed.contains(&target)
+        && ui.button(crate::settings::loc("Back to default")).clicked()
+    {
+        change = Some(Change::Reset);
+    }
+    change.map(|value| Action::Assignment(target, value))
 }

@@ -1865,3 +1865,52 @@ fn a_controller_moves_the_mod_wheel_that_the_card_shows() {
     assert_eq!(shown(&mut harness).as_deref(), Some("100%"));
     assert_eq!(harness.session.stamp(), stamp, "the patch stays as it was");
 }
+
+#[test]
+fn what_follows_the_waveform_stays_in_place_when_it_arrives() {
+    let mut sliced = SamplerProgram::default();
+    sliced.sliced = true;
+    sliced.source_bpm = 120.0;
+    sliced.set_cuts(vec![1200, -2400]);
+    let mut warped = SamplerProgram::default();
+    warped.playback = SamplerPlayback::Sync;
+    warped.source_bpm = 120.0;
+    warped.set_warp_markers(vec![[0.0, 0.0], [4800.0, 0.2]]);
+    for program in [SamplerProgram::default(), sliced, warped] {
+        let is_sliced = program.sliced;
+        let mut h = Harness::new();
+        h.set_program(program);
+        h.waveform();
+        h.editor.sampler.source = Default::default();
+        // Tall enough for the whole card.
+        let mut draw = || {
+            let (ctx, editor) = (&h.ctx, &mut h.editor);
+            card_test::frame_with_events_at_height(ctx, editor, &h.session, h.track, vec![], 4000.0)
+                .0
+                .shapes
+        };
+        let loading = draw();
+        card_test::text_position(&loading, "Loading waveform…");
+        // SamplerInstrumentCard.cs:278-282: "Random start" is hidden in Sliced mode.
+        let below = |shapes: &[_]| {
+            let mut ys = vec![
+                card_test::text_position(shapes, "Snap to zero").y,
+                card_test::text_position(shapes, "Slice").y,
+                card_test::text_position(shapes, "Gain").y,
+            ];
+            if !is_sliced {
+                ys.push(card_test::text_position(shapes, "Random start").y);
+            }
+            ys
+        };
+        let before = below(&loading);
+        let loaded = loop {
+            let shapes = draw();
+            if card_test::find_text_position(&shapes, "Loading waveform…").is_none() {
+                break shapes;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(below(&loaded), before);
+    }
+}

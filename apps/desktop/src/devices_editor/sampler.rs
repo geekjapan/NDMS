@@ -347,10 +347,11 @@ fn sound(
                 });
             }
             Some(Err(error)) if tab == 0 => {
-                ui.label(format!("Waveform unavailable · {error}"));
+                let text = format!("Waveform unavailable · {error}");
+                page_without_sample(ui, program, fields, target, &text);
             }
             None if tab == 0 => {
-                ui.label("Loading waveform…");
+                page_without_sample(ui, program, fields, target, "Loading waveform…");
             }
             _ => {}
         }
@@ -780,6 +781,32 @@ fn number(
         .changed()
     })
     .inner
+}
+
+/// The Sample page while its waveform is missing. Only the graph depends on the sample, so what
+/// follows it stays in place when the waveform arrives. SamplerInstrumentCard.cs 226 and 227.
+fn page_without_sample(
+    ui: &mut Ui,
+    program: &SamplerProgram,
+    fields: &mut Fields<'_>,
+    target: Target<'_>,
+    text: &str,
+) {
+    let mut sample = Sample::silent();
+    let stored = MARKERS.map(|(_, i)| fields.params[i].value());
+    let bounds = Bounds::new(stored, sample.frames());
+    let before = fields.commands.len();
+    let page = ui.push_id("no-sample", |ui| {
+        ui.disable();
+        let mut draft = program.clone();
+        sample_page(ui, &mut sample, &mut draft, fields, target, bounds);
+    });
+    fields.commands.truncate(before);
+    let size = egui::vec2(page.response.rect.width(), wave::HEIGHT);
+    let graph = egui::Rect::from_min_size(page.response.rect.min, size);
+    let layout = egui::Layout::centered_and_justified(egui::Direction::TopDown);
+    ui.new_child(egui::UiBuilder::new().max_rect(graph).layout(layout))
+        .add(egui::Label::new(text).truncate());
 }
 
 fn sample_page(

@@ -14,8 +14,8 @@ mod controller_overrides;
 pub use controller_overrides::{ControllerOverride, ControllerTarget};
 mod curves;
 pub use curves::builtin::{
-    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,
-    automation_tempo_at, builtin_instrument_parameter_index,
+    AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_AUTOMATION_EDIT_POINTS,
+    MAX_BUILTIN_AUTOMATION_POINTS, automation_tempo_at, builtin_instrument_parameter_index,
 };
 use curves::overrides::ManualTarget;
 pub use curves::{ParameterCheckpoint, RecordedParameters};
@@ -97,7 +97,10 @@ pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
 pub use audio_clock::whole_frames;
-pub use audio_region::{AudioRegion, AudioSource, end_moved_timing};
+pub use audio_region::{
+    AudioRegion, AudioSource, end_moved_timing, forget_marked_region, keep_marked_region,
+    warp_markers_fit,
+};
 pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
@@ -131,7 +134,7 @@ pub use rack_edit::parse_rack_midi_note;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
-pub use script_drafts::{ScriptDraft, script_drafts};
+pub use script_drafts::{ScriptDraft, document_with_script_drafts, script_drafts};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,
@@ -575,7 +578,7 @@ impl EditPreview {
             .ids
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -623,6 +626,30 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            last_controller_edit: None,
+            kept_device_automation_at: None,
+            device_transfer_at: None,
+            velocity_wheel: None,
+        }
+    }
+
+    /// Read the project as an uncommitted preview leaves it. The view keeps this session's stamp
+    /// and identities and has no history. A preview that sets the tempo suspends the Tempo lane.
+    pub fn view_preview(&self, preview: &EditPreview, sets_tempo: bool) -> Self {
+        let mut manual_automation = self.manual_automation.clone();
+        if sets_tempo {
+            manual_automation.insert(ManualTarget::Tempo);
+        }
+        Self {
+            current: preview.snapshot.clone(),
+            stamp: self.stamp,
+            saved: note_journal::Saved::Unsaved,
+            saved_identity: None,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            preview_group: None,
+            piano_folds: self.piano_folds.clone(),
+            manual_automation,
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
@@ -700,6 +727,14 @@ impl ProjectSession {
         None
     }
 
+    /// The track that plays an active MIDI clip of the arrangement.
+    pub fn active_midi_clip_track(&self, id: ClipId) -> Option<usize> {
+        let pos = self.current.ids.clip_position(id)?;
+        let clips = &self.document().manifest()["tracks"][pos.track][pos.kind.field()];
+        (pos.kind == ClipKind::Midi && clips[pos.index]["active"].as_bool() != Some(false))
+            .then_some(pos.track)
+    }
+
     pub fn session_clip_id(&self, track: TrackId, scene: usize) -> Option<ClipId> {
         self.current
             .ids
@@ -749,8 +784,14 @@ impl ProjectSession {
 
     /// Resolve a track audio device to the ordered track and insert slot of this revision.
     pub fn audio_device_slot(&self, device: DeviceId) -> Option<(usize, usize)> {
+        let (track, kind, slot) = self.device_slot(device)?;
+        (kind == DeviceKind::Audio).then_some((track, slot))
+    }
+
+    /// The track index, stage and slot of a device outside the Master.
+    pub fn device_slot(&self, device: DeviceId) -> Option<(usize, DeviceKind, usize)> {
         let position = self.current.ids.device_position(device)?;
-        (position.kind == DeviceKind::Audio).then_some((position.track, position.index))
+        Some((position.track, position.kind, position.index))
     }
 
     pub fn rhythm_voice_fx(
@@ -815,7 +856,21 @@ impl ProjectSession {
         let index = self
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        prepared_sample::info(self.document(), index, kind)
+        prepared_sample::info(self.document(), index, kind, None)
+    }
+
+    /// Like `sample_instrument_info`, for `audio` that the caller read from the song's own sample.
+    /// The sample needs no receipt, so songs from Nota work too.
+    pub fn read_sample_info(
+        &self,
+        track: TrackId,
+        kind: SampleInstrumentKind,
+        audio: &PreparedAudio,
+    ) -> Result<Option<PreparedSampleInfo>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        prepared_sample::info(self.document(), index, kind, Some(audio))
     }
 
     /// Capture the current revision for an off-thread sample assignment.

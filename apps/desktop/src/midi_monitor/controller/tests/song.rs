@@ -1378,6 +1378,7 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
 
 mod menu;
 mod programs;
+mod targets;
 
 // MidiLearnService.SaveMappings writes every rack control to midimap.json, so a song opens
 // with them on another computer. NDMS kept them in this computer's settings only.

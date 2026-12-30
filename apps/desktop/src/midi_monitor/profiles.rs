@@ -54,7 +54,7 @@ pub(super) enum Mode {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Role {
+pub(in crate::midi_monitor) enum Role {
     Fader(usize),
     Knob(usize),
     MasterFader,

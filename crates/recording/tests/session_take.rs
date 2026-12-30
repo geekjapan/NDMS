@@ -412,3 +412,105 @@ fn manual_tempo_is_used_for_session_quantization_and_note_placement() {
         lane
     );
 }
+
+/// RecordingMidiFold.cpp:226-228 writes a note as long as it was played, and
+/// EngineRecordingMidi.cpp:245-265 then rounds only the slot. RenderSessionAndMonitor.cpp:56-135
+/// starts the note in every turn and ends it after the seam.
+#[test]
+fn a_note_held_past_the_rounded_slot_is_kept_and_sounds_over_the_seam() {
+    let base = project(1);
+    let mut manifest = base.document().manifest().clone();
+    manifest["session"] = json!({"launchQuant": 1, "recordLength": 0});
+    let mut session = ProjectSession::new(base.document().with_manifest(manifest.clone()).unwrap());
+    let plan =
+        SessionTakePlan::new(&session, session.track_id(0).unwrap(), 0, RATE, BEFORE).unwrap();
+    assert_eq!((plan.start_frame, plan.stop_frame), (START, None));
+    let mut config = configuration(&plan);
+    config.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(directory.path(), config).unwrap();
+    let at = |beat: f64, kind| MidiEvent {
+        frame_offset: (beat * 24_000.0) as u32 + (START - BEFORE) as u32,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind,
+    };
+    let on = |pitch| MidiEventKind::NoteOn {
+        pitch,
+        note_id: u64::from(pitch),
+        velocity: ndms_midi::normalized_velocity(100),
+    };
+    let off = |pitch| MidiEventKind::NoteOff {
+        pitch,
+        note_id: u64::from(pitch),
+        velocity: 0,
+    };
+    let control = |value| MidiEventKind::ControlChange {
+        controller: 11,
+        value,
+    };
+    let events = [
+        at(0.25, on(61)),
+        at(0.5, control(127)),
+        at(1.125, on(62)),
+        at(1.25, control(0)),
+        at(1.375, off(61)),
+        at(1.4375, off(62)),
+    ];
+    assert_eq!(stream.midi.push(plan.stamp.generation, BEFORE, &events), 6);
+    let recording = recorder.finish(START + 34_800).unwrap();
+    let (stamp, _) = recording.commit_session_slot(&mut session, &plan).unwrap();
+
+    let path = directory.path().join("long.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let slot = &reopened.manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["lengthBeats"], 1.0);
+    let notes: Vec<_> = slot["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| ["pitch", "start", "length"].map(|key| note[key].as_f64().unwrap()))
+        .collect();
+    assert_eq!(notes, [[61.0, 0.25, 1.125], [62.0, 1.125, 0.3125]]);
+    assert_eq!(slot["controllers"][0]["beats"], json!([0.5, 1.25]));
+
+    let tempo = TempoMap::from_manifest(reopened.manifest()).unwrap();
+    let timeline = MidiTimeline::prepare(&reopened, &tempo, RATE).unwrap();
+    let mut player = timeline.new_player();
+    player.seek(START);
+    player.queue_slot_immediate(&timeline, 0, 0).unwrap();
+    let mut heard = Vec::new();
+    for block in 0..150_u64 {
+        player
+            .process(&timeline, 512, |event| {
+                let beat = (block * 512 + u64::from(event.frame_offset)) as f64 / 24_000.0;
+                match event.kind {
+                    MidiEventKind::NoteOn { pitch, .. } => heard.push((beat, pitch, true)),
+                    MidiEventKind::NoteOff { pitch, .. } => heard.push((beat, pitch, false)),
+                    _ => {}
+                }
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        heard,
+        [
+            (0.25, 61, true),
+            (1.25, 61, true),
+            (1.375, 61, false),
+            (2.25, 61, true),
+            (2.375, 61, false),
+        ]
+    );
+
+    let landed = session.document().manifest().clone();
+    let undone = session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &manifest);
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &landed);
+}

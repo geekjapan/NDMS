@@ -373,7 +373,13 @@ fn f1009_transport_and_mixer_buttons_show_and_change_their_hardware_control() {
         m.draw = Some(draw);
         let target = target(m.session.track_id(0).unwrap());
         let menu = m.open_on(control, false);
-        let menu = m.choose(&menu, "Controller");
+        // Controls with no menu of their own show the Controller items directly
+        // (ControllerContextMenu.cs:57-61); others end with a Controller submenu.
+        let menu = if has_label(&menu, "Controller") {
+            m.choose(&menu, "Controller")
+        } else {
+            menu
+        };
         node(&menu, bound);
         let controls = m.choose(&menu, "Bind to");
         m.choose(&controls, "CC 107 · Ch 1");
