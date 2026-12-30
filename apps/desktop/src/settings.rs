@@ -812,6 +812,9 @@ impl Language {
             "Add stop button" => "停止ボタンを追加",
             "Remove stop button" => "停止ボタンを外す",
             "Duplicate below" => "下に複製",
+            "Share local gamepad MIDI Learn mappings and allow gamepad MIDI Learn" => {
+                "ローカルのゲームパッド MIDI Learn 割り当てを共有し、ゲームパッドでの学習を許可する"
+            }
             "Delete clip" => "クリップを削除",
             "Choose a folder for the stems" => "ステムの保存先フォルダーを選択",
             "The open plug-in editor may have unsaved settings." => {
@@ -1381,6 +1384,21 @@ impl Language {
             }
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
+            "MIDI Learn {0}" => "{0} を MIDI 学習",
+            "Learn {0}" => "{0} を学習",
+            "Add an audio effect" => "オーディオエフェクトを追加",
+            "Add an audio effect: search the browser" => {
+                "オーディオエフェクトを追加: ブラウザーで検索"
+            }
+            "Remove device" => "デバイスを削除",
+            "Remove {0}" => "{0} を削除",
+            "Output {0} on this device. Main plays on its first pair." => {
+                "このデバイスでは出力 {0}。メインは最初のペアで鳴ります。"
+            }
+            "Sum bus {0}" => "合計バス {0}",
+            "The version history or a copy beside this project keeps its previous files." => {
+                "以前のファイルは、バージョン履歴か、プロジェクトの隣のコピーに残ります。"
+            }
             "No track" => "トラックなし",
             "No device" => "デバイスなし",
             "Show device" => "デバイスを表示",
@@ -4020,7 +4038,7 @@ impl Page {
 }
 
 pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
-    use theme::{RadiusStep, color, radius, role_color};
+    use theme::{RadiusStep, color, radius, role, role_color};
 
     let track = egui::Id::new("settings-switch-track");
     let mut row = egui::AtomLayout::new((egui::Atom::custom(track, [28.0, 16.0]), label))
@@ -4050,10 +4068,10 @@ pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> 
     let track_fill = match (*on, ui.is_enabled()) {
         (true, true) => role_color("TextSecondary", color(theme::MUTED)),
         (true, false) => role_color("TextDisabled", color(theme::SUBTLE)),
-        (false, _) => role_color("WellTrack", palette.extreme_bg_color),
+        (false, _) => role("WellTrack"),
     };
     let knob_fill = if *on {
-        role_color("SurfaceDeep", palette.panel_fill)
+        role("SurfaceDeep") // SwitchTrack.cs:23,25
     } else {
         color(theme::SUBTLE)
     };
@@ -4351,6 +4369,13 @@ impl Settings {
         self.performance_midi_connections.extend(connections);
     }
 
+    pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
+        self.current.set_performance_midi_input(id, enabled);
+        if let Some(draft) = &mut self.draft {
+            draft.set_performance_midi_input(id, enabled);
+        }
+    }
+
     pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
         self.midi_refreshed = Some(std::time::Instant::now());
         self.current.midi_inventory = Some(Arc::new(MidiSnapshot::refresh(
@@ -4539,14 +4564,24 @@ impl Settings {
             worn != stored_skin
                 || (worn.is_none() && draft.appearance.active(self.system_theme) != stored_palette)
         });
+        // A theme that is not shared leaves the built-in under it, as a missing one does.
+        let selection = |id: Option<&str>, light, base: Option<theme::Palette>| {
+            id.filter(|id| catalog.find(id, light).is_some())
+                .or(base.map(theme::Palette::id))
+                .map(str::to_owned)
+        };
+        let stored = self.current.base_appearance();
+        let shown = self.preview().base_appearance();
         ndms_mcp::UserThemeView {
             themes: catalog.choices.clone(),
             problems: catalog.shared_problems.clone(),
-            stored_dark: self.current.user_dark_theme.clone(),
-            stored_light: self.current.user_light_theme.clone(),
-            worn: worn
-                .filter(|id| catalog.find(id, light).is_some())
-                .map(str::to_owned),
+            stored_dark: selection(self.current.user_dark_theme.as_deref(), false, stored.dark),
+            stored_light: selection(
+                self.current.user_light_theme.as_deref(),
+                true,
+                Some(stored.light),
+            ),
+            worn: selection(worn, light, shown.active(self.system_theme)),
             follow_system: self.current.appearance.color_mode == theme::ColorMode::System,
             light_mode: self.current.appearance.color_mode == theme::ColorMode::Light,
             try_on,
@@ -4677,6 +4712,11 @@ impl Settings {
     }
 
     #[cfg(test)]
+    pub(crate) fn draft_for_test(&self) -> Option<&Preferences> {
+        self.draft.as_ref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn change_draft_for_test(&mut self) {
         let draft = self.draft.as_mut().unwrap();
         draft.show_menu_bar = !draft.show_menu_bar;
@@ -4761,7 +4801,7 @@ impl Settings {
         ctx: &Context,
         action: &ndms_mcp::AppearanceAction,
     ) -> bool {
-        use ndms_mcp::AppearanceAction::{ApplyTheme, ApplyUserTheme, SetLook};
+        use ndms_mcp::AppearanceAction::{ApplyBuiltIn, ApplyTheme, ApplyUserTheme, SetLook};
 
         if self.is_open() {
             return false;
@@ -4773,6 +4813,18 @@ impl Settings {
                 self.current.appearance.dark = None;
                 self.current.user_dark_theme = None;
                 return self.apply_mcp_look(ctx, *look);
+            }
+            ApplyBuiltIn(theme) => {
+                let appearance = &mut self.current.appearance;
+                if theme.is_light() {
+                    appearance.color_mode = theme::ColorMode::Light;
+                    appearance.light = (*theme).into();
+                    self.current.user_light_theme = None;
+                } else {
+                    appearance.color_mode = theme::ColorMode::Dark;
+                    appearance.dark = Some((*theme).into());
+                    self.current.user_dark_theme = None;
+                }
             }
             ApplyUserTheme(draft) => {
                 let light = theme::user::is_light(draft);
@@ -4799,7 +4851,7 @@ impl Settings {
     }
 
     pub(crate) fn supports_mcp_theme(&self, theme: &ndms_mcp::ThemeDraft) -> bool {
-        !self.is_open() && theme::SkinPreview::applicable(self.mcp_appearance_view().stored, theme)
+        !self.is_open() && theme::SkinPreview::applicable(theme)
     }
 
     pub(crate) fn try_mcp_theme(&mut self, ctx: &Context, theme: &ndms_mcp::ThemeDraft) -> bool {
@@ -4808,8 +4860,13 @@ impl Settings {
         }
         self.revert_script_theme();
         self.revert_mcp_theme();
-        self.mcp_preview =
-            theme::SkinPreview::apply(ctx, self.mcp_appearance_view().stored, theme, true);
+        // The user's accent stays on (NotaThemeService.cs:71).
+        self.mcp_preview = theme::SkinPreview::apply(
+            ctx,
+            self.mcp_appearance_view().stored,
+            theme,
+            self.current.appearance.accent == theme::Accent::Orange,
+        );
         self.mcp_preview.is_some()
     }
 
@@ -6329,7 +6386,7 @@ mod tests {
             shown.visuals.window_fill,
             egui::Color32::from_rgb(245, 242, 239)
         );
-        assert_eq!(shown.visuals.window_corner_radius.nw, 12);
+        assert_eq!(shown.visuals.window_corner_radius.nw, 14); // SkinGeometry.cs:34,61
         assert_eq!(shown.visuals.widgets.inactive.corner_radius.nw, 2);
         assert!(settings.try_mcp_theme(&ctx, &theme::templates().studio));
         assert_eq!(ctx.theme(), egui::Theme::Dark);
@@ -6362,8 +6419,10 @@ mod tests {
             egui::CornerRadius::same(14)
         );
         data["colors"]["MiniKeyWhite"] = serde_json::json!("#999999");
-        assert!(!settings.try_mcp_theme(&ctx, &ndms_mcp::theme_template(data).unwrap()));
+        // ThemeAccess.cs:165-171 wears every valid theme.
+        assert!(settings.try_mcp_theme(&ctx, &ndms_mcp::theme_template(data).unwrap()));
         assert_eq!(ctx.style().visuals.window_fill, shown.visuals.window_fill);
+        assert_eq!(theme::role("MiniKeyWhite"), egui::Color32::from_gray(0x99));
         settings.revert_mcp_theme();
         assert_eq!(settings.mcp_preview_id(), None);
         assert_eq!(ctx.style().visuals.window_fill, original);

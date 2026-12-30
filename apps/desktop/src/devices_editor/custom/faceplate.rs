@@ -10,6 +10,7 @@ use ndms_session::{Command, ProjectSession};
 use serde_json::{Value, json};
 
 use crate::custom_devices::{Device, Review};
+use crate::settings::loc;
 use crate::{theme, workspace_ui::project_focus};
 
 mod inspector;
@@ -20,10 +21,19 @@ pub(super) mod parameter;
 #[derive(Default)]
 pub(super) struct Editor {
     snapshot: Option<Result<Snapshot, String>>,
+    draft: Option<CardDraft>,
     read_at: f64,
     editing: bool,
     selected: Option<usize>,
     query: String,
+}
+
+struct CardDraft {
+    baseline: String,
+    card: Value,
+    controls: Vec<Control>,
+    dirty: bool,
+    version: u64,
 }
 
 struct Snapshot {
@@ -115,44 +125,112 @@ impl Editor {
         device: Device,
         telemetry: Option<&CustomTelemetry>,
         commands: &mut Vec<Command>,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         let Ok(snapshot) = self
             .snapshot
             .get_or_insert_with(|| Snapshot::read(session, device))
         else {
             if let Some(Err(error)) = &self.snapshot {
-                ui.colored_label(theme::WARNING, error);
+                // CustomDeviceCard.cs:174
+                ui.colored_label(theme::role("TextSecondary"), error);
             }
-            return false;
+            return (false, None);
         };
-        let toggle = ui.button(if self.editing {
-            "Done editing card"
-        } else {
-            "Edit card"
-        });
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.baseline != snapshot.review.source)
+        {
+            self.draft = None;
+        }
+        let mut apply_clicked = false;
+        let mut review_clicked = false;
+        let mut discard_clicked = false;
         let was_editing = self.editing;
-        if project_focus(ui, toggle).clicked() {
-            self.editing = !self.editing;
+        let dirty = self.draft.as_ref().is_some_and(|draft| draft.dirty);
+        ui.horizontal_wrapped(|ui| {
+            let toggle = ui.button(if self.editing {
+                "Done editing card"
+            } else {
+                "Edit card"
+            });
+            if project_focus(ui, toggle).clicked() {
+                self.editing = !self.editing;
+                if self.editing {
+                    self.draft = Some(CardDraft {
+                        baseline: snapshot.review.source.clone(),
+                        card: snapshot.card.clone(),
+                        controls: snapshot.controls.clone(),
+                        dirty: false,
+                        version: 0,
+                    });
+                } else {
+                    self.draft = None;
+                }
+            }
+            if self.editing {
+                let can_apply = dirty || ui.ctx().memory(|m| m.focused().is_some());
+                let apply = ui
+                    .add_enabled(can_apply, egui::Button::new(loc("Apply card")))
+                    .on_hover_text(loc("Save the edited card layout to the project."));
+                if project_focus(ui, apply).clicked() {
+                    apply_clicked = true;
+                }
+                if telemetry.is_some() {
+                    let review = ui
+                        .add_enabled(can_apply, egui::Button::new(loc("Review and apply card…")))
+                        .on_hover_text(loc(
+                            "Review and approve the edited card layout without stopping playback.",
+                        ));
+                    if project_focus(ui, review).clicked() {
+                        review_clicked = true;
+                    }
+                }
+                let discard = ui.add_enabled(dirty, egui::Button::new(loc("Discard card changes")));
+                if project_focus(ui, discard).clicked() {
+                    discard_clicked = true;
+                }
+            }
+        });
+        if discard_clicked {
+            self.draft = Some(CardDraft {
+                baseline: snapshot.review.source.clone(),
+                card: snapshot.card.clone(),
+                controls: snapshot.controls.clone(),
+                dirty: false,
+                version: self.draft.as_ref().map_or(0, |d| d.version + 1),
+            });
+            self.selected = None;
         }
         if self.editing || was_editing {
-            let controls = &snapshot.controls;
-            self.selected.take_if(|i| *i >= controls.len());
+            let draft = self.draft.get_or_insert_with(|| CardDraft {
+                baseline: snapshot.review.source.clone(),
+                card: snapshot.card.clone(),
+                controls: snapshot.controls.clone(),
+                dirty: false,
+                version: 0,
+            });
+            let parameters = &snapshot.program().parameters;
+            self.selected.take_if(|i| *i >= draft.controls.len());
             let inspected = self.selected;
+            let draft_key = session.stamp().revision.wrapping_add(draft.version << 32);
             let (change, board) =
-                design(ui, snapshot, session.stamp().revision, &mut self.selected);
-            let values = snapshot.card["controls"]
+                design(ui, snapshot, &draft.controls, draft_key, &mut self.selected);
+            let values = draft.card["controls"]
                 .as_array()
                 .expect("loaded card controls");
-            let parameters = &snapshot.program().parameters;
-            let add = palette::show(ui, &mut self.query, controls, parameters, &board);
+            let add = palette::show(ui, &mut self.query, &draft.controls, parameters, &board);
             let arrange = self.selected.is_none()
                 && !parameters.is_empty()
-                && ui.button("Arrange parameters")
-                    .on_hover_text("Replace the layout with parameter columns. Undo restores the original layout.")
+                && ui
+                    .button("Arrange parameters")
+                    .on_hover_text(loc(
+                        "Replace the layout with parameter columns. Apply card to save.",
+                    ))
                     .clicked();
             let inspection = inspected.and_then(|i| {
-                ui.push_id((device.id, session.stamp().revision, i), |ui| {
-                    inspector::show(ui, i, &controls[i], &values[i], parameters)
+                ui.push_id((device.id, draft_key, i), |ui| {
+                    inspector::show(ui, i, &draft.controls[i], &values[i], parameters)
                 })
                 .inner
             });
@@ -166,36 +244,69 @@ impl Editor {
                     arrange.then(|| Change::Arrange(layout::arrange(&Value::Null, parameters)))
                 });
             if let Some(change) = change {
-                let mut card = snapshot.card.clone();
-                let values = card["controls"]
+                let mut next_card = draft.card.clone();
+                let values = next_card["controls"]
                     .as_array_mut()
                     .expect("loaded card controls");
-                if matches!(change, Change::Add(_)) {
+                let adding = matches!(change, Change::Add(_));
+                if adding {
                     self.selected = Some(values.len());
                     board.request_focus();
                 }
                 let first_layout = !snapshot.placed && matches!(change, Change::Arrange(_));
-                if !change.apply(controls, values) && !first_layout {
-                    return true;
-                }
-                let result =
-                    faceplate::write(&snapshot.review.source, snapshot.program().kind, card);
-                match result {
-                    Ok(source) => commands.push(Command::SetCustomDeviceSource {
-                        device: device.id,
-                        source,
-                    }),
-                    Err(error) => {
-                        ui.colored_label(theme::WARNING, error.to_string());
+                if change.apply(&draft.controls, values) || first_layout {
+                    match faceplate::controls(&next_card, parameters) {
+                        Ok(Some(next_controls)) => {
+                            draft.card = next_card;
+                            draft.controls = next_controls;
+                            draft.dirty = true;
+                            draft.version = draft.version.wrapping_add(1);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            ui.colored_label(theme::WARNING, error.to_string());
+                        }
                     }
                 }
             }
-            true
+            let mut review_source = None;
+            if (apply_clicked || review_clicked) && draft.dirty {
+                match faceplate::write(
+                    &snapshot.review.source,
+                    snapshot.program().kind,
+                    draft.card.clone(),
+                ) {
+                    Ok(source) => {
+                        if review_clicked {
+                            review_source = Some(source);
+                        } else {
+                            commands.push(Command::SetCustomDeviceSource {
+                                device: device.id,
+                                source,
+                            });
+                        }
+                        draft.dirty = false;
+                        if self.selected.is_some() {
+                            board.request_focus();
+                        }
+                    }
+                    Err(error) => {
+                        ui.colored_label(theme::role("Danger"), error.to_string());
+                    }
+                }
+            }
+            if !self.editing {
+                self.draft = None;
+            }
+            (true, review_source)
         } else if snapshot.placed {
             live(ui, session, snapshot, telemetry, commands);
-            true
+            (true, None)
+        } else if !snapshot.program().parameters.is_empty() {
+            auto_card(ui, session, snapshot, commands);
+            (true, None)
         } else {
-            false
+            (false, None)
         }
     }
 }
@@ -303,7 +414,7 @@ fn board<R>(ui: &mut Ui, draws: impl FnOnce(&mut Ui, Rect) -> R) -> R {
         .show(ui, |ui| {
             let (canvas, _) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), Sense::hover());
             ui.painter()
-                .rect_filled(canvas, 4.0, ui.visuals().extreme_bg_color);
+                .rect_filled(canvas, 4.0, theme::role("SurfaceCard")); // CardDesigner.cs:102
             draws(ui, canvas)
         })
         .inner
@@ -406,13 +517,13 @@ fn keyboard(
 fn design(
     ui: &mut Ui,
     snapshot: &Snapshot,
+    controls: &[Control],
     revision: u64,
     selected: &mut Option<usize>,
 ) -> (Option<Change>, egui::Response) {
-    let controls = &snapshot.controls;
     let (change, board) = board(ui, |ui, canvas| {
         let painter = ui.painter().clone();
-        let stroke = Stroke::new(1.0, ui.visuals().faint_bg_color);
+        let stroke = Stroke::new(1.0, theme::role("GridSubBeat")); // CardDesigner.cs:508
         for x in (0..WIDTH as usize).step_by(GRID as usize) {
             painter.vline(canvas.left() + x as f32, canvas.y_range(), stroke);
         }
@@ -567,6 +678,91 @@ pub(super) fn drag_displacement(response: &egui::Response) -> Option<egui::Vec2>
     }
 }
 
+/// Show the device's parameters directly on the card when no free-placed controls are defined
+/// (Nota CustomDeviceCard.cs:60-61, 87-103): side-by-side headed columns when `card.sections` is
+/// present, or a wrapped row otherwise.
+fn auto_card(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    snapshot: &Snapshot,
+    commands: &mut Vec<Command>,
+) {
+    let parameters = &snapshot.program().parameters;
+    let show_param = |ui: &mut Ui, parameter: &Parameter, commands: &mut Vec<Command>| {
+        let current = snapshot
+            .device
+            .live_parameter(ui.ctx(), session, parameter.slot)
+            .unwrap_or_else(|| snapshot.review.normalized(parameter));
+        let mut display = parameter.display(current);
+        let response = ui.add(parameter::slider(&mut display, parameter).text(&parameter.name));
+        let normalized = parameter.normalized(display) as f32;
+        if let Some(command) = super::parameter_control(
+            ui,
+            session,
+            snapshot.device,
+            parameter,
+            &response,
+            normalized,
+        ) && (response.drag_stopped() || normalized != current as f32)
+        {
+            commands.push(command);
+        }
+    };
+    let sections = snapshot.card["sections"]
+        .as_array()
+        .filter(|sections| !sections.is_empty());
+    if let Some(sections) = sections {
+        let mut placed = std::collections::HashSet::new();
+        egui::ScrollArea::horizontal()
+            .id_salt(("auto-card-sections", snapshot.device.id))
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    for (index, section) in sections.iter().enumerate() {
+                        let title = section["title"].as_str().unwrap_or_default();
+                        let members: Vec<&Parameter> = section["params"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .filter_map(|name| parameters.iter().find(|p| p.name == name))
+                            .filter(|p| placed.insert(p.id))
+                            .collect();
+                        if members.is_empty() && title.is_empty() {
+                            continue;
+                        }
+                        ui.push_id(("section", index), |ui| {
+                            ui.vertical(|ui| {
+                                if !title.is_empty() {
+                                    ui.label(theme::strong(title, 12.0));
+                                }
+                                for parameter in members {
+                                    show_param(ui, parameter, commands);
+                                }
+                            });
+                        });
+                    }
+                    let rest: Vec<&Parameter> = parameters
+                        .iter()
+                        .filter(|p| !placed.contains(&p.id))
+                        .collect();
+                    if !rest.is_empty() {
+                        ui.vertical(|ui| {
+                            for parameter in rest {
+                                show_param(ui, parameter, commands);
+                            }
+                        });
+                    }
+                });
+            });
+    } else {
+        ui.vertical(|ui| {
+            for parameter in parameters {
+                show_param(ui, parameter, commands);
+            }
+        });
+    }
+}
+
 fn live(
     ui: &mut Ui,
     session: &ProjectSession,
@@ -623,17 +819,21 @@ fn draw_control(
     }
     match control.kind {
         ControlKind::Label => {
-            child.add(egui::Label::new(control.caption()).wrap());
+            // CardControls.cs:40
+            let text = egui::RichText::new(control.caption()).color(theme::role("TextSecondary"));
+            child.add(egui::Label::new(text).wrap());
         }
         ControlKind::Section => {
+            // NotaDepth.cs:31, NotaThemeService.cs:292, CardControls.cs:74
             child.painter().rect(
                 rect,
                 3.0,
-                child.visuals().faint_bg_color,
-                child.visuals().widgets.inactive.bg_stroke,
+                theme::role("DeviceSection"),
+                Stroke::new(1.0, theme::role("DeviceSectionEdge")),
                 StrokeKind::Inside,
             );
-            child.add(egui::Label::new(control.caption()).truncate());
+            let text = egui::RichText::new(control.caption()).color(theme::role("TextTertiary"));
+            child.add(egui::Label::new(text).truncate());
         }
         ControlKind::Meter | ControlKind::Scope => tap(&mut child, rect, control, display),
         kind => {
@@ -687,8 +887,14 @@ fn tap(ui: &mut Ui, rect: Rect, control: &Control, display: Display<'_>) {
     let response = ui.interact(rect, ui.make_persistent_id("tap"), Sense::hover());
     response.on_hover_text(format!("{} · Tap {}", control.caption(), control.tap));
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
-    let color = ui.visuals().selection.stroke.color;
+    // CardControls.cs:217, 254, MeterBar.cs:86, 134
+    let (ground, ink) = if control.kind == ControlKind::Meter {
+        ("Well", "MeterSafe")
+    } else {
+        ("Groove", "VizInk")
+    };
+    painter.rect_filled(rect, 3.0, theme::role(ground));
+    let color = theme::role(ink);
     if count == 0 {
         ui.add(egui::Label::new(format!("{} · No signal", control.caption())).truncate());
     } else if control.kind == ControlKind::Meter {

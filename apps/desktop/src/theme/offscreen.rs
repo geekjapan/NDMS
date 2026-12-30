@@ -54,9 +54,20 @@ fn render_surfaces<T>(
             &templates.studio
         }
     } else {
-        &preview.theme
+        // A built-in's own file shows that built-in in the look asked for (ThemeAccess.cs:89-95).
+        let own = |variants: &&[ThemeDraft; 2]| {
+            let file = variants[0].data();
+            ["id", "colors", "font", "radius"]
+                .iter()
+                .all(|part| file[part] == preview.theme.data()[part])
+        };
+        templates
+            .built_in
+            .iter()
+            .find(own)
+            .map_or(&preview.theme, |variants| &variants[usize::from(classic)])
     };
-    if !theme::SkinPreview::applicable(look, theme) {
+    if !theme::SkinPreview::applicable(theme) {
         return Err(HostRequestError::Unavailable);
     }
     if cancelled() {

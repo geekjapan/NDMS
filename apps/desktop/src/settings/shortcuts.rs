@@ -638,7 +638,10 @@ impl Editor {
                         let defaults = Slot::ALL.into_iter().filter_map(|slot| slot.default_binding(id))
                             .map(|binding| ui.ctx().format_shortcut(&binding)).collect::<Vec<_>>().join(" / ");
                         if !is_tool {
-                            ui.colored_label(theme::WARNING, format!("• {} {defaults}", tr("Default")));
+                            ui.colored_label(
+                                theme::role("TextTertiary"),
+                                format!("• {} {defaults}", tr("Default")),
+                            );
                         }
                         if !id.is_fixed() && ui.button(tr("Reset")).clicked() {
                             self.edit = Some(Edit::Reset(id));
@@ -710,9 +713,12 @@ impl Editor {
                         }
                         _ => tr("Reserved shortcut").to_owned(),
                     };
-                    ui.colored_label(theme::WARNING, reason);
+                    ui.colored_label(theme::role("DangerBright"), reason);
                 } else if self_conflict {
-                    ui.colored_label(theme::WARNING, tr("The same action already uses this key"));
+                    ui.colored_label(
+                        theme::role("Warning"),
+                        tr("The same action already uses this key"),
+                    );
                 }
                 let button = if conflicts.is_empty() {
                     "Confirm"
@@ -755,7 +761,7 @@ impl Editor {
                     .slot_binding(other, slot)
                     .map_or_else(String::new, |binding| ui.ctx().format_shortcut(&binding));
                 ui.colored_label(
-                    theme::WARNING,
+                    theme::role("Warning"),
                     format!("{} · {name} ({key})", tr("Already assigned to")),
                 );
             }

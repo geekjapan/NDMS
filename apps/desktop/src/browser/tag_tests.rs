@@ -429,20 +429,16 @@ fn tag_editor_renames_and_recolors_without_losing_assignments() {
     assert!(text_position(&output, "Rhythm").is_some());
     assert!(text_position(&output, "Arp").is_some());
     assert!(text_position(&output, "Scale").is_none());
-    assert!(shows_color(
-        &output,
-        egui::Color32::from_rgb(0x5A, 0x7D, 0xE0)
-    ));
+    // TagEditorWindow.cs:111.
+    assert!(shows_color(&output, theme::ink(0x5A7DE0)));
 
     app.persist();
     let mut restarted = BrowserTest::new(temp.path(), 900.0);
     let output = restarted.press("Rhythm");
     assert!(text_position(&output, "Arp").is_some());
     assert!(text_position(&output, "Scale").is_none());
-    assert!(shows_color(
-        &output,
-        egui::Color32::from_rgb(0x5A, 0x7D, 0xE0)
-    ));
+    // TagEditorWindow.cs:111.
+    assert!(shows_color(&output, theme::ink(0x5A7DE0)));
     let output = restarted.press("other");
     assert!(text_position(&output, "Arp").is_none());
     assert!(text_position(&output, "Scale").is_some());

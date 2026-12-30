@@ -15,6 +15,28 @@ const BUILT_IN: [Palette; 4] = [
     Palette::EmberPaper,
 ];
 const STATES: [&str; 4] = ["Record", "Mute", "Solo", "Success"];
+/// The tokens that are the accent itself, which move with its lightness (Accent.cs:96-101).
+const SOLID: [&str; 11] = [
+    "AccentBright",
+    "AccentHover",
+    "AccentDeep",
+    "AccentPale",
+    "SystemAccent",
+    "SystemAccentLight1",
+    "SystemAccentLight2",
+    "SystemAccentLight3",
+    "SystemAccentDark1",
+    "SystemAccentDark2",
+    "SystemAccentDark3",
+];
+/// The accent washed over the theme's surfaces, which keeps the theme's lightness.
+const BLEND: [&str; 5] = [
+    "AccentDim",
+    "AccentEdge",
+    "AccentMute",
+    "AccentSubtle",
+    "BorderBrass",
+];
 const INK_DARK: Color32 = Color32::from_rgb(0x17, 0x18, 0x1A);
 const MIN_CHROMA: f64 = 0.05;
 const STEP: f64 = 0.005;
@@ -57,6 +79,19 @@ impl AccentShades {
         custom: [u8; 3],
     ) -> Option<Result<(Self, bool), Refusal>> {
         let theme = Self::of_theme(colors)?;
+        let (target, moved) = match Self::target_step(colors, choice, custom)? {
+            Ok(found) => found,
+            Err(refusal) => return Some(Err(refusal)),
+        };
+        Some(Ok((theme.tint(target), moved)))
+    }
+
+    fn target_step(
+        colors: &Value,
+        choice: Accent,
+        custom: [u8; 3],
+    ) -> Option<Result<(OkLch, bool), Refusal>> {
+        let theme = Self::of_theme(colors)?;
         let (target, reach) = match choice {
             Accent::Orange => return None,
             Accent::Custom => {
@@ -84,29 +119,22 @@ impl AccentShades {
             })
             .map(|step| (step, target[0] + f64::from(step) * STEP))
             .filter(|(_, lightness)| *lightness > 0.2 && *lightness < 0.95)
-            .map(|(step, lightness)| (theme.tint([lightness, target[1], target[2]]), step != 0))
-            .find(|(shades, _)| shades.readable(colors, choice != Accent::Custom));
+            .map(|(step, lightness)| ([lightness, target[1], target[2]], step != 0))
+            .find(|(target, _)| {
+                theme
+                    .tint(*target)
+                    .readable(colors, choice != Accent::Custom)
+            });
         Some(worn.ok_or(Refusal::Unreadable))
     }
 
-    fn tint(&self, [lightness, chroma, hue]: OkLch) -> Self {
-        let [from_lightness, from_chroma, from_hue] = oklch(self.accent);
-        let shade = |color, moved: f64| {
-            let [l, c, h] = oklch(color);
-            let c = if from_chroma > 1e-6 {
-                c * (chroma / from_chroma)
-            } else {
-                chroma
-            };
-            in_gamut([l + moved, c, h + (hue - from_hue)])
-        };
-        let moved = lightness - from_lightness;
-        let accent = shade(self.accent, moved);
+    fn tint(&self, target: OkLch) -> Self {
+        let shade = |color, solid| shade(color, oklch(self.accent), target, solid);
+        let accent = shade(self.accent, true);
         Self {
             accent,
-            bright: shade(self.bright, moved),
-            // A wash over the theme's surfaces keeps the theme's lightness.
-            soft: shade(self.soft, 0.),
+            bright: shade(self.bright, true),
+            soft: shade(self.soft, false),
             ink: ink_on(accent),
         }
     }
@@ -124,6 +152,38 @@ impl AccentShades {
                     .filter_map(|track| theme(&format!("Track{track}")))
                     .all(|track| distance(lab(self.accent), lab(track)) >= 15.))
     }
+}
+
+/// The other tokens that a choice replaces, for a theme that wears it (Accent.cs:151-164).
+pub(super) fn worn_tokens(
+    colors: &Value,
+    choice: Accent,
+    custom: [u8; 3],
+) -> impl Iterator<Item = (&'static str, Color32)> {
+    let worn = AccentShades::target_step(colors, choice, custom)
+        .and_then(Result::ok)
+        .and_then(|(target, _)| Some((oklch(opaque(colors, "Accent")?), target)));
+    worn.into_iter().flat_map(move |(accent, target)| {
+        SOLID
+            .map(|name| (name, true))
+            .into_iter()
+            .chain(BLEND.map(|name| (name, false)))
+            .filter_map(move |(name, solid)| {
+                Some((name, shade(opaque(colors, name)?, accent, target, solid)))
+            })
+    })
+}
+
+/// One of the theme's shades of its accent, moved as the accent moves.
+fn shade(own: Color32, from: OkLch, to: OkLch, solid: bool) -> Color32 {
+    let [l, c, h] = oklch(own);
+    let lightness = if solid { l + to[0] - from[0] } else { l };
+    let chroma = if from[1] > 1e-6 {
+        c * (to[1] / from[1])
+    } else {
+        to[1]
+    };
+    in_gamut([lightness, chroma, h + (to[2] - from[2])])
 }
 
 /// Why a theme turns a custom accent down (Accent.cs:84-86).
@@ -172,7 +232,8 @@ fn distance(from: [f64; 3], to: [f64; 3]) -> f64 {
         .sqrt()
 }
 
-fn ink_on(fill: Color32) -> Color32 {
+/// Dark ink or white, whichever reads better on a fill (Accent.cs:204).
+pub(crate) fn ink_on(fill: Color32) -> Color32 {
     if contrast(INK_DARK, fill) >= contrast(Color32::WHITE, fill) {
         INK_DARK
     } else {

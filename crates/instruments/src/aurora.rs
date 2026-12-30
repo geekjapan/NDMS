@@ -1262,15 +1262,19 @@ impl VoiceEngine for Aurora {
         }
     }
 
-    fn render_offline(
+    fn helper_tasks(&self) -> usize {
+        parallel::GROUPS
+    }
+
+    fn render_with_helpers(
         &mut self,
         output: &mut [[f32; 2]],
         _: Option<&[[f32; 2]]>,
-        pool: &rayon_core::ThreadPool,
+        helpers: &dyn crate::Helpers,
     ) {
         if self.can_render_parallel(output.len()) {
             if let Some(increment) = self.begin_render(output.len()) {
-                self.render_parallel(output, increment, pool);
+                self.render_parallel(output, increment, helpers);
                 self.trace_envelopes();
             }
         } else {

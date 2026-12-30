@@ -352,7 +352,7 @@ impl BrowserState {
                         ui.add_enabled_ui(state.interactive && !is_open && !restorable, |ui| {
                             ui.horizontal(|ui| {
                                 if is_open {
-                                    ui.label(theme::secondary("●").color(theme::AMBER))
+                                    ui.label(theme::secondary("●").color(theme::role("Accent")))
                                         .on_hover_text(tr.text("Current project"));
                                 }
                                 ui.add(egui::Button::new(&title).frame(false).truncate())

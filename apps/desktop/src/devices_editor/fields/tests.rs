@@ -805,6 +805,7 @@ fn aurora_matrix_values_line_up_with_their_sources() {
 #[test]
 fn aurora_draws_only_sounding_waves_in_ink() {
     // Whether each plot on the page holds an ink line, from top left to bottom right.
+    // AuroraTableView.cs:35-46
     fn inked(rig: &mut Rig) -> Vec<bool> {
         rig.frame(vec![]);
         let shapes: Vec<_> = rig.paint.iter().map(|clipped| &clipped.shape).collect();
@@ -817,7 +818,7 @@ fn aurora_draws_only_sounding_waves_in_ink() {
             .map(|plot| {
                 shapes.iter().any(|shape| match shape {
                     egui::Shape::Path(path) => {
-                        path.stroke.color == egui::epaint::ColorMode::Solid(theme::INK)
+                        path.stroke.color == egui::epaint::ColorMode::Solid(theme::role("VizInk"))
                             && plot
                                 .expand(path.stroke.width)
                                 .contains_rect(shape.visual_bounding_rect())

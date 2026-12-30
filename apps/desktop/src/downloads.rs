@@ -369,12 +369,16 @@ impl Downloads {
             .open(open)
             .show(ctx, |ui| {
                 if let Some(notice) = &self.notice {
+                    // PreferencesWindow.Store.cs:351
                     match notice {
                         Ok(text) => {
-                            ui.label(text);
+                            ui.colored_label(crate::theme::role("TextSecondary"), text);
                         }
                         Err(error) => {
-                            ui.colored_label(crate::theme::DANGER, explain(error, language));
+                            ui.colored_label(
+                                crate::theme::role("TextSecondary"),
+                                explain(error, language),
+                            );
                         }
                     }
                 }

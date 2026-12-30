@@ -80,7 +80,7 @@ fn show_saved_review(
                 });
             let action = match &version.validation {
                 Err(error) => {
-                    ui.colored_label(crate::theme::WARNING, error);
+                    ui.colored_label(crate::theme::role("Danger"), error);
                     None
                 }
                 Ok(program) => {
@@ -102,7 +102,7 @@ fn show_saved_review(
                                 device: version.target,
                             })
                         } else if let Some(status) = custom_devices::fault_status(telemetry) {
-                            ui.colored_label(crate::theme::WARNING, status.message);
+                            ui.colored_label(crate::theme::role("TextSecondary"), status.message);
                             (status.can_clear
                                 && ui
                                     .add_enabled(
@@ -630,7 +630,7 @@ fn dock_split(ui: &Ui, preferred: &mut Option<f32>, label: &str) -> Rect {
     let stroke = if response.hovered() || response.dragged() || response.has_focus() {
         ui.visuals().widgets.active.fg_stroke
     } else {
-        Stroke::new(1.0, LINE)
+        Stroke::new(1.0, role("Seam"))
     };
     ui.painter().hline(rect.x_range(), rect.center().y, stroke);
     rect

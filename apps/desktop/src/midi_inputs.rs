@@ -7,9 +7,11 @@ use std::rc::{Rc, Weak};
 #[cfg(test)]
 use ndms_io::MidiEvent;
 use ndms_io::{IoError, MidiInput, MidiInputPoll};
+use ndms_midi::MidiEventKind;
+use ndms_midi::mpe::{ChannelMessage, Mpe};
 
-mod held;
-pub(crate) use held::{Held, Input};
+use crate::held_input::{Down, Input};
+use crate::settings::MpeInputPreferences;
 
 const CAPACITY: usize = 4096;
 
@@ -30,6 +32,11 @@ struct Source {
     #[cfg(test)]
     synthetic: Option<VecDeque<MidiInputPoll>>,
     readers: Vec<Weak<RefCell<Reader>>>,
+    /// What music on this port holds down, for a take that starts later.
+    down: Down,
+    /// MPE zone setup and per-channel pitch-bend range learned on this open port
+    /// (io/IoOps.h:173, MpeInput.cpp).
+    mpe: Option<(MpeInputPreferences, Mpe)>,
     surface_claims: usize,
     released_at: Option<u64>,
     disconnected_while_claimed: Option<bool>,
@@ -61,15 +68,18 @@ impl Source {
         event
     }
 
-    fn drain_before_claim_change(&mut self) {
-        let connected = self.native.is_some();
+    fn connected(&self) -> bool {
         #[cfg(test)]
-        let connected = connected || self.synthetic.is_some();
-        if !connected {
+        if self.synthetic.is_some() {
+            return true;
+        }
+        self.native.is_some()
+    }
+
+    fn dispatch_pending(&mut self) {
+        if !self.connected() {
             return;
         }
-        // The backend reports queue loss without a timestamp, so resolve pending input
-        // under the current claim before its owner changes.
         for _ in 0..CAPACITY {
             if matches!(
                 self.poll_and_dispatch(),
@@ -97,6 +107,46 @@ impl Source {
             }
             _ => false,
         };
+        match event {
+            Delivery::Midi(MidiInputPoll::Event(packet)) if !claimed => {
+                let word = packet.words()[0];
+                if let Some((channel, kind)) = decode(word) {
+                    self.down
+                        .fold(packet.host_time, true, Input { device: 0, channel }, kind);
+                }
+                let [header, command, first, second] = word.to_be_bytes();
+                if header >> 4 == 2 && first < 128 && second < 128 {
+                    let status = command & 0xf0;
+                    let channel = command & 15;
+                    let (_, mpe) = self.mpe.get_or_insert_with(|| {
+                        let prefs = MpeInputPreferences::default();
+                        (prefs, Mpe::new(prefs.enabled, prefs.bend_range.semitones()))
+                    });
+                    if status == 0xb0 && matches!(first, 120 | 123) {
+                        mpe.clear_notes(channel);
+                    } else {
+                        mpe.message(
+                            ChannelMessage {
+                                status,
+                                channel,
+                                first,
+                                second,
+                            },
+                            |_| {},
+                        );
+                    }
+                }
+            }
+            Delivery::Midi(MidiInputPoll::Event(_)) => {}
+            Delivery::SurfaceClaimed(_)
+            | Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
+                self.down.clear();
+                if let Some((_, mpe)) = &mut self.mpe {
+                    mpe.clear_all_notes();
+                }
+            }
+            _ => {}
+        }
         self.readers.retain(|reader| {
             let Some(reader) = reader.upgrade() else {
                 return false;
@@ -178,16 +228,20 @@ impl Subscription {
     }
 
     fn open_reader(id: i32, musical: bool) -> Result<Self, IoError> {
-        let since = ndms_io::midi_host_time();
+        let since = crate::record::host_time();
         SOURCES.with(|sources| {
             let mut sources = sources.borrow_mut();
             sources.retain(|_, source| source.strong_count() != 0);
             let source = sources
                 .get(&id)
                 .and_then(Weak::upgrade)
-                .filter(|source| source.borrow().native.is_some());
+                .filter(|source| source.borrow().connected());
             let source = match source {
-                Some(source) => source,
+                Some(source) => {
+                    // The new reader starts from what the port already holds down.
+                    source.borrow_mut().dispatch_pending();
+                    source
+                }
                 None => {
                     let source = Rc::new(RefCell::new(Source {
                         native: Some(MidiInput::open(id)?),
@@ -218,6 +272,31 @@ impl Subscription {
         }
     }
 
+    /// The keys and controllers that music on this port holds down.
+    pub(crate) fn down(&self) -> Down {
+        self.source.borrow().down.clone()
+    }
+
+    /// Snapshot the port's MPE zone and bend-range state (io/IoOps.h:173). Resets when MPE
+    /// preferences change, and clears held-note bits so the caller tracks its own note holds.
+    pub(crate) fn mpe(&self, preferences: MpeInputPreferences) -> Mpe {
+        let mut source = self.source.borrow_mut();
+        let mpe = match &mut source.mpe {
+            Some((saved, mpe)) if *saved == preferences => mpe,
+            slot => {
+                &mut slot
+                    .insert((
+                        preferences,
+                        Mpe::new(preferences.enabled, preferences.bend_range.semitones()),
+                    ))
+                    .1
+            }
+        };
+        let mut snapshot = mpe.clone();
+        snapshot.clear_all_notes();
+        snapshot
+    }
+
     pub(crate) fn surface_claimed(&self) -> bool {
         self.source.borrow().surface_claims != 0
     }
@@ -232,7 +311,9 @@ impl Subscription {
         }
         let mut source = self.source.borrow_mut();
         if matches!((active, source.surface_claims), (true, 0) | (false, 1)) {
-            source.drain_before_claim_change();
+            // The backend reports queue loss without a timestamp, so resolve pending input
+            // under the current claim before its owner changes.
+            source.dispatch_pending();
         }
         if active {
             source.surface_claims += 1;
@@ -258,6 +339,14 @@ impl Subscription {
             0,
             false,
         )
+    }
+
+    /// While the returned port lives, everything that opens `id` reads from it.
+    #[cfg(test)]
+    pub(crate) fn port_for_test(id: i32) -> Self {
+        let port = Self::synthetic_for_test();
+        SOURCES.with_borrow_mut(|sources| sources.insert(id, Rc::downgrade(&port.source)));
+        port
     }
 
     #[cfg(test)]
@@ -330,6 +419,41 @@ impl Subscription {
         }
         Delivery::Midi(MidiInputPoll::Empty)
     }
+}
+
+/// The channel message of a MIDI 1.0 packet.
+pub(crate) fn decode(word: u32) -> Option<(u8, MidiEventKind)> {
+    if word >> 28 != 2 {
+        return None;
+    }
+    let channel = ((word >> 16) & 15) as u8;
+    let a = ((word >> 8) & 127) as u8;
+    let b = (word & 127) as u8;
+    let kind = match (word >> 20) & 15 {
+        9 if b != 0 => MidiEventKind::NoteOn {
+            note_id: 0,
+            pitch: a,
+            velocity: ndms_midi::normalized_velocity(b),
+        },
+        8 | 9 => MidiEventKind::NoteOff {
+            note_id: 0,
+            pitch: a,
+            velocity: b,
+        },
+        10 => MidiEventKind::PolyPressure { pitch: a, value: b },
+        11 if a == 123 => MidiEventKind::AllNotesOff,
+        11 => MidiEventKind::ControlChange {
+            controller: a,
+            value: b,
+        },
+        12 => MidiEventKind::ProgramChange { program: a },
+        13 => MidiEventKind::ChannelPressure { value: a },
+        14 => MidiEventKind::PitchBend {
+            value: u16::from(a) | (u16::from(b) << 7),
+        },
+        _ => return None,
+    };
+    Some((channel, kind))
 }
 
 impl Drop for Subscription {

@@ -44,13 +44,14 @@ impl Window {
         (start.min(end) <= GRAB).then_some(if start <= end { Edge::Start } else { Edge::End })
     }
 
+    // AudioClipEditorView.cs:875,877
     pub(in crate::editor) fn paint(self, painter: &egui::Painter, area: Rect, axis: view::Axis) {
         let a = self.x(axis, self.start);
         let b = self.x(axis, self.end);
         for (x, edge, direction) in [(a.min(b), area.left(), 1.), (a.max(b), area.right(), -1.)] {
             let inactive = Rect::from_x_y_ranges(edge.min(x)..=edge.max(x), area.y_range());
-            painter.rect_filled(inactive, 0., egui::Color32::from_black_alpha(120));
-            let stroke = Stroke::new(1.5, crate::theme::color(INK));
+            painter.rect_filled(inactive, 0., role("SurfaceAbyss").gamma_multiply_u8(0xD9));
+            let stroke = Stroke::new(1.5, role("TextStrong"));
             painter.vline(x, area.y_range(), stroke);
             let tip = x + direction * 7.;
             for y in [area.top() + 1., area.bottom() - 1.] {

@@ -170,3 +170,62 @@ fn f2392_only_the_exact_bundled_program_that_the_user_adds_is_approved() {
     assert!(!editor.approved(KIND, 0));
     assert_eq!(editor.render(), SILENT);
 }
+
+#[test]
+fn f2356_added_audio_and_midi_custom_devices_load_and_approve_their_starters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut editor = open(&root);
+    let track = editor.session().track_id(0).unwrap();
+
+    // Custom Audio Effect (builtinKind 28) starts with gain starter and is approved at once.
+    act(
+        &mut editor,
+        crate::Action::Commands(vec![Command::InsertDevice {
+            track,
+            kind: DeviceKind::Audio,
+            builtin_kind: 28,
+            index: 0,
+        }]),
+    );
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    let review = Review::read(
+        editor.session(),
+        device(editor.session(), DeviceKind::Audio),
+    )
+    .unwrap();
+    assert_eq!(review.source, starter::AUDIO);
+    let names: Vec<_> = review
+        .validation
+        .as_ref()
+        .unwrap()
+        .parameters
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, ["gain"]);
+
+    // Custom MIDI Effect (kind 7) starts with interval/delay starter and is approved at once.
+    act(
+        &mut editor,
+        crate::Action::Commands(vec![Command::InsertDevice {
+            track,
+            kind: DeviceKind::Midi,
+            builtin_kind: 7,
+            index: 0,
+        }]),
+    );
+    assert!(editor.approved(DeviceKind::Midi, 0));
+    let review =
+        Review::read(editor.session(), device(editor.session(), DeviceKind::Midi)).unwrap();
+    assert_eq!(review.source, starter::MIDI);
+    let names: Vec<_> = review
+        .validation
+        .as_ref()
+        .unwrap()
+        .parameters
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, ["interval", "delay"]);
+}

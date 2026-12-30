@@ -151,7 +151,7 @@ fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
             assert!(
                 paints(&preview, |shape, clip| {
                     matches!(shape, Shape::Rect(rect)
-                        if rect.fill == mix(themed(CANVAS), tone, 0.18)
+                        if rect.fill == mix(crate::theme::role("BgApp"), tone, 0.20)
                             && (rect.rect.left() - x(snapped)).abs() < 0.05
                             && clip.contains(rect.rect.left_center()))
                 }),
@@ -868,7 +868,7 @@ fn copy_drag_uses_press_modifiers_and_live_snap_then_selects_only_the_new_clip()
         let left = bounds(control(&initial, "Phrase").1).left() + (start as f32 - 1.) * 48.;
         // The copy itself, half transparent (ArrangementView.LaneControl.cs 1600-1613).
         let tone = track_color(ui.workspace().song.tracks[0].color);
-        let body = mix(themed(CANVAS), tone, 0.18).gamma_multiply(0.5);
+        let body = mix(crate::theme::role("BgApp"), tone, 0.20).gamma_multiply(0.5);
         assert!(paints(
             &preview,
             |shape, _| matches!(shape, Shape::Rect(r) if r.fill == body && (r.rect.left()-left).abs() < 0.05)

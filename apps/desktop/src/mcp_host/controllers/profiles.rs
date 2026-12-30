@@ -489,16 +489,16 @@ fn f2272_disjoint_activity_expires_on_revoke_and_native_disconnect() {
     toggle(&mut app, &ctx, "Share activity and listening for Pad (21)");
     toggle(&mut app, &ctx, "Share activity and listening for Pad (22)");
     let devices = list(&mut app);
-    let a = &devices[0]["uid"];
+    let _a = &devices[0]["uid"];
     let b = &devices[1]["uid"];
     send(&app, 21, 0x20b0_0a7f);
     send(&app, 21, 0x20b0_0a43);
     send(&app, 22, 0x20b0_0a0b);
+    // MidiLearnService.cs:247 & McpAppServices.cs:54-60: activity merges across shared inputs without uid.
     assert_eq!(
         activity(&mut app),
         json!([
-            {"uid":a,"kind":"CC","channel":0,"number":10,"lastValue":67,"count":2},
-            {"uid":b,"kind":"CC","channel":0,"number":10,"lastValue":11,"count":1}
+            {"kind":"CC","channel":0,"number":10,"lastValue":11,"count":3}
         ])
     );
     call(&mut app, &ctx, "clear_midi_activity", json!({}));
@@ -509,7 +509,7 @@ fn f2272_disjoint_activity_expires_on_revoke_and_native_disconnect() {
     assert_eq!(
         activity(&mut app),
         json!([
-            {"uid":b,"kind":"Note","channel":1,"number":60,"lastValue":73,"count":1}
+            {"kind":"Note","channel":1,"number":60,"lastValue":73,"count":1}
         ])
     );
     app.mcp
@@ -527,5 +527,389 @@ fn f2272_disjoint_activity_expires_on_revoke_and_native_disconnect() {
     toggle(&mut app, &ctx, share);
     assert_eq!(activity(&mut app), json!([]));
     assert_eq!(list(&mut app), json!([]));
+    app.stop_mcp();
+}
+
+#[test]
+fn f2272_unselected_connected_input_can_be_shared_and_toggled_while_settings_is_open() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, root.path());
+    app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: vec![ndms_io::MidiPortInfo {
+            id: 11,
+            name: "Keys".into(),
+        }],
+        outputs: vec![],
+        error: None,
+    }));
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    let list = |app: &mut Desktop| call(app, &ctx, "list_midi_devices", json!({}));
+    let set = |app: &mut Desktop, uid: &Value, enabled: bool| {
+        http_tests::call(
+            app,
+            &ctx,
+            "set_midi_device_enabled",
+            json!({"uid": uid, "enabled": enabled}),
+            |_| {},
+        )
+    };
+    toggle(&mut app, &ctx, share);
+    toggle(&mut app, &ctx, "Allow MIDI Learn and controller changes");
+    toggle(&mut app, &ctx, "Share activity and listening for Keys (11)");
+    let devices = list(&mut app);
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["name"], "Keys");
+    assert_eq!(devices[0]["enabled"], false);
+    assert_eq!(devices[0]["overLimit"], false);
+    let uid = devices[0]["uid"].clone();
+
+    app.settings.open_audio();
+    assert!(app.settings.is_open());
+    http_tests::result(&set(&mut app, &uid, true));
+    let enabled_devices = list(&mut app);
+    assert_eq!(enabled_devices[0]["enabled"], true);
+    assert!(
+        app.settings
+            .current
+            .selected_midi_ports()
+            .any(|id| id == 11)
+    );
+    // Closing Settings via Save must keep the MCP listening change instead of overwriting it.
+    assert!(
+        app.settings
+            .draft_for_test()
+            .unwrap()
+            .selected_midi_ports()
+            .any(|id| id == 11)
+    );
+    // Out-of-band manual disable in Settings still revokes the MCP share.
+    app.settings.current.set_performance_midi_input(11, false);
+    assert_eq!(list(&mut app), json!([]));
+    app.stop_mcp();
+}
+
+#[test]
+fn f2272_activity_ignores_note_off_and_merges_shared_inputs_without_uid() {
+    use ndms_io::{MidiEvent, MidiInputPoll};
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, root.path());
+    for id in [21, 22] {
+        app.settings.current.set_performance_midi_input(id, true);
+    }
+    app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: [21, 22]
+            .into_iter()
+            .map(|id| ndms_io::MidiPortInfo {
+                id,
+                name: "Pad".into(),
+            })
+            .collect(),
+        outputs: vec![],
+        error: None,
+    }));
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    let activity = |app: &mut Desktop| call(app, &ctx, "get_midi_activity", json!({}));
+    let send = |app: &Desktop, id, time, word| {
+        app.mcp.host.controllers.performance.inject(
+            id,
+            MidiInputPoll::Event(MidiEvent::new(time, &[word]).unwrap()),
+        );
+    };
+    toggle(&mut app, &ctx, share);
+    toggle(&mut app, &ctx, "Allow MIDI Learn and controller changes");
+    toggle(&mut app, &ctx, "Share activity and listening for Pad (21)");
+    toggle(&mut app, &ctx, "Share activity and listening for Pad (22)");
+    // Also exercise the selected/simulated controller activity path ignoring Note-off (controller.rs).
+    app.mcp
+        .host
+        .controllers
+        .allow_script_simulation_for_test(true);
+    call(
+        &mut app,
+        &ctx,
+        "controller_inject",
+        json!({"portName": "Sim", "bytes": "90 3C 5A 80 3C 00 90 3C 00"}),
+    );
+    // Note-on counts; Note-off (0x80 and 0x90 vel 0) must be ignored (MidiLearnService.cs:277).
+    send(&app, 21, 100, 0x2090_3c5a);
+    send(&app, 21, 101, 0x2080_3c00);
+    send(&app, 21, 102, 0x2090_3c00);
+    // Same CC across two shared inputs merges into one entry without uid (MidiLearnService.cs:247).
+    send(&app, 21, 200, 0x20b0_0a7f);
+    send(&app, 21, 201, 0x20b0_0a43);
+    send(&app, 22, 202, 0x20b0_0a0b);
+    let rows = activity(&mut app);
+    assert_eq!(
+        rows,
+        json!([
+            {"kind": "CC", "channel": 0, "number": 10, "lastValue": 11, "count": 3},
+            {"kind": "Note", "channel": 0, "number": 60, "lastValue": 90, "count": 2},
+        ])
+    );
+    app.stop_mcp();
+}
+
+#[test]
+fn f2272_mappings_include_song_mappings_and_other_shared_inputs_with_range_and_remove() {
+    use ndms_session::{
+        Command, ControllerTarget, DeviceKind, LaunchMapping, LaunchSource, LaunchTarget, RackEdit,
+        SongMidiTarget,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 2,
+            "uid": "bae7b671-91e9-4275-bdb9-7cf8682eb0f6",
+            "tracks": [
+                {"type": 1, "name": "Keys", "volume": 0.75, "instrument": {"kind": 4}},
+                {"type": 1, "name": "Bass", "volume": 0.5}
+            ]
+        }))
+        .unwrap();
+    let mut app = http_tests::start(&ctx, root.path(), "controllers", document);
+    app.show_welcome = false;
+    for id in [1, 2, 3] {
+        app.settings.current.set_performance_midi_input(id, true);
+    }
+    app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: [
+            (1, "Synthetic input 1"),
+            (2, "Extra controller"),
+            (3, "Private controller"),
+        ]
+        .into_iter()
+        .map(|(id, name)| ndms_io::MidiPortInfo {
+            id,
+            name: name.into(),
+        })
+        .collect(),
+        outputs: vec![],
+        error: None,
+    }));
+    let (track0, rack) = {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track0 = session.track_id(0).unwrap();
+        let rack = session
+            .device_id(track0, DeviceKind::Instrument, 0)
+            .unwrap();
+        (track0, rack)
+    };
+    // Seed local bindings on port 1 (selected), port 2 (later shared), port 3 (never shared).
+    {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.midi_monitor
+            .select_script_controller_fixture(session, 1);
+        app.midi_monitor
+            .seed_local_midi_binding_for_test(session, 1, "Synthetic input 1", 12, 0);
+        app.midi_monitor
+            .seed_local_midi_binding_for_test(session, 2, "Extra controller", 13, 1);
+        app.midi_monitor
+            .seed_local_midi_binding_for_test(session, 3, "Private controller", 14, 1);
+    }
+    // Add song-saved mappings: Gamepad mixer, Phone mixer, CC Session launch, Gamepad Rack mute.
+    {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let stamp = session.stamp();
+        session
+            .apply(
+                stamp,
+                &[
+                    Command::SetSongMidiMapping {
+                        target: SongMidiTarget::Mixer(ControllerTarget::Gain(track0)),
+                        mapping: Some(LaunchMapping::new(LaunchSource::Gamepad(1))),
+                        name: "Gain".into(),
+                    },
+                    Command::SetSongMidiMapping {
+                        target: SongMidiTarget::Mixer(ControllerTarget::Pan(track0)),
+                        mapping: Some(LaunchMapping::new(LaunchSource::Phone {
+                            number: 20,
+                            scope: Some(track0),
+                        })),
+                        name: "Pan".into(),
+                    },
+                    Command::SetSessionLaunchMapping {
+                        target: LaunchTarget::Slot {
+                            track: track0,
+                            scene: 0,
+                        },
+                        mapping: Some(LaunchMapping::new(LaunchSource::Cc {
+                            channel: 0,
+                            number: 20,
+                        })),
+                    },
+                    Command::EditRack {
+                        rack,
+                        edit: RackEdit::AddChain {
+                            instrument_kind: None,
+                        },
+                    },
+                    Command::EditRack {
+                        rack,
+                        edit: RackEdit::SetChainMidiMapping {
+                            chain: 0,
+                            solo: false,
+                            mapping: Some(LaunchMapping::new(LaunchSource::Gamepad(2))),
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+    }
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    let mappings = |app: &mut Desktop| call(app, &ctx, "get_midi_mappings", json!({}));
+    toggle(&mut app, &ctx, share);
+    // Before sharing port 2: selected port 1 (CC 12) + 4 song mappings; ports 2 and 3 stay hidden.
+    let before = mappings(&mut app);
+    let rows = before.as_array().unwrap();
+    assert_eq!(rows.len(), 5, "unexpected rows: {before}");
+    assert_eq!(rows[0]["number"], 12);
+    assert_eq!(rows[1]["sourceKind"], "Gamepad");
+    assert_eq!(rows[1]["number"], 1);
+    assert_eq!(rows[2]["sourceKind"], "Phone");
+    assert_eq!(rows[2]["number"], 20);
+    assert_eq!(rows[3]["sourceKind"], "Cc");
+    assert_eq!(rows[3]["number"], 20);
+    assert_eq!(rows[4]["sourceKind"], "Gamepad");
+    assert_eq!(rows[4]["number"], 2);
+
+    // Sharing port 2 exposes port 2's local binding (CC 13) while port 3 (CC 14) stays hidden.
+    toggle(
+        &mut app,
+        &ctx,
+        "Share activity and listening for Extra controller (2)",
+    );
+    let with_extra = mappings(&mut app);
+    let rows = with_extra.as_array().unwrap();
+    assert_eq!(rows.len(), 6, "unexpected rows: {with_extra}");
+    assert_eq!(rows[0]["number"], 12);
+    assert_eq!(rows[1]["number"], 13);
+    assert!(!with_extra.to_string().contains("\"number\":14"));
+
+    // Enable change (without remove): range edits work on extra port and song mappings, remove stays disabled.
+    toggle(&mut app, &ctx, "Allow MIDI Learn and controller changes");
+    assert!(!http_tests::publishes(&mut app, "remove_midi_mapping"));
+    assert!(!http_tests::publishes(&mut app, "clear_midi_mappings"));
+    for idx in [1, 2, 4, 5] {
+        let ok = call(
+            &mut app,
+            &ctx,
+            "set_midi_mapping_range",
+            json!({"index": idx, "rangeMin": 0.25, "rangeMax": 0.75, "invert": true}),
+        );
+        assert_eq!(ok, json!(true), "index {idx}");
+    }
+    let edited = mappings(&mut app);
+    for idx in [1, 2, 4, 5] {
+        assert_eq!(edited[idx]["rangeMin"], 0.25);
+        assert_eq!(edited[idx]["rangeMax"], 0.75);
+        assert_eq!(edited[idx]["invert"], true);
+    }
+
+    // Enable remove: remove a song mapping and verify Undo restores it; clear leaves unshared port 3 intact.
+    toggle(&mut app, &ctx, "Allow removal of learned mappings");
+    assert_eq!(
+        call(&mut app, &ctx, "remove_midi_mapping", json!({"index": 4})),
+        json!(true)
+    );
+    assert_eq!(mappings(&mut app).as_array().unwrap().len(), 5);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(mappings(&mut app).as_array().unwrap().len(), 6);
+
+    call(&mut app, &ctx, "clear_midi_mappings", json!({}));
+    assert_eq!(mappings(&mut app), json!([]));
+    // Unshared port 3's binding must survive clear_midi_mappings!
+    assert_eq!(app.midi_monitor.local_binding_count_for_test(), 1);
+    app.stop_mcp();
+}
+
+#[test]
+fn f2272_gamepad_opt_in_shares_local_gamepad_mappings_and_allows_midi_learn() {
+    use ndms_io::gamepad::{AXES, Sample};
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, root.path());
+    app.settings.current.synthetic_gamepads = true;
+    app.settings.current.gamepad_enabled = true;
+    {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.midi_monitor
+            .seed_local_gamepad_binding_for_test(session, 1, 0);
+    }
+    // Connect a synthetic gamepad so gamepad MIDI Learn is available.
+    app.playback.sample_gamepads(
+        &[Sample {
+            token: 1,
+            name: c"Synthetic pad",
+            buttons: [false; 12],
+            axes: [0.0; AXES],
+        }],
+        ndms_io::midi_host_time(),
+    );
+    let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+        app.tick(ctx);
+        app.typing_input(ctx);
+    });
+
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    let gamepad_share = "Share local gamepad MIDI Learn mappings and allow gamepad MIDI Learn";
+    let mappings = |app: &mut Desktop| call(app, &ctx, "get_midi_mappings", json!({}));
+    let arm = |app: &mut Desktop, armed: bool| {
+        http_tests::call(app, &ctx, "set_midi_learn", json!({"armed": armed}), |_| {})
+    };
+
+    toggle(&mut app, &ctx, share);
+    toggle(&mut app, &ctx, "Allow MIDI Learn and controller changes");
+    toggle(&mut app, &ctx, "Allow removal of learned mappings");
+    // Default OFF: local gamepad mapping stays hidden and set_midi_learn(true) is rejected.
+    assert_eq!(mappings(&mut app), json!([]));
+    assert_eq!(arm(&mut app, true)["result"]["isError"], true);
+    assert!(!app.midi_monitor.remote_learn_armed_for_test());
+
+    // Opt-in ON: local gamepad mapping is visible/editable and set_midi_learn(true) works.
+    toggle(&mut app, &ctx, gamepad_share);
+    let rows = mappings(&mut app);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["sourceKind"], "Gamepad");
+    assert_eq!(rows[0]["number"], 1);
+    assert_eq!(rows[0]["channel"], 0);
+    http_tests::result(&arm(&mut app, true));
+    assert!(app.midi_monitor.remote_learn_armed_for_test());
+
+    // Turning opt-in OFF revokes remote learn and hides local gamepad mapping again.
+    toggle(&mut app, &ctx, gamepad_share);
+    assert!(!app.midi_monitor.remote_learn_armed_for_test());
+    assert_eq!(mappings(&mut app), json!([]));
+
+    // Turning opt-in back ON allows range edit and removal.
+    toggle(&mut app, &ctx, gamepad_share);
+    assert_eq!(
+        call(
+            &mut app,
+            &ctx,
+            "set_midi_mapping_range",
+            json!({"index": 0, "rangeMin": 0.2, "rangeMax": 0.8, "invert": true}),
+        ),
+        json!(true)
+    );
+    let updated = mappings(&mut app);
+    assert_eq!(updated[0]["rangeMin"], 0.2);
+    assert_eq!(updated[0]["rangeMax"], 0.8);
+    assert_eq!(updated[0]["invert"], true);
+    assert_eq!(
+        call(&mut app, &ctx, "remove_midi_mapping", json!({"index": 0})),
+        json!(true)
+    );
+    assert_eq!(mappings(&mut app), json!([]));
     app.stop_mcp();
 }

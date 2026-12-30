@@ -140,7 +140,7 @@ impl CommandSnapshot {
             session.check_stamp(stamp)?;
             if session.is_saved_revision()
                 || !matches!(session.undo.back(),
-                Some(History::Snapshot(before, _)) if Arc::ptr_eq(&before.document, &self.current.document))
+                Some(History::Snapshot(before, ..)) if Arc::ptr_eq(&before.document, &self.current.document))
             {
                 return Err(SessionError::InvalidEdit("recording history changed"));
             }

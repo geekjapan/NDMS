@@ -62,10 +62,10 @@ fn f2392_custom_instrument_plays_member_expression_and_releases_through_the_inpu
             .remove(&-35)
             .unwrap(),
     );
-    let mut held = HeldTracks::default();
+    let mut held = HeldKeys::default();
     let mut check = |messages: &[(u8, u8, u8)], pressed: u128, expected: [f32; 2]| {
         for &(command, first, second) in messages {
-            port.packet(&mut control, &mut held, packet(command, first, second))
+            port.packet(&mut held.on(&mut control), packet(command, first, second))
                 .unwrap();
         }
         let mut frames = [[0.0; 2]; 128];

@@ -26,6 +26,12 @@ impl BlockPeak {
         self.slot(block).store(stamp, Release);
     }
 
+    pub fn clear(&self) {
+        for slot in &self.0 {
+            slot.store(0, Relaxed);
+        }
+    }
+
     pub fn read(&self, block: u32) -> f32 {
         let stamp = self.slot(block).load(Acquire);
         if block != 0 && (stamp >> 32) as u32 == block {

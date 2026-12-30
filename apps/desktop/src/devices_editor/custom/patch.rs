@@ -84,14 +84,15 @@ impl Editor {
         let patch = match DevicePatch::parse(source) {
             Ok(patch) => patch,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                // DeviceEditorWindow.cs:300
+                ui.colored_label(theme::role("Danger"), error.to_string());
                 return false;
             }
         };
         let ports = match patch.ports() {
             Ok(ports) => ports,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error);
+                ui.colored_label(theme::role("Danger"), error);
                 return false;
             }
         };
@@ -101,7 +102,7 @@ impl Editor {
         let mut document: Value = match serde_json::from_str(source) {
             Ok(document) => document,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                ui.colored_label(theme::role("Danger"), error.to_string());
                 return false;
             }
         };
@@ -112,7 +113,7 @@ impl Editor {
             ui.label("A Script box runs alone. Select it to edit its code.");
             if document.get("card").is_some_and(Value::is_object) {
                 ui.colored_label(
-                    theme::WARNING,
+                    theme::role("Warning"),
                     "Converting to code drops the separate card. Edit the Script box to keep it.",
                 );
             }
@@ -144,7 +145,7 @@ impl Editor {
         ui.collapsing("Preview DSP code", |ui| match patch.to_code() {
             Ok(code) => super::readonly_source(ui, "custom-dsp-preview", &code),
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                ui.colored_label(theme::role("Danger"), error.to_string());
             }
         });
         let Some(edit) = edit else {
@@ -181,7 +182,7 @@ impl Editor {
                 self.board(ui, &patch, &ports, None, None);
             }
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                ui.colored_label(theme::role("Danger"), error.to_string());
             }
         }
     }
@@ -490,18 +491,24 @@ impl Editor {
         });
         overview.on_hover_text("Patch overview · click or drag to pan");
         let painter = ui.painter().with_clip_rect(map);
-        painter.rect_filled(map, 4.0, ui.visuals().extreme_bg_color);
+        // PatchMap.cs:56-67
+        painter.rect_filled(map, 4.0, theme::role("Panel"));
+        let danger = theme::role("Danger");
         for (index, rect) in rects.iter().enumerate() {
+            let id = &patch.blocks[index].id;
+            let mark = self.feedback.as_ref().and_then(|f| f.stroke(id));
             painter.rect_filled(
                 Rect::from_min_max(
                     map_view.position(map, rect.min),
                     map_view.position(map, rect.max),
                 ),
                 1.0,
-                if self.selected.as_deref() == Some(&patch.blocks[index].id) {
-                    ui.visuals().selection.stroke.color
+                if mark.is_some_and(|mark| mark.color == danger) {
+                    danger
+                } else if self.selected.as_deref() == Some(id) {
+                    theme::role("Accent")
                 } else {
-                    ui.visuals().widgets.noninteractive.fg_stroke.color
+                    theme::role("KnobCap")
                 },
             );
         }
@@ -512,7 +519,7 @@ impl Editor {
         painter.rect_stroke(
             visible,
             0.0,
-            ui.visuals().selection.stroke,
+            Stroke::new(1.0, theme::role("TextTertiary")),
             StrokeKind::Inside,
         );
         if board.clicked() {
@@ -630,7 +637,7 @@ impl Editor {
                     painter.rect(
                         rect,
                         4.0 * zoom,
-                        ui.visuals().faint_bg_color,
+                        theme::role("SurfaceRaised"), // PatchBox.cs:59
                         if self.selected.as_deref() == Some(&block.id) {
                             ui.visuals().selection.stroke
                         } else {
@@ -696,7 +703,7 @@ impl Editor {
                             let button = egui::Button::new(
                                 egui::RichText::new(name)
                                     .size(12.0 * zoom)
-                                    .color(ink(signal)),
+                                    .color(theme::role("TextSecondary")),
                             )
                             .truncate()
                             .selected(selected)
@@ -775,9 +782,9 @@ impl Editor {
                     }
                 }
                 if let Some(pending) = &self.pending
-                    && let (Some(&(from, signal)), Some(to)) = (outputs.get(&pending.from), pointer)
+                    && let (Some(&(from, _)), Some(to)) = (outputs.get(&pending.from), pointer)
                 {
-                    wires.push(curve(from, to, ink(signal), zoom));
+                    wires.push(curve(from, to, theme::role("AccentBright"), zoom));
                 }
                 painter.set(wires_layer, egui::Shape::Vec(wires));
 
@@ -844,10 +851,11 @@ impl Editor {
 }
 
 fn ink(signal: Signal) -> Color32 {
+    // PatchBox.cs:153-158
     match signal {
-        Signal::Audio => theme::GREEN,
-        Signal::Control => theme::AMBER,
-        Signal::Midi => theme::SOLO,
+        Signal::Audio => theme::role("Teal"),
+        Signal::Control => theme::role("AccentBright"),
+        Signal::Midi => theme::role("Steel"),
     }
 }
 
@@ -944,10 +952,12 @@ mod tests {
                     replacement: None,
                     draft: Some(Draft {
                         stamp,
+                        baseline_source: Some(source.to_owned()),
                         source: source.to_owned(),
                         samples: None,
                         patch_editor: super::Editor::new(Some(source)),
                         validation: None,
+                        live_validation: None,
                         submitted: false,
                     }),
                     knobs: Default::default(),
@@ -977,7 +987,7 @@ mod tests {
                     self.app.shortcuts(ctx, &mut actions);
                     assert!(actions.is_empty(), "wiring activated a desktop shortcut");
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        edit_source(ui, &mut self.selection, self.kind, &mut commands);
+                        edit_source(ui, None, &mut self.selection, self.kind, &mut commands);
                     });
                 },
             );

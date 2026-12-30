@@ -188,12 +188,7 @@ impl Panel<'_> {
                         f64::from(response.drag_delta().y) / if fine { 1400. } else { 140. };
                     value = (value - delta).clamp(0., 1.);
                 }
-                let color = if matches!(scale, units::Scale::Fine) {
-                    theme::SOLO
-                } else {
-                    theme::AMBER
-                };
-                draw_knob(ui, rect, scale.snap(value) as f32, color);
+                draw_knob(ui, rect, scale.snap(value) as f32);
                 response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
             }
             Control::Slider | Control::Mod => {
@@ -390,17 +385,16 @@ impl Panel<'_> {
                     }
                 };
                 ui.horizontal_top(|ui| {
+                    // OperatorInstrumentCard.cs:358-360
                     let color = if target == OUT {
-                        theme::INK
+                        "VizInk"
                     } else {
-                        theme::SOLO
+                        "TextTertiary"
                     };
                     ui.add_sized(
                         [54., 34.],
                         egui::Label::new(
-                            egui::RichText::new(role)
-                                .strong()
-                                .color(theme::color(color)),
+                            egui::RichText::new(role).strong().color(theme::role(color)),
                         ),
                     );
                     self.waves(ui, base + 3);
@@ -441,17 +435,18 @@ impl Panel<'_> {
                 self.set(index, i as f64 / 3.);
             }
             let active = selected == i;
+            // OperatorInstrumentCard.cs:229-240
             let tint = if active {
-                theme::AMBER
+                "AccentBright"
             } else if response.hovered() {
-                theme::INK
+                "TextPrimary"
             } else {
-                theme::MUTED
+                "TextTertiary"
             };
             ui.painter().rect_filled(
                 rect,
                 2,
-                theme::color(if active { theme::SELECTED } else { theme::WELL }),
+                theme::role(if active { "AccentSoft" } else { "Groove" }),
             );
             let points = (0..=24)
                 .map(|n| {
@@ -468,7 +463,7 @@ impl Panel<'_> {
                 .collect();
             ui.painter().add(egui::Shape::line(
                 points,
-                Stroke::new(1.25, theme::color(tint)),
+                Stroke::new(1.25, theme::role(tint)),
             ));
         }
     }
@@ -484,11 +479,18 @@ impl Panel<'_> {
         );
         let op = selected_operator(ui);
         let target = ALGORITHMS[self.algorithm].0[op];
-        ui.label(if target == OUT {
+        // OperatorInstrumentCard.cs:533
+        let ink = theme::role(if target == OUT {
+            "TextPrimary"
+        } else {
+            "TextTertiary"
+        });
+        let text = if target == OUT {
             "carrier → out".into()
         } else {
             format!("mod → {}", NAMES[target])
-        });
+        };
+        ui.colored_label(ink, text);
         let base = 6 + op * 8;
         self.fields(
             ui,
@@ -650,15 +652,19 @@ fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn draw_knob(ui: &Ui, rect: Rect, value: f32, color: egui::Color32) {
+fn draw_knob(ui: &Ui, rect: Rect, value: f32) {
     let painter = ui.painter_at(rect);
     let center = rect.center();
     let dir = |t| egui::Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t));
-    for (end, color) in [(1., theme::GRID), (value, color)] {
+    // Knob.cs:30-31,288
+    for (end, color) in [
+        (1., theme::role("KnobTrack")),
+        (value, theme::role("Accent")),
+    ] {
         let arc = (0..=24)
             .map(|i| center + dir(i as f32 / 24. * end) * 10.)
             .collect();
-        painter.add(egui::Shape::line(arc, Stroke::new(2., theme::color(color))));
+        painter.add(egui::Shape::line(arc, Stroke::new(2., color)));
     }
     painter.line_segment(
         [center, center + dir(value) * 7.],

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Desktop, View,
-    midi_monitor::{ControllerInputScope, Monitor, ScriptControllerSnapshot},
+    midi_monitor::{ControllerInputScope, McpScope, Monitor, ScriptControllerSnapshot},
 };
 
 mod inputs;
@@ -58,6 +58,7 @@ impl ScriptControllerRun {
 pub(crate) struct Grants {
     pub(super) share: bool,
     port_names: bool,
+    gamepad: bool,
     performance: inputs::Inputs,
     pub(super) scripts: bool,
     input: Option<ControllerInputScope>,
@@ -94,9 +95,14 @@ impl Grants {
                     "Share the names of all MIDI controller ports, including ports connected later",
                 ),
             );
+            ui.checkbox(
+                &mut self.gamepad,
+                loc("Share local gamepad MIDI Learn mappings and allow gamepad MIDI Learn"),
+            );
             self.performance.show(ui, prefs);
         } else {
             self.port_names = false;
+            self.gamepad = false;
             self.performance = inputs::Inputs::default();
         }
         if self.share && scripting {
@@ -280,6 +286,7 @@ impl Grants {
             .zip(input.as_ref())
             .is_some_and(|(was, now)| was.uid == now.uid && was.connection == now.connection);
         self.port_names &= self.share;
+        self.gamepad &= self.share;
         let approved = self.share && (!self.sharing || same_connection);
         if !self.share || (!approved && (self.input.is_some() || input.is_some())) {
             self.scripts = false;
@@ -428,7 +435,7 @@ impl Desktop {
                 .filter(|_| script_idle)
                 .map(|grant| &grant.lease),
         );
-        if !state.change {
+        if !state.change || (grants.input.is_none() && !grants.gamepad) {
             self.midi_monitor.revoke_remote_learn();
         }
         if !state.share || !state.simulate {
@@ -442,11 +449,11 @@ impl Desktop {
         );
     }
 
-    pub(super) fn route_mcp_controller(&mut self, request: HostRequest) {
+    pub(super) fn route_mcp_controller(&mut self, ctx: &egui::Context, request: HostRequest) {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        let stamp = workspace.session.stamp();
+        let mut stamp = workspace.session.stamp();
         let HostAction::Controller(action) = request.action() else {
             return;
         };
@@ -454,33 +461,47 @@ impl Desktop {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return;
         }
+        let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
+        let strata_busy = self.strata_busy();
         let grants = &mut self.mcp.host.controllers;
         if !grants.share {
             request.finish(Err(HostRequestError::Denied), stamp);
             return;
         }
+        let mut song_changed = false;
         let result = if let ControllerAction::SetDevice { uid, enabled } = action
             && uid.starts_with("performance-")
         {
-            if !grants.change
-                || self.recording.busy()
-                || self.modal.is_some()
-                || self.after_export.is_some()
-                || self.settings.is_open()
-            {
+            if !grants.change || !idle {
                 Err(HostRequestError::Denied)
             } else {
                 grants
                     .performance
-                    .set_enabled(uid, *enabled, &mut self.settings.current)
+                    .set_enabled(uid, *enabled, &mut self.settings)
             }
+        } else if (matches!(
+            action,
+            ControllerAction::RemoveMapping(_) | ControllerAction::ClearMappings
+        ) && (!grants.change || !grants.remove || !idle))
+            || (matches!(
+                action,
+                ControllerAction::SetDevice { .. }
+                    | ControllerAction::SetController { .. }
+                    | ControllerAction::ClearActivity
+                    | ControllerAction::ArmLearn(_)
+                    | ControllerAction::SetRange { .. }
+                    | ControllerAction::Focus {
+                        direction: Some(_),
+                        ..
+                    }
+            ) && (!grants.change || !idle))
+        {
+            Err(HostRequestError::Denied)
         } else if matches!(action, ControllerAction::ReloadProfiles) {
             let input = self.midi_monitor.controller_input_scope(&workspace.session);
             if !grants.change
                 || !grants.reload_profiles
-                || self.recording.busy()
-                || self.modal.is_some()
-                || self.after_export.is_some()
+                || !idle
                 || self.midi_monitor.profile_scope().is_none()
                 || (input.is_some() && grants.input != input)
             {
@@ -519,29 +540,66 @@ impl Desktop {
                 Ok(focus)
             }
         } else {
-            self.midi_monitor
-                .mcp_controller(
-                    action,
-                    &workspace.session,
-                    grants.physical_uid(),
-                    grants.change,
-                )
-                .map(|mut response| {
-                    if grants.port_names {
-                        self.midi_monitor.name_ports(
-                            action,
-                            &workspace.session,
-                            grants.physical_uid(),
-                            self.settings.current.midi_devices(),
-                            &mut response,
-                        );
+            let extra_ports = grants.performance.shared_ports();
+            let extra_activity = grants.performance.activities();
+            let physical_uid = grants.physical_uid().map(str::to_owned);
+            let allow_profile_changes = grants.change;
+            let share_gamepad = grants.gamepad;
+            let workspace = self.workspace.as_mut().unwrap();
+            let session = &mut workspace.session;
+            let mut pending_commands = None;
+            let mut response = self.midi_monitor.mcp_with_scope(
+                action,
+                session,
+                McpScope {
+                    approved_input: physical_uid.as_deref(),
+                    allow_profile_changes,
+                    extra_ports: &extra_ports,
+                    extra_activity: &extra_activity,
+                    share_gamepad,
+                    include_song: true,
+                },
+                |commands| {
+                    if strata_busy {
+                        return Err(HostRequestError::Unavailable);
                     }
-                    grants
-                        .performance
-                        .append(action, &mut response, &self.mcp.host.midi);
-                    response
-                })
+                    pending_commands = Some(commands);
+                    Ok(())
+                },
+            );
+            if response.is_ok()
+                && let Some(commands) = pending_commands
+            {
+                match session.apply(stamp, &commands) {
+                    Ok(new_stamp) => {
+                        stamp = new_stamp;
+                        song_changed = true;
+                    }
+                    Err(_) => response = Err(HostRequestError::Failed),
+                }
+            }
+            let grants = &mut self.mcp.host.controllers;
+            response.map(|mut response| {
+                if grants.port_names {
+                    self.midi_monitor.name_ports(
+                        action,
+                        &self.workspace.as_ref().unwrap().session,
+                        grants.physical_uid(),
+                        self.settings.current.midi_devices(),
+                        &mut response,
+                    );
+                }
+                grants
+                    .performance
+                    .append(action, &mut response, &self.mcp.host.midi);
+                response
+            })
         };
-        request.finish(result.map(HostOutcome::Controller), stamp);
+        if song_changed {
+            self.revision_changed(ctx);
+            request.finish_at(result.map(HostOutcome::Controller), stamp);
+        } else {
+            request.finish(result.map(HostOutcome::Controller), stamp);
+        }
     }
 }

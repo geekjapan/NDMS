@@ -17,7 +17,6 @@ mod catalog;
 pub(crate) use actions::{duplicate, open_folder};
 pub(crate) use catalog::CatalogThemes;
 
-const MAX_ENTRIES: usize = 128;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const BUILT_IN_IDS: [&str; 4] = [
     "studio-dark",
@@ -77,6 +76,11 @@ impl UserThemes {
                 .push((label(&name.to_string_lossy()), reason));
             shared_problems.push(shared_reason);
         }
+        // NotaColourTheme.cs:189.
+        choices.sort_by_cached_key(|theme| {
+            let name = theme.data()["name"].as_str().unwrap_or_default();
+            name.to_lowercase()
+        });
         catalog.choices = choices.into();
         catalog.files = files.into();
         catalog.shared_problems = shared_problems.into();
@@ -139,19 +143,6 @@ fn parse(file: File) -> Result<ThemeDraft, String> {
     })
 }
 
-fn bounded(entries: impl Iterator<Item = io::Result<OsString>>) -> io::Result<Vec<OsString>> {
-    let names = entries
-        .take(MAX_ENTRIES + 1)
-        .collect::<io::Result<Vec<_>>>()?;
-    if names.len() > MAX_ENTRIES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Themes folder exceeds 128 entries",
-        ));
-    }
-    Ok(names)
-}
-
 #[cfg(unix)]
 fn open_directory(path: &Path, create: bool) -> io::Result<rustix::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
@@ -190,13 +181,14 @@ fn directory(path: &Path) -> io::Result<(Vec<OsString>, impl Fn(&OsStr) -> io::R
 
     let parent = open_directory(path, false)?;
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let names = bounded(Dir::read_from(&parent)?.filter_map(|entry| match entry {
+    let names = Dir::read_from(&parent)?.filter_map(|entry| match entry {
         Ok(entry) => {
             let name = entry.file_name().to_bytes();
             (!matches!(name, b"." | b"..")).then(|| Ok(OsStr::from_bytes(name).to_owned()))
         }
         Err(error) => Some(Err(error.into())),
-    }))?;
+    });
+    let names = names.collect::<io::Result<_>>()?;
     Ok((names, move |name: &OsStr| {
         let stat = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
@@ -249,7 +241,8 @@ fn directory(path: &Path) -> io::Result<(Vec<OsString>, impl Fn(&OsStr) -> io::R
             ));
         }
     }
-    let names = bounded(fs::read_dir(path)?.map(|entry| entry.map(|entry| entry.file_name())))?;
+    let names = fs::read_dir(path)?.map(|entry| entry.map(|entry| entry.file_name()));
+    let names = names.collect::<io::Result<_>>()?;
     let path = path.to_owned();
     Ok((names, move |name: &OsStr| {
         ndms_project::windows_files::open_source(&path.join(name)).map(|(file, _)| file)

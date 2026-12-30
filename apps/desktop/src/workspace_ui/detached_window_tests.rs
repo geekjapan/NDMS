@@ -2276,6 +2276,8 @@ fn f1916_palette_paints_the_skin_in_the_device_window_and_reverts_live() {
     let trial = ndms_mcp::ThemeDraft::parse(&draft.to_string()).unwrap();
     assert!(ui.app.settings.try_mcp_theme(&ui.ctx, &trial));
     ui.frame(raw(device, true, palette_chord()));
+    // An empty query only lists the five suggested effects; list all devices so the scroll thumb paints.
+    ui.frame(raw(device, true, vec![Event::Text("+".into())]));
     ui.idle(device);
     ui.idle(device);
     fn has_color(shape: &Shape, color: Color32) -> bool {

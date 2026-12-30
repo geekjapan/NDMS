@@ -6,7 +6,7 @@ use eframe::egui::{self, Align2, FontId, Mesh, Painter, Pos2, Rect, Shape, Strok
 
 use super::super::{Panel, Plot, fraction, frequency};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
-use crate::theme::{AMBER, GRID, MUTED, WELL};
+use crate::theme::role;
 use ndms_effects::EffectObserver;
 
 const HEADER: usize = 11;
@@ -129,7 +129,8 @@ pub(in super::super) fn levels(
 
 pub(in super::super) fn wash(p: &Painter, points: &[Pos2], base: f32) {
     let mut mesh = Mesh::default();
-    let tint = MUTED.gamma_multiply(0.22);
+    // ReverbViews.cs:239, DelayViews.cs:53
+    let tint = role("TextTertiary").gamma_multiply_u8(0x40);
     for (i, at) in points.iter().enumerate() {
         mesh.colored_vertex(*at, tint);
         mesh.colored_vertex(egui::pos2(at.x, base), tint);
@@ -161,7 +162,7 @@ pub(in super::super) fn hz_label(hz: f64) -> String {
 }
 
 pub(in super::super) fn axis(p: &Painter, at: Pos2, align: Align2, text: impl ToString) {
-    p.text(at, align, text, FontId::monospace(9.0), MUTED);
+    p.text(at, align, text, FontId::monospace(9.0), role("TextAxis"));
 }
 
 pub(in super::super) struct Cut {
@@ -186,17 +187,20 @@ pub(in super::super) fn edit_cuts(
     plot: &Plot,
     rect: Rect,
     cuts: [Cut; 2],
-) -> [(f64, f64); 2] {
+) -> ([(f64, f64); 2], Option<usize>) {
     let mut values = cuts.each_ref().map(|cut| panel.value(cut.param));
+    let mut held = None;
     if let Some(g) = plot.drag(ui) {
         let start = f64::from((g.start.x - rect.left()) / rect.width());
         let [low, high] = std::array::from_fn(|i| (start - fraction(cuts[i].hz(values[i]))).abs());
         let selected = usize::from(high < low);
+        held = Some(selected);
         let cut = &cuts[selected];
         let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
         values[selected] = panel.edit(g, cut.param, cut.value(hz));
     }
-    std::array::from_fn(|i| (values[i], cuts[i].hz(values[i])))
+    let cuts = std::array::from_fn(|i| (values[i], cuts[i].hz(values[i])));
+    (cuts, held)
 }
 
 pub(in super::super) fn x_at(rect: Rect, hz: f64) -> f32 {
@@ -204,9 +208,10 @@ pub(in super::super) fn x_at(rect: Rect, hz: f64) -> f32 {
 }
 
 pub(in super::super) fn frequency_grid(p: &Painter, rect: Rect) {
+    let grid = role("VizGrid");
     for (hz, label) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
         let x = x_at(rect, hz);
-        p.vline(x, rect.y_range(), Stroke::new(1.0, GRID));
+        p.vline(x, rect.y_range(), Stroke::new(1.0, grid));
         if rect.width() >= 105.0 {
             axis(
                 p,
@@ -289,10 +294,12 @@ pub(in super::super) fn spectrum(
             )
         })
         .collect();
-    p.add(Shape::line(
-        points,
-        Stroke::new(1.0, MUTED.gamma_multiply(0.7)),
-    ));
+    // FilterGraphBase.cs:30, SpaceGraphs.cs:319
+    let ink = match style {
+        Spectrum::Echoes => role("TextAxis").gamma_multiply_u8(0x8C),
+        Spectrum::Tail => role("TextTertiary"),
+    };
+    p.add(Shape::line(points, Stroke::new(1.0, ink)));
     true
 }
 
@@ -306,7 +313,8 @@ fn analyser_decay_preserves_the_previous_echo_between_hits() {
     assert_eq!(Spectrum::Tail.follow(-20.0, -120.0, 2.0, false), -32.0);
 }
 
-pub(in super::super) fn handle(p: &Painter, at: Pos2, active: bool) {
-    let ink = if active { AMBER } else { MUTED };
-    p.circle(at, 3.5, WELL, Stroke::new(1.5, ink));
+pub(in super::super) fn handle(p: &Painter, at: Pos2, lit: bool) {
+    // DelayViews.cs:260, FilterGraphBase.cs:136, ReverbViews.cs:289
+    let fill = role(if lit { "AccentBright" } else { "BgSunken" });
+    p.circle(at, 3.5, fill, Stroke::new(1.5, role("AccentBright")));
 }

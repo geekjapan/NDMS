@@ -13,6 +13,7 @@ mod japanese_fonts;
 pub(crate) mod menu;
 pub(crate) mod palette;
 mod preview;
+mod tokens;
 pub(crate) mod track_palette;
 mod typography;
 #[cfg(test)]
@@ -21,7 +22,7 @@ pub(crate) use typography::mock_fonts;
 pub(crate) use typography::use_installed_fonts;
 pub(crate) use typography::{card_font, list_card_fonts};
 pub(crate) mod user;
-pub(crate) use accent::{Refusal, custom_accent};
+pub(crate) use accent::{Refusal, custom_accent, ink_on};
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
     contrast_ink, device_card_text, solid_clips, waveform_style,
@@ -29,6 +30,7 @@ pub(crate) use builtin::{
 pub(crate) use preview::{
     CardPreview, RadiusStep, SkinPreview, radius, role_color, templates, theme_colors,
 };
+pub(crate) use tokens::{ink, role};
 
 pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
 pub const CANVAS: Color32 = Color32::from_rgb(24, 26, 29);
@@ -317,6 +319,11 @@ pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: A
     );
     builtin::wear(classic, appearance, palette, worn);
     preview::set_builtin_roles(palette, classic, worn);
+    tokens::wear_palette(
+        palette,
+        classic,
+        (appearance.accent, appearance.custom_accent),
+    );
     typography::wear(ctx, typography::Typography::stock(classic));
     ctx.set_theme(if light {
         egui::Theme::Light
@@ -338,18 +345,14 @@ fn text_styles(style: &mut egui::Style) {
         FontId::new(12.0 + builtin::text_step(), typography::code_family()),
     );
     style.text_styles.insert(TextStyle::Small, readable(11.0));
-    // Numbers that can be typed wear the face of the readouts (DragNumber.cs 42 and 51).
-    style.text_styles.insert(value_style(), numeric(13.0));
-    style.text_styles.insert(small_value_style(), numeric(11.0));
-    style.drag_value_text_style = value_style();
+    number_fields(style, 13.0);
 }
 
-fn value_style() -> TextStyle {
-    TextStyle::Name("value".into())
-}
-
-pub(crate) fn small_value_style() -> TextStyle {
-    TextStyle::Name("small value".into())
+/// A number that can be typed wears the values typeface, like every readout (NotaFonts.cs:58).
+pub(crate) fn number_fields(style: &mut egui::Style, size: f32) {
+    let values = TextStyle::Name("values".into());
+    style.text_styles.insert(values.clone(), numeric(size));
+    style.drag_value_text_style = values;
 }
 
 fn appearance_style(
@@ -380,6 +383,7 @@ fn appearance_style(
     visuals.selection.bg_fill = shade(AMBER_WELL);
     visuals.selection.stroke = Stroke::new(1.0, builtin::color(AMBER).unwrap_or(AMBER));
     visuals.text_cursor.stroke = visuals.selection.stroke;
+    visuals.hyperlink_color = shade(AMBER); // MarkdownView.cs:345
     let widgets = &mut visuals.widgets;
     for (widget, fill, outline, ink) in [
         (&mut widgets.noninteractive, PANEL, LINE, MUTED),
@@ -465,7 +469,7 @@ mod accessibility_tests {
         draft["colors"]["AccentBright"] = serde_json::json!("#52DDB2");
         draft["colors"]["VizInk"] = serde_json::json!("#112233");
         let file = ndms_mcp::ThemeDraft::parse(&draft.to_string()).unwrap();
-        assert!(SkinPreview::applicable(look, &file));
+        assert!(SkinPreview::applicable(&file));
         let roles = || ["AccentBright", "VizInk"].map(|role| role_color(role, AMBER));
         let shades = |hexes: [[u8; 3]; 2]| hexes.map(|[r, g, b]| Color32::from_rgb(r, g, b));
 
