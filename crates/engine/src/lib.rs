@@ -73,6 +73,8 @@ mod session_playback;
 mod stereo_measure;
 pub use stereo_measure::{StereoMaster, StereoMeasure, StereoMeasureGate, StereoReadback};
 mod streaming;
+mod warp_store;
+pub use warp_store::WarpStore;
 
 #[cfg(any(
     unix,
@@ -179,6 +181,8 @@ pub enum RenderError {
         #[source]
         source: MediaError,
     },
+    #[error("{location} cannot be stretched: {reason}")]
+    WarpStorage { location: String, reason: String },
     #[error("cannot start WAV streaming worker: {0}")]
     StreamWorker(#[source] std::io::Error),
     #[error("{0}")]
@@ -314,6 +318,7 @@ pub struct Renderer {
     session_clock_conflict: bool,
     streams: Option<streaming::Streams>,
     streaming_observer: StreamingObserver,
+    silent_clips: Vec<String>,
     stereo: Option<Arc<StereoReadback>>,
     track_peaks: Option<Arc<MixerPeaks>>,
     mixer_meter: Option<mixer_meter::MixerMeterTap>,
@@ -331,6 +336,16 @@ impl fmt::Debug for Renderer {
             .field("faulted", &self.faulted)
             .finish_non_exhaustive()
     }
+}
+
+/// Keep the start of a long warped loop, where its reads jump back to.
+fn prime_loop_head(streams: &streaming::Streams, clip: &Clip) -> Result<(), RenderError> {
+    if let Some((pages, window)) = clip.loop_head_window(MIX_FRAMES) {
+        let window = pages.preroll_window(window);
+        pages.keep_head(window);
+        streams.prefill(pages, window)?;
+    }
+    Ok(())
 }
 
 /// Control-side preparation primitives used by the deferred warp coordinator.
@@ -358,7 +373,28 @@ pub trait WarpCacheProvider {
     ) -> Result<Option<ndms_clip::WarpCache>, ndms_clip::ClipError>;
 }
 
+/// What a host keeps between the live graphs that it prepares.
+#[derive(Clone, Copy, Default)]
+pub struct LiveSources<'a> {
+    pub mosaic: Option<&'a ndms_instruments::MosaicLoader>,
+    pub warps: Option<&'a WarpStore>,
+}
+
+impl<'a> From<Option<&'a ndms_instruments::MosaicLoader>> for LiveSources<'a> {
+    fn from(mosaic: Option<&'a ndms_instruments::MosaicLoader>) -> Self {
+        Self {
+            mosaic,
+            warps: None,
+        }
+    }
+}
+
 impl Renderer {
+    /// Clips left silent because there was no room for their stretched audio, with the reason.
+    pub fn silent_clips(&self) -> &[String] {
+        &self.silent_clips
+    }
+
     /// Returns the last automation value written to an addressed audio rack child.
     pub fn applied_rack_parameter(
         &self,
@@ -592,7 +628,7 @@ impl Renderer {
 
     /// Build a live or validation graph on the host's preparation thread.
     /// The renderer only becomes available once all its Mosaic jobs have finished.
-    pub fn prepare_with_mosaic_loading(
+    pub fn prepare_with_mosaic_loading<'a>(
         doc: &ProjectDocument,
         rate: u32,
         #[cfg(any(
@@ -602,7 +638,7 @@ impl Renderer {
         inserts: Vec<PreparedHostedInsert>,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        loader: Option<&ndms_instruments::MosaicLoader>,
+        sources: impl Into<LiveSources<'a>>,
     ) -> Result<Self, RenderError> {
         #[cfg(any(
             unix,
@@ -632,7 +668,7 @@ impl Renderer {
                 default: policy,
                 overrides: None,
             },
-            prepare::RenderMode::Loading(loader),
+            prepare::RenderMode::Live(sources.into()),
         )
     }
 
@@ -697,6 +733,19 @@ impl Renderer {
             }
         }
         telemetry
+    }
+
+    /// Simulated callbacks have no device deadline. Let each one wait for the replies of its
+    /// hosted plug-ins, for `limit` at most, instead of a share of the callback period.
+    #[doc(hidden)]
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn wait_for_hosted_replies(&mut self, limit: std::time::Duration) {
+        if let Some(clock) = &self.hosted_clock {
+            clock.wait_for_replies(limit);
+        }
     }
 
     /// Wait for direct hosted effects between whole-tile simulated callbacks.
@@ -2231,7 +2280,10 @@ impl Renderer {
                 if let Some((pages, window)) = clip.pinned_loop_window() {
                     pages.keep_head(window);
                     streams.prefill(pages, window)?;
-                } else if let Some((pages, window)) = clip.stream_window(0..MIX_FRAMES as u64) {
+                    continue;
+                }
+                prime_loop_head(streams, clip)?;
+                if let Some((pages, window)) = clip.stream_window(0..MIX_FRAMES as u64) {
                     let window = pages.preroll_window(window);
                     pages.keep_head(window);
                     streams.prefill(pages, window)?;
@@ -2252,7 +2304,10 @@ impl Renderer {
                 if let Some((pages, window)) = clip.pinned_loop_window() {
                     pages.keep_head(window);
                     streams.prefill(pages, window)?;
-                } else if let Some((pages, window)) =
+                    continue;
+                }
+                prime_loop_head(streams, clip)?;
+                if let Some((pages, window)) =
                     clip.stream_window(frame..frame.saturating_add(MIX_FRAMES as u64))
                 {
                     streams.wait(pages, pages.preroll_window(window))?;

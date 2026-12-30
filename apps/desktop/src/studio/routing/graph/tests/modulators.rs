@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Expected rows and ranges come from Nota ModularView.cs 1064-1260 at ea4778c2.
 
-use super::{ProjectSession, Surface, accesskit, egui, json, pointer, project};
+use super::{ProjectSession, Surface, egui, json, pointer, project};
 use ndms_session::Command;
 
 fn song() -> ProjectSession {
@@ -26,21 +26,6 @@ fn track_diagram(session: &ProjectSession) -> Surface {
 }
 
 impl Surface {
-    pub(super) fn enter(
-        &mut self,
-        session: &ProjectSession,
-        name: &str,
-        value: f64,
-    ) -> Vec<Command> {
-        let request = accesskit::ActionRequest {
-            action: accesskit::Action::SetValue,
-            target: self.node(name).0,
-            data: Some(accesskit::ActionData::NumericValue(value)),
-        };
-        self.frame(session, vec![egui::Event::AccessKitActionRequest(request)])
-            .commands
-    }
-
     fn key(&mut self, session: &ProjectSession, key: egui::Key) -> Vec<Command> {
         let press = egui::Event::Key {
             key,

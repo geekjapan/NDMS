@@ -117,9 +117,7 @@ fn f0317_right_click_modulates_edits_and_removes_on_track_and_master() {
     );
     graph.frame(&session, vec![]);
     assert!(graph.has("LFO 1 → Gain"));
-    graph.click(&session, "CV mode");
-    graph.frame(&session, vec![]);
-    let mode = graph.click(&session, "Multiply").commands;
+    let mode = graph.choose(&session, "CV mode", "Multiply");
     apply(&mut session, &mode);
     assert_eq!(
         session.document().manifest()["tracks"][0]["cvLinks"][0]["mode"],

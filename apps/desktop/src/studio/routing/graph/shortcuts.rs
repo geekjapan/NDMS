@@ -55,3 +55,27 @@ pub(super) fn fitted_canvas(ui: &mut Ui, view: View, bounds: Rect) -> (Ui, TSTra
     let scale = ratio.x.min(ratio.y).clamp(zoom::minimum(view), 1.4);
     zoom::canvas(ui, scale)
 }
+
+/// The middle button, or Space with the left button, moves the canvas from anywhere on it.
+/// ModularView.cs 2077-2099, 2194 and 2221.
+pub(super) fn pan(ui: &Ui, viewport: Rect, panning: &mut bool) -> Vec2 {
+    let typing = ui.ctx().wants_keyboard_input();
+    let over = ui.rect_contains_pointer(viewport);
+    ui.input(|input| {
+        let pointer = &input.pointer;
+        if pointer.any_pressed() {
+            *panning = over
+                && (pointer.middle_down()
+                    || pointer.primary_down() && !typing && input.key_down(egui::Key::Space));
+        }
+        let moved = if *panning {
+            pointer.delta()
+        } else {
+            Vec2::ZERO
+        };
+        if !pointer.any_down() && !pointer.any_released() || !input.focused {
+            *panning = false;
+        }
+        moved
+    })
+}

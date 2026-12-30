@@ -268,7 +268,6 @@ fn f0157_modular_and_scope_ignore_ime_focus_loss_minimize_and_settings() {
 ))]
 #[test]
 fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
-    use std::time::{Duration, Instant};
     let mut ui = DesktopWindows::new();
     let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Audio);
     for (name, mute) in [("Wet", false), ("Silent", true)] {
@@ -341,18 +340,13 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
         })
     };
     let silent = cables(&ui);
-    ui.app
-        .playback
-        .prepare_test_output(
-            &ui.ctx,
-            &ui.app.workspace.as_ref().unwrap().session,
-            Some(0.),
-        )
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(6);
+    // A level lasts for 250 ms of transport after a frame asks for it, so both move together.
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut ui.app);
+    ui.app.playback.play_recording_test_clock();
     let mut peak = silent;
     let mut heard = false;
-    loop {
+    for frames in 0.. {
+        clock.step();
         wide_frame(&mut ui, vec![]);
         assert_eq!(ui.app.playback.error, None);
         let values = cables(&ui);
@@ -363,8 +357,7 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
         if ui.app.playback.beat > 2. {
             break;
         }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
+        assert!(frames < 200, "beat {}", ui.app.playback.beat);
     }
     assert!(heard);
     eprintln!(
@@ -379,9 +372,13 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
     );
     assert!(peak[1] > peak[2]);
     wide_frame(&mut ui, vec![key(Key::Enter, Modifiers::NONE)]);
-    while ui.app.playback.playing {
-        assert!(Instant::now() < deadline);
+    for frames in 0.. {
+        clock.step();
         wide_frame(&mut ui, vec![]);
+        if !ui.app.playback.playing {
+            break;
+        }
+        assert!(frames < 200);
     }
     wide_frame(&mut ui, vec![]);
     assert_eq!(cables(&ui), silent);

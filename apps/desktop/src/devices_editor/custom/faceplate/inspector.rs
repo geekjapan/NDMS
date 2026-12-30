@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{Change, Control, ControlKind, KNOB_SIZES, Parameter, Ui, Value, egui, project_focus};
+use crate::settings::loc;
 use ndms_custom::intrinsics::MAX_TAPS;
 
 pub(super) fn show(
@@ -15,7 +16,7 @@ pub(super) fn show(
     let mut edit = None;
     if control.kind.uses_parameter() {
         ui.horizontal(|ui| {
-            ui.label("Parameter");
+            ui.label(loc("Parameter"));
             egui::ComboBox::from_id_salt("binding")
                 .width(ui.available_width())
                 .selected_text(control.param.as_deref().unwrap_or_default())
@@ -70,7 +71,7 @@ pub(super) fn show(
     }
     if control.kind == ControlKind::Knob {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Size");
+            ui.label(loc("Size"));
             for size in KNOB_SIZES {
                 let button = ui.selectable_label(control.size == size, size.to_string());
                 if project_focus(ui, button).clicked() {
@@ -81,7 +82,7 @@ pub(super) fn show(
                 }
             }
             let mut visible = control.show_value;
-            let response = ui.checkbox(&mut visible, "Show value");
+            let response = ui.checkbox(&mut visible, loc("Show value"));
             if project_focus(ui, response).changed() {
                 let mut next = control.clone();
                 next.show_value = visible;

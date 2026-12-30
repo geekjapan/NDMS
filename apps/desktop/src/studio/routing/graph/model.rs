@@ -3,12 +3,14 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
 use std::sync::Arc;
 
 use eframe::egui::Color32;
 use ndms_session::{Command, CvDevice, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
 
 use super::super::{Strip, index, label, send_gain, track_for_index};
+use super::keys;
 use crate::devices_editor::{device_name, registered_slug};
 use crate::song::array;
 use crate::studio::CvPorts;
@@ -16,7 +18,7 @@ use crate::theme;
 
 mod cv;
 mod device;
-mod racks;
+pub(super) mod racks;
 pub(super) use cv::CvLink;
 pub(super) use racks::{RackHost, RackPart};
 
@@ -24,6 +26,8 @@ pub(super) use racks::{RackHost, RackPart};
 pub(super) enum NodeId {
     Input(TrackId),
     MissingMidi(TrackId, usize),
+    /// The source of a key that the project no longer has.
+    MissingKey(RackHost, Option<(Option<usize>, RackPart)>),
     Output(TrackId),
     Device(DeviceId),
     Rack(RackHost, Option<usize>, RackPart),
@@ -33,6 +37,12 @@ pub(super) enum NodeId {
     MasterOutput,
 }
 
+impl NodeId {
+    pub(super) fn is_missing(self) -> bool {
+        matches!(self, Self::MissingMidi(..) | Self::MissingKey(..))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Jack {
     Audio,
@@ -40,6 +50,7 @@ pub(super) enum Jack {
     Send,
     Midi,
     Sidechain,
+    MidiKey,
     Dry,
     Thru,
     BypassAudio,
@@ -57,6 +68,7 @@ impl Jack {
             Self::Send => "Send",
             Self::Midi => "MIDI",
             Self::Sidechain => "Sidechain",
+            Self::MidiKey => "MIDI key",
             Self::Dry => "Dry",
             Self::Thru => "Thru",
             Self::BypassAudio | Self::BypassMidi => "Bypass",
@@ -71,7 +83,7 @@ impl Jack {
             Self::Audio | Self::Dry | Self::BypassAudio => theme::MUTED,
             Self::Main => theme::GREEN,
             Self::Send => theme::AMBER,
-            Self::Midi | Self::Thru | Self::BypassMidi => theme::SOLO,
+            Self::Midi | Self::MidiKey | Self::Thru | Self::BypassMidi => theme::SOLO,
             Self::Sidechain => theme::DANGER,
             Self::Cv | Self::CvA | Self::CvB => Color32::from_rgb(201, 168, 255),
         }
@@ -103,7 +115,7 @@ impl Signals {
             | Jack::Sidechain
             | Jack::Dry
             | Jack::BypassAudio => self.audio,
-            Jack::Midi | Jack::Thru | Jack::BypassMidi => self.midi,
+            Jack::Midi | Jack::MidiKey | Jack::Thru | Jack::BypassMidi => self.midi,
             Jack::Cv | Jack::CvA | Jack::CvB => self.cv,
         }
     }
@@ -151,6 +163,8 @@ pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     pub(super) wires: Vec<Wire>,
     pub(super) rack_details: BTreeMap<NodeId, String>,
+    /// The device kinds of the audio effects inside racks.
+    pub(super) rack_effects: BTreeMap<NodeId, i32>,
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
     master_devices: Vec<DeviceId>,
@@ -252,6 +266,10 @@ impl Graph {
                         ),
                     );
                     let next = NodeId::Device(id);
+                    let listens = keys::instrument_listens(&strip.data["instrument"]);
+                    if listens {
+                        sidechains.push(((next, Sidechain), &strip.data["instrument"]));
+                    }
                     graph.nodes.push(Node {
                         id: next,
                         key: track(0),
@@ -262,7 +280,11 @@ impl Graph {
                         column,
                         owner: Some(strip.id),
                         scope: None,
-                        inputs: vec![Midi],
+                        inputs: if listens {
+                            vec![Midi, Sidechain]
+                        } else {
+                            vec![Midi]
+                        },
                         outputs: vec![Audio],
                     });
                     graph.link((midi, Midi), (next, Midi), false);
@@ -277,18 +299,7 @@ impl Graph {
                 let Some(id) = session.device_id(strip.id, DeviceKind::Audio, slot) else {
                     continue;
                 };
-                let kind = device["builtinKind"]
-                    .as_i64()
-                    .and_then(|kind| i32::try_from(kind).ok());
-                let has_key = if device["pluginId"].is_null() {
-                    kind.is_some_and(DeviceKind::builtin_sidechain)
-                } else {
-                    editor.is_some_and(|editor| {
-                        editor
-                            .hosted_sidechain_name(session.stamp().generation, device)
-                            .is_some()
-                    })
-                };
+                let key = key_input(session, editor, device);
                 graph.devices.insert(
                     id,
                     device::Controls::read(
@@ -307,22 +318,13 @@ impl Graph {
                     column,
                     owner: Some(strip.id),
                     scope: None,
-                    inputs: if has_key {
-                        vec![Audio, Sidechain]
-                    } else {
-                        vec![Audio]
-                    },
+                    inputs: iter::once(Audio).chain(key).collect(),
                     outputs: vec![Audio],
                 });
                 graph.link((audio, Audio), (next, Audio), false);
                 first_audio_input.get_or_insert(next);
-                if has_key {
-                    sidechains.push((
-                        next,
-                        device["sidechainSource"]
-                            .as_i64()
-                            .and_then(|i| track_for_index(session, i)),
-                    ));
+                if let Some(key) = key {
+                    sidechains.push(((next, key), device));
                 }
                 audio = racks.insert(&mut graph, device, &mut column);
             }
@@ -373,6 +375,10 @@ impl Graph {
                     device::Controls::read(DeviceKind::Audio, device, slot, master_count),
                 );
             }
+            let key = key_input(session, editor, device);
+            if let Some(key) = key {
+                sidechains.push(((id, key), device));
+            }
             graph.nodes.push(Node {
                 id,
                 key: format!("master/-1/-1/1/{slot}"),
@@ -381,7 +387,7 @@ impl Graph {
                 column,
                 owner: None,
                 scope: None,
-                inputs: vec![Audio],
+                inputs: iter::once(Audio).chain(key).collect(),
                 outputs: vec![Audio],
             });
             graph.link((previous, Audio), (id, Audio), false);
@@ -458,10 +464,23 @@ impl Graph {
                 }
             }
         }
-        for (to, source) in sidechains {
-            if let Some(source) = source {
-                graph.link((NodeId::Output(source), Sidechain), (to, Sidechain), true);
-            }
+        for (to, row) in sidechains {
+            let Some(source) = row["sidechainSource"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+            else {
+                continue;
+            };
+            let source = racks::KeySource {
+                track: session.track_id(source),
+                part: row["sidechainPart"]
+                    .as_i64()
+                    .filter(|_| global)
+                    .unwrap_or(-1),
+                pre: row["sidechainTapPre"] == true,
+            };
+            let position = |nodes: &[Node], id| nodes.iter().position(|node| node.id == id);
+            racks::link_key(&mut graph, session, to, &source, position, true);
         }
         if global {
             racks::detectors(&mut graph, session, strips, master);
@@ -548,6 +567,7 @@ impl Graph {
             | Jack::CvB
             | Jack::Dry
             | Jack::Thru
+            | Jack::MidiKey
             | Jack::BypassAudio
             | Jack::BypassMidi => false,
             Jack::Cv => matches!(node.id, NodeId::Modulator(..)),
@@ -571,9 +591,13 @@ impl Graph {
     ) -> Option<Command> {
         let source = self.nodes.iter().find(|node| node.id == from.0)?;
         let target = self.nodes.iter().find(|node| node.id == to.0)?;
+        if !connect && matches!(to.1, Jack::Sidechain | Jack::MidiKey) {
+            // The source may be gone.
+            return Some(keys::Key::find(self, session, target)?.connect(None));
+        }
         let track = source.owner?;
         if !source.outputs.contains(&from.1)
-            || !self.can_patch(source, from.1)
+            || connect && !self.can_patch(source, from.1)
             || !target.inputs.contains(&to.1)
             || source.owner == target.owner
         {
@@ -611,11 +635,8 @@ impl Graph {
                     value: if connect { 1.0 } else { 0.0 },
                 })
             }
-            (Jack::Sidechain, Jack::Sidechain, NodeId::Device(device)) => {
-                Some(Command::SetDeviceSidechain {
-                    device,
-                    source: connect.then_some(track),
-                })
+            (Jack::Sidechain, Jack::Sidechain, _) | (Jack::Midi, Jack::MidiKey, _) => {
+                Some(keys::Key::find(self, session, target)?.connect(connect.then_some(track)))
             }
             (Jack::Midi, Jack::Midi, NodeId::Device(_)) => {
                 let target = target.owner?;
@@ -655,6 +676,32 @@ impl Graph {
     }
 }
 
+/// Notes or sound, whichever the effect listens to with its settings.
+/// Follows Nota EngineRouting.cpp 279-288.
+fn key_input(
+    session: &ProjectSession,
+    editor: Option<&crate::devices_editor::DeviceEditor>,
+    device: &serde_json::Value,
+) -> Option<Jack> {
+    if device["pluginId"].is_null() {
+        let kind = i32::try_from(device["builtinKind"].as_i64()?).ok()?;
+        return builtin_key_input(kind, |index| Some(device["params"][index].as_f64()? as f32));
+    }
+    editor?
+        .hosted_sidechain_name(session.stamp().generation, device)
+        .map(|_| Jack::Sidechain)
+}
+
+fn builtin_key_input(kind: i32, parameter: impl Fn(usize) -> Option<f32>) -> Option<Jack> {
+    DeviceKind::builtin_sidechain(kind).then(|| {
+        if DeviceKind::builtin_sidechain_part(kind, parameter) {
+            Jack::Sidechain
+        } else {
+            Jack::MidiKey
+        }
+    })
+}
+
 fn midi_effect_title(device: &serde_json::Value) -> String {
     if let Some(name) = label(&device["name"]) {
         return name.to_owned();
@@ -674,7 +721,7 @@ fn effect_title(device: &serde_json::Value) -> String {
         .to_owned()
 }
 
-fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> + 'a {
+pub(super) fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> + 'a {
     strips.iter().filter_map(|strip| {
         let bus = index(&strip.data["returnIndex"])?;
         (strip.data["type"].as_u64() == Some(2) && bus < 4).then_some((strip.id, bus as u8))

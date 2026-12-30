@@ -57,22 +57,14 @@ impl Controls {
         (title, language): (&str, Language),
         input: &mut StudioInput,
     ) -> bool {
-        let [bypass, order, previous, next, activation] = match language {
-            Language::English => [
-                "Bypass",
-                "Order",
-                "Move earlier",
-                "Move later",
-                "Activate plug-ins in the device chain.",
-            ],
-            Language::Japanese => [
-                "バイパス",
-                "順序",
-                "前に移動",
-                "後に移動",
-                "プラグインの有効化はデバイスチェーンで行います。",
-            ],
-        };
+        let [bypass, order, previous, next, activation] = [
+            "Bypass",
+            "Order",
+            "Move earlier",
+            "Move later",
+            "Activate plug-ins in the device chain.",
+        ]
+        .map(|label| language.text(label));
         let mut remove_clicked = false;
         ui.horizontal(|ui| {
             let mut bypassed = self.bypassed;
@@ -119,10 +111,7 @@ impl Controls {
                     }
                 });
             }
-            let actions = match language {
-                Language::English => "Actions",
-                Language::Japanese => "操作",
-            };
+            let actions = language.text("Actions");
             let menu = ui.small_button(actions);
             menu.widget_info(|| {
                 egui::WidgetInfo::labeled(

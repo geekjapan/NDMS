@@ -429,8 +429,9 @@ fn approved_rack_plugins_render_and_release_through_the_live_callback() {
 
     assert!(matches!(prepare(None), Err(NotaResult::AudioDevice)));
     for quantum in [64, 128, 129, 512] {
-        let renderer = prepare(Some(quantum)).unwrap();
+        let mut renderer = prepare(Some(quantum)).unwrap();
         assert_eq!(renderer.main_latency(), 64 * 2);
+        renderer.wait_for_hosted_replies(Duration::from_secs(5));
         let stamp = GraphStamp {
             generation: 1,
             revision: 1,
@@ -453,7 +454,6 @@ fn approved_rack_plugins_render_and_release_through_the_live_callback() {
             } else {
                 endpoint.process(block);
             }
-            std::thread::sleep(Duration::from_millis(24));
         }
         let start = 64 * 2 + 13;
         let end = start + 56;

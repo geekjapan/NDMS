@@ -578,3 +578,50 @@ fn a_damaged_rhythm_sample_is_reported_without_blocking_the_project() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn pruning_prepared_audio_keeps_the_paths_that_a_value_of_the_project_names() {
+    let assets: Vec<_> = (0..7)
+        .map(|index| {
+            let audio = ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[index as f32 / 8.0; 2]; 16],
+            };
+            ndms_project::PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap()
+        })
+        .collect();
+    let mut document = ProjectDocument::new();
+    for asset in &assets {
+        document = document.with_prepared_audio_asset(asset.clone()).unwrap();
+    }
+    let path = |index: usize| assets[index].path().to_str().unwrap().to_owned();
+    let mut manifest = json!({
+        "formatVersion": 39,
+        "tracks": [
+            {"instrument": {"mosaicSamples": [{"sample": path(0)}, {"sample": path(1)}]}},
+            {"notes": [[path(2)], format!("{}?", path(3))]}
+        ]
+    });
+    // A key names no sample. Neither does part of a text.
+    manifest["samples"] = json!({ path(4): 1 });
+    let left = |document: &ProjectDocument| -> Vec<usize> {
+        let left = |index: &usize| {
+            let path = path(*index);
+            let listed = document
+                .sample_files()
+                .any(|(_, file)| file == Path::new(&path));
+            assert_eq!(listed, document.resolve_sample(&path).is_ok());
+            listed
+        };
+        (0..assets.len()).filter(left).collect()
+    };
+    assert_eq!(left(&document), [0, 1, 2, 3, 4, 5, 6]);
+
+    // The last one was there before this edit, so it stays although nothing names it.
+    let introduced = (0..6).map(path).chain(["/not/there.wav".into()]).collect();
+    document.prune_prepared_audio(&manifest, introduced);
+    assert_eq!(left(&document), [0, 1, 2, 6]);
+    let before = document.clone();
+    document.prune_prepared_audio(&manifest, Default::default());
+    assert_eq!(left(&document), left(&before));
+}

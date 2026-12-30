@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, ComboBox, Ui};
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId, TrackOutput};
 use serde_json::Value;
@@ -69,28 +70,16 @@ pub(super) fn show(
                 }
                 for (view, label) in [
                     (View::Global, tr("Routing graph")),
-                    (
-                        View::Track,
-                        match language {
-                            Language::English => "Track diagram",
-                            Language::Japanese => "トラックの配線図",
-                        },
-                    ),
+                    (View::Track, language.text("Track diagram")),
                 ] {
                     if ui.selectable_label(editor.view == view, label).clicked() {
                         editor.toggle(view);
                     }
                 }
                 let toggle = if editor.detached {
-                    match language {
-                        Language::English => "Dock Modular",
-                        Language::Japanese => "Modular を戻す",
-                    }
+                    language.text("Dock Modular")
                 } else {
-                    match language {
-                        Language::English => "Open Modular window",
-                        Language::Japanese => "Modular を別ウィンドウで開く",
-                    }
+                    language.text("Open Modular window")
                 };
                 if ui.button(toggle).clicked() {
                     editor.detached = !editor.detached;
@@ -267,7 +256,7 @@ fn main_route(
 ) {
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let caption = ui.label(theme::strong("Main output", 13.0));
+            let caption = ui.label(theme::strong(loc("Main output"), 13.0));
             let raw = strip.data["mainOutput"].as_i64();
             let target = raw.and_then(|raw| target_name(session, strips, raw));
             let group = index(&strip.data["groupId"])
@@ -321,7 +310,7 @@ fn main_route(
 
 fn send_routes(ui: &mut Ui, strip: &Strip<'_>, strips: &[Strip<'_>], input: &mut StudioInput) {
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
-        ui.label(theme::strong("Return sends", 13.0));
+        ui.label(theme::strong(loc("Return sends"), 13.0));
         let returns: [Option<&Strip<'_>>; 4] = std::array::from_fn(|bus| {
             strips.iter().find(|target| {
                 target.data["type"].as_i64() == Some(2)
@@ -329,15 +318,15 @@ fn send_routes(ui: &mut Ui, strip: &Strip<'_>, strips: &[Strip<'_>], input: &mut
             })
         });
         if returns.iter().all(Option::is_none) {
-            ui.label(theme::secondary("Add a Return track to route a send."));
+            ui.label(theme::secondary(loc("Add a Return track to route a send.")));
             return;
         }
         egui::Grid::new("send-buses")
             .spacing([12.0, 5.0])
             .show(ui, |ui| {
-                ui.label(theme::secondary("Destination"));
-                ui.label(theme::secondary("Gain ×"));
-                ui.label(theme::secondary("Tap"));
+                ui.label(theme::secondary(loc("Destination")));
+                ui.label(theme::secondary(loc("Gain ×")));
+                ui.label(theme::secondary(loc("Tap")));
                 ui.end_row();
                 for (bus, target) in returns.iter().enumerate() {
                     let Some(target) = target.filter(|target| target.id != strip.id) else {
@@ -354,7 +343,7 @@ fn send_routes(ui: &mut Ui, strip: &Strip<'_>, strips: &[Strip<'_>], input: &mut
                                 .truncate()
                                 .selected_text(&name)
                                 .show_ui(ui, |ui| {
-                                    ui.label(theme::secondary("Move to return"));
+                                    ui.label(theme::secondary(loc("Move to return")));
                                     for (other, candidate) in returns.iter().enumerate() {
                                         let Some(candidate) =
                                             candidate.filter(|target| target.id != strip.id)
@@ -401,7 +390,7 @@ fn send_routes(ui: &mut Ui, strip: &Strip<'_>, strips: &[Strip<'_>], input: &mut
                             });
                         }
                         let mut tap = pre;
-                        if ui.checkbox(&mut tap, "Pre-fader").changed() {
+                        if ui.checkbox(&mut tap, loc("Pre-fader")).changed() {
                             input.commands.push(Command::SetSendPre {
                                 track: strip.id,
                                 bus: bus as u8,
@@ -460,7 +449,7 @@ fn sidechain_routes(
     input: &mut StudioInput,
 ) {
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
-        ui.label(theme::strong("Sidechain", 13.0));
+        ui.label(theme::strong(loc("Sidechain"), 13.0));
         let mut found = false;
         for (slot, device) in array(&strip.data["devices"]).iter().enumerate() {
             let kind = device["builtinKind"]
@@ -497,9 +486,9 @@ fn sidechain_routes(
             });
         }
         if !found {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "No top-level sidechain-capable effects on this track.",
-            ));
+            )));
         }
     });
 }
@@ -512,11 +501,11 @@ fn cue_routes(
     input: &mut StudioInput,
 ) {
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
-        ui.label(theme::strong("Cue", 13.0));
+        ui.label(theme::strong(loc("Cue"), 13.0));
         ui.horizontal_wrapped(|ui| {
             if let Some(strip) = selected {
                 let mut value = strip.data["cue"].as_bool().unwrap_or(false);
-                let checkbox = ui.checkbox(&mut value, "Cue this track");
+                let checkbox = ui.checkbox(&mut value, loc("Cue this track"));
                 crate::midi_monitor::cue_learn::menu(&checkbox, Some(strip.id));
                 if checkbox.changed() {
                     input.commands.push(Command::SetCue {
@@ -525,7 +514,7 @@ fn cue_routes(
                     });
                 }
             }
-            ui.label(theme::secondary("Cue gain ×"));
+            ui.label(theme::secondary(loc("Cue gain ×")));
             let volume = session.document().manifest()["mixer"]["cueVolume"]
                 .as_f64()
                 .unwrap_or(1.0);
@@ -537,8 +526,10 @@ fn cue_routes(
             ui.label(theme::secondary(format!("Output · {output}")));
         } else {
             ui.label(
-                theme::secondary("Separate Cue playback is unavailable on the current output.")
-                    .color(WARNING),
+                theme::secondary(loc(
+                    "Separate Cue playback is unavailable on the current output.",
+                ))
+                .color(WARNING),
             );
         }
     });
