@@ -30,6 +30,21 @@ impl LaneOutput {
         self.sent.fill([None; CONTROLLERS]);
     }
 
+    /// Forget controllers whose lanes are no longer on their tracks.
+    pub fn drop_removed(&mut self, timeline: &MidiTimeline) {
+        for (sent, track) in self.sent.iter_mut().zip(&timeline.tracks) {
+            for (number, slot) in sent.iter_mut().enumerate() {
+                if !track
+                    .controllers
+                    .iter()
+                    .any(|lane| usize::from(lane.number) == number)
+                {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
     /// Put the lanes of a segment that starts at `beat` into its events, which are in time order.
     /// They follow the notes and the clip's own events there. Returns false if `events` is full.
     pub fn send(
@@ -101,14 +116,20 @@ impl MidiTimeline {
     }
 
     /// Most lane events one track can send within this many frames of one segment, which only
-    /// tempo changes and the length limit divide.
-    pub fn max_lane_events(&self, frames: u32) -> usize {
-        let lanes = self.tracks.iter().map(|track| track.controllers.len());
-        let lanes = lanes.max().unwrap_or(0);
+    /// tempo changes and the length limit divide. `extra_lanes` reserves room for lanes added by
+    /// a live preview swap.
+    pub fn max_lane_events(&self, frames: u32, extra_lanes: usize) -> usize {
+        let lanes = self
+            .tracks
+            .iter()
+            .map(|track| track.controllers.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(extra_lanes);
         if lanes == 0 {
             return 0;
         }
-        lanes * self.calls_within(frames)
+        lanes.saturating_mul(self.calls_within(frames))
     }
 }
 

@@ -46,7 +46,7 @@ const CONDUCTOR: &[u8] = &[
 ];
 
 #[test]
-fn multitrack_preserves_ppq_channels_fifo_release_and_discrete_controls() {
+fn multitrack_preserves_ppq_channels_fifo_and_discrete_controls() {
     let (_dir, path) = write(&midi(1, 480, &[CONDUCTOR, NOTES, DRUMS]));
     let document = import_smf(&path).unwrap();
     let tracks = document.manifest()["tracks"].as_array().unwrap();
@@ -96,7 +96,8 @@ fn multitrack_preserves_ppq_channels_fifo_release_and_discrete_controls() {
     assert_eq!(notes.len(), 4);
     assert_eq!(notes[0], (0, true, notes[2].2, 90));
     assert_eq!(notes[1], (6_000, true, notes[3].2, 78));
-    assert_eq!(notes[2], (18_000, false, notes[0].2, 20));
+    // MidiFileReader.cs:80 reads a release without its velocity.
+    assert_eq!(notes[2], (18_000, false, notes[0].2, 0));
     assert_eq!(notes[3], (24_000, false, notes[1].2, 0));
     assert_ne!(notes[0].2, notes[1].2);
     let at = |frame, kind| {
@@ -163,6 +164,18 @@ fn an_imported_wheel_plays_like_a_recorded_one_after_saving() {
     let quarter = -4096.0 / 8191.0;
     let expected = [(0, 1.0), (24_000, quarter), (48_000, 0.0), (72_000, -1.0)];
     assert_eq!(wheel, expected);
+}
+
+/// MidiFileReader.cs:53 reads a file of any length.
+#[test]
+fn f0686_a_long_file_keeps_every_note() {
+    let mut track = vec![0, 0x90, 60, 90];
+    for _ in 0..125_000 {
+        track.extend([1, 60, 0, 0, 60, 90]);
+    }
+    let (_dir, path) = write(&midi(1, 480, &[&track]));
+    let file = ndms_smf::read_clip_parts(&path).unwrap();
+    assert_eq!(file.parts[0].notes.len(), 125_001);
 }
 
 #[test]

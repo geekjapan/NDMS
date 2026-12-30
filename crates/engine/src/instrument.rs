@@ -24,7 +24,8 @@ use crate::{
 };
 
 const PLAYER_EVENTS: usize = 16_384;
-const PREVIEW_RELEASE_EVENTS_PER_TRACK: usize = 32;
+// Two releases for each channel. One callback can also roll back a controller lane and stage three.
+const PREVIEW_RELEASE_EVENTS_PER_TRACK: usize = 2 * 16 + 4;
 pub(crate) const MAX_MIDI_SOURCES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +112,10 @@ struct RackPartTap {
 }
 
 impl PlayedInstrument {
+    pub(crate) fn swap_clip_volume(&mut self, volume: &mut Vec<ClipVolume>) {
+        std::mem::swap(&mut self.clip_volume, volume);
+    }
+
     pub(crate) fn new(
         instrument: TrackInstrument,
         chain: TrackMidi,
@@ -242,6 +247,18 @@ impl PlayedInstrument {
         self.instrument.reset();
     }
 
+    pub(crate) fn stop_keeping_effects(&mut self) {
+        self.bypass_fade = None;
+        self.chain.reset();
+        if let Some(wire) = &mut self.wire {
+            wire.clear();
+        }
+        if let Some(wire) = &mut self.loading_midi {
+            wire.clear();
+        }
+        self.instrument.reset_voices_for_stop();
+    }
+
     pub(crate) fn reset_at_loop_boundary(&mut self) {
         if let TrackInstrument::ExternalMidi(Some(output)) = &mut self.instrument {
             self.bypass_fade = None;
@@ -302,6 +319,7 @@ impl PlayedInstrument {
             let ramp = self.automation.apply(
                 &mut self.instrument,
                 clock,
+                keys.parked,
                 (frame, beat),
                 call.left(frame),
                 &mut span,
@@ -316,8 +334,14 @@ impl PlayedInstrument {
             }
             let end = offset + span;
             let count = events.partition_point(|event| (event.frame_offset as usize) < end);
-            self.automation
-                .fill_aurora_bends(&mut self.instrument, clock, frame, span, count != 0);
+            self.automation.fill_aurora_bends(
+                &mut self.instrument,
+                clock,
+                keys.parked,
+                frame,
+                span,
+                count != 0,
+            );
             let (current, remaining) = events.split_at_mut(count);
             for event in current.iter_mut() {
                 event.frame_offset -= offset as u32;
@@ -628,6 +652,7 @@ impl Segments {
 pub(crate) fn input_capacity(
     timeline: &MidiTimeline,
     loop_releases: Option<&[MidiEvent]>,
+    extra_lanes: usize,
 ) -> Result<usize, RenderError> {
     let seam_capacity = loop_releases
         .unwrap_or_default()
@@ -644,7 +669,7 @@ pub(crate) fn input_capacity(
             2 * LIVE_MIDI_CAPACITY
                 + MAX_LOADING_REPLAY_EVENTS
                 + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK)
-                + timeline.max_lane_events(MIX_FRAMES as u32)
+                + timeline.max_lane_events(MIX_FRAMES as u32, extra_lanes)
                 + timeline.max_moves(MIX_FRAMES as u32),
         )
         .ok_or(RenderError::MidiCapacity)
@@ -660,7 +685,7 @@ impl MidiRender {
         (sources, loop_releases): (Vec<Vec<usize>>, Option<Vec<MidiEvent>>),
         key_sources: impl Iterator<Item = usize>,
     ) -> Result<Self, RenderError> {
-        let input = input_capacity(&timeline, loop_releases.as_deref())?;
+        let input = input_capacity(&timeline, loop_releases.as_deref(), 1)?;
         let preview_capacity = timeline.fits_arrangement_chase(
             MIX_FRAMES as u32 + 2,
             loop_releases.as_ref().map_or(0, Vec::len),
@@ -767,9 +792,7 @@ impl MidiRender {
     }
 
     pub(crate) fn can_swap_preview(&self, prepared: &crate::midi_preview::MidiSchedule) -> bool {
-        self.mode != Schedule::Session
-            && (!prepared.preview
-                || self.preview_capacity && prepared.input_events <= self.input.capacity())
+        !prepared.preview || self.preview_capacity && prepared.input_events <= self.input.capacity()
     }
 
     pub(crate) fn reconcile_arrangement(
@@ -819,13 +842,11 @@ impl MidiRender {
         phase: f64,
     ) -> bool {
         use std::mem::swap;
-        let keep_voices = !prepared.chase_controllers
-            && self.reconcile_arrangement(
-                &mut prepared.timeline,
-                &mut prepared.player,
-                frame,
-                phase,
-            );
+        if self.mode == Schedule::Session {
+            return false;
+        }
+        let keep_voices =
+            self.reconcile_arrangement(&mut prepared.timeline, &mut prepared.player, frame, phase);
         if !keep_voices && prepared.preview && self.live.has_pressed_keys() {
             return false;
         }
@@ -858,6 +879,26 @@ impl MidiRender {
         self.dispatched_stops = false;
         self.seam = Seam::None;
         true
+    }
+
+    /// Exchange the controller lanes under the running notes, wherever they are played from.
+    pub(crate) fn swap_controllers(&mut self, timeline: &mut MidiTimeline, song_beat: f64) {
+        let beat = if self.uses_player() {
+            self.player.beat()
+        } else {
+            song_beat
+        };
+        let releases = &mut self.preview_releases;
+        self.timeline.swap_controllers(timeline, beat, |event| {
+            let start = releases.partition_point(|sent| sent.track < event.track);
+            let end = releases.partition_point(|sent| sent.track <= event.track);
+            if end - start < PREVIEW_RELEASE_EVENTS_PER_TRACK
+                && releases.len() < releases.capacity()
+            {
+                releases.insert(end, event);
+            }
+        });
+        self.lanes.drop_removed(&self.timeline);
     }
 
     pub(crate) fn start_session_only(&mut self, frame: u64) {
@@ -1617,7 +1658,7 @@ impl MidiRender {
         instrument.next_event = u64::MAX;
         let end = start.saturating_add(frames as u64);
         self.segments.list(start, end, tempo, rate, &mut self.calls);
-        if !self.live.preview && !self.preview_releases.is_empty() {
+        if self.live.parked.is_none() && !self.preview_releases.is_empty() {
             let first = self
                 .preview_releases
                 .partition_point(|event| event.track < track);
@@ -1627,8 +1668,9 @@ impl MidiRender {
             {
                 overflow |= !push_bounded(&mut self.input, event);
             }
+            self.lanes.observe(&self.timeline, track, &self.input);
         }
-        if self.live.preview {
+        if self.live.parked.is_some() {
             // The transport is stopped. Only the live input runs through this graph.
         } else if self.uses_player() {
             let first = self
@@ -1661,7 +1703,7 @@ impl MidiRender {
                     || !matches!(
                         event.kind,
                         ndms_midi::MidiEventKind::Articulation { .. }
-                            | ndms_midi::MidiEventKind::ArticulationAction(_)
+                            | ndms_midi::MidiEventKind::ArticulationAction { .. }
                     )
             };
             self.timeline.arrangement_track_events_with_phase(
@@ -1715,7 +1757,7 @@ impl MidiRender {
                 }
             }
         }
-        let has_lanes = !self.live.preview && self.timeline.has_lanes(track);
+        let has_lanes = self.live.parked.is_none() && self.timeline.has_lanes(track);
         if has_lanes {
             overflow |= !self.send_lanes(track, start, tempo, rate);
         }
@@ -1737,8 +1779,8 @@ impl MidiRender {
             return Some(&mut self.input);
         }
         self.output.clear();
-        let sampling = if self.live.preview {
-            Sampling::Stopped
+        let sampling = if let Some(frame) = self.live.parked {
+            Sampling::Parked(tempo.frame_to_beat(frame, rate))
         } else if self.active_slot(track).is_some() {
             Sampling::BlockStart
         } else {
@@ -1752,7 +1794,8 @@ impl MidiRender {
             _ => false,
         };
         // A Session scene may run at its own tempo. A Tempo lane replaces it.
-        let clocks = if !self.live.preview && self.uses_player() && !tempo.has_tempo_lane() {
+        let clocks = if self.live.parked.is_none() && self.uses_player() && !tempo.has_tempo_lane()
+        {
             self.clocks.as_slice()
         } else {
             &[]
@@ -1932,7 +1975,11 @@ impl MidiRender {
             },
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
-            stopped: self.live.preview || self.instruments_idle,
+            parked: self
+                .live
+                .parked
+                .map(|frame| tempo.frame_to_beat(frame, rate)),
+            stopped: self.live.parked.is_some() || self.instruments_idle,
             scene_meter: self.player.scene_meter(),
             ..keys
         };
@@ -1952,7 +1999,7 @@ impl MidiRender {
                         instrument.bypass_fade = Some(fade);
                     }
                 }
-            } else if !self.live.preview
+            } else if self.live.parked.is_none()
                 && self.mode == Schedule::Session
                 && !tempo.has_tempo_lane()
             {
@@ -1968,7 +2015,7 @@ impl MidiRender {
                 instrument.render(tempo, rate, start, (frames, keys), events);
             }
         }
-        if playing && !self.live.preview {
+        if playing && self.live.parked.is_none() {
             for volume in &instrument.clip_volume {
                 volume.apply(frames, start, tempo, rate);
             }

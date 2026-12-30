@@ -267,7 +267,7 @@ fn f2195_every_stop_surface_lands_the_same_take_and_keeps_earlier_history() {
                 std::mem::swap(&mut app.midi_monitor, &mut surface.midi_monitor);
                 poll_hardware_for_test(&mut app, &ctx, &[[0x90, 93, 127], [0x90, 93, 0]], false);
             }
-            "remote" => app.remote_event(&ctx, ndms_remote::HostAction::Stop),
+            "remote" => app.remote_event(&ctx, 1, ndms_remote::HostAction::Stop),
             _ => {
                 let reply = reviewed(&mut app, &ctx, "stop", "Approve stop");
                 assert!(result(&reply).is_null());
@@ -340,12 +340,52 @@ fn f2195_recording_blocks_every_other_transport_change_until_the_take_ends() {
     let landed = app.workspace.as_ref().unwrap().session.stamp();
     result(&call(&mut app, &ctx, "seek", json!({"beat":6}), |_| {}));
     assert_eq!(app.playback.beat, 6.0);
-    // Without a take, Stop answers at once and a second one returns to the start.
-    result(&call(&mut app, &ctx, "stop", json!({}), |app| {
-        assert!(!under_review(app))
-    }));
-    assert_eq!(app.playback.beat, 0.0);
+    // Without a take, Stop answers at once and stays where the seek went (Transport.h:41).
+    app.playback.beat = 9.0;
+    for _ in 0..2 {
+        result(&call(&mut app, &ctx, "stop", json!({}), |app| {
+            assert!(!under_review(app))
+        }));
+        assert_eq!(app.playback.beat, 6.0);
+    }
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), landed);
+}
+
+// Transport.cs:68 and EngineAutomationWrite.cpp:187.
+#[test]
+fn f2195_set_tempo_writes_the_tempo_lane_only_while_auto_rec_plays() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = start(&ctx, tmp.path(), ProjectDocument::new());
+    let set = |app: &mut Desktop, bpm: f64, beat| {
+        app.playback.playing = beat > 0.0;
+        app.playback.beat = beat;
+        result(&call(app, &ctx, "set_tempo", json!({"bpm":bpm}), |_| {}));
+    };
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    set(&mut app, 100.0, 0.0);
+    let stopped = manifest(&app).clone();
+    assert_eq!(stopped["transport"]["bpm"], 100.0);
+    assert!(
+        stopped["master"]["automation"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+
+    set(&mut app, 90.0, 2.0);
+    let written = manifest(&app);
+    assert_eq!(written["transport"]["bpm"], 100.0);
+    assert_eq!(written["master"]["automation"][0]["target"], 6);
+    let points = written["master"]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    let points: Vec<_> = points
+        .iter()
+        .map(|point| [&point["beat"], &point["value"]].map(|value| value.as_f64().unwrap()))
+        .collect();
+    assert_eq!(points, [[0.0, 100.0], [2.0, 100.0], [2.0, 90.0]]);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), &stopped);
 }
 
 #[test]
@@ -795,12 +835,14 @@ fn f2195_stop_reports_a_lost_midi_take_after_its_count_in() {
     let (mut app, mut clock) = roll_midi(&ctx, tmp.path());
     play_note(&mut app, &ctx, &mut clock, 64);
     let before = stamp(&app);
-    std::fs::remove_dir_all(journal(&app).unwrap()).unwrap();
     let reply = reviewed_with(
         &mut app,
         &ctx,
         "stop",
-        |app| choose(app, &ctx, "Approve stop"),
+        |app| {
+            std::fs::remove_dir_all(journal(app).unwrap()).unwrap();
+            choose(app, &ctx, "Approve stop");
+        },
         |app| frame(app, &ctx, &mut clock),
     );
     assert_eq!(reply["result"]["isError"], true, "{reply}");
@@ -837,16 +879,20 @@ fn f2195_stop_reports_a_slot_that_was_lost_beside_one_that_landed() {
         for lost in 0..3 {
             let tmp = tempfile::tempdir().unwrap();
             let (mut app, _, mut clock) = roll_slots(&ctx, tmp.path());
-            let journal = app.recording.active_take_journals().nth(lost).unwrap();
-            // The take still writes to its journal, and can add a file while the others go.
-            while let Err(error) = std::fs::remove_dir_all(journal) {
-                assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
-            }
+            // A take that notices the loss before the stop has already ended, and the stop
+            // answers for the others alone. Lose the journal while the approval is given.
             let reply = reviewed_with(
                 &mut app,
                 &ctx,
                 tool,
-                |app| choose(app, &ctx, "Approve stop"),
+                |app| {
+                    let journal = app.recording.active_take_journals().nth(lost).unwrap();
+                    // The take can still add a file while the others go.
+                    while let Err(error) = std::fs::remove_dir_all(journal) {
+                        assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+                    }
+                    choose(app, &ctx, "Approve stop");
+                },
                 |app| frame(app, &ctx, &mut clock),
             );
             assert_eq!(reply["result"]["isError"], true, "{tool} {lost}: {reply}");

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ndms_engine::LIVE_MIDI_CAPACITY;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
@@ -16,6 +16,8 @@ use crate::held_input::{self, Press};
 pub(crate) struct Input {
     generation: u64,
     held: BTreeMap<(u64, TrackId, u8), Press>,
+    /// Every key that a phone holds down, also where it does not sound.
+    keys: BTreeSet<(u64, TrackId, u8)>,
 }
 
 impl Input {
@@ -29,6 +31,12 @@ impl Input {
             }
         }
         keys.into_values()
+    }
+
+    pub(in crate::playback) fn pitches(&self) -> u128 {
+        self.keys
+            .iter()
+            .fold(0, |mask, (_, _, pitch)| mask | (1 << pitch))
     }
 }
 
@@ -47,7 +55,19 @@ pub(super) fn route(
     }
     if input.generation != graph.generation {
         input.held.clear();
+        input.keys.clear();
         input.generation = graph.generation;
+    }
+    match event.action {
+        HostAction::NoteOn { track, pitch, .. }
+            if pitch < 128 && input.keys.len() < LIVE_MIDI_CAPACITY =>
+        {
+            input.keys.insert((event.connection, track, pitch));
+        }
+        HostAction::NoteOff { track, pitch } => {
+            input.keys.remove(&(event.connection, track, pitch));
+        }
+        _ => {}
     }
     let player = |channel| held_input::Input::remote(event.connection, channel);
     let note_id = |pitch| player(0).note_id(pitch);

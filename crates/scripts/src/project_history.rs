@@ -50,15 +50,12 @@ impl ScriptRun {
 }
 
 pub(crate) const MAX_BYTES: usize = crate::wire::MAX_RESPONSE / 4;
-#[cfg(feature = "worker")]
 pub(crate) const ANNOTATE_OPERATION: (&str, &[&str]) = (
     "annotate_version",
     &["versionId", "label", "note", "starred"],
 );
 
-#[cfg(feature = "worker")]
 pub(crate) const SAVE_OPERATION: (&str, &[&str]) = ("save_version", &["note"]);
-#[cfg(feature = "worker")]
 pub(crate) const SWITCH_OPERATION: (&str, &[&str]) =
     ("switch_version", &["versionId", "discardUnsavedChanges"]);
 

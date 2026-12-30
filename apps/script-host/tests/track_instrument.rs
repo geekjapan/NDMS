@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -327,15 +330,14 @@ fn invalid_unauthorized_cancelled_and_stale_runs_leave_the_project_intact() {
         json!({"trackId":0,"kind":2}),
         json!({"trackId":session.track_id(1).unwrap(),"kind":2}),
         json!({"trackId":session.track_id(2).unwrap(),"kind":2}),
-        json!({"trackId":session.track_id(3).unwrap(),"kind":2}),
-        json!({"trackId":session.track_id(4).unwrap(),"kind":2}),
         json!({"trackId":session.track_id(5).unwrap(),"kind":2}),
         json!({"trackId":session.track_id(6).unwrap(),"kind":2}),
         json!({"trackId":session.track_id(7).unwrap(),"kind":2}),
     ] {
         let input = json!({"valid":track,"args":invalid_args});
-        match stage(&host, &session, invalid, input.clone(), &cancel) {
-            Err(ScriptError::Rejected(_)) => (),
+        let stage = |source: &str| stage(&host, &session, source, input.clone(), &cancel);
+        match stage(&refused::unhandled(invalid)) {
+            Err(ScriptError::Rejected(_)) => drop(refused(invalid, stage)),
             Ok(staged) => assert!(
                 matches!(
                     host.commit(&mut session, staged, &cancel),
@@ -348,6 +350,17 @@ fn invalid_unauthorized_cancelled_and_stale_runs_leave_the_project_intact() {
         assert_eq!(session.document().manifest(), &before);
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());
+    }
+    // Nota replaces a custom instrument and a rack that holds plug-ins (EngineDevices.cpp:768).
+    for index in [3, 4] {
+        let mut session = project(session.document().clone(), before["tracks"].clone());
+        let args = json!({"trackId":session.track_id(index).unwrap(),"kind":2});
+        let staged = stage(&host, &session, REPLACE, args, &cancel).unwrap();
+        host.commit(&mut session, staged, &cancel).unwrap();
+        let after = &session.document().manifest()["tracks"][index]["instrument"];
+        assert_eq!(after["kind"], 2, "{index}");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before, "{index}");
     }
     let read = r#"
         tool({can:"read",run(args) {try { nota.set_track_instrument(args); } catch {}}});

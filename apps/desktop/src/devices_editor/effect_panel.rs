@@ -250,7 +250,6 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
                 continue;
             }
             let label = match (kind, id) {
-                (0 | 13, 0) => "Reset peaks",
                 (2, 0) => "Kill tail",
                 (3, 0) => "Clear loop",
                 (7, 1) => "Reset env",
@@ -330,6 +329,18 @@ impl Panel<'_> {
     /// The track or the Master whose key sources this device can listen to.
     fn key_owner(&self) -> Option<TrackId> {
         self.audition.rack_track().or_else(|| self.owner())
+    }
+
+    /// The owning track/Master and rack-sidechain slot when this panel is inside a rack.
+    fn nested_sidechain(&self) -> Option<(TrackId, super::sidechain::Nested)> {
+        let kind = kind(self.card)?;
+        let parts = kind == -1
+            || ndms_session::DeviceKind::builtin_sidechain_part(kind, |index| {
+                self.card.value["params"][index]
+                    .as_f64()
+                    .map(|value| value as f32)
+            });
+        self.audition.nested_sidechain(self.session, kind, parts)
     }
 
     /// The automation menu and marker of a control that is not one of the shared ones. A setting
@@ -448,10 +459,14 @@ impl Panel<'_> {
                 return value;
             }
         }
+        if value as f32 != self.value(index) as f32 || gesture.start != gesture.at {
+            self.audition.moved(&self.ctx, index, value);
+            if !gesture.commit {
+                self.preview(index, value);
+            }
+        }
         if gesture.commit {
             self.set(index, value);
-        } else {
-            self.preview(index, value);
         }
         value
     }

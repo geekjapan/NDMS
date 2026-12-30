@@ -10,6 +10,9 @@
     )
 ))]
 
+mod refused;
+
+use refused::refused;
 use std::path::Path;
 
 use ndms_project::ProjectDocument;
@@ -243,7 +246,7 @@ fn a_send_lane_index_cannot_be_reused_after_removing_a_return() {
             } catch {}
         }});
     "#;
-    assert!(stage(&host, &session, source, &cancel).is_err());
+    refused(source, |source| stage(&host, &session, source, &cancel));
     assert!(!session.can_undo());
 }
 
@@ -278,10 +281,7 @@ fn rejected_edit_and_invalid_resulting_routing_preserve_redo() {
             }}}});
             "#
         );
-        assert!(matches!(
-            stage(&host, &session, &source, &cancel),
-            Err(ScriptError::Rejected(_))
-        ));
+        refused(&source, |source| stage(&host, &session, source, &cancel));
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
         assert!(session.can_redo());

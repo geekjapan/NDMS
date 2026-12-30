@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::settings::loc;
+use crate::settings::{Translation, loc};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,6 +27,7 @@ mod console;
 mod event_watch;
 pub(crate) use event_watch::ListenerPlayback;
 mod host_tools;
+mod item_menu;
 mod library;
 mod midi_runs;
 mod project_trust;
@@ -35,6 +36,7 @@ mod remembered;
 mod samples;
 mod scene_capture;
 mod source_reads;
+mod tool_info;
 mod versions;
 
 pub(crate) use authoring::DraftOrigin;
@@ -47,9 +49,7 @@ static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(crate) struct ScriptPanel {
-    #[cfg(unix)]
     multisample_destination: Option<Arc<crate::mcp_host::mosaic_packs::generated::Destination>>,
-    #[cfg(unix)]
     generated_multisample: bool,
     pub(crate) record_version_history: bool,
     scope: Option<(u64, PathBuf)>,
@@ -62,13 +62,16 @@ pub(crate) struct ScriptPanel {
     pending: Option<Pending>,
     confirmation: Option<RunConfirmation>,
     host_job: Option<host_tools::Running>,
-    watch: Option<event_watch::EventWatch>,
+    listening: event_watch::Listening,
     feedback: Option<Result<Completion, String>>,
+    /// What each Session slot does now. Tools read it in `get_session`.
+    pub(crate) session_runtime: Option<ndms_mcp::SessionRuntimeView>,
     console: console::Console,
     draft: Option<authoring::Draft>,
     source_editor: Option<egui::Id>,
     library: library::Library,
     search: String,
+    item_menu: item_menu::ItemMenu,
     mcp_drafts: authoring::Pending,
     authoring_notice: Option<&'static str>,
     last_polled: Option<Stamp>,
@@ -187,6 +190,7 @@ enum Intent {
     ContinueDraft,
     SaveAndRemember(Box<ndms_session::ScriptAsset>),
     RemoveDraft,
+    Open(item_menu::Item),
     Review(usize),
     ReviewLibrary(library::Entry),
     ReviewProject,
@@ -231,6 +235,7 @@ enum Intent {
     },
     StartWatch,
     StopWatch,
+    StopListening(BundleScript),
 }
 
 struct SourceErrorMark {
@@ -363,12 +368,15 @@ struct Pending {
     multisample: Option<samples::MultisampleReview>,
     mosaic_label: Option<String>,
     sample: Option<samples::Selection>,
+    started: std::time::Instant,
     stamp: Stamp,
     cancel: Cancellation,
     purpose: Purpose,
     result: mpsc::Receiver<Result<(StagedRun, Option<versions::Writer>), ScriptError>>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Option<ScriptControllerRun>,
+    /// A reading tool that was started while a take runs.
+    take: Option<recorder::TakeRun>,
 }
 
 impl Pending {
@@ -377,6 +385,10 @@ impl Pending {
             Purpose::Midi(active) | Purpose::KeptPalette(_, Some(active)) => Some(active),
             _ => None,
         }
+    }
+
+    fn is_reinspection(&self) -> bool {
+        matches!(self.purpose, Purpose::Reinspect(_))
     }
 
     fn can_stop_script(&self) -> bool {
@@ -424,6 +436,38 @@ impl Pending {
                 .attach(run, stamp)
                 .map_err(|error| error.to_string())?,
             None => run,
+        };
+        let run = if let Some(publication) = &inputs.live {
+            let (raw_inputs, raw_outputs) = publication.shared_midi_routes();
+            if !raw_inputs.is_empty() || !raw_outputs.is_empty() {
+                let shared_inputs: Vec<_> = raw_inputs
+                    .into_iter()
+                    .map(|(project_uid, handle, name, availability)| {
+                        ndms_scripts::SharedMidiInput {
+                            project_uid,
+                            handle,
+                            name,
+                            availability: availability.to_owned(),
+                        }
+                    })
+                    .collect();
+                let shared_outputs: Vec<_> = raw_outputs
+                    .into_iter()
+                    .map(
+                        |(project_uid, handle, name)| ndms_scripts::SharedMidiOutput {
+                            project_uid,
+                            handle,
+                            name,
+                        },
+                    )
+                    .collect();
+                run.with_shared_midi_routes(session, &shared_inputs, &shared_outputs)
+                    .map_err(|error| error.to_string())?
+            } else {
+                run
+            }
+        } else {
+            run
         };
         std::thread::Builder::new()
             .name("ndms-script-control".into())
@@ -525,12 +569,14 @@ impl Pending {
             mosaic_label: None,
             multisample: None,
             sample: None,
+            started: std::time::Instant::now(),
             stamp: session.stamp(),
             cancel,
             purpose,
             result,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             controller,
+            take: None,
         })
     }
 }
@@ -593,6 +639,23 @@ impl Review {
     ) -> Result<Self, String> {
         let bundle = review_session_script(session, index).map_err(|error| error.to_string())?;
         Ok(Self::new(bundle, tools))
+    }
+
+    /// The same review after the open project was written, without what it shared.
+    fn after_save(self, session: &ProjectSession) -> Option<Self> {
+        let bundle = self.bundle.after_save(session).ok()?;
+        Some(Self {
+            validation_error: self.validation_error,
+            page: self.page,
+            source_error: self.source_error,
+            failed_block: self.failed_block,
+            arguments: self.arguments,
+            approval: self
+                .approval
+                .filter(|host| host.is_approved(bundle.fingerprint())),
+            inspection: self.inspection,
+            ..Self::new(bundle, &[])
+        })
     }
 
     fn patch_error(bundle: &BundleScript, tools: &[Arc<CallableTool>]) -> Option<String> {
@@ -820,6 +883,47 @@ fn code_page_start(source: &str, page: usize) -> usize {
     }
 }
 
+/// A snapshot of an older revision is left out, so every slot with a clip reads as filled.
+pub(crate) fn with_runtime(
+    run: ScriptRun,
+    runtime: Option<&ndms_mcp::SessionRuntimeView>,
+    session: &ProjectSession,
+) -> Result<ScriptRun, ScriptError> {
+    match runtime.filter(|view| view.stamp == session.stamp()) {
+        Some(view) => {
+            let view = ndms_scripts::SessionRuntimeView {
+                stamp: view.stamp,
+                position_beats: view.position_beats,
+                active_slots: view
+                    .active_slots
+                    .iter()
+                    .map(|slot| ndms_scripts::SessionSlotView {
+                        track: slot.track,
+                        scene: slot.scene,
+                        state: match slot.state {
+                            ndms_mcp::SessionSlotState::Queued => {
+                                ndms_scripts::SessionSlotState::Queued
+                            }
+                            ndms_mcp::SessionSlotState::Playing => {
+                                ndms_scripts::SessionSlotState::Playing
+                            }
+                            ndms_mcp::SessionSlotState::Recording => {
+                                ndms_scripts::SessionSlotState::Recording
+                            }
+                            ndms_mcp::SessionSlotState::RecordPending => {
+                                ndms_scripts::SessionSlotState::RecordPending
+                            }
+                        },
+                        position_beats: slot.position_beats,
+                    })
+                    .collect(),
+            };
+            run.with_session_runtime(&view)
+        }
+        None => Ok(run),
+    }
+}
+
 fn display_source(source: &str) -> String {
     let mut display = String::new();
     for character in source.chars() {
@@ -939,7 +1043,7 @@ fn playback_prompt(session: &ProjectSession, action: PlaybackAction) -> (String,
             "Play",
         ),
         Transport(T::Stop) => (
-            "Stop playback? A second stop returns to beat 0.".into(),
+            "Stop playback? The playhead returns to where playback started.".into(),
             "Stop",
         ),
         Transport(T::Seek { beat }) => (format!("Move the playhead to beat {beat}?"), "Seek"),
@@ -1255,10 +1359,10 @@ impl ScriptPanel {
         {
             review.sample_import = None;
             review.audition = None;
-            self.stop_event_watch();
             self.confirmation = None;
             self.feedback = None;
         }
+        self.listening.end_samples(|samples| !samples.is_current());
     }
 
     pub(crate) fn assistant_tools(
@@ -1291,9 +1395,6 @@ impl ScriptPanel {
     }
 
     pub(crate) fn palette_tools(&self, session: &ProjectSession) -> Vec<PaletteTool> {
-        if self.busy() || self.has_manual_editor() {
-            return Vec::new();
-        }
         let mut tools: Vec<_> = self.palette_tool(session).into_iter().collect();
         for (key, tool) in self.retained_tools(session) {
             let bundle = &tool.bundle;
@@ -1314,6 +1415,23 @@ impl ScriptPanel {
             });
         }
         tools
+    }
+
+    fn name_clash(&self, bundle: &BundleScript, tool: &ToolDeclaration) -> Option<String> {
+        Self::name_clash_in(&self.project_trust, &self.kept, bundle, tool)
+    }
+
+    fn name_clash_in(
+        project_trust: &project_trust::ProjectTrust,
+        kept: &[Arc<ScriptPublication>],
+        bundle: &BundleScript,
+        tool: &ToolDeclaration,
+    ) -> Option<String> {
+        let published = kept
+            .iter()
+            .filter(|kept| !kept.bundle.same_item(bundle))
+            .map(|kept| &kept.declaration);
+        project_trust.name_clash(bundle, tool, published)
     }
 
     fn retained_tools<'a>(
@@ -1349,17 +1467,20 @@ impl ScriptPanel {
         let review = self.review.as_ref()?;
         let fingerprint = review.bundle.fingerprint();
         let inspection = review.inspection.as_ref()?;
-        if self.busy()
-            || !review.approval.as_ref()?.is_approved(fingerprint)
+        if !review.approval.as_ref()?.is_approved(fingerprint)
             || inspection.fingerprint != fingerprint
             || review.verify(session).is_err()
         {
             return None;
         }
+        let declaration = inspection.tool.clone()?;
+        if self.name_clash(&review.bundle, &declaration).is_some() {
+            return None;
+        }
         Some(PaletteTool {
             title: display_source(review.bundle.name()),
             stable_id: review.bundle.unambiguous_id(session),
-            declaration: inspection.tool.clone()?,
+            declaration,
             stamp: session.stamp(),
             reference: review.bundle.reference().to_owned(),
             fingerprint,
@@ -1403,9 +1524,9 @@ impl ScriptPanel {
                     && !inspection.retains_tool_grants(&self.script_calls)
             }) {
                 review.inspection = None;
-                self.stop_event_watch();
             }
         }
+        self.listening.end_tool_grants(&self.script_calls);
         if let Some(draft) = &mut self.draft {
             draft.tools_changed();
         }
@@ -1508,7 +1629,9 @@ impl ScriptPanel {
     pub(crate) fn suspend_for_capture(&mut self, keep_recorder: bool) {
         self.clear_host_tools();
         self.project_trust.suspend();
-        self.stop_event_watch();
+        // Shared samples end with the panel. Every other listener goes on, as in Nota's
+        // MainWindow.Scripts.cs 74-84.
+        self.listening.end_samples(|_| true);
         if !keep_recorder
             || !self.confirmation.as_ref().is_some_and(|confirmation| {
                 matches!(
@@ -1572,7 +1695,7 @@ impl ScriptPanel {
         }
         self.project_trust.close();
         self.cancel_midi_tools();
-        self.stop_event_watch();
+        self.end_reviewed_watches();
         self.confirmation = None;
         if let Some(approval) = &mut self.pending_approval {
             approval.cancelled = true;
@@ -1580,7 +1703,8 @@ impl ScriptPanel {
         if let Some(review) = &mut self.review {
             review.revoke();
         }
-        if let Some(pending) = &self.pending {
+        // A check of another approved script goes on. It ends by itself if that approval ends.
+        if let Some(pending) = self.pending.as_ref().filter(|run| !run.is_reinspection()) {
             pending.cancel.cancel();
         }
     }
@@ -1798,7 +1922,6 @@ impl ScriptPanel {
                                         .add_enabled(
                                             self.pending.is_none()
                                                 && self.confirmation.is_none()
-                                                && self.watch.is_none()
                                                 && supported.is_ok(),
                                             theme::quiet_button(verb),
                                         )
@@ -1824,7 +1947,7 @@ impl ScriptPanel {
                                     {
                                         intent = Some(Intent::Edit(index));
                                     }
-                                    let status = self.row_status(entry, index);
+                                    let status = loc(self.row_status(entry, index));
                                     let label = format!(
                                         "{} · {status} · {}",
                                         entry.label(),
@@ -1853,14 +1976,14 @@ impl ScriptPanel {
         if !entry.enabled() {
             return "Disabled";
         }
+        if self.listening.project_script(index) {
+            return "Listening";
+        }
         if let Some(review) = self
             .review
             .as_ref()
             .filter(|review| review.bundle.project_index() == Some(index))
         {
-            if self.watch.is_some() {
-                return "Listening";
-            }
             if self.confirmation.is_some() {
                 return "Confirm";
             }
@@ -1915,6 +2038,12 @@ impl ScriptPanel {
                     intent,
                 });
         }
+        if let Some(bundle) = self.show_listening(ui, session) {
+            return Some(ScriptAction {
+                stamp: session.stamp(),
+                intent: Intent::StopListening(bundle),
+            });
+        }
         if !self.kept.is_empty() {
             let mut withdraw = None;
             ui.label(theme::secondary(loc(
@@ -1955,6 +2084,13 @@ impl ScriptPanel {
         self.show_mcp_draft(ui, session, &mut intent);
         let busy = self.busy();
         let scripts = entries(session.document());
+        intent = self.show_item_menu(ui, session, busy).or(intent);
+        let can_run_patch = !busy
+            && self.reviewing_editor()
+            && self
+                .review
+                .as_ref()
+                .is_some_and(|review| review.approval.is_some() && review.run_enabled(scripts));
         if let Some(draft) = &mut self.draft {
             intent = ui
                 .add_enabled_ui(!busy, |ui| {
@@ -1964,6 +2100,7 @@ impl ScriptPanel {
                         session,
                         &self.script_calls,
                         &mut self.source_editor,
+                        can_run_patch,
                     )
                 })
                 .inner
@@ -2050,7 +2187,6 @@ impl ScriptPanel {
                             analysis,
                             session.stamp(),
                             &mut review.multisample,
-                            #[cfg(unix)]
                             self.multisample_destination.as_ref(),
                         );
                     });
@@ -2068,8 +2204,9 @@ impl ScriptPanel {
                         review.sample_import = None;
                         review.audition = None;
                         review.share_samples = share.then(|| Arc::new(publication));
+                        self.listening
+                            .share_samples(&review.bundle, review.share_samples.as_ref());
                         if !share {
-                            self.watch = None;
                             self.confirmation = None;
                             self.feedback = None;
                         }
@@ -2386,31 +2523,37 @@ impl ScriptPanel {
                 .as_ref()
                 .filter(|inspection| inspection.stamp == session.stamp())
             {
+                if let Some(tool) = &inspection.tool
+                    && let Some(clash) =
+                        Self::name_clash_in(&self.project_trust, &self.kept, &review.bundle, tool)
+                {
+                    ui.colored_label(theme::DANGER, display_source(&clash));
+                }
                 ui.collapsing(loc("Tool declaration"), |ui| {
                     if let Some(tool) = &inspection.tool {
-                        ui.label(theme::strong(display_source(&tool.name), 14.0));
-                        if !tool.description.is_empty() {
-                            ui.label(display_source(&tool.description));
-                        }
-                        for (name, parameter) in &tool.params {
-                            ui.label(theme::digits(
-                                format!("{name} · {:?}", parameter.kind),
-                                12.0,
-                            ));
-                        }
+                        let fingerprint = review.bundle.fingerprint();
+                        let places = tool_info::Places {
+                            local: enabled && review.approval.is_some(),
+                            mcp: review.publication.is_some()
+                                || self
+                                    .kept
+                                    .iter()
+                                    .any(|kept| kept.bundle.fingerprint() == fingerprint),
+                        };
+                        tool_info::show(ui, tool, places);
                     } else {
                         ui.label(loc("This script declares no tool."));
                     }
                 });
             }
-            if let Some(watch) = &self.watch {
-                if let Some(action) = watch.show(ui, session, self.pending.is_some()) {
+            if let Some(watch) = self.listening.find(&review.bundle) {
+                if let Some(action) = watch.show(ui, &self.listening, session) {
                     intent = Some(action);
                 }
             } else if let Some(inspection) = review.inspection.as_ref()
                 && !inspection.listeners.is_empty()
             {
-                event_watch::show_listeners(ui, &inspection.listeners, None);
+                event_watch::show_declared(ui, &inspection.listeners);
                 if ui
                     .add_enabled(
                         enabled
@@ -2424,7 +2567,7 @@ impl ScriptPanel {
                     intent = Some(Intent::StartWatch);
                 }
                 ui.label(theme::secondary(
-                    loc("Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep changes stay in the project without an Undo step."),
+                    loc("Watches playback, meter, tempo, sections, MIDI, selection and Session launches until you stop it. Restore previews appear here. Keep changes stay in the project without an Undo step."),
                 ));
             }
             if review.shareable_declaration().is_some()
@@ -2529,9 +2672,7 @@ impl ScriptPanel {
         }
         if self.pending.is_some() {
             ui.horizontal(|ui| {
-                if let Some(pending) = &self.pending
-                    && !matches!(pending.purpose, Purpose::Event)
-                {
+                if let Some(pending) = &self.pending {
                     let cancelled = pending.cancel.is_cancelled();
                     let (label, enabled) =
                         if matches!(pending.purpose, Purpose::Inspect | Purpose::Reinspect(_)) {
@@ -2553,9 +2694,15 @@ impl ScriptPanel {
                     } else {
                         "Running in sandbox…"
                     });
-                } else if self.watch.is_none() {
-                    ui.spinner();
-                    ui.label(loc("Stopping event watch…"));
+                    match self.midi_runs.waiting() {
+                        0 => {}
+                        1 => drop(ui.label(loc("1 tool is waiting."))),
+                        count => {
+                            let count = count.to_string();
+                            let text = Translation::shared(ui.ctx());
+                            ui.label(text.format("{0} tools are waiting.", &[&count]));
+                        }
+                    }
                 }
             });
         }
@@ -2584,9 +2731,6 @@ impl ScriptPanel {
                         CompletionEffect::AwaitingPlayback(_) => {
                             "Waiting for the audio graph to respond…"
                         }
-                        CompletionEffect::ProjectEdit if self.watch.is_some() => {
-                            "Listener changes kept without an Undo step."
-                        }
                         CompletionEffect::ProjectEdit => {
                             "Edits applied. Undo reverts the entire run."
                         }
@@ -2597,14 +2741,6 @@ impl ScriptPanel {
                         CompletionEffect::Recorder => "Recorder request completed.",
                         CompletionEffect::VersionAnnotation => "Version annotation applied.",
                         CompletionEffect::Playback => "Playback request accepted.",
-                        CompletionEffect::None
-                            if self
-                                .watch
-                                .as_ref()
-                                .is_some_and(|watch| watch.listener.preview(session).is_some()) =>
-                        {
-                            "Temporary preview updated."
-                        }
                         CompletionEffect::None => "Script completed without edits.",
                     },
                 );
@@ -2622,7 +2758,7 @@ impl ScriptPanel {
                     samples::show_multisample_proposal(ui, result);
                     if !self.console.displayed {
                         self.console
-                            .record(&completion.outcome.log, &result.to_string(), false);
+                            .record_run((&completion.outcome).into(), &result.to_string());
                     }
                 }
             }
@@ -2756,6 +2892,24 @@ impl ScriptPanel {
         {
             return Err("Save and review the current source first.".into());
         }
+        if self.busy() {
+            let available = match &intent {
+                Intent::RunPalette { tool, .. } => {
+                    Some(self.palette_tool(session).as_ref() == Some(tool))
+                }
+                Intent::RunKeptPalette {
+                    tool, midi: None, ..
+                } => Some(self.retained_tool(tool, session).is_ok()),
+                _ => None,
+            };
+            match available {
+                Some(true) => return self.midi_runs.ask(session, intent),
+                Some(false) => {
+                    return Err("The reviewed tool changed or its approval ended.".into());
+                }
+                None => {}
+            }
+        }
         match intent {
             Intent::New
             | Intent::NewPatch
@@ -2779,6 +2933,19 @@ impl ScriptPanel {
             | Intent::RemoveDraft => {
                 self.author(intent, session)?;
             }
+            Intent::Open(item) => {
+                if self.busy() {
+                    return Err("Stop the current run before opening another script.".into());
+                }
+                let editing = self.draft.is_some();
+                self.leave_editor(session)?;
+                let next = match item {
+                    item_menu::Item::Project(index) if editing => Intent::Edit(index),
+                    item_menu::Item::Project(index) => Intent::Review(index),
+                    item_menu::Item::Library(entry) => entry.open(),
+                };
+                return self.handle_with_capture(next, session, ctx, transport, capture);
+            }
             Intent::ReviewProject => self.review_project(session)?,
             Intent::ApproveProject => {
                 self.begin_project_approval(session, ctx, project_trust::verify_hosts)?
@@ -2786,13 +2953,16 @@ impl ScriptPanel {
             Intent::KeepProjectScriptsOff => self.project_trust.close(),
             Intent::Review(_) | Intent::ReviewLibrary(_) => {
                 if self.draft.is_some()
-                    || self.pending.is_some()
+                    || self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|run| !run.is_reinspection())
                     || self.confirmation.is_some()
-                    || self.watch.is_some()
                 {
-                    return Err(
-                        "Stop the current run or event watch before reviewing a script.".into(),
-                    );
+                    return Err("Stop the current run before reviewing a script.".into());
+                }
+                if self.review_holds_a_watch() {
+                    return Err("Stop the event watch first, or remember its approval to keep it on while you review another script.".into());
                 }
                 self.close_review();
                 let mut review = match intent {
@@ -2822,7 +2992,8 @@ impl ScriptPanel {
                 }
             }
             Intent::StartWatch => self.start_event_watch(session)?,
-            Intent::StopWatch => self.stop_event_watch(),
+            Intent::StopWatch => self.stop_reviewed_watch(),
+            Intent::StopListening(bundle) => self.stop_listening(&bundle),
             Intent::Cancel => {
                 if let Some(job) = self.host_job.take() {
                     return Err(job.cancel());
@@ -2853,7 +3024,6 @@ impl ScriptPanel {
                     .approval
                     .as_ref()
                     .ok_or("Script approval was revoked.")?;
-                #[cfg(unix)]
                 let saves_presets = staged.saves_multisample_presets();
                 let outcome = if staged.history_action().is_some() {
                     host.commit_history_action(session, staged, &run.cancel)
@@ -2866,7 +3036,6 @@ impl ScriptPanel {
                     )
                 }
                 .map_err(|error| error.to_string())?;
-                #[cfg(unix)]
                 if saves_presets {
                     self.generated_multisample = true;
                 }
@@ -2886,7 +3055,7 @@ impl ScriptPanel {
                 }
                 if allowed {
                     if self.busy() {
-                        return Err("Stop the current run or watch before allowing calls.".into());
+                        return Err("Stop the current run before allowing calls.".into());
                     }
                     let bundle = tool
                         .palette_bundle(session)
@@ -2912,7 +3081,7 @@ impl ScriptPanel {
                 }
             }
             Intent::KeepPublished => {
-                if self.busy() {
+                if self.busy() || self.review_holds_a_watch() {
                     return Err(
                         "Stop the current run or event watch before closing the review.".into(),
                     );
@@ -2962,6 +3131,10 @@ impl ScriptPanel {
                 if self.kept.iter().any(|p| p.declaration.mcp_name() == name) {
                     return Err(format!("{name} is already published. Withdraw it first."));
                 }
+                if let Some(clash) = self.name_clash(&publication.bundle, &publication.declaration)
+                {
+                    return Err(clash);
+                }
                 self.review.as_mut().expect("verified review").publication = Some(publication);
             }
             Intent::Approve | Intent::ApproveAndRemember | Intent::SaveAndRemember(_) => {
@@ -2988,9 +3161,6 @@ impl ScriptPanel {
                 {
                     return Err("The MIDI tool approval ended.".into());
                 }
-                if self.busy() || self.has_manual_editor() {
-                    return Err("Finish the current script operation first.".into());
-                }
                 let publication = self.retained_tool(&tool, session)?;
                 let bundle = publication.bundle;
                 let host = publication.host.clone();
@@ -3011,6 +3181,7 @@ impl ScriptPanel {
                             },
                         )
                     })
+                    .and_then(|run| with_runtime(run, self.session_runtime.as_ref(), session))
                     .map_err(|error| error.to_string())?;
                 self.pending = Some(Pending::spawn(
                     session,
@@ -3030,7 +3201,7 @@ impl ScriptPanel {
             | Intent::RunPalette { .. }
             | Intent::RunMidi { .. } => {
                 if self.busy() {
-                    return Err("Script approval, execution, or event watch is in progress.".into());
+                    return Err("Script approval or execution is in progress.".into());
                 }
                 let inspect = matches!(intent, Intent::Inspect);
                 let annotate = matches!(intent, Intent::RunWithVersionReview);
@@ -3093,6 +3264,7 @@ impl ScriptPanel {
                     .filter(|_| !annotate)
                     .map(|r| self.tools_for(&r.bundle))
                     .unwrap_or_default();
+                let runtime = self.session_runtime.clone();
                 let review = self.verified_review(session)?;
                 if annotate && !versions::can_annotate(session, &review.bundle) {
                     return Err("Version annotation requires a saved project script.".into());
@@ -3147,6 +3319,13 @@ impl ScriptPanel {
                     }
                 }
                 .and_then(|run| run.with_transport(session, transport))
+                .and_then(|run| {
+                    if inspect {
+                        Ok(run)
+                    } else {
+                        with_runtime(run, runtime.as_ref(), session)
+                    }
+                })
                 .map_err(|error| error.to_string())?;
                 let run = if can_history {
                     review
@@ -3245,7 +3424,7 @@ impl ScriptPanel {
         verify_worker: impl FnOnce() -> Result<ScriptHost, String> + Send + 'static,
     ) -> Result<(), String> {
         if self.busy() {
-            return Err("Script approval, execution, or event watch is in progress.".into());
+            return Err("Script approval or execution is in progress.".into());
         }
         let review = self.verified_review(session)?;
         if let Some(error) = &review.validation_error {
@@ -3318,7 +3497,6 @@ impl ScriptPanel {
             || self.confirmation.is_some()
             || self.preparing_voice()
             || self.awaiting_recorder()
-            || self.watch.is_some()
             || self.project_trust.is_verifying()
     }
 
@@ -3403,7 +3581,6 @@ impl ScriptPanel {
             .transport_action()
     }
 
-    #[cfg(unix)]
     pub(crate) fn sync_multisample_destination(
         &mut self,
         destination: Option<crate::mcp_host::mosaic_packs::generated::Destination>,
@@ -3418,7 +3595,6 @@ impl ScriptPanel {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn take_generated_multisample(&mut self) -> bool {
         std::mem::take(&mut self.generated_multisample)
     }
@@ -3470,9 +3646,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         allowed: bool,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] mut working_copy: Option<
-            &mut ndms_history::WorkingCopy,
-        >,
+        mut working_copy: Option<&mut ndms_history::WorkingCopy>,
     ) -> Option<bool> {
         let Intent::ResolveVersion { id, confirm } = action.intent else {
             return None;
@@ -3507,11 +3681,7 @@ impl ScriptPanel {
                         "A new version copy needs a destination.",
                     ));
                 };
-                writer.commit(
-                    request,
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    working_copy.take(),
-                )
+                writer.commit(request, working_copy.take())
             })
             .map(|outcome| Completion {
                 outcome,
@@ -3531,7 +3701,6 @@ impl ScriptPanel {
             session,
             ctx,
             ScriptTransport::default(),
-            None,
             &mut Default::default(),
         )
     }
@@ -3541,7 +3710,6 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
-        session_clock: Option<&ndms_realtime::Snapshot>,
         devices: &mut crate::devices_editor::DeviceEditor,
     ) -> bool {
         self.sync_project(session);
@@ -3584,22 +3752,6 @@ impl ScriptPanel {
             self.feedback = Some(Err(format!("{error} Review the source again.")));
             ctx.request_repaint();
         }
-        if let Some(watch) = &mut self.watch
-            && watch.stamp != stamp
-            && let Err(error) = watch.refresh(session)
-        {
-            self.stop_event_watch();
-            self.feedback = Some(Err(error));
-            ctx.request_repaint();
-        }
-        if let Some(watch) = &mut self.watch {
-            watch.observe(
-                ctx,
-                transport.playing,
-                transport.position_beats,
-                session_clock,
-            );
-        }
         if let Some(confirmation) = &self.confirmation {
             let stale = if confirmation.run.stamp != stamp {
                 Err("Run discarded because the project changed.".into())
@@ -3627,9 +3779,9 @@ impl ScriptPanel {
         if matches!(pending.purpose, Purpose::Recorder) {
             return false;
         }
-        let stale = pending.stamp != stamp;
-        // All invocations of one watch share a cancellation token. Drop only this stale result.
-        if stale && !matches!(pending.purpose, Purpose::Event) {
+        // Checking a declaration reads nothing from the project.
+        let stale = pending.stamp != stamp && !pending.is_reinspection();
+        if stale {
             pending.cancel.cancel();
             self.feedback
                 .get_or_insert_with(|| Err("Run discarded because the project changed.".into()));
@@ -3652,13 +3804,10 @@ impl ScriptPanel {
             ctx.request_repaint();
             return false;
         }
-        if matches!(pending.purpose, Purpose::Event) {
-            let edited = self.finish_event(session, result.map(|(staged, _)| staged));
-            ctx.request_repaint();
-            return edited;
-        }
         let midi = pending.midi().cloned();
+        let cancelled = pending.cancel.is_cancelled();
         self.console.displayed = false;
+        self.console.took = Some(pending.started.elapsed());
         let outcome = result
             .map_err(|error| {
                 let ScriptError::Source(diagnostic) = error else {
@@ -3666,7 +3815,7 @@ impl ScriptPanel {
                     if matches!(pending.purpose, Purpose::Run | Purpose::Inspect)
                         && !pending.cancel.is_cancelled()
                     {
-                        self.console.record(&[], &message, true);
+                        self.console.record_failure(Default::default(), &message);
                     }
                     return message;
                 };
@@ -3688,7 +3837,7 @@ impl ScriptPanel {
                         {
                             let message =
                                 format!("Failed block {id} (generated JavaScript {diagnostic})");
-                            self.console.record(&diagnostic.log, &message, true);
+                            self.console.record_failure((&diagnostic).into(), &message);
                             self.review.as_mut().expect("verified review").failed_block =
                                 Some(id.clone());
                             if let Some(draft) = &mut self.draft {
@@ -3698,7 +3847,7 @@ impl ScriptPanel {
                         }
                     } else if review.mark_source_error(line) {
                         self.console
-                            .record(&diagnostic.log, &diagnostic.to_string(), true);
+                            .record_failure((&diagnostic).into(), &diagnostic.to_string());
                         if let Some(draft) = &mut self.draft {
                             draft.mark_error(line);
                         }
@@ -3814,6 +3963,9 @@ impl ScriptPanel {
                 }
             });
         if let Some(active) = midi {
+            if outcome.is_err() && !cancelled {
+                active.take_back(session);
+            }
             self.midi_runs
                 .finish(active, stamp, session.stamp(), outcome.is_ok());
         }

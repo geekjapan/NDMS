@@ -172,9 +172,10 @@ fn f0859_armed_recording_monitors_all_available_lanes_but_keeps_raw_channels() {
         assert_eq!(
             pcm,
             [if index == 0 {
-                [0.125, -0.1875]
+                // Nota RenderSessionAndMonitor.cpp:277-289 copies monitored input unscaled.
+                [0.5, -0.75]
             } else {
-                [0.03125; 2]
+                [0.125; 2]
             }; 512]
         );
     }
@@ -514,4 +515,275 @@ fn f0859_armed_auto_meters_only_the_approved_port_without_sending_input_to_maste
         &ctx,
     );
     assert!(app.recording.monitor.port().is_none());
+}
+
+/// Neighbouring frames differ, and every value is exact in a take's file.
+fn known(frames: usize, step: usize) -> Vec<[f32; 2]> {
+    (0..frames)
+        .map(|index| {
+            let value = (index * step % 1021) as f32 / 4096.0;
+            [value, 0.25 - value]
+        })
+        .collect()
+}
+
+fn pair(left: u16) -> ndms_io::ChannelPair {
+    ndms_io::ChannelPair {
+        left,
+        right: left + 1,
+    }
+}
+
+/// A take from a synthetic input while a device with six outputs plays into memory.
+type RecordedTrack = (usize, Vec<[f32; 2]>);
+
+struct RoutedTake {
+    ctx: Context,
+    app: Desktop,
+    clock: stepped::SteppedClock,
+    writer: ndms_io::InputWriter,
+    signal: Vec<[f32; 2]>,
+    heard: Vec<[f32; 6]>,
+}
+
+impl RoutedTake {
+    const DEVICE: &str = "test:six";
+    const BLOCK: usize = 512;
+
+    /// Main plays on outputs 1 and 2 and Cue on 3 and 4 when the take starts.
+    fn start(root: &std::path::Path, document: ProjectDocument, blocks: usize) -> Self {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(root.join("takes"));
+        let writer = app.recording.use_synthetic_audio("mic", 2);
+        app.recording.settings.multi_audio_routes = true;
+        let clock = stepped::SteppedClock::connect_device(&mut app, Self::DEVICE, 6);
+        let mut take = Self {
+            ctx,
+            app,
+            clock,
+            writer,
+            signal: known(blocks * Self::BLOCK, 5),
+            heard: Vec::new(),
+        };
+        take.route(0, Some(2));
+        take.app
+            .dispatch(Action::Recording(RecordingAction::Start), &take.ctx);
+        take.app.recording_tick(&take.ctx);
+        take.expect_running();
+        take
+    }
+
+    fn expect_running(&self) {
+        assert!(
+            matches!(&self.app.recording.phase, Phase::Capturing(capture) if !capture.stopping()),
+            "{:?}",
+            self.app.recording.message
+        );
+        let notice = self.app.notice.as_ref().map(|notice| &notice.message);
+        assert_eq!(notice, None);
+    }
+
+    fn route(&mut self, main: u16, cue: Option<u16>) {
+        let pairs = crate::playback::OutputPairs {
+            main: pair(main),
+            cue: cue.map(pair),
+        };
+        self.app.dispatch(
+            Action::SetOutputPairs(Self::DEVICE.into(), pairs),
+            &self.ctx,
+        );
+    }
+
+    /// Render and record the next blocks. The input arrives in step with the output.
+    fn play(&mut self, blocks: usize) {
+        for _ in 0..blocks {
+            self.clock.step();
+            let block = self.clock.block().chunks_exact(6);
+            let first = self.heard.len();
+            self.heard
+                .extend(block.map(|frame| <[f32; 6]>::try_from(frame).unwrap()));
+            let host = match &self.app.recording.phase {
+                Phase::Capturing(capture) if first == 0 => capture.test_take_host_time().unwrap(),
+                _ => stepped::host_time(),
+            };
+            let input = self.signal[first..self.heard.len()].as_flattened();
+            self.writer.push(first as i64, host, input);
+            self.app.recording_tick(&self.ctx);
+            self.expect_running();
+        }
+    }
+
+    /// End the take and return what the device played and what each armed track recorded.
+    fn stop(mut self) -> (Vec<[f32; 6]>, Vec<RecordedTrack>) {
+        assert_eq!(self.heard.len(), self.signal.len());
+        arrangement_tests::stop_take(&mut self.app, &self.ctx);
+        let Phase::Review(review) = &self.app.recording.phase else {
+            panic!("{:?}", self.app.recording.message)
+        };
+        let report = &review.report;
+        assert_eq!(report.problem, None);
+        assert_eq!((report.device_lost, report.bus_dropped), (0, 0));
+        let [take] = review.recording.takes() else {
+            panic!("the take was split")
+        };
+        assert_eq!(
+            (take.start_frame, take.frame_count),
+            (0, self.signal.len() as u64)
+        );
+        let tracks = take.audio.iter().map(|lane| {
+            assert_eq!(lane.missing_frames, 0, "track {}", lane.track);
+            (lane.track, Audio::read(&lane.path).unwrap().frames)
+        });
+        (self.heard, tracks.collect())
+    }
+}
+
+/// Nota stores new pairs at any time and hands them to the running device: OutputSetupAccess.cs
+/// lines 34 to 43 and 53 to 61, AudioSessionManager.cpp lines 438 to 444 and OutputRouting.h
+/// lines 121 to 125, which read them once in each callback.
+#[test]
+fn f0031_main_and_cue_move_to_other_outputs_during_a_take_without_a_break() {
+    const BLOCKS: usize = 30;
+    let root = tempfile::tempdir().unwrap();
+    for (name, step) in [("main.wav", 7), ("cue.wav", 11)] {
+        Audio {
+            sample_rate: 48_000,
+            frames: known(48_000, step),
+        }
+        .write_wav(&root.path().join(name))
+        .unwrap();
+    }
+    let clip =
+        |sample: &str| json!([{"sample":sample,"startBeat":0,"lengthFrames":48_000,"gain":1}]);
+    let document = ProjectDocument::new()
+        .with_asset_roots(&[root.path().to_owned()])
+        .unwrap()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"type":0,"audioClips":clip("main.wav")},
+                {"type":0,"volume":0.0,"cue":true,"audioClips":clip("cue.wav")},
+                {"type":0,"armed":true,"inputFirst":1,"inputWidth":2},
+                {"type":0,"armed":true,"recordInput":-1}
+            ]
+        }))
+        .unwrap();
+
+    // The same song on a device whose outputs nobody changes.
+    let (mut reference, mut device) = ndms_io::Output::open_stepped_device(
+        "test:reference",
+        6,
+        ndms_engine::Renderer::prepare(&document, 48_000).unwrap(),
+        ndms_realtime::GraphStamp {
+            generation: 1,
+            revision: 0,
+        },
+    );
+    assert!(reference.set_output_pairs(pair(0), Some(pair(2))));
+    device.step();
+    reference.control().play();
+    let mut buses = Vec::new();
+    for _ in 0..BLOCKS {
+        device.step();
+        let frames = device.block().chunks_exact(6);
+        buses.extend(frames.map(|frame| ([frame[0], frame[1]], [frame[2], frame[3]])));
+    }
+    for (index, (main, cue)) in buses.iter().enumerate().skip(1) {
+        let silent = [0.0; 2];
+        assert!(
+            *main != silent && *cue != silent,
+            "frame {index}: {main:?} {cue:?}"
+        );
+    }
+    assert!(buses.iter().any(|(main, cue)| main != cue));
+
+    let mut take = RoutedTake::start(root.path(), document, BLOCKS);
+    let mut expected = Vec::new();
+    for (blocks, main, cue) in [
+        (8, 0, Some(2)),
+        (8, 4, Some(2)),
+        (8, 4, Some(0)),
+        (6, 2, None),
+    ] {
+        if !expected.is_empty() {
+            take.route(main, cue);
+        }
+        take.play(blocks);
+        let first = expected.len();
+        for (main_bus, cue_bus) in &buses[first..first + blocks * RoutedTake::BLOCK] {
+            let mut frame = [0.0; 6];
+            frame[usize::from(main)..][..2].copy_from_slice(main_bus);
+            if let Some(cue) = cue {
+                frame[usize::from(cue)..][..2].copy_from_slice(cue_bus);
+            }
+            expected.push(frame);
+        }
+    }
+    let signal = take.signal.clone();
+    let (heard, tracks) = take.stop();
+    for (index, (heard, expected)) in heard.iter().zip(&expected).enumerate() {
+        assert_eq!(heard, expected, "output frame {index}");
+    }
+    let master: Vec<_> = buses.iter().map(|(main, _)| *main).collect();
+    assert_eq!(tracks.len(), 2);
+    for (track, expected) in [(2, signal), (3, master)] {
+        let (_, recorded) = tracks.iter().find(|(index, _)| *index == track).unwrap();
+        assert_eq!(recorded.len(), expected.len());
+        for (index, (recorded, expected)) in recorded.iter().zip(&expected).enumerate() {
+            assert_eq!(recorded, expected, "track {track}, recorded frame {index}");
+        }
+    }
+}
+
+/// The metronome follows its picker during a take too (PreferencesWindow.Outputs.cs lines 142
+/// to 147). A device that does not play the take still waits for its end.
+#[test]
+fn f0031_the_click_moves_to_cue_during_a_take_and_other_devices_wait() {
+    const BLOCKS: usize = 30;
+    let root = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":240,"metronomeOn":true},
+            "tracks":[{"type":0,"armed":true,"inputFirst":1,"inputWidth":2}]
+        }))
+        .unwrap();
+    let mut take = RoutedTake::start(root.path(), document, BLOCKS);
+    take.play(8);
+    let click = crate::playback::ClickOutput {
+        destination: ndms_engine::ClickDestination::Cue,
+        db: 0,
+    };
+    let device = RoutedTake::DEVICE.to_owned();
+    take.app
+        .dispatch(Action::SetClickOutput(device, click), &take.ctx);
+    take.expect_running();
+    let other = || "test:other".to_owned();
+    for action in [
+        Action::SetOutputPairs(other(), Default::default()),
+        Action::SetClickOutput(other(), click),
+        Action::OutputBuffer(Some(128)),
+    ] {
+        take.app.dispatch(action, &take.ctx);
+        let notice = take.app.notice.take().expect("a reason to wait");
+        assert_eq!(
+            notice.message,
+            "Finish recording before changing the audio output."
+        );
+    }
+    take.play(BLOCKS - 8);
+    let signal = take.signal.clone();
+    let (heard, tracks) = take.stop();
+    // One beat is 12,000 frames, so the second click starts after the change.
+    let loud = |outputs: std::ops::Range<usize>, frames: std::ops::Range<usize>| {
+        heard[frames]
+            .iter()
+            .any(|frame| frame[outputs.clone()].iter().any(|sample| *sample != 0.0))
+    };
+    let changed = 8 * RoutedTake::BLOCK;
+    assert!(loud(0..2, 0..changed) && !loud(2..6, 0..changed));
+    assert!(loud(2..4, 12_000..heard.len()));
+    assert!(!loud(0..2, changed..heard.len()) && !loud(4..6, changed..heard.len()));
+    assert!(tracks == [(0, signal)], "the take is not the input signal");
 }

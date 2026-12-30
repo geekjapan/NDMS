@@ -7,22 +7,23 @@ use std::time::{Duration, Instant};
 
 use ndms_session::TrackKind;
 use rquickjs::{
-    Context, Ctx, Error, Exception, Function, IntoJs, Object, Runtime, Value, context::EvalOptions,
+    Context, Ctx, Error, Exception, Function, IntoJs, Object, Persistent, Runtime, Value,
+    context::EvalOptions,
 };
 use serde::Deserialize;
 
 use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::playback::{SESSION_OPERATIONS, session_action};
-use crate::process::read_bounded;
+use crate::process::{read_bounded, read_frame, write_frame};
 use crate::project_view::ProjectView;
 use crate::sample_info::{library as project_samples, publication as sample_publication};
 use crate::track_inputs::{self, InputChange};
 use crate::track_order::TrackOrder;
 use crate::wire::{
     DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, Failure, GrantedEdit, MAX_ARGUMENTS,
-    MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request,
-    RunMode,
+    MAX_BATCH_ITEMS, MAX_EDIT_BYTES, MAX_EDITS, MAX_OUTPUT, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS,
+    Outcome, Output, READ_OPERATIONS, Request, RunMode, UserTool,
 };
 use crate::{Fingerprint, ListenerSpec, PlaybackAction, StopMode, ToolAccess, ToolDeclaration};
 
@@ -33,12 +34,13 @@ mod user_tools;
 
 const STACK_BYTES: usize = 128 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
-const MAX_LOG_BYTES: usize = 16 * 1024;
+const MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_LOG_LINES: usize = 4096;
+const LOG_FULL: &str = "The log is full. Later lines are not shown.";
 // A complete factory preset listing fits within the existing bounded reply.
 const MAX_RESULT_BYTES: usize = MAX_RESPONSE / 2;
 const MAX_OPERATION_BYTES: usize = 512;
-const MAX_RHYTHM_OPERATION_BYTES: usize = 4 * 1024;
-const MAX_TWIN_OPERATION_BYTES: usize = 20 * 1024;
+const MAX_EDIT_OPERATION_BYTES: usize = 64 * 1024;
 
 // Array edits share the run's reply budget. Leave room for JSON field names,
 // decimal values and (for sections) escaped UTF-8 names.
@@ -58,13 +60,14 @@ fn batch_limit(operation: &str) -> Option<BatchLimit> {
         "set_clip_controller" => ("points", MAX_CONTROLLER_POINTS_PER_CLIP, MAX_RESPONSE),
         "set_automation_points" => (
             "points",
-            ndms_session::MAX_BUILTIN_AUTOMATION_POINTS,
-            32 * 1024,
+            ndms_session::MAX_AUTOMATION_EDIT_POINTS,
+            MAX_RESPONSE,
         ),
-        "set_sections" => ("sections", MAX_EDITS, 256 * 1024),
-        "set_device_params" => ("raw", MAX_EDITS, 64 * 1024),
-        "group_tracks" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 16),
-        "consolidate_clips" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 128),
+        "set_sections" => ("sections", MAX_BATCH_ITEMS, MAX_RESPONSE),
+        "set_device_params" => ("raw", MAX_BATCH_ITEMS, MAX_EDIT_OPERATION_BYTES),
+        "group_tracks" | "consolidate_clips" => {
+            ("trackIds", MAX_BATCH_ITEMS, MAX_EDIT_OPERATION_BYTES)
+        }
         _ => return None,
     };
     Some(BatchLimit {
@@ -78,17 +81,77 @@ fn batch_limit(operation: &str) -> Option<BatchLimit> {
 pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
     let input = read_bounded(input, MAX_REQUEST)?;
     let request: Request = serde_json::from_slice(&input).map_err(io::Error::other)?;
-    let outcome = evaluate(request, Instant::now);
-    let mut response = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
-    if response.len() > MAX_RESPONSE {
-        response = serde_json::to_vec(&Outcome::<Failure>::Err(
-            "response size limit reached".into(),
-        ))?;
-    }
-    output.write_all(&response)
+    output.write_all(&reply(evaluate(request, Instant::now))?)
 }
 
-fn evaluate(mut request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
+/// Answer one listening script's events until the host closes the pipe. The interpreter lasts, so
+/// top-level variables keep their values between events (Nota ScriptHost.Listeners.cs 151-176).
+/// `deadline` starts a watchdog before each event and stops it after the reply.
+pub fn serve_listener(
+    mut input: impl Read,
+    mut output: impl Write,
+    mut deadline: impl FnMut(bool) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut engine: Option<Engine> = None;
+    while let Some(frame) = read_frame(&mut input, MAX_REQUEST)? {
+        deadline(true)?;
+        let request: Request = serde_json::from_slice(&frame).map_err(io::Error::other)?;
+        drop(frame);
+        let outcome = answer(&mut engine, request, Instant::now);
+        write_frame(&mut output, &reply(outcome)?)?;
+        deadline(false)?;
+    }
+    Ok(())
+}
+
+/// One event of a listening script, in the interpreter that the earlier events left.
+fn answer(
+    engine: &mut Option<Engine>,
+    request: Request,
+    clock: fn() -> Instant,
+) -> Outcome<Failure> {
+    let outcome = check_request(&request).and_then(|()| {
+        if !matches!(request.mode, RunMode::Event { .. }) {
+            return Err("invalid worker request".into());
+        }
+        if engine
+            .as_ref()
+            .is_none_or(|engine| !engine.serves(&request))
+        {
+            // Release the previous heap before the next interpreter takes its own.
+            *engine = None;
+            *engine = Some(Engine::new(&request, clock)?);
+        }
+        engine.as_mut().expect("listening engine").run(request)
+    });
+    // Start over when the script did not load, or left a job that would run in a later event.
+    engine.take_if(|engine| engine.finish.is_none() || engine.runtime.is_job_pending());
+    outcome
+}
+
+fn reply(outcome: Outcome<Failure>) -> io::Result<Vec<u8>> {
+    let response = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
+    if response.len() > MAX_OUTPUT {
+        return Ok(serde_json::to_vec(&Outcome::<Failure>::Err(
+            "response size limit reached".into(),
+        ))?);
+    }
+    Ok(response)
+}
+
+fn evaluate(request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
+    check_request(&request)?;
+    if matches!(request.mode, RunMode::CheckSyntax) {
+        let engine = Engine::new(&request, clock)?;
+        engine
+            .context
+            .with(|ctx| syntax::compile(&ctx, &request.source))?;
+        return Ok(Output::default());
+    }
+    Engine::new(&request, clock)?.run(request)
+}
+
+fn check_request(request: &Request) -> Result<(), Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if request.project.host_replies.len() > crate::MAX_HOST_REQUESTS
         || !request.arguments.is_object()
@@ -156,8 +219,7 @@ fn evaluate(mut request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
     {
         return Err("invalid worker request".into());
     }
-    let arguments = request.arguments.to_string();
-    if arguments.len() > MAX_ARGUMENTS {
+    if request.arguments.to_string().len() > MAX_ARGUMENTS {
         return Err("tool arguments exceeded their size limit".into());
     }
     if request.project.can_annotate_versions
@@ -167,52 +229,110 @@ fn evaluate(mut request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
     {
         return Err("invalid worker request".into());
     }
-    let listener = matches!(request.mode, RunMode::Event { .. });
-    let budget = Rc::new(ExecutionBudget {
-        clock,
-        running: Cell::new(None),
-        spent: Cell::new(Duration::ZERO),
-        timeout: request.mode.execution_limit(),
-        max_polls: if listener { 50 } else { 1000 },
-        polls: Cell::new(0),
-        exceeded: Cell::new(None),
-        heap: LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024),
-    });
-    let user_tools =
-        user_tools::Catalog::from_request(std::mem::take(&mut request.user_tools), &request.mode)?;
-    let runtime = budget.runtime().map_err(|error| error.to_string())?;
-    let context = Context::full(&runtime).map_err(|error| error.to_string())?;
-    if matches!(request.mode, RunMode::CheckSyntax) {
-        context.with(|ctx| syntax::compile(&ctx, &request.source))?;
-        return Ok(Output::default());
-    }
-    let state = Rc::new(RefCell::new(Staging {
-        budget: Some(budget.clone()),
-        allow_edits: matches!(request.mode, RunMode::Run),
-        local_run: matches!(request.mode, RunMode::Run),
-        accepting_declarations: true,
-        listener,
-        user_tools,
-        ..Staging::default()
-    }));
-    let max_line = syntax::source_line_limit(&request.source);
-    let result = context.with(|ctx| {
-        let reader = syntax::error_reader(&ctx).map_err(|error| error.to_string())?;
-        execute(&ctx, request, state.clone(), &budget).map_err(|error| {
-            syntax::diagnostic(&ctx, &reader, error, max_line, 512, "JavaScript exception")
+    Ok(())
+}
+
+/// One interpreter and the script it has loaded.
+struct Engine {
+    // Values are released before the context and runtime that own them.
+    finish: Option<Persistent<Function<'static>>>,
+    context: Context,
+    runtime: Runtime,
+    state: Rc<RefCell<Staging>>,
+    budget: Rc<ExecutionBudget>,
+    source: String,
+    tools: Vec<UserTool>,
+    samples: bool,
+}
+
+impl Engine {
+    fn new(request: &Request, clock: fn() -> Instant) -> Result<Self, String> {
+        let listener = matches!(request.mode, RunMode::Event { .. });
+        let budget = Rc::new(ExecutionBudget {
+            clock,
+            running: Cell::new(None),
+            spent: Cell::new(Duration::ZERO),
+            timeout: request.mode.execution_limit(),
+            max_polls: if listener { 50 } else { 1000 },
+            polls: Cell::new(0),
+            exceeded: Cell::new(None),
+            heap: LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024),
+        });
+        let runtime = budget.runtime().map_err(|error| error.to_string())?;
+        let context = Context::full(&runtime).map_err(|error| error.to_string())?;
+        Ok(Self {
+            finish: None,
+            context,
+            runtime,
+            state: Rc::default(),
+            budget,
+            source: request.source.clone(),
+            tools: request.user_tools.clone(),
+            samples: request.project.shared_samples.is_some(),
         })
-    });
+    }
+
+    /// Whether the loaded script and the operations it was given still match.
+    fn serves(&self, request: &Request) -> bool {
+        self.source == request.source
+            && self.tools == request.user_tools
+            && self.samples == request.project.shared_samples.is_some()
+    }
+
+    fn run(&mut self, mut request: Request) -> Outcome<Failure> {
+        let listener = matches!(request.mode, RunMode::Event { .. });
+        self.budget.reset();
+        let tools = std::mem::take(&mut request.user_tools);
+        let user_tools = user_tools::Catalog::from_request(tools, &request.mode)?;
+        let (declaration, listeners) = {
+            let mut loaded = self.state.borrow_mut();
+            (
+                loaded.declaration.take(),
+                std::mem::take(&mut loaded.listeners),
+            )
+        };
+        self.state.replace(Staging {
+            budget: Some(self.budget.clone()),
+            allow_edits: matches!(request.mode, RunMode::Run),
+            local_run: matches!(request.mode, RunMode::Run),
+            accepting_declarations: self.finish.is_none(),
+            listener,
+            user_tools,
+            declaration,
+            listeners,
+            ..Staging::default()
+        });
+        let max_line = syntax::source_line_limit(&request.source);
+        let Self {
+            finish,
+            context,
+            runtime,
+            state,
+            budget,
+            ..
+        } = self;
+        let result = context.with(|ctx| {
+            let reader = syntax::error_reader(&ctx).map_err(|error| error.to_string())?;
+            execute(&ctx, request, state, finish, budget).map_err(|error| {
+                syntax::diagnostic(&ctx, &reader, error, max_line, 512, "JavaScript exception")
+            })
+        });
+        collect(runtime, budget, state, listener, result)
+    }
+}
+
+fn collect(
+    runtime: &Runtime,
+    budget: &ExecutionBudget,
+    state: &RefCell<Staging>,
+    listener: bool,
+    result: Result<serde_json::Value, Failure>,
+) -> Outcome<Failure> {
     if runtime.is_job_pending() {
         return Err("asynchronous jobs are unsupported".into());
     }
-    if budget.heap.exceeded.get() {
-        return Err("memory limit reached".into());
-    }
-    if let Some(reason) = budget.exceeded.get() {
+    if let Some(reason) = budget.failure() {
         return Err(reason.into());
-    }
-    if budget.elapsed() >= budget.timeout {
-        return Err("time limit reached".into());
     }
     let mut state = state.borrow_mut();
     if let Some(reason) = state.rejected {
@@ -221,10 +341,24 @@ fn evaluate(mut request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
             && let Err(Failure::Source(mut diagnostic)) = result
             && diagnostic.message == reason
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(&mut diagnostic);
             return Err(Failure::Source(diagnostic));
         }
         return Err(reason.into());
+    }
+    if let Some((message, reason)) = &state.refusal
+        && let Err(failure) = &result
+        && failure.message() == message
+    {
+        // The script did not catch it.
+        if state.local_run
+            && state.project.patch_diagnostics
+            && let Err(Failure::Source(mut diagnostic)) = result
+        {
+            state.give_log(&mut diagnostic);
+            return Err(Failure::Source(diagnostic));
+        }
+        return Err((*reason).into());
     }
     if (state.history.is_some() || state.transport_action.is_some())
         && (!state.edits.is_empty()
@@ -277,7 +411,7 @@ fn evaluate(mut request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
         if state.local_run
             && let Failure::Source(diagnostic) = &mut failure
         {
-            diagnostic.log = std::mem::take(&mut state.log);
+            state.give_log(diagnostic);
         }
         failure
     })?;
@@ -304,8 +438,18 @@ fn evaluate(mut request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
             .map(|used| used.into_iter().collect()),
         result,
         log: std::mem::take(&mut state.log),
-        declaration: state.declaration.take(),
-        listeners: std::mem::take(&mut state.listeners),
+        warnings: std::mem::take(&mut state.warnings),
+        // A listening script registers once and reports the same handlers with every event.
+        declaration: if listener {
+            state.declaration.clone()
+        } else {
+            state.declaration.take()
+        },
+        listeners: if listener {
+            state.listeners.clone()
+        } else {
+            std::mem::take(&mut state.listeners)
+        },
         stop_mode: state.stop_mode,
     })
 }
@@ -328,10 +472,19 @@ impl ExecutionBudget {
         self.spent.get() + running.map_or(Duration::ZERO, |since| (self.clock)() - since)
     }
 
-    /// Start to charge the script. Nota does so once its interpreter is ready, ScriptHost.cs
-    /// line 150, and again for each event, ScriptClock.cs line 26.
-    fn restart(&self) {
+    /// Each part of a listening session gets its own time and work. Its preparation is free.
+    fn reset(&self) {
         self.spent.set(Duration::ZERO);
+        self.running.set(None);
+        self.polls.set(0);
+        self.exceeded.set(None);
+        self.heap.exceeded.set(false);
+    }
+
+    /// Start to charge the script. Nota does so once its interpreter is ready, ScriptHost.cs
+    /// line 150, and again for each event, ScriptHost.Listeners.cs line 253.
+    fn restart(&self) {
+        self.reset();
         self.running.set(Some((self.clock)()));
     }
 
@@ -349,6 +502,15 @@ impl ExecutionBudget {
     fn uncharged<T>(self: &Rc<Self>, work: impl FnOnce() -> T) -> T {
         let _paused = self.clone().pause();
         work()
+    }
+
+    fn failure(&self) -> Option<&'static str> {
+        if self.heap.exceeded.get() {
+            Some("memory limit reached")
+        } else {
+            let late = || (self.elapsed() >= self.timeout).then_some("time limit reached");
+            self.exceeded.get().or_else(late)
+        }
     }
 
     fn charge_poll(&self) -> bool {
@@ -404,11 +566,22 @@ struct Staging {
     user_presets: Option<std::collections::BTreeMap<String, ndms_session::preset::PresetPatch>>,
     new_track_ids: Option<std::vec::IntoIter<u32>>,
     log: Vec<String>,
+    /// The lines of the log that `warn` wrote.
+    warnings: Vec<usize>,
     log_bytes: usize,
+    log_full: bool,
+    base: Option<Box<Checkpoint>>,
+    calls: Vec<StagedCall>,
+    /// The caller of an accepted edit while it is staged again.
+    replayed: Option<Caller>,
+    /// The last refusal a script could catch, with the reason to report if it did not.
+    refusal: Option<(String, &'static str)>,
     rejected: Option<&'static str>,
     allow_edits: bool,
     staged_kit_pads: usize,
     sample_frames: usize,
+    samples_shared: bool,
+    sample_catalog: Option<Rc<ndms_mcp::ApprovedSampleCatalog>>,
     staged_mosaic_programs: usize,
     local_run: bool,
     accepting_declarations: bool,
@@ -420,16 +593,215 @@ struct Staging {
 }
 
 impl Staging {
+    fn give_log(&mut self, diagnostic: &mut crate::SourceDiagnostic) {
+        diagnostic.log = std::mem::take(&mut self.log);
+        diagnostic.warnings = std::mem::take(&mut self.warnings);
+    }
+
     /// Leave a catalogue operation out of the time limit, CatalogBridge.cs line 115. Its arguments
     /// can run a getter of the script, so call this once they are encoded.
     fn operation(&self) -> Option<Paused> {
         self.budget.clone().map(ExecutionBudget::pause)
     }
 
-    fn reject<'js>(&mut self, ctx: &Ctx<'js>, reason: &'static str) -> Error {
+    /// A limit or a missing permission. It ends the run even if the script catches the error.
+    fn deny<'js>(&mut self, ctx: &Ctx<'js>, reason: &'static str) -> Error {
         self.rejected = Some(reason);
         Exception::throw_type(ctx, reason)
     }
+
+    /// An operation that cannot work. The script may catch this error and go on, as with the
+    /// NotaError of Nota's CatalogBridge.cs 176-186.
+    fn reject<'js>(&mut self, ctx: &Ctx<'js>, reason: &'static str) -> Error {
+        if OWNER_DECISIONS.contains(&reason) {
+            return self.deny(ctx, reason);
+        }
+        self.refuse(ctx, reason, reason)
+    }
+
+    fn access(&self) -> Option<ToolAccess> {
+        match self.replayed {
+            Some(caller) => caller.access,
+            None => self.declaration.as_ref().map(|tool| tool.can),
+        }
+    }
+
+    fn caller(&self, tool: Option<[u8; 16]>) -> Caller {
+        Caller {
+            tool,
+            access: self.access(),
+            allow_edits: self.allow_edits,
+            local_run: self.local_run,
+            accepting_declarations: self.accepting_declarations,
+        }
+    }
+
+    /// Act for another caller, or for the current one again.
+    fn act_as(&mut self, caller: Caller, replayed: bool) {
+        self.allow_edits = caller.allow_edits;
+        self.local_run = caller.local_run;
+        self.accepting_declarations = caller.accepting_declarations;
+        self.replayed = replayed.then_some(caller);
+    }
+
+    fn refuse<'js>(&mut self, ctx: &Ctx<'js>, message: &str, reason: &'static str) -> Error {
+        self.refusal = Some((message.into(), reason));
+        Exception::throw_type(ctx, message)
+    }
+}
+
+/// Refusals that come from what the owner allowed for this run, and not from the project.
+const OWNER_DECISIONS: &[&str] = &[
+    "MIDI output role assignment requires a stopped local tool run",
+    "sample is not approved for this local run",
+    "sampleFile is unavailable in scripts",
+    "track input edits require a local change tool run",
+    "unknown or unapproved MIDI output for stopped local tool",
+    "unknown shared instrument plug-in index",
+];
+
+/// What the script or user tool that stages an edit may do.
+#[derive(Clone, Copy)]
+struct Caller {
+    tool: Option<[u8; 16]>,
+    access: Option<ToolAccess>,
+    allow_edits: bool,
+    local_run: bool,
+    accepting_declarations: bool,
+}
+
+/// An accepted edit, kept to build the staged project again without a refused one.
+struct StagedCall {
+    caller: Caller,
+    operation: String,
+    arguments: String,
+}
+
+/// The staged project before the calls that may have to be undone.
+#[derive(Clone)]
+struct Checkpoint {
+    edits: Vec<Edit>,
+    edit_argument_bytes: usize,
+    granted_edits: Vec<GrantedEdit>,
+    arrangement: Arrangement,
+    project: ProjectView,
+    plugin_catalog: crate::plugin_edits::Catalog,
+    new_track_ids: Option<std::vec::IntoIter<u32>>,
+    staged_kit_pads: usize,
+    sample_frames: usize,
+    staged_mosaic_programs: usize,
+}
+
+impl Checkpoint {
+    fn take(state: &Staging) -> Self {
+        Self {
+            edits: state.edits.clone(),
+            edit_argument_bytes: state.edit_argument_bytes,
+            granted_edits: state.granted_edits.clone(),
+            arrangement: state.arrangement.clone(),
+            project: state.project.clone(),
+            plugin_catalog: state.plugin_catalog.clone(),
+            new_track_ids: state.new_track_ids.clone(),
+            staged_kit_pads: state.staged_kit_pads,
+            sample_frames: state.sample_frames,
+            staged_mosaic_programs: state.staged_mosaic_programs,
+        }
+    }
+
+    fn restore(self, state: &mut Staging) {
+        state.edits = self.edits;
+        state.edit_argument_bytes = self.edit_argument_bytes;
+        state.granted_edits = self.granted_edits;
+        state.arrangement = self.arrangement;
+        state.project = self.project;
+        state.plugin_catalog = self.plugin_catalog;
+        state.new_track_ids = self.new_track_ids;
+        state.staged_kit_pads = self.staged_kit_pads;
+        state.sample_frames = self.sample_frames;
+        state.staged_mosaic_programs = self.staged_mosaic_programs;
+    }
+}
+
+/// Stage one edit. A refused edit leaves nothing behind.
+#[inline(never)]
+fn stage_call<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    call: StagedCall,
+) -> rquickjs::Result<Value<'js>> {
+    if state.base.is_none() {
+        state.base = Some(Box::new(Checkpoint::take(state)));
+    }
+    let result = apply_call(ctx.clone(), state, &call);
+    if result.is_ok() {
+        state.calls.push(call);
+    } else {
+        undo_calls(&ctx, state, state.calls.len())?;
+    }
+    result
+}
+
+/// Keep the first `kept` accepted edits of this run and drop whatever came after them.
+#[inline(never)]
+fn undo_calls(ctx: &Ctx<'_>, state: &mut Staging, kept: usize) -> rquickjs::Result<()> {
+    if state.rejected.is_some() {
+        return Ok(());
+    }
+    let Some(base) = state.base.take() else {
+        return Ok(());
+    };
+    // The refusal waits in the interpreter while the kept edits produce their replies again.
+    let refusal = ctx.catch();
+    let mut calls = std::mem::take(&mut state.calls);
+    calls.truncate(kept);
+    let nested = state.user_tools.is_running();
+    let again = nested.then(|| base.clone());
+    base.restore(state);
+    let current = state.caller(None);
+    for call in &calls {
+        state.act_as(call.caller, true);
+        let staged = apply_call(ctx.clone(), state, call);
+        state.act_as(current, false);
+        if staged.is_err() {
+            let _ = ctx.catch();
+            return Err(state.deny(ctx, "accepted edits could not be staged again"));
+        }
+    }
+    if let Some(base) = again {
+        // An outer tool may still fail and take these edits back too.
+        state.base = Some(base);
+        state.calls = calls;
+    }
+    ctx.throw(refusal);
+    Ok(())
+}
+
+fn apply_call<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    call: &StagedCall,
+) -> rquickjs::Result<Value<'js>> {
+    let start = state.edits.len();
+    let value = stage_operation(ctx, state, call.operation.clone(), &call.arguments)?;
+    // An event may only change restorable values, whoever does it.
+    if let Some(tool_id) = call.caller.tool
+        && !state.listener
+    {
+        let Staging {
+            edits,
+            granted_edits,
+            ..
+        } = state;
+        granted_edits.extend(
+            edits
+                .iter()
+                .enumerate()
+                .skip(start)
+                .filter(|(_, edit)| edit.requires_change_tool())
+                .map(|(index, _)| GrantedEdit { index, tool_id }),
+        );
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -521,24 +893,23 @@ fn stage_edit<'js>(
     if edit.destructive_operation().is_some()
         && (state.listener
             || state.accepting_declarations
-            || state.declaration.as_ref().map(|tool| tool.can) != Some(ToolAccess::Destroy))
+            || state.access() != Some(ToolAccess::Destroy))
     {
-        return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
-    }
-    if edit.requires_change_tool()
-        && (state.listener || (state.accepting_declarations && edit.mosaic_import().is_none()))
-    {
-        return Err(state.reject(&ctx, "this edit requires a change tool run"));
+        return Err(state.deny(&ctx, "this edit requires a local destroy tool run"));
     }
     if state.listener && !edit.listener_edit() {
-        return Err(state.reject(&ctx, "listeners can only change restorable values"));
+        return Err(state.deny(&ctx, "listeners can only change restorable values"));
+    }
+    if edit.requires_change_tool() && state.accepting_declarations && edit.mosaic_import().is_none()
+    {
+        return Err(state.deny(&ctx, "this edit requires a change tool run"));
     }
     if let Some(output) = output {
         let serde_json::Value::String(output_uid) = output else {
-            return Err(state.reject(&ctx, "expected an approved MIDI output handle"));
+            return Err(state.deny(&ctx, "expected an approved MIDI output handle"));
         };
         if state.edits.len() + 2 > MAX_EDITS {
-            return Err(state.reject(&ctx, "edit size or count limit reached"));
+            return Err(state.deny(&ctx, "edit size or count limit reached"));
         }
         let Some(serde_json::Value::String(role)) =
             stage_project_edit(state, edit).map_err(|reason| state.reject(&ctx, reason))?
@@ -561,8 +932,7 @@ fn stage_edit<'js>(
             .project
             .stage_device_parameters(*device, &values, raw)
             .map_err(|reason| {
-                state.rejected = Some("invalid built-in device parameter edit");
-                Exception::throw_type(&ctx, &reason)
+                state.refuse(&ctx, &reason, "invalid built-in device parameter edit")
             })?;
         state.project.sidechains.device_parameters(*device, raw);
         state.edits.push(edit);
@@ -601,11 +971,11 @@ fn stage_other_edit<'js>(
     if (assignment.is_some() || destination.is_some())
         && (!state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             ))
     {
-        return Err(state.reject(&ctx, "sample import requires a local change tool"));
+        return Err(state.deny(&ctx, "sample import requires a local change tool"));
     }
     if destination.is_some() {
         state.edits.push(edit);
@@ -617,7 +987,7 @@ fn stage_other_edit<'js>(
             .track
             .or_else(|| state.new_track_ids.as_mut().and_then(Iterator::next))
         else {
-            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+            return Err(state.deny(&ctx, "track creation exceeds its limit"));
         };
         assignment
             .stage(
@@ -637,11 +1007,11 @@ fn stage_other_edit<'js>(
     if let Some(kit) = crate::factory_kits::KitTrack::from_edit(&edit) {
         if !state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "factory kits require a local change tool run"));
+            return Err(state.deny(&ctx, "factory kits require a local change tool run"));
         }
         use crate::factory_kits::Destination;
         let kit = match kit {
@@ -660,7 +1030,7 @@ fn stage_other_edit<'js>(
                 .new_track_ids
                 .as_mut()
                 .and_then(Iterator::next)
-                .ok_or_else(|| state.reject(&ctx, "track creation exceeds its limit"))?,
+                .ok_or_else(|| state.deny(&ctx, "track creation exceeds its limit"))?,
             Destination::Existing(track) => track,
         };
         let pads = kit
@@ -679,11 +1049,11 @@ fn stage_other_edit<'js>(
     if matches!(edit, Edit::AddPluginParamAutomation { .. }) {
         if !state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
+            return Err(state.deny(&ctx, "plug-in edits require a local change tool run"));
         }
         let grant = state
             .plugin_catalog
@@ -706,11 +1076,11 @@ fn stage_other_edit<'js>(
     if let Some(action) = crate::plugin_edits::Action::from_edit(&edit) {
         if !state.local_run
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
+            return Err(state.deny(&ctx, "plug-in edits require a local change tool run"));
         }
         let staged = action
             .stage(
@@ -742,7 +1112,7 @@ fn stage_other_edit<'js>(
     {
         let local_change = state.local_run
             && matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             );
         change
@@ -753,7 +1123,7 @@ fn stage_other_edit<'js>(
     }
     if let Edit::GroupTracks { ref track_ids } = edit {
         let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
-            return Err(state.reject(&ctx, "group creation exceeds its limit"));
+            return Err(state.deny(&ctx, "group creation exceeds its limit"));
         };
         let Staging {
             project,
@@ -767,13 +1137,13 @@ fn stage_other_edit<'js>(
     }
     if let Some((kind, name)) = edit.new_track() {
         if state.new_track_ids.is_none() {
-            return Err(state.reject(&ctx, "track creation requires a tool run"));
+            return Err(state.deny(&ctx, "track creation requires a tool run"));
         }
         if kind == TrackKind::Return && !state.project.has_return_slot() {
             return 0_u32.into_js(&ctx);
         }
         let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
-            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+            return Err(state.deny(&ctx, "track creation exceeds its limit"));
         };
         let instrument = match edit {
             Edit::AddInstrumentTrack { kind } => Some(kind),
@@ -814,13 +1184,13 @@ fn stage_mosaic_load<'js>(
     state: &mut Staging,
     edit: Edit,
 ) -> rquickjs::Result<Value<'js>> {
-    let allowed = match state.declaration.as_ref().map(|tool| tool.can) {
+    let allowed = match state.access() {
         None => edit.mosaic_import().is_some(),
         Some(ToolAccess::Change | ToolAccess::Destroy) => !state.accepting_declarations,
         Some(ToolAccess::Read) => false,
     };
     if !state.local_run || !allowed {
-        return Err(state.reject(&ctx, "Mosaic loads require local change permission"));
+        return Err(state.deny(&ctx, "Mosaic loads require local change permission"));
     }
     if let Some(args) = edit.multisample_args() {
         let catalog = state
@@ -830,13 +1200,10 @@ fn stage_mosaic_load<'js>(
             .and_then(|snapshot| {
                 serde_json::from_str::<ndms_mcp::ScriptMultisampleCatalog>(snapshot).ok()
             })
-            .ok_or_else(|| {
-                state.reject(&ctx, "select a published sample collection for this run")
-            })?;
-        let (report, program) = catalog.project(args).map_err(|reason| {
-            state.rejected = Some("invalid multisample request");
-            Exception::throw_type(&ctx, &reason)
-        })?;
+            .ok_or_else(|| state.deny(&ctx, "select a published sample collection for this run"))?;
+        let (report, program) = catalog
+            .project(args)
+            .map_err(|reason| state.refuse(&ctx, &reason, "invalid multisample request"))?;
         let Some(program) = program else {
             return ctx.json_parse(serialize(&report)?);
         };
@@ -845,7 +1212,7 @@ fn stage_mosaic_load<'js>(
             .iter()
             .any(|edit| matches!(edit, Edit::CreateMultisample { .. }))
         {
-            return Err(state.reject(
+            return Err(state.deny(
                 &ctx,
                 "only one multisample apply is permitted per reviewed run",
             ));
@@ -888,19 +1255,32 @@ fn stage_preset<'js>(
         && (!state.local_run
             || state.user_presets.is_none()
             || !matches!(
+                state.access(),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            ))
+    {
+        return Err(state.deny(
+            &ctx,
+            "user preset edits require an approved local change tool run",
+        ));
+    }
+    if request.mosaic_sound().is_some()
+        && (!state.local_run
+            || !matches!(
                 state.declaration.as_ref().map(|tool| tool.can),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             ))
     {
         return Err(state.reject(
             &ctx,
-            "user preset edits require an approved local change tool run",
+            "factory Mosaic presets require an approved local change tool run",
         ));
     }
     let result = request
         .stage(
             &mut state.project,
             &mut state.arrangement,
+            &mut state.staged_mosaic_programs,
             || state.new_track_ids.as_mut().and_then(Iterator::next),
             |reference| state.user_presets.as_ref()?.get(reference).cloned(),
         )
@@ -1020,6 +1400,7 @@ fn stage_project_edit(
             serde_json::Value::Null
         }));
     }
+    state.project.check(&edit)?;
     let bpm = state.project.transport.bpm;
     let result = state.arrangement.stage(&edit, bpm)?;
     if let crate::arrangement::EditResult::ClipMoved(moved) = &result {
@@ -1043,7 +1424,7 @@ fn stage_operation<'js>(
     arguments: &str,
 ) -> rquickjs::Result<Value<'js>> {
     if !state.allow_edits {
-        return Err(state.reject(&ctx, "edit needs change capability"));
+        return Err(state.deny(&ctx, "edit needs change capability"));
     }
     let twin = matches!(
         operation.as_str(),
@@ -1056,23 +1437,17 @@ fn stage_operation<'js>(
     );
     let rhythm = crate::rhythm::is_edit(&operation);
     let batch = batch_limit(&operation);
-    let max_bytes = if twin {
-        MAX_TWIN_OPERATION_BYTES
-    } else if rhythm {
-        MAX_RHYTHM_OPERATION_BYTES
-    } else {
-        batch
-            .as_ref()
-            .map_or(MAX_OPERATION_BYTES, |limit| limit.bytes)
-    };
+    let max_bytes = batch
+        .as_ref()
+        .map_or(MAX_EDIT_OPERATION_BYTES, |limit| limit.bytes);
     if arguments.len() > max_bytes || state.edits.len() >= MAX_EDITS {
-        return Err(state.reject(&ctx, "edit size or count limit reached"));
+        return Err(state.deny(&ctx, "edit size or count limit reached"));
     }
     // All nested tools use the same staging area. Charge after any getters
     // have finished and before allocating a second copy in the JSON parser.
     state.edit_argument_bytes += arguments.len();
-    if state.edit_argument_bytes > MAX_RESPONSE {
-        return Err(state.reject(&ctx, "total edit argument size limit reached"));
+    if state.edit_argument_bytes > MAX_EDIT_BYTES {
+        return Err(state.deny(&ctx, "total edit argument size limit reached"));
     }
     let Ok(mut fields) =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
@@ -1085,45 +1460,82 @@ fn stage_operation<'js>(
             .and_then(serde_json::Value::as_array)
             .is_some_and(|items| items.len() > limit.items)
     {
-        return Err(state.reject(&ctx, "edit item count limit reached"));
+        return Err(state.deny(&ctx, "edit item count limit reached"));
     }
     if crate::mosaic::is_edit(&operation) {
         if state.listener || state.accepting_declarations {
-            return Err(state.reject(&ctx, "this edit requires a change tool run"));
+            return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
-        let (track_id, edit) = crate::mosaic::parse(&operation, fields)
+        let (track_id, parsed) = crate::mosaic::parse(&operation, fields)
             .map_err(|reason| state.reject(&ctx, reason))?;
-        let summary = state
-            .project
-            .stage_mosaic(track_id, &edit)
-            .map_err(|reason| {
-                state.rejected = Some("invalid Mosaic edit");
-                Exception::throw_type(&ctx, &reason.to_string())
-            })?;
-        state.edits.push(Edit::Mosaic { track_id, edit });
-        return summary.into_js(&ctx);
+        match parsed {
+            crate::mosaic::ParsedEdit::Edit(edit) => {
+                let summary = state
+                    .project
+                    .stage_mosaic(track_id, &edit)
+                    .map_err(|reason| {
+                        state.refuse(&ctx, &reason.to_string(), "invalid Mosaic edit")
+                    })?;
+                state.edits.push(Edit::Mosaic { track_id, edit });
+                return summary.into_js(&ctx);
+            }
+            crate::mosaic::ParsedEdit::AddZone { path, changes } => {
+                if !state.local_run
+                    || !matches!(
+                        state.access(),
+                        Some(ToolAccess::Change | ToolAccess::Destroy)
+                    )
+                {
+                    return Err(state.deny(&ctx, "sample import requires a local change tool run"));
+                }
+                if state
+                    .project
+                    .sample_import
+                    .as_ref()
+                    .and_then(|source| source.preview_id(&path))
+                    .is_none()
+                {
+                    return Err(state.deny(&ctx, "sample is not approved for this local run"));
+                }
+                let mut used = state.sample_frames;
+                let mut preview = state.project.clone();
+                let summary = crate::sample_info::import::stage_mosaic_zone(
+                    &mut preview,
+                    track_id,
+                    &path,
+                    &changes,
+                    &mut used,
+                )
+                .map_err(|reason| state.reject(&ctx, reason))?;
+                state.project = preview;
+                state.sample_frames = used;
+                state.edits.push(Edit::AddMosaicZone {
+                    track_id,
+                    path,
+                    changes,
+                });
+                return summary.into_js(&ctx);
+            }
+        }
     }
     if rhythm {
-        let access = state.declaration.as_ref().map(|tool| tool.can);
+        let access = state.access();
         if state.listener
             || state.accepting_declarations
             || !matches!(access, Some(ToolAccess::Change | ToolAccess::Destroy))
         {
-            return Err(state.reject(&ctx, "this edit requires a change tool run"));
+            return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
         if crate::rhythm::is_control(&operation) {
             if operation == "remove_rhythm_voice_fx" && access != Some(ToolAccess::Destroy) {
-                return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+                return Err(state.deny(&ctx, "this edit requires a local destroy tool run"));
             }
             let (track_id, edit, mut result, voice) = ndms_mcp::parse_script_rhythm_control(
                 &operation,
                 serde_json::Value::Object(fields),
                 |id| state.project.rhythm_controls(id),
             )
-            .map_err(|reason| {
-                state.rejected = Some("invalid Rhythm control edit");
-                Exception::throw_type(&ctx, &reason)
-            })?;
+            .map_err(|reason| state.refuse(&ctx, &reason, "invalid Rhythm control edit"))?;
             if let Some(edit) = edit {
                 let staged = state
                     .project
@@ -1137,8 +1549,7 @@ fn stage_operation<'js>(
                         .project
                         .rhythm_control_summary(track_id, voice)
                         .map_err(|reason| {
-                            state.rejected = Some("invalid Rhythm control result");
-                            Exception::throw_type(&ctx, &reason)
+                            state.refuse(&ctx, &reason, "invalid Rhythm control result")
                         })?;
                 } else if result.is_null() {
                     result = staged;
@@ -1149,17 +1560,14 @@ fn stage_operation<'js>(
         }
         let (track_id, edit, result) =
             ndms_mcp::parse_script_rhythm_edit(&operation, serde_json::Value::Object(fields))
-                .map_err(|reason| {
-                    state.rejected = Some("invalid Rhythm edit");
-                    Exception::throw_type(&ctx, &reason)
-                })?;
+                .map_err(|reason| state.refuse(&ctx, &reason, "invalid Rhythm edit"))?;
         if matches!(
             edit,
             ndms_session::RhythmEdit::ClearBank { .. }
                 | ndms_session::RhythmEdit::ClearVoice { .. }
         ) && access != Some(ToolAccess::Destroy)
         {
-            return Err(state.reject(&ctx, "this edit requires a local destroy tool run"));
+            return Err(state.deny(&ctx, "this edit requires a local destroy tool run"));
         }
         state
             .project
@@ -1174,18 +1582,15 @@ fn stage_operation<'js>(
         if state.listener
             || state.accepting_declarations
             || !matches!(
-                state.declaration.as_ref().map(|tool| tool.can),
+                state.access(),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(&ctx, "this edit requires a change tool run"));
+            return Err(state.deny(&ctx, "this edit requires a change tool run"));
         }
         let Some((track_id, edit, result)) =
             ndms_mcp::parse_script_twin_edit(&operation, serde_json::Value::Object(fields))
-                .map_err(|reason| {
-                    state.rejected = Some("invalid Twin edit");
-                    Exception::throw_type(&ctx, &reason)
-                })?
+                .map_err(|reason| state.refuse(&ctx, &reason, "invalid Twin edit"))?
         else {
             return (-1_i32).into_js(&ctx);
         };
@@ -1237,14 +1642,14 @@ fn stage_tool_draft<'js>(
     if !can_draft
         || state.accepting_declarations
         || !matches!(
-            state.declaration.as_ref().map(|tool| tool.can),
+            state.access(),
             Some(ToolAccess::Change | ToolAccess::Destroy)
         )
     {
-        return Err(state.reject(&ctx, "a draft requires a direct change tool run"));
+        return Err(state.deny(&ctx, "a draft requires a direct change tool run"));
     }
     if !state.edits.is_empty() || state.draft.is_some() || state.version_request.is_some() {
-        return Err(state.reject(&ctx, "a draft must be the only edit in a run"));
+        return Err(state.deny(&ctx, "a draft must be the only edit in a run"));
     }
     let draft = crate::tool_draft::Proposal::parse(operation, args)
         .ok_or_else(|| state.reject(&ctx, "invalid draft arguments"))?;
@@ -1266,14 +1671,14 @@ fn stage_version_request<'js>(
     if !can_annotate
         || state.accepting_declarations
         || !matches!(
-            state.declaration.as_ref().map(|tool| tool.can),
+            state.access(),
             Some(ToolAccess::Change | ToolAccess::Destroy)
         )
     {
-        return Err(state.reject(&ctx, "version review requires a direct change tool run"));
+        return Err(state.deny(&ctx, "version review requires a direct change tool run"));
     }
     if state.version_request.is_some() || !state.edits.is_empty() {
-        return Err(state.reject(&ctx, "a version request must be the only edit in a run"));
+        return Err(state.deny(&ctx, "a version request must be the only edit in a run"));
     }
     let arguments: serde_json::Value =
         serde_json::from_str(args).map_err(|_| state.reject(&ctx, "invalid history arguments"))?;
@@ -1285,7 +1690,7 @@ fn stage_version_request<'js>(
         .shared_versions
         .as_deref()
         .and_then(|snapshot| serde_json::from_str(snapshot).ok())
-        .ok_or_else(|| state.reject(&ctx, "version history is not shared"))?;
+        .ok_or_else(|| state.deny(&ctx, "version history is not shared"))?;
     let result = request
         .project(
             &mut history,
@@ -1295,10 +1700,7 @@ fn stage_version_request<'js>(
                 .as_ref()
                 .is_some_and(|tool| tool.can == ToolAccess::Destroy),
         )
-        .map_err(|error| {
-            state.rejected = Some("invalid version request");
-            Exception::throw_type(&ctx, &error.to_string())
-        })?;
+        .map_err(|error| state.refuse(&ctx, &error.to_string(), "invalid version request"))?;
     state.project.shared_versions = Some(history.to_string());
     state.version_request = Some(request);
     ctx.json_parse(serialize(&result)?)
@@ -1402,7 +1804,7 @@ fn install_bridge<'js>(
             if recorder_only && !recorder_control {
                 return Err(state
                     .borrow_mut()
-                    .reject(&ctx, "only recorder controls are available during capture"));
+                    .deny(&ctx, "only recorder controls are available during capture"));
             }
             let transport_control = crate::playback::is_transport_control(&operation);
             if !value.is_object()
@@ -1426,13 +1828,19 @@ fn install_bridge<'js>(
                     .as_object()
                     .expect("object checked")
                     .get("sampleFile")
-                    .inspect_err(|_| {
-                        state.borrow_mut().rejected = Some("expected plain edit arguments");
+                    .map_err(|_| {
+                        let _ = ctx.catch();
+                        state
+                            .borrow_mut()
+                            .reject(&ctx, "expected plain edit arguments")
                     })?;
-                if !sample.is_null() && !sample.is_undefined() {
+                if !sample.is_null()
+                    && !sample.is_undefined()
+                    && (state.borrow().project.sample_import.is_none() || !sample.is_string())
+                {
                     return Err(state
                         .borrow_mut()
-                        .reject(&ctx, "sampleFile is unavailable in scripts"));
+                        .deny(&ctx, "sampleFile is unavailable in scripts"));
                 }
             }
             let is_draft = crate::tool_draft::OPERATIONS
@@ -1479,12 +1887,14 @@ fn install_bridge<'js>(
             } else {
                 encoded_json(&ctx, value)
             }
-            .inspect_err(|_| {
-                state.borrow_mut().rejected = Some(if operation == "set_device_params" {
+            .map_err(|_| {
+                let _ = ctx.catch();
+                let message = if operation == "set_device_params" {
                     "invalid built-in device parameter edit"
                 } else {
                     "expected plain edit arguments"
-                });
+                };
+                state.borrow_mut().reject(&ctx, message)
             })?;
             let _paused = state.borrow().operation();
             // Argument getters can stage edits before this bridge call finishes serialization.
@@ -1495,7 +1905,7 @@ fn install_bridge<'js>(
                     || state.host_request.is_some()
                     || arguments.len() > crate::host_tools::argument_limit(&operation)
                 {
-                    return Err(state.reject(&ctx, "expected one direct host request"));
+                    return Err(state.deny(&ctx, "expected one direct host request"));
                 }
                 let Ok(mut arguments) = serde_json::from_str(&arguments) else {
                     return Err(state.reject(&ctx, "invalid host arguments"));
@@ -1509,32 +1919,27 @@ fn install_bridge<'js>(
                     name: operation,
                     arguments,
                 };
-                if !request.permitted(
-                    &state.project.host_tools,
-                    state.declaration.as_ref().map(|tool| tool.can),
-                ) {
-                    return Err(state.reject(&ctx, "unapproved script host operation"));
+                if !request.permitted(&state.project.host_tools, state.access()) {
+                    return Err(state.deny(&ctx, "unapproved script host operation"));
                 }
                 if let Some(receipt) = state.project.host_replies.get(state.answered.len()) {
                     if receipt.request != request || !request.needs_result() {
-                        return Err(
-                            state.reject(&ctx, "host request differs from the approved call")
-                        );
+                        return Err(state.deny(&ctx, "host request differs from the approved call"));
                     }
                     let value = ctx.json_parse(serialize(&receipt.value)?)?;
                     state.answered.push(request);
                     return Ok(value);
                 }
                 if state.answered.len() >= crate::MAX_HOST_REQUESTS {
-                    return Err(state.reject(&ctx, "host request limit reached"));
+                    return Err(state.deny(&ctx, "host request limit reached"));
                 }
                 if !state.answered.is_empty() && !request.needs_result() {
-                    return Err(state.reject(&ctx, "plug-in requests must run separately"));
+                    return Err(state.deny(&ctx, "plug-in requests must run separately"));
                 }
                 let result = if request.needs_result() {
                     let marker = pending
                         .0
-                        .ok_or_else(|| state.reject(&ctx, "missing host review"))?;
+                        .ok_or_else(|| state.deny(&ctx, "missing host review"))?;
                     Err(ctx.throw(marker))
                 } else {
                     Ok(Value::new_null(ctx))
@@ -1543,13 +1948,13 @@ fn install_bridge<'js>(
                 return result;
             }
             if theme_action {
-                let access = state.declaration.as_ref().map(|tool| tool.can);
+                let access = state.access();
                 if !theme_offer.permits(&operation, access)
                     || (state.accepting_declarations && state.declaration.is_some())
                     || state.theme_action.is_some()
                     || arguments.len() > MAX_RESPONSE
                 {
-                    return Err(state.reject(&ctx, "expected one permitted direct theme request"));
+                    return Err(state.deny(&ctx, "expected one permitted direct theme request"));
                 }
                 let Ok(mut arguments) = serde_json::from_str(&arguments) else {
                     return Err(state.reject(&ctx, "invalid theme arguments"));
@@ -1568,7 +1973,7 @@ fn install_bridge<'js>(
                 return Ok(Value::new_null(ctx));
             }
             if midi_control {
-                let access = state.declaration.as_ref().map(|tool| tool.can);
+                let access = state.access();
                 if can_midi_control
                     && state.allow_edits
                     && !state.accepting_declarations
@@ -1582,9 +1987,7 @@ fn install_bridge<'js>(
                         return Ok(Value::new_bool(ctx, false));
                     }
                     if state.midi_controller.is_some() {
-                        return Err(
-                            state.reject(&ctx, "only one MIDI controller request is allowed")
-                        );
+                        return Err(state.deny(&ctx, "only one MIDI controller request is allowed"));
                     }
                     let result = if action.mapping_index().is_some() {
                         Value::new_bool(ctx, true)
@@ -1594,7 +1997,7 @@ fn install_bridge<'js>(
                     state.midi_controller = Some(action);
                     return Ok(result);
                 }
-                return Err(state.reject(&ctx, "invalid or unapproved MIDI controller request"));
+                return Err(state.deny(&ctx, "invalid or unapproved MIDI controller request"));
             }
             if session_control
                 || transport_control
@@ -1604,7 +2007,7 @@ fn install_bridge<'js>(
                 if !state.allow_edits
                     || state.accepting_declarations
                     || !matches!(
-                        state.declaration.as_ref().map(|tool| tool.can),
+                        state.access(),
                         Some(ToolAccess::Change | ToolAccess::Destroy)
                     )
                     || state.history.is_some()
@@ -1615,7 +2018,7 @@ fn install_bridge<'js>(
                         && arguments != "{}")
                 {
                     return Err(
-                        state.reject(&ctx, "expected a single direct history or playback request")
+                        state.deny(&ctx, "expected a single direct history or playback request")
                     );
                 }
                 if session_control || transport_control || recorder_control {
@@ -1624,7 +2027,7 @@ fn install_bridge<'js>(
                     } else {
                         can_control
                     }) {
-                        return Err(state.reject(&ctx, "live controls are unavailable"));
+                        return Err(state.deny(&ctx, "live controls are unavailable"));
                     }
                     let action = if recorder_control {
                         if !arguments.starts_with('{') || arguments.len() > 512 {
@@ -1677,7 +2080,7 @@ fn install_bridge<'js>(
                     });
                 }
                 if !can_history {
-                    return Err(state.reject(&ctx, "history controls are unavailable"));
+                    return Err(state.deny(&ctx, "history controls are unavailable"));
                 }
                 let action = if operation == "undo" {
                     crate::HistoryAction::Undo
@@ -1713,38 +2116,30 @@ fn install_bridge<'js>(
                     &arguments,
                 );
             }
-            let start = state.edits.len();
-            let result = stage_operation(ctx, &mut state, operation, &arguments);
-            if let Some(tool_id) = tool_id
-                && result.is_ok()
-            {
-                let Staging {
-                    edits,
-                    granted_edits,
-                    ..
-                } = &mut *state;
-                granted_edits.extend(
-                    edits
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .filter(|(_, edit)| edit.requires_change_tool())
-                        .map(|(index, _)| GrantedEdit { index, tool_id }),
-                );
-            }
-            result
+            let call = StagedCall {
+                caller: state.caller(tool_id),
+                operation,
+                arguments,
+            };
+            stage_call(ctx, &mut state, call)
         }
     })?;
     let write_log = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>, line: String| {
+        move |line: String, warning: bool| {
             let mut state = state.borrow_mut();
-            if state.log_bytes + line.len() > MAX_LOG_BYTES || state.log.len() >= 256 {
-                return Err(state.reject(&ctx, "log size limit reached"));
+            // A long log loses its last lines. The run goes on, as with Nota's console.
+            state.log_bytes = state.log_bytes.saturating_add(line.len());
+            if state.log_bytes <= MAX_LOG_BYTES && state.log.len() < MAX_LOG_LINES {
+                if warning {
+                    let index = state.log.len();
+                    state.warnings.push(index);
+                }
+                state.log.push(line);
+            } else if !state.log_full {
+                state.log_full = true;
+                state.log.push(LOG_FULL.into());
             }
-            state.log_bytes += line.len();
-            state.log.push(line);
-            Ok(())
         }
     })?;
     let declare = Function::new(ctx.clone(), {
@@ -1753,23 +2148,23 @@ fn install_bridge<'js>(
             let encoded = encoded_json(&ctx, value.clone())?;
             let mut state = state.borrow_mut();
             if !state.accepting_declarations || state.declaration.is_some() {
-                return Err(state.reject(&ctx, "only one top-level tool declaration is allowed"));
+                return Err(state.deny(&ctx, "only one top-level tool declaration is allowed"));
             }
             if encoded.len() > MAX_METADATA_BYTES {
-                return Err(state.reject(&ctx, "tool declaration exceeds its size limit"));
+                return Err(state.deny(&ctx, "tool declaration exceeds its size limit"));
             }
             if state.theme_action.is_some() {
-                return Err(state.reject(&ctx, "stage the theme request inside the declared tool"));
+                return Err(state.deny(&ctx, "stage the theme request inside the declared tool"));
             }
             let Ok(mut declaration) = serde_json::from_str::<ToolDeclaration>(&encoded) else {
-                return Err(state.reject(&ctx, "invalid tool declaration"));
+                return Err(state.deny(&ctx, "invalid tool declaration"));
             };
             if let Err(reason) = declaration.validate(false) {
-                return Err(state.reject(&ctx, reason));
+                return Err(state.deny(&ctx, reason));
             }
             if declaration.can == ToolAccess::Read {
                 if state.local_run && !state.edits.is_empty() {
-                    return Err(state.reject(&ctx, "edit needs change capability"));
+                    return Err(state.deny(&ctx, "edit needs change capability"));
                 }
                 state.allow_edits = false;
             }
@@ -1804,24 +2199,24 @@ fn install_bridge<'js>(
             let encoded = encoded_json(&ctx, value)?;
             let mut state = state.borrow_mut();
             if !state.accepting_declarations || state.listeners.len() >= MAX_LISTENERS {
-                return Err(state.reject(
+                return Err(state.deny(
                     &ctx,
                     "listener registrations exceed their scope or count limit",
                 ));
             }
             if encoded.len() > MAX_METADATA_BYTES {
-                return Err(state.reject(&ctx, "listener options exceed their size limit"));
+                return Err(state.deny(&ctx, "listener options exceed their size limit"));
             }
             let Ok(mut filter) =
                 serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&encoded)
             else {
-                return Err(state.reject(&ctx, "expected listener options object"));
+                return Err(state.deny(&ctx, "expected listener options object"));
             };
             let on_stop = match filter.remove("onStop") {
                 None => StopMode::Restore,
                 Some(word) if word.as_str() == Some("restore") => StopMode::Restore,
                 Some(word) if word.as_str() == Some("keep") => StopMode::Keep,
-                _ => return Err(state.reject(&ctx, "invalid listener stop mode")),
+                _ => return Err(state.deny(&ctx, "invalid listener stop mode")),
             };
             let listener = ListenerSpec {
                 event,
@@ -1829,7 +2224,7 @@ fn install_bridge<'js>(
                 on_stop,
             };
             if let Err(reason) = listener.validate() {
-                return Err(state.reject(&ctx, reason));
+                return Err(state.deny(&ctx, reason));
             }
             state.listeners.push(listener);
             Ok(())
@@ -1843,25 +2238,13 @@ fn install_bridge<'js>(
             .then_some(state.project.session_selection)
             .flatten()
     };
-    let (history_shared, samples_shared, sample_catalog) = {
-        let mut state = state.borrow_mut();
-        let snapshot = state.project.shared_samples.take();
-        let sample_catalog = if let Some(snapshot) = &snapshot {
-            Some(
-                ndms_mcp::ApprovedSampleCatalog::decode_script_snapshot(snapshot)
-                    .map_err(|reason| Exception::throw_type(ctx, reason))?,
-            )
-        } else {
-            state
-                .local_run
-                .then(|| project_samples::capture(&state.project))
-                .transpose()
-                .map_err(|_| Exception::throw_type(ctx, "Invalid project sample metadata"))?
-        };
+    // A user tool called by the script has no sample access of its own.
+    let (history_shared, samples_shared, samples_available) = {
+        let state = state.borrow();
         (
             state.local_run && state.project.shared_versions.is_some(),
-            snapshot.is_some(),
-            sample_catalog,
+            tool_id.is_none() && state.samples_shared,
+            tool_id.is_none() && state.sample_catalog.is_some(),
         )
     };
     let user_preset_edits = if tool_id.is_none() && state.borrow().local_run {
@@ -1898,7 +2281,6 @@ fn install_bridge<'js>(
                 .as_ref()
                 .is_some_and(|view| view.provides(name))
         });
-    let samples_available = sample_catalog.is_some();
     let sample_operations = if samples_available {
         project_samples::READ_OPERATIONS
     } else {
@@ -2594,6 +2976,9 @@ fn install_bridge<'js>(
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
             let _paused = state.borrow().operation();
+            let sample_catalog = samples_available
+                .then(|| state.borrow().sample_catalog.clone())
+                .flatten();
             if let Some(catalog) = &sample_catalog
                 && (project_samples::description(&name).is_some()
                     || (samples_shared && name == project_samples::SIMILAR.0))
@@ -2994,7 +3379,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     if name == "get_session" {
         tool["description"] =
-            "Read the authored Session grid. Filled slots are saved clips. Live playback status is unavailable."
+            "Read the Session grid: the scenes, every slot with a clip or a take and its state (filled, queued, playing, recording or record pending), and the scene and loop position that each track plays. States and positions are those of the start of the run."
                 .into();
     }
     if name == "capture_scene" {
@@ -3013,8 +3398,10 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             "Read the selected voice and saved pattern rows for a Rhythm bank.".into();
     }
     if name == "set_rhythm_voice_source" {
-        tool["description"] = "Switch a saved Rhythm voice to its built-in synth source.".into();
-        tool["inputSchema"]["properties"]["source"]["enum"] = serde_json::json!(["synth"]);
+        tool["description"] =
+            "Switch a saved Rhythm voice between its built-in synth and its loaded sample.".into();
+        tool["inputSchema"]["properties"]["source"]["enum"] =
+            serde_json::json!(["synth", "sample"]);
     }
     if name == "list_mosaic_presets" {
         tool["description"] = "List the bundled Mosaic factory presets.".into();
@@ -3058,8 +3445,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
 fn execute<'js>(
     ctx: &Ctx<'js>,
     request: Request,
-    state: Rc<RefCell<Staging>>,
-    budget: &Rc<ExecutionBudget>,
+    state: &Rc<RefCell<Staging>>,
+    loaded: &mut Option<Persistent<Function<'static>>>,
+    budget: &ExecutionBudget,
 ) -> rquickjs::Result<serde_json::Value> {
     {
         let mut state = state.borrow_mut();
@@ -3069,12 +3457,25 @@ fn execute<'js>(
         state.arrangement = request.arrangement;
         state.project = request.project;
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
+        state.sample_catalog = sample_catalog(ctx, &mut state)?;
     }
-    let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect), None)?;
-    budget.restart();
-    let mut options = EvalOptions::default();
-    options.filename = Some(syntax::SOURCE_FILE.into());
-    let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
+    let finish = if let Some(finish) = loaded {
+        finish.clone().restore(ctx)?
+    } else {
+        let finish = install_bridge(ctx, state, matches!(request.mode, RunMode::Inspect), None)?;
+        budget.restart();
+        let mut options = EvalOptions::default();
+        options.filename = Some(syntax::SOURCE_FILE.into());
+        let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
+        if state.borrow().listener {
+            // The handler gets its own budget (Nota ScriptHost.Listeners.cs 153 and 253).
+            if let Some(reason) = budget.failure() {
+                return Err(state.borrow_mut().deny(ctx, reason));
+            }
+            *loaded = Some(Persistent::save(ctx, finish.clone()));
+        }
+        finish
+    };
     let given = request.arguments.as_object().ok_or(Error::Unknown)?;
     let handlers = {
         let mut state = state.borrow_mut();
@@ -3086,9 +3487,7 @@ fn execute<'js>(
                 if expected.can == ToolAccess::Destroy
                     || state.declaration.as_ref() != Some(&expected)
                 {
-                    return Err(
-                        state.reject(ctx, "published tool declaration or capability changed")
-                    );
+                    return Err(state.deny(ctx, "published tool declaration or capability changed"));
                 }
                 state.allow_edits = expected.can == ToolAccess::Change;
                 None
@@ -3099,7 +3498,7 @@ fn execute<'js>(
                     && (state.listeners.get(*index) != Some(expected)
                         || !expected.matches(&event, given))
                 {
-                    return Err(state.reject(ctx, "listener changed since inspection"));
+                    return Err(state.deny(ctx, "listener changed since inspection"));
                 }
                 let matching: Vec<_> = state
                     .listeners
@@ -3116,7 +3515,7 @@ fn execute<'js>(
                     .is_some_and(|(_, first)| matching.iter().any(|(_, mode)| mode != first))
                 {
                     return Err(
-                        state.reject(ctx, "listeners for this event have conflicting stop modes")
+                        state.deny(ctx, "listeners for this event have conflicting stop modes")
                     );
                 }
                 state.stop_mode = matching.first().map(|(_, mode)| *mode);
@@ -3140,7 +3539,7 @@ fn execute<'js>(
             && !declaration.params.is_empty()
             && let Err(reason) = declaration.validate_arguments(given)
         {
-            return Err(state.reject(ctx, reason));
+            return Err(state.deny(ctx, reason));
         }
         let mut arguments = serde_json::Map::new();
         if handlers.is_none()
@@ -3160,6 +3559,28 @@ fn execute<'js>(
     }
     let value: Value = finish.call((ctx.json_parse(arguments)?, handlers))?;
     result_json(ctx, value)
+}
+
+/// The samples this run may read. A listening script gets the current ones with each event.
+fn sample_catalog(
+    ctx: &Ctx<'_>,
+    state: &mut Staging,
+) -> rquickjs::Result<Option<Rc<ndms_mcp::ApprovedSampleCatalog>>> {
+    let snapshot = state.project.shared_samples.take();
+    state.samples_shared = snapshot.is_some();
+    Ok(if let Some(snapshot) = &snapshot {
+        Some(
+            ndms_mcp::ApprovedSampleCatalog::decode_script_snapshot(snapshot)
+                .map_err(|reason| Exception::throw_type(ctx, reason))?,
+        )
+    } else {
+        state
+            .local_run
+            .then(|| project_samples::capture(&state.project))
+            .transpose()
+            .map_err(|_| Exception::throw_type(ctx, "Invalid project sample metadata"))?
+    }
+    .map(Rc::new))
 }
 
 fn result_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<serde_json::Value> {
@@ -3274,15 +3695,14 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(DESTROY_OPERATIONS)
     {
         assert!(registered.insert(name), "duplicate registration for {name}");
-        if !matches!(name, "annotate_version" | "save_version" | "switch_version") {
-            let block = format!("op.{name}");
-            assert!(blocks.remove(&block), "missing {block}");
-            assert_eq!(
-                crate::tool_patch_ports(&block).unwrap().value_inputs,
-                fields,
-                "{block}"
-            );
-        }
+        // F2344-4 (HistoryTools.cs 48, 64, 85): version operations are now patch blocks too.
+        let block = format!("op.{name}");
+        assert!(blocks.remove(&block), "missing {block}");
+        assert_eq!(
+            crate::tool_patch_ports(&block).unwrap().value_inputs,
+            fields,
+            "{block}"
+        );
         let definition = if name == project_samples::SIMILAR.0 {
             catalog.definition(name)
         } else {
@@ -3361,6 +3781,97 @@ mod tests {
         wait(20);
         assert!(budget.charge_poll());
         assert_eq!(budget.exceeded.get(), Some("time limit reached"));
+    }
+
+    /// A clock that only the script's own work moves: 10 ms for each look at it.
+    fn ticking() -> Instant {
+        let next = now() + Duration::from_millis(10);
+        NOW.set(Some(next));
+        next
+    }
+
+    fn beat(source: &str, beat: u32) -> Request {
+        Request {
+            mode: RunMode::Event {
+                event: "beat".into(),
+                target: None,
+            },
+            source: source.into(),
+            arguments: serde_json::json!({"beat":beat}),
+            project: ProjectView::default(),
+            new_track_ids: None,
+            user_tools: Vec::new(),
+            arrangement: Arrangement::default(),
+        }
+    }
+
+    fn log(outcome: Outcome<Failure>) -> Result<Vec<String>, String> {
+        outcome
+            .map(|output| output.log)
+            .map_err(|failure| failure.message().to_owned())
+    }
+
+    /// Nota resets the clock of a listening session for each event, ScriptHost.Listeners.cs line
+    /// 253, and its interpreter stays. The limit is not a budget for the whole session.
+    #[test]
+    fn f2337_each_later_event_has_its_own_50_ms() {
+        NOW.set(Some(Instant::now()));
+        let mut engine = None;
+        // QuickJS looks at the clock once in 10,000 steps, here three or four times an event.
+        let source = "let count = 0; on('beat', ({beat}) => { count++; \
+            for (let i = 0; i < (beat === 9 ? 1e9 : 5000); i++); log(count); });";
+        let began = now();
+        for count in 1..=20 {
+            // The time between two events, and that of the preparation, costs nothing.
+            NOW.set(Some(now() + Duration::from_secs(3600)));
+            let ran = log(answer(&mut engine, beat(source, 1), ticking));
+            assert_eq!(ran, Ok(vec![count.to_string()]));
+        }
+        assert!(now() - began > Duration::from_secs(20 * 3600) + Duration::from_millis(200));
+        let ran = log(answer(&mut engine, beat(source, 9), ticking));
+        assert_eq!(ran, Err("time limit reached".to_owned()));
+        // The interpreter outlives an event that ran out of time, and the next one starts anew.
+        let ran = log(answer(&mut engine, beat(source, 1), ticking));
+        assert_eq!(ran, Ok(vec!["22".to_owned()]));
+    }
+
+    #[test]
+    fn f2337_an_endless_top_level_or_handler_ends_at_50_ms() {
+        for source in [
+            "for (;;); on('beat', () => {});",
+            "on('beat', () => { for (;;); });",
+            "on('beat', () => { try { for (;;); } catch {} });",
+            "on('beat', () => { while (true) nota.list_scripts; });",
+        ] {
+            NOW.set(Some(Instant::now()));
+            let began = now();
+            let ran = log(answer(&mut None, beat(source, 1), ticking));
+            assert_eq!(ran, Err("time limit reached".to_owned()), "{source}");
+            assert!(now() - began < Duration::from_millis(150), "{source}");
+        }
+    }
+
+    /// Nota stops the clock while a catalogue operation runs, CatalogBridge.cs line 115, for every
+    /// event of a session.
+    #[cfg(unix)]
+    #[test]
+    fn f2337_later_events_are_not_charged_for_the_operations_they_call() {
+        let mut engine = None;
+        let source = "let count = 0; on('beat', () => { \
+            for (let i = 0; i < 12; i++) nota.list(); log(++count); });";
+        for count in 1..=4 {
+            let from = processor_time();
+            let ran = log(answer(&mut engine, beat(source, 1), processor_time));
+            assert_eq!(ran, Ok(vec![count.to_string()]));
+            let total = processor_time() - from;
+            assert!(total > Duration::from_millis(50), "{total:?}");
+        }
+        // The next event still pays for its own work.
+        let source = "on('beat', () => { nota.list(); for (;;); });";
+        for _ in 0..2 {
+            let ran = log(answer(&mut engine, beat(source, 1), processor_time));
+            assert!(ran.unwrap_err().ends_with("limit reached"));
+        }
     }
 
     /// Processor time of this thread, so that a busy machine does not use up the limit.

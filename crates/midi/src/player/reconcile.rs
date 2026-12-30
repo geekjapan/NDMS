@@ -25,6 +25,12 @@ pub(crate) struct EditIndex {
 }
 
 impl EditIndex {
+    /// Exchange the playback identities of notes edited while they sounded.
+    pub(crate) fn swap_note_edit(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.voices, &mut other.voices);
+        std::mem::swap(&mut self.sources, &mut other.sources);
+    }
+
     pub(crate) fn prepare(events: &[Scheduled]) -> Self {
         let mut pressed = BTreeMap::new();
         let mut spans: Vec<Span> = Vec::new();
@@ -409,8 +415,7 @@ impl MidiPlayer {
             // This publication already reconciled against the rendered notes.
             return;
         }
-        swap(&mut timeline.edit.voices, &mut old.edit.voices);
-        swap(&mut timeline.edit.sources, &mut old.edit.sources);
+        timeline.edit.swap_note_edit(&mut old.edit);
         if previous.pending_edit.is_some() {
             self.pending_edit = previous.pending_edit.take();
             swap(&mut self.changes_at_edit, &mut previous.changes_at_edit);

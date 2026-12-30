@@ -107,8 +107,11 @@ impl Meter {
         self.readback.controls.store(flags, Ordering::Release);
     }
 
-    /// The peaks and the spectrum start again. The bands keep their levels.
+    /// The peaks and the spectrum start again. The bands keep their levels
+    /// (DynamicEq.cpp:176-186).
     pub(super) fn clear(&mut self) {
+        self.wave.reset();
+        self.begin();
         self.peaks.fill(0.0);
         for slot in &self.readback.header[19..21] {
             slot.store((-120.0_f32).to_bits(), Ordering::Relaxed);
@@ -117,9 +120,7 @@ impl Meter {
     }
 
     pub(super) fn reset(&mut self) {
-        self.wave.reset();
         self.levels.fill(-120.0);
-        self.begin();
         self.clear();
     }
 

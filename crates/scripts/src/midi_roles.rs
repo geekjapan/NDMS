@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{project_view::Track, wire::Edit};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MidiRoles {
     rows: Option<Vec<Value>>,
@@ -18,6 +18,8 @@ pub(crate) struct MidiRoles {
     next_id: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     editable_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editable_output_name: Option<String>,
     #[serde(skip)]
     native_uid: Option<String>,
 }
@@ -75,6 +77,7 @@ impl MidiRoles {
             ),
             next_id: 0,
             editable_output: None,
+            editable_output_name: None,
             native_uid: None,
         }
     }
@@ -82,6 +85,35 @@ impl MidiRoles {
     pub(crate) fn share_output(&mut self, handle: String, uid: String) {
         self.editable_output = Some(handle);
         self.native_uid = Some(uid);
+    }
+
+    pub(crate) fn set_shared_output_name(&mut self, name: String) {
+        self.editable_output_name = Some(name);
+    }
+
+    pub(crate) fn output_name(&self) -> Option<String> {
+        self.editable_output_name.clone()
+    }
+
+    pub(crate) fn annotate_shared_outputs(
+        &mut self,
+        manifest: &Value,
+        outputs: &[crate::midi_routes::SharedMidiOutput],
+    ) {
+        let (Some(rows), Some(saved)) = (&mut self.rows, manifest["midiOutputRoles"].as_array())
+        else {
+            return;
+        };
+        for (row, source) in rows.iter_mut().zip(saved.iter()) {
+            let Some(uid) = source["outputUid"].as_str().filter(|uid| !uid.is_empty()) else {
+                continue;
+            };
+            if let Some(port) = outputs.iter().find(|port| port.project_uid == uid) {
+                row["outputUid"] = json!(port.handle);
+                row["outputName"] = json!(port.name);
+                row["availability"] = json!("available");
+            }
+        }
     }
 
     #[cfg(feature = "worker")]
@@ -172,8 +204,27 @@ impl MidiRoles {
             .filter_map(|role| {
                 let id = role["id"].as_str()?;
                 let used_by = followers.get(&id.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or_default();
-                let availability = if role["configured"] == true { "configured" } else { "unbound" };
-                Some(json!({"id":id,"name":role["name"],"availability":availability,"usedBy":used_by}))
+                let availability = role["availability"].as_str().unwrap_or(
+                    if role["configured"] == true {
+                        "configured"
+                    } else {
+                        "unbound"
+                    },
+                );
+                let mut item = json!({"id":id,"name":role["name"],"availability":availability,"usedBy":used_by});
+                if let Some(uid) = role
+                    .get("outputUid")
+                    .and_then(Value::as_str)
+                    .filter(|uid| !uid.is_empty())
+                {
+                    item["outputUid"] = json!(uid);
+                    item["outputName"] = role
+                        .get("outputName")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map_or(Value::Null, |name| json!(name));
+                }
+                Some(item)
             })
             .collect())
     }
@@ -273,15 +324,23 @@ impl MidiRoles {
             SessionError::InvalidEdit(reason) => reason,
             _ => "invalid project MIDI output roles",
         })?;
-        if let MidiOutputRoleEdit::Rebind { id, .. } = &edit
-            && let Some(row) = self
+        if let MidiOutputRoleEdit::Rebind { id, .. } = &edit {
+            let handle = self.editable_output.clone();
+            let name = self.output_name();
+            if let Some(row) = self
                 .rows
                 .iter_mut()
                 .flatten()
                 .find(|row| id_matches(row, id))
-        {
-            row["configured"] = json!(true);
-            row["rebound"] = json!(true);
+            {
+                row["configured"] = json!(true);
+                row["rebound"] = json!(true);
+                if let (Some(handle), Some(name)) = (handle, name) {
+                    row["outputUid"] = json!(handle);
+                    row["outputName"] = json!(name);
+                    row["availability"] = json!("available");
+                }
+            }
         }
         Ok(Some((edit, reply)))
     }

@@ -10,8 +10,9 @@ use crate::preview::Write;
 impl InstrumentRack {
     /// Enumerate the continuous controls an editor can hold on this rack.
     pub fn visit_controls(&self, mut visit: impl FnMut(RackControl, u32, RangeInclusive<f32>)) {
-        for (index, bindings) in self.macros.iter().enumerate() {
-            if !bindings.is_empty() {
+        // The place in this list addresses a control, so it must not change when a plug-in joins.
+        for (index, linked) in self.linked.iter().enumerate() {
+            if *linked {
                 visit(RackControl::Macro, index as u32, 0.0..=1.0);
             }
         }

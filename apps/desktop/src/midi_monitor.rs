@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::settings::loc;
-use eframe::egui::Context;
-use ndms_session::{Command, ProjectSession, TrackId};
+use eframe::egui::{Context, Key, Modifiers, Popup, Response, SetOpenCommand, Ui};
+use ndms_session::{Command, ControllerTarget, ProjectSession, TrackId};
 
 pub(crate) mod card_learn;
 pub(crate) mod cue_learn;
@@ -32,6 +32,32 @@ pub(crate) fn controller_menu(
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller::controller_menu(_ui, _control);
 }
+
+/// The Controller submenu of a control that already has a menu.
+pub(crate) fn target_item(_ui: &mut Ui, _target: ControllerTarget) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::target_item(_ui, _target);
+}
+
+/// The Controller menu of a control without one (ControllerContextMenu.cs 43-68).
+pub(crate) fn target_menu(_response: &Response, _target: ControllerTarget) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::target_menu(_response, _target);
+}
+
+/// A menu that opens on a right-click, or on Shift+F10 while the control has the focus.
+fn context_menu(response: &Response, contents: impl FnOnce(&mut Ui)) {
+    let mut popup = Popup::context_menu(response);
+    if response.enabled()
+        && response.has_focus()
+        && response
+            .ctx
+            .input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F10))
+    {
+        popup = popup.open_memory(SetOpenCommand::Bool(true));
+    }
+    popup.show(contents);
+}
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -47,9 +73,29 @@ mod remote_focus;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod surface;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use controller::page_menu;
+pub(crate) use controller::{EditedPages, page_menu};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use surface::DeviceKnob;
+
+/// The name and the parameter of each knob on a page that the musician arranged.
+pub(crate) type EditedPage = (Option<String>, Vec<Option<usize>>);
+
+/// Without controllers nobody arranges device pages.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct EditedPages;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+impl EditedPages {
+    pub(crate) fn of(
+        &self,
+        _session: &ProjectSession,
+        _device: ndms_session::DeviceId,
+        _params: &[(usize, String)],
+    ) -> Option<Vec<EditedPage>> {
+        None
+    }
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const COMPANION_STORAGE: (&str, &str) = (
@@ -99,6 +145,14 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    /// The device pages arranged on this computer. A phone shows the same ones.
+    pub(crate) fn edited_pages(&self) -> EditedPages {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        return self.controller.edited_pages();
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        EditedPages
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) const PACKET_LIMIT: usize = controller::PACKET_LIMIT;
 
@@ -193,7 +247,6 @@ impl Monitor {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn invalidate_device_locations(&mut self, session: &ProjectSession) {
         self.controller
             .preferences
@@ -505,9 +558,9 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        let surface = session
-            .filter(|_| editing)
-            .and_then(|session| editor.hosted_midi_surface(session));
+        let surfaces = session
+            .filter(|_| editing || writing_parameters)
+            .and_then(|session| editor.hosted_midi_surfaces(session));
         #[cfg(not(any(
             target_os = "macos",
             all(
@@ -515,14 +568,14 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )))]
-        let surface: Option<hosted::Surface<'_>> = None;
+        let surfaces: Option<hosted::Surfaces<'_>> = None;
         self.controller.drop_stale_tool_learn(ctx);
         let (activity, mut edits) = self.controller.gamepad_frame(
             poll,
             gamepad::Routing {
                 session,
                 selected,
-                surface: surface.as_ref(),
+                surface: surfaces.as_ref(),
                 editing,
                 writing_parameters,
                 receiving,
@@ -536,7 +589,7 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        if editing
+        if (editing || writing_parameters)
             && !edits.hosted.is_empty()
             && let Some(session) = session
         {
@@ -550,6 +603,12 @@ impl Monitor {
         let tools = std::mem::take(&mut edits.tools);
         edits.read_latches(ctx, session);
         (activity, edits.commands_for(session), launches, tools)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn set_tools_enabled(&mut self, enabled: bool) {
+        self.controller.tools_enabled = enabled;
+        self.companion.tools_enabled = enabled;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -611,9 +670,14 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        let surface = session
-            .filter(|_| enabled)
-            .and_then(|session| _editor.hosted_midi_surface(session));
+        let (editor_surface, surfaces) = session
+            .filter(|_| enabled || writing_parameters)
+            .map_or_else(Default::default, |session| {
+                (
+                    _editor.hosted_midi_surface(session),
+                    _editor.hosted_midi_surfaces(session),
+                )
+            });
         #[cfg(not(any(
             target_os = "macos",
             all(
@@ -621,7 +685,7 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )))]
-        let surface: Option<hosted::Surface<'_>> = None;
+        let surfaces: Option<hosted::Surfaces<'_>> = None;
 
         let (mut commands, mut edits, mut launches, mut tools) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -650,7 +714,7 @@ impl Monitor {
                     .zip(selected)
                     .filter(|_| owner.needs_device_knobs())
                     .map_or_else(Vec::new, |(session, track)| {
-                        _editor.hardware_knobs(session, track, surface.as_ref())
+                        _editor.hardware_knobs(session, track, editor_surface.as_ref())
                     }),
             );
             let intent = (!owner.companion_input)
@@ -660,7 +724,7 @@ impl Monitor {
                 ctx,
                 (session, selected),
                 (enabled, writing_parameters),
-                (surface.as_ref(), intent),
+                (surfaces.as_ref(), intent),
                 &mut |note, channel, number, value| {
                     if !companion_first {
                         incoming(note, channel, number, value);
@@ -684,7 +748,7 @@ impl Monitor {
             )
         ))]
         {
-            if let Some(session) = session.filter(|_| enabled) {
+            if let Some(session) = session.filter(|_| enabled || writing_parameters) {
                 _editor.stage_hosted_midi(ctx, session, edits);
             }
             if (!self.pending_other_port || *budget == 0)
@@ -981,7 +1045,10 @@ impl crate::Desktop {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             ))]
-            let hosted = self.device_editor.hosted_midi_surface(session);
+            let (editor_surface, hosted) = (
+                self.device_editor.hosted_midi_surface(session),
+                self.device_editor.hosted_midi_surfaces(session),
+            );
             #[cfg(not(any(
                 target_os = "macos",
                 all(
@@ -989,10 +1056,10 @@ impl crate::Desktop {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             )))]
-            let hosted = None;
+            let (editor_surface, hosted) = (None, None);
             let knobs = track.map_or_else(Vec::new, |track| {
                 self.device_editor
-                    .hardware_knobs(session, track, hosted.as_ref())
+                    .hardware_knobs(session, track, editor_surface.as_ref())
             });
             self.publish_parameter_latches(ctx);
             let latches = crate::record::parameters::read_latches(ctx, session.stamp());
@@ -1054,7 +1121,7 @@ impl crate::Desktop {
         }
     }
 
-    fn dispatch_profile_action(
+    pub(crate) fn dispatch_profile_action(
         &mut self,
         ctx: &Context,
         action: profiles::ProfileAction,
@@ -1278,9 +1345,13 @@ impl crate::Desktop {
                 Action::Studio(studio::StudioPlayback::StopSlot(track))
             }
             StopAll => Action::Studio(studio::StudioPlayback::StopAll),
-            Tempo(direction) => Action::ControllerCommands(vec![Command::SetTempo {
-                bpm: (workspace.song.base_bpm + f64::from(direction)).clamp(20.0, 300.0),
-            }]),
+            Tempo(direction) => {
+                let stamp = workspace.session.stamp();
+                let bpm = self
+                    .stepped_tempo_bpm(direction)
+                    .unwrap_or(workspace.song.base_bpm);
+                Action::TempoGesture(stamp, Some(crate::record::tempo::Gesture::Set(bpm)))
+            }
             Save => Action::Save,
             Undo => Action::Undo,
             Redo => Action::Redo,

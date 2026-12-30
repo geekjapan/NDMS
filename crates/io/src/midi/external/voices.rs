@@ -10,14 +10,31 @@ pub(super) struct Zone {
     dirty: u16,
 }
 
+impl Zone {
+    /// Set up the lower zone before the first message to it (ExternalMidi.cpp:153, 243-258).
+    fn configure(&mut self, send: &mut impl FnMut(u32) -> bool) -> bool {
+        if !self.configured {
+            for (cc, value) in [(101, 0), (100, 6), (6, 15), (101, 127), (100, 127)] {
+                if !send(word(0xb0, cc, value)) {
+                    return false;
+                }
+            }
+            self.configured = true;
+        }
+        true
+    }
+}
+
 pub(super) struct Voices {
     pub(super) fixed: Option<u8>,
-    notes: BTreeMap<(u64, u8), u16>,
+    /// Open presses with the channel that they left on.
+    notes: BTreeMap<(u64, u8), (u16, u8)>,
     held: [[u16; 128]; 16],
     pedals: [u8; 16],
     pedal_routes: [PedalRoutes; 2],
     // Overlapping strikes of a pitch share one member until its last release.
     member: [u8; 128],
+    strikes: [u16; 128],
     uses: [u8; 16],
     sustained: u16,
     lru: [u8; 15],
@@ -32,6 +49,7 @@ impl Voices {
             pedals: [0; 16],
             pedal_routes: Default::default(),
             member: [0; 128],
+            strikes: [0; 128],
             uses: [0; 16],
             sustained: 0,
             lru: std::array::from_fn(|i| i as u8 + 1),
@@ -55,10 +73,13 @@ impl Voices {
         send: &mut impl FnMut(u32) -> bool,
     ) -> bool {
         use MidiEventKind::*;
-        let kind = match event.kind.with_wire_controller() {
-            ArticulationAction(action) => action.as_midi(),
-            kind => kind,
+        let (kind, action) = match event.kind.with_wire_controller() {
+            ArticulationAction { action, addressed } => (action.as_midi(), Some(addressed)),
+            kind => (kind, None),
         };
+        // An action goes to the channel that its map names, past the members of an MPE zone.
+        let named = (action == Some(true)).then_some(event.channel & 15);
+        let fixed = named.or(self.fixed);
         let kind = match kind {
             NoteOn {
                 note_id,
@@ -71,7 +92,7 @@ impl Voices {
             },
             kind => kind,
         };
-        let master = self.fixed.unwrap_or(0);
+        let master = fixed.unwrap_or(0);
         let (status, ch, a, b) = match kind {
             AllNotesOff => return self.release(send),
             NoteOn {
@@ -80,7 +101,7 @@ impl Voices {
                 velocity,
             } if pitch < 128 && velocity > 0.0 => {
                 let member = self.member[usize::from(pitch)];
-                let channel = if let Some(channel) = self.fixed {
+                let channel = if let Some(channel) = fixed {
                     channel
                 } else if member != 0 {
                     member
@@ -95,13 +116,8 @@ impl Voices {
                     else {
                         return true;
                     };
-                    if !zone.configured {
-                        for (cc, value) in [(101, 0), (100, 6), (6, 15), (101, 127), (100, 127)] {
-                            if !send(word(0xb0, cc, value)) {
-                                return false;
-                            }
-                        }
-                        zone.configured = true;
+                    if !zone.configure(send) {
+                        return false;
                     }
                     let channel = self.lru[index];
                     self.lru[index..].rotate_left(1);
@@ -118,8 +134,12 @@ impl Voices {
                     self.uses[usize::from(channel)] += 1;
                     channel
                 };
-                let count = self.notes.entry((note_id, pitch)).or_default();
+                let (count, _) = self.notes.entry((note_id, pitch)).or_insert((0, channel));
                 *count = count.saturating_add(1);
+                if fixed.is_none() {
+                    let strikes = &mut self.strikes[usize::from(pitch)];
+                    *strikes = strikes.saturating_add(1);
+                }
                 (
                     0x90,
                     channel,
@@ -132,18 +152,20 @@ impl Voices {
                 pitch,
                 velocity,
             } if pitch < 128 => {
-                let Some(count) = self.notes.get_mut(&(note_id, pitch)) else {
+                let Some((count, _)) = self.notes.get_mut(&(note_id, pitch)) else {
                     return true;
                 };
                 *count -= 1;
                 if *count == 0 {
                     self.notes.remove(&(note_id, pitch));
                 }
-                let ch = self.fixed.unwrap_or(self.member[usize::from(pitch)]);
+                let ch = fixed.unwrap_or(self.member[usize::from(pitch)]);
                 (0x80, ch, pitch, velocity)
             }
             ControlChange { controller, value } | AddressedPedal { controller, value } => {
-                if matches!(controller, 64 | 66)
+                // A pedal that an articulation moves is not one that the player holds.
+                if action.is_none()
+                    && matches!(controller, 64 | 66)
                     && !self.pedal_routes[usize::from(controller == 66)]
                         .apply(
                             event.channel,
@@ -189,7 +211,7 @@ impl Voices {
             }
             _ => return true,
         };
-        if !send(word(status | ch, a, b)) {
+        if self.fixed.is_none() && !zone.configure(send) || !send(word(status | ch, a, b)) {
             return false;
         }
         let ch = usize::from(ch);
@@ -197,11 +219,15 @@ impl Voices {
             0x90 => self.held[ch][usize::from(a)] = self.held[ch][usize::from(a)].saturating_add(1),
             0x80 => {
                 self.held[ch][usize::from(a)] = self.held[ch][usize::from(a)].saturating_sub(1);
-                if self.fixed.is_none() && self.held[ch][usize::from(a)] == 0 {
-                    self.member[usize::from(a)] = 0;
-                    self.uses[ch] -= 1;
-                    if self.pedals[0] & 3 != 0 {
-                        self.sustained |= 1 << ch;
+                if fixed.is_none() {
+                    let strikes = &mut self.strikes[usize::from(a)];
+                    *strikes = strikes.saturating_sub(1);
+                    if *strikes == 0 {
+                        self.member[usize::from(a)] = 0;
+                        self.uses[ch] -= 1;
+                        if self.pedals[0] & 3 != 0 {
+                            self.sustained |= 1 << ch;
+                        }
                     }
                 }
             }
@@ -213,11 +239,13 @@ impl Voices {
                     }
                 } else if matches!(a, 120 | 123) {
                     // A channel-mode message on the MPE master also releases its members.
-                    if self.fixed.is_none() {
+                    if self.fixed.is_none() && ch == 0 {
                         return self.release(send);
                     }
                     self.held[ch].fill(0);
-                    self.notes.clear();
+                    if self.fixed.is_some() {
+                        self.notes.retain(|_, (_, at)| usize::from(*at) != ch);
+                    }
                 }
             }
             _ => {}
@@ -245,6 +273,7 @@ impl Voices {
             }
         }
         self.member.fill(0);
+        self.strikes.fill(0);
         self.uses.fill(0);
         self.sustained = 0;
         self.notes.clear();

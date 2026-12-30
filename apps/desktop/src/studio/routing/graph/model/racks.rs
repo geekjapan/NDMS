@@ -331,6 +331,8 @@ impl Row {
             child.plugin_id.clone()
         } else if child.kind == -1 {
             "Empty".into()
+        } else if child.payload.rack().is_some() {
+            "Drum Rack".into()
         } else {
             registered_slug(stage, child.kind)
                 .map_or_else(|| format!("Device {}", child.kind), device_name)
@@ -338,6 +340,7 @@ impl Row {
         let id = self.node(graph, part, name, signal, from);
         if stage == DeviceKind::Audio {
             let parts = !child.plugin_id.is_empty()
+                || child.kind == -1
                 || DeviceKind::builtin_sidechain_part(child.kind, |i| child.params.get(i).copied());
             graph.rack_effects.insert(id, (child.kind, parts));
             if child.plugin_id.is_empty() {

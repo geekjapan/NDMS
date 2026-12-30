@@ -377,6 +377,7 @@ fn position<'a>(
 ) -> Option<&'a mut (f64, f64)> {
     match target {
         Target::Send(..)
+        | Target::RackGain(..)
         | Target::Device { .. }
         | Target::Macro { .. }
         | Target::Child { .. }

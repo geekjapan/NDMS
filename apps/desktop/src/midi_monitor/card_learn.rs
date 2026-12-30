@@ -132,19 +132,29 @@ pub(crate) fn toggle(ctx: &Context) {
 }
 
 pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
+    button_with_keys(ui, label, "", transport)
+}
+
+/// `keys` stand at the right edge, as in a menu.
+pub(crate) fn button_with_keys(ui: &mut Ui, label: &str, keys: &str, transport: bool) -> bool {
     let state = state(ui);
     let armed = state.as_ref().is_some_and(|s| s.armed);
+    let mut button = egui::Button::new(label).selected(armed);
+    if !keys.is_empty() {
+        button = button.shortcut_text(keys);
+    }
     let response = ui
-        .add_enabled(
-            transport || state.is_some(),
-            egui::Button::new(label).selected(armed),
-        )
+        .add_enabled(transport || state.is_some(), button)
         .on_hover_text(loc(
             "Select a parameter, then move a hardware control. Click again to exit MIDI Learn.",
         ))
         .on_disabled_hover_text(loc(
             "Connect a controller or enable a gamepad to use MIDI Learn.",
         ));
+    response.widget_info(|| {
+        let kind = egui::WidgetType::Button;
+        egui::WidgetInfo::selected(kind, response.enabled(), armed, label)
+    });
     if response.clicked() {
         toggle(ui.ctx());
     }

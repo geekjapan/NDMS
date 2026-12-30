@@ -11,7 +11,9 @@
 ))]
 
 mod common;
+mod refused;
 
+use refused::refused;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -543,12 +545,17 @@ fn listener_user_tools_cannot_reenter_raise_access_or_commit_partial_edits() {
         })
     };
     let stamp = session.stamp();
-    for beat in 1..=7 {
+    for beat in [1, 2, 3, 5, 6, 7] {
         assert!(
             matches!(run(&watch, &session, beat), Err(ScriptError::Rejected(_))),
             "{beat}"
         );
     }
+    // A tool that fails gives the script an error to handle and leaves nothing
+    // (Nota.Scripting/Runtime/ScriptHost.cs 136-181, Tools/UserToolRegistry.cs 46-52).
+    let staged = run(&watch, &session, 4).unwrap();
+    assert_eq!(staged.commands(), [Command::SetTempo { bpm: 130. }]);
+    drop(staged);
     let reader = watch_with_tools(&host, &session, &read, &tools);
     assert!(matches!(
         run(&reader, &session, 0),
@@ -683,7 +690,7 @@ fn patch_builtin_results_follow_order_and_conditional_scope() {
 fn nested_failures_discard_all_edits_even_when_javascript_catches_them() {
     for (body, access, expected) in [
         (
-            "try { nota.user_set_tempo({bpm: 999}); } catch {}",
+            "nota.user_set_tempo({bpm: 999});",
             "change",
             "unknown tool argument",
         ),
@@ -693,9 +700,9 @@ fn nested_failures_discard_all_edits_even_when_javascript_catches_them() {
             "run capability",
         ),
         (
-            "try { nota.user_set_tempo({bpm: 140}); } catch {}",
+            "nota.user_set_tempo({bpm: 140});",
             "change",
-            "call failed",
+            "child failure",
         ),
         (
             "for (let i = 0; i < 65; i++) nota.user_set_tempo();",
@@ -704,7 +711,7 @@ fn nested_failures_discard_all_edits_even_when_javascript_catches_them() {
         ),
     ] {
         let mut session = ProjectSession::new(ProjectDocument::new());
-        let target_source = if expected == "call failed" {
+        let target_source = if expected == "child failure" {
             SET_TEMPO.replace(
                 "return { before, after: nota.get_transport().bpm };",
                 "throw new Error('child failure');",
@@ -742,6 +749,21 @@ fn nested_failures_discard_all_edits_even_when_javascript_catches_them() {
         .expect("run must fail");
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(session.stamp(), initial);
+        if access == "read" || expected == "limit reached" {
+            continue;
+        }
+        // The caller handles the error and goes on (CatalogBridge.cs 176-186).
+        let handled = format!(
+            "tool({{name:'Caller',can:'change',run(){{{before}try{{{body}}}catch{{}}}}}});"
+        );
+        let caller = put(&mut session, 2, ScriptAssetKind::Tool, &handled);
+        host.approve(caller.fingerprint());
+        let tool = grant(&host, &session, &target);
+        let run = host
+            .prepare_bundle_with_tools(&session, &caller, json!({}), std::slice::from_ref(&tool))
+            .unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        assert_eq!(staged.commands(), [Command::SetTempo { bpm: 130. }]);
     }
 }
 
@@ -1361,6 +1383,12 @@ fn script_device_commands_are_staged_for_a_single_reviewed_builtin() {
             "change",
             "device:{track,chain:'audio',index:5},id:1",
             "",
+            true,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:5},id:2",
+            "",
             false,
         ),
         (
@@ -1745,26 +1773,27 @@ fn script_transport_rejects_mixed_or_invalid_actions_even_if_caught() {
         ("destroy", "nota.play(); nota.redo()"),
         ("change", "nota.seek({get beat(){nota.stop();return 1;}})"),
     ] {
-        let mut session = ProjectSession::new(ProjectDocument::new());
-        let tool = put(
-            &mut session,
-            1,
-            ScriptAssetKind::Tool,
-            &format!("tool({{name:'Invalid',can:'{access}',run(){{try{{{body}}}catch(e){{}}}}}});"),
-        );
-        let host = host();
-        host.approve(tool.fingerprint());
-        let run = host
-            .prepare_bundle(&session, &tool, json!({}))
-            .unwrap()
-            .with_history_actions(&session)
-            .unwrap()
-            .with_playback_controls(&session, 3)
-            .unwrap();
-        assert!(
-            host.execute(run, &Cancellation::default()).is_err(),
-            "{body}"
-        );
+        let stage = |source: &str| {
+            let mut session = ProjectSession::new(ProjectDocument::new());
+            let tool = put(&mut session, 1, ScriptAssetKind::Tool, source);
+            let host = host();
+            host.approve(tool.fingerprint());
+            let run = host
+                .prepare_bundle(&session, &tool, json!({}))
+                .unwrap()
+                .with_history_actions(&session)
+                .unwrap()
+                .with_playback_controls(&session, 3)
+                .unwrap();
+            host.execute(run, &Cancellation::default())
+        };
+        let source =
+            format!("tool({{name:'Invalid',can:'{access}',run(){{try{{{body}}}catch(e){{}}}}}});");
+        if access == "read" {
+            assert!(stage(&source).is_err(), "{body}");
+        } else {
+            refused(&source, stage);
+        }
     }
 }
 
@@ -2046,20 +2075,10 @@ fn script_session_playback_rejects_invalid_or_mixed_actions() {
             "nota.launch_scene({get scene(){nota.stop_all_session();return 0;}})",
         ),
     ] {
-        let tool = put(
-            &mut session,
-            1,
-            ScriptAssetKind::Tool,
-            &format!(
-                "tool({{name:'Invalid',can:'{access}',run(){{
-                    const tracks=nota.get_overview().tracks;
-                    try {{{body}}} catch(e) {{}}
-                }}}});"
-            ),
-        );
-        host.approve(tool.fingerprint());
-        let run = host.prepare_bundle(&session, &tool, json!({})).unwrap();
-        assert!(
+        let mut stage = |source: &str| {
+            let tool = put(&mut session, 1, ScriptAssetKind::Tool, source);
+            host.approve(tool.fingerprint());
+            let run = host.prepare_bundle(&session, &tool, json!({})).unwrap();
             host.execute(
                 run.with_history_actions(&session)
                     .unwrap()
@@ -2067,9 +2086,18 @@ fn script_session_playback_rejects_invalid_or_mixed_actions() {
                     .unwrap(),
                 &token,
             )
-            .is_err(),
-            "{body}"
+        };
+        let source = format!(
+            "tool({{name:'Invalid',can:'{access}',run(){{
+                const tracks=nota.get_overview().tracks;
+                try {{{body}}} catch(e) {{}}
+            }}}});"
         );
+        if access == "read" {
+            assert!(stage(&source).is_err(), "{body}");
+        } else {
+            refused(&source, stage);
+        }
     }
 
     let probe = put(
@@ -2389,6 +2417,9 @@ fn published_batches_share_the_callers_edit_budget_and_grants() {
                 pitch:60,start:i/8,length:0.125,velocity:0.5,articulation:0
             }));
             nota.add_notes({trackId,clipIndex,notes});
+            for (let n = 0; count === 4096 && n < 70; n++) {
+                nota.rename_track({trackId,name:'x'.repeat(64000)});
+            }
             return [clipIndex,nota.get_clip_notes({trackId,clipIndex}).length,tag.length];
         }});
     "#,

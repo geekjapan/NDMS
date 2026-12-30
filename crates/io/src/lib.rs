@@ -108,6 +108,8 @@ pub enum IoError {
     InvalidMonitorGain,
     #[error("no default audio output device")]
     NoDefaultOutput,
+    #[error("no default audio input device")]
+    NoDefaultInput,
     #[error("audio device {0} is unavailable")]
     AudioDeviceUnavailable(String),
     #[error("invalid audio device ID {0:?}")]

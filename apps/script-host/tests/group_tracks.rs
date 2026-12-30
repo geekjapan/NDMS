@@ -11,7 +11,9 @@
 ))]
 
 mod common;
+mod refused;
 
+use refused::refused;
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -184,7 +186,6 @@ fn grouping_rejects_invalid_arguments_and_routes_without_touching_history() {
         "{trackIds:[member.id, parent.id]}",
         "{trackIds:[String(member.id)]}",
         "{trackIds:[member.id], groupId:parent.id}",
-        "{trackIds:Array(257).fill(member.id)}",
     ] {
         let source = format!(
             r#"
@@ -195,13 +196,7 @@ fn grouping_rejects_invalid_arguments_and_routes_without_touching_history() {
             }}}});
         "#
         );
-        assert!(
-            matches!(
-                stage(&host, &session, &source, &cancel),
-                Err(ScriptError::Rejected(_))
-            ),
-            "{arguments}"
-        );
+        refused(&source, |source| stage(&host, &session, source, &cancel));
     }
     let staged = stage(
         &host,
@@ -240,7 +235,7 @@ fn grouping_accepts_the_full_catalog_member_count() {
     let result = host.commit(&mut session, staged, &cancel).unwrap();
     assert_eq!(
         result.result,
-        json!({"max":256,"group":session.track_id(0)})
+        json!({"max":1024,"group":session.track_id(0)})
     );
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     assert_eq!(tracks.len(), 257);

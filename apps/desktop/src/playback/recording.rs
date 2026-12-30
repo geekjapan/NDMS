@@ -8,12 +8,13 @@ use serde_json::Value;
 
 use super::Playback;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SlotCountIn {
     meter: ndms_transport::MeterMarker,
     pulse_frames: f64,
     beat_frames: f64,
     pub(crate) frames: u64,
+    pub(crate) clock: ndms_realtime::CountInClock,
 }
 
 #[derive(Clone)]
@@ -30,7 +31,6 @@ pub(crate) struct ArrangementCountIn {
 #[derive(Clone)]
 pub(crate) struct ArrangementRolling {
     pub(crate) rate: u32,
-    pub(crate) retry_beat: f64,
     retake_frame: Option<u64>,
     /// When the transport started, unless this take starts it over.
     pub(crate) playing_since: Option<u64>,
@@ -57,6 +57,12 @@ impl ArrangementRolling {
     }
 }
 
+impl ArrangementCountIn {
+    pub(crate) fn count_in(&self) -> &ndms_realtime::CountInClock {
+        &self.count.clock
+    }
+}
+
 impl SlotCountIn {
     pub(crate) fn new(
         session: &ndms_session::ProjectSession,
@@ -69,20 +75,23 @@ impl SlotCountIn {
             .map_err(|error| error.to_string())?;
         let meter = map.at_beat(beat).marker;
         let bar_frames = meter.beats_per_bar() * f64::from(rate) * 60.0 / bpm;
+        let frames = (bar_frames * f64::from(bars)).round() as u64;
         Ok(Self {
             meter,
             pulse_frames: bar_frames / f64::from(meter.pulses_per_bar()),
             beat_frames: bar_frames / f64::from(meter.numerator),
-            frames: (bar_frames * f64::from(bars)).round() as u64,
+            frames,
+            clock: ndms_realtime::CountInClock::new(frames),
         })
     }
 
     /// Negative bars that count up to the start, such as −2.1 to −1.4 in 4/4
     /// (Nota TransportViewModel.cs 396-405 at ea4778c2).
-    fn readout(self, remaining: u64) -> String {
+    fn readout(&self, remaining: u64) -> String {
         let per_bar = self.meter.numerator;
         // The beat that is sounding counts as left.
-        let left = (remaining as f64 / self.beat_frames - 1e-6).ceil().max(1.0) as u32;
+        let beats = remaining as f64 * self.clock.current().speed / self.beat_frames;
+        let left = (beats - 1e-6).ceil().max(1.0) as u32;
         let (bar, beat) = (left.div_ceil(per_bar), per_bar - (left - 1) % per_bar);
         format!("\u{2212}{bar}.{beat}")
     }
@@ -92,12 +101,16 @@ impl SlotCountIn {
         rate: u32,
         sounds: ndms_engine::ClickSounds,
     ) -> Box<ndms_realtime::CountInMixer> {
-        let mut frame = 0;
+        let mut frame = 0_u64;
         let mut last = None;
         let mut voice = ndms_engine::ClickVoice::default();
         Box::new(move |main, _| {
+            // The callback changes the tempo between blocks.
+            let tempo = self.clock.current();
+            let passed = self.frames as f64 - tempo.left;
             for sample in main {
-                let pulse = (frame as f64 / self.pulse_frames + 1e-9) as u64;
+                let played = passed + (frame - tempo.from) as f64 * tempo.speed;
+                let pulse = (played / self.pulse_frames + 1e-9) as u64;
                 if last != Some(pulse) {
                     voice.trigger(self.meter.click_accent(pulse), rate, &sounds);
                     last = Some(pulse);
@@ -113,7 +126,7 @@ impl Playback {
     /// The position readout while a count-in runs.
     pub(crate) fn count_in_readout(&self) -> Option<String> {
         let remaining = self.output.as_ref()?.count_in_remaining();
-        (remaining != 0).then(|| self.count_in.map(|count| count.readout(remaining)))?
+        (remaining != 0).then(|| Some(self.count_in.as_ref()?.readout(remaining)))?
     }
 
     pub(crate) fn recording_preview_control(&mut self) -> Option<&mut ndms_realtime::Control> {
@@ -295,7 +308,6 @@ impl Playback {
         Ok(ArrangementRolling {
             rate,
             stamp,
-            retry_beat: self.arrangement_play_anchor,
             playing_since: self.rolling_since.filter(|_| retake_frame.is_none()),
             retake_frame,
             clock: ndms_io::RecordingClock::default(),
@@ -326,10 +338,30 @@ impl Playback {
     }
 
     /// Whether the callback reports playback, or `None` once this take's transport is gone.
-    /// `take` is the project revision that the take belongs to.
-    pub(crate) fn arrangement_rolling_playing(&mut self, take: Stamp) -> Option<bool> {
-        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
+    /// `take` is the project revision that the take belongs to. A take that has `followed` a
+    /// tempo edit plays on through the older graphs until that revision is ready.
+    pub(crate) fn arrangement_rolling_playing(
+        &mut self,
+        plan: &ArrangementRolling,
+        take: Stamp,
+        followed: bool,
+    ) -> Option<bool> {
+        let snapshot = self.take_snapshot(plan.stamp, take, followed)?;
         self.playing.then_some(snapshot.playing)
+    }
+
+    fn take_snapshot(
+        &mut self,
+        armed: ndms_realtime::GraphStamp,
+        take: Stamp,
+        followed: bool,
+    ) -> Option<ndms_realtime::Snapshot> {
+        let take = graph_stamp(take);
+        if followed {
+            self.take_clock(armed.revision, take)
+        } else {
+            self.arrangement_count_in_snapshot(take)
+        }
     }
 
     pub(crate) fn finish_arrangement_rolling(&mut self) {
@@ -393,6 +425,8 @@ impl Playback {
             super::stamp(session),
             crate::studio::RoutingMeters::observe(&mut renderer, session),
         ));
+        self.device_meters =
+            super::DeviceMeters::observe(&mut renderer, super::stamp(session)).unwrap();
         self.unpublished_non_routing_edit = None;
         renderer
     }
@@ -404,13 +438,29 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = self.test_clock_renderer(session, 48_000);
+        let mut renderer = self.test_clock_renderer(session, 48_000);
+        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
         self.graph_target = Some(stamp);
         clock
     }
 
+    /// The same clock as a connected device whose outputs Main and Cue can use.
+    #[cfg(test)]
+    pub(crate) fn connect_stepped_test_device(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        id: &str,
+        channels: u16,
+    ) -> ndms_io::StepClock {
+        let stamp = super::stamp(session);
+        let renderer = self.test_clock_renderer(session, 48_000);
+        let (output, clock) = ndms_io::Output::open_stepped_device(id, channels, renderer, stamp);
+        self.output = Some(output);
+        self.graph_target = Some(stamp);
+        clock
+    }
     /// Block until the graph being prepared is ready, and leave it for the next tick.
     #[cfg(test)]
     pub(crate) fn test_clock_position(&mut self) -> u64 {
@@ -464,6 +514,24 @@ impl Playback {
     }
 
     #[cfg(test)]
+    pub(crate) fn launch_test_scene(&mut self, scene: usize) {
+        let control = self.output.as_mut().unwrap().control();
+        let stamp = control.snapshot().stamp;
+        control.queue_scene(stamp, scene).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_test_graph(&mut self) {
+        self.pending = None;
+        self.setup_failed("The test graph failed.".into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_test_snapshot(&mut self) -> ndms_realtime::Snapshot {
+        self.output.as_mut().unwrap().control().snapshot()
+    }
+
+    #[cfg(test)]
     pub(crate) fn poll_recording_test_receipts(&mut self) {
         let control = self.output.as_mut().unwrap().control();
         while control.poll_session_receipt().is_some() {}
@@ -494,14 +562,14 @@ impl Playback {
         let output = self.output.as_mut().expect("clock has output");
         let mixer = output.clocked_count_in_mixer(
             plan.clock,
-            plan.count.mixer(plan.rate, self.click_sounds.clone()),
+            (plan.count.clone()).mixer(plan.rate, self.click_sounds.clone()),
         );
         let pass = output
             .control()
             .arm_arrangement_take(
                 plan.stamp,
                 plan.frame,
-                plan.count.frames,
+                plan.count.clock.clone(),
                 mixer,
                 follow_session,
             )
@@ -517,13 +585,16 @@ impl Playback {
         Ok(pass)
     }
 
+    /// Whether the take runs, or `None` once its transport is gone. `take` and `followed` are
+    /// those of `arrangement_rolling_playing`.
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
         take: Stamp,
+        followed: bool,
     ) -> Option<bool> {
         let pending = self.slot_count_pending();
-        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
+        let snapshot = self.take_snapshot(plan.stamp, take, followed)?;
         if pending {
             return Some(false);
         }
@@ -596,18 +667,26 @@ impl Playback {
         session: &ndms_session::ProjectSession,
         first: ndms_session::Stamp,
     ) -> Option<ndms_realtime::Snapshot> {
-        let expected = super::stamp(session);
+        // A sibling's landing changes only Session gates. Its graph may still be preparing.
+        self.take_clock(first.revision, super::stamp(session))
+            .filter(|clock| clock.session_available)
+    }
+
+    /// The clock of a take that continues from revision `first` while `expected` is prepared.
+    pub(super) fn take_clock(
+        &mut self,
+        first: u64,
+        expected: ndms_realtime::GraphStamp,
+    ) -> Option<ndms_realtime::Snapshot> {
         let output = self.output.as_mut()?;
         let clock = output.control().snapshot();
-        // A sibling's landing changes only Session gates. Its graph may still be preparing.
         (self.graph_target == Some(expected)
             && clock.stamp.generation == expected.generation
-            && (first.revision..=expected.revision).contains(&clock.stamp.revision)
+            && (first..=expected.revision).contains(&clock.stamp.revision)
             && !clock.closed
             && !clock.faulted
             && !clock.render_faulted
-            && !output.status().needs_reconnect
-            && clock.session_available)
+            && !output.status().needs_reconnect)
             .then_some(clock)
     }
 
@@ -639,15 +718,17 @@ impl Playback {
             })
             .ok_or("Playback changed before the Session recording started.")?;
         let output = self.output.as_mut().expect("clock has output");
-        let mixer = output
-            .clocked_count_in_mixer(clock, count_in.mixer(plan.rate, self.click_sounds.clone()));
+        let mixer = output.clocked_count_in_mixer(
+            clock,
+            (count_in.clone()).mixer(plan.rate, self.click_sounds.clone()),
+        );
         output
             .control()
             .play_after_session_count_in(
                 snapshot.stamp,
                 snapshot.position,
                 (plan.track_index, plan.scene),
-                count_in.frames,
+                count_in.clock.clone(),
                 mixer,
             )
             .map_err(|error| error.to_string())?;

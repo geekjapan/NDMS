@@ -704,7 +704,7 @@ impl Audio {
         if rate == 0 {
             return Err(MediaError::InvalidSampleRate(rate));
         }
-        output.write_all(&wav_header(rate, frames, channels, Encoding::Float32)?)?;
+        output.write_all(wav_header(rate, frames, channels, Encoding::Float32)?.as_bytes())?;
         Ok(())
     }
 
@@ -794,13 +794,13 @@ impl Audio {
             return Err(MediaError::InvalidSampleRate(sample_rate));
         }
         let header = match format {
-            OutputFormat::Wav => Some(wav_header(
+            OutputFormat::Wav => Some(riff_wav_header(
                 sample_rate,
                 frame_count,
                 channels,
                 Encoding::Float32,
             )?),
-            OutputFormat::Pcm16 => Some(wav_header(
+            OutputFormat::Pcm16 => Some(riff_wav_header(
                 sample_rate,
                 frame_count,
                 channels,
@@ -836,7 +836,65 @@ impl Audio {
     }
 }
 
+enum WavHeader {
+    Riff([u8; 44]),
+    Rf64([u8; 80]),
+}
+
+impl WavHeader {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Riff(bytes) => bytes,
+            Self::Rf64(bytes) => bytes,
+        }
+    }
+}
+
 fn wav_header(
+    sample_rate: u32,
+    frames: usize,
+    channels: u16,
+    encoding: Encoding,
+) -> Result<WavHeader, MediaError> {
+    if let Ok(header) = riff_wav_header(sample_rate, frames, channels, encoding) {
+        return Ok(WavHeader::Riff(header));
+    }
+    let block_align = channels * encoding.bytes();
+    let byte_rate = sample_rate
+        .checked_mul(u32::from(block_align))
+        .ok_or(MediaError::InvalidSampleRate(sample_rate))?;
+    let frames_u64 = u64::try_from(frames).map_err(|_| MediaError::TooLarge)?;
+    let data_size = frames_u64
+        .checked_mul(u64::from(block_align))
+        .ok_or(MediaError::TooLarge)?;
+    let riff_size = data_size.checked_add(72).ok_or(MediaError::TooLarge)?;
+    let tag: u16 = if matches!(encoding, Encoding::Float32) {
+        3
+    } else {
+        1
+    };
+    let mut header = [0; 80];
+    header[..4].copy_from_slice(b"RF64");
+    header[4..8].fill(0xff);
+    header[8..16].copy_from_slice(b"WAVEds64");
+    header[16..20].copy_from_slice(&28_u32.to_le_bytes());
+    header[20..28].copy_from_slice(&riff_size.to_le_bytes());
+    header[28..36].copy_from_slice(&data_size.to_le_bytes());
+    header[36..44].copy_from_slice(&frames_u64.to_le_bytes());
+    header[48..52].copy_from_slice(b"fmt ");
+    header[52..56].copy_from_slice(&16_u32.to_le_bytes());
+    header[56..58].copy_from_slice(&tag.to_le_bytes());
+    header[58..60].copy_from_slice(&channels.to_le_bytes());
+    header[60..64].copy_from_slice(&sample_rate.to_le_bytes());
+    header[64..68].copy_from_slice(&byte_rate.to_le_bytes());
+    header[68..70].copy_from_slice(&block_align.to_le_bytes());
+    header[70..72].copy_from_slice(&(encoding.bytes() * 8).to_le_bytes());
+    header[72..76].copy_from_slice(b"data");
+    header[76..80].fill(0xff);
+    Ok(WavHeader::Rf64(header))
+}
+
+fn riff_wav_header(
     sample_rate: u32,
     frames: usize,
     channels: u16,
@@ -850,7 +908,10 @@ fn wav_header(
         .ok()
         .and_then(|count| count.checked_mul(u32::from(block_align)))
         .ok_or(MediaError::TooLarge)?;
-    let riff_size = data_size.checked_add(36).ok_or(MediaError::TooLarge)?;
+    let riff_size = data_size
+        .checked_add(36)
+        .filter(|&size| size < u32::MAX)
+        .ok_or(MediaError::TooLarge)?;
     let tag: u16 = if matches!(encoding, Encoding::Float32) {
         3
     } else {

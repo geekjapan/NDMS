@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Context, Id};
+use ndms_engine::EffectTouch;
 use ndms_remote::Fader;
 use ndms_session::{
     AutomationBreakpoint as Point, AutomationTarget, Command, MAX_BUILTIN_AUTOMATION_POINTS,
@@ -10,7 +11,10 @@ use ndms_session::{
 };
 
 use super::{Capture, Phase, automation_loop::LoopWrites, capture::ParameterPosition};
-use crate::{Action, Desktop};
+use crate::{
+    Action, Desktop,
+    control_automation::{self, Press},
+};
 
 pub(super) type Write = (Command, Vec<Point>);
 
@@ -23,6 +27,31 @@ pub(crate) struct ParameterRecording {
     latched: Vec<Pass>,
     cancelled: Vec<AutomationTarget>,
     custom_drag: Option<(Stamp, Command)>,
+    held: Vec<(Stamp, Id, Held)>,
+    /// A press that writes its lane until it moves or ends.
+    pressed: Option<(Stamp, Command)>,
+}
+
+/// What a press on an automated control leaves in charge when it ends without an edit.
+enum Held {
+    Value(Box<Command>, Option<EffectTouch>),
+    Hosted(crate::devices_editor::HostedFocus),
+}
+
+/// Set the value of a command that a press holds.
+fn set_value(command: &mut Command, to: f32) {
+    match command {
+        Command::SetDeviceParameter { value, .. }
+        | Command::EditRack {
+            edit:
+                ndms_session::RackEdit::SetMacro {
+                    value: Some(value), ..
+                },
+            ..
+        } => *value = to.into(),
+        Command::SetCustomDeviceParameter { normalized, .. } => *normalized = to,
+        _ => unreachable!("presses set one parameter"),
+    }
 }
 
 struct Pass {
@@ -166,6 +195,10 @@ pub(crate) fn read_latches(ctx: &Context, stamp: Stamp) -> Vec<(AutomationTarget
 }
 
 pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: bool) {
+    // A recorded gesture is heard through its pass instead.
+    if !released && !graph_recording(ctx, stamp) {
+        crate::devices_editor::audition(ctx, stamp, command.clone());
+    }
     ctx.data_mut(|data| {
         let id = Id::new(TOUCHES);
         let mut touches = data
@@ -204,7 +237,32 @@ impl ParameterRecording {
     fn advance_take(&mut self, capture: &mut Capture, position: ParameterPosition) -> bool {
         let mut simplified = false;
         if let Some(mut previous) = capture.parameter_lap {
-            while previous.index < position.index {
+            if let Some(current) = capture.parameter_position_at(previous.frame) {
+                // A tempo edit moves the end of the lap that it plays in.
+                previous.next_frame = current.next_frame;
+                previous.end_beat = current.end_beat;
+            }
+            // The writes follow every revision that the take continues through.
+            previous.stamp = position.stamp;
+            let mut returns = capture.returns(previous.frame, position.frame).into_iter();
+            let mut turn = returns.next();
+            loop {
+                let lap = (previous.index < position.index).then_some(previous.next_frame);
+                // Where the playhead went back, what was written up to there stays.
+                if let Some((frame, left, landed)) = turn
+                    && lap.is_none_or(|end| frame <= end)
+                {
+                    turn = returns.next();
+                    if lap == Some(frame) {
+                        continue;
+                    }
+                    simplified |= self.finish_lap(capture, previous, left);
+                    self.restart(landed);
+                    continue;
+                }
+                if lap.is_none() {
+                    break;
+                }
                 simplified |= self.finish_lap(capture, previous, previous.end_beat);
                 let Some(next) = capture
                     .parameter_position_at(previous.next_frame)
@@ -212,15 +270,19 @@ impl ParameterRecording {
                 else {
                     break;
                 };
-                for pass in self.pointer.iter_mut().chain(&mut self.latched) {
-                    pass.restart(next.start_beat);
-                    pass.simplified = false;
-                }
+                self.restart(next.start_beat);
                 previous = next;
             }
         }
         capture.parameter_lap = Some(position);
         simplified
+    }
+
+    fn restart(&mut self, beat: f64) {
+        for pass in self.pointer.iter_mut().chain(&mut self.latched) {
+            pass.restart(beat);
+            pass.simplified = false;
+        }
     }
 
     fn finish_lap(&self, capture: &mut Capture, position: ParameterPosition, end: f64) -> bool {
@@ -256,6 +318,24 @@ impl ParameterRecording {
             .iter()
             .chain(&self.latched)
             .any(|pass| pass.stamp.generation == stamp.generation && pass.target == target)
+    }
+
+    /// A new lane starts from the value the plug-in had, which it reports after the first move.
+    pub(crate) fn fill_hosted_origins(
+        &mut self,
+        origin: impl Fn(ndms_session::DeviceId, u32) -> Option<f64>,
+    ) {
+        for pass in &mut self.latched {
+            if let Command::RecordHostedParameter {
+                device,
+                parameter,
+                before: before @ None,
+                ..
+            } = &mut pass.command
+            {
+                *before = origin(*device, *parameter);
+            }
+        }
     }
 
     pub(crate) fn follow_revision(&mut self, session: &ProjectSession) -> bool {
@@ -351,20 +431,8 @@ impl ParameterRecording {
             .chain(&self.pointer)
             .filter(|pass| pass.stamp == stamp)
             .filter_map(|pass| {
-                let (device, param) = match pass.target {
-                    AutomationTarget::Device { device, param } => (device, param),
-                    AutomationTarget::MasterDevice { index, param } => {
-                        (session.master_audio_device_id(index)?, param)
-                    }
-                    _ => return None,
-                };
-                Some((
-                    ndms_engine::EffectTarget::Insert(crate::devices_editor::insert_id(
-                        session, device,
-                    )?),
-                    u32::try_from(param).ok()?,
-                    pass.samples.last()?.value as f32,
-                ))
+                let (target, index) = crate::devices_editor::lane_target(session, pass.target)?;
+                Some((target, index, pass.samples.last()?.value as f32))
             })
             .collect()
     }
@@ -419,7 +487,13 @@ impl Desktop {
         match action {
             Action::ControllerCommands(_) => true,
             Action::PanelCommands(stamp, commands) => {
-                *stamp == session.stamp() && !commands.is_empty() && commands.iter().all(recordable)
+                *stamp == session.stamp()
+                    && !commands.is_empty()
+                    && (commands.iter().all(recordable)
+                        || (commands.iter().any(recordable)
+                            && commands.iter().all(|command| {
+                                matches!(command, Command::SetDeviceParameter { .. })
+                            })))
             }
             Action::ControlAutomation(
                 stamp,
@@ -505,8 +579,9 @@ impl Desktop {
             data.remove_temp::<Option<(Stamp, Command)>>(Id::new(TRIGGER))
                 .flatten()
         });
-        let touches =
-            ctx.data_mut(|data| data.remove_temp::<Vec<(Stamp, Command, bool)>>(Id::new(TOUCHES)));
+        let mut touches = ctx
+            .data_mut(|data| data.remove_temp::<Vec<(Stamp, Command, bool)>>(Id::new(TOUCHES)))
+            .unwrap_or_default();
         if self.draining_take_parameters() {
             return;
         }
@@ -519,19 +594,19 @@ impl Desktop {
         if cancelled {
             self.parameter_recording.cancel_pointer();
         }
+        self.hold_pressed_control(ctx, cancelled);
+        self.follow_pressed_control(ctx, &mut touches);
         let take_beat = self.advance_parameter_lap();
         let beat = take_beat.or_else(|| self.parameter_write_position());
         let clock_available = beat.is_some();
         let can_touch = self.parameter_write_available() && !cancelled;
         self.parameter_recording.custom_drag = touches
-            .as_ref()
+            .iter()
             .filter(|_| self.playback.playing && !clock_available && !cancelled)
-            .and_then(|rows| {
-                rows.iter().find(|(_, command, released)| {
-                    !released
-                        && (matches!(command, Command::SetCustomDeviceParameter { .. })
-                            || command.custom_rack_parameter().is_some())
-                })
+            .find(|(_, command, released)| {
+                !released
+                    && (matches!(command, Command::SetCustomDeviceParameter { .. })
+                        || command.custom_rack_parameter().is_some())
             })
             .map(|(stamp, command, _)| (*stamp, command.clone()));
         if !cancelled && clock_available && !can_touch {
@@ -556,7 +631,7 @@ impl Desktop {
                 }
                 pass.stamp == current
             });
-            for (stamp, command, released) in touches.into_iter().flatten() {
+            for (stamp, command, released) in touches {
                 let session = &self.workspace.as_ref().unwrap().session;
                 let Some((target, _)) = session.recordable_parameter(&command) else {
                     continue;
@@ -588,6 +663,159 @@ impl Desktop {
             {
                 self.record_trigger(ctx, stamp, command, beat);
             }
+        }
+    }
+
+    /// What the playing effects hold instead of their saved values and curves.
+    pub(crate) fn effect_touches(
+        &self,
+        ctx: &Context,
+        session: &ProjectSession,
+    ) -> Vec<EffectTouch> {
+        // The last touch of a control counts, so a drag replaces the value its press caught.
+        let mut touches: Vec<_> = self
+            .parameter_recording
+            .held
+            .iter()
+            .filter(|(stamp, ..)| *stamp == session.stamp())
+            .filter_map(|(.., held)| match held {
+                Held::Value(_, touch) => *touch,
+                Held::Hosted(_) => None,
+            })
+            .collect();
+        touches.extend(crate::devices_editor::take_effect_previews(ctx, session));
+        if self.device_editing_blocked() {
+            touches.clear();
+        }
+        touches
+    }
+
+    fn hold_pressed_control(&mut self, ctx: &Context, cancelled: bool) {
+        let press = control_automation::take_press(ctx);
+        if cancelled {
+            self.parameter_recording.held.clear();
+            self.parameter_recording.pressed = None;
+            return;
+        }
+        let recorded = self
+            .parameter_write_available()
+            .then(|| self.parameter_write_position())
+            .flatten();
+        let Some((stamp, id, press)) = press else {
+            return;
+        };
+        let Some(session) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| &workspace.session)
+            .filter(|session| session.stamp() == stamp)
+        else {
+            return;
+        };
+        let heard = |command: &Command| {
+            let lane = session.playing_lane(command)?;
+            ndms_engine::automation_value_at(lane, recorded.unwrap_or(self.playback.beat))
+        };
+        // An armed take writes the lane instead of leaving it.
+        if recorded.is_some() {
+            if let Press::Value(mut command, _) = press
+                && let Some(value) =
+                    heard(&command).or_else(|| Some(session.saved_parameter(&command)? as f32))
+            {
+                set_value(&mut command, value);
+                self.parameter_recording.pressed = Some((stamp, *command));
+            }
+            return;
+        }
+        let held = match press {
+            Press::Hosted(focus) => Some(Held::Hosted(focus)),
+            Press::Value(mut command, target) => heard(&command).map(|heard| {
+                set_value(&mut command, heard);
+                let touch = target.map(|(target, index)| (target, index, heard));
+                Held::Value(command, touch)
+            }),
+        };
+        self.parameter_recording
+            .held
+            .extend(held.map(|held| (stamp, id, held)));
+    }
+
+    /// A press that became a drag leaves what the drag set, not what the press caught.
+    /// Until then it is a touch of its own in a recording.
+    fn follow_pressed_control(&mut self, ctx: &Context, touches: &mut Vec<(Stamp, Command, bool)>) {
+        let moved = control_automation::take_moved(ctx);
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let target = |command: &Command| {
+            let parameter = workspace.session.recordable_parameter(command);
+            parameter.map(|(target, _)| target)
+        };
+        for (stamp, _, held) in &mut self.parameter_recording.held {
+            let Held::Value(command, caught) = held else {
+                continue;
+            };
+            if let Some((owner, touch)) = moved
+                && owner == *stamp
+                && let Some(caught) = caught
+                && (touch.0, touch.1) == (caught.0, caught.1)
+            {
+                *caught = touch;
+                set_value(command, touch.2);
+            }
+            for (owner, touched, _) in &*touches {
+                if owner == stamp
+                    && target(command).is_some_and(|held| target(touched) == Some(held))
+                {
+                    **command = touched.clone();
+                }
+            }
+        }
+        if let Some((stamp, command)) = &self.parameter_recording.pressed {
+            let pressed = target(command);
+            if touches
+                .iter()
+                .any(|(owner, touched, _)| owner == stamp && target(touched) == pressed)
+            {
+                self.parameter_recording.pressed = None;
+            } else {
+                touches.push((*stamp, command.clone(), false));
+                if ctx.input(|input| input.pointer.primary_released()) {
+                    touches.push((*stamp, command.clone(), true));
+                }
+            }
+        }
+    }
+
+    /// A press that ended without an edit of its own leaves the value it caught.
+    fn release_pressed_controls(&mut self, ctx: &Context) {
+        self.parameter_recording.pressed = None;
+        let current = self.workspace.as_ref().map(|w| w.session.stamp());
+        self.parameter_recording
+            .held
+            .retain(|(stamp, ..)| Some(*stamp) == current);
+        // A click on a number opens it for typing, so that press ends with the entry.
+        let typing = |id: Id| {
+            ctx.memory(|memory| memory.has_focus(id))
+                && egui::text_edit::TextEditState::load(ctx, id).is_some()
+        };
+        let (open, ended) = std::mem::take(&mut self.parameter_recording.held)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, id, _)| typing(*id));
+        self.parameter_recording.held = open;
+        for (_, _, held) in ended {
+            self.edit(ctx, |session| {
+                let stamp = session.stamp();
+                match held {
+                    Held::Value(command, _) => session.apply_manual(stamp, &[*command]),
+                    Held::Hosted(focus) => session.touch_hosted_parameter(
+                        stamp,
+                        focus.device,
+                        focus.plugin,
+                        focus.parameter,
+                    ),
+                }
+            });
         }
     }
 
@@ -645,15 +873,22 @@ impl Desktop {
         let workspace = self.workspace.as_ref()?;
         let session = &workspace.session;
         let stamp = stamp.unwrap_or(session.stamp());
-        if commands.is_empty()
-            || stamp != session.stamp()
-            || commands
-                .iter()
-                .any(|command| session.recordable_parameter(command).is_none())
+        if commands.is_empty() || stamp != session.stamp() {
+            return None;
+        }
+        let (recordable, unrecordable): (Vec<_>, Vec<_>) = commands
+            .iter()
+            .cloned()
+            .partition(|command| session.recordable_parameter(command).is_some());
+        if recordable.is_empty()
+            || (!unrecordable.is_empty()
+                && !unrecordable
+                    .iter()
+                    .all(|command| matches!(command, Command::SetDeviceParameter { .. })))
         {
             return None;
         }
-        if commands.iter().any(|command| {
+        if recordable.iter().any(|command| {
             session
                 .recordable_parameter(command)
                 .is_some_and(|(target, _)| self.parameter_recording.cancelled.contains(&target))
@@ -661,10 +896,18 @@ impl Desktop {
             return Some(false);
         }
         if !self.parameter_write_available() {
-            return Some(false).filter(|_| self.parameter_recording.pending(stamp));
+            return Some(false)
+                .filter(|_| unrecordable.is_empty() && self.parameter_recording.pending(stamp));
+        }
+        let mut stamp = stamp;
+        if !unrecordable.is_empty() && !self.recording.capturing() {
+            if !self.edit_device_commands(ctx, Some(stamp), &unrecordable, true) {
+                return Some(false);
+            }
+            stamp = self.workspace.as_ref()?.session.stamp();
         }
         let mut released = Vec::new();
-        for command in commands {
+        for command in &recordable {
             let target = self
                 .workspace
                 .as_ref()
@@ -688,6 +931,7 @@ impl Desktop {
 
     pub(crate) fn finish_parameter_pointer(&mut self, ctx: &Context) {
         if !self.draining_take_parameters() && !ctx.input(|input| input.pointer.primary_down()) {
+            self.release_pressed_controls(ctx);
             let passes = std::mem::take(&mut self.parameter_recording.pointer);
             self.parameter_recording.cancelled.clear();
             if let Some(workspace) = &self.workspace {
@@ -697,6 +941,19 @@ impl Desktop {
                     ctx,
                 );
             }
+        }
+    }
+
+    /// Send mapped plug-in moves to their lanes while automation records.
+    pub(crate) fn follow_hosted_recording(&mut self) {
+        let writing = self.parameter_write_available();
+        self.device_editor.follow_automation_recording(writing);
+    }
+
+    pub(crate) fn record_hosted_moves(&mut self) {
+        let commands = self.device_editor.take_recorded_moves();
+        if !commands.is_empty() {
+            self.controller_parameter_commands(commands);
         }
     }
 
@@ -892,6 +1149,7 @@ impl Desktop {
             .finish(&mut workspace.session, self.playback.beat);
         if workspace.session.stamp() != before {
             let change = if matches!(tempo, Ok(true)) {
+                self.playback.release_recorded_tempo();
                 crate::playback::GraphChange::Tempo
             } else {
                 crate::playback::GraphChange::Replace
@@ -1660,5 +1918,62 @@ mod tests {
         super::trigger(&ctx, session(&app).stamp(), pendulum, 25);
         app.record_parameter_drags(&ctx);
         assert_eq!(session(&app).document().manifest(), &before);
+    }
+
+    #[test]
+    fn f1586_recording_random_lock_writes_lock_automation_when_lock_bar_also_changes() {
+        let ctx = Context::default();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{
+                    "type": 1,
+                    "instrument": {"kind": 0},
+                    "midiEffects": [{"kind": 5}]
+                }]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 12.5;
+        let stamp = session(&app).stamp();
+        let random = session(&app)
+            .device_id_at_track_index(0, DeviceKind::Midi, 0)
+            .unwrap();
+        app.dispatch(
+            Action::PanelCommands(
+                stamp,
+                vec![
+                    Command::SetDeviceParameter {
+                        device: random,
+                        index: 9,
+                        value: 1.0,
+                    },
+                    Command::SetDeviceParameter {
+                        device: random,
+                        index: 12,
+                        value: 3.0,
+                    },
+                ],
+            ),
+            &ctx,
+        );
+        let manifest = session(&app).document().manifest();
+        // Lock Bar (index 12) is updated on the device, and Locked (index 9) is recorded to automation.
+        assert_eq!(manifest["tracks"][0]["midiEffects"][0]["params"][12], 3.0);
+        let lanes = manifest["tracks"][0]["automation"]
+            .as_array()
+            .expect("Lock automation lane created");
+        assert!(
+            lanes.iter().any(|lane| lane["target"] == 4
+                && lane["deviceIndex"] == 0
+                && lane["paramIndex"] == 9
+                && lane["points"]
+                    .as_array()
+                    .is_some_and(|points| points.iter().any(|p| p["value"] == 1.0))),
+            "{lanes:?}"
+        );
     }
 }

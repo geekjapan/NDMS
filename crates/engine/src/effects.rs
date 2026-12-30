@@ -27,6 +27,7 @@ use crate::{
     host_call::HostCall,
     prepare::custom_device,
     rack,
+    routing_activity::ActivityBlock,
 };
 #[cfg(any(
     unix,
@@ -37,7 +38,6 @@ use crate::{HostedTelemetry, hosted::HostedProcessor};
 const SAMPLE_TOLERANCE: f64 = 1e-7;
 /// Transport.cpp 81 reads the meter this far past the start of a call.
 const METER_TOLERANCE: f64 = 1e-10;
-const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
 mod rack_touch;
 pub(crate) mod waves;
@@ -105,6 +105,26 @@ impl Insert {
             Self::Leaf(leaf) => leaf.begin_call(),
             Self::Rack(rack) => rack.begin_call(),
             _ => {}
+        }
+    }
+
+    fn sounds_without_input(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.sounds_without_input(),
+            Self::Rack(rack) => rack.sounds_without_input(),
+            _ => false,
+        }
+    }
+
+    fn has_meters(&self) -> bool {
+        matches!(self, Self::Leaf(_) | Self::Rack(_))
+    }
+
+    fn is_settled(&self) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.is_idle(),
+            Self::Rack(rack) => rack.is_settled(),
+            _ => true,
         }
     }
 
@@ -187,7 +207,7 @@ impl Insert {
     fn reset(&mut self) {
         match self {
             Self::OnWorker { reset, .. } => *reset = true,
-            Self::Leaf(leaf) => leaf.reset(),
+            Self::Leaf(leaf) => leaf.reset_for_seek(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
             #[cfg(any(
@@ -238,7 +258,12 @@ enum Tail {
     Idle,
     Fed,
     Ringing(u64),
+    /// Silent, but the device has not gone to sleep and its meters still move.
+    Settling(u64),
 }
+
+/// Nota stops a silent strip after this time when a device never sleeps (RenderTypes.h:44).
+const MAX_SETTLE_SECONDS: f64 = 30.0;
 
 pub(crate) struct Effects {
     pub(crate) midi_keys: crate::midi_keys::MidiKeys,
@@ -340,6 +365,17 @@ impl Effects {
         self.strip_mut(id.node)?.get_mut(id.slot?)?.as_mut()
     }
 
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn hosted_mut(&mut self, id: EffectId) -> Option<&mut HostedProcessor> {
+        match self.insert_mut(id)? {
+            Insert::Hosted(hosted) => Some(hosted),
+            _ => None,
+        }
+    }
+
     pub(crate) fn parameter_previews(&self) -> &[ParameterPreview] {
         &self.parameter_previews
     }
@@ -406,6 +442,20 @@ impl Effects {
                 rack,
                 control,
             } => self.touch_rack_control(tracks, (node, rack, control), parameter, value),
+            EffectTarget::Instrument { track } => {
+                if let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
+                    && let crate::rack::TrackInstrument::Leaf(leaf) = &mut source.instrument
+                {
+                    leaf.preview_parameter(parameter as usize, value);
+                }
+            }
+            EffectTarget::Midi { track, slot } => {
+                if let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
+                    && let Some((chain, slot)) = source.chain.leaf_mut_at(slot)
+                {
+                    chain.preview_parameter(slot, parameter as usize, value);
+                }
+            }
             EffectTarget::RhythmVoice { track, voice, slot } => {
                 if let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
                     && let crate::rack::TrackInstrument::Leaf(leaf) = &mut source.instrument
@@ -600,20 +650,17 @@ impl Effects {
         self.leaf_effect(id)?.utility_gain_match()
     }
 
-    /// End Auto Shift's Learn. The outer None means that the insert is no Auto Shift.
-    pub(crate) fn commit_learned_key(
+    pub(crate) fn commit_auto_shift_learn(
         &mut self,
         id: EffectId,
-    ) -> Option<Option<ndms_effects::LearnedKey>> {
-        let Insert::Leaf(effect) = self.insert_mut(id)? else {
+    ) -> Option<ndms_effects::AutoShiftKey> {
+        let Insert::Leaf(effect) = id
+            .slot
+            .and_then(|slot| self.strip_mut(id.node)?.get_mut(slot)?.as_mut())?
+        else {
             return None;
         };
-        if effect.id() != Some("auto-shift") {
-            return None;
-        }
-        let key = effect.learned_key();
-        effect.device_action(1, 0, 0.0);
-        Some(key)
+        effect.commit_auto_shift_learn()
     }
 
     pub(crate) fn run_builtin_action(
@@ -641,6 +688,32 @@ impl Effects {
 
     pub(crate) fn action_sender(&self, id: EffectId) -> Option<&ndms_effects::ActionSender> {
         self.leaf_effect(id)?.action_sender()
+    }
+
+    pub(crate) fn measure_racks(&self, block: u32) {
+        for insert in self.tracks.iter().chain([&self.master]).flatten().flatten() {
+            if let Insert::Rack(rack) = insert
+                && let Some(readback) = rack.readback()
+            {
+                readback.measure(block);
+            }
+        }
+    }
+
+    /// Report the MIDI that this span brought to the detectors of an insert and its children.
+    pub(crate) fn report_midi_keys(&self, id: EffectId, activity: ActivityBlock<'_>) {
+        let Some(slot) = id.slot else { return };
+        for key in self.midi_keys.at(id).filter(|key| key.struck()) {
+            match (key.child, self.insert(id)) {
+                (None, _) => activity.midi_key(id.node, slot),
+                (Some((chain, child)), Some(Insert::Rack(rack))) => {
+                    if let Some(readback) = rack.readback() {
+                        readback.midi_key(chain, ndms_racks::ChainDevice::Audio(child));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn observe_audio_racks(
@@ -738,7 +811,9 @@ impl Effects {
                     .iter()
                     .map(|insert| {
                         if insert.as_ref().is_some_and(|insert| {
-                            insert.tail_frames() != 0 || insert.latency_frames() != 0
+                            insert.has_meters()
+                                || insert.tail_frames() != 0
+                                || insert.latency_frames() != 0
                         }) {
                             Tail::Idle
                         } else {
@@ -1032,6 +1107,10 @@ impl Effects {
     }
 
     pub(crate) fn needs_stopped_idle_render(&self, tracks: &[crate::TrackSource]) -> bool {
+        let settling = |tail: &Tail| matches!(tail, Tail::Settling(_));
+        if self.tails.iter().flatten().any(settling) {
+            return true;
+        }
         self.tracks
             .iter()
             .zip(tracks)
@@ -1053,6 +1132,13 @@ impl Effects {
             .iter()
             .flatten()
             .any(|tail| matches!(tail, Tail::Fed | Tail::Ringing(_)))
+            || self
+                .tracks
+                .iter()
+                .chain([&self.master])
+                .flatten()
+                .flatten()
+                .any(Insert::sounds_without_input)
     }
 
     fn audio_rack(&self, id: EffectId) -> Option<&AudioRack> {
@@ -1079,6 +1165,16 @@ impl Effects {
         };
         if next.id() == Some("strata") && old.id() == Some("strata") {
             std::mem::swap(next, old);
+        }
+    }
+
+    pub(crate) fn visit_effects_mut(&mut self, visit: &mut dyn FnMut(&mut Effect)) {
+        for insert in self.tracks.iter_mut().chain([&mut self.master]).flatten() {
+            match insert {
+                Some(Insert::Leaf(effect)) => visit(effect),
+                Some(Insert::Rack(rack)) => rack.visit_effects_mut(visit),
+                _ => {}
+            }
         }
     }
 
@@ -1268,22 +1364,6 @@ impl Effects {
         }
     }
 
-    pub(crate) fn finish_captures(&mut self) {
-        for insert in self
-            .tracks
-            .iter_mut()
-            .flatten()
-            .chain(&mut self.master)
-            .flatten()
-        {
-            match insert {
-                Insert::Leaf(effect) => effect.finish_capture(),
-                Insert::Rack(rack) => rack.finish_captures(),
-                _ => {}
-            }
-        }
-    }
-
     pub(crate) fn reset(&mut self) {
         for tail in self.tails.iter_mut().flatten() {
             if !matches!(tail, Tail::Untracked) {
@@ -1404,22 +1484,30 @@ impl Effects {
         };
         let tail = &mut self.tails[tail_index][slot];
         if !matches!(tail, Tail::Untracked) && (preview || !matches!(tail, Tail::Fed)) {
-            if frames.iter().any(|frame| *frame != [0.0; 2]) {
+            if effect.sounds_without_input() || frames.iter().any(|frame| *frame != [0.0; 2]) {
                 *tail = Tail::Fed;
             } else if preview {
+                let elapsed = frames.len() as u64;
                 let remaining = match *tail {
                     Tail::Fed => effect
                         .tail_frames()
                         .saturating_add(effect.latency_frames() as u64),
                     Tail::Ringing(remaining) => remaining,
-                    Tail::Untracked | Tail::Idle => 0,
+                    Tail::Untracked | Tail::Idle | Tail::Settling(_) => 0,
                 };
-                *tail = match remaining {
-                    u64::MAX => Tail::Ringing(u64::MAX),
-                    frames_left if frames_left > frames.len() as u64 => {
-                        Tail::Ringing(frames_left - frames.len() as u64)
-                    }
-                    _ => Tail::Idle,
+                let settling = match *tail {
+                    Tail::Idle => 0,
+                    Tail::Settling(remaining) => remaining.saturating_sub(elapsed),
+                    _ => (MAX_SETTLE_SECONDS * self.clock.sample_rate) as u64,
+                };
+                *tail = if remaining == u64::MAX {
+                    Tail::Ringing(u64::MAX)
+                } else if remaining > elapsed {
+                    Tail::Ringing(remaining - elapsed)
+                } else if settling != 0 && !effect.is_settled() {
+                    Tail::Settling(settling)
+                } else {
+                    Tail::Idle
                 };
             }
         }
@@ -1960,7 +2048,14 @@ fn prepare_insert(
         // Not opened at all, so a missing file does not matter either.
         _ if !ndms_effects::builtin_reads_state(kind) => None,
         None | Some(Value::Null) => None,
-        Some(Value::String(path)) if !path.is_empty() => Some(read_state(doc, path, location)?),
+        Some(Value::String(path)) if !path.is_empty() => {
+            let limit = if kind == 15 {
+                ndms_project::MAX_STRATA_STATE_BYTES
+            } else {
+                ndms_project::MAX_STATE_BYTES
+            };
+            Some(read_state(doc, path, limit as u64, location)?)
+        }
         Some(_) => {
             return Err(invalid(
                 location,
@@ -1973,7 +2068,12 @@ fn prepare_insert(
         .map_err(|error| effect_error(location, error))
 }
 
-fn read_state(doc: &ProjectDocument, state: &str, location: &str) -> Result<Vec<u8>, RenderError> {
+fn read_state(
+    doc: &ProjectDocument,
+    state: &str,
+    limit: u64,
+    location: &str,
+) -> Result<Vec<u8>, RenderError> {
     if !state.replace('\\', "/").starts_with("plugin-states/") {
         return Err(invalid(location, "state must be in plugin-states/"));
     }
@@ -1982,9 +2082,9 @@ fn read_state(doc: &ProjectDocument, state: &str, location: &str) -> Result<Vec<
         .map_err(|error| invalid(location, format!("state {state:?}: {error}")))?;
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes))
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
         .map_err(|error| invalid(location, format!("state {state:?}: {error}")))?;
-    if bytes.len() as u64 > MAX_STATE_BYTES {
+    if bytes.len() as u64 > limit {
         return Err(invalid(location, "effect state exceeds maximum size"));
     }
     Ok(bytes)

@@ -349,11 +349,21 @@ impl Controller {
             .any(|pair| pair[0].value != pair[1].value)
     }
 
-    fn end_reset(&self, dest: Destination, length: f64) -> Option<MidiEvent> {
-        (matches!(self.number, 64..=69 | 128)
-            && self.points[0].beat <= length
-            && value_at(&self.points, length, self.switch()) != 0.0)
+    pub fn timeline_event(&self, dest: Destination, beat: f64) -> MidiEvent {
+        let value = self.lane_value(beat);
+        self.event(dest, CurveSource::Track, value)
+    }
+
+    /// Release a pedal or wheel that is still off its rest position at `beat`.
+    pub fn reset(&self, dest: Destination, beat: f64) -> Option<MidiEvent> {
+        (matches!(self.number, 64..=69 | 128) && self.lane_value(beat) != 0.0)
             .then(|| self.event(dest, CurveSource::Arrangement, 0.0))
+    }
+
+    fn end_reset(&self, dest: Destination, length: f64) -> Option<MidiEvent> {
+        (self.points[0].beat <= length)
+            .then(|| self.reset(dest, length))
+            .flatten()
     }
 
     pub(crate) fn event(&self, dest: Destination, source: CurveSource, value: f32) -> MidiEvent {
@@ -1007,6 +1017,7 @@ fn articulation_events(
     )?;
     for (index, action) in art.actions.iter().enumerate() {
         let channel = action.channel.unwrap_or(trigger.channel);
+        let addressed = action.channel.is_some();
         let kind = match action.kind {
             ActionKind::Control => ArticulationAction::Control {
                 controller: action.data1,
@@ -1022,10 +1033,13 @@ fn articulation_events(
                         trigger.release.max(trigger.frame.saturating_add(1)),
                         dest.event(
                             channel,
-                            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
-                                note_id,
-                                pitch: action.data1,
-                            }),
+                            MidiEventKind::ArticulationAction {
+                                action: ArticulationAction::KeyOff {
+                                    note_id,
+                                    pitch: action.data1,
+                                },
+                                addressed,
+                            },
                         ),
                         articulation::Event::MomentaryRelease,
                     )?;
@@ -1044,7 +1058,13 @@ fn articulation_events(
         };
         sink.put_articulation(
             trigger.frame,
-            dest.event(channel, MidiEventKind::ArticulationAction(kind)),
+            dest.event(
+                channel,
+                MidiEventKind::ArticulationAction {
+                    action: kind,
+                    addressed,
+                },
+            ),
             articulation::Event::Action { hold },
         )?;
     }

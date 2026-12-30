@@ -8,13 +8,13 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::wire::{
-    DESTROY_OPERATIONS, MAX_EDITS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations,
-};
-use crate::{CallableTool, ParameterKind, ScriptError, ToolDeclaration};
+use crate::wire::{DESTROY_OPERATIONS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations};
+use crate::{CallableTool, ParameterKind, ScriptError, ToolAccess, ToolDeclaration};
 
 pub const MAX_TOOL_PATCH_BLOCKS: usize = 512;
 pub const MAX_TOOL_PATCH_WIRES: usize = 2048;
+/// Box visits while one patch is lowered. A box can be reached along many paths.
+const MAX_VISITS: usize = 4 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct ToolPatchPorts {
@@ -138,7 +138,16 @@ fn run_operations() -> impl Iterator<Item = &'static Operation> {
     .chain([
         &crate::mosaic::LOAD_OPERATION,
         &crate::sample_info::library::SIMILAR,
+        &crate::project_history::ANNOTATE_OPERATION,
+        &crate::project_history::SAVE_OPERATION,
+        &crate::project_history::SWITCH_OPERATION,
     ])
+}
+
+pub(crate) fn is_operation(name: &str) -> bool {
+    project_operations()
+        .chain(run_operations())
+        .any(|(operation, _)| *operation == name)
 }
 
 fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
@@ -349,6 +358,8 @@ struct Graph<'a> {
     flow: BTreeMap<Endpoint<'a>, Vec<&'a str>>,
     values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
     visit_budget: usize,
+    /// The most that a reached block does (Nota.Scripting/Patches/ToolPatchCompiler.cs 118).
+    changes: bool,
     destructive: bool,
     origins: Option<Vec<(usize, &'a str)>>,
 }
@@ -427,6 +438,182 @@ fn check(
     ))
 }
 
+/// Collect the first compilation error for every broken box in a tool patch (F2344-11,
+/// Nota.Scripting/Patches/ToolPatchCompiler.cs 81-110).
+pub fn tool_patch_errors(source: &str, tools: &[Arc<CallableTool>]) -> BTreeMap<String, String> {
+    let mut errors = BTreeMap::new();
+    if crate::Fingerprint::of(source).is_err() {
+        return errors;
+    }
+    let Ok(patch) = serde_json::from_str::<Patch>(source) else {
+        return errors;
+    };
+    if patch.format != "nota.patch"
+        || patch.format_version != 1
+        || patch.kind != "tool"
+        || patch.blocks.len() > MAX_TOOL_PATCH_BLOCKS
+        || patch.wires.len() > MAX_TOOL_PATCH_WIRES
+    {
+        return errors;
+    }
+    let mut graph = Graph {
+        blocks: BTreeMap::new(),
+        tools: BTreeMap::new(),
+        flow: BTreeMap::new(),
+        values: BTreeMap::new(),
+        visit_budget: MAX_VISITS,
+        changes: false,
+        destructive: false,
+        origins: None,
+    };
+    for tool in tools {
+        graph
+            .tools
+            .insert(tool.declaration().mcp_name(), tool.declaration());
+    }
+    let mut record = |id: &str, reason: String| {
+        if !id.is_empty() {
+            errors.entry(id.to_owned()).or_insert(reason);
+        }
+    };
+    let mut events = Vec::new();
+    let mut parameters = Map::new();
+    let mut run = None;
+    for block in &patch.blocks {
+        if block.id.is_empty()
+            || block.id.len() > 128
+            || graph.blocks.insert(&block.id, block).is_some()
+        {
+            record(
+                &block.id,
+                invalid(&block.id, "invalid or duplicate block id").to_string(),
+            );
+            continue;
+        }
+        match block.kind.as_str() {
+            "event.run" if run.replace(block.id.as_str()).is_none() => (),
+            "event.run" => record(
+                &block.id,
+                invalid(&block.id, "multiple On run blocks").to_string(),
+            ),
+            event
+                if event
+                    .strip_prefix("event.")
+                    .is_some_and(crate::listeners::supported_event) =>
+            {
+                events.push(block);
+            }
+            "value.param" => match parameter(block) {
+                Ok((name, value)) => {
+                    if parameters.insert(name.to_owned(), value).is_some() || parameters.len() > 16
+                    {
+                        record(
+                            &block.id,
+                            invalid(&block.id, "duplicate or excessive parameters").to_string(),
+                        );
+                    }
+                }
+                Err(error) => record(&block.id, error.to_string()),
+            },
+            other if tool_patch_ports(other).is_some() => (),
+            other if user_tool_block(other) => {
+                if graph.user_tool(other).is_none() {
+                    record(
+                        &block.id,
+                        invalid(&block.id, "user tool is unavailable").to_string(),
+                    );
+                }
+            }
+            _ => record(
+                &block.id,
+                invalid(&block.id, "unsupported block type").to_string(),
+            ),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for wire in &patch.wires {
+        let (Ok(source), Ok(target)) = (endpoint(&wire.from), endpoint(&wire.to)) else {
+            continue;
+        };
+        let (Ok(from), Ok(to)) = (graph.block(source.0), graph.block(target.0)) else {
+            continue;
+        };
+        if source.0 == target.0 || !seen.insert((source, target)) {
+            record(
+                target.0,
+                invalid(target.0, "duplicate or self-referencing wire").to_string(),
+            );
+            continue;
+        }
+        let outputs = tool_patch_ports(&from.kind);
+        let inputs = tool_patch_ports(&to.kind);
+        let user_input = graph.user_tool(&to.kind);
+        if outputs.map_or(source.1 == "done", |ports| {
+            ports.event_outputs.contains(&source.1)
+        }) && target.1 == "run"
+            && inputs.is_none_or(|ports| ports.event_input)
+        {
+            graph.flow.entry(source).or_default().push(target.0);
+        } else if outputs.map_or(source.1 == "result", |ports| {
+            ports.value_outputs.contains(&source.1)
+        }) && match (inputs, user_input) {
+            (Some(ports), _) => ports.value_inputs.contains(&target.1),
+            (None, Some(tool)) => tool.params.contains_key(target.1),
+            (None, None) => true,
+        } {
+            let expected = user_input
+                .and_then(|tool| tool.params.get(target.1))
+                .map_or_else(
+                    || PatchValueKind::builtin(&to.kind, target.1),
+                    |parameter| parameter.kind.into(),
+                );
+            if let Some(reason) = expected.wire_error(&from.kind, source.1, Some(&from.params)) {
+                record(target.0, invalid(target.0, reason).to_string());
+                continue;
+            }
+            if graph.values.insert(target, source).is_some() {
+                record(
+                    target.0,
+                    invalid(target.0, "a value input has more than one wire").to_string(),
+                );
+            }
+        } else {
+            record(
+                target.0,
+                invalid(target.0, "unsupported or incompatible wire ports").to_string(),
+            );
+        }
+    }
+    for block in &patch.blocks {
+        if let Some(tool) = graph.user_tool(&block.kind) {
+            let inline = block
+                .params
+                .iter()
+                .filter(|(name, _)| {
+                    !graph
+                        .values
+                        .contains_key(&(block.id.as_str(), name.as_str()))
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            if let Err(reason) = tool.validate_arguments(&inline) {
+                record(&block.id, invalid(&block.id, reason).to_string());
+            }
+        }
+    }
+    if let Some(run_id) = run {
+        graph.collect_flow((run_id, "fired"), &mut FlowScope::new(run_id), &mut errors);
+    }
+    for event in events {
+        graph.collect_flow(
+            (&event.id, "fired"),
+            &mut FlowScope::new(&event.id),
+            &mut errors,
+        );
+    }
+    errors
+}
+
 /// Find the box that emitted a one-based JavaScript source line. Never
 /// inject labels or IDs into executable script text to recover a location.
 pub fn tool_patch_block_at(
@@ -456,7 +643,8 @@ fn lower(
         tools: BTreeMap::new(),
         flow: BTreeMap::new(),
         values: BTreeMap::new(),
-        visit_budget: MAX_EDITS * 4,
+        visit_budget: MAX_VISITS,
+        changes: false,
         destructive: false,
         origins: line.map(|_| Vec::new()),
     };
@@ -574,16 +762,6 @@ fn lower(
         return Ok((None, patch.meta, None));
     }
     let mut output = String::new();
-    let mut limits = String::new();
-    if patch.blocks.iter().any(|block| {
-        matches!(
-            block.kind.as_str(),
-            "logic.repeat" | "logic.forEach" | "list.range"
-        )
-    }) {
-        writeln!(limits, "let remaining = {MAX_EDITS};").unwrap();
-        writeln!(limits, "function bounded(n) {{ if (!Number.isFinite(n) || n > {MAX_EDITS}) throw Error('Patch count limit exceeded'); return Math.max(0,n); }}").unwrap();
-    }
     if let Some(run) = run {
         let name = if patch.meta.name.is_empty() {
             "Patch tool"
@@ -594,8 +772,10 @@ fn lower(
         graph.follow((run, "fired"), &mut FlowScope::new(run), &mut body)?;
         let access = if graph.destructive {
             "destroy"
-        } else {
+        } else if graph.changes {
             "change"
+        } else {
+            "read"
         };
         writeln!(
             output,
@@ -605,7 +785,6 @@ fn lower(
             Value::Object(parameters)
         )
         .unwrap();
-        output.push_str(&limits);
         if let Some(map) = &mut graph.origins {
             for (offset, _) in map {
                 *offset += output.len();
@@ -617,7 +796,6 @@ fn lower(
     for event in events {
         let kind = event.kind.strip_prefix("event.").unwrap();
         writeln!(output, "on({}, function(ev) {{", json!(kind)).unwrap();
-        output.push_str(&limits);
         graph.follow(
             (&event.id, "fired"),
             &mut FlowScope::new(&event.id),
@@ -666,6 +844,107 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
+    fn collect_flow(
+        &mut self,
+        from: Endpoint<'a>,
+        scope: &mut FlowScope<'a>,
+        errors: &mut BTreeMap<String, String>,
+    ) {
+        for id in self.flow.get(&from).cloned().unwrap_or_default() {
+            if let Err(error) = self.charge(id, scope.path.len()) {
+                errors
+                    .entry(id.to_owned())
+                    .or_insert_with(|| error.to_string());
+                continue;
+            }
+            if scope.path.contains(&id) {
+                errors
+                    .entry(id.to_owned())
+                    .or_insert_with(|| invalid(id, "event wires form a cycle").to_string());
+                continue;
+            }
+            let Ok(block) = self.block(id) else {
+                continue;
+            };
+            scope.path.push(id);
+            let mut single_out = String::new();
+            let mut check_scope = scope.clone();
+            if let Err(error) =
+                self.check_single_block(id, block, &mut check_scope, &mut single_out)
+            {
+                let target = error_block_id(&error).unwrap_or(id);
+                errors
+                    .entry(target.to_owned())
+                    .or_insert_with(|| error.to_string());
+            }
+            match block.kind.as_str() {
+                "logic.repeat" | "logic.forEach" => {
+                    let mut inner = scope.clone();
+                    inner.loops.insert(id);
+                    self.collect_flow((id, "each"), &mut inner, errors);
+                    self.collect_flow((id, "done"), scope, errors);
+                }
+                "logic.if" => {
+                    self.collect_flow((id, "yes"), &mut scope.clone(), errors);
+                    self.collect_flow((id, "no"), &mut scope.clone(), errors);
+                }
+                _ => {
+                    scope.ran.insert(id);
+                    self.collect_flow((id, "done"), scope, errors);
+                }
+            }
+            scope.path.pop();
+        }
+    }
+
+    fn check_single_block(
+        &mut self,
+        id: &'a str,
+        block: &'a Block,
+        scope: &mut FlowScope<'a>,
+        out: &mut String,
+    ) -> Result<(), ScriptError> {
+        let saved_flow = std::mem::take(&mut self.flow);
+        let result = match block.kind.as_str() {
+            "logic.print" => {
+                let _ = self.expr(id, "value", scope, &mut Vec::new(), json!(""))?;
+                Ok(())
+            }
+            "logic.repeat" => {
+                let _ = self.expr(id, "times", scope, &mut Vec::new(), json!(4))?;
+                Ok(())
+            }
+            "logic.forEach" => {
+                let _ = self.expr(id, "list", scope, &mut Vec::new(), Value::Null)?;
+                Ok(())
+            }
+            "logic.if" => {
+                let value = self.expr(id, "value", scope, &mut Vec::new(), json!(false))?;
+                if block
+                    .params
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("is yes")
+                    != "is yes"
+                {
+                    let than = self.expr(id, "than", scope, &mut Vec::new(), json!(0))?;
+                    let _ = compare(block, &value, &than)?;
+                }
+                Ok(())
+            }
+            _ => {
+                // Temporarily run follow on a synthetic single edge with empty downstream flow.
+                self.flow.insert(("__check__", "go"), vec![id]);
+                scope.path.pop();
+                let res = self.follow(("__check__", "go"), scope, out);
+                scope.path.push(id);
+                res
+            }
+        };
+        self.flow = saved_flow;
+        result
+    }
+
     fn follow(
         &mut self,
         from: Endpoint<'a>,
@@ -696,7 +975,8 @@ impl<'a> Graph<'a> {
                         format!("list_{name}.length")
                     } else {
                         let times = self.expr(id, "times", scope, &mut Vec::new(), json!(4))?;
-                        writeln!(out, "{{ const n_{name} = bounded(Math.floor({times}));").unwrap();
+                        writeln!(out, "{{ const n_{name} = Math.max(0,Math.floor({times}));")
+                            .unwrap();
                         format!("n_{name}")
                     };
                     writeln!(
@@ -704,12 +984,6 @@ impl<'a> Graph<'a> {
                         "for (let i_{name} = 0; i_{name} < {length}; i_{name}++) {{"
                     )
                     .unwrap();
-                    if let Some(map) = &mut self.origins {
-                        map.push((out.len(), id));
-                    }
-                    out.push_str(
-                        "if (--remaining < 0) throw Error('Patch iteration limit exceeded');\n",
-                    );
                     let mut inner = scope.clone();
                     inner.loops.insert(id);
                     self.follow((id, "each"), &mut inner, out)?;
@@ -740,6 +1014,7 @@ impl<'a> Graph<'a> {
                     let tool = self
                         .user_tool(kind)
                         .ok_or_else(|| invalid(id, "user tool is unavailable"))?;
+                    let changes = tool.can != ToolAccess::Read;
                     let mut arguments = Vec::new();
                     for (field, parameter) in &tool.params {
                         if block.params.contains_key(field)
@@ -771,6 +1046,7 @@ impl<'a> Graph<'a> {
                         arguments.join(",")
                     )
                     .unwrap();
+                    self.changes |= changes;
                     self.follow((id, "done"), scope, out)?;
                 }
                 operation => {
@@ -793,11 +1069,13 @@ impl<'a> Graph<'a> {
                         .chain(crate::theme::DESTROY_OPERATIONS)
                         .chain(crate::host_tools::DESTROY_OPERATIONS)
                         .any(|(name, _)| *name == operation)
+                        || operation == "switch_version"
                         || (operation == "move_device_to_track"
                             && !self.values.contains_key(&(id, "chain"))
                             && block.params.get("chain").and_then(Value::as_str)
                                 == Some("instrument"));
                     self.destructive |= destructive;
+                    self.changes |= !READ_OPERATIONS.iter().any(|(name, _)| *name == operation);
                     if self.block(scope.event)?.kind != "event.run" {
                         let issue = match operation {
                             _ if crate::mosaic::is_edit(operation) => {
@@ -841,7 +1119,6 @@ impl<'a> Graph<'a> {
                             }
                             "group_devices"
                             | "ungroup_rack"
-                            | "set_macro"
                             | "set_macro_name"
                             | "set_macro_curve"
                             | "add_macro_mapping"
@@ -894,7 +1171,8 @@ impl<'a> Graph<'a> {
                             // These edits can be staged by the worker in an event handler.
                             "rename_track" | "set_track_color" | "set_track_volume"
                             | "set_track_pan" | "set_track_mute" | "set_track_solo"
-                            | "set_send" | "set_tempo" | "set_loop" => None,
+                            | "set_send" | "set_tempo" | "set_loop" | "set_master_volume"
+                            | "set_device_params" | "set_device_bypass" | "set_macro" => None,
                             _ if READ_OPERATIONS.iter().any(|(name, _)| *name == operation) => None,
                             _ => Some("this edit requires an On run block"),
                         };
@@ -1010,6 +1288,9 @@ impl<'a> Graph<'a> {
                                         "set_session_slot_landing_rule",
                                         "targetScene" | "quantBeats"
                                     )
+                                    | ("annotate_version", "label" | "note" | "starred")
+                                    | ("save_version", "note")
+                                    | ("switch_version", "discardUnsavedChanges")
                             ) || crate::rhythm::control_input_optional(operation, field)
                                 || (operation == "set_twin_route" && *field != "trackId")
                                 || (operation == "set_session_clip"
@@ -1112,7 +1393,7 @@ impl<'a> Graph<'a> {
             }
             "list.range" => {
                 let count = self.expr(id, "count", scope, path, json!(4))?;
-                format!("Array.from({{length:bounded(Math.ceil({count}))}},(_,i)=>i)")
+                format!("(n=>{{const r=[];for(let i=0;i<n;i++)r.push(i);return r;}})({count})")
             }
             "list.length" | "list.get" => {
                 let list = self.expr(id, "list", scope, path, Value::Null)?;
@@ -1247,4 +1528,89 @@ fn endpoint(endpoint: &str) -> Result<Endpoint<'_>, ScriptError> {
 
 fn invalid(id: &str, issue: &str) -> ScriptError {
     ScriptError::Rejected(format!("patch block {id:?}: {issue}"))
+}
+
+fn error_block_id(error: &ScriptError) -> Option<&str> {
+    let ScriptError::Rejected(message) = error else {
+        return None;
+    };
+    let rest = message.strip_prefix("patch block \"")?;
+    let (id, _) = rest.split_once("\": ")?;
+    Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // F2344-4: version operations (HistoryTools.cs 48, 64, 85) compile in tool patches with
+    // optional fields and destroy safety for switch_version.
+    #[test]
+    fn f2344_version_operations_compile_in_tool_patches() {
+        let kinds: Vec<_> = tool_patch_block_kinds().collect();
+        for op in [
+            "op.annotate_version",
+            "op.save_version",
+            "op.switch_version",
+        ] {
+            assert!(kinds.contains(&op.to_owned()), "missing {op}");
+        }
+        let save_patch = json!({
+            "format": "nota.patch", "formatVersion": 1, "kind": "tool",
+            "meta": {"name": "Snapshot"},
+            "blocks": [
+                {"id": "run", "type": "event.run", "params": {}},
+                {"id": "save", "type": "op.save_version", "params": {}},
+                {"id": "note", "type": "op.annotate_version", "params": {"versionId": "v1", "starred": true}}
+            ],
+            "wires": [
+                {"from": "run.fired", "to": "save.run"},
+                {"from": "save.done", "to": "note.run"}
+            ]
+        });
+        let script = preview_tool_patch(&save_patch.to_string()).unwrap();
+        assert!(script.contains("can:'change'"), "{script}");
+        assert!(script.contains("nota.save_version({})"), "{script}");
+        assert!(script.contains("nota.annotate_version("), "{script}");
+
+        let switch_patch = json!({
+            "format": "nota.patch", "formatVersion": 1, "kind": "tool",
+            "meta": {"name": "Rewind"},
+            "blocks": [
+                {"id": "run", "type": "event.run", "params": {}},
+                {"id": "sw", "type": "op.switch_version", "params": {"versionId": "v1"}}
+            ],
+            "wires": [{"from": "run.fired", "to": "sw.run"}]
+        });
+        let script = preview_tool_patch(&switch_patch.to_string()).unwrap();
+        assert!(script.contains("can:'destroy'"), "{script}");
+        assert!(
+            script.contains("nota.switch_version({\"versionId\":\"v1\"})"),
+            "{script}"
+        );
+    }
+
+    // F2344-11 (ToolPatchCompiler.cs 81-110): every broken box in a patch gets an error entry.
+    #[test]
+    fn f2344_tool_patch_errors_marks_every_broken_box() {
+        let broken = json!({
+            "format": "nota.patch", "formatVersion": 1, "kind": "tool",
+            "meta": {"name": "Two errors"},
+            "blocks": [
+                {"id": "run", "type": "event.run", "params": {}},
+                {"id": "a", "type": "op.set_tempo", "params": {}},
+                {"id": "b", "type": "op.rename_track", "params": {}},
+                {"id": "c", "type": "op.not_a_real_op", "params": {}}
+            ],
+            "wires": [
+                {"from": "run.fired", "to": "a.run"},
+                {"from": "a.done", "to": "b.run"}
+            ]
+        });
+        let errors = tool_patch_errors(&broken.to_string(), &[]);
+        assert!(errors.contains_key("a"), "{errors:?}");
+        assert!(errors.contains_key("b"), "{errors:?}");
+        assert!(errors.contains_key("c"), "{errors:?}");
+        assert!(!errors.contains_key("run"), "{errors:?}");
+    }
 }

@@ -55,6 +55,18 @@ fn port_id(native_id: &str) -> i32 {
     }) as i32
 }
 
+/// ALSA lists the ports that this app opens too. An output that came back as an input would play
+/// what the app sends. RtMidiDriver.cpp:28-34 leaves out Nota's own clients.
+fn is_own_client(name: &str) -> bool {
+    cfg!(target_os = "linux")
+        && name.split_once(':').is_some_and(|(client, _)| {
+            matches!(
+                client,
+                "NDMS Input" | "NDMS Output" | "NDMS Discovery" | "NDMS Inventory"
+            )
+        })
+}
+
 fn port_list<P>(
     ports: Vec<P>,
     id: impl Fn(&P) -> String,
@@ -68,6 +80,7 @@ fn port_list<P>(
                 name: name(port)?,
             })
         })
+        .filter(|port| !is_own_client(&port.name))
         .collect();
     result.sort_unstable_by_key(|port| port.id);
     let duplicates: Vec<_> = result
@@ -373,6 +386,29 @@ mod tests {
         }
         assert!(encode(0, &[0x90, 0x80, 0x7f]).is_none());
         assert!(encode(0, &[0xf0, 0xf7]).is_none());
+    }
+
+    /// RtMidiDriver.cpp:28-34 and :186-193.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn f0691_the_ports_that_the_app_opens_are_not_listed() {
+        let names = [
+            "NDMS Output:NDMS 130:0",
+            "NDMS Input:NDMS 129:0",
+            "NDMS Keys:NDMS Keys MIDI 1 24:0",
+            "Keyboard:NDMS Output: 28:0",
+        ];
+        let listed = port_list(
+            names.to_vec(),
+            |name| (*name).to_owned(),
+            |name| Some((*name).to_owned()),
+        );
+        let listed: std::collections::BTreeSet<_> =
+            listed.iter().map(|port| port.name.as_str()).collect();
+        assert_eq!(
+            listed,
+            std::collections::BTreeSet::from([names[2], names[3]])
+        );
     }
 
     #[test]

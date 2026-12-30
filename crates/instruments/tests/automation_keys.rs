@@ -323,6 +323,29 @@ fn sampler_enabling_bend_range_reuses_the_wheel_and_disabling_cc64_releases() {
     });
 }
 
+/// The card's wheel writes `bend` while it is held (SamplerInstrumentCard.cs:699-710).
+#[test]
+fn sampler_card_wheel_plays_like_the_bend_control() {
+    let mut held = sampler();
+    let mut authored = sampler();
+    let wheel = held.enable_pitch_wheel().unwrap();
+    let mut a = [[0.; 2]; 512];
+    let mut b = [[0.; 2]; 512];
+    no_allocations(|| {
+        for (turn, bend) in [(Some(0.75), 0.75), (Some(0.), 0.), (None, 0.5)] {
+            match turn {
+                Some(value) => wheel.set(value),
+                None => wheel.release(),
+            }
+            authored.set_automated_parameter(44, bend);
+            held.process(&mut a, &[note(0, 60, 127)]);
+            authored.process(&mut b, &[note(0, 60, 127)]);
+            assert!(a.iter().flatten().any(|x| x.abs() > 0.01));
+            assert_eq!(a, b, "{turn:?}");
+        }
+    });
+}
+
 #[test]
 fn sampler_automated_loop_offsets_filter_envelopes_and_pitch_match_native() {
     let mut s = sampler();

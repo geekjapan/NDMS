@@ -100,7 +100,7 @@ impl Desktop {
             self.status(tr("The project changed before the bounce."));
             return;
         }
-        if let Some(reason) = self.freeze_availability().blocked(Edit::Freeze) {
+        if let Some(reason) = self.freeze_availability().paste_blocked() {
             self.status(tr(reason));
             return;
         }

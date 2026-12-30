@@ -137,6 +137,25 @@ impl AutoShiftScale {
     }
 }
 
+/// Key and Scale as Auto holds them now, if they differ from the saved controls. Auto writes the
+/// key that it follows into both (AutoShift.cpp:757-770). None while another source leads.
+pub fn auto_shift_followed_key(
+    saved: &[f32],
+    observer: &crate::EffectObserver,
+) -> Option<[f32; 2]> {
+    let control = |index: usize| saved.get(index).copied().unwrap_or(DEFAULTS[index]);
+    if control(8) >= 0.25 || control(17) >= 0.5 {
+        return None;
+    }
+    let scope = crate::device_text::scope::<28>(Some(observer))?;
+    let key = (0..12).find(|&key| scope[27] == key as f32)?;
+    let scale = SCALE
+        .iter()
+        .position(|&mask| rotate_mask(mask, key) == scope[26] as u16)?;
+    ((key, scale) != (steps(control(0), 11), steps(control(1), 4)))
+        .then_some([key as f32 / 11.0, scale as f32 * 0.25])
+}
+
 pub(super) fn prepare(
     state: &DeviceState<'_>,
     rate: f64,
@@ -606,16 +625,6 @@ impl KeyAnalysis {
         }
     }
 
-    fn learned(&self) -> Option<crate::LearnedKey> {
-        (self.learning && self.total >= 0.4).then(|| {
-            let (key, scale, _) = self.best_key();
-            crate::LearnedKey {
-                key: key as u8,
-                scale: scale as u8,
-            }
-        })
-    }
-
     fn best_key(&self) -> (usize, usize, f64) {
         let mut best = (0, 1, -2.0);
         for (index, profile) in [&MAJOR, &MINOR].into_iter().enumerate() {
@@ -737,7 +746,52 @@ impl LevelMatch {
     }
 }
 
+/// Decodes the live `(key, scale)` published in Auto Shift's scope while not learning.
+pub fn auto_shift_live_key(scope: &[f32]) -> Option<(usize, usize)> {
+    if scope.len() < 28 || !scope[15].is_finite() || scope[15] > 0.5 {
+        return None;
+    }
+    let key = scope[27];
+    let mask = scope[26];
+    if !key.is_finite()
+        || !mask.is_finite()
+        || !(0.0..=11.0).contains(&key)
+        || key.fract() != 0.0
+        || !(1.0..=4095.0).contains(&mask)
+    {
+        return None;
+    }
+    let key = key as usize;
+    let rel = rotate_mask(mask.round() as u16, 12 - key);
+    let scale = SCALE.iter().position(|&preset| preset == rel)?;
+    Some((key, scale))
+}
+
 impl AutoShift {
+    fn commit_learn(&mut self) -> Option<crate::AutoShiftKey> {
+        let key = &mut self.detector.key;
+        let learned = if key.learning && key.total >= 0.4 {
+            let (best, scale, _) = key.best_key();
+            self.params[0] = best as f32 / 11.0;
+            self.params[1] = scale as f32 * 0.25;
+            self.params[17] = 0.0;
+            let manual = self.params[8] < 0.25;
+            if manual {
+                self.params[8] = 0.5;
+            }
+            Some(crate::AutoShiftKey {
+                key: best as u8,
+                scale: scale as u8,
+                manual,
+            })
+        } else {
+            None
+        };
+        key.learning = false;
+        self.quiet = QuietFrames::default();
+        learned
+    }
+
     fn grain(&mut self, to: i64, mark: f64, half: f64, formant: f64) {
         let center = self.synthesis.next;
         let first = ((center - half).ceil() as i64).max(to);
@@ -1040,10 +1094,6 @@ impl Processor for AutoShift {
         );
     }
 
-    fn learned_key(&self) -> Option<crate::LearnedKey> {
-        self.detector.key.learned()
-    }
-
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Truncated(1196))
     }
@@ -1216,6 +1266,10 @@ impl Processor for AutoShift {
         self.quiet = QuietFrames::default();
     }
 
+    fn commit_auto_shift_learn(&mut self) -> Option<crate::AutoShiftKey> {
+        self.commit_learn()
+    }
+
     fn device_action(&mut self, id: u32, index: i32, _value: f32) -> bool {
         if matches!((id, index), (0, _) | (1, 1))
             && let Some(meter) = &mut self.detector.meter
@@ -1224,29 +1278,24 @@ impl Processor for AutoShift {
                 history.fill(0.);
             }
         }
-        let key = &mut self.detector.key;
         match (id, index) {
             (0, _) => {
+                let key = &mut self.detector.key;
                 *key = KeyAnalysis {
                     learning: key.learning,
                     ..KeyAnalysis::default()
-                }
+                };
             }
             (1, 1) => {
-                *key = KeyAnalysis {
+                self.detector.key = KeyAnalysis {
                     learning: true,
                     ..KeyAnalysis::default()
-                }
+                };
             }
-            (1, 2) => key.learning = false,
+            (1, 2) => self.detector.key.learning = false,
             (1, _) => {
-                let learned = key.learned();
-                key.learning = false;
-                if let Some(learned) = learned {
-                    for (index, value) in learned.parameters(self.params[8]) {
-                        self.params[index] = value;
-                    }
-                }
+                let _ = self.commit_learn();
+                return true;
             }
             _ => return false,
         }

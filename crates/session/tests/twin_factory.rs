@@ -240,7 +240,9 @@ fn user_twin_bank_is_params_free_validated_and_recalled_in_a_single_undo() {
         .unwrap()
         .with_twin_patterns(bank.clone())
         .unwrap();
-    assert!(patch.rack_parameters().is_none());
+    // A rack chain takes the controls and the patterns too (PresetService.cs:191-200).
+    assert!(patch.rack_parameters().is_some());
+    assert!(patch.twin_patterns().is_some());
     assert!(
         PresetPatch::factory(DeviceKind::Instrument, 0, &Default::default(), true)
             .unwrap()
@@ -286,7 +288,7 @@ fn user_twin_bank_is_params_free_validated_and_recalled_in_a_single_undo() {
 }
 
 #[test]
-fn twin_factory_inventory_loads_all_tones_without_injecting_performance_data() {
+fn twin_factory_inventory_loads_all_tones_and_only_sequences_bring_notes() {
     use std::collections::BTreeSet;
     let tones = factory_catalog()
         .iter()
@@ -324,30 +326,37 @@ fn twin_factory_inventory_loads_all_tones_without_injecting_performance_data() {
                 }],
             )
             .unwrap();
+        let values = session.twin_parameters(track).unwrap();
+        let sequence = include_str!("twin_sequences.txt")
+            .split("\n\n")
+            .any(|pinned| pinned.lines().next() == Some(tone.name()));
+        let arp = values[control("seq.kind")] >= 0.5;
         let first = session.twin_pattern(track, 0).unwrap();
-        assert!(
-            first.steps.iter().all(|step| step.notes.is_empty()),
+        assert_eq!(
+            first.steps.iter().any(|step| !step.notes.is_empty()),
+            sequence && !arp,
             "{}",
             tone.id
         );
-        assert!(
+        assert_eq!(
             session
                 .twin_motion_lanes(track, 0)
                 .unwrap()
                 .iter()
-                .all(|lane| lane.target.is_none()),
+                .any(|lane| lane.target.is_some()),
+            matches!(tone.name(), "Morph Sequence" | "Acid Line Seq"),
             "{}",
             tone.id
         );
         if tone.category == "Sequences" {
-            let values = session.twin_parameters(track).unwrap();
+            // TwSeq turns the sequencer on (FactoryPresetCatalog.cs:3216).
             assert_eq!(
                 values[control("seq.on")],
-                values[control("seq.kind")],
+                f32::from(sequence),
                 "{}",
                 tone.id
             );
-            arps += usize::from(values[control("seq.kind")] >= 0.5);
+            arps += usize::from(arp);
             assert!(
                 audition(&session)
                     .iter()
@@ -359,4 +368,128 @@ fn twin_factory_inventory_loads_all_tones_without_injecting_performance_data() {
         }
     }
     assert_eq!(arps, 6);
+}
+
+/// Nota ea4778c2, FactoryPresetCatalog.cs: the rows and the motion of each `TwSeq` call.
+#[test]
+fn factory_sequences_hold_the_notes_gates_and_motion_of_the_original() {
+    use ndms_instruments::twin_authoring::{TwinProgram, twin_parameter_index};
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::RackEdit;
+    let text = |step: &TwinStep| {
+        const NAMES: [&str; 12] = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        if step.notes.is_empty() {
+            assert_eq!((step.velocity, step.gate), (100, 50), "a rest");
+            return ".".to_owned();
+        }
+        let notes: Vec<_> = (step.notes.iter())
+            .map(|&note| format!("{}{}", NAMES[usize::from(note % 12)], note / 12 - 1))
+            .collect();
+        let gate = match step.gate {
+            101 => "tie".to_owned(),
+            gate => format!("{gate}%"),
+        };
+        format!("{}:{}:{gate}", notes.join(" "), step.velocity)
+    };
+    let mut presets = 0;
+    for pinned in include_str!("twin_sequences.txt").trim().split("\n\n") {
+        let mut lines = pinned.lines();
+        let name = lines.next().unwrap();
+        let (lane, rows): (Vec<_>, Vec<_>) = lines.partition(|line| line.starts_with("lane"));
+        let preset = factory_catalog()
+            .iter()
+            .find(|row| row.id == format!("twin/{name}"))
+            .unwrap();
+        let patch = preset.patch(true).unwrap();
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":TWIN}}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::InPlace { track, index: 0 },
+                    patch: patch.clone(),
+                    tag: None,
+                }],
+            )
+            .unwrap();
+        let steps = session.twin_pattern(track, 0).unwrap().steps;
+        assert_eq!(steps.iter().map(text).collect::<Vec<_>>(), rows, "{name}");
+        let lanes = session.twin_motion_lanes(track, 0).unwrap();
+        for (index, target) in lanes.iter().map(|lane| lane.target).enumerate() {
+            let expected = (index == 0 && !lane.is_empty()).then_some(21);
+            assert_eq!(target, expected, "{name}");
+        }
+        assert_eq!(twin_parameter_index("lo.morph"), Some(21));
+        if let [lane] = lane[..] {
+            let values: Vec<f32> = (lane.split(' ').skip(3))
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(lanes[0].smooth, lane.starts_with("lane 21 true"));
+            for (step, value) in lanes[0].values.iter().enumerate() {
+                let expected = values
+                    .get(step)
+                    .map(|value| (value * 65534.0).round_ties_even() / 65534.0);
+                assert_eq!(*value, expected, "{name} step {step}");
+            }
+        }
+        for other in 1..8 {
+            let steps = session.twin_pattern(track, other).unwrap().steps;
+            assert_eq!(steps.len(), 16);
+            assert!(steps.iter().all(|step| step.notes.is_empty()), "{name}");
+        }
+
+        // The same preset on the chain of an Instrument Rack.
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: TWIN,
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let (document, reference) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let document = document
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"instrument":{"kind":3,"state":reference}}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let load = [
+            RackEdit::SetDeviceParameters {
+                chain: 0,
+                kind: DeviceKind::Instrument,
+                slot: 0,
+                values: patch.rack_parameters().unwrap(),
+            },
+            RackEdit::LoadTwinPatterns {
+                chain: 0,
+                patterns: patch.twin_patterns().unwrap().clone(),
+            },
+        ]
+        .map(|edit| Command::EditRack { rack: device, edit });
+        session.apply(session.stamp(), &load).unwrap();
+        let rack = session.rack_state(device).unwrap();
+        let program = TwinProgram::read(rack.chains[0].instrument.payload.bytes()).unwrap();
+        assert_eq!(
+            Some(&program.preset_patterns().unwrap()),
+            patch.twin_patterns()
+        );
+        assert_eq!(program.parameters().unwrap()[control("seq.on")], 1.0);
+        presets += 1;
+    }
+    assert_eq!(presets, 16);
 }

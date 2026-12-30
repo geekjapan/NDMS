@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::song::Song;
 use egui::containers::menu::{MenuConfig, SubMenuButton};
 use ndms_session::{DeviceId, PluginId};
 
@@ -13,6 +14,28 @@ pub(super) struct Card {
     slot: i64,
     pub(super) title: String,
     pub(super) readings: Vec<HostedFocus>,
+}
+
+/// On Linux it also says what the card's Open editor button says, because Learn opens the editor.
+const LEARN_HELP: &str = if cfg!(target_os = "linux") {
+    concat!(
+        "Open the plug-in's editor. The first control you move there within 30 seconds becomes ",
+        "this lane's target. This allows the plug-in to access your X11 display for this editor ",
+        "session."
+    )
+} else {
+    concat!(
+        "Open the plug-in's editor. The first control you move there within 30 seconds becomes ",
+        "this lane's target."
+    )
+};
+
+/// A plug-in whose next touched control becomes its lane's target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LearnTarget {
+    pub(crate) track: TrackId,
+    pub(crate) device: DeviceId,
+    pub(crate) plugin: PluginId,
 }
 
 pub(super) enum View {
@@ -99,7 +122,72 @@ impl ArrangementLanes {
     }
 }
 
+impl ArrangementLanes {
+    /// The plug-in that Learn was chosen for in a lane's menu.
+    pub(crate) fn take_learn(&mut self) -> Option<LearnTarget> {
+        self.rows.values_mut().find_map(|row| row.learn.take())
+    }
+
+    /// Remember the control that the plug-in's editor reported. The list of parameters that a
+    /// lane may use is known only while the lanes are drawn.
+    pub(crate) fn touched(&mut self, target: LearnTarget, parameter: u32) {
+        self.touched = Some((target, parameter));
+    }
+
+    /// Point the lane of the plug-in at the reported control, as if it was picked from the
+    /// list. A control that the list does not offer changes nothing.
+    pub(crate) fn apply_touch(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+    ) -> Option<LearnTarget> {
+        let (target, parameter) = self.touched.take()?;
+        let LearnTarget {
+            track,
+            device,
+            plugin,
+        } = target;
+        let track = (track != TrackId::MASTER).then_some(track);
+        let shown = track.and_then(|id| song.track(id));
+        // The plug-in may have another slot by now.
+        let (_, slot, _) = session
+            .hosted_automation_device(device, plugin)
+            .filter(|(owner, _, _)| *owner == track && shown.is_some() == track.is_some())?;
+        let slot = slot.map_or(-1, |slot| slot as i64);
+        let owner = Owner {
+            approved: &self.approved,
+            card: self.card.as_ref(),
+            ..Owner::new(session, shown)
+        };
+        let key = Address(3, slot, i64::from(parameter));
+        let row = self.rows.entry(track).or_default();
+        let offered = row.resolve(&owner, key).is_some()
+            || owner.card_at(slot).is_some_and(|card| {
+                card.device == device && card.readings.iter().any(|f| f.parameter == parameter)
+            });
+        offered.then(|| {
+            row.select(&owner, key);
+            target
+        })
+    }
+}
+
 impl Owner<'_> {
+    pub(super) fn learn_target(&self, slot: i64) -> Option<LearnTarget> {
+        let plugin = self.hosted_plugin(slot)?;
+        let device = match (self.id(), usize::try_from(slot)) {
+            (Some(track), Ok(slot)) => self.session.device_id(track, DeviceKind::Audio, slot),
+            (Some(track), Err(_)) => self.session.device_id(track, DeviceKind::Instrument, 0),
+            (None, Ok(slot)) => self.session.master_audio_device_id(slot),
+            (None, Err(_)) => None,
+        }?;
+        Some(LearnTarget {
+            track: self.id().unwrap_or(TrackId::MASTER),
+            device,
+            plugin,
+        })
+    }
+
     pub(super) fn card_at(&self, slot: i64) -> Option<&Card> {
         self.card
             .filter(|card| card.track == self.id().unwrap_or(TrackId::MASTER) && card.slot == slot)
@@ -130,11 +218,21 @@ pub(super) fn menu<'a>(
     title: String,
     parameters: impl Iterator<Item = (u32, &'a str)>,
     mut option: impl FnMut(&mut Ui, u32, String),
-) {
+) -> bool {
+    let mut learn = false;
     let (response, _) = SubMenuButton::new(&title)
         .config(MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
         .ui(ui, |ui| {
             ui.set_width(260.);
+            learn = ui
+                .button(crate::settings::loc(
+                    "Learn (touch a control in the plug-in)",
+                ))
+                .on_hover_text(LEARN_HELP)
+                .clicked();
+            if learn {
+                ui.close();
+            }
             let id = ui.id().with(("hosted-search", &title));
             let frame = ui.ctx().cumulative_frame_nr();
             let mut filter = ui
@@ -177,4 +275,5 @@ pub(super) fn menu<'a>(
         });
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_label(title));
+    learn
 }

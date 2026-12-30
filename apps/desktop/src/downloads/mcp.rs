@@ -531,7 +531,7 @@ impl Downloads {
                 HostRequestError::Denied
             }),
             Err(error) => {
-                self.notice = Some(Err(error.to_string()));
+                self.notice = Some(Err(error));
                 Err(HostRequestError::Failed)
             }
         };

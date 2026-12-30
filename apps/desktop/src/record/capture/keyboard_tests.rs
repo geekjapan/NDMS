@@ -114,6 +114,38 @@ fn f0691_keyboard_alone_records_only_armed_all_inputs_channel_one() {
 }
 
 #[test]
+fn f1014_the_a_key_records_c_while_the_lanes_are_shown() {
+    let lane = json!([{"target":0,"deviceIndex":-1,"paramIndex":-1,
+        "points":[{"beat":0.,"value":0.5}]}]);
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"armed":true,"automation":lane}]));
+    app.dispatch(Action::ToggleAutomationMode, &ctx);
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    // Nota binds A to Note C4 and to nothing else (KeyActionCatalog.cs:183).
+    for (down, pitches) in [(true, 1 << 60), (false, 0)] {
+        let _ = ctx.run(
+            RawInput {
+                events: vec![key(Key::A, down)],
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                app.shortcuts(ctx, &mut actions);
+                app.draw(ctx, &mut actions);
+                assert!(actions.is_empty());
+                app.typing_input(ctx);
+            },
+        );
+        app.recording_tick(&ctx);
+        assert_eq!(app.playback.keyboard_pitches(), pitches);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let saved = finish(app, &ctx);
+    let track = &saved["tracks"][0];
+    assert_eq!(track["automation"], lane);
+    assert_eq!(track["midiClips"][0]["notes"][0]["pitch"], 60);
+}
+
+#[test]
 fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() {
     use ndms_midi::{MidiEvent, MidiEventKind};
     let (ctx, mut app, _root) = fixture(json!([

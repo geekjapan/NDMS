@@ -4,7 +4,7 @@
 
 use super::card_learn::{self, OnScreen};
 use eframe::egui::{Context, Id, Popup, Response, SetOpenCommand, Ui};
-use ndms_session::{Stamp, TrackId};
+use ndms_session::{ControllerTarget, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{Translation, loc};
@@ -57,15 +57,25 @@ pub(super) fn prepare(ctx: &Context, stamp: Option<Stamp>) {
 }
 
 pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
-    if let Some(stamp) = available(response) {
-        response.context_menu(|ui| cue_item(ui, track, stamp));
-    }
+    let target = track.map_or(ControllerTarget::CueLevel, ControllerTarget::Cue);
+    menu_or_target(response, target, |ui, stamp| cue_item(ui, track, stamp));
 }
 
 /// An empty song disables Play, which stays learnable as in MainWindow.axaml.cs:219-221.
 pub(crate) fn transport_menu(ui: &Ui, response: &Response, button: Transport) {
     card_learn::control(ui, response, OnScreen::Transport(button));
-    if let Some(stamp) = available(response) {
+    let target = match button {
+        Transport::Play => ControllerTarget::Play,
+        Transport::Stop => ControllerTarget::Stop,
+        Transport::Record => ControllerTarget::Record,
+    };
+    if response.enabled() {
+        menu_or_target(response, target, |ui, stamp| {
+            let label =
+                Translation::shared(ui.ctx()).format("MIDI Learn {0}", &[loc(button.label())]);
+            learn_item(ui, &label, Target::Transport(button), stamp);
+        });
+    } else if let Some(stamp) = available(response) {
         let clicked = response.contains_pointer()
             && response
                 .ctx
@@ -77,13 +87,29 @@ pub(crate) fn transport_menu(ui: &Ui, response: &Response, button: Transport) {
                 let label =
                     Translation::shared(ui.ctx()).format("MIDI Learn {0}", &[loc(button.label())]);
                 learn_item(ui, &label, Target::Transport(button), stamp);
+                super::target_item(ui, target);
             });
+    }
+}
+
+/// MIDI Learn needs an input, and the Controller menu a recognized controller.
+fn menu_or_target(
+    response: &Response,
+    target: ControllerTarget,
+    learn: impl FnOnce(&mut Ui, Stamp),
+) {
+    match available(response) {
+        Some(stamp) => super::context_menu(response, |ui| {
+            learn(ui, stamp);
+            super::target_item(ui, target);
+        }),
+        None => super::target_menu(response, target),
     }
 }
 
 pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
     let mut reset = false;
-    response.context_menu(|ui| {
+    super::context_menu(response, |ui| {
         if ui.button(loc("Type value…")).clicked() {
             ui.memory_mut(|memory| memory.request_focus(field));
             ui.close();
@@ -95,6 +121,7 @@ pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
         if let Some(stamp) = available(response) {
             cue_item(ui, None, stamp);
         }
+        super::target_item(ui, ControllerTarget::CueLevel);
     });
     reset
 }

@@ -150,7 +150,11 @@ pub enum MidiEventKind {
     Articulation {
         index: u16,
     },
-    ArticulationAction(ArticulationAction),
+    ArticulationAction {
+        action: ArticulationAction,
+        /// Whether the map names the channel. Without one the action follows its note.
+        addressed: bool,
+    },
     AddressedPedal {
         controller: u8,
         value: u8,
@@ -272,7 +276,10 @@ impl MidiEventKind {
         match self {
             MidiEventKind::AllNotesOff => 0,
             MidiEventKind::NoteOff { .. }
-            | MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { .. }) => 1,
+            | MidiEventKind::ArticulationAction {
+                action: ArticulationAction::KeyOff { .. },
+                ..
+            } => 1,
             Self::Controller {
                 after_notes: true, ..
             } => 7,
@@ -286,7 +293,7 @@ impl MidiEventKind {
                 value: 0,
             } => 2,
             MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
-            MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
+            MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction { .. } => 3,
             Self::Controller { .. }
             | MidiEventKind::ControlChange { .. }
             | MidiEventKind::AddressedPedal { .. }
@@ -572,6 +579,42 @@ impl MidiTimeline {
         self.duration
     }
 
+    /// Exchange two timelines that differ only in their controller lanes, and report the values
+    /// that change at `beat`. The player bound to this timeline keeps its voices and launches.
+    /// The same operation rolls back the edit.
+    pub fn swap_controllers(
+        &mut self,
+        edit: &mut Self,
+        beat: f64,
+        mut changed: impl FnMut(MidiEvent),
+    ) {
+        use std::mem::swap;
+
+        for (track, next) in self.tracks.iter().zip(&edit.tracks) {
+            let same = |a: &clip::Controller, b: &clip::Controller| {
+                (a.number, a.channel) == (b.number, b.channel)
+            };
+            for lane in &next.controllers {
+                let event = lane.timeline_event(next.destination, beat);
+                if !track.controllers.iter().any(|old| {
+                    same(old, lane) && old.timeline_event(track.destination, beat) == event
+                }) {
+                    changed(event);
+                }
+            }
+            for lane in &track.controllers {
+                if !next.controllers.iter().any(|next| same(next, lane))
+                    && let Some(event) = lane.reset(track.destination, beat)
+                {
+                    changed(event);
+                }
+            }
+        }
+        swap(self, edit);
+        swap(&mut self.identity, &mut edit.identity);
+        self.edit.swap_note_edit(&mut edit.edit);
+    }
+
     fn contains_articulations(&self) -> bool {
         self.tracks.iter().any(|track| {
             track
@@ -617,7 +660,7 @@ impl MidiTimeline {
         for event in events {
             emit(MidiEvent {
                 kind: match event.kind {
-                    MidiEventKind::ArticulationAction(action) => action.as_midi(),
+                    MidiEventKind::ArticulationAction { action, .. } => action.as_midi(),
                     kind => kind,
                 },
                 ..event

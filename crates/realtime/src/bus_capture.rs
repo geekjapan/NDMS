@@ -321,7 +321,9 @@ impl Audio {
                 }
                 let valid = rolling.state != RollingState::Rejected
                     && stamp == active.stamp
-                    && intent.render_stamp() == active.stamp
+                    // A running take ends with its graph, not with the publication of the next.
+                    && (rolling.state == RollingState::Started
+                        || intent.render_stamp() == active.stamp)
                     && intent.seek_version == rolling.seek_version
                     && playing;
                 if valid && rolling.state == RollingState::Pending {
@@ -351,6 +353,15 @@ impl Audio {
                 .write_chunk_uninit(1)
                 .expect("reserved bus retirement slot")
                 .fill_from_iter(self.active.take());
+        }
+    }
+
+    /// Continue the running take on the graph that replaces its own.
+    pub(super) fn carry(&mut self, from: GraphStamp, to: GraphStamp) {
+        if let Some(active) = &mut self.active
+            && active.stamp == from
+        {
+            active.stamp = to;
         }
     }
 

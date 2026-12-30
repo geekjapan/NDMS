@@ -1446,3 +1446,4 @@ fn f1037_rack_macros_learn_for_the_app_or_the_song_on_every_kind_of_rack() {
 }
 
 mod menu;
+mod targets;

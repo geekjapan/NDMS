@@ -562,6 +562,7 @@ fn device_preview_swaps_only_the_requested_curve_without_heap_work() {
         MidiPreview::prepare_device_automation(
             &doc.with_manifest(manifest).unwrap(),
             f64::from(RATE),
+            None,
             node,
             0,
             parameter,
@@ -2030,4 +2031,28 @@ fn an_eighteen_db_bell_uses_two_stages() {
             );
         }
     }
+}
+
+#[test]
+fn a_full_strata_loop_at_192_khz_loads_from_the_project() {
+    let frames = 192_000_usize * 16;
+    let mut state = Vec::with_capacity(20 + 8 * (12 + frames * 8));
+    for word in [1, 192_000, frames as i32, 8, 8_i32] {
+        state.extend(word.to_le_bytes());
+    }
+    state.resize(20 + 8 * (12 + frames * 8), 0);
+    let end = state.len();
+    state[end - 4..].copy_from_slice(&0.5_f32.to_le_bytes());
+    let device = json!({"builtinKind": 15, "state": "plugin-states/full.bin"});
+    let (dir, _) = bundle(
+        json!({"formatVersion": 39, "tracks": [{"type": 0, "devices": [device]}]}),
+        &[],
+    );
+    let root = dir.path().join("synthetic.nota");
+    fs::create_dir_all(root.join("plugin-states")).unwrap();
+    fs::write(root.join("plugin-states/full.bin"), &state).unwrap();
+    let doc = ProjectDocument::open(&root).unwrap();
+    let mut renderer = Renderer::prepare(&doc, 192_000).unwrap();
+    let observer = renderer.observe_effects().remove(0).observer.unwrap();
+    assert!(observer.read_strata_loop(usize::MAX).unwrap() == state);
 }

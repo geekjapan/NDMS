@@ -97,7 +97,7 @@ impl ScriptRun {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Descriptor {
     reference: String,
     name: String,
@@ -169,7 +169,7 @@ impl Grant {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Args {
     path: String,
@@ -202,6 +202,11 @@ pub(crate) enum SampleDestination {
         voice: u8,
         name: String,
     },
+    MosaicZone {
+        changes: ndms_session::MosaicZoneEdit,
+        root: u8,
+        name: String,
+    },
 }
 
 impl SampleDestination {
@@ -224,6 +229,11 @@ impl SampleDestination {
             Self::Voice { voice, name } => {
                 Command::load_rhythm_voice_sample(track, voice, asset, name)
             }
+            Self::MosaicZone {
+                changes,
+                root,
+                name,
+            } => Command::add_mosaic_zone(track, changes, asset, root, name),
         }
     }
 }
@@ -323,9 +333,45 @@ pub(crate) fn stage_destination(
                 .map_err(|_| "invalid Rhythm sample destination")?;
             (track_id, SampleDestination::Voice { voice, name })
         }
+        Edit::AddMosaicZone {
+            track_id,
+            ref path,
+            changes,
+        } => {
+            let source = approved_source(project, path, used, false)?;
+            let root = source.detected.unwrap_or(60);
+            let name = source.name.clone();
+            project
+                .stage_mosaic_add_zone(track_id, root, &changes)
+                .map_err(|_| "invalid Mosaic zone destination")?;
+            (
+                track_id,
+                SampleDestination::MosaicZone {
+                    changes,
+                    root,
+                    name,
+                },
+            )
+        }
         _ => return Ok(None),
     };
     Ok(Some((track, destination)))
+}
+
+#[cfg(feature = "worker")]
+pub(crate) fn stage_mosaic_zone(
+    project: &mut ProjectView,
+    track_id: u32,
+    path: &str,
+    changes: &ndms_session::MosaicZoneEdit,
+    used: &mut usize,
+) -> Result<String, &'static str> {
+    let root = approved_source(project, path, used, false)?
+        .detected
+        .unwrap_or(60);
+    project
+        .stage_mosaic_add_zone(track_id, root, changes)
+        .map_err(|_| "invalid Mosaic zone destination")
 }
 
 fn approved_source<'a>(

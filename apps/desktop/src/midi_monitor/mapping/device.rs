@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{TrackLocation, tracks};
 use crate::devices_editor::{
-    device_name, learnable_effect_parameters, learnable_parameters, stage_values,
+    device_name, learnable_effect_parameters, learnable_parameters, parameter_device, stage_values,
 };
 use crate::midi_monitor::{hosted, profiles::Target as Control};
 
@@ -70,12 +70,28 @@ impl ChildPath {
     }
 }
 
+/// ControlApplier.cs 17: rack volume and chain gain travel from 0 to 2.
+const RACK_GAIN_MAX: f64 = 2.0;
+
+pub(in crate::midi_monitor) fn rack_gain(
+    rack: DeviceId,
+    chain: Option<usize>,
+    normalized: f64,
+) -> ndms_session::Command {
+    rack::gain(rack, chain, normalized * RACK_GAIN_MAX)
+}
+
+pub(in crate::midi_monitor) fn rack_gain_position(gain: f32) -> f64 {
+    (f64::from(gain) / RACK_GAIN_MAX).clamp(0.0, 1.0)
+}
+
 impl Target {
     pub fn song_target(
         self,
         session: &ProjectSession,
     ) -> Option<(ndms_session::SongMidiTarget, String)> {
         let custom = match self.child {
+            _ if self.track == TrackId::MASTER => return None,
             Some(ChildPath::Custom(path)) => Some(path.stored()),
             None if !self.is_hosted() => None,
             _ => return None,
@@ -197,7 +213,7 @@ impl Target {
         if session.stamp().generation != device.generation {
             return None;
         }
-        let (slot, _) = session.hosted_device(device.track, device.id, device.plugin)?;
+        let (slot, _) = parameter_device(session, device.track, device.id, device.plugin)?;
         Some(Self {
             track: device.track,
             stage: if slot.is_some() {
@@ -234,7 +250,7 @@ impl Target {
 
     fn slot(self, session: &ProjectSession) -> Option<(usize, &Value)> {
         if let Kind::Hosted(plugin) = self.kind {
-            let (slot, node) = session.hosted_device(self.track, self.id, plugin)?;
+            let (slot, node) = parameter_device(session, self.track, self.id, plugin)?;
             let expected = if slot.is_some() {
                 DeviceKind::Audio
             } else {
@@ -242,8 +258,7 @@ impl Target {
             };
             return (self.stage == expected).then_some((slot.unwrap_or(0), node));
         }
-        let track = tracks(session).get(session.track_index(self.track)?)?;
-        stage_values(track, self.stage)
+        stage_values(owner(session, self.track)?, self.stage)
             .iter()
             .enumerate()
             .find(|(slot, _)| session.device_id(self.track, self.stage, *slot) == Some(self.id))
@@ -373,14 +388,18 @@ fn name(stage: DeviceKind, kind: i32) -> Option<String> {
     .map(device_name)
 }
 
+fn owner(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    if track == TrackId::MASTER {
+        return Some(&session.document().manifest()["master"]);
+    }
+    tracks(session).get(session.track_index(track)?)
+}
+
 pub(in crate::midi_monitor) fn choices(
     session: &ProjectSession,
     track: TrackId,
 ) -> Vec<(Target, String)> {
-    let Some(node) = session
-        .track_index(track)
-        .and_then(|index| tracks(session).get(index))
-    else {
+    let Some(node) = owner(session, track) else {
         return Vec::new();
     };
     let mut choices = Vec::new();
@@ -424,6 +443,11 @@ pub(in crate::midi_monitor) fn choices(
                 };
                 (target, format!("{} {name} · {}", slot + 1, p.name))
             }));
+        }
+    }
+    if track == TrackId::MASTER {
+        for (_, label) in &mut choices {
+            label.insert_str(0, "Master · ");
         }
     }
     choices

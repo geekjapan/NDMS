@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use ndms_project::ProjectDocument;
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
+use ndms_transport::TempoMap;
 use serde_json::Value;
+
+use super::GraphChange;
 
 pub(crate) struct RoutingEdit {
     generation: u64,
     overrides: usize,
     instrument_overrides: usize,
-    document: ProjectDocument,
+    tempo_overridden: bool,
+    tempo: Option<TempoMap>,
+    document: Arc<ProjectDocument>,
     tracks: Vec<TrackId>,
     devices: Vec<DeviceId>,
     master: Vec<DeviceId>,
@@ -16,7 +23,7 @@ pub(crate) struct RoutingEdit {
 
 impl RoutingEdit {
     pub(crate) fn before(session: &ProjectSession) -> Self {
-        let document = session.document().clone();
+        let document = (session.document_identity().upgrade()).expect("current project document");
         let tracks = (0..rows(&document.manifest()["tracks"]).len())
             .map(|index| session.track_id(index).expect("project track identity"))
             .collect();
@@ -27,6 +34,8 @@ impl RoutingEdit {
             generation: session.stamp().generation,
             overrides: session.automation_override_count(),
             instrument_overrides: instrument_overrides(session),
+            tempo_overridden: session.tempo_overridden(),
+            tempo: session.playback_tempo().ok(),
             document,
             tracks,
             devices: session.device_order().collect(),
@@ -81,6 +90,37 @@ impl RoutingEdit {
                     && same_rows(&old["devices"], &next["devices"], fold)
                     && same_rows(&old["midiEffects"], &next["midiEffects"], midi_presentation)
             })
+    }
+
+    /// How the graph follows an edit that moved the project clock, if this one did.
+    /// Launched slots continue only when the edit left everything they play from unchanged.
+    pub(crate) fn tempo_change(&self, session: &ProjectSession) -> Option<GraphChange> {
+        if self.generation != session.stamp().generation
+            || self.tempo == session.playback_tempo().ok()
+        {
+            return None;
+        }
+        let before = self.document.manifest();
+        let after = session.document().manifest();
+        let other_overrides =
+            |count: usize, tempo_overridden| count - usize::from(tempo_overridden);
+        let kept = self.same_tracks(session)
+            && other_overrides(self.overrides, self.tempo_overridden)
+                == other_overrides(
+                    session.automation_override_count(),
+                    session.tempo_overridden(),
+                )
+            && same_except(before, after, &["tracks", "transport", "master"])
+            && same_except(&before["master"], &after["master"], &["automation"])
+            && same_rows(&before["tracks"], &after["tracks"], |old, next| {
+                // Unwarped audio keeps its time, so its beats move with the tempo.
+                same_except(old, next, &["audioClips", "takes", "frozenState"])
+            });
+        Some(if kept {
+            GraphChange::ListenerTempo
+        } else {
+            GraphChange::Tempo
+        })
     }
 
     pub(crate) fn midi_notes_only(&self, session: &ProjectSession) -> bool {
@@ -238,7 +278,7 @@ impl RoutingEdit {
                     && same_source
                     && ndms_instruments::compatible_control_edit(
                         kind,
-                        (&self.document, old),
+                        (&*self.document, old),
                         (session.document(), next),
                     )
                     .unwrap_or(false)
@@ -626,6 +666,45 @@ mod tests {
             .unwrap();
         assert!(before.matches(&session));
         assert!(!before.presentation_only(&session));
+    }
+
+    #[test]
+    fn a_tempo_edit_continues_slots_only_when_nothing_else_they_play_from_changed() {
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[
+                    {"type":0,"audioClips":[{"sample":"a.wav","startBeat":4,"lengthFrames":8}]},
+                    {"type":1,"instrument":{"kind":0},"sessionSlots":[
+                        {"scene":0,"lengthBeats":4,"notes":[]}
+                    ]}
+                ]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(1).unwrap();
+        let tempo = |bpm| Command::SetTempo { bpm };
+        let volume = Command::SetVolume { track, value: 0.5 };
+        let mute = Command::SetMute { track, value: true };
+        let mut apply = |commands: &[Command]| {
+            let before = RoutingEdit::before(&session);
+            session.apply_manual(session.stamp(), commands).unwrap();
+            before.tempo_change(&session)
+        };
+        // The unwarped clip moves to beat 5 with the tempo.
+        assert!(matches!(
+            apply(&[tempo(150.)]),
+            Some(GraphChange::ListenerTempo)
+        ));
+        assert!(apply(std::slice::from_ref(&volume)).is_none());
+        assert!(matches!(
+            apply(&[tempo(90.), mute]),
+            Some(GraphChange::Tempo)
+        ));
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["audioClips"][0]["startBeat"],
+            3.0
+        );
     }
 
     #[test]

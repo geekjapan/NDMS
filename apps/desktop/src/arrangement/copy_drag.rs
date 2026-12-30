@@ -42,7 +42,8 @@ impl Placement {
 }
 
 // The session appends the placed clips in request order after carving any
-// stationary clips. Resolve them from the back, including coincident starts.
+// stationary clips. Resolve them from the back, including coincident starts. A paste may
+// have moved all of them later by the same amount.
 pub(super) struct PendingCopy {
     pub before: Stamp,
     pub destinations: Vec<(TrackId, f64)>,
@@ -57,6 +58,7 @@ impl PendingCopy {
         }
         let mut placed = Vec::with_capacity(self.destinations.len());
         let mut offsets = std::collections::HashMap::<TrackId, usize>::new();
+        let mut shift = None;
         for (track, start) in self.destinations.into_iter().rev() {
             let offset = offsets.entry(track).or_default();
             *offset += 1;
@@ -64,7 +66,8 @@ impl PendingCopy {
             let Some(index) = row.clips.len().checked_sub(*offset) else {
                 return;
             };
-            if (row.clips[index].start - start).abs() > 1e-6 {
+            let moved = row.clips[index].start - start;
+            if (moved - *shift.get_or_insert(moved)).abs() > 1e-6 {
                 return;
             }
             let Some(id) = clip_id(session, row, index) else {

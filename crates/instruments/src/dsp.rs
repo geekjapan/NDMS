@@ -7,11 +7,11 @@ use ndms_midi::ExpressionDimension;
 
 pub const VOICES: usize = 16;
 
+/// A key that sounds a voice. The original's instruments know a note by its pitch alone, so a
+/// note-off or an expression reaches every note on that pitch.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Key {
-    pub id: u64,
     pub pitch: u8,
-    pub channel: u8,
 }
 
 pub struct Held<const N: usize = VOICES> {
@@ -31,6 +31,11 @@ impl<const N: usize> Default for Held<N> {
 impl<const N: usize> Held<N> {
     pub fn push(&mut self, key: Key, replace_oldest: bool) {
         self.remove(key);
+        self.push_repeat(key, replace_oldest);
+    }
+
+    /// Hold a key that is struck again while it is down twice, until as many note-offs.
+    pub fn push_repeat(&mut self, key: Key, replace_oldest: bool) {
         if self.count == N && replace_oldest {
             self.keys.copy_within(1.., 0);
             self.count -= 1;
@@ -439,65 +444,6 @@ impl FilterCoefficients {
             3 => v1,
             4 => sample - self.k * v1,
             _ => v2,
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct Sustain {
-    held: u16,
-    released_keys: [Option<Key>; 32],
-}
-
-impl Sustain {
-    pub fn pedal(&mut self, channel: u8, value: f32) {
-        let mask = 1 << channel.min(15);
-        if value >= 0.5 {
-            self.held |= mask;
-        } else {
-            self.held &= !mask;
-        }
-    }
-
-    pub fn defer(&mut self, key: Key) -> bool {
-        if self.held == 0 {
-            return false;
-        }
-        if self.released_keys.contains(&Some(key)) {
-            return true;
-        }
-        if let Some(slot) = self.released_keys.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(key);
-            return true;
-        }
-        false
-    }
-
-    pub fn take_for_pitch(&mut self, pitch: u8) -> Option<Key> {
-        self.released_keys
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|key| key.pitch == pitch))?
-            .take()
-    }
-
-    pub fn forget(&mut self, key: Key) {
-        if let Some(slot) = self
-            .released_keys
-            .iter_mut()
-            .find(|slot| **slot == Some(key))
-        {
-            *slot = None;
-        }
-    }
-
-    pub fn release_next(&mut self) -> Option<Key> {
-        if self.held == 0 {
-            self.released_keys
-                .iter_mut()
-                .find(|slot| slot.is_some())?
-                .take()
-        } else {
-            None
         }
     }
 }

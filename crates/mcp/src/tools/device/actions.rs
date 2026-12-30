@@ -2,7 +2,7 @@
 // Device action wire contract adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_effects::{DeviceAction, LearnedKey, LevelMeasurement, commits_learned_key};
+use ndms_effects::{DeviceAction, LevelMeasurement};
 use ndms_session::{Command as Edit, DeviceKind, ProjectSession};
 
 use super::{DeviceRef, Value, builtin_kind, json};
@@ -49,13 +49,13 @@ pub enum DeviceActionReadback {
         live: bool,
         gain: Option<ndms_effects::UtilityGain>,
     },
+    AutoShiftLearn {
+        live: bool,
+        learned: Option<ndms_effects::AutoShiftKey>,
+    },
     Level {
         live: bool,
         measurement: LevelMeasurement,
-    },
-    LearnedKey {
-        live: bool,
-        key: Option<LearnedKey>,
     },
 }
 
@@ -265,32 +265,56 @@ impl DeviceActionRequest {
             }
             (
                 DeviceActionTarget::Audio {
-                    slot, kind, action, ..
+                    slot,
+                    kind: 10,
+                    action: DeviceAction { id: 1, index, .. },
+                    ..
                 },
-                DeviceActionReadback::LearnedKey { live, key },
-            ) if commits_learned_key(kind, action) => {
-                if let Some(key) = key {
-                    let device = session
+                DeviceActionReadback::AutoShiftLearn { live, learned },
+            ) if !matches!(index, 1 | 2) => {
+                if let Some(learned) = learned {
+                    let id = session
                         .device_id(self.device.track, DeviceKind::Audio, slot)
-                        .ok_or("The Nota Auto Shift that learned is no longer present")?;
-                    let initial =
-                        ndms_effects::builtin_parameters(kind).map_or(0.0, |info| info[8].default);
-                    let source = node["params"][8]
-                        .as_f64()
-                        .map_or(initial, |source| source as f32);
-                    let edits: Vec<_> = key
-                        .parameters(source)
-                        .map(|(index, value)| Edit::SetDeviceParameter {
-                            device,
-                            index,
-                            value: f64::from(value),
-                        })
-                        .collect();
+                        .ok_or("The learned Nota Auto Shift is no longer present")?;
+                    let mut edits = vec![
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 0,
+                            value: f64::from(learned.key) / 11.0,
+                        },
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 1,
+                            value: f64::from(learned.scale) * 0.25,
+                        },
+                        Edit::SetDeviceParameter {
+                            device: id,
+                            index: 17,
+                            value: 0.0,
+                        },
+                    ];
+                    if learned.manual {
+                        edits.push(Edit::SetDeviceParameter {
+                            device: id,
+                            index: 8,
+                            value: 0.5,
+                        });
+                    }
                     session
                         .apply(session.stamp(), &edits)
                         .map_err(super::session_error)?;
                 }
                 self.read_back(session, live, request)
+            }
+            (
+                DeviceActionTarget::Audio {
+                    kind: 10,
+                    action: DeviceAction { id: 1, index, .. },
+                    ..
+                },
+                _,
+            ) if !matches!(index, 1 | 2) => {
+                Err("The owner did not return the requested device action receipt".into())
             }
             (
                 DeviceActionTarget::Audio {
@@ -300,8 +324,8 @@ impl DeviceActionRequest {
                 },
                 _,
             )
-            | (_, DeviceActionReadback::LearnedKey { .. })
             | (_, DeviceActionReadback::UtilityGain { .. })
+            | (_, DeviceActionReadback::AutoShiftLearn { .. })
             | (DeviceActionTarget::MatchLevel { .. }, _)
             | (_, DeviceActionReadback::Level { .. }) => {
                 Err("The owner did not return the requested device action receipt".into())

@@ -12,6 +12,8 @@ use crate::MidiEffectKind;
 struct Snapshot {
     count: AtomicU32,
     values: Box<[AtomicU32]>,
+    /// The writes and values of the parameters that the device can change itself.
+    written: Box<[[AtomicU32; 2]]>,
 }
 
 struct Readback {
@@ -20,6 +22,22 @@ struct Readback {
     input: AtomicI32,
     output: AtomicI32,
     snapshots: Exchange<Snapshot>,
+    /// The last write that the project has.
+    kept: AtomicU32,
+}
+
+/// Values that a playing device wrote to its own parameters and the project does not have yet.
+#[derive(Clone, Debug)]
+pub struct DeviceWrites {
+    serial: u32,
+    values: Vec<(usize, f32)>,
+}
+
+impl DeviceWrites {
+    /// Each parameter and its value, in parameter order.
+    pub fn values(&self) -> &[(usize, f32)] {
+        &self.values
+    }
 }
 
 /// A control-side handle for a single prepared MIDI effect.
@@ -36,7 +54,15 @@ impl MidiEffectObserver {
             snapshots: Exchange::new(std::array::from_fn(|_| Snapshot {
                 count: AtomicU32::new(0),
                 values: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
+                written: (0..if kind == MidiEffectKind::Scale {
+                    crate::scale::WRITABLE
+                } else {
+                    0
+                })
+                    .map(|_| Default::default())
+                    .collect(),
             })),
+            kept: AtomicU32::new(0),
         }))
     }
 
@@ -59,6 +85,16 @@ impl MidiEffectObserver {
     }
 
     pub(crate) fn publish(&self, input: i32, output: i32, values: &[f32]) {
+        self.publish_writes(input, output, values, std::iter::empty());
+    }
+
+    pub(crate) fn publish_writes(
+        &self,
+        input: i32,
+        output: i32,
+        values: &[f32],
+        written: impl Iterator<Item = (u32, f32)>,
+    ) {
         self.0.input.store(input, Ordering::Relaxed);
         self.0.output.store(output, Ordering::Relaxed);
         self.0.snapshots.publish(|snapshot| {
@@ -66,7 +102,50 @@ impl MidiEffectObserver {
                 slot.store(value.to_bits(), Ordering::Relaxed);
             }
             snapshot.count.store(values.len() as u32, Ordering::Relaxed);
+            for ([at, slot], (serial, value)) in snapshot.written.iter().zip(written) {
+                at.store(serial, Ordering::Relaxed);
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
         });
+    }
+
+    /// The parameters that the device changed itself since the last [`Self::keep_writes`].
+    pub fn writes(&self) -> Option<DeviceWrites> {
+        if self.0.kind != MidiEffectKind::Scale {
+            return None;
+        }
+        let kept = self.kept();
+        self.0.snapshots.read(|snapshot| {
+            if snapshot.written.is_empty() {
+                return None;
+            }
+            let mut writes = DeviceWrites {
+                serial: kept,
+                values: Vec::new(),
+            };
+            for (index, [at, value]) in snapshot.written.iter().enumerate() {
+                let at = at.load(Ordering::Relaxed);
+                if at > kept {
+                    writes.serial = writes.serial.max(at);
+                    let value = f32::from_bits(value.load(Ordering::Relaxed));
+                    writes.values.push((index, value));
+                }
+            }
+            (!writes.values.is_empty()).then_some(writes)
+        })
+    }
+
+    /// The project has these values. A graph prepared from it no longer takes them over.
+    pub fn keep_writes(&self, writes: &DeviceWrites) {
+        self.keep(writes.serial);
+    }
+
+    pub(crate) fn kept(&self) -> u32 {
+        self.0.kept.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn keep(&self, serial: u32) {
+        self.0.kept.fetch_max(serial, Ordering::Relaxed);
     }
 
     /// Copies the newest complete snapshot, even while the renderer writes the next one.

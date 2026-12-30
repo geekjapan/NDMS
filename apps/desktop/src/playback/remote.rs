@@ -8,7 +8,7 @@ use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;
 use ndms_remote::{Fader, HostCapabilities, RemoteEvent};
 use ndms_session::{AutomationTarget, ProjectSession, TrackId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::held_keys::Live;
 use super::{Playback, array, stamp};
@@ -42,6 +42,66 @@ impl Playback {
                 Some((session.track_id(index)?, slot.position_millibeats?))
             })
             .collect()
+    }
+
+    /// The notes of the clips that play on these tracks now, from the song and from launched
+    /// slots (Nota RemoteHub.State.cs 372-400).
+    pub(crate) fn clip_notes(
+        &self,
+        session: &ProjectSession,
+        tracks: &BTreeSet<TrackId>,
+    ) -> BTreeMap<TrackId, BTreeSet<u8>> {
+        let playing = self.snapshot.filter(|snapshot| snapshot.playing);
+        let Some(snapshot) = playing.filter(|_| self.studio_ready(session)) else {
+            return BTreeMap::new();
+        };
+        let document = session.document();
+        let notes = |&track: &TrackId| {
+            let index = session.track_index(track)?;
+            let row = &document.manifest()["tracks"][index];
+            if row["type"] != 1 {
+                return None;
+            }
+            let mut pitches = BTreeSet::new();
+            let mut sound = |beat: f64, start: f64, length: f64, pitch: f64| {
+                if (start..start + length).contains(&beat) {
+                    pitches.insert(pitch.clamp(0.0, 127.0) as u8);
+                }
+            };
+            let clips = array(&row["midiClips"]).iter().enumerate();
+            for (clip, value) in clips.filter(|_| snapshot.arrangement_active) {
+                let beat = self.beat - value["startBeat"].as_f64().unwrap_or(0.0);
+                let length = value["lengthBeats"].as_f64().unwrap_or(0.0);
+                if value["active"] == false || !(0.0..length).contains(&beat) {
+                    continue;
+                }
+                let notes = document.arrangement_midi_notes(index, clip);
+                for note in notes.into_iter().flatten() {
+                    let start = note.start.unwrap_or(0.0);
+                    let pitch = note.pitch.unwrap_or(60.0);
+                    sound(beat, start, note.length.unwrap_or(0.0), pitch);
+                }
+            }
+            if let Some(slot) = self.slots.get(&index)
+                && let (Some(scene), Some(position)) = (slot.active, slot.position_millibeats)
+                && let Some(clip) = array(&row["sessionSlots"])
+                    .iter()
+                    .find(|clip| clip["scene"].as_u64() == Some(scene as u64))
+            {
+                for note in array(&clip["notes"]) {
+                    let number = |key, missing| note[key].as_f64().unwrap_or(missing);
+                    let (start, length) = (number("start", 0.0), number("length", 0.0));
+                    sound(
+                        position as f64 / 1000.0,
+                        start,
+                        length,
+                        number("pitch", 60.0),
+                    );
+                }
+            }
+            Some((track, pitches))
+        };
+        tracks.iter().filter_map(notes).collect()
     }
 
     pub(crate) fn remote_meters(&self, session: &ProjectSession) -> (Vec<[f32; 2]>, [f32; 2]) {
@@ -325,7 +385,7 @@ mod tests {
             value,
         };
         send(&mut control, 1, on.clone());
-        send(&mut control, 2, on);
+        send(&mut control, 2, on.clone());
         send(
             &mut control,
             1,
@@ -338,6 +398,7 @@ mod tests {
         );
         assert!(render(&mut audio, 4) > 1e-3);
         assert_eq!(control.pressed_pitches(stamp(&session), 0), 1 << 69);
+        // The shared held-key registry keeps the note sounding while client 2 holds the key.
         send(&mut control, 1, off.clone());
         assert!(render(&mut audio, 1300) > 1e-3);
         assert_eq!(control.pressed_pitches(stamp(&session), 0), 1 << 69);
