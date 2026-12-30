@@ -13,10 +13,7 @@ pub(super) const NO_MATCHES: (&str, &str) =
 
 pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
     let tr = Translation::shared(ui.ctx());
-    let kind = tr.text(kind);
-    ui.add(egui::Label::new(theme::secondary(format!("{name} · {kind}"))).truncate())
-        .on_hover_text(name);
-    ui.separator();
+    theme::menu::header(ui, name, None, tr.text(kind));
 }
 
 /// The menu entry that shows a file or folder in the file manager of this system.

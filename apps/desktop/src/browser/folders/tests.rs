@@ -703,13 +703,18 @@ impl Library {
         }
     }
 
-    fn open(&self, tab: Tab) -> Browser {
-        let mut browser = Browser::open(&self.root.join("state"), tab);
+    fn locate(&self, browser: &BrowserState) {
         let locations = super::super::user_dirs::Locations {
             projects: Some(self.projects.clone()),
             samples: Some(self.samples.clone()),
         };
-        assert!(browser.state.library_locations.set(locations).is_ok());
+        assert!(browser.library_locations.set(locations).is_ok());
+    }
+
+    fn open(&self, tab: Tab) -> Browser {
+        let mut browser = Browser::open(&self.root.join("state"), tab);
+        self.locate(&browser.state);
+        browser.state.adopt_default_folders(&browser.ctx);
         browser.state.set_known_projects(std::iter::empty(), true);
         browser
     }
@@ -772,6 +777,25 @@ fn f2085_first_start_creates_the_music_and_documents_folders_and_uses_them() {
         "NDMS Samples (Unavailable)"
     ));
     assert!(reopened.state.can_open_project(&project, false));
+}
+
+#[test]
+fn f2085_the_folders_are_ready_while_the_start_screen_still_shows_its_first_dialog() {
+    let library = Library::new();
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    library.locate(&app.browser);
+    let state = library.root.join("state");
+    let prepared = crate::startup::Prepared::read(Vec::new(), None, Some(&state));
+    app.finish_startup(prepared, Some(state), &ctx);
+    app.startup_notes_pending = true;
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest());
+    });
+    assert!(app.show_welcome && app.modal.is_some());
+    assert!(library.projects.is_dir() && library.samples.is_dir());
+    assert_eq!(app.browser.sample_pack_folder(), Some(&library.samples));
 }
 
 #[test]
@@ -1153,12 +1177,16 @@ fn f2085_settings_edit_the_library_folders_without_a_project() {
         );
     };
 
-    // The folder dialog returns several folders. They are added and the browser stays put.
+    // The folder dialog returns several folders. They are added alongside the startup default
+    // folder and the browser stays put.
     let picked = vec![drums.clone(), keys.clone()];
     let ctx = browser.ctx.clone();
     browser.state.add_picked_folders(&ctx, picked).unwrap();
     let frame = still(&mut browser);
-    assert_eq!(browser.state.preferences.roots, [&*drums, &*keys]);
+    assert_eq!(
+        browser.state.preferences.roots,
+        [&*library.samples, &*drums, &*keys]
+    );
     assert!(has_label(&frame, "Drums") && has_label(&frame, "Keys"));
     assert!(browser.state.preferences.browse_folder.is_none());
 
@@ -1176,12 +1204,12 @@ fn f2085_settings_edit_the_library_folders_without_a_project() {
     );
     let refusal = "This folder is inside the sample folder Drums.";
     assert!(has_label(&still(&mut browser), refusal));
-    assert_eq!(browser.state.preferences.roots.len(), 2);
+    assert_eq!(browser.state.preferences.roots.len(), 3);
 
-    act(&mut browser, "Set as default", 0);
+    act(&mut browser, "Set as default", 1);
     assert_eq!(browser.state.sample_pack_folder(), Some(&keys));
     assert!(!has_label(&still(&mut browser), refusal));
-    act(&mut browser, "Rename", 1);
+    act(&mut browser, "Rename", 2);
     assert!(browser.state.tab == Tab::Files, "the name is typed here");
     still(&mut browser);
     show(
@@ -1196,18 +1224,18 @@ fn f2085_settings_edit_the_library_folders_without_a_project() {
 
     // The default folder goes only after a question, which the browser behind does not repeat.
     let question = "Remove the default sample folder?";
-    act(&mut browser, "Remove from browser", 1);
+    act(&mut browser, "Remove from browser", 2);
     assert!(!has_label(&browser.render(RawInput::default()), question));
     let frame = still(&mut browser);
     assert!(has_label(&frame, question));
-    assert_eq!(browser.state.preferences.roots.len(), 2);
+    assert_eq!(browser.state.preferences.roots.len(), 3);
     let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
     let count = tree
         .nodes
         .iter()
         .filter(|(_, node)| node.label() == Some("Remove from browser"))
         .count();
-    assert_eq!(count, 3, "one for each row and one in the question");
+    assert_eq!(count, 4, "one for each row and one in the question");
     let events = tree
         .nodes
         .iter()
@@ -1231,7 +1259,10 @@ fn f2085_settings_edit_the_library_folders_without_a_project() {
         },
     );
     still(&mut browser);
-    assert_eq!(browser.state.preferences.roots, [&*drums]);
+    assert_eq!(
+        browser.state.preferences.roots,
+        [&*library.samples, &*drums]
+    );
 
     let frame = still(&mut browser);
     assert!(has_label(&frame, "default"));
@@ -1243,6 +1274,6 @@ fn f2085_settings_edit_the_library_folders_without_a_project() {
 
     // Each change was saved without a project and without a button.
     let saved = library.open(Tab::Files).state.preferences;
-    assert_eq!(saved.roots, [drums]);
+    assert_eq!(saved.roots, [library.samples.clone(), drums]);
     assert_eq!(saved.projects_folder, Some(songs));
 }

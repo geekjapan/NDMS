@@ -7,7 +7,7 @@ use std::ffi::c_char;
 use ndms_midi_effects::MidiEffectKind;
 use serde_json::json;
 
-use super::{Owner, builtin_param_is_configuration, list, list_mut, signed};
+use super::{Owner, list, list_mut, signed};
 use crate::{NotaEngine, NotaResult, access, state::Engine};
 
 const MIDI_SLOT_BASE: i32 = -1000;
@@ -29,8 +29,7 @@ impl Address {
             2 => {
                 let child = chain.effects.get(usize::try_from(self.slot).ok()?)?;
                 let index = usize::try_from(self.param).ok()?;
-                let parameter = crate::rack::effect_parameters(child).get(index)?;
-                (!builtin_param_is_configuration(child.kind as u32, index, parameter))
+                ndms_effects::builtin_parameter_mappable_with(child.kind as u32, index)
                     .then_some(self.param)
             }
             3 if !id.is_empty() => {

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
@@ -159,9 +159,6 @@ fn stage_blocks(
     let blocks = AudioBlocks::open_import(open_file(path)?)?;
     let mut source = blocks.metadata();
     let channels = source.channels;
-    if let Some(frames) = source.frames {
-        wav_data_size(frames, channels)?;
-    }
     report(source, 0, &[])?;
 
     let temp = tempfile::NamedTempFile::new_in(&root)?;
@@ -169,9 +166,9 @@ fn stage_blocks(
     let mut analysis = WaveformBuilder::default();
     let mut probe = crate::measure::SampleProbe::new(source.sample_rate);
     let mut wav = WavWriter::new(temp.as_file(), source)?;
-    blocks.read(|block| {
+    blocks.read_measured(|block, measured| {
         wav.write(block, |bytes| digest.update(bytes))?;
-        probe.push(block)?;
+        probe.push(measured)?;
         analysis.push(&block.frames)?;
         report(source, wav.frames, &block.frames)
     })?;
@@ -240,26 +237,42 @@ struct WavWriter<'a> {
     file: BufWriter<&'a fs::File>,
     channels: u16,
     frames: u64,
+    header: Vec<u8>,
+    /// The most bytes that 32-bit sizes hold.
+    limit: u64,
 }
 
 impl<'a> WavWriter<'a> {
     fn new(file: &'a fs::File, source: AudioMetadata) -> Result<Self, ImportError> {
-        let mut file = BufWriter::with_capacity(64 * 1024, file);
-        Audio {
-            sample_rate: source.sample_rate,
-            frames: Vec::new(),
-        }
-        .write_wav_to(&mut file, source.channels)?;
-        Ok(Self {
-            file,
+        Self::with_limit(file, source, u32::MAX.into())
+    }
+
+    fn with_limit(
+        file: &'a fs::File,
+        source: AudioMetadata,
+        limit: u64,
+    ) -> Result<Self, ImportError> {
+        let mut header = Vec::new();
+        Audio::write_wav_header(&mut header, source.sample_rate, 0, source.channels)?;
+        let mut wav = Self {
+            file: BufWriter::with_capacity(64 * 1024, file),
             channels: source.channels,
-            frames: 0,
-        })
+            frames: source.frames.unwrap_or(u64::MAX),
+            header,
+            limit,
+        };
+        if wav.sizes().is_none_or(|[riff, _]| riff > limit) {
+            // Room for the 64-bit sizes of RF64, which a shorter file leaves unused.
+            let room = b"JUNK\x1c\0\0\0".iter().copied().chain([0; 28]);
+            wav.header.splice(12..12, room);
+        }
+        wav.frames = 0;
+        wav.file.write_all(&wav.header)?;
+        Ok(wav)
     }
 
     fn write(&mut self, block: &Audio, mut written: impl FnMut(&[u8])) -> Result<(), ImportError> {
         self.frames += block.frames.len() as u64;
-        wav_data_size(self.frames, self.channels)?;
         for_pcm_bytes(block, self.channels, |bytes| {
             written(bytes);
             self.file.write_all(bytes)
@@ -267,23 +280,36 @@ impl<'a> WavWriter<'a> {
         Ok(())
     }
 
+    /// Bytes after the RIFF size, and of the samples.
+    fn sizes(&self) -> Option<[u64; 2]> {
+        let data = self.frames.checked_mul(u64::from(self.channels) * 4)?;
+        Some([data.checked_add(self.header.len() as u64 - 8)?, data])
+    }
+
     fn finish(mut self) -> Result<u64, ImportError> {
-        let data_size = wav_data_size(self.frames, self.channels)?;
-        self.file.seek(SeekFrom::Start(4))?;
-        self.file.write_all(&(data_size + 36).to_le_bytes())?;
-        self.file.seek(SeekFrom::Start(40))?;
-        self.file.write_all(&data_size.to_le_bytes())?;
+        let [riff, data] = self.sizes().ok_or(ImportError::TooLarge)?;
+        let mut header = std::mem::take(&mut self.header);
+        let size = header.len() - 4;
+        if riff <= self.limit {
+            header[4..8].copy_from_slice(&(riff as u32).to_le_bytes());
+            header[size..].copy_from_slice(&(data as u32).to_le_bytes());
+        } else if header[12..16] == *b"JUNK" {
+            header[..4].copy_from_slice(b"RF64");
+            header[4..8].fill(0xff);
+            header[12..16].copy_from_slice(b"ds64");
+            for (at, value) in [(20, riff), (28, data), (36, self.frames)] {
+                header[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            header[size..].fill(0xff);
+        } else {
+            // The file held more than it declared.
+            return Err(ImportError::TooLarge);
+        }
+        self.file.rewind()?;
+        self.file.write_all(&header)?;
         self.file.flush()?;
         Ok(self.frames)
     }
-}
-
-fn wav_data_size(frames: u64, channels: u16) -> Result<u32, ImportError> {
-    frames
-        .checked_mul(u64::from(channels) * 4)
-        .filter(|size| *size <= u64::from(u32::MAX - 36))
-        .map(|size| size as u32)
-        .ok_or(ImportError::TooLarge)
 }
 
 fn publish_staged(
@@ -442,4 +468,51 @@ fn write_cache(path: &Path, digest: &[u8], waveform: &Waveform) -> io::Result<()
 
 fn invalid_cache() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid waveform cache")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nota streams a file of any size (AudioImport.cpp:147).
+    #[test]
+    fn f0903_audio_past_the_riff_limit_is_written_as_rf64() {
+        let block = Audio {
+            sample_rate: 48_000,
+            frames: (0..100).map(|i| [i as f32 / 100.0, -0.5]).collect(),
+        };
+        let source = |frames| AudioMetadata {
+            format: InputFormat::Wav,
+            sample_rate: 48_000,
+            channels: 2,
+            source_channels: 2,
+            frames,
+            delay_frames: None,
+            padding_frames: None,
+        };
+        // 800 bytes of samples after a RIFF header of 36, or 72 with room for the long sizes.
+        let riff: &[u8] = b"RIFF";
+        for (declared, limit, form, header) in [
+            (Some(100), 836, riff, 44),
+            (Some(100), 835, b"RF64", 80),
+            (None, 872, riff, 80),
+            (None, 871, b"RF64", 80),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            let mut wav = WavWriter::with_limit(&file, source(declared), limit).unwrap();
+            wav.write(&block, |_| ()).unwrap();
+            assert_eq!(wav.finish().unwrap(), 100);
+            let mut bytes = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!((&bytes[..4], bytes.len()), (form, header + 800));
+            let (read, channels) = Audio::read_wav_file(&file).unwrap();
+            assert_eq!((read.frames, channels), (block.frames.clone(), 2));
+        }
+        // A file that holds more than it declared has no room for the long sizes.
+        let file = tempfile::tempfile().unwrap();
+        let mut wav = WavWriter::with_limit(&file, source(Some(50)), 500).unwrap();
+        wav.write(&block, |_| ()).unwrap();
+        assert!(matches!(wav.finish(), Err(ImportError::TooLarge)));
+    }
 }

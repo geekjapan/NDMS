@@ -336,7 +336,7 @@ pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&sup
         let has_track_device = panel.owner().is_some();
         let mut plot = |ui: &mut Ui, panel: &mut Panel<'_>| {
             controls::header(ui, panel, layout, placement.is_none().then_some(view));
-            let reference = (has_track_device && !layout.is_dynamic())
+            let reference = (!layout.is_dynamic())
                 .then(|| matching::reference(ui, panel.stamp.generation))
                 .flatten();
             let rename = graph::show(
@@ -364,7 +364,7 @@ pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&sup
             controls::band(ui, panel, layout, view, index, band);
             if view != VIEW_SMALL {
                 controls::engine(ui, panel, layout, view);
-                if has_track_device && !layout.is_dynamic() {
+                if !layout.is_dynamic() {
                     matching::show(ui, panel, view);
                 }
             }

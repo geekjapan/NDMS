@@ -934,11 +934,7 @@ fn stage_edit<'js>(
             .map_err(|reason| {
                 state.refuse(&ctx, &reason, "invalid built-in device parameter edit")
             })?;
-        state
-            .project
-            .sidechains
-            .device_parameters(*device, raw)
-            .map_err(|reason| state.reject(&ctx, reason))?;
+        state.project.sidechains.device_parameters(*device, raw);
         state.edits.push(edit);
         return ctx.json_parse(serialize(&result)?);
     }

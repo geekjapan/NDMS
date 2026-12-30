@@ -179,7 +179,7 @@ impl<'a> RackEditor<'a> {
                 bypassed,
             );
             if let Some(slot) = key_slot {
-                self.sidechain(ui, chain, slot, -1);
+                self.sidechain(ui, chain, slot, (-1, true));
             }
         }
         #[cfg(not(any(
@@ -415,19 +415,26 @@ impl<'a> RackEditor<'a> {
         }
     }
 
-    pub(super) fn sidechain(&mut self, ui: &mut Ui, chain: usize, slot: usize, kind: i32) {
+    pub(super) fn sidechain(
+        &mut self,
+        ui: &mut Ui,
+        chain: usize,
+        slot: usize,
+        (kind, parts): (i32, bool),
+    ) {
         let at = sidechain::Nested {
             host: self.host_index(),
             chain,
             slot,
             kind,
+            parts,
         };
         let (title, empty) = match kind {
             26 => ("Carrier track", "None"),
             10 | 30 => ("MIDI source", "None"),
             _ => ("Sidechain source", "Internal"),
         };
-        let label = ui.label(theme::secondary(title));
+        let label = ui.label(theme::secondary(loc(title)));
         let caption = (label.id, empty);
         if let Some(edit) = sidechain::nested(ui, self.session, self.track, at, caption) {
             let activate_vocoder_track = kind == 26
@@ -750,7 +757,7 @@ fn mode_picker(
     });
 }
 
-fn chain_limit(kind: RackKind) -> usize {
+pub(super) fn chain_limit(kind: RackKind) -> usize {
     match kind {
         RackKind::Midi => MIDI_CHAIN_LIMIT,
         RackKind::Drum => drum::PAD_LIMIT,
@@ -803,6 +810,11 @@ impl ChainControls {
             audio_count: chain.effects.len(),
             midi_count: chain.midi.len(),
         }
+    }
+
+    /// The name the chain was given: empty while it goes by its number.
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn show(
@@ -1278,7 +1290,7 @@ fn takes_rename(ui: &Ui, row: egui::Id) -> bool {
 }
 
 /// `start` opens the field for typing, with the whole name selected.
-fn edit_name(
+pub(super) fn edit_name(
     ui: &mut Ui,
     label: &str,
     original: &str,

@@ -212,34 +212,70 @@ impl Editor {
                     .id_salt("plug-in-entries")
                     .max_height(146.0)
                     .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let font = ui.text_style_height(&egui::TextStyle::Button);
+                        let height = ui.spacing().interact_size.y.max(font);
+                        let rest = crate::workspace_ui::rows_rest(ui);
                         for entry in entries {
+                            let size = egui::vec2(ui.available_width(), height);
+                            let row = egui::Rect::from_min_size(ui.cursor().min, size);
+                            let in_view = ui.is_rect_visible(row);
+                            if rest && !in_view {
+                                // It counts as one widget, so the ids of the other rows stay.
+                                ui.allocate_space(size);
+                                continue;
+                            }
                             let mut enabled = visibility.enabled(entry.id);
-                            let kind = tr(if entry.instrument {
-                                "Instrument"
-                            } else {
-                                "Effect"
-                            });
-                            let vendor = known_vendor(entry.vendor.as_deref())
-                                .unwrap_or(tr("Unknown vendor"));
-                            let format = Format::of(entry.id).label();
-                            ui.push_id(entry.id, |ui| {
+                            let source = previous.get(&entry.id);
+                            let label = || {
+                                let kind = tr(if entry.instrument {
+                                    "Instrument"
+                                } else {
+                                    "Effect"
+                                });
+                                let vendor = known_vendor(entry.vendor.as_deref())
+                                    .unwrap_or(tr("Unknown vendor"));
+                                let format = Format::of(entry.id).label();
                                 let mut label =
                                     format!("{} · {format} · {vendor} · {kind}", entry.name);
-                                let source = previous.get(&entry.id);
                                 if source.is_some() {
                                     label.push_str(" · ");
                                     label.push_str(tr("Review required"));
                                 }
-                                let response = ui.checkbox(&mut enabled, label);
-                                let changed = response.changed();
-                                if let Some(path) = source {
-                                    response.on_hover_text(path.display().to_string());
+                                label
+                            };
+                            let response = ui.push_id(entry.id, |ui| {
+                                if in_view {
+                                    return ui.checkbox(&mut enabled, label());
                                 }
-                                if changed {
-                                    visibility.set_enabled(entry.id, enabled);
-                                    *self = Self::default();
+                                // As in the virtual list of Nota, a row outside the view costs no
+                                // text layout. The keys and a screen reader still reach it.
+                                let mut row = ui.allocate_response(size, egui::Sense::click());
+                                if row.clicked() {
+                                    enabled = !enabled;
+                                    row.mark_changed();
                                 }
+                                if row.gained_focus() {
+                                    row.scroll_to_me(None);
+                                }
+                                row.widget_info(|| {
+                                    let kind = egui::WidgetType::Checkbox;
+                                    egui::WidgetInfo::selected(kind, true, enabled, label())
+                                });
+                                row
                             });
+                            if response.inner.changed() {
+                                visibility.set_enabled(entry.id, enabled);
+                                *self = Self::default();
+                            }
+                            if in_view {
+                                response.inner.on_hover_ui(|ui| {
+                                    ui.label(label());
+                                    if let Some(path) = source {
+                                        ui.label(path.display().to_string());
+                                    }
+                                });
+                            }
                         }
                     });
             }

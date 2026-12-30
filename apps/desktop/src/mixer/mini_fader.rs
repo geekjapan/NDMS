@@ -79,11 +79,8 @@ pub(crate) fn master_fader(ui: &mut Ui, session: &ProjectSession, name: &str) ->
         result = held.and_then(changed);
     }
     let shown = held.unwrap_or(original);
-    if held.is_some()
-        && let Some((volume, released)) = pointer_touch(ui, &response, shown, original)
-    {
-        let command = Command::SetMasterVolume { volume };
-        crate::record::parameters::touch(ui.ctx(), stamp, command, released);
+    if held.is_some() {
+        touch_master_volume(ui, stamp, &response, shown, original);
     }
 
     let live = response.enabled() && (response.hovered() || held.is_some());

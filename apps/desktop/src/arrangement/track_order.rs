@@ -403,35 +403,53 @@ impl Arrangement {
         targets: &[TrackId],
         result: &mut ArrangementInput,
     ) {
-        for (edit, label, key, enabled) in [
-            (TrackEdit::Copy, "Copy tracks", Shortcut::EditCopy, regular),
-            (TrackEdit::Cut, "Cut tracks", Shortcut::EditCut, regular),
+        use crate::theme::menu::Glyph;
+        for (edit, icon, label, key, enabled) in [
+            (
+                TrackEdit::Copy,
+                Glyph::Copy,
+                "Copy tracks",
+                Shortcut::EditCopy,
+                regular,
+            ),
+            (
+                TrackEdit::Cut,
+                Glyph::Cut,
+                "Cut tracks",
+                Shortcut::EditCut,
+                regular,
+            ),
             (
                 TrackEdit::Paste,
+                Glyph::Paste,
                 "Paste tracks",
                 Shortcut::EditPaste,
                 self.track_clipboard().is_some(),
             ),
             (
                 TrackEdit::Duplicate,
+                Glyph::Duplicate,
                 "Duplicate tracks",
                 Shortcut::EditDuplicate,
                 regular,
             ),
             (
                 TrackEdit::Delete,
+                Glyph::Trash,
                 "Delete tracks",
                 Shortcut::EditDelete,
                 true,
             ),
         ] {
-            let mut label = egui::RichText::new(language.text(label));
+            let mut ink = None;
             if matches!(edit, TrackEdit::Delete) {
                 ui.separator();
-                label = label.color(themed(DANGER));
+                ink = Some(themed(DANGER));
             }
             let shortcut = crate::settings::shown_key(ui.ctx(), key);
-            if TrackMenu::command(ui, label, &shortcut, enabled).clicked() {
+            if TrackMenu::command(ui, (icon, ink), language.text(label), &shortcut, enabled)
+                .clicked()
+            {
                 let ids = if regular || !matches!(edit, TrackEdit::Paste) {
                     targets.to_vec()
                 } else {

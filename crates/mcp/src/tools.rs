@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool names and wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::io;
+use std::{collections::HashMap, io};
 
 use ndms_session::{
-    ClipKind, Command, DeviceKind, ProjectSession, SessionError, SessionNote, Stamp, TrackId,
-    TrackKind,
+    ClipKind, Command, DeviceKind, ProjectSession, SessionError, SessionMedia, SessionNote, Stamp,
+    TrackId, TrackKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -493,7 +493,7 @@ static TOOLS: &[Tool] = &[
         ProjectHistory,
         "List the owner's published project history and current version."
     ),
-    tool!("save_version", ["project"], HostChange, "Ask the owner to save a version in the current working copy when available, or in a fresh project bundle.", "note":"string?"),
+    tool!("save_version", ["project"], HostChange, "Ask the owner to save a version in the current working copy when available, or in a fresh project bundle. While version recording is off, the working copy is saved without a version and the result is null.", "note":"string?"),
     tool!("switch_version", ["project"], HostDestroy, "Ask the owner to switch a working copy or open a version in a fresh bundle. Undo starts fresh. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
     tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
@@ -1085,12 +1085,29 @@ pub(crate) fn query(
         })),
         "get_overview" => {
             let catalog = host.plugin_catalog(session);
+            let tempo = session.playback_tempo().ok();
+            let mut samples = HashMap::new();
+            // TrackLifecycle.cpp:158-188
+            let mut audio_beats = |clip: &Value| {
+                let tempo = tempo.as_ref()?;
+                let placed = |source| {
+                    let extent = SessionMedia::arrangement_audio_extent(clip, tempo, source);
+                    extent.ok().flatten().map(|beats| beats.end - beats.start)
+                };
+                placed(None).or_else(|| {
+                    let sample = clip["sample"].as_str()?;
+                    let source = samples.entry(sample.to_owned()).or_insert_with(|| {
+                        ndms_session::sample_extent(session.document(), sample)
+                    });
+                    placed(Some((*source)?))
+                })
+            };
             let tracks = items(&manifest["tracks"]).iter().enumerate().map(|(index, track)| {
                 let track_clips = clips(track).enumerate().map(|(index, (kind, _, clip))| json!({
                     "index": index,
                     "startBeat": number(&clip["startBeat"], 0.),
                     "lengthBeats": if kind == ClipKind::Midi { clip["lengthBeats"].as_f64() }
-                        else { clip["warpBeats"].as_f64().filter(|length| *length > 0.) },
+                        else { Some(audio_beats(clip).unwrap_or(0.)) },
                     "isMidi": kind == ClipKind::Midi,
                     "name": clip["name"].as_str().unwrap_or_default()
                 })).collect::<Vec<_>>();
@@ -1466,7 +1483,12 @@ pub(crate) fn edit(
         | "set_kit_swing"
         | "set_kit_humanize"
         | "set_rack_mono"
-        | "set_rack_glide" => rack::edit(name, args, session, expected),
+        | "set_rack_glide"
+        | "duplicate_effect_rack_chain"
+        | "duplicate_midi_rack_chain"
+        | "duplicate_rack_chain"
+        | "move_midi_rack_chain_device"
+        | "move_rack_chain_midi_fx" => rack::edit(name, args, session, expected),
         "add_device"
         | "remove_device"
         | "move_device"
@@ -1476,12 +1498,7 @@ pub(crate) fn edit(
         | "set_midi_fx_bypass"
         | "set_track_instrument"
         | "set_device_sidechain"
-        | "set_instrument_sidechain"
-        | "duplicate_effect_rack_chain"
-        | "duplicate_midi_rack_chain"
-        | "move_midi_rack_chain_device"
-        | "duplicate_rack_chain"
-        | "move_rack_chain_midi_fx" => device::edit(name, args, session, expected),
+        | "set_instrument_sidechain" => device::edit(name, args, session, expected),
         "set_project_key" => {
             apply(session, &[project_key(args)?])?;
             Ok(json!(
@@ -1508,12 +1525,6 @@ pub(crate) fn edit(
                 .map_err(session_error)?;
             Ok(Value::Null)
         }
-        "set_tempo" => {
-            session
-                .apply_with_manual_tempo(expected, &[project_command(name, args)?])
-                .map_err(session_error)?;
-            Ok(Value::Null)
-        }
         _ => {
             apply(session, &[project_command(name, args)?])?;
             Ok(Value::Null)
@@ -1534,11 +1545,23 @@ fn project_key(args: &Value) -> Result<Command, String> {
     Ok(Command::SetProjectKey { key })
 }
 
+/// The tempo that `set_tempo` asks for (TransportTools.cs:49).
+pub(crate) fn tempo(args: &Value) -> f64 {
+    number(&args["bpm"], f64::NAN).clamp(20.0, 300.0)
+}
+
+/// Take the tempo over by hand.
+pub(crate) fn set_tempo(session: &mut ProjectSession, bpm: f64) -> Result<(), String> {
+    let commands = [Command::SetTempo { bpm }];
+    session
+        .apply_with_manual_tempo(session.stamp(), &commands)
+        .map(|_| ())
+        .map_err(session_error)
+}
+
 fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     if name == "set_tempo" {
-        return Ok(Command::SetTempo {
-            bpm: number(&args["bpm"], f64::NAN).clamp(20.0, 300.0),
-        });
+        return Ok(Command::SetTempo { bpm: tempo(args) });
     }
     let track = track_id(args)?;
     match name {

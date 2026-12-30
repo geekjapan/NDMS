@@ -232,8 +232,12 @@ impl Desktop {
             EditCut | EditCopy | EditPaste | EditDuplicate | EditDelete | EditCopyAcross
                 if self.view == View::Session =>
             {
-                self.studio
-                    .selection_edit(session, id, self.playback.beat)?;
+                self.studio.selection_edit(
+                    session,
+                    &arrangement.clipboard,
+                    id,
+                    self.playback.beat,
+                )?;
                 Action::SessionEdit(stamp, id)
             }
             EditCut | EditCopy | EditPaste | EditPasteLinked => {

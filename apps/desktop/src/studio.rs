@@ -22,6 +22,8 @@ const MAX_SCENES: usize = 65_536;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SessionLayout<'a> {
+    /// What Paste takes in the slot and scene menus.
+    pub(crate) clipboard: Option<&'a crate::clip_transfer::ClipTransfer>,
     pub(crate) orientation: SessionGridOrientation,
     pub(crate) inspector: bool,
     pub(crate) track_headers: TrackHeadersSide,
@@ -46,20 +48,12 @@ pub(crate) struct StudioState {
     session_fold_id: Option<(u64, egui::Id)>,
     routing: routing::RoutingEditor,
     held: Option<launcher::HeldSlot>,
-    clipboard: Option<SlotClipboard>,
     authoring: authoring::Editor,
     clip_detail: authoring::Editor,
     detail_preview: Option<ClipDetailPreview>,
     selection: Option<Selection>,
     select_next_scene: bool,
     sections: launcher::Sections,
-}
-
-#[derive(Clone, Copy)]
-struct SlotClipboard {
-    source: authoring::SlotAddress,
-    clip: ClipId,
-    cut: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -544,7 +538,6 @@ impl StudioState {
                     (
                         session,
                         &mut self.held,
-                        &mut self.clipboard,
                         &mut self.select_next_scene,
                         &mut self.sections,
                     ),
@@ -611,27 +604,9 @@ impl StudioState {
             ]
             | [Command::ClearSessionSlot { track, scene }]
             | [Command::SetSessionSlotStopButton { track, scene, .. }]
+            | [Command::SetSessionSlotTakeLength { track, scene, .. }]
+            | [.., Command::SetSessionSlotLandingRule { track, scene, .. }]
             | [Command::CreateSessionMidiClip { track, scene, .. }] => {
-                if let Some(Command::CopySessionSlot {
-                    source_track,
-                    source_scene,
-                    move_slot: true,
-                    ..
-                }) = commands.last()
-                    && let Some(clipboard) = &mut self.clipboard
-                    && (clipboard.source.track, clipboard.source.scene)
-                        == (*source_track, *source_scene)
-                    && let Some(clip) = session.session_clip_id(*track, *scene)
-                {
-                    *clipboard = SlotClipboard {
-                        source: authoring::SlotAddress {
-                            track: *track,
-                            scene: *scene,
-                        },
-                        clip,
-                        cut: false,
-                    };
-                }
                 self.select_target(
                     session,
                     authoring::Target::Slot {
@@ -658,7 +633,8 @@ impl StudioState {
                 self.select_target(session, authoring::Target::Scene(scene + 1));
                 return None;
             }
-            [Command::SessionSlotToArrangement { .. }, ..] => {
+            [Command::SessionSlotToArrangement { .. }, ..]
+            | [Command::PasteSessionSlots { .. } | Command::PasteClipsToSession { .. }] => {
                 if let Some(selection) = self.selection.filter(|kept| kept.stamp == previous) {
                     self.select_target(session, selection.target);
                 }

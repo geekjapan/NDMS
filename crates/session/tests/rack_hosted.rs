@@ -499,3 +499,31 @@ fn a_plugin_in_a_master_rack_keeps_its_identity_state_and_automation_until_the_p
         .unwrap();
     assert!(reopened.rack_effect_id(rack, 0, 0).is_some());
 }
+
+// EngineDevices.cpp:796 replaces whatever the track holds, and Undo brings it back.
+#[test]
+fn f2204_a_builtin_replaces_a_rack_with_a_plugin_child() {
+    let mut state = RackState::empty(RackKind::Instrument);
+    let hosted = Child {
+        plugin_id: "au:aumu:NDN1:Ndms".into(),
+        ..child(-1, b"")
+    };
+    state.chains = vec![Chain {
+        instrument: hosted,
+        ..Chain::default()
+    }];
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":reference}}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let command = Command::ReplaceBuiltinInstrument { track, kind: 6 };
+    session.apply(session.stamp(), &[command]).unwrap();
+    let after = &session.document().manifest()["tracks"][0]["instrument"];
+    assert_eq!(after, &json!({"kind":6}));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}

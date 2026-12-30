@@ -721,3 +721,46 @@ fn overlapping_playhead_targets_the_last_covering_marker_but_never_moves_shared_
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(ui.workspace().session.document().manifest(), &before);
 }
+
+#[test]
+fn f1933_section_menu_opens_with_the_section_and_ends_with_red_deletes() {
+    let (mut ui, lane) = project(spans());
+    let output = menu(&mut ui, beat(lane, 2.));
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    let header = Some("A · 1 bar");
+    assert!(tree.nodes.iter().any(|(_, node)| node.value() == header));
+    let row = |label: &str| {
+        output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing menu text {label}"))
+    };
+    let order = [
+        "Rename",
+        "Reset to default name",
+        "Loop section",
+        "Select section",
+        "Move earlier",
+        "Move later",
+        "Duplicate",
+        "Duplicate with content",
+        "Delete",
+        "Delete with content",
+    ];
+    for pair in order.windows(2) {
+        assert!(row(pair[0]).pos.y < row(pair[1]).pos.y, "{pair:?}");
+    }
+    let red = crate::theme::color(crate::theme::DANGER);
+    for label in order {
+        let text = row(label);
+        let ink = text
+            .override_text_color
+            .unwrap_or(text.galley.job.sections[0].format.color);
+        assert_eq!(ink == red, label.starts_with("Delete"), "{label}");
+    }
+}

@@ -901,7 +901,53 @@ impl Language {
             "Deactivate" => "無効にする",
             "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
             "Select a Session clip first." => "先にセッションのクリップを選んでください。",
-            "Copy a Session clip first." => "先にセッションのクリップをコピーしてください。",
+            "Warp" => "ワープ",
+            "Warp mode" => "ワープの方式",
+            "Unknown mode" => "不明な方式",
+            "Halve recorded tempo" => "元のテンポを半分にする",
+            "Double recorded tempo" => "元のテンポを倍にする",
+            "Recorded tempo. Drag to adjust or click to enter BPM." => {
+                "録音したときのテンポ。ドラッグで調整、クリックで数値を入力。"
+            }
+            "Detect tempo" => "テンポを検出",
+            "Detect the file's tempo and fit the clip to whole beats." => {
+                "ファイルのテンポを検出し、クリップを拍に合わせます。"
+            }
+            "To transients" => "アタックに合わせる",
+            "Pin a marker on every hit, on the nearest quarter beat, and warp in Beats." => {
+                "音の立ち上がりごとにマーカーを置き、最も近い 1/4 拍に合わせます。方式は Beats になります。"
+            }
+            "Detected" => "検出したテンポ",
+            "Detecting…" => "検出中…",
+            "Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap." => {
+                "マーカーをドラッグして拍を動かします。ダブルクリックで追加と削除。Alt を押すとスナップしません。"
+            }
+            "Audio clip envelope" => "オーディオクリップのエンベロープ",
+            "Warp waveform" => "ワープの波形",
+            "Segment BPM. Drag up or down to adjust, or click to enter BPM." => {
+                "区間の BPM。上下のドラッグで調整、クリックで数値を入力。"
+            }
+            "Warp segment {number} BPM" => "ワープ区間 {number} の BPM",
+            "Take length" => "録音の長さ",
+            "Global" => "全体の設定",
+            "When the take lands" => "録音が終わったら",
+            "Launch the next scene" => "次のシーンを起動",
+            "Next scene" => "次のシーン",
+            "Clip edit" => "クリップの編集",
+            "Copy a clip before pasting." => "先にクリップをコピーしてください。",
+            "Paste a MIDI clip onto an instrument track, or an audio clip onto an audio track." => {
+                "MIDI クリップはインストゥルメントトラックに、オーディオクリップはオーディオトラックにペーストしてください。"
+            }
+            "Pasted 1 clip from the Arrangement" => {
+                "アレンジメントのクリップを 1 個ペーストしました"
+            }
+            "Pasted {count} clips from the Arrangement" => {
+                "アレンジメントのクリップを {count} 個ペーストしました"
+            }
+            "Copied 1 clip to the Arrangement" => "クリップ 1 個をアレンジメントにコピーしました",
+            "Copied {count} clips to the Arrangement" => {
+                "クリップ {count} 個をアレンジメントにコピーしました"
+            }
             "Paste onto another slot of the same kind of track." => {
                 "同じ種類のトラックにある別のスロットに貼り付けてください。"
             }
@@ -1843,6 +1889,8 @@ impl Language {
             }
             "Automation lane" => "オートメーションレーン",
             "Delete group and its tracks" => "グループとそのトラックを削除",
+            "Delete chain" => "チェーンを削除",
+            "Save take settings" => "録音設定を保存",
             "Track color" => "トラックの色",
             "Automatic" => "自動",
             "Teal" => "青緑",
@@ -2259,6 +2307,30 @@ impl Language {
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
             "Refresh" => "再検査",
+            "Refresh list" => "一覧を更新",
+            "{name} needs {needed} of free space in your Samples folder, which has {free}." => {
+                "「{name}」にはサンプルのフォルダーに {needed} の空き容量が必要です。空きは {free} です。"
+            }
+            "Catalog operation cancelled" => "ダウンロードの操作を取り消しました。",
+            "Catalog store is busy" => "ダウンロードの保存先を別の処理が使用中です。",
+            "Installed packages changed. Review the selection again." => {
+                "導入済みの項目が変わりました。選択を確認し直してください。"
+            }
+            "Samples location changed. Review the selection again." => {
+                "サンプルの保存先が変わりました。選択を確認し直してください。"
+            }
+            "The selected package cannot be acquired from this catalog" => {
+                "選んだ項目は、この一覧から取得できません。"
+            }
+            "Asset size does not match the catalog" => "ダウンロードした大きさが一覧と違います。",
+            "Asset SHA-256 does not match the catalog" => {
+                "ダウンロードした内容が一覧の SHA-256 と違います。"
+            }
+            "Downloads worker stopped." => "ダウンロードの処理が停止しました。",
+            "This list was saved on {time}." => "{time} に保存した一覧です。",
+            "Could not reach the registry. This list was saved on {time}." => {
+                "配布元に接続できません。{time} に保存した一覧を表示しています。"
+            }
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",
@@ -2386,6 +2458,9 @@ impl Language {
             "History options" => "版履歴のオプション",
             "Remove unnamed versions…" => "名前のない版を削除…",
             "Remove selected versions…" => "選択した版を削除…",
+            "Remove version…" => "版を削除…",
+            "Remove name" => "名前を消す",
+            "Remove note" => "メモを消す",
             "The current version will be kept." => "現在の版は保持されます。",
             "Remove these versions from the history? The current version and audio will be kept." => {
                 "これらの版を履歴から削除しますか？ 現在の版と音声素材は保持されます。"

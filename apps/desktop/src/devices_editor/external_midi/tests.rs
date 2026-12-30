@@ -252,3 +252,55 @@ fn role_menus_skip_ambiguous_ids_in_imported_projects() {
         .collect::<Vec<_>>();
     assert_eq!(ids, ["B"]);
 }
+
+#[test]
+fn two_external_midi_cards_keep_their_own_statuses() {
+    let mut test = CardTest::new(json!([
+        {"type":1,"name":"First","instrument":{"kind":19,"externalMidi":{"outputUid":"-8","outputName":"Virtual","roleId":"","channel":1}}},
+        {"type":1,"name":"Second","instrument":{"kind":19,"externalMidi":{"outputUid":"13","outputName":"Virtual","roleId":"","channel":1}}}
+    ]));
+    let _log = test.playback.capture_external_midi();
+    test.playback
+        .set_midi_output_enabled(&test.session, Some(&test.ports), -8, true);
+    let first = test.session.track_id(0).unwrap();
+    let second = test.session.track_id(1).unwrap();
+    let first_device = test
+        .session
+        .device_id(first, DeviceKind::Instrument, 0)
+        .unwrap();
+    let second_device = test
+        .session
+        .device_id(second, DeviceKind::Instrument, 0)
+        .unwrap();
+    // Draw both tracks' cards between syncs, as happens when one is popped out and the other is docked.
+    let generation = test.session.stamp().generation;
+    let draw_both = |test: &mut CardTest| {
+        test.editor
+            .sync_midi_outputs(&test.session, &mut test.playback, Some(&test.ports), false);
+        test.editor.track_selection(Some((generation, first)));
+        test.editor.select_one(Some(first_device));
+        let (shapes_first, _) = frame_at_height(
+            &test.ctx,
+            &mut test.editor,
+            &test.session,
+            first,
+            None,
+            1000.,
+        );
+        test.editor.track_selection(Some((generation, second)));
+        test.editor.select_one(Some(second_device));
+        let (shapes_second, _) = frame_at_height(
+            &test.ctx,
+            &mut test.editor,
+            &test.session,
+            second,
+            None,
+            1000.,
+        );
+        (shapes_first, shapes_second)
+    };
+    draw_both(&mut test);
+    let (shapes_first, shapes_second) = draw_both(&mut test);
+    text_position(&shapes_first, "Waiting for audio route");
+    text_position(&shapes_second, "Output disabled");
+}

@@ -385,8 +385,32 @@ impl Arrangement {
                         inner: selected,
                         response: line,
                     } = ui.horizontal(|ui| {
-                        let master = ui.selectable_label(self.master_selected, loc("Master"));
-                        master.context_menu(|ui| self.track_height_presets(ui, None, language));
+                        let kind = language.text("Master");
+                        let name = crate::devices_editor::master_name(&manifest["master"]);
+                        let title = name.unwrap_or_else(|| loc("Master"));
+                        let label = egui::Button::selectable(self.master_selected, title);
+                        let master = ui.add(label.truncate());
+                        master.context_menu(|ui| {
+                            let stored = manifest["master"]["colorIndex"].as_i64();
+                            let stored = stored.unwrap_or(-1);
+                            let chip = track_color(stored.max(0) as usize);
+                            menu::header(ui, name.unwrap_or(kind), Some(chip), kind);
+                            let picked = track_palette::pick(ui, language, Some(stored));
+                            if let Some(color_index) = picked {
+                                output.commands.push(Command::SetTrackColor {
+                                    track: TrackId::MASTER,
+                                    color_index,
+                                });
+                                ui.close();
+                            }
+                            self.track_height_presets(ui, None, language);
+                            ui.separator();
+                            let rename = language.text("Rename track…");
+                            if menu::item(ui, menu::Glyph::Edit, rename, true, "") {
+                                let rename = add_track::TrackNavigation::Rename;
+                                output.track_navigation = Some((TrackId::MASTER, rename));
+                            }
+                        });
                         let selected = master
                             .clicked()
                             .then(|| SelectionDetail::from_click(&master));

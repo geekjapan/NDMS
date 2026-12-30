@@ -353,11 +353,8 @@ fn a_master_card_opens_in_its_own_window_and_returns() {
     pair.click("Delay");
     let docked = pair.click("Delay: Open this device in a separate window");
     assert!(docked.iter().any(|name| name == "Dock device editor"));
-    assert!(
-        docked
-            .iter()
-            .any(|name| name == "Device editor is open in a separate window.")
-    );
+    // DeviceChainView.Window.cs / RackCardView.cs:263: the chain stays usable and the card links to its window.
+    assert!(docked.iter().any(|name| name == "Open in its own window"));
     pair.click("Bypass Delay");
     assert_eq!(pair.0[1].bus()["devices"][0]["bypassed"], true);
     let returned = pair.click("Dock device editor");
