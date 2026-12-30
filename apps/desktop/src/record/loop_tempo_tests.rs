@@ -762,3 +762,144 @@ fn f0140_automation_keeps_every_lap_and_return_that_passed_between_two_polls() {
     app.recording_action(RecordingAction::SelectTake(0), &ctx);
     assert_volume(&app, &[(0.5, 1.0)]);
 }
+
+#[test]
+fn f0694_midi_in_routed_from_another_track_records_without_external_input() {
+    // Nota ea4778c2 records post-FX MIDI routed from another track into an armed MIDI receiver
+    // (render/RenderMidiAndSynth.cpp 845).
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120, "loopOn": false, "loopStart": 0.0, "loopEnd": 4.0},
+            "tracks": [
+                {
+                    "type": 1,
+                    "name": "Source",
+                    "instrument": {"kind": 0},
+                    "midiClips": [{
+                        "startBeat": 0.0,
+                        "lengthBeats": 4.0,
+                        "active": true,
+                        "notes": [
+                            {"pitch": 60, "start": 0.5, "length": 0.5, "velocity": 0.8},
+                            {"pitch": 64, "start": 1.5, "length": 0.5, "velocity": 0.7}
+                        ]
+                    }]
+                },
+                {
+                    "type": 1,
+                    "name": "Receiver",
+                    "armed": true,
+                    "midiInputAllChannels": 0,
+                    "midiFromTracks": [0],
+                    "instrument": {"kind": 0}
+                }
+            ]
+        }))
+        .unwrap();
+    let before = document.manifest().clone();
+    let mut app = open(document, &ctx, tmp.path());
+    let mut clock = SteppedClock::connect(&mut app);
+    app.recording_action(RecordingAction::Start, &ctx);
+    clock.run_until(&mut app, "routed take started", |app| {
+        tick(app, &ctx);
+        matches!(&app.recording.phase, Phase::Capturing(c) if !c.count_in_waiting())
+    });
+    play_until(&mut app, &ctx, &mut clock, 2.5);
+    app.recording_action(RecordingAction::Stop, &ctx);
+    clock.run_until(&mut app, "routed take finished", |app| {
+        tick(app, &ctx);
+        matches!(app.recording.phase, Phase::Review(_))
+    });
+    let notes = session(&app).document().manifest()["tracks"][1]["midiClips"][0]["notes"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(notes.len(), 2, "expected both routed notes: {notes:?}");
+    assert_eq!(notes[0]["pitch"], 60);
+    close(notes[0]["start"].as_f64().unwrap(), 0.5);
+    close(notes[0]["length"].as_f64().unwrap(), 0.5);
+    assert_eq!(notes[1]["pitch"], 64);
+    close(notes[1]["start"].as_f64().unwrap(), 1.5);
+    close(notes[1]["length"].as_f64().unwrap(), 0.5);
+
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+}
+
+#[test]
+fn f0700_midi_in_routed_from_another_track_records_across_loop_laps() {
+    // Nota ea4778c2 records post-FX routed MIDI across loop wraps
+    // (render/RenderMidiAndSynth.cpp 845, render/RenderBlockLoop.cpp 310).
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120, "loopOn": true, "loopStart": 0.0, "loopEnd": 2.0},
+            "tracks": [
+                {
+                    "type": 1,
+                    "name": "Source",
+                    "instrument": {"kind": 0},
+                    "midiClips": [{
+                        "startBeat": 0.0,
+                        "lengthBeats": 2.0,
+                        "active": true,
+                        "notes": [
+                            {"pitch": 62, "start": 0.25, "length": 0.5, "velocity": 0.8},
+                            {"pitch": 69, "start": 1.25, "length": 0.5, "velocity": 0.75}
+                        ]
+                    }]
+                },
+                {
+                    "type": 1,
+                    "name": "Receiver",
+                    "armed": true,
+                    "midiInputAllChannels": 0,
+                    "midiFromTracks": [0],
+                    "instrument": {"kind": 0}
+                }
+            ]
+        }))
+        .unwrap();
+    let before = document.manifest().clone();
+    let mut app = open(document, &ctx, tmp.path());
+    let mut clock = SteppedClock::connect(&mut app);
+    app.recording_action(RecordingAction::Start, &ctx);
+    clock.run_until(&mut app, "routed loop take started", |app| {
+        tick(app, &ctx);
+        matches!(&app.recording.phase, Phase::Capturing(c) if !c.count_in_waiting())
+    });
+    // Lap 1: 0 -> 1.8, wrap back to 0, then lap 2: 0 -> 1.85.
+    play_until(&mut app, &ctx, &mut clock, 1.8);
+    play_until(&mut app, &ctx, &mut clock, 0.2);
+    play_until(&mut app, &ctx, &mut clock, 1.85);
+    app.recording_action(RecordingAction::Stop, &ctx);
+    clock.run_until(&mut app, "routed loop take finished", |app| {
+        tick(app, &ctx);
+        matches!(app.recording.phase, Phase::Review(_))
+    });
+    let takes = review(&app).recording.takes();
+    assert!(
+        takes.len() >= 2,
+        "expected at least 2 loop laps: {}",
+        takes.len()
+    );
+    let clip = &session(&app).document().manifest()["tracks"][1]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    // Overdub mode across 2 laps records both passes (4 notes total, 2 per lap on pitches 62 & 69).
+    let pitches: Vec<u64> = notes.iter().map(|n| n["pitch"].as_u64().unwrap()).collect();
+    assert_eq!(pitches.iter().filter(|&&p| p == 62).count(), 2, "{clip}");
+    assert_eq!(pitches.iter().filter(|&&p| p == 69).count(), 2, "{clip}");
+    assert!(
+        notes
+            .iter()
+            .all(|n| (n["length"].as_f64().unwrap() - 0.5).abs() < 0.05),
+        "{clip}"
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+}

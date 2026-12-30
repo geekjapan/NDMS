@@ -115,6 +115,26 @@ impl Playback {
         Some(self.output.as_mut()?.control())
     }
 
+    pub(crate) fn has_output(&self) -> bool {
+        self.output.is_some()
+    }
+
+    pub(crate) fn set_routed_midi_capture(&mut self, active: bool) {
+        if let Some(output) = &mut self.output {
+            output.control().set_routed_midi_capture(active);
+        }
+    }
+
+    pub(crate) fn poll_routed_midi(&mut self) -> Option<ndms_realtime::RoutedMidiItem> {
+        self.output.as_mut()?.control().poll_routed_midi()
+    }
+
+    pub(crate) fn routed_midi_dropped(&mut self) -> u64 {
+        self.output
+            .as_mut()
+            .map_or(0, |output| output.control().routed_midi_dropped())
+    }
+
     pub(crate) fn live_recording_document(
         session: &ndms_session::ProjectSession,
     ) -> Result<Cow<'_, ProjectDocument>, String> {

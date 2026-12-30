@@ -1165,8 +1165,11 @@ impl Desktop {
         } else {
             let bars = self.recording.settings.count_in_bars;
             let source = capture::arrangement_bus(&workspace.session, &input_settings)?;
+            let routed_midi = !performance_only
+                && self.playback.has_output()
+                && capture::has_routed_midi(&workspace.session);
             // A zero-bar lead-in still starts all inputs on the first rendered sample.
-            let count_in = (bars != 0 || follow_session || source.is_some())
+            let count_in = (bars != 0 || follow_session || source.is_some() || routed_midi)
                 .then(|| {
                     self.playback
                         .plan_arrangement_count_in(&workspace.session, beat, bars)
@@ -1200,6 +1203,9 @@ impl Desktop {
             })?;
             (capture, source)
         };
+        if capture.has_routed_midi() {
+            self.playback.set_routed_midi_capture(true);
+        }
         if capture.takes_parameters() {
             self.midi_monitor.end_automation_pass();
         }
@@ -1393,6 +1399,7 @@ impl Desktop {
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
             capture.poll_rolling(&mut self.playback);
+            capture.drain_routed_midi(&mut self.playback);
             if !self.playback.playing {
                 capture.arrangement_output_stopped(self.playback.error.as_deref());
             }
@@ -1419,6 +1426,10 @@ impl Desktop {
                 };
                 let journal = capture.directory().to_owned();
                 let mut capture = capture;
+                capture.drain_routed_midi(&mut self.playback);
+                if capture.has_routed_midi() {
+                    self.playback.set_routed_midi_capture(false);
+                }
                 if capture.takes_parameters() {
                     self.finish_take_parameters(&mut capture, ctx);
                 }

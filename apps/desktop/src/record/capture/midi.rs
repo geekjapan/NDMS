@@ -38,6 +38,8 @@ pub(super) struct Plan {
     pub ports: Vec<(i32, Vec<(usize, u16)>)>,
     pub gamepad_tracks: Vec<(usize, u16)>,
     pub virtual_tracks: Vec<(usize, u16)>,
+    /// Armed MIDI tracks that record post-FX MIDI routed from other tracks: `(receiver, sources)`.
+    pub routed_tracks: Vec<(usize, Vec<usize>)>,
 }
 
 enum VirtualTime {
@@ -128,6 +130,11 @@ pub(super) struct Source {
     hardware: Vec<(Subscription, Routes)>,
     virtual_routes: BTreeMap<usize, Routes>,
     virtual_events: VecDeque<(VirtualTime, MidiEvent)>,
+    routed_tracks: BTreeMap<usize, Vec<usize>>,
+    routed_pending: Vec<(u64, usize, Option<usize>, MidiEvent)>,
+    routed_wraps: u64,
+    routed_started: bool,
+    routed_end_frame: Option<u64>,
     keyboard_seeded: bool,
     gamepad: Routes,
     gamepad_events: VecDeque<(u64, MidiEventKind)>,
@@ -352,6 +359,7 @@ impl Source {
         }
         if hardware.is_empty()
             && plan.gamepad_tracks.is_empty()
+            && plan.routed_tracks.is_empty()
             && let Some(error) = unavailable
         {
             return Err(error);
@@ -370,6 +378,11 @@ impl Source {
                 })
                 .collect(),
             virtual_events: VecDeque::new(),
+            routed_tracks: plan.routed_tracks.into_iter().collect(),
+            routed_pending: Vec::new(),
+            routed_wraps: 0,
+            routed_started: false,
+            routed_end_frame: None,
             keyboard_seeded: false,
             gamepad: Routes::new(plan.gamepad_tracks, quantized_start, None),
             gamepad_events: VecDeque::new(),
@@ -383,17 +396,179 @@ impl Source {
     }
 
     pub(super) fn tracks(&self) -> impl Iterator<Item = usize> + '_ {
-        self.virtual_routes.keys().copied().chain(
-            self.hardware
-                .iter()
-                .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track)),
-        )
+        self.virtual_routes
+            .keys()
+            .copied()
+            .chain(self.routed_tracks.keys().copied())
+            .chain(
+                self.hardware
+                    .iter()
+                    .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track)),
+            )
+    }
+
+    pub(super) fn has_routed(&self) -> bool {
+        !self.routed_tracks.is_empty()
+    }
+
+    pub(super) fn routed_end_frame(&self) -> Option<u64> {
+        self.routed_end_frame
+    }
+
+    /// Drain post-FX routed MIDI items from the realtime audio thread and push matching events
+    /// into this take's MIDI journal with monotonic take frames across loop wraps
+    /// (Nota ea4778c2 render/RenderMidiAndSynth.cpp 845, render/RenderBlockLoop.cpp 310).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drain_routed(
+        &mut self,
+        playback: &mut crate::playback::Playback,
+        generation: u64,
+        start_frame: u64,
+        loop_frames: Option<u64>,
+        punch_in: Option<u64>,
+        max_frame: Option<u64>,
+        mut map_track: impl FnMut(usize) -> usize,
+    ) -> Option<u64> {
+        if self.routed_tracks.is_empty() {
+            return None;
+        }
+        let loop_len = loop_frames.unwrap_or(0);
+        let min_frame = punch_in.unwrap_or(start_frame);
+        let mut latest_end = None;
+        while let Some(item) = playback.poll_routed_midi() {
+            match item {
+                ndms_realtime::RoutedMidiItem::Event { stamp, routed } => {
+                    if stamp.generation == generation {
+                        self.routed_pending.push((
+                            routed.frame,
+                            routed.wrap,
+                            routed.destination(),
+                            routed.event,
+                        ));
+                    }
+                }
+                ndms_realtime::RoutedMidiItem::Block {
+                    stamp,
+                    playing,
+                    end_frame,
+                    wraps,
+                    ..
+                } => {
+                    if !playing || stamp.generation != generation {
+                        self.routed_pending.clear();
+                        continue;
+                    }
+                    if !self.routed_started {
+                        if wraps == 0 && end_frame <= start_frame {
+                            self.routed_pending.clear();
+                            continue;
+                        }
+                        self.routed_started = true;
+                    }
+                    self.routed_pending
+                        .sort_by_key(|&(song_frame, wrap, _, _)| (wrap, song_frame));
+                    let pending = std::mem::take(&mut self.routed_pending);
+                    for (song_frame, wrap, destination, event) in pending {
+                        let total_wrap = self.routed_wraps + wrap as u64;
+                        let take_frame =
+                            song_frame.saturating_add(total_wrap.saturating_mul(loop_len));
+                        if take_frame < min_frame || max_frame.is_some_and(|end| take_frame > end) {
+                            continue;
+                        }
+                        let source_track = map_track(event.track);
+                        let mapped_dest = destination.map(&mut map_track);
+                        self.push_routed(generation, take_frame, source_track, mapped_dest, event);
+                    }
+                    self.routed_wraps = self.routed_wraps.saturating_add(wraps as u64);
+                    let block_end =
+                        end_frame.saturating_add(self.routed_wraps.saturating_mul(loop_len));
+                    self.routed_end_frame = Some(
+                        self.routed_end_frame
+                            .map_or(block_end, |prev| prev.max(block_end)),
+                    );
+                    latest_end = self.routed_end_frame;
+                }
+            }
+        }
+        latest_end
+    }
+
+    /// Record a post-FX MIDI event routed from another track in the audio graph
+    /// (Nota ea4778c2 render/RenderMidiAndSynth.cpp 845, render/RenderBlockLoop.cpp 310).
+    pub(super) fn push_routed(
+        &mut self,
+        generation: u64,
+        frame: u64,
+        source_track: usize,
+        destination: Option<usize>,
+        event: MidiEvent,
+    ) {
+        let tag_note = |note_id: u64| {
+            0x4000_0000_0000_0000
+                | (((source_track as u64) & 0x3fff) << 48)
+                | (note_id & 0x0000_ffff_ffff_ffff)
+        };
+        if let Some(dest) = destination {
+            if self.routed_tracks.contains_key(&dest) {
+                let ev = MidiEvent {
+                    track: dest,
+                    frame_offset: 0,
+                    ..event
+                };
+                self.lanes.sink.push(generation, frame, &[ev]);
+            }
+            return;
+        }
+        let kind = match event.kind {
+            MidiEventKind::NoteOn {
+                pitch,
+                note_id,
+                velocity,
+            } => MidiEventKind::NoteOn {
+                pitch,
+                note_id: tag_note(note_id),
+                velocity,
+            },
+            MidiEventKind::NoteOff {
+                pitch,
+                note_id,
+                velocity,
+            } => MidiEventKind::NoteOff {
+                pitch,
+                note_id: tag_note(note_id),
+                velocity,
+            },
+            MidiEventKind::Expression {
+                note_id,
+                pitch,
+                dimension,
+                value,
+            } => MidiEventKind::Expression {
+                note_id: tag_note(note_id),
+                pitch,
+                dimension,
+                value,
+            },
+            other => other,
+        };
+        for (&receiver, sources) in &self.routed_tracks {
+            if sources.contains(&source_track) {
+                let ev = MidiEvent {
+                    track: receiver,
+                    frame_offset: 0,
+                    kind,
+                    ..event
+                };
+                self.lanes.sink.push(generation, frame, &[ev]);
+            }
+        }
     }
 
     pub(super) fn close_track(&mut self, track: usize, generation: u64, frame: u64) {
         self.virtual_routes.remove(&track);
         self.virtual_events
             .retain(|(_, event)| event.track != track);
+        self.routed_tracks.remove(&track);
         self.gamepad.tracks.retain(|&(id, _)| id != track);
         self.hardware.retain_mut(|(_, routes)| {
             routes.tracks.retain(|&(id, _)| id != track);
@@ -1061,6 +1236,7 @@ mod tests {
                 ports: vec![(-35, vec![(0, u16::MAX)]), (71, vec![(0, u16::MAX)])],
                 gamepad_tracks: vec![],
                 virtual_tracks: vec![],
+                routed_tracks: vec![],
             },
             stream.midi,
             0,

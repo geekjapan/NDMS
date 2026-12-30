@@ -9,12 +9,14 @@ mod effect_preview;
 mod live_midi;
 mod midi_preview;
 mod mix;
+mod routed_midi;
 mod session;
 
 pub use bus_capture::{BusCapture, BusCaptureFault, BusCaptureStartError};
 pub use click::ClickPreview;
 pub use count_in::{CountInClock, CountInError, CountInMixer, CountInTempo};
 pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
+pub use routed_midi::RoutedMidiItem;
 
 use std::any::Any;
 use std::cell::Cell;
@@ -739,8 +741,8 @@ struct Shared {
 /// Keep the control handle alive until the audio stream has been dropped, then reclaim on
 /// the control thread. The audio endpoint and both queues are prepared by this call.
 pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint) {
-    #[cfg(unix)]
     let mut renderer = renderer;
+    let _ = renderer.reserve_routed_capture(routed_midi::ROUTED_MIDI_BUFFER_CAPACITY);
     #[cfg(unix)]
     let audio_units = {
         let mut hosts = AudioUnitWorkgroups::default();
@@ -771,6 +773,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
+    let (routed_midi_control, routed_midi_audio) = routed_midi::connect();
     let (bus_commands, bus_audio) = bus_capture::connect();
     let (count_in_control, count_in_audio) = count_in::connect();
     let (click_control, click_audio) = click::connect();
@@ -803,6 +806,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             pending: pending_out,
             retired: retired_in,
             session: session_control,
+            routed_midi: routed_midi_control,
             bus: bus_commands,
             count_in: count_in_control,
             click: click_control,
@@ -830,6 +834,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             pending: Some(pending_in),
             retired: retired_out,
             session: session_audio,
+            routed_midi: routed_midi_audio,
             bus: bus_audio,
             count_in: count_in_audio,
             click: click_audio,
@@ -861,6 +866,7 @@ pub struct Control {
     pending: Producer<Box<Graph>>,
     retired: Consumer<Retired>,
     session: SessionControl,
+    routed_midi: routed_midi::Control,
     bus: bus_capture::Commands,
     count_in: count_in::Control,
     click: click::Control,
@@ -1367,8 +1373,8 @@ impl Control {
                 self.follow_layout();
             }
             let slot = self.pending.write_chunk_uninit(1).expect("a free slot");
-            #[cfg(unix)]
             let mut renderer = renderer;
+            let _ = renderer.reserve_routed_capture(routed_midi::ROUTED_MIDI_BUFFER_CAPACITY);
             renderer.bind_device_workgroup(&self.shared.workgroup);
             let controllers = renderer.controller_receipts();
             let (previews, effect_previews) = if hosted_attach.is_some() {
@@ -2098,6 +2104,18 @@ impl Control {
         self.session.event()
     }
 
+    pub fn set_routed_midi_capture(&mut self, active: bool) {
+        self.routed_midi.set_active(active);
+    }
+
+    pub fn poll_routed_midi(&mut self) -> Option<RoutedMidiItem> {
+        self.routed_midi.poll()
+    }
+
+    pub fn routed_midi_dropped(&self) -> u64 {
+        self.routed_midi.dropped()
+    }
+
     /// A nonzero increase means the event stream lost transitions or discontinuities.
     pub fn session_event_loss(&self) -> u64 {
         self.session.event_loss()
@@ -2225,6 +2243,7 @@ pub struct AudioEndpoint {
     pending: Option<Consumer<Box<Graph>>>,
     retired: Producer<Retired>,
     session: SessionAudio,
+    routed_midi: routed_midi::Audio,
     bus: bus_capture::Audio,
     count_in: count_in::Audio,
     click: click::Audio,
@@ -2787,7 +2806,7 @@ impl AudioEndpoint {
                     self.renderer_panicked(payload);
                     return;
                 }
-                None if !self.run_renderer(|renderer, _, _, _| renderer.seek(position)) => {
+                None if !self.run_renderer(|renderer, _, _, _, _| renderer.seek(position)) => {
                     return;
                 }
                 _ => {}
@@ -2813,7 +2832,7 @@ impl AudioEndpoint {
                 .sync(intent.count_in_version, intent.count_in_enabled);
             let playing = intent.playing && !self.count_in.is_active() && !self.count_in.rejected;
             if self.seek_version != intent.seek_version {
-                if !self.run_renderer(|renderer, session, stamp, _| {
+                if !self.run_renderer(|renderer, session, stamp, _, _| {
                     let frame = match intent.position {
                         SeekPosition::Frame(frame) => frame,
                         SeekPosition::Beat(beat) => renderer.arrangement_frame_at(beat),
@@ -2894,7 +2913,7 @@ impl AudioEndpoint {
                 }
                 let mut outcome = SessionOutcome::Closed;
                 let playing = self.playing;
-                self.run_renderer(|renderer, session, stamp, _| {
+                self.run_renderer(|renderer, session, stamp, _, _| {
                     outcome = session.apply(renderer, stamp, request, arrangement_running, playing);
                 });
                 outcome
@@ -3005,7 +3024,7 @@ impl AudioEndpoint {
             {
                 match boundary.start {
                     count_in::Start::Arrangement { pass, loops } => {
-                        self.run_renderer(|renderer, session, _, _| {
+                        self.run_renderer(|renderer, session, _, _, _| {
                             if loops {
                                 renderer.enter_loop();
                             }
@@ -3016,7 +3035,7 @@ impl AudioEndpoint {
                     }
                     count_in::Start::Slot(track, scene) => {
                         let mut launched = false;
-                        self.run_renderer(|renderer, _, _, _| {
+                        self.run_renderer(|renderer, _, _, _, _| {
                             launched = renderer
                                 .queue_empty_recording(track, scene, true, true)
                                 .is_ok();
@@ -3060,12 +3079,14 @@ impl AudioEndpoint {
                 &mut cue[start..start + frames.len()]
             });
             let live_cue = &mut live_cue[..frames.len()];
-            if !self.run_renderer(|renderer, _, _, _| {
+            if !self.run_renderer(|renderer, _, stamp, _, routed_midi| {
+                let position = renderer.position();
                 renderer.process_live_preview_with_track_monitor(
                     live,
                     cue.as_ref().map(|_| &mut *live_cue),
                     source.as_deref_mut(),
                 );
+                routed_midi.drain(renderer, stamp, false, position, live.len());
             }) {
                 return;
             }
@@ -3093,7 +3114,7 @@ impl AudioEndpoint {
         let render_stamp = self.active.as_ref().expect("active graph").render_stamp;
         if self.faulted
             || !self.shared.control_alive.load(Acquire)
-            || !self.run_renderer(|renderer, session, stamp, bus| {
+            || !self.run_renderer(|renderer, session, stamp, bus, routed_midi| {
                 let position = renderer.position();
                 let faulted = renderer.faulted();
                 if playing {
@@ -3141,6 +3162,7 @@ impl AudioEndpoint {
                 if !faulted && renderer.faulted() {
                     session.render_fault(stamp, position);
                 }
+                routed_midi.drain(renderer, stamp, playing, position, frames.len());
             })
         {
             frames.fill([0.0; 2]);
@@ -3162,7 +3184,13 @@ impl AudioEndpoint {
 
     fn run_renderer(
         &mut self,
-        run: impl FnOnce(&mut Renderer, &mut SessionAudio, GraphStamp, &mut bus_capture::Audio),
+        run: impl FnOnce(
+            &mut Renderer,
+            &mut SessionAudio,
+            GraphStamp,
+            &mut bus_capture::Audio,
+            &mut routed_midi::Audio,
+        ),
     ) -> bool {
         let graph = self.active.as_mut().expect("active graph");
         let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3171,6 +3199,7 @@ impl AudioEndpoint {
                 &mut self.session,
                 graph.stamp,
                 &mut self.bus,
+                &mut self.routed_midi,
             );
         })) else {
             return true;
@@ -3483,7 +3512,7 @@ mod tests {
             connect(Renderer::prepare(&document, 48_000).unwrap(), stamp);
         let dropped = Arc::new(AtomicBool::new(false));
         let payload = PanicPayload(Arc::clone(&dropped));
-        assert!(!audio.run_renderer(|_, _, _, _| std::panic::panic_any(payload)));
+        assert!(!audio.run_renderer(|_, _, _, _, _| std::panic::panic_any(payload)));
         assert!(!dropped.load(Acquire));
         control.play();
         let mut output = [[1.0; 2]; 128];

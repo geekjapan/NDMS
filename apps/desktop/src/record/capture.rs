@@ -287,6 +287,52 @@ pub(super) fn arrangement_bus(
     Ok(bus)
 }
 
+/// Valid track-to-track MIDI input source indices for MIDI track `index`
+/// (matching `crates/engine/src/prepare.rs` and Nota ea4778c2 render/RenderMidiAndSynth.cpp 845).
+pub(super) fn track_midi_sources(tracks: &[Value], index: usize) -> Vec<usize> {
+    let Some(track) = tracks.get(index) else {
+        return Vec::new();
+    };
+    if track["type"].as_i64().unwrap_or_default() != 1 {
+        return Vec::new();
+    }
+    let raw: Vec<i64> = if let Some(arr) = track["midiFromTracks"].as_array() {
+        arr.iter().filter_map(Value::as_i64).collect()
+    } else if let Some(single) = track["midiFrom"].as_i64() {
+        vec![single]
+    } else {
+        Vec::new()
+    };
+    let mut sources: Vec<usize> = raw
+        .into_iter()
+        .filter_map(|id| usize::try_from(id).ok())
+        .filter(|&src| src < tracks.len())
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    if sources.len() > 8
+        || sources
+            .iter()
+            .any(|&src| src == index || tracks[src]["type"].as_i64() != Some(1))
+    {
+        return Vec::new();
+    }
+    sources
+}
+
+/// Whether any armed MIDI track in the session routes MIDI In from another track.
+pub(super) fn has_routed_midi(session: &ProjectSession) -> bool {
+    let tracks = session.document().manifest()["tracks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    tracks.iter().enumerate().any(|(index, track)| {
+        track["armed"] == true
+            && track["type"].as_i64() == Some(1)
+            && !track_midi_sources(tracks, index).is_empty()
+    })
+}
+
 /// The internal bus that a Session audio slot records, if its track routes from a bus
 /// (Nota ea4778c2 recording/EngineRecording.cpp 467).
 pub(super) fn slot_bus(
@@ -959,6 +1005,7 @@ impl Capture {
         let mut midi_masks = std::collections::BTreeMap::<i32, Vec<(usize, u16)>>::new();
         let mut pad_masks = Vec::new();
         let mut virtual_masks = Vec::new();
+        let mut routed_tracks = Vec::new();
         let mut armed_midi = false;
         for (index, track) in tracks.iter().enumerate() {
             if performance
@@ -1003,7 +1050,12 @@ impl Capture {
                             pad_masks.push((index, 1));
                         }
                     }
-                    if physical || channels != 0 {
+                    let routed = track_midi_sources(tracks, index);
+                    let has_routed = !routed.is_empty();
+                    if has_routed {
+                        routed_tracks.push((index, routed));
+                    }
+                    if physical || channels != 0 || has_routed {
                         midi_routes.push(MidiRoute {
                             track: index,
                             mode: if settings.midi_replace {
@@ -1172,6 +1224,7 @@ impl Capture {
                 mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
                 virtual_tracks: virtual_masks,
+                routed_tracks,
             })
         };
         let config = RecordingConfig {
@@ -2329,6 +2382,52 @@ impl Capture {
         }
     }
 
+    pub(super) fn has_routed_midi(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        return self.midi.as_ref().is_some_and(midi::Source::has_routed);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        false
+    }
+
+    pub(super) fn drain_routed_midi(&mut self, playback: &mut Playback) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            if self.rolling_waiting() || self.count_in_waiting || self.unplaced() {
+                return;
+            }
+            let generation = self.origin.stamp.generation;
+            let start_frame = self.span.start;
+            let loop_frames = self.span.loop_frames;
+            let punch_in = self.span.punch_in;
+            let max_frame = self
+                .span
+                .punch_out
+                .into_iter()
+                .chain(self.stop.map(|(frame, _)| frame))
+                .min();
+            let edits = &self.edits;
+            let Some(midi) = &mut self.midi else { return };
+            if let Some(end) = midi.drain_routed(
+                playback,
+                generation,
+                start_frame,
+                loop_frames,
+                punch_in,
+                max_frame,
+                |track| edits.take_track(track),
+            ) && self.input.is_none()
+                && self.bus.is_none()
+            {
+                self.now = self.now.max(end);
+            }
+            if playback.routed_midi_dropped() != 0 {
+                self.report.problem.get_or_insert_with(|| {
+                    "Routed MIDI input overflowed. Recorded notes may be incomplete.".into()
+                });
+            }
+        }
+    }
+
     pub(super) fn virtual_midi(&mut self, _host_time: u64, _event: ndms_midi::MidiEvent) {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(midi) = &mut self.midi
@@ -2803,7 +2902,11 @@ impl Capture {
             }
             if status.is_none() && self.bus.is_none() {
                 match midi.now(self.rate) {
-                    Ok(frame) => self.now = frame,
+                    Ok(frame) => {
+                        self.now = midi
+                            .routed_end_frame()
+                            .map_or(frame, |routed| frame.max(routed));
+                    }
                     Err(error) => {
                         self.report.problem.get_or_insert_with(|| error.to_string());
                     }

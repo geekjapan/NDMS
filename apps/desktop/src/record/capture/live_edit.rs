@@ -30,6 +30,13 @@ impl LiveEdits {
     pub(super) fn has_open_audio(&self) -> bool {
         (0..self.audio_lanes.len()).any(|lane| !self.disarmed_audio.contains(&lane))
     }
+
+    pub(super) fn take_track(&self, track: usize) -> usize {
+        match &self.heard {
+            Some(order) => order[track],
+            None => track,
+        }
+    }
 }
 
 impl Capture {
