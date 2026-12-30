@@ -5,6 +5,14 @@ use super::*;
 use ndms_analysis::{AssetStatus, Cancellation, Job, Model, Stage};
 use std::{fs, io::Cursor};
 
+#[test]
+fn f1697_a_model_is_downloaded_through_the_proxy() {
+    let asked = crate::settings::updates::tests::asked_of_a_proxy(|network| {
+        assert!(open_through(network, &format!("{E5}/tokenizer.json")).is_err());
+    });
+    assert_eq!(asked, "CONNECT huggingface.co:443 HTTP/1.1");
+}
+
 const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 fn store(root: &std::path::Path) -> Store {

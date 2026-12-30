@@ -410,7 +410,8 @@ pub(crate) struct LiveMidi {
     instruments: Option<InstrumentObserver>,
     block_start: u64,
     block_len: usize,
-    pub(crate) preview: bool,
+    /// The transport frame held while only live input plays.
+    pub(crate) parked: Option<u64>,
     engaged: bool,
 }
 
@@ -452,7 +453,7 @@ impl LiveMidi {
             instruments: None,
             block_start: 0,
             block_len: 0,
-            preview: false,
+            parked: None,
             engaged: false,
         })
     }
@@ -710,9 +711,14 @@ impl LiveMidi {
 }
 
 impl crate::instrument::MidiRender {
-    pub(crate) fn begin_live_block(&mut self, start: u64, preview: bool, tracks: &[TrackSource]) {
+    pub(crate) fn begin_live_block(
+        &mut self,
+        start: u64,
+        parked: Option<u64>,
+        tracks: &[TrackSource],
+    ) {
         self.live.block_start = start;
-        self.live.preview = preview;
+        self.live.parked = parked;
         // A tap at offset zero needs one whole callback of attack. Keep everything
         // after its release in FIFO order, even if modulation splits the callback.
         self.live.block_len = self.live.pending.len();
@@ -977,7 +983,9 @@ impl Renderer {
                 };
                 match &source.instrument {
                     TrackInstrument::Leaf(instrument) => instrument.audition_active(),
-                    TrackInstrument::Rack(rack, _) => rack.audition_active(),
+                    TrackInstrument::Rack(rack, _) => {
+                        rack.audition_active() || rack.sounds_without_input()
+                    }
                     _ => false,
                 }
             })
@@ -1046,7 +1054,8 @@ impl Renderer {
             Some(transport_frame),
             (monitor, false),
         );
-        if !audible {
+        // A command taken in this span can start a loop.
+        if !audible && !self.has_audible_preview() {
             main.fill([0.0; 2]);
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);

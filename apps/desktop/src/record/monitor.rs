@@ -199,6 +199,9 @@ impl RecordingState {
             actions.push(Action::Recording(RecordingAction::SetMonitoring(enabled)));
         }
         ui.small(loc("Use headphones to avoid feedback. Even when stopped, monitored tracks play enabled inputs and armed tracks show input levels."));
+        ui.small(loc(
+            "Inputs play at full level. Turn your output down before you start.",
+        ));
         if self.monitor.pending() {
             ui.label(loc("Waiting for input permission. Uncheck to cancel."));
         } else if let Some(tap) = &self.monitor.tap {

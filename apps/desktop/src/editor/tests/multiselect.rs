@@ -530,7 +530,7 @@ fn group_duplicate_button_and_shortcuts_select_copies_and_commit_once() {
 }
 
 #[test]
-fn group_duplicate_rejects_the_entire_batch_on_linked_collision_or_clip_end() {
+fn group_duplicate_rejects_the_entire_batch_on_linked_collision() {
     let mut collision = duplicate_fixture(|clips| {
         for clip in clips.as_array_mut().unwrap() {
             clip["lengthBeats"] = json!(8);
@@ -543,14 +543,9 @@ fn group_duplicate_rejects_the_entire_batch_on_linked_collision_or_clip_end() {
             clip["notes"][1]["pitch"] = json!(60);
         }
     });
-    let mut short_peer = duplicate_fixture(|clips| {
-        clips[0]["lengthBeats"] = json!(8);
-    });
     for (roll, message) in [
         (&mut collision, DUPLICATE_OVERLAP),
         (&mut overlapping_copies, DUPLICATE_OVERLAP),
-        (&mut short_peer, DUPLICATE_OUTSIDE),
-        (&mut Roll::new(), DUPLICATE_OUTSIDE),
     ] {
         select_first_two(roll);
         let before = roll.session.document().manifest().clone();
@@ -559,6 +554,104 @@ fn group_duplicate_rejects_the_entire_batch_on_linked_collision_or_clip_end() {
         assert_eq!(roll.rects(themed(AMBER)).len(), 2);
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
+    }
+}
+
+// PianoRollView.cs:1140-1156: a copy that starts past the clip's end is dropped, and one that
+// passes it is shortened to it. The others go in, also where a linked clip is shorter.
+#[test]
+fn group_duplicate_drops_and_shortens_copies_at_the_clip_end() {
+    let copies = |roll: &Roll, clip: usize| {
+        let notes = &roll.session.document().manifest()["tracks"][0]["midiClips"][clip]["notes"];
+        array(notes)[3..]
+            .iter()
+            .map(|note| {
+                (
+                    note["pitch"].as_u64().unwrap(),
+                    note["start"].as_f64().unwrap(),
+                    note["length"].as_f64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut short_peer = duplicate_fixture(|clips| {
+        clips[0]["lengthBeats"] = json!(8);
+    });
+    for (roll, expected) in [
+        (&mut short_peer, &[(60, 2.5, 0.5), (58, 4., 0.5)][..]),
+        (&mut Roll::new(), &[(60, 2.5, 0.5)]),
+    ] {
+        select_first_two(roll);
+        let before = roll.session.document().manifest().clone();
+        let edits = roll.key(Key::D, Modifiers::COMMAND);
+        roll.apply(&edits);
+        for clip in 0..2 {
+            assert_eq!(copies(roll, clip), expected);
+        }
+        assert!(roll.frame(Vec::new()).1.is_empty());
+        assert_eq!(roll.editor.selected_notes.len(), expected.len());
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &before);
+        assert!(!roll.session.can_undo());
+    }
+
+    // The first and the last note: the copy of the first keeps a quarter of a beat, and its
+    // bend fits in that. The copy of the last starts past the end.
+    let mut roll = Roll::new();
+    let [first, _, third] = roll.notes();
+    roll.click(third.center(), Modifiers::NONE);
+    roll.click(first.center(), Modifiers::SHIFT);
+    let edits = roll.key(Key::D, Modifiers::COMMAND);
+    roll.apply(&edits);
+    for clip in 0..2 {
+        assert_eq!(copies(&roll, clip), [(60, 3.75, 0.25)]);
+    }
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    assert_eq!(roll.editor.selected_notes.len(), 1);
+    // Nothing fits after that copy.
+    let before = roll.session.document().manifest().clone();
+    assert!(roll.key(Key::D, Modifiers::COMMAND).is_empty());
+    feedback(&mut roll, DUPLICATE_OUTSIDE);
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+// PianoRollView.cs:1131: DuplicateSelection settles the last placement first.
+#[test]
+fn a_duplicate_after_a_move_lands_the_moved_note_first() {
+    let mut roll = duplicate_fixture(|clips| {
+        for clip in clips.as_array_mut().unwrap() {
+            clip["notes"][1] = json!({"pitch": 60, "start": 1.0, "length": 1.0, "velocity": 0.6});
+        }
+    });
+    let [first, ..] = roll.notes();
+    roll.click(first.center(), Modifiers::NONE);
+    let moved = roll.key(Key::ArrowRight, Modifiers::NONE);
+    roll.apply(&moved);
+    let placed = roll.session.document().manifest().clone();
+    // The moved note covers the start of the second one, which goes away as a step of its own.
+    let landed = roll.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    roll.apply(&landed);
+    let settled = roll.session.document().manifest().clone();
+    let copied = roll.frame(Vec::new()).1;
+    roll.apply(&copied);
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    let notes = &roll.session.document().manifest()["tracks"][0]["midiClips"][0]["notes"];
+    let starts: Vec<_> = array(notes)
+        .iter()
+        .map(|note| (note["pitch"].as_u64(), note["start"].as_f64()))
+        .collect();
+    assert_eq!(
+        starts,
+        [(60, 0.625), (61, 3.25), (60, 1.125)].map(|(pitch, start)| (Some(pitch), Some(start)))
+    );
+    assert_eq!(
+        roll.editor.selected_notes,
+        BTreeSet::from([*roll.ids().last().unwrap()])
+    );
+    for before in [&settled, &placed] {
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), before);
     }
 }
 

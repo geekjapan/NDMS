@@ -11,8 +11,9 @@ use ndms_transport::TempoMap;
 
 use crate::{
     MIX_FRAMES, RenderError, Renderer, TrackSource, WarpClipId,
+    instrument::ClipVolume,
     instrument_automation::{self, Address},
-    prepare::loop_window,
+    prepare::{loop_window, prepare_midi_clip_volume},
 };
 
 /// A staged playback edit prepared without opening assets, instruments or plug-ins.
@@ -24,10 +25,16 @@ pub struct MidiPreview {
 
 enum PreviewEdit {
     Midi(Box<MidiSchedule>),
+    Controllers(Box<MidiSchedule>),
     Slot(ndms_midi::SlotNotes),
     Clip {
         target: WarpClipId,
         curves: ClipEnvelopes,
+        preview: bool,
+    },
+    MidiVolume {
+        track: usize,
+        volume: Vec<ClipVolume>,
         preview: bool,
     },
     Mixer {
@@ -39,13 +46,22 @@ enum PreviewEdit {
         target: DeviceTarget,
         curve: Automation,
     },
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    Hosted {
+        insert: EffectId,
+        parameter: u32,
+        curve: crate::hosted::automation::TimedCurve,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceTarget {
     Insert(EffectId, Option<(usize, usize)>, usize),
     Instrument(usize, Address),
-    Midi(usize, usize, usize),
+    Midi(usize, usize, Option<(usize, usize)>, usize),
 }
 
 pub(crate) struct MidiSchedule {
@@ -54,7 +70,6 @@ pub(crate) struct MidiSchedule {
     pub(crate) loop_releases: Option<Vec<MidiEvent>>,
     pub(crate) input_events: usize,
     pub(crate) preview: bool,
-    pub(crate) chase_controllers: bool,
 }
 
 impl MidiPreview {
@@ -139,7 +154,6 @@ impl MidiPreview {
                 loop_releases,
                 input_events,
                 preview: true,
-                chase_controllers: false,
             })),
             sample_rate,
             tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
@@ -161,19 +175,17 @@ impl MidiPreview {
         })
     }
 
-    /// Re-send controller values at the playhead both when applying and undoing a CC preview.
+    /// Stage edited controller lanes. Applying and undoing them sends the values that change at
+    /// the playhead and leaves every note sounding.
     pub fn prepare_controller_automation(
         document: &ProjectDocument,
         sample_rate: f64,
         manual_tempo: Option<f64>,
     ) -> Result<Self, RenderError> {
-        let tempo = match manual_tempo {
-            Some(bpm) => TempoMap::constant(bpm)?,
-            None => TempoMap::from_manifest(document.manifest())?,
-        };
+        let tempo = preview_tempo(document, manual_tempo)?;
         let mut prepared = Self::prepare_at_tempo(document, sample_rate, &tempo)?;
-        if let PreviewEdit::Midi(schedule) = &mut prepared.edit {
-            schedule.chase_controllers = true;
+        if let PreviewEdit::Midi(schedule) = prepared.edit {
+            prepared.edit = PreviewEdit::Controllers(schedule);
         }
         Ok(prepared)
     }
@@ -195,27 +207,55 @@ impl MidiPreview {
         })
     }
 
-    /// Stage one edited lane. The parameter is the editor slot, including for named instruments.
+    /// Stage one edited lane. The parameter is the editor slot, including for named instruments,
+    /// or the native number of a hosted plug-in parameter.
     pub fn prepare_device_automation(
         document: &ProjectDocument,
         sample_rate: f64,
+        manual_tempo: Option<f64>,
         node: NodeId,
         index: usize,
         parameter: usize,
     ) -> Result<Self, RenderError> {
         let manifest = document.manifest();
-        let owner = match node {
-            NodeId::Track(track) => &manifest["tracks"][track],
-            NodeId::Master => &manifest["master"],
-        };
+        let owner = owner_row(manifest, node);
         let lane = &owner["automation"][index];
         let invalid = || RenderError::InvalidSetting("Invalid device automation preview".into());
         let slot = lane["deviceIndex"]
             .as_u64()
             .and_then(|v| usize::try_from(v).ok());
         let kind = lane["target"].as_i64();
+        let tracks = manifest["tracks"].as_array().map_or(0, Vec::len);
         if lane["suppressRead"] == true || (kind != Some(3) && lane["paramIndex"] != parameter) {
             return Err(invalid());
+        }
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if kind == Some(3)
+            && lane["chain"].is_null()
+            && let Some(plugin) = hosted_plugin(owner, slot)
+        {
+            let number = lane["pluginParamId"]
+                .as_str()
+                .and_then(|id| plugin.automation_parameter_number(id))
+                .filter(|&number| usize::try_from(number) == Ok(parameter))
+                .ok_or_else(invalid)?;
+            let tempo = match manual_tempo {
+                Some(bpm) => TempoMap::constant(bpm)?,
+                None => TempoMap::from_manifest(manifest)?,
+            };
+            let curve = lane_curve(lane).ok_or_else(invalid)?;
+            return Ok(Self {
+                edit: PreviewEdit::Hosted {
+                    insert: EffectId { node, slot },
+                    parameter: number,
+                    curve: crate::hosted::automation::TimedCurve::new(curve, &tempo, sample_rate),
+                },
+                sample_rate,
+                tracks,
+            });
         }
         let target = match (node, kind, slot) {
             (_, Some(2), Some(slot)) => DeviceTarget::Insert(
@@ -248,20 +288,34 @@ impl MidiPreview {
                 DeviceTarget::Instrument(track, address)
             }
             (NodeId::Track(track), Some(4), Some(slot)) if lane["chain"].is_null() => {
-                DeviceTarget::Midi(track, slot, parameter)
+                DeviceTarget::Midi(track, slot, None, parameter)
+            }
+            (NodeId::Track(track), Some(4), None) => {
+                let midi_slot = |value: &serde_json::Value| {
+                    value
+                        .as_i64()
+                        .and_then(|address| (-1000_i64).checked_sub(address))
+                        .and_then(|slot| usize::try_from(slot).ok())
+                };
+                let chain = lane["chain"]
+                    .as_u64()
+                    .and_then(|chain| usize::try_from(chain).ok())
+                    .ok_or_else(invalid)?;
+                let slot = midi_slot(&lane["slot"]).ok_or_else(invalid)?;
+                if lane["deviceIndex"] == -1 {
+                    DeviceTarget::Instrument(track, Address::ChainMidi(chain, slot, parameter))
+                } else {
+                    let host = midi_slot(&lane["deviceIndex"]).ok_or_else(invalid)?;
+                    DeviceTarget::Midi(track, host, Some((chain, slot)), parameter)
+                }
             }
             _ => return Err(invalid()),
         };
-        let points: Vec<ndms_mixer::Point> =
-            serde_json::from_value(lane["points"].clone()).map_err(|_| invalid())?;
-        if points.is_empty() {
-            return Err(invalid());
-        }
-        let curve = Automation::new(points).map_err(|_| invalid())?;
+        let curve = lane_curve(lane).ok_or_else(invalid)?;
         Ok(Self {
             edit: PreviewEdit::Device { target, curve },
             sample_rate,
-            tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
+            tracks,
         })
     }
 
@@ -333,6 +387,26 @@ impl MidiPreview {
         })
     }
 
+    /// The volume envelopes of the MIDI clips on one track.
+    pub fn prepare_midi_clip_volume(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        manual_tempo: Option<f64>,
+        track: usize,
+    ) -> Result<Self, RenderError> {
+        let tempo = preview_tempo(document, manual_tempo)?;
+        let tracks = &document.manifest()["tracks"];
+        Ok(Self {
+            edit: PreviewEdit::MidiVolume {
+                track,
+                volume: prepare_midi_clip_volume(&tracks[track], &tempo, sample_rate)?,
+                preview: true,
+            },
+            sample_rate,
+            tracks: tracks.as_array().map_or(0, Vec::len),
+        })
+    }
+
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
     }
@@ -341,11 +415,13 @@ impl MidiPreview {
     pub fn replaces(&self, previous: &Self) -> bool {
         match (&self.edit, &previous.edit) {
             (PreviewEdit::Slot(next), PreviewEdit::Slot(old)) => next.target() == old.target(),
-            (PreviewEdit::Midi(next), PreviewEdit::Midi(old)) => {
-                next.chase_controllers == old.chase_controllers
-            }
+            (PreviewEdit::Midi(_), PreviewEdit::Midi(_))
+            | (PreviewEdit::Controllers(_), PreviewEdit::Controllers(_)) => true,
             (PreviewEdit::Clip { target, .. }, PreviewEdit::Clip { target: old, .. }) => {
                 target == old
+            }
+            (PreviewEdit::MidiVolume { track, .. }, PreviewEdit::MidiVolume { track: old, .. }) => {
+                track == old
             }
             (PreviewEdit::Mixer { target, .. }, PreviewEdit::Mixer { target: old, .. }) => {
                 target == old
@@ -353,9 +429,59 @@ impl MidiPreview {
             (PreviewEdit::Device { target, .. }, PreviewEdit::Device { target: old, .. }) => {
                 target == old
             }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (
+                PreviewEdit::Hosted {
+                    insert, parameter, ..
+                },
+                PreviewEdit::Hosted {
+                    insert: old_insert,
+                    parameter: old_parameter,
+                    ..
+                },
+            ) => (insert, parameter) == (old_insert, old_parameter),
             _ => false,
         }
     }
+}
+
+fn owner_row(manifest: &serde_json::Value, node: NodeId) -> &serde_json::Value {
+    match node {
+        NodeId::Track(track) => &manifest["tracks"][track],
+        NodeId::Master => &manifest["master"],
+    }
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn hosted_plugin(owner: &serde_json::Value, slot: Option<usize>) -> Option<ndms_plugins::PluginId> {
+    let (device, kind) = match slot {
+        Some(slot) => (&owner["devices"][slot], "builtinKind"),
+        None => (&owner["instrument"], "kind"),
+    };
+    (device[kind] == -1)
+        .then(|| device["pluginId"].as_str()?.parse().ok())
+        .flatten()
+}
+
+pub(crate) fn lane_curve(lane: &serde_json::Value) -> Option<Automation> {
+    let points: Vec<ndms_mixer::Point> = serde_json::from_value(lane["points"].clone()).ok()?;
+    if points.is_empty() {
+        return None;
+    }
+    Automation::new(points).ok()
+}
+
+fn preview_tempo(document: &ProjectDocument, manual: Option<f64>) -> Result<TempoMap, RenderError> {
+    Ok(match manual {
+        Some(bpm) => TempoMap::constant(bpm)?,
+        None => TempoMap::from_manifest(document.manifest())?,
+    })
 }
 
 impl Renderer {
@@ -380,6 +506,26 @@ impl Renderer {
         true
     }
 
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn hosted_processor(&mut self, id: EffectId) -> Option<&mut crate::hosted::HostedProcessor> {
+        if id.slot.is_some() {
+            return self.effects.hosted_mut(id);
+        }
+        let NodeId::Track(track) = id.node else {
+            return None;
+        };
+        let TrackSource::Instrument(source) = self.tracks.get_mut(track)? else {
+            return None;
+        };
+        match &mut source.instrument {
+            crate::rack::TrackInstrument::Hosted(hosted) => Some(hosted),
+            _ => None,
+        }
+    }
+
     /// Install a staged edit and return the previous data in the same storage.
     /// The preview must describe the same graph, with only its schedule, envelope or lane edited.
     pub fn swap_midi_preview(&mut self, prepared: &mut MidiPreview) -> bool {
@@ -401,6 +547,18 @@ impl Renderer {
                     return false;
                 }
 
+                swap(&mut self.midi_preview, &mut prepared.preview);
+                true
+            }
+            PreviewEdit::Controllers(prepared) => {
+                let Some(midi) = &mut self.midi else {
+                    return false;
+                };
+                if !midi.can_swap_preview(prepared) {
+                    return false;
+                }
+                let beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
+                midi.swap_controllers(&mut prepared.timeline, beat);
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
             }
@@ -437,6 +595,18 @@ impl Renderer {
                 }
                 true
             }
+            PreviewEdit::MidiVolume {
+                track,
+                volume,
+                preview,
+            } => {
+                let Some(TrackSource::Instrument(source)) = self.tracks.get_mut(*track) else {
+                    return false;
+                };
+                source.swap_clip_volume(volume);
+                swap(&mut self.midi_preview, preview);
+                true
+            }
             PreviewEdit::Device { target, curve } => match *target {
                 DeviceTarget::Insert(id, child, parameter) => self
                     .mixer
@@ -447,7 +617,7 @@ impl Renderer {
                     };
                     source.automation.swap_curve(address, curve)
                 }
-                DeviceTarget::Midi(track, slot, parameter) => {
+                DeviceTarget::Midi(track, slot, child, parameter) => {
                     let Some(TrackSource::Instrument(source)) = self.tracks.get_mut(track) else {
                         return false;
                     };
@@ -455,9 +625,20 @@ impl Renderer {
                         .chain
                         .automation
                         .get_mut(slot)
-                        .is_some_and(|lanes| lanes.swap_curve(parameter, curve))
+                        .is_some_and(|lanes| lanes.swap_curve(child, parameter, curve))
                 }
             },
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            PreviewEdit::Hosted {
+                insert,
+                parameter,
+                curve,
+            } => self
+                .hosted_processor(*insert)
+                .is_some_and(|hosted| hosted.swap_curve(*parameter, curve)),
             PreviewEdit::Mixer {
                 target,
                 curve,

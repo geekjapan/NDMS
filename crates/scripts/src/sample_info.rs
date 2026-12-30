@@ -11,7 +11,7 @@ pub(crate) mod publication;
 
 pub(crate) const MAX_SAMPLE_INFO_TRACKS: usize = 128;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) enum SampleSnapshot {
     Unavailable,
     ImportTarget {
@@ -25,7 +25,7 @@ pub(crate) enum SampleSnapshot {
     },
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SampleInfo {
     has_sample: bool,

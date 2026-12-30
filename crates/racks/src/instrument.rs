@@ -16,9 +16,9 @@ use crate::audio::{AudioChild, Compensation};
 use crate::midi::prepare_chain;
 use crate::preview::{Level, Write};
 use crate::{
-    Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, HostedTelemetry,
-    LoadingMidi, MAX_LOADING_REPLAY_EVENTS, MacroMapping, RackError, RackHosts, RackKind,
-    RackReadback, RackState,
+    Chain, ChainDevice, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress,
+    HostedTelemetry, LoadingMidi, MAX_LOADING_REPLAY_EVENTS, MacroMapping, RackError, RackHosts,
+    RackKind, RackReadback, RackState,
 };
 
 mod offline;
@@ -469,6 +469,27 @@ impl InstrumentRack {
         })
     }
 
+    /// Whether a chain insert keeps sounding after every voice has ended.
+    pub fn sounds_without_input(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.sounds_without_input())
+                || (branch.processes_inserts()
+                    && branch.effects.iter().any(AudioChild::sounds_without_input))
+        })
+    }
+
+    /// Visits the running built-in effects of every chain, nested Drum Racks included.
+    pub fn visit_effects_mut(&mut self, visit: &mut dyn FnMut(&mut ndms_effects::Effect)) {
+        for branch in &mut self.branches {
+            if let Some(Source::Drum(rack)) = &mut branch.source {
+                rack.visit_effects_mut(visit);
+            }
+            for child in &mut branch.effects {
+                child.visit_effect_mut(visit);
+            }
+        }
+    }
+
     pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
         if let Some(AudioChild::Effect(next)) = self
             .branches
@@ -694,7 +715,7 @@ impl InstrumentRack {
                         "MIDI device placement in instrument rack",
                     ));
                 }
-                Some(prepare_chain(chain, sample_rate, tempo)?)
+                Some(prepare_chain(chain, sample_rate, tempo)?.nested())
             };
             let effects = chain
                 .effects
@@ -876,6 +897,12 @@ impl InstrumentRack {
 
     pub fn has_chain_midi_effects(&self) -> bool {
         self.branches.iter().any(|branch| branch.midi.is_some())
+    }
+
+    pub fn midi_forget_roll(&mut self) {
+        for midi in self.branches.iter_mut().filter_map(|b| b.midi.as_mut()) {
+            midi.forget_roll();
+        }
     }
 
     pub fn midi_set_sample_phase(&mut self, phase: f64) {
@@ -1349,6 +1376,7 @@ impl InstrumentRack {
             groups: &groups,
             admit,
             drum: self.drum_time.is_some(),
+            readback: self.readback.as_ref(),
         };
         let dsp = BlockDsp {
             context,
@@ -1424,6 +1452,7 @@ struct BlockRouting<'a> {
     groups: &'a [i32; 128],
     admit: &'a dyn Fn(usize, &MidiEvent) -> bool,
     drum: bool,
+    readback: Option<&'a RackReadback>,
 }
 
 impl BlockRouting<'_> {
@@ -1468,14 +1497,23 @@ impl BlockRouting<'_> {
         }
         if let Some(midi) = &mut branch.midi {
             played.clear();
-            midi.process_with_note_lengths(
+            midi.process_limited_observed(
                 start_frame,
                 frames as u32,
                 routed,
-                |id| self.timeline?.arrangement_note_length_beats(id),
-                |event| {
+                ndms_midi_effects::MAX_BLOCK_NOTES,
+                (
+                    |id| self.timeline?.arrangement_note_length_beats(id),
+                    |_| false,
+                ),
+                |event, _| {
                     if played.len() < EVENT_CAPACITY {
                         played.push(event);
+                    }
+                },
+                |slot| {
+                    if let Some(readback) = self.readback {
+                        readback.midi_output(index, slot);
                     }
                 },
             );
@@ -1568,6 +1606,10 @@ impl Branch {
             }
             None => return,
         }
+        // A muted chain still measures its instrument (RackInstrument.cpp 574-575).
+        if let Some(readback) = dsp.readback {
+            readback.output(index, ChainDevice::Instrument, scratch);
+        }
         if let Some(part) = &mut self.part {
             let pre = &mut part.pre[..scratch.len()];
             pre.copy_from_slice(scratch);
@@ -1578,13 +1620,21 @@ impl Branch {
         }
         for (slot, effect) in self.effects.iter_mut().enumerate() {
             effect.set_ramp_frames(dsp.ramp_frames);
+            let sidechain = sidechain(&[(index, slot)]);
             effect.process(
                 scratch,
                 ProcessContext {
-                    sidechain: sidechain(&[(index, slot)]),
+                    sidechain,
                     ..context
                 },
             );
+            if let Some(readback) = dsp.readback {
+                let device = ChainDevice::Audio(slot);
+                if let Some(key) = sidechain.filter(|_| !effect.passes_through()) {
+                    readback.key(index, device, key.frames);
+                }
+                readback.output(index, device, scratch);
+            }
         }
         if let Some(pad) = &mut self.pad {
             apply_decay(pad, events, scratch);

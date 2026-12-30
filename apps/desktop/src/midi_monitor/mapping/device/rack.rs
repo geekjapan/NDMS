@@ -195,32 +195,35 @@ impl Gain {
         } else {
             rack.volume
         };
-        // Nota ControlApplier.RackGainMax is the MIDI fader's travel, 0 to 2.
         Some(Parameter {
             id,
             index: 0,
             name: "Gain".into(),
             current: current.into(),
             min: 0.0,
-            max: 2.0,
+            max: super::RACK_GAIN_MAX,
         })
     }
 
     pub(super) fn command(self, rack: DeviceId, value: f64) -> Command {
-        let edit = if let Some(chain) = self.chain {
-            RackEdit::SetChainMix {
-                chain,
-                volume: Some(value),
-                pan: None,
-                mute: None,
-                solo: None,
-                transpose: None,
-            }
-        } else {
-            RackEdit::SetRackGain { volume: value }
-        };
-        Command::EditRack { rack, edit }
+        gain(rack, self.chain, value)
     }
+}
+
+pub(super) fn gain(rack: DeviceId, chain: Option<usize>, value: f64) -> Command {
+    let edit = if let Some(chain) = chain {
+        RackEdit::SetChainMix {
+            chain,
+            volume: Some(value),
+            pan: None,
+            mute: None,
+            solo: None,
+            transpose: None,
+        }
+    } else {
+        RackEdit::SetRackGain { volume: value }
+    };
+    Command::EditRack { rack, edit }
 }
 
 pub(super) fn choices(

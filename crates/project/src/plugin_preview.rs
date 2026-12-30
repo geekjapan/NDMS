@@ -22,7 +22,7 @@ impl ProjectDocument {
                 "plugin preview must be a JPEG of at most 48 KiB".into(),
             ));
         }
-        let reference = StagedState::reference(bytes)?;
+        let reference = StagedState::reference(bytes, crate::MAX_STATE_BYTES)?;
         if self.bundle.is_some() {
             let path = self.root().join(&reference);
             match open_regular(&path) {

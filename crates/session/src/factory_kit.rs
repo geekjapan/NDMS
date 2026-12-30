@@ -234,7 +234,7 @@ pub fn rendered_factory_kit() -> Option<&'static str> {
         .map(|kit| kit.id)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactoryKitRow {
     id: String,
@@ -505,7 +505,7 @@ fn install_rack(
                 .collect(),
         });
     }
-    let reference = candidate.stage_tracked_state(&root.encode()?)?;
+    let reference = candidate.stage_rack_state(&root)?;
     crate::edit::object(device::get_mut(candidate, position)?, "rack")?
         .insert("state".into(), serde_json::json!(reference));
     Ok(())

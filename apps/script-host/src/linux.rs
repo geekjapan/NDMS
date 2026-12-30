@@ -7,8 +7,11 @@ use std::{io, mem::MaybeUninit};
 const ADDRESS_SPACE: libc::rlim_t = 256 * 1024 * 1024;
 const CPU_SECONDS: libc::rlim_t = 3;
 const WALL_SECONDS: libc::time_t = 5;
+// A listening worker answers short events for as long as its script listens. This is many hours of
+// them. The host then starts a new worker.
+const LISTENER_CPU_SECONDS: libc::rlim_t = 600;
 
-pub(super) fn enter_sandbox() -> io::Result<()> {
+pub(super) fn enter_sandbox(listener: bool) -> io::Result<Deadline> {
     // This is the standalone process, before unpacking any request or starting QuickJS.
     if unsafe { libc::geteuid() } == 0 {
         return Err(io::Error::new(
@@ -23,12 +26,23 @@ pub(super) fn enter_sandbox() -> io::Result<()> {
     check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
     drop_capabilities()?;
     limit(libc::RLIMIT_AS, ADDRESS_SPACE)?;
-    limit(libc::RLIMIT_CPU, CPU_SECONDS)?;
+    limit(
+        libc::RLIMIT_CPU,
+        if listener {
+            LISTENER_CPU_SECONDS
+        } else {
+            CPU_SECONDS
+        },
+    )?;
     limit(libc::RLIMIT_CORE, 0)?;
     limit(libc::RLIMIT_FSIZE, 0)?;
     limit(libc::RLIMIT_NOFILE, 2)?;
-    arm_deadline()?;
-    filter::install()
+    let mut deadline = Deadline::new()?;
+    if !listener {
+        deadline.watch(true)?;
+    }
+    filter::install(listener.then_some(deadline.0))?;
+    Ok(deadline)
 }
 
 fn require_pipe(fd: libc::c_int, access: libc::c_int) -> io::Result<()> {
@@ -111,25 +125,56 @@ fn limit(resource: Resource, ceiling: libc::rlim_t) -> io::Result<()> {
     check(unsafe { libc::setrlimit(resource, &limits) })
 }
 
-fn arm_deadline() -> io::Result<()> {
-    let mut timer = MaybeUninit::<libc::timer_t>::uninit();
-    let mut event: libc::sigevent = unsafe { std::mem::zeroed() };
-    event.sigev_notify = libc::SIGEV_SIGNAL;
-    event.sigev_signo = libc::SIGKILL;
-    check(unsafe { libc::timer_create(libc::CLOCK_MONOTONIC, &mut event, timer.as_mut_ptr()) })?;
-    let timer = unsafe { timer.assume_init() };
-    let deadline = libc::itimerspec {
-        it_interval: libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        },
-        it_value: libc::timespec {
-            tv_sec: WALL_SECONDS,
-            tv_nsec: 0,
-        },
-    };
-    // SIGKILL cannot be blocked or handled. The timer lasts until worker exit.
-    check(unsafe { libc::timer_settime(timer, 0, &deadline, std::ptr::null_mut()) })
+/// SIGKILL cannot be blocked or handled. A single run sets this once and keeps it until exit.
+/// A listening worker sets it for each event and may do nothing else with timers.
+pub(super) struct Deadline(libc::c_int);
+
+impl Deadline {
+    fn new() -> io::Result<Self> {
+        let mut event: libc::sigevent = unsafe { std::mem::zeroed() };
+        event.sigev_notify = libc::SIGEV_SIGNAL;
+        event.sigev_signo = libc::SIGKILL;
+        let mut timer: libc::c_int = 0;
+        // The filter compares the kernel's own number, which a libc timer handle may wrap.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_timer_create,
+                libc::CLOCK_MONOTONIC,
+                &mut event,
+                &mut timer,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(timer))
+    }
+
+    pub(super) fn watch(&mut self, start: bool) -> io::Result<()> {
+        let deadline = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: if start { WALL_SECONDS } else { 0 },
+                tv_nsec: 0,
+            },
+        };
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_timer_settime,
+                self.0,
+                0,
+                &deadline,
+                std::ptr::null_mut::<libc::itimerspec>(),
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 fn check(result: libc::c_int) -> io::Result<()> {

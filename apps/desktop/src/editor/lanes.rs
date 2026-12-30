@@ -45,7 +45,7 @@ pub(super) struct Lanes {
     /// What the running gesture draws, for the other lanes with the same controller.
     cc_preview: Option<(Scope, Vec<Point>)>,
     pub(super) cc_focus: Option<eframe::egui::Id>,
-    cc_line_shape: controller::gesture::LineShape,
+    pub(super) cc_line_shape: controller::gesture::LineShape,
     automation_control: AutomationControl,
     range_gesture: Option<RangeGesture>,
     automation_range: Option<[f64; 2]>,

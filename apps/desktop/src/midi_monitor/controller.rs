@@ -3,9 +3,9 @@
 
 mod handshake;
 mod pages;
-pub(crate) use pages::editor::menu as page_menu;
+pub(crate) use pages::{EditedPages, editor::menu as page_menu};
 pub(super) mod song;
-pub(super) use song::controller_menu;
+pub(super) use song::{controller_menu, target_item, target_menu};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -60,7 +60,8 @@ pub(super) struct ScriptLearn {
 
 pub(super) struct RemotePages {
     pub device: ndms_session::DeviceId,
-    pub pages: Vec<Vec<usize>>,
+    /// An arranged page can leave a slot empty.
+    pub pages: Vec<Vec<Option<usize>>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2205,7 +2206,10 @@ impl Controller {
                                     &mut edits.launches,
                                 )
                             });
-                        if (mapping || profile_actions) && !captured {
+                        // A pinned pad can still end the slot that is recording.
+                        let launching =
+                            launch_routing.is_some_and(|route| !route.recording.is_empty());
+                        if (mapping || profile_actions || launching) && !captured {
                             let explicit = self
                                 .preferences
                                 .binding(port, signal.control, session)
@@ -2279,9 +2283,9 @@ impl Controller {
                                         target,
                                         profile_input,
                                         &mut self.profile,
-                                        session,
-                                        &mut edits,
+                                        (session, &mut edits),
                                         mapping,
+                                        launch_routing,
                                     ) && (enabled || action.available_while_recording())
                                         && profile_actions
                                     {
@@ -2765,6 +2769,9 @@ fn knob_page<'a>(
     if let Some(layout) = layout.filter(|layout| layout.matches(knobs)) {
         // A missing control must never shift a different parameter under a physical knob.
         let controls = layout.pages.get(page).into_iter().flatten().map_while(|parameter| {
+            let Some(parameter) = parameter else {
+                return Some(surface::DeviceKnob::Empty);
+            };
             knobs.iter().find(|knob| matches!(knob, surface::DeviceKnob::Local { index, .. } if index == parameter)).cloned()
         }).collect();
         return Cow::Owned(controls);

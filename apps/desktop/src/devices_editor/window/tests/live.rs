@@ -25,6 +25,8 @@ struct Bench {
     session: ProjectSession,
     editor: DeviceEditor,
     renderer: Renderer,
+    /// The panels redraw their levels by the clock. A test compares pictures of the same moment.
+    _clock: ndms_effects::HeldMeterClock,
 }
 
 /// A galley also names its place in the font atlas, which depends on what was drawn before.
@@ -41,6 +43,7 @@ fn describe(shape: &Shape) -> String {
 
 impl Bench {
     fn open(session: ProjectSession, stage: DeviceKind, address: ChildAddress) -> Self {
+        let clock = ndms_effects::HeldMeterClock::hold();
         let ctx = test_context();
         ctx.set_embed_viewports(true);
         ctx.enable_accesskit();
@@ -71,6 +74,7 @@ impl Bench {
             session,
             editor,
             renderer,
+            _clock: clock,
         }
     }
 
