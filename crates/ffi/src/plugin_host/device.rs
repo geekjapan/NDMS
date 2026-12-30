@@ -1379,9 +1379,10 @@ fn put_parameter(
         if parameter::twin_value(&before, index).unwrap_or(parameter.default) == value {
             return Ok(document.clone());
         }
+        let readable = ndms_instruments::recover_state(registration.kind, &before);
         let bytes = ndms_instruments::with_parameter_value(
             registration.kind,
-            (!before.is_empty()).then_some(before.as_ref()),
+            Some(readable.as_deref().unwrap_or(before.as_ref())).filter(|state| !state.is_empty()),
             index,
             value,
         )

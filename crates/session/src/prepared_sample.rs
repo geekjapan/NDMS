@@ -21,6 +21,7 @@ use crate::{
 };
 
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
+const MAX_RACK_STATE: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstrumentSample {
@@ -339,7 +340,7 @@ pub(crate) fn info(
         loop_enabled: kind == SampleInstrumentKind::Sampler
             && ndms_instruments::sampler_controls(
                 sampler,
-                device::read_native_state_with_limit(document, instrument, 4096)?.as_deref(),
+                device::read_instrument_state(document, instrument, 4096)?.as_deref(),
             )?[7]
                 >= 0.25,
         channels: actual.channels,
@@ -449,7 +450,11 @@ pub(crate) fn assign(
                 ));
             }
             let instrument = device::get(candidate, pos);
-            let original = device::read_native_state_from(&candidate.document, instrument)?;
+            let original = device::read_native_state_with_limit(
+                &candidate.document,
+                instrument,
+                MAX_RACK_STATE,
+            )?;
             let mut state = rack_edit::read_at(&candidate.document, instrument, pos)?;
             if !matches!(state.kind, RackKind::Instrument | RackKind::Drum)
                 || instrument["pluginId"]
@@ -866,7 +871,7 @@ pub(crate) fn slice_to_drum_rack(
             "Sampler source changed before slice export",
         ));
     }
-    let state = device::read_native_state_with_limit(&edit.document, instrument, 4096)?;
+    let state = device::read_instrument_state(&edit.document, instrument, 4096)?;
     let program = sampler_editor_program(sampler, state.as_deref())?;
     if !program.sliced {
         return Err(SessionError::InvalidEdit(
@@ -987,7 +992,7 @@ impl crate::ProjectSession {
         let document = self.document();
         let instrument = &document.manifest()["tracks"][index]["instrument"];
         matching(instrument, SampleInstrumentKind::Sampler)?;
-        let state = device::read_native_state_with_limit(document, instrument, 4096)?;
+        let state = device::read_instrument_state(document, instrument, 4096)?;
         let sampler = &instrument["sampler"];
         Ok((
             ndms_instruments::sampler_editor_program(sampler, state.as_deref())?,
@@ -1014,7 +1019,7 @@ impl crate::CommandSnapshot {
             return Err(SessionError::InvalidEdit("invalid Sampler state reference"));
         }
         // SLC2 has a fixed header, at most 63 cuts and 64 warp markers, then normalized controls.
-        if let Some(mut state) = device::read_native_state_with_limit(document, instrument, 4096)?
+        if let Some(mut state) = device::read_instrument_state(document, instrument, 4096)?
             && !state.is_empty()
             && let (_, Some(enabled)) = edit_sampler_program(&mut state, false)
         {

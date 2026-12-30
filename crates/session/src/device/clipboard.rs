@@ -25,9 +25,9 @@ use crate::{
 };
 
 use super::{
-    Location, bus_mut, code, field, instrument::install_instrument, read_native_state_with_limit,
-    remap_bus, transfer::effect_ids, validate_builtin_instrument_replacement,
-    validate_sidechain_capacity, validate_sidechain_part,
+    Location, bus_mut, code, field, instrument::install_instrument, read_effect_state,
+    read_instrument_state, read_native_state_with_limit, remap_bus, transfer::effect_ids,
+    validate_builtin_instrument_replacement, validate_sidechain_capacity, validate_sidechain_part,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,12 +283,16 @@ impl ProjectSession {
                     (_, Some(_)) => budget.0 + MAX_STRATA_STATE_BYTES as u64,
                     _ => budget.0,
                 };
-                let state =
-                    read_native_state_with_limit(self.document(), row, limit)?.unwrap_or_default();
+                let state = match stage {
+                    DeviceKind::Instrument => read_instrument_state(self.document(), row, limit),
+                    DeviceKind::Audio => read_effect_state(self.document(), row, limit),
+                    DeviceKind::Midi => read_native_state_with_limit(self.document(), row, limit),
+                }?
+                .unwrap_or_default();
                 let root = rack_kind
                     .map(|kind| match state.as_slice() {
                         [] => Ok(RackState::empty(kind)),
-                        bytes => RackState::decode(kind, bytes),
+                        bytes => RackState::decode_readable(kind, bytes),
                     })
                     .transpose()?;
                 let loops = match &root {
@@ -349,6 +353,7 @@ impl ProjectSession {
                     params,
                     payload: Payload::Bytes(state),
                     preview,
+                    damaged: None,
                 };
                 let sidechain = match stage {
                     DeviceKind::Instrument => builtin == 11,

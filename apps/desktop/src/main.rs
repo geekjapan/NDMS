@@ -240,12 +240,22 @@ impl Workspace {
 
     fn issue_count(&self) -> usize {
         self.song.warnings.len()
+            + self.assets.damaged.notices.len()
             + self.asset_issues()
             + usize::from(matches!(self.assets.validation, Some(Err(_))))
     }
 
     fn selected_track(&self) -> Option<TrackId> {
         self.arrangement.selection.map(|selection| selection.track)
+    }
+
+    /// Modular also opens the Master, as Nota does (ModularView.cs:444).
+    fn modular_track(&self) -> Option<TrackId> {
+        if self.arrangement.master_selected {
+            Some(TrackId::MASTER)
+        } else {
+            self.selected_track()
+        }
     }
 
     fn selected_track_or_master(&self) -> Option<TrackId> {
@@ -4410,8 +4420,7 @@ impl Desktop {
                     || self.recording.busy()
                     || self.pending_project_save.is_some()
                     || !self.workspace.as_ref().is_some_and(|workspace| {
-                        !workspace.arrangement.master_selected
-                            && workspace.selected_track() == Some(insert.track)
+                        workspace.modular_track() == Some(insert.track)
                             && workspace.session.stamp() == insert.stamp
                     })
                 {
@@ -6051,7 +6060,13 @@ impl Desktop {
                 self.device_editor.finish_custom_replacement(result);
             }
         }
-        if let Some(message) = self.playback.take_skipped_notice()
+        let damaged = self
+            .workspace
+            .as_mut()
+            .and_then(|workspace| workspace.assets.damaged.take_message());
+        if let Some(message) = damaged
+            .or_else(|| self.playback.damaged.take_message())
+            .or_else(|| self.playback.take_skipped_notice())
             && !self.notice.as_ref().is_some_and(|notice| notice.error)
         {
             self.status(message);
@@ -6499,7 +6514,7 @@ impl Desktop {
                 && let Some(ws) = &self.workspace
                 && let Some(commands) =
                     self.studio
-                        .modular_shortcut(ctx, shortcuts, &ws.session, ws.selected_track())
+                        .modular_shortcut(ctx, shortcuts, &ws.session, ws.modular_track())
             {
                 if !commands.is_empty() {
                     actions.push(Action::PanelCommands(ws.session.stamp(), commands));

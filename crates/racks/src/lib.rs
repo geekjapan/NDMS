@@ -32,8 +32,8 @@ pub use observation::{BlockPeak, ChainDevice, RackReadback};
 pub use preview::RackControl;
 
 pub use state::{
-    Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState,
-    sampler_parameter_start,
+    Chain, Child, DamagedDevice, DamagedKind, EmbeddedSample, MacroMapping, Payload, RackKind,
+    RackState, sampler_parameter_start,
 };
 
 /// Everything in a rack except its Strata loops.
@@ -124,7 +124,7 @@ impl RackReadBudget {
         if !reference.replace('\\', "/").starts_with("plugin-states/") {
             return Err(RackError::Invalid("expected a plugin-states bundle path"));
         }
-        RackState::decode(kind, &self.read_payload(doc, reference)?)
+        RackState::decode_saved(kind, &self.read_payload(doc, reference)?)
     }
 }
 

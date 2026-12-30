@@ -36,9 +36,11 @@ mod mosaic;
 pub use mosaic::MosaicPreset;
 mod custom;
 pub(super) use custom::apply as apply_custom;
+pub(crate) use custom::rack_child;
 pub use custom::{CustomPreset, custom_preset_kind, is_custom};
 mod rack;
 pub(super) use rack::apply as apply_rack;
+pub(crate) use rack::fill_nested_drum;
 pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
 
 const TAG: &str = "preset";

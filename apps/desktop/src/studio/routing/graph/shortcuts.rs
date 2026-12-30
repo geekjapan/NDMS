@@ -33,18 +33,14 @@ impl crate::studio::StudioState {
             editor.fit = true;
             return Some(Vec::new());
         }
-        let NodeId::Device(device) = editor.focused? else {
-            return None;
-        };
-        let node = graph
-            .nodes
-            .iter()
-            .find(|node| node.id == NodeId::Device(device))?;
-        if !editor.signals.shows_node(node) || editor.scope.is_some() && editor.scope != node.owner
+        let focused = editor.focused?;
+        let (device, controls) = graph.controls(focused)?;
+        let node = graph.nodes.iter().find(|node| node.id == focused)?;
+        if !editor.signals.shows_node(node)
+            || editor.scope.is_some() && editor.scope != node.track()
         {
             return None;
         }
-        let controls = graph.devices.get(&device)?;
         ctx.input_mut(|i| prefs.consume(i, Shortcut::ModularBypass))
             .then(|| controls.toggle_bypass(device).into_iter().collect())
     }
@@ -56,22 +52,8 @@ pub(super) fn fitted_canvas(ui: &mut Ui, view: View, bounds: Rect) -> (Ui, TSTra
     let outer = ui.available_rect_before_wrap();
     let pad = Vec2::splat(120.);
     let ratio = (outer.size() - pad) / bounds.size();
-    let lower = if view == View::Global { 0.03 } else { 0.25 };
-    let scale = ratio.x.min(ratio.y).clamp(lower, 1.4);
-    let local = Rect::from_min_size(Pos2::ZERO, outer.size() / scale);
-    let transform = TSTransform::new(outer.min.to_vec2(), scale);
-    let layer = egui::LayerId::new(ui.layer_id().order, ui.id().with("fit-modular"));
-    ui.ctx().set_sublayer(ui.layer_id(), layer);
-    ui.ctx().set_transform_layer(layer, transform);
-    let mut canvas = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("fit-modular")
-            .layer_id(layer)
-            .max_rect(local),
-    );
-    canvas.set_clip_rect(transform.inverse() * outer.intersect(ui.clip_rect()));
-    ui.advance_cursor_after_rect(outer);
-    (canvas, transform)
+    let scale = ratio.x.min(ratio.y).clamp(zoom::minimum(view), 1.4);
+    zoom::canvas(ui, scale)
 }
 
 /// The middle button, or Space with the left button, moves the canvas from anywhere on it.

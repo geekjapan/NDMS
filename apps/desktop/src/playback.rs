@@ -1072,6 +1072,7 @@ pub struct Playback {
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
+    pub(crate) damaged: crate::song::DamagedDevices,
     skipped: SkippedControls,
     pub preparing: bool,
     snapshot: Option<Snapshot>,
@@ -3541,6 +3542,7 @@ impl Playback {
             mut renderer,
             workers,
         } = graph;
+        self.damaged.update(renderer.damaged_devices());
         if self.tempo_released && !self.tempo_held {
             renderer.release_tempo();
         }

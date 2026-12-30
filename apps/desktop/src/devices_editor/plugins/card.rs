@@ -215,7 +215,7 @@ impl ParameterCard {
                 view.page = 0;
             }
             let filter = view.filter.trim().to_lowercase();
-            matches.extend(info.parameters.iter().filter(|parameter| {
+            matches.extend(info.parameters.iter().enumerate().filter(|(_, parameter)| {
                 filter.is_empty() || parameter.name.to_lowercase().contains(&filter)
             }));
             if !filter.is_empty() {
@@ -257,7 +257,7 @@ impl ParameterCard {
         let body = ui.scope(|ui| {
             for row in visible.chunks(columns) {
                 ui.horizontal(|ui| {
-                    for parameter in row {
+                    for &(index, parameter) in row {
                         ui.push_id(parameter.id, |ui| {
                             let reading = self.values.get(&parameter.id);
                             let address = learn.map(|device| hosted::Address {
@@ -273,8 +273,13 @@ impl ParameterCard {
                                         .count()
                                         == 1
                                 });
-                            let (value, mut focus) =
-                                parameter_cell(ui, parameter, reading, address, automation);
+                            let (value, mut focus) = parameter_cell(
+                                ui,
+                                (index, parameter),
+                                reading,
+                                address,
+                                automation,
+                            );
                             if let Some((value, released)) = value {
                                 turns.push((parameter.id, value, released));
                                 if let Some(focus) = &mut focus {
@@ -309,7 +314,7 @@ impl ParameterCard {
             view.scroll = 0.0;
         }
 
-        let ids: Vec<_> = visible.iter().map(|parameter| parameter.id).collect();
+        let ids: Vec<_> = visible.iter().map(|(_, parameter)| parameter.id).collect();
         if !turns.is_empty() {
             ui.ctx().request_repaint();
         }
@@ -326,7 +331,7 @@ impl ParameterCard {
 /// Returns a new value and whether the hand let it go.
 fn parameter_cell(
     ui: &mut Ui,
-    parameter: &ParameterInfo,
+    (index, parameter): (usize, &ParameterInfo),
     reading: Option<&Option<ParameterReading>>,
     address: Option<hosted::Address>,
     automation: Option<(&ProjectSession, hosted::Device)>,
@@ -424,6 +429,7 @@ fn parameter_cell(
                             ui,
                             response,
                             stamp,
+                            (address.device, index),
                             resume.is_some(),
                             lane.is_some(),
                             resettable,

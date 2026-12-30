@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
+use std::sync::Arc;
 
 use eframe::egui::Color32;
 use ndms_session::{Command, CvDevice, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
@@ -33,6 +34,7 @@ pub(super) enum NodeId {
     MasterDevice(usize),
     Modulator(Option<TrackId>, i32),
     Master,
+    MasterOutput,
 }
 
 impl NodeId {
@@ -143,6 +145,14 @@ pub(super) struct Node {
     pub(super) outputs: Vec<Jack>,
 }
 
+impl Node {
+    /// The track whose diagram holds the node. The Master counts as one, as in Nota
+    /// (ModularView.cs:444).
+    pub(super) fn track(&self) -> Option<TrackId> {
+        (!matches!(self.id, NodeId::MissingMidi(..))).then(|| self.owner.unwrap_or(TrackId::MASTER))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Wire {
     pub(super) from: Port,
@@ -160,8 +170,13 @@ pub(super) struct Graph {
     pub(super) rack_effects: BTreeMap<NodeId, (i32, bool)>,
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
+    master_devices: Vec<DeviceId>,
     pub(super) cv_devices: BTreeMap<NodeId, CvDevice>,
+    /// The kind of each modulator.
+    pub(super) modulators: BTreeMap<NodeId, u8>,
     pub(super) cv_ports: CvPorts,
+    /// What the parameter menus of the cards name.
+    pub(super) names: Arc<super::modulate::Names>,
 }
 
 impl Graph {
@@ -346,15 +361,23 @@ impl Graph {
             owner: None,
             scope: None,
             inputs: vec![Audio],
-            outputs: vec![],
+            outputs: vec![Audio],
         });
 
         let master = &session.document().manifest()["master"];
+        let master_count = array(&master["devices"]).len();
         let mut previous = NodeId::Master;
         let master_row = racks.row;
         let mut column = 1;
         for (slot, device) in array(&master["devices"]).iter().enumerate() {
             let id = NodeId::MasterDevice(slot);
+            if let Some(device_id) = session.master_audio_device_id(slot) {
+                graph.master_devices.push(device_id);
+                graph.devices.insert(
+                    device_id,
+                    device::Controls::read(DeviceKind::Audio, device, slot, master_count),
+                );
+            }
             let key = key_input(session, editor, device);
             if let Some(key) = key {
                 sidechains.push(((id, key), device));
@@ -373,15 +396,18 @@ impl Graph {
             graph.link((previous, Audio), (id, Audio), false);
             previous = racks.insert(&mut graph, device, &mut column);
         }
-        if !array(&master["devices"]).is_empty() {
-            graph
-                .nodes
-                .iter_mut()
-                .find(|node| node.id == NodeId::Master)
-                .unwrap()
-                .outputs
-                .push(Audio);
-        }
+        graph.nodes.push(Node {
+            id: NodeId::MasterOutput,
+            key: "master/-1/-1/5/-1".into(),
+            title: "Master · Output".into(),
+            row: master_row,
+            column,
+            owner: None,
+            scope: None,
+            inputs: vec![Audio],
+            outputs: vec![],
+        });
+        graph.link((previous, Audio), (NodeId::MasterOutput, Audio), false);
 
         for strip in strips {
             let from = NodeId::Output(strip.id);
@@ -463,7 +489,18 @@ impl Graph {
             racks::detectors(&mut graph, session, strips, master);
         }
         graph.read_cv(session, strips, master);
+        graph.names = Arc::new(super::modulate::Names::of(&graph, strips));
         graph
+    }
+
+    /// The device behind a node and its chain controls.
+    pub(super) fn controls(&self, node: NodeId) -> Option<(DeviceId, &device::Controls)> {
+        let id = match node {
+            NodeId::Device(id) => id,
+            NodeId::MasterDevice(slot) => *self.master_devices.get(slot)?,
+            _ => return None,
+        };
+        Some((id, self.devices.get(&id)?))
     }
 
     pub(super) fn search(
@@ -482,7 +519,7 @@ impl Graph {
             .map(|strip| (strip.id, strip.name.to_lowercase()))
             .collect();
         self.nodes.iter().find(|node| {
-            scope.is_none_or(|track| node.owner == Some(track))
+            scope.is_none_or(|track| node.track() == Some(track))
                 && signals.shows_node(node)
                 && (node.title.to_lowercase().contains(&query)
                     || node

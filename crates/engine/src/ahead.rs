@@ -1161,7 +1161,7 @@ impl Worker {
                 }
                 self.effects.begin_segment(start, segment, control);
                 if let TrackSource::Instrument(source) = &mut self.tracks[track] {
-                    source.segment_end = self.effects.track_segment_end();
+                    source.segment = self.effects.track_segment();
                 }
                 let output = &mut self.pcm[offset..offset + span];
                 let song = Song {

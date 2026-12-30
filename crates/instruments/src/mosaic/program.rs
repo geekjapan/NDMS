@@ -28,6 +28,7 @@ pub use named::mosaic_program_with_named_roots;
 
 // Match the authoring limits when opening a saved program, too.
 const MAX_FILES: usize = 4096;
+const MAX_TEXT: usize = 8 * 1024 * 1024;
 /// Frames that one program may keep in memory, 2 GiB as stereo floats. Nota has no limit
 /// (MosaicProgram.cpp 163-233). Here a saved program cannot exhaust memory before it fails.
 pub const MAX_MOSAIC_PCM_FRAMES: usize = 256 * 1024 * 1024;
@@ -660,8 +661,37 @@ pub fn mosaic_program_with_samples(text: &str, samples: &[Option<usize>]) -> Str
 }
 
 impl Program {
+    /// A program that only this host refuses. It is whole, so no part of it may be dropped.
+    pub(super) fn exceeds_limits(text: &str) -> bool {
+        let file = |line: &&str| line.split_ascii_whitespace().next() == Some("file");
+        text.len() > MAX_TEXT || mosaic_program_lines(text).filter(file).count() > MAX_FILES
+    }
+
+    pub(super) fn is_readable(text: &str) -> bool {
+        Self::parse(text).is_ok()
+    }
+
+    /// Point a `file` record that cannot be read at a missing sample. Its zones stay silent and
+    /// the zone numbers of the others stand, as with a file that Nota cannot open.
+    pub(super) fn readable_text(text: &str) -> String {
+        let mut readable = String::with_capacity(text.len());
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let damaged = fields.next() == Some("file")
+                && fields.next().is_some()
+                && !Self::is_readable(line);
+            readable.push_str(if damaged {
+                "file samples:unreadable"
+            } else {
+                line
+            });
+            readable.push('\n');
+        }
+        readable
+    }
+
     fn parse(text: &str) -> Result<(Self, Vec<Reference>), InstrumentError> {
-        if text.len() > 8 * 1024 * 1024 {
+        if text.len() > MAX_TEXT {
             return Err(InstrumentError::Invalid("Mosaic program is too large"));
         }
         let mut program = Self::default();

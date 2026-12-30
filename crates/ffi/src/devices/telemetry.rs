@@ -49,7 +49,7 @@ fn authored_effect(
     let state = load_bytes(doc, &row).ok()?;
     let state = (!state.is_empty()).then_some(state.as_slice());
     row["bypassed"] = Value::Bool(false);
-    Effect::prepare_with_state(&row, state, engine.sample_rate(), 128).ok()
+    Effect::prepare_saved(&row, state, engine.sample_rate(), 128).ok()
 }
 
 #[unsafe(no_mangle)]

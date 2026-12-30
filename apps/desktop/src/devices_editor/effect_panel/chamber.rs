@@ -266,7 +266,10 @@ fn saved_ir(doc: &ndms_project::ProjectDocument, reference: &str) -> Option<Cham
         file = bytes;
         &file
     };
-    ChamberIrPreview::from_state(bytes).ok().flatten()
+    let readable = ndms_effects::recover_state(20, bytes);
+    ChamberIrPreview::from_state(readable.as_deref().unwrap_or(bytes))
+        .ok()
+        .flatten()
 }
 
 fn peak(wave: &[f32; BINS], x: f64) -> f32 {

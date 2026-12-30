@@ -243,6 +243,7 @@ pub struct InstrumentRack {
     reported: usize,
     tail: u64,
     readback: Option<RackReadback>,
+    damaged: Vec<crate::DamagedDevice>,
 }
 
 struct DrumTime {
@@ -669,9 +670,10 @@ impl InstrumentRack {
             sample_rate: spec.sample_rate.into(),
             max_block: spec.max_block,
         };
+        let damaged = state.damaged_devices();
         let mut state = state.clone();
         state.apply_initial_macros()?;
-        let rack = Self::prepare_applied(
+        let mut rack = Self::prepare_applied(
             doc,
             &state,
             spec,
@@ -683,7 +685,13 @@ impl InstrumentRack {
         if !hosts.custom.is_empty() || !hosts.effects.is_empty() || !hosts.instruments.is_empty() {
             return Err(RackError::Invalid("unused hosted rack binding"));
         }
+        rack.damaged = damaged;
         Ok(rack)
+    }
+
+    /// The devices that play only the readable part of their saved state.
+    pub fn damaged_devices(&self) -> &[crate::DamagedDevice] {
+        &self.damaged
     }
 
     fn prepare_applied(
@@ -942,6 +950,7 @@ impl InstrumentRack {
             latent,
             reported,
             readback: None,
+            damaged: Vec::new(),
             tail,
         })
     }
@@ -1247,6 +1256,54 @@ impl InstrumentRack {
             .and_then(|branch| branch.effects.get_mut(slot))
         {
             device.set_parameter(parameter, value);
+        }
+    }
+
+    pub fn is_hosted_chain_effect(&self, chain: usize, slot: usize) -> bool {
+        matches!(
+            self.branches
+                .get(chain)
+                .and_then(|branch| branch.effects.get(slot)),
+            Some(AudioChild::Hosted(_) | AudioChild::UnavailableHosted)
+        )
+    }
+
+    /// The value from 0 to 1 of a plug-in or Custom control in a chain. Built-in effects
+    /// keep their own ranges and return `None`.
+    pub fn chain_effect_cv_default(
+        &self,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        self.branches
+            .get(chain)?
+            .effects
+            .get(slot)?
+            .cv_default(parameter)
+    }
+
+    /// Reserves a plug-in's control for a cable, with the value it has without the cable.
+    pub fn bind_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, base: f32) {
+        if let Some(AudioChild::Hosted(host)) = self
+            .branches
+            .get_mut(chain)
+            .and_then(|chain| chain.effects.get_mut(slot))
+        {
+            host.bind_cv(parameter, base);
+        }
+    }
+
+    /// A cable's value: from 0 to 1 for a plug-in or Custom control.
+    pub fn set_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
+        match self
+            .branches
+            .get_mut(chain)
+            .and_then(|chain| chain.effects.get_mut(slot))
+        {
+            Some(AudioChild::Hosted(host)) => host.set_cv(parameter, value),
+            Some(device) => device.set_parameter(parameter, value),
+            None => {}
         }
     }
 

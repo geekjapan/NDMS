@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use eframe::egui::Ui;
 use ndms_effects::{builtin_id, builtin_parameters};
-use ndms_session::{Command, CvDevice, CvOwner, CvParameter, DeviceId, ProjectSession, TrackId};
+use ndms_session::{Command, CvDevice, CvOwner, CvParameter, ProjectSession, TrackId};
 use serde_json::Value;
 
 use crate::mixer::number;
@@ -13,7 +13,7 @@ use crate::theme::{self, PANEL};
 
 use super::{StudioInput, index, label, project_tracks, track_name};
 
-/// One control of a running instrument plug-in that a CV cable can drive.
+/// One control of a running plug-in that a CV cable can drive.
 #[derive(Debug, PartialEq)]
 pub(crate) struct CvPort {
     pub(crate) index: usize,
@@ -22,15 +22,14 @@ pub(crate) struct CvPort {
     pub(crate) value: f64,
 }
 
+const UNKNOWN: &str = "Unknown parameter";
+
 /// The project does not store a plug-in's controls, so they come from the running instance.
-pub(crate) type CvPorts = HashMap<DeviceId, Arc<[CvPort]>>;
+pub(crate) type CvPorts = HashMap<CvDevice, Arc<[CvPort]>>;
 
 pub(super) fn port(ports: &CvPorts, target: CvParameter) -> Option<&CvPort> {
-    let CvDevice::Track { id } = target.device else {
-        return None;
-    };
     ports
-        .get(&id)?
+        .get(&target.device)?
         .iter()
         .find(|port| port.index == target.parameter)
 }
@@ -78,7 +77,20 @@ fn show_links(
         ui.push_id((owner == CvOwner::Master, index), |ui| {
             let (target, track_name) = target_track(session, node, owner, link);
             let source = source_name(node, link);
-            let destination = target_name(target, link);
+            let resolved = session
+                .cv_link(owner, index)
+                .map(|(expected, mut parameter)| {
+                    if let Some(port) = port(ports, expected.target()) {
+                        parameter.name = Cow::Owned(port.name.clone());
+                    }
+                    (expected, parameter)
+                });
+            let mut destination = target_name(target, link);
+            if let Some((_, parameter)) = &resolved
+                && destination.1 == UNKNOWN
+            {
+                destination.1 = parameter.name.to_string();
+            }
             let name = format!(
                 "{source} → {track_name} / {} · {}",
                 destination.0, destination.1
@@ -92,10 +104,7 @@ fn show_links(
                     _ => "Unknown mode",
                 }));
             });
-            if let Some((expected, mut parameter)) = session.cv_link(owner, index) {
-                if let Some(port) = port(ports, expected.target()) {
-                    parameter.name = Cow::Owned(port.name.clone());
-                }
+            if let Some((expected, parameter)) = resolved {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::secondary(format!(
                         "Depth ×  ·  {} {:.2}…{:.2}",
@@ -204,13 +213,13 @@ fn effect_parameter(node: &Value, slot: &Value, parameter: &Value) -> (String, S
         .and_then(|effect| effect["builtinKind"].as_u64())
         .and_then(|kind| u32::try_from(kind).ok());
     let title = effect
-        .and_then(|effect| label(&effect["name"]))
+        .and_then(|effect| label(&effect["name"]).or_else(|| label(&effect["pluginName"])))
         .or_else(|| kind.and_then(builtin_id))
         .unwrap_or("Device")
         .to_owned();
     let name = kind
         .and_then(builtin_parameters)
         .and_then(|metadata| metadata.get(index(parameter)?))
-        .map_or_else(|| "Unknown parameter".into(), |p| p.name.into());
+        .map_or_else(|| UNKNOWN.into(), |p| p.name.into());
     (title, name)
 }

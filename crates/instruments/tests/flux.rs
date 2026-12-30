@@ -110,8 +110,12 @@ fn factory_and_legacy_state_sound_like_nota() {
 fn malformed_state_is_reported_and_react_consumes_the_key() {
     let temp = tempfile::tempdir().unwrap();
     let doc = open(temp.path(), &FACTORY[..3], -1, 39);
+    let track = &doc.manifest()["tracks"][0];
+    // Nota plays a song's damaged state at the defaults (FluxSynth.cpp 92-101).
+    let damaged = Instrument::prepare(&doc, track, RATE).unwrap();
+    assert!(damaged.state_was_damaged());
     assert!(matches!(
-        Instrument::prepare(&doc, &doc.manifest()["tracks"][0], RATE),
+        Instrument::prepare_with_state(&doc, &track["instrument"], Some(&FACTORY[..3]), RATE),
         Err(InstrumentError::Invalid(_))
     ));
     let doc = open(temp.path(), FACTORY, 0, 39);

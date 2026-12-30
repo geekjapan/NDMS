@@ -101,7 +101,11 @@ impl Controls {
                             .clicked()
                             && let Some(index) = index
                         {
-                            input.commands.push(Command::MoveDevice { device, index });
+                            input.commands.push(if track == TrackId::MASTER {
+                                Command::MoveMasterDeviceCard { device, index }
+                            } else {
+                                Command::MoveDevice { device, index }
+                            });
                             ui.close();
                         }
                     }
@@ -121,7 +125,12 @@ impl Controls {
                     Language::English => ("Duplicate", "Remove"),
                     Language::Japanese => ("複製", "削除"),
                 };
-                if self.stage != DeviceKind::Instrument && ui.button(duplicate).clicked() {
+                let copies = self.stage != DeviceKind::Instrument
+                    && (track != TrackId::MASTER
+                        || session
+                            .snapshot_device(DeviceClipboardSource::Track(device))
+                            .is_ok());
+                if copies && ui.button(duplicate).clicked() {
                     match session.snapshot_device(DeviceClipboardSource::Track(device)) {
                         Ok(snapshot) => {
                             input.commands.push(Command::PasteDeviceClipboard {

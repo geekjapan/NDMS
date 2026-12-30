@@ -317,7 +317,11 @@ pub(super) struct StoredTable<'a> {
 
 impl StoredTable<'_> {
     pub fn samples(&self) -> impl Iterator<Item = f32> + '_ {
-        self.bytes
+        Self::floats(self.bytes)
+    }
+
+    pub fn floats(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+        bytes
             .chunks_exact(4)
             .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
     }

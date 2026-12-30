@@ -149,6 +149,7 @@ impl Entry {
             params,
             payload: Payload::Bytes(bytes),
             preview,
+            damaged: None,
         };
         if self.family == Family::Effect {
             return Ok(RackClip::Audio(child));

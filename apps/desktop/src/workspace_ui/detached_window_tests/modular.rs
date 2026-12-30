@@ -957,9 +957,61 @@ fn f0317_modular_browser_drop_places_one_node_at_the_pointer_and_undo_redo_keeps
     ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
     assert_eq!(count(&ui), 2);
     check_position(&ui);
+    // The scaled canvas takes a node too.
+    ui.click(ROOT, "Fit");
+    ui.idle(ROOT);
+    drag(&mut ui, from, to);
+    ui.idle(ROOT);
+    assert_eq!(count(&ui), 3);
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
+    ui.click(ROOT, "Fit");
     ui.click(ROOT, "Routing graph");
     drag(&mut ui, from, to);
     assert_eq!(count(&ui), 2);
+}
+
+// Nota adds nodes to the Master as to a track (ModularView.cs:444, 1003-1015).
+#[test]
+fn f0317_the_browser_and_the_palette_add_nodes_to_the_master() {
+    let mut ui = track_diagram();
+    ui.app.browser_visible = true;
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .select_master();
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let ids = |ui: &DesktopWindows| {
+        let manifest = ui.app.workspace.as_ref().unwrap().session.document();
+        let ids = |bus: &serde_json::Value| {
+            bus["modulators"]
+                .as_array()
+                .map_or(0, |modulators| modulators.len())
+        };
+        (
+            ids(&manifest.manifest()["master"]),
+            ids(&manifest.manifest()["tracks"][0]),
+        )
+    };
+    assert_eq!(ids(&ui), (0, 1));
+    control(&ui.root, "Master · Output");
+    let from = center(&ui.root, "LFO · Modulator");
+    drag(&mut ui, from, pos2(825., 455.));
+    ui.idle(ROOT);
+    assert_eq!(ids(&ui), (1, 1));
+    control(&ui.root, "LFO 0");
+
+    ui.frame(raw(ROOT, true, super::palette_chord()));
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, vec![Event::Text("~adsr".into())]));
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    ui.idle(ROOT);
+    assert_eq!(ids(&ui), (2, 1));
+    control(&ui.root, "ADSR 1");
+    let arrangement = &ui.app.workspace.as_ref().unwrap().arrangement;
+    assert!(arrangement.master_selected);
 }
 
 #[test]

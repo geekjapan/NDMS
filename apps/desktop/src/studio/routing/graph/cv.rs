@@ -9,7 +9,7 @@ use ndms_session::{
 };
 
 use super::model::{CvLink, Graph, Jack, Node, NodeId, Port, Wire};
-use super::{Language, Strip, StudioInput};
+use super::{Language, Strip, StudioInput, modulate};
 use crate::studio::cv::{CvPort, port};
 
 #[derive(Clone, Copy)]
@@ -108,7 +108,7 @@ fn plugin_info(port: &CvPort) -> CvParameterInfo {
     }
 }
 
-fn owner(track: Option<TrackId>) -> CvOwner {
+pub(super) fn owner(track: Option<TrackId>) -> CvOwner {
     track.map_or(CvOwner::Master, |track| CvOwner::Track { track })
 }
 
@@ -127,6 +127,8 @@ fn input_port((node, jack): Port) -> Option<(CvOwner, i32, CvInput)> {
 #[derive(Clone, Copy)]
 enum Pick {
     Source(Option<NodeId>),
+    /// A source for a parameter that the user has already chosen.
+    SourceOf(CvParameter),
     Target(Patch),
 }
 
@@ -139,13 +141,153 @@ struct Picker {
     started: bool,
 }
 
+/// The cable that the menu of a parameter opened, and where its window appears.
+#[derive(Clone, Copy)]
+struct Editing {
+    owner: CvOwner,
+    index: usize,
+    target: CvParameter,
+    at: egui::Pos2,
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     pub(super) patch: Option<Patch>,
     picker: Option<Picker>,
+    editing: Option<Editing>,
 }
 
 impl Editor {
+    /// An edit to the song ends a patch, but not the window of a cable that it may have changed.
+    pub(super) fn after_edit(&self) -> Self {
+        Self {
+            editing: self.editing,
+            ..Self::default()
+        }
+    }
+
+    /// What the menu of a parameter on a card asked for.
+    pub(super) fn modulate(
+        &mut self,
+        ui: &Ui,
+        (graph, session): (&Graph, &ProjectSession),
+        node: &Node,
+        (parameter, choice): (usize, modulate::Choice),
+        input: &mut StudioInput,
+    ) {
+        let Some(&device) = graph.cv_devices.get(&node.id) else {
+            return;
+        };
+        let target = CvParameter { device, parameter };
+        let wire = graph.wires.iter().find(|wire| {
+            wire.cv
+                .as_ref()
+                .is_some_and(|link| link.identity.target() == target)
+        });
+        match choice {
+            modulate::Choice::Connect(source) => {
+                let base = port(&graph.cv_ports, target).map(|port| port.value);
+                push(
+                    input,
+                    CvEdit::Connect {
+                        source,
+                        target,
+                        base,
+                    },
+                );
+            }
+            modulate::Choice::FromParameter => {
+                let devices = graph
+                    .nodes
+                    .iter()
+                    .filter(|other| other.owner == node.owner && other.outputs.contains(&Jack::Cv))
+                    .filter_map(|node| {
+                        Some((*graph.cv_devices.get(&node.id)?, Some(node.title.clone())))
+                    })
+                    .collect();
+                self.patch = None;
+                self.picker = Some(Picker {
+                    pick: Pick::SourceOf(target),
+                    devices,
+                    title: node.title.clone(),
+                    query: String::new(),
+                    selected: 0,
+                    started: false,
+                });
+            }
+            modulate::Choice::Edit => {
+                self.editing = wire.and_then(|wire| wire.cv.as_ref()).map(|link| Editing {
+                    owner: link.owner,
+                    index: link.index,
+                    target,
+                    at: ui
+                        .input(|input| input.pointer.latest_pos())
+                        .unwrap_or_default(),
+                });
+            }
+            modulate::Choice::Remove => {
+                if let Some(wire) = wire {
+                    remove(session, wire, input);
+                }
+            }
+        }
+    }
+
+    /// The depth and the mode of the cable that the menu opened (ModularView.cs:1412-1444).
+    pub(super) fn show_link(
+        &mut self,
+        ui: &Ui,
+        graph: &Graph,
+        (editable, language): (bool, Language),
+        input: &mut StudioInput,
+    ) {
+        let Some(editing) = self.editing else { return };
+        let found = graph.wires.iter().find_map(|wire| {
+            let link = wire.cv.as_ref().filter(|link| {
+                (link.owner, link.index) == (editing.owner, editing.index)
+                    && link.identity.target() == editing.target
+            })?;
+            let source = graph.nodes.iter().find(|node| node.id == wire.from.0)?;
+            Some((link, source))
+        });
+        let escape = ui.ctx().memory(|memory| memory.top_modal_layer().is_none())
+            && !ui.ctx().wants_keyboard_input()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let Some((link, source)) = found.filter(|_| !escape) else {
+            self.editing = None;
+            return;
+        };
+        let [title, remove] = match language {
+            Language::English => ["Edit modulation", "Remove modulation"],
+            Language::Japanese => ["変調を編集", "変調を外す"],
+        };
+        let mut open = true;
+        egui::Window::new(title)
+            .id(egui::Id::new((
+                "cv-link-editor",
+                editing.at.x.to_bits(),
+                editing.at.y.to_bits(),
+            )))
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(editing.at)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                ui.add_enabled_ui(editable, |ui| {
+                    let caption = link.caption(source);
+                    ui.label(&caption);
+                    depth(ui, link, &caption, input);
+                    mode(ui, language, link, input);
+                    if ui.button(remove).clicked() {
+                        push(input, CvEdit::Remove { route: route(link) });
+                    }
+                });
+            });
+        if !open {
+            self.editing = None;
+        }
+    }
+
     pub(super) fn accepts(&self, graph: &Graph, to: Port) -> bool {
         self.patch.is_some_and(|patch| patch.accepts(graph, to))
     }
@@ -272,43 +414,11 @@ impl Editor {
         input: &mut StudioInput,
     ) {
         let route = route(link);
-        let [mode, add, multiply, replace, move_route, remove] = match language {
-            Language::English => [
-                "CV mode",
-                "Add",
-                "Multiply",
-                "Override",
-                "Reconnect CV",
-                "Remove CV",
-            ],
-            Language::Japanese => [
-                "CV モード",
-                "加算",
-                "乗算",
-                "上書き",
-                "CV を再接続",
-                "CV を削除",
-            ],
+        let [move_route, remove] = match language {
+            Language::English => ["Reconnect CV", "Remove CV"],
+            Language::Japanese => ["CV を再接続", "CV を削除"],
         };
-        let modes = [add, multiply, replace];
-        let caption = ui.label(mode);
-        crate::theme::menu::choices(ui, "cv-mode", modes[link.mode as usize], 160.0, |ui| {
-            for (index, mode) in modes.into_iter().enumerate() {
-                if ui
-                    .selectable_label(index == link.mode as usize, mode)
-                    .clicked()
-                {
-                    push(
-                        input,
-                        CvEdit::SetMode {
-                            route,
-                            mode: index as u8,
-                        },
-                    );
-                }
-            }
-        })
-        .labelled_by(caption.id);
+        mode(ui, language, link, input);
         ui.horizontal_wrapped(|ui| {
             if reconnect && ui.button(move_route).clicked() {
                 self.patch = Some(Patch::Reconnect(route));
@@ -332,13 +442,10 @@ impl Editor {
     ) -> Option<&'a Node> {
         let link = wire.cv.as_ref()?;
         let source = graph.nodes.iter().find(|node| node.id == wire.from.0)?;
-        let name = match link.source {
-            Some(parameter) => format!("{} · {parameter}", source.title),
-            None => source.title.clone(),
-        };
+        let name = link.source_name(source);
         let mut locate = false;
         ui.push_id((wire.from, link.index), |ui| {
-            let caption = format!("{name} → {}", link.target);
+            let caption = link.caption(source);
             ui.label(&caption);
             if wire.from.0 != wire.to.0 {
                 let owner = strips
@@ -352,21 +459,7 @@ impl Editor {
                 }
             }
             self.inspect_route(ui, language, link, reconnect, input);
-            if let Some(depth) = crate::mixer::number(
-                ui,
-                link.depth,
-                -1.0..=1.0,
-                0.01,
-                2,
-                &format!("CV depth · {caption}"),
-            ) {
-                input.commands.push(Command::SetCvDepth {
-                    owner: link.owner,
-                    index: link.index,
-                    expected: link.identity,
-                    depth,
-                });
-            }
+            depth(ui, link, &caption, input);
         });
         locate.then_some(source)
     }
@@ -408,7 +501,7 @@ impl Editor {
         ]
         .map(|label| language.text(label));
         let title = match picker.pick {
-            Pick::Source(_) => source,
+            Pick::Source(_) | Pick::SourceOf(_) => source,
             Pick::Target(_) => target,
         };
         let mut open = true;
@@ -455,13 +548,22 @@ impl Editor {
                     };
                     match picker.pick {
                         Pick::Source(_) => session.cv_source_parameters(*device).for_each(append),
-                        Pick::Target(_) => match *device {
-                            CvDevice::Track { id } if graph.cv_ports.contains_key(&id) => graph
-                                .cv_ports[&id]
+                        Pick::SourceOf(target) => session
+                            .cv_source_parameters(*device)
+                            .filter(|&(parameter, _)| {
+                                target
+                                    != CvParameter {
+                                        device: *device,
+                                        parameter,
+                                    }
+                            })
+                            .for_each(append),
+                        Pick::Target(_) => match graph.cv_ports.get(device) {
+                            Some(ports) => ports
                                 .iter()
                                 .map(|port| (port.index, plugin_info(port)))
                                 .for_each(append),
-                            device => session.cv_parameters(device).for_each(append),
+                            None => session.cv_parameters(*device).for_each(append),
                         },
                     }
                 }
@@ -527,6 +629,17 @@ impl Editor {
                         self.patch = Some(patch);
                     }
                 }
+                Pick::SourceOf(target) => {
+                    let base = port(&graph.cv_ports, target).map(|port| port.value);
+                    push(
+                        input,
+                        CvEdit::Connect {
+                            source: CvRouteSource::Parameter { endpoint },
+                            target,
+                            base,
+                        },
+                    );
+                }
                 Pick::Target(patch) => {
                     let base = port(&graph.cv_ports, endpoint).map(|port| port.value);
                     let target = endpoint;
@@ -548,6 +661,50 @@ impl Editor {
                 }
             }
         }
+    }
+}
+
+fn mode(ui: &mut Ui, language: Language, link: &CvLink, input: &mut StudioInput) {
+    let [title, add, multiply, replace] = match language {
+        Language::English => ["CV mode", "Add", "Multiply", "Override"],
+        Language::Japanese => ["CV モード", "加算", "乗算", "上書き"],
+    };
+    let modes = [add, multiply, replace];
+    let caption = ui.label(title);
+    crate::theme::menu::choices(ui, "cv-mode", modes[link.mode as usize], 160.0, |ui| {
+        for (index, mode) in modes.into_iter().enumerate() {
+            if ui
+                .selectable_label(index == link.mode as usize, mode)
+                .clicked()
+            {
+                push(
+                    input,
+                    CvEdit::SetMode {
+                        route: route(link),
+                        mode: index as u8,
+                    },
+                );
+            }
+        }
+    })
+    .labelled_by(caption.id);
+}
+
+fn depth(ui: &mut Ui, link: &CvLink, caption: &str, input: &mut StudioInput) {
+    if let Some(depth) = crate::mixer::number(
+        ui,
+        link.depth,
+        -1.0..=1.0,
+        0.01,
+        2,
+        &format!("CV depth · {caption}"),
+    ) {
+        input.commands.push(Command::SetCvDepth {
+            owner: link.owner,
+            index: link.index,
+            expected: link.identity,
+            depth,
+        });
     }
 }
 

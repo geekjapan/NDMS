@@ -31,7 +31,7 @@ fn request(session: &ProjectSession, track: usize, name: String) -> PresetSave {
 }
 
 fn preset(session: &ProjectSession, track: usize, name: String) -> Preset {
-    Preset::mcp_capture(session, &request(session, track, name)).unwrap()
+    Preset::mcp_capture(session, &request(session, track, name), &[]).unwrap()
 }
 
 #[test]
@@ -47,13 +47,13 @@ fn f2254_data_presets_share_the_save_limit_and_leave_the_controls_catalog_alone(
     browser.preferences.preset_trash.push(trashed);
 
     let last = request(&session, 1, "Last rack".into());
-    assert_eq!(browser.mcp_save_preset(&session, &last), Ok(true));
+    assert_eq!(browser.mcp_save_preset(&session, &last, &[]), Ok(true));
     let path = browser.settings_path().unwrap();
     let saved = std::fs::read(&path).unwrap();
     for track in [0, 1] {
         let extra = request(&session, track, format!("Over capacity {track}"));
         assert_eq!(
-            browser.mcp_save_preset(&session, &extra),
+            browser.mcp_save_preset(&session, &extra, &[]),
             Err(HostRequestError::PresetLibraryFull)
         );
     }
@@ -154,7 +154,7 @@ fn f2254_every_built_in_device_the_browser_saves_is_offered_to_mcp() {
                 .into_iter()
                 .find(|device| device.family.kind() == kind)
                 .and_then(|device| device.capture(&session, save.display_name.clone()).ok());
-            let shared = Preset::mcp_capture(&session, &save);
+            let shared = Preset::mcp_capture(&session, &save, &[]);
             let Some(shared) = shared else {
                 if local.is_some() {
                     missed.push((kind, builtin));
@@ -181,7 +181,7 @@ fn f2254_every_built_in_device_the_browser_saves_is_offered_to_mcp() {
             } else {
                 save.index = 1;
             }
-            let restored = Preset::mcp_capture(&session, &save).unwrap();
+            let restored = Preset::mcp_capture(&session, &save, &[]).unwrap();
             assert!(
                 serde_json::to_value(&restored).unwrap() == serde_json::to_value(&shared).unwrap(),
                 "{kind:?} {builtin}"
@@ -224,7 +224,7 @@ fn f2254_plugin_presets_share_the_save_limit_and_names_and_stay_out_of_the_contr
     let mut browser = open(temp.path());
     // A hosted device without saved settings has nothing to store.
     let empty = effect(1, "No settings");
-    assert_eq!(browser.mcp_save_preset(&session, &empty), Ok(false));
+    assert_eq!(browser.mcp_save_preset(&session, &empty, &[]), Ok(false));
     for index in 0..USER_PRESET_LIMIT - 1 {
         let saved = preset(&session, 0, format!("Controls {index}"));
         browser.preferences.presets.push(saved);
@@ -232,15 +232,15 @@ fn f2254_plugin_presets_share_the_save_limit_and_names_and_stay_out_of_the_contr
     let last = effect(0, "Hosted");
     let taken = effect(0, "controls 7");
     assert_eq!(
-        browser.mcp_save_preset(&session, &taken),
+        browser.mcp_save_preset(&session, &taken, &[]),
         Err(HostRequestError::Denied)
     );
-    assert_eq!(browser.mcp_save_preset(&session, &last), Ok(true));
+    assert_eq!(browser.mcp_save_preset(&session, &last, &[]), Ok(true));
     let path = browser.settings_path().unwrap();
     let saved = std::fs::read(&path).unwrap();
     for extra in [effect(0, "Over"), request(&session, 0, "Over".into())] {
         assert_eq!(
-            browser.mcp_save_preset(&session, &extra),
+            browser.mcp_save_preset(&session, &extra, &[]),
             Err(HostRequestError::PresetLibraryFull)
         );
     }

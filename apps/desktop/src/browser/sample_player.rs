@@ -1235,7 +1235,7 @@ mod tests {
             let mut text = String::new();
             for shape in output.shapes {
                 match shape.shape {
-                    Shape::Rect(rect) if rect.fill == theme::WELL => well = rect.rect,
+                    Shape::Rect(rect) if rect.fill == theme::role("BgSunken") => well = rect.rect,
                     Shape::LineSegment { points, .. } if points[0].x == points[1].x => {
                         columns.push((points[0].x - well.left()) / well.width());
                     }

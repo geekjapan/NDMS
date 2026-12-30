@@ -297,7 +297,7 @@ impl DeviceEditor {
                 let rect = self.row_card(ui, rect, card, chain, commands, row.dock, placement);
                 if stage == DeviceKind::Instrument {
                     dropped |= device_drop::drop_on(ui, rect, session, target, Some(stage), None);
-                } else if track != TrackId::MASTER {
+                } else {
                     dropped |= device_drop::card_drop(
                         ui,
                         rect,
@@ -624,12 +624,14 @@ impl DeviceEditor {
 
     fn add_key(&mut self, ui: &mut Ui, size: egui::Vec2) {
         let (rect, add) = ui.allocate_exact_size(size, Sense::click());
-        let add = add.on_hover_text("Add an audio effect: search the browser");
+        let add = add.on_hover_text(crate::settings::loc(
+            "Add an audio effect: search the browser",
+        ));
         add.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 add.enabled(),
-                "Add an audio effect",
+                crate::settings::loc("Add an audio effect"),
             )
         });
         if add.hovered() || add.has_focus() {
@@ -926,19 +928,16 @@ fn size_keys(ui: &mut Ui, language: Language, size: Size) -> Option<xl::Size> {
 
 /// The Remove key at the end of a card's header.
 fn remove_key(ui: &mut Ui, name: &str) -> bool {
+    let label = crate::settings::Translation::shared(ui.ctx()).format("Remove {0}", &[name]);
     let key = ui
         .add(
             Button::new("×")
                 .frame_when_inactive(false)
                 .min_size(vec2(KEY, KEY)),
         )
-        .on_hover_text("Remove device");
+        .on_hover_text(crate::settings::loc("Remove device"));
     key.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            key.enabled(),
-            format!("Remove {name}"),
-        )
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, key.enabled(), label.clone())
     });
     key.clicked()
 }

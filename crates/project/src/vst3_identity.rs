@@ -23,6 +23,19 @@ pub fn split_identifier<'a>(format: &str, identifier: &'a str) -> Option<(&'a st
     Some((name, u32::from_str_radix(uid, 16).ok()?))
 }
 
+fn hash(number: u32, value: u32) -> u32 {
+    number.wrapping_mul(31).wrapping_add(value)
+}
+
+/// The number that JUCE 8.0.14 gives a VST3 class.
+pub fn class_number(cid: [u8; 16]) -> u32 {
+    let (words, _) = cid.as_chunks::<4>();
+    words
+        .iter()
+        .map(|word| u32::from_be_bytes(*word))
+        .fold(0, hash)
+}
+
 impl<'a> LegacyVst3<'a> {
     pub fn parse(identifier: &'a str) -> Option<Self> {
         let (name, uid) = split_identifier("VST3", identifier)?;
@@ -42,12 +55,7 @@ impl<'a> LegacyVst3<'a> {
 
     // JUCE 8.0.14 hashes four normalized FUID words. Its older ID hashes the native TUID chars.
     pub fn matches_class(&self, mut cid: [u8; 16]) -> bool {
-        let hash = |acc: u32, value| acc.wrapping_mul(31).wrapping_add(value);
-        let current = cid
-            .chunks_exact(4)
-            .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
-            .fold(0, hash);
-        if current == self.uid {
+        if class_number(cid) == self.uid {
             return true;
         }
         if cfg!(windows) {

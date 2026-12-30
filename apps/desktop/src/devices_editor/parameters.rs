@@ -277,6 +277,13 @@ impl Parameter {
                 if let Some(child) = audition.and_then(Audition::child) {
                     crate::midi_monitor::marks::rack_child(ui, &response, child, self.index);
                 }
+                if let Some((card, chain, eligible)) = automation
+                    && !(self.snapshot && eligible.contains(&self.index))
+                    && let Some(default) = default_value(card, self.index)
+                    && let Some(control) = automation_control(card, chain, self.index, default)
+                {
+                    control.show_modulation(ui, &response);
+                }
                 if let Some((card, chain, eligible)) = automation {
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                     let mut marked = false;
@@ -286,11 +293,7 @@ impl Parameter {
                         }
                         match card.stage {
                             DeviceKind::Audio if eligible.contains(&self.index) => {
-                                if let Some(default) = builtin_kind(card.stage, card.value)
-                                    .and_then(|kind| u32::try_from(kind).ok())
-                                    .and_then(ndms_effects::builtin_parameters)
-                                    .and_then(|info| info.get(self.index))
-                                    .map(|info| f64::from(info.default))
+                                if let Some(default) = default_value(card, self.index)
                                     && let Some(control) =
                                         automation_control(card, chain, self.index, default)
                                 {
@@ -565,6 +568,18 @@ fn automation_control<'a>(
             value: default,
         },
     })
+}
+
+/// The value that a control of an effect resets to.
+fn default_value(card: Card<'_>, index: usize) -> Option<f64> {
+    let kind = builtin_kind(card.stage, card.value)?;
+    match card.stage {
+        DeviceKind::Audio => ndms_effects::builtin_parameters(u32::try_from(kind).ok()?)?
+            .get(index)
+            .map(|info| f64::from(info.default)),
+        DeviceKind::Midi => Some(f64::from(midi_kind(kind)?.param(index)?.default)),
+        DeviceKind::Instrument => None,
+    }
 }
 
 /// Where a device control keeps its lane. The Master has no track of its own.

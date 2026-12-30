@@ -72,6 +72,7 @@ impl DeviceEditor {
             self.plugins.show_master_parameters(ui, chain.session, card);
             return true;
         }
+        // The approval window reviews and runs the Master's custom effects.
         crate::custom_devices::kind(card.stage, card.value).is_some()
     }
 }

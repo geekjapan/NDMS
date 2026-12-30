@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 pub mod custom;
+mod damaged;
 mod effect_observation;
 mod effects;
 pub use effect_observation::{
@@ -354,6 +355,7 @@ pub struct Renderer {
     track_peaks: Option<Arc<MixerPeaks>>,
     mixer_meter: Option<mixer_meter::MixerMeterTap>,
     routing_activity: Option<routing_activity::RoutingRenderActivity>,
+    damaged: Vec<String>,
     skipped: Vec<String>,
 }
 
@@ -2605,6 +2607,12 @@ impl Renderer {
     /// Independent cancellation handle for the graph's WAV worker.
     pub fn stream_cancellation(&self) -> Option<StreamingCancellation> {
         self.streams.as_ref().map(streaming::Streams::cancellation)
+    }
+
+    /// Devices whose saved state is damaged, one readable sentence each. They play the part that
+    /// could be read, and the song keeps the original data.
+    pub fn damaged_devices(&self) -> &[String] {
+        &self.damaged
     }
 
     /// Saved lanes and links that playback leaves out, one readable sentence each.

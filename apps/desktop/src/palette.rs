@@ -476,6 +476,9 @@ fn split_prefix(query: &str) -> (Option<char>, &str) {
 
 fn modular_track(workspace: &Workspace, target: ModularTarget) -> Result<TrackId, &'static str> {
     let track = target.track.ok_or("Select a track in Modular.")?;
+    if track == TrackId::MASTER {
+        return Ok(track);
+    }
     let row = workspace
         .session
         .track_index(track)
@@ -708,11 +711,11 @@ impl Desktop {
                     let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
                     let modular =
                         (self.view == crate::View::Modular && !from_chain).then(|| ModularTarget {
-                            track: workspace.selected_track(),
+                            track: workspace.modular_track(),
                             position: self.studio.palette_canvas_position(
                                 ctx,
                                 workspace.session.stamp(),
-                                workspace.selected_track(),
+                                workspace.modular_track(),
                             ),
                         });
                     (target, modular, from_chain)
@@ -722,7 +725,7 @@ impl Desktop {
                 }
                 PaletteOrigin::Modular(target) => (
                     devices::Target {
-                        track: target.track,
+                        track: target.track.filter(|track| *track != TrackId::MASTER),
                         anchor: None,
                     },
                     Some(target),
@@ -1001,7 +1004,11 @@ impl Desktop {
         });
         let Some(id) = id else { return };
         let workspace = self.workspace.as_mut().unwrap();
-        workspace.arrangement.select(track);
+        if track == TrackId::MASTER {
+            workspace.arrangement.select_master();
+        } else {
+            workspace.arrangement.select(track);
+        }
         self.studio
             .reveal_palette_modulator(track, id, target.position);
         self.palette_usage.record(UsageKey::Modular(kind), true);

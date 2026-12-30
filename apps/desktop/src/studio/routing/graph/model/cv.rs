@@ -22,6 +22,19 @@ pub(in crate::studio::routing::graph) struct CvLink {
     pub(in crate::studio::routing::graph) mode: u8,
 }
 
+impl CvLink {
+    pub(in crate::studio::routing::graph) fn source_name(&self, source: &Node) -> String {
+        match self.source {
+            Some(parameter) => format!("{} · {parameter}", source.title),
+            None => source.title.clone(),
+        }
+    }
+
+    pub(in crate::studio::routing::graph) fn caption(&self, source: &Node) -> String {
+        format!("{} → {}", self.source_name(source), self.target)
+    }
+}
+
 impl Graph {
     pub(super) fn read_cv(
         &mut self,
@@ -34,8 +47,8 @@ impl Graph {
                 NodeId::Device(id) => CvDevice::Track { id },
                 NodeId::MasterDevice(index) => {
                     let Some(kind_id) = master["devices"][index]["builtinKind"]
-                        .as_u64()
-                        .and_then(|kind| u32::try_from(kind).ok())
+                        .as_i64()
+                        .and_then(|kind| i32::try_from(kind).ok())
                     else {
                         continue;
                     };
@@ -43,19 +56,12 @@ impl Graph {
                 }
                 _ => continue,
             };
-            let plugin = match device {
-                CvDevice::Track { id } => self.cv_ports.get(&id),
-                CvDevice::Master { .. } => None,
-            };
-            if plugin.is_some_and(|ports| !ports.is_empty())
+            if (self.cv_ports.get(&device)).is_some_and(|ports| !ports.is_empty())
                 || session.cv_parameters(device).next().is_some()
             {
                 self.cv_devices.insert(node.id, device);
                 node.inputs.push(Jack::Cv);
-                if match node.id {
-                    NodeId::Device(id) => self.devices[&id].stage == DeviceKind::Audio,
-                    _ => true,
-                } {
+                if session.cv_source_parameters(device).next().is_some() {
                     node.outputs.push(Jack::Cv);
                 }
             }
@@ -106,6 +112,7 @@ impl Graph {
             for (column, &(id, kind, title, entry)) in modulators.iter().enumerate() {
                 let id_key = NodeId::Modulator(track, id);
                 nodes.insert(id_key, self.nodes.len());
+                self.modulators.insert(id_key, kind as u8);
                 self.nodes.push(Node {
                     id: id_key,
                     key: format!("{key}/-1/-1/7/{id}"),

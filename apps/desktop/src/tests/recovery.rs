@@ -1761,3 +1761,49 @@ fn f0109_welcome_backdrop_press_preserves_project_and_respects_modal() {
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     assert!(!app.dirty());
 }
+
+#[test]
+fn a_damaged_device_is_named_when_the_song_opens_and_the_song_still_plays()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let song = root.path().join("Song.nota");
+    fs::create_dir_all(song.join("plugin-states"))?;
+    fs::write(song.join("plugin-states/a.bin"), [0xa5; 7])?;
+    fs::write(
+        song.join("project.json"),
+        serde_json::json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":1, "name":"Drum bus",
+                 "instrument":{"kind":18, "state":"plugin-states/a.bin"},
+                 "midiClips":[{"startBeat":0, "lengthBeats":1,
+                    "notes":[{"pitch":60,"start":0,"length":0.5,"velocity":0.8}]}]},
+                {"type":0, "devices":[{"builtinKind":15, "state":"plugin-states/a.bin"}]}
+            ]
+        })
+        .to_string(),
+    )?;
+    let ctx = desktop_context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::open(&song)?, &ctx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.workspace.as_ref().unwrap().assets.validation.is_none() {
+        assert!(Instant::now() < deadline, "the check did not finish");
+        app.workspace.as_mut().unwrap().assets.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let assets = &mut app.workspace.as_mut().unwrap().assets;
+    assert!(matches!(assets.validation, Some(Ok(frames)) if frames > 0));
+    let twin = "Track 1 \"Drum bus\": some saved settings of Twin cannot be read";
+    assert!(assets.damaged.notices[0].starts_with(twin));
+    assert!(assets.damaged.notices[1].starts_with("Track 2: part of the recorded sound in Strata"));
+    let message = assets.damaged.take_message().unwrap();
+    assert!(message.starts_with(twin), "{message}");
+    assert!(
+        message.ends_with("One more device is damaged."),
+        "{message}"
+    );
+    assert!(assets.damaged.take_message().is_none());
+    assert_eq!(app.workspace.as_ref().unwrap().issue_count(), 2);
+    Ok(())
+}

@@ -28,6 +28,8 @@ mod metadata;
 mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
+mod recovery;
+pub use recovery::recover_state;
 mod rhythmic;
 mod song_clock;
 pub use rhythmic::{AutoShiftScale, auto_shift_followed_key, auto_shift_live_key};
@@ -570,6 +572,7 @@ pub struct Effect {
     actions: Option<ActionQueue>,
     /// Latency that the graph compensates while a control moves the look-ahead of the device.
     lookahead: Option<usize>,
+    damaged_kind: Option<u32>,
 }
 
 impl std::fmt::Debug for Effect {
@@ -589,6 +592,30 @@ impl Effect {
         max_block: usize,
     ) -> Result<Self, EffectError> {
         Self::prepare_with_state(device, None, sample_rate, max_block)
+    }
+
+    /// Prepares an effect from the state that a song holds. A damaged recording loses only the
+    /// part that cannot be read.
+    pub fn prepare_saved(
+        device: &Value,
+        bytes: Option<&[u8]>,
+        sample_rate: impl Into<f64>,
+        max_block: usize,
+    ) -> Result<Self, EffectError> {
+        let kind = device["builtinKind"].as_u64();
+        let kind = kind.and_then(|kind| u32::try_from(kind).ok());
+        let recovered = kind
+            .zip(bytes)
+            .and_then(|(kind, bytes)| recover_state(kind, bytes));
+        let state = recovered.as_deref().or(bytes);
+        let mut effect = Self::prepare_with_state(device, state, sample_rate, max_block)?;
+        effect.damaged_kind = kind.filter(|_| recovered.is_some());
+        Ok(effect)
+    }
+
+    /// The kind of an effect whose saved state was damaged, so that only its readable part is used.
+    pub fn damaged_kind(&self) -> Option<u32> {
+        self.damaged_kind
     }
 
     pub fn prepare_with_state(
@@ -627,6 +654,7 @@ impl Effect {
                 meters_fall: 0,
                 actions: None,
                 lookahead: None,
+                damaged_kind: None,
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
@@ -678,6 +706,7 @@ impl Effect {
             meters_fall: 0,
             actions: None,
             lookahead,
+            damaged_kind: None,
         })
     }
 

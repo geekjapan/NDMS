@@ -54,6 +54,14 @@ pub trait HostedEffect: Send + std::any::Any {
     }
     /// Updates a bound macro target on the audio thread.
     fn set_macro_parameter(&mut self, _index: u32, _value: f32) {}
+    /// The normalized default of a saved parameter index, or `None` when a cable cannot reach it.
+    fn cv_default(&self, _index: u32) -> Option<f32> {
+        None
+    }
+    /// Reserves a parameter for a cable during graph preparation, with its normalized base.
+    fn bind_cv(&mut self, _index: u32, _base: f32) {}
+    /// Updates a reserved parameter on the audio thread. The value is normalized.
+    fn set_cv(&mut self, _index: u32, _value: f32) {}
     /// Sets the value of a macro when the graph starts. The host may keep a value of its own.
     fn start_macro_parameter(&mut self, index: u32, value: f32) {
         self.set_macro_parameter(index, value);
@@ -152,6 +160,10 @@ pub type HostedInstruments = BTreeMap<HostedInstrumentAddress, Box<dyn HostedIns
 pub trait CustomEffect: ndms_effects::Processor {
     fn same_grant(&self, previous: &dyn CustomEffect) -> bool;
     fn faulted(&self) -> bool;
+    /// The saved value of a knob from 0 to 1. `None` means that the script has no such knob.
+    fn normalized_parameter(&self, _slot: u32) -> Option<f32> {
+        None
+    }
 }
 
 #[derive(Default)]

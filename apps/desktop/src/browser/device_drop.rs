@@ -1016,6 +1016,18 @@ impl Request {
                 (chain, slot)
             }
         };
+        if let Source::Whole(WholeDevice::Rack { preset, .. }) = &self.source {
+            let preset = preset.clone();
+            push(RackEdit::LoadDrumRackPreset { chain, preset });
+            return Ok(());
+        }
+        if let Source::Whole(WholeDevice::Custom { preset, .. }) = &self.source
+            && !preset.state.is_empty()
+        {
+            let preset = preset.clone();
+            push(RackEdit::AddCustomPreset { chain, preset });
+            return Ok(());
+        }
         if !instrument {
             push(RackEdit::AddChild {
                 chain,
@@ -1069,12 +1081,6 @@ impl Request {
 
 impl RackTarget {
     fn accepts(self, source: &Source) -> bool {
-        // Nota writes a Custom audio effect without its script (PresetService.cs:88-104), which
-        // is the Custom device that a chain already takes.
-        let blank = matches!(source, Source::Whole(WholeDevice::Custom { kind: DeviceKind::Audio, preset }) if preset.state.is_empty());
-        if matches!(source, Source::Whole(_)) && !blank {
-            return false;
-        }
         let Some(kind) = source.builtin() else {
             return match source {
                 Source::Plugin(DeviceKind::Instrument, ..) => {
@@ -1096,7 +1102,7 @@ impl RackTarget {
             }
             (RackKind::Audio | RackKind::Instrument | RackKind::Drum, DeviceKind::Audio) => {
                 kind != 5
-                    && (kind != 28 || blank || matches!(source, Source::Builtin(..)))
+                    && (kind != 28 || matches!(source, Source::Builtin(..) | Source::Whole(_)))
                     && (self.kind != RackKind::Drum
                         || matches!(self.placement, RackPlacement::Chain(_)))
             }

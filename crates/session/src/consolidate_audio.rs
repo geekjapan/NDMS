@@ -371,7 +371,7 @@ impl ProjectSession {
             };
             // A bounced warp already contains its final timing. Do not stretch it a second time.
             let instrument = &manifest["tracks"][index]["instrument"];
-            let state = crate::device::read_native_state_with_limit(&document, instrument, 4096)?;
+            let state = crate::device::read_instrument_state(&document, instrument, 4096)?;
             let mut program =
                 ndms_instruments::sampler_editor_program(&instrument["sampler"], state.as_deref())?;
             program.playback = SamplerPlayback::Repitch;

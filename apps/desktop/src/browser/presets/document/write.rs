@@ -136,8 +136,8 @@ fn band_text(state: &[u8]) -> io::Result<Vec<BandText>> {
 }
 
 impl Preset {
-    /// This preset as a file for Nota. Plug-ins keep the NDMS format, and so do records that a
-    /// Nota file cannot repeat exactly.
+    /// This preset as a file for Nota. Records that a Nota file cannot repeat exactly keep the
+    /// NDMS format, and so do plug-ins without a name or with a state that Nota cannot read.
     pub(in crate::browser::presets) fn document(
         &self,
         samples: &Path,
@@ -146,8 +146,8 @@ impl Preset {
         let Ok(builtin) = i32::try_from(self.kind) else {
             return Ok(None);
         };
-        if self.plugin.is_some() {
-            return Ok(None);
+        if let Some(plugin) = &self.plugin {
+            return Ok(self.plugin_document(plugin));
         }
         let Some(device_name) = device_name(kind, builtin) else {
             return Ok(None);
@@ -237,6 +237,53 @@ impl Preset {
         Ok(Some(document))
     }
 
+    /// PresetService.cs:33-39 and 106-109.
+    fn plugin_document(&self, plugin: &PortablePlugin) -> Option<Document> {
+        let device_type = match self.family.kind() {
+            DeviceKind::Audio => "plugin-effect",
+            DeviceKind::Instrument => "plugin-instrument",
+            DeviceKind::Midi => return None,
+        };
+        let (plugin_id, state, own) = plugin.for_nota(self.nota_plugins.get(&0))?;
+        Some(Document {
+            display_name: self.name.clone(),
+            device_type: device_type.into(),
+            device_name: plugin.name.clone(),
+            plugin_id,
+            state_base64: STANDARD.encode(state),
+            own_plugins: if own.id.is_empty() { vec![] } else { vec![own] },
+            ..Document::default()
+        })
+    }
+
+    /// Name the plug-ins of a rack as Nota does (RackState.cpp:84 and 110).
+    fn rack_plugins(
+        &self,
+        kind: DeviceKind,
+        builtin: i32,
+        state: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<OwnPlugin>)> {
+        let mut index = 0;
+        let mut copies = Vec::new();
+        let state = RackPreset::map_plugins(kind, builtin, state, &mut |id, state, _| {
+            let place = index;
+            index += 1;
+            let Some(name) = self.nota_plugins.get(&place) else {
+                return;
+            };
+            if let Ok(own) = id.parse()
+                && let Some((nota, own)) = OwnPlugin::export(own, state)
+            {
+                (*id, *state) = (name.clone(), nota);
+                copies.push(OwnPlugin {
+                    index: place,
+                    ..own
+                });
+            }
+        });
+        Ok((state.map_err(io::Error::other)?, copies))
+    }
+
     fn rack_document(
         &self,
         mut document: Document,
@@ -260,7 +307,10 @@ impl Preset {
         if let Some(failure) = failure {
             return Err(failure);
         }
-        document.state_base64 = STANDARD.encode(state.map_err(io::Error::other)?);
+        let state = state.map_err(io::Error::other)?;
+        let (state, copies) = self.rack_plugins(kind, builtin, &state)?;
+        document.state_base64 = STANDARD.encode(state);
+        document.own_plugins = copies;
         if !rack.grain_samples.is_empty() {
             let rows = rack.grain_samples.iter().map(|row| {
                 let wav = rack.samples.get(row.sample).ok_or_else(invalid)?;

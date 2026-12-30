@@ -19,11 +19,14 @@ mod keys;
 mod layout;
 mod midi;
 mod model;
+pub(crate) mod modulate;
+mod modulators;
 mod scope;
 mod shortcuts;
 mod status;
 #[cfg(test)]
 mod tests;
+mod zoom;
 
 use cables::{Cable, curve};
 use layout::{COORDINATE_LIMIT, Layout, Placement};
@@ -62,11 +65,19 @@ pub(in crate::studio) struct Editor {
     signals: Signals,
     selected_paths: bool,
     fit: bool,
+    zoom: zoom::Zoom,
     panning: bool,
     canvas_transform: egui::emath::TSTransform,
     summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
     palette_node: Option<(NodeId, Option<Pos2>)>,
+}
+
+fn select(node: &Node, input: &mut StudioInput) {
+    match node.track() {
+        Some(TrackId::MASTER) => input.select_master = true,
+        track => input.select_track = track,
+    }
 }
 
 // Nota ModularView.IslandNode counts one source and one output per track.
@@ -153,7 +164,7 @@ impl Editor {
         self.summaries = false;
         self.signals.cv = true;
         self.selected_paths = false;
-        let node = NodeId::Modulator(Some(track), id);
+        let node = NodeId::Modulator((track != TrackId::MASTER).then_some(track), id);
         self.palette_node = Some((node, position));
         self.front = Some(node);
     }
@@ -163,9 +174,11 @@ impl Editor {
     }
 
     pub(in crate::studio) fn load_layout(&mut self, session: &ProjectSession) {
-        self.layout = Some(Layout::load(session.document().root(), || {
+        let layout = Layout::load(session.document().root(), || {
             Graph::read(session, &super::strips(session), None)
-        }));
+        });
+        self.zoom.global = layout.scale;
+        self.layout = Some(layout);
     }
 
     pub(in crate::studio) fn save_layout(&mut self, session: &ProjectSession) -> io::Result<()> {
@@ -230,6 +243,7 @@ impl Editor {
                 .is_some_and(|(old, _)| old.generation != stamp.generation)
             {
                 self.layout = None;
+                self.cv = cv::Editor::default();
                 self.cv_scopes = scope::Editor::default();
                 self.front = None;
                 self.focused = None;
@@ -238,7 +252,7 @@ impl Editor {
                 self.no_match = false;
             }
             self.patch = None;
-            self.cv = cv::Editor::default();
+            self.cv = self.cv.after_edit();
             let graph = Graph::project(session, strips, scope.is_none(), Some(devices));
             self.approval_revision = approval_revision;
             self.cv_scopes.retain(&graph.nodes);
@@ -264,13 +278,14 @@ impl Editor {
         let mut scroll_to = self.reveal.take().filter(|id| {
             graph.nodes.iter().any(|node| {
                 node.id == *id
-                    && scope.is_none_or(|track| node.owner == Some(track))
+                    && scope.is_none_or(|track| node.track() == Some(track))
                     && self.signals.shows_node(node)
             })
         });
         if let Some(id) = scroll_to {
             self.focused = Some(id);
         }
+        let mut zoom_step = None;
         ui.horizontal_wrapped(|ui| {
             if self.view == View::Global {
                 let caption = language.text("Track summaries");
@@ -283,10 +298,9 @@ impl Editor {
                     return;
                 }
             }
-            if !self.detached {
-                let fit = language.text("Fit");
-                ui.toggle_value(&mut self.fit, fit);
-            }
+            zoom_step = zoom::buttons(ui, self.canvas_transform.scaling, language);
+            let fit = language.text("Fit");
+            ui.toggle_value(&mut self.fit, fit);
             let label = ui.label(find);
             let search = ui
                 .add(egui::TextEdit::singleline(&mut self.search).desired_width(155.0))
@@ -301,7 +315,9 @@ impl Editor {
             .any(|changed| changed);
             if search.changed() || filters_changed || graph_changed || scope_changed {
                 self.patch = None;
-                self.cv = cv::Editor::default();
+                if search.changed() || filters_changed || scope_changed {
+                    self.cv = cv::Editor::default();
+                }
                 let found = graph.search(strips, &self.search, &self.signals, scope);
                 self.no_match = !self.search.trim().is_empty() && found.is_none();
                 if search.changed()
@@ -309,7 +325,12 @@ impl Editor {
                 {
                     self.focused = Some(node.id);
                     scroll_to = Some(node.id);
-                    input.select_track = node.owner;
+                    if self.view == View::Global {
+                        // A result must be readable in a small overview
+                        // (ModularView.Global.cs:341).
+                        self.zoom.set(View::Global, self.zoom.global.max(0.85));
+                    }
+                    select(node, input);
                 }
             }
             if self.no_match {
@@ -354,7 +375,10 @@ impl Editor {
             .filter(|(id, _)| graph.nodes.iter().any(|node| node.id == *id));
         let mut nodes: Vec<_> = if let Some(track) = scope {
             layout.track_nodes(
-                graph.nodes.iter().filter(|node| node.owner == Some(track)),
+                graph
+                    .nodes
+                    .iter()
+                    .filter(|node| node.track() == Some(track)),
                 graph,
             )
         } else {
@@ -387,7 +411,9 @@ impl Editor {
                         max.max(position + placement.size),
                     )
                 });
-        let available = ui.available_size();
+        let home = min;
+        let scale = self.zoom.of(self.view);
+        let available = ui.available_size() / scale;
         let current_scroll = scope.map_or(layout.scroll, |track| {
             layout
                 .track_scrolls
@@ -409,7 +435,11 @@ impl Editor {
         let bounds = nodes.iter().fold(Rect::NOTHING, |r, (_, p)| {
             r.union(Rect::from_min_size(p.position, p.size))
         });
-        let fitted = self.fit && !self.detached && bounds.is_positive();
+        let layer = ui.layer_id();
+        let fitted = self.fit && bounds.is_positive();
+        let end = (max - min + Vec2::splat(16.0) - available).max(Vec2::ZERO);
+        let outside = current_scroll.min_elem() < 0.0 || (current_scroll - end).max_elem() > 1.0;
+        let room = !fitted && (scale != 1.0 || outside);
         let panned = shortcuts::pan(ui, ui.available_rect_before_wrap(), &mut self.panning);
         let mut canvas;
         let mut transform = egui::emath::TSTransform::IDENTITY;
@@ -426,7 +456,19 @@ impl Editor {
             scroll_offset = (half - available * 0.5).max(Vec2::ZERO);
             &mut canvas
         } else {
-            scroll_offset = (scroll_offset - panned).max(Vec2::ZERO);
+            let ui = if scale == 1.0 {
+                ui
+            } else {
+                (canvas, transform) = zoom::canvas(ui, scale);
+                &mut canvas
+            };
+            if room {
+                // Room around the nodes lets every point stay under the pointer.
+                min -= available;
+                max += available;
+                scroll_offset += available;
+            }
+            scroll_offset = (scroll_offset - panned / scale).max(Vec2::ZERO);
             ui
         };
         self.canvas_transform = transform;
@@ -583,10 +625,8 @@ impl Editor {
                         continue;
                     }
                     let device = scope.and_then(|track| {
-                        let NodeId::Device(id) = node.id else {
-                            return None;
-                        };
-                        Some((track, id, graph.devices.get(&id)?))
+                        let (id, controls) = graph.controls(node.id)?;
+                        Some((track, id, controls))
                     });
                     let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
                     let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
@@ -627,7 +667,7 @@ impl Editor {
 
                     let painter = ui.painter();
                     let active = focused.map_or_else(
-                        || selected.is_some() && node.owner == selected,
+                        || selected.is_some() && node.track() == selected,
                         |id| id == node.id,
                     );
                     // ModularView.cs:1456, 1588, 1621
@@ -667,6 +707,8 @@ impl Editor {
                     let mut title = header.shrink2(egui::vec2(8.0, 0.0));
                     if device.is_some() {
                         title.max.x -= 73.0;
+                    } else if graph.modulators.contains_key(&node.id) {
+                        title.max.x -= 22.0;
                     }
                     let text = painter.with_clip_rect(title);
                     text.text(
@@ -707,7 +749,7 @@ impl Editor {
 
                     if header_response.clicked() && !self.panning {
                         self.focused = Some(node.id);
-                        input.select_track = node.owner;
+                        select(node, input);
                     }
                     let [moved, resized] = [&header_response, &grip_response].map(|response| {
                         if self.panning {
@@ -804,6 +846,18 @@ impl Editor {
                                 && jack == Jack::Cv
                                 && graph.cv_devices.contains_key(&node.id)
                         });
+                        // ModularView.Cards.cs:225-247: an instrument keeps the menu of its card.
+                        let menu = (controls.stage != DeviceKind::Instrument)
+                            .then(|| graph.cv_devices.get(&node.id))
+                            .flatten()
+                            .map(|&device| modulate::Card {
+                                names: graph.names.clone(),
+                                track,
+                                id,
+                                device,
+                                ports: graph.cv_ports.get(&device).cloned(),
+                                language,
+                            });
                         let hit = card.add_enabled_ui(device_edits, |ui| {
                             let remove = controls.show(
                                 ui,
@@ -821,19 +875,41 @@ impl Editor {
                                 .max_height(body_height)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    devices.modular_card(
-                                        ui,
-                                        session,
-                                        (track, id, controls.stage, controls.slot),
-                                        language,
-                                        (size, remove, capture_cv),
-                                        &mut input.commands,
-                                    )
+                                    let (hit, choice) = modulate::around(ui, menu, |ui| {
+                                        devices.modular_card(
+                                            ui,
+                                            session,
+                                            (track, id, controls.stage, controls.slot),
+                                            language,
+                                            (size, remove, capture_cv),
+                                            &mut input.commands,
+                                        )
+                                    });
+                                    if let Some(choice) = choice {
+                                        let song = (graph, session);
+                                        self.cv.modulate(ui, song, node, choice, input);
+                                    }
+                                    hit
                                 })
                                 .inner
                         });
                         if let Some((parameter, rect)) = hit.inner {
                             cv_control = Some((node.id, parameter, rect));
+                        }
+                    }
+
+                    let mut readout = rect;
+                    if let Some(&kind) = graph.modulators.get(&node.id) {
+                        ui.add_enabled_ui(device_edits, |ui| {
+                            let keys = cards.shortcuts;
+                            modulators::remove(ui, node, &header_response, keys, language, input);
+                            if scope.is_some() && node.scope.is_none() {
+                                let node = (*node, kind);
+                                modulators::show(ui, session, node, rect, language, input);
+                            }
+                        });
+                        if scope.is_some() && node.scope.is_none() {
+                            readout = modulators::readout(node, rect);
                         }
                     }
 
@@ -846,7 +922,7 @@ impl Editor {
                         self.cv_scopes.draw(
                             ui,
                             node,
-                            rect,
+                            readout,
                             wired,
                             cv_readback,
                             (language, layout.scope_configs.get(&node.id).copied()),
@@ -1174,20 +1250,24 @@ impl Editor {
                 origin
             });
         if let Some(source) = locate {
-            if scope.is_some() && source.owner.is_none() {
+            if scope.is_some() && source.track().is_none() {
                 self.view = View::Global;
             }
-            input.select_track = source.owner;
+            select(source, input);
             self.reveal = Some(source.id);
             self.patch = None;
             ui.ctx().request_repaint();
         }
         self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
+        // The pointer belongs to the panel. The scaled canvas is only a part of it.
+        let hovered = ui
+            .ctx()
+            .rect_contains_pointer(layer, transform * viewport.inner_rect);
         if ui.input(|i| i.pointer.primary_pressed()) {
             self.refusal = None;
         }
         if let Some(refusal) = self.refusal {
-            refusal.show(ui, viewport.inner_rect, language);
+            refusal.show(ui, transform * viewport.inner_rect, language);
         }
         if device_edits
             && let Some(track) = scope
@@ -1195,7 +1275,7 @@ impl Editor {
                 egui::DragAndDrop::payload::<crate::browser::ModularInsert>(ui.ctx())
             && insert.stamp == stamp
             && insert.track == track
-            && ui.rect_contains_pointer(viewport.inner_rect)
+            && hovered
         {
             ui.painter().rect_stroke(
                 viewport.inner_rect,
@@ -1211,11 +1291,16 @@ impl Editor {
             }
         }
         if let Some((id, position)) = palette_node
-            && let Some((_, current)) = nodes.iter().find(|(node, _)| node.id == id)
+            && let Some((node, current)) = nodes.iter().find(|(node, _)| node.id == id)
         {
             let center = position
                 .unwrap_or_else(|| (viewport.inner_rect.center() - viewport.inner).to_pos2());
-            let top_left = center - current.size * 0.5;
+            // The pointer holds the node at its header and ports, not at its settings.
+            let mut half = current.size * 0.5;
+            if node.scope.is_none() {
+                half.y = half.y.min(60.0);
+            }
+            let top_left = center - half;
             let positions = if scope.is_some() {
                 layout.canvas_placements.insert(id);
                 &mut layout.track_positions
@@ -1232,15 +1317,44 @@ impl Editor {
             layout.changed = true;
             ui.ctx().request_repaint();
         }
-        if !fitted && viewport.state.offset != current_scroll {
+        let shown = Rect::from_min_size(
+            (min + viewport.state.offset).to_pos2(),
+            viewport.inner_rect.size(),
+        );
+        zoom::map(ui, transform, viewport.inner_rect, &nodes, shown);
+        let mut scroll =
+            (!fitted).then(|| viewport.state.offset - if room { available } else { Vec2::ZERO });
+        let wheel = hovered
+            .then(|| zoom::wheel(ui))
+            .flatten()
+            .zip(ui.input(|input| input.pointer.latest_pos()))
+            .map(|(factor, at)| (factor, transform.inverse() * at));
+        if let Some((factor, at)) =
+            wheel.or_else(|| Some((zoom_step?, viewport.inner_rect.center())))
+        {
+            let next = zoom::limit(self.view, transform.scaling * factor);
+            let at = at - viewport.inner_rect.min;
+            let point = shown.min.to_vec2() + at;
+            scroll = Some(point - at * (transform.scaling / next) - home);
+            self.zoom.set(self.view, next);
+            self.fit = false;
+            if self.view == View::Global {
+                layout.scale = next;
+                layout.changed = true;
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(scroll) = scroll.filter(|scroll| *scroll != current_scroll) {
             if let Some(track) = scope {
-                layout.track_scrolls.insert(track, viewport.state.offset);
+                layout.track_scrolls.insert(track, scroll);
             } else {
-                layout.scroll = viewport.state.offset;
+                layout.scroll = scroll;
                 layout.changed = true;
             }
         }
         self.cv.show(ui, graph, session, language, input);
+        self.cv
+            .show_link(ui, graph, (device_edits, language), input);
     }
 
     pub(super) fn show_scope_windows(

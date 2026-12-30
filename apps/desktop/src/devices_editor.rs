@@ -789,7 +789,7 @@ impl DeviceEditor {
             playback.rack_hosted_parameters(session)
         });
         self.cv_ports = session.map_or_else(Default::default, |session| {
-            playback.instrument_cv_ports(session)
+            playback.plugin_cv_ports(session)
         });
     }
 
@@ -1726,10 +1726,13 @@ impl DeviceEditor {
         (size, remove, capture_cv): (ModularCardSize, bool, bool),
         commands: &mut Vec<Command>,
     ) -> Option<(usize, egui::Rect)> {
-        let tracks = array(&session.document().manifest()["tracks"]);
-        let node = session
-            .track_index(track)
-            .and_then(|index| tracks.get(index))?;
+        let manifest = session.document().manifest();
+        let tracks = array(&manifest["tracks"]);
+        let node = if track == TrackId::MASTER {
+            &manifest["master"]
+        } else {
+            tracks.get(session.track_index(track)?)?
+        };
         let values = stage_values(node, stage);
         let value = values
             .get(slot)
@@ -1797,6 +1800,9 @@ impl DeviceEditor {
             id, stage, value, ..
         } = card;
         let Chain { session, track, .. } = chain;
+        if self.master_body(ui, card, chain) {
+            return;
+        }
         if size == ModularCardSize::Xs && !is_plugin(card) {
             ui.collapsing(loc("Parameters"), |ui| {
                 let instrument = self

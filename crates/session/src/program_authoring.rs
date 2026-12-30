@@ -459,6 +459,12 @@ impl CustomControls {
         Ok(true)
     }
 
+    pub fn knob(&self, slot: usize) -> Option<&Parameter> {
+        self.parameters
+            .iter()
+            .find(|parameter| usize::from(parameter.slot) == slot)
+    }
+
     pub fn value(&self, row: &Value, parameter: &Parameter) -> f32 {
         row["params"]
             .get(usize::from(parameter.slot))

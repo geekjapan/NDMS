@@ -17,6 +17,7 @@ use super::{StudioInput, index, label, project_tracks, track_name};
 
 mod graph;
 pub(crate) use graph::activity::{Activity, RoutingMeters};
+pub(crate) use graph::modulate;
 
 pub(super) use graph::Editor as RoutingEditor;
 
@@ -64,7 +65,8 @@ pub(super) fn show(
                 ui.label(theme::strong(tr("Modular"), 16.0));
                 if !strips.is_empty() {
                     let picker = ui.label(theme::secondary(tr("Track")));
-                    track_picker(ui, picker.id, &strips, selected, input);
+                    let master = selected_track == Some(TrackId::MASTER);
+                    track_picker(ui, picker.id, &strips, (selected, master), input);
                 }
                 for (view, label) in [
                     (View::Global, tr("Routing graph")),
@@ -93,8 +95,12 @@ pub(super) fn show(
                     .as_mut()
                     .filter(|_| !editor.detached)
                     .and_then(|headers| headers.show(ui, session, input));
-                if let Some(strip) = selected {
-                    ui.push_id(("track-diagram", strip.id), |ui| {
+                let master = selected_track == Some(TrackId::MASTER);
+                if let Some(track) = selected
+                    .map(|strip| strip.id)
+                    .or(master.then_some(TrackId::MASTER))
+                {
+                    ui.push_id(("track-diagram", track), |ui| {
                         editor.show(
                             ui,
                             session,
@@ -210,10 +216,14 @@ fn track_picker(
     ui: &mut Ui,
     id: egui::Id,
     strips: &[Strip<'_>],
-    selected: Option<&Strip<'_>>,
+    (selected, master): (Option<&Strip<'_>>, bool),
     input: &mut StudioInput,
 ) {
-    let name = selected.map_or("Select a track", |strip| &strip.name);
+    let name = match selected {
+        Some(strip) => &strip.name,
+        None if master => "Master",
+        None => "Select a track",
+    };
     ComboBox::from_id_salt("source-track")
         .width(150.0)
         .truncate()
@@ -226,6 +236,9 @@ fn track_picker(
                 {
                     input.select_track = Some(strip.id);
                 }
+            }
+            if ui.selectable_label(master, "Master").clicked() {
+                input.select_master = true;
             }
         })
         .response

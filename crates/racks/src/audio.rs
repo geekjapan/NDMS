@@ -51,6 +51,7 @@ pub struct AudioRack {
     sample_rate: f64,
     ramp_frames: usize,
     readback: Option<RackReadback>,
+    damaged: Vec<crate::DamagedDevice>,
 }
 
 /// The transport a device reads when its own automation splits a rack's call.
@@ -423,6 +424,7 @@ impl AudioRack {
             sample_rate: spec.sample_rate.into(),
             max_block: spec.max_block,
         };
+        let damaged = state.damaged_devices();
         let resolved;
         let state = if state.mappings.is_empty() {
             state
@@ -432,11 +434,17 @@ impl AudioRack {
             resolved = macros;
             &resolved
         };
-        let rack = Self::prepare_applied(state, spec, &mut hosts)?;
+        let mut rack = Self::prepare_applied(state, spec, &mut hosts)?;
         if !hosts.effects.is_empty() || !hosts.custom.is_empty() || !hosts.instruments.is_empty() {
             return Err(RackError::Invalid("unused hosted rack effect binding"));
         }
+        rack.damaged = damaged;
         Ok(rack)
+    }
+
+    /// The devices that play only the readable part of their saved state.
+    pub fn damaged_devices(&self) -> &[crate::DamagedDevice] {
+        &self.damaged
     }
 
     fn prepare_applied(
@@ -616,6 +624,7 @@ impl AudioRack {
             reported,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
             readback: None,
+            damaged: Vec::new(),
             ramp_frames: 0,
             sample_rate: spec.sample_rate,
         })
@@ -767,6 +776,45 @@ impl AudioRack {
             .and_then(|chain| chain.devices.get_mut(slot))
         {
             device.set_parameter(parameter, value);
+        }
+    }
+
+    /// The value from 0 to 1 of a plug-in or Custom control in a chain. Built-in effects
+    /// keep their own ranges and return `None`.
+    pub fn chain_effect_cv_default(
+        &self,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        self.chains
+            .get(chain)?
+            .devices
+            .get(slot)?
+            .cv_default(parameter)
+    }
+
+    /// Reserves a plug-in's control for a cable, with the value it has without the cable.
+    pub fn bind_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, base: f32) {
+        if let Some(AudioChild::Hosted(host)) = self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            host.bind_cv(parameter, base);
+        }
+    }
+
+    /// A cable's value: from 0 to 1 for a plug-in or Custom control.
+    pub fn set_chain_effect_cv(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
+        match self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            Some(AudioChild::Hosted(host)) => host.set_cv(parameter, value),
+            Some(device) => device.set_parameter(parameter, value),
+            None => {}
         }
     }
 
@@ -1034,7 +1082,13 @@ impl AudioRack {
             } else {
                 for (index, chain) in sounding {
                     scratch.copy_from_slice(input);
-                    chain.render(index, scratch, (ctx, sample_rate, readback), offset, sidechain);
+                    chain.render(
+                        index,
+                        scratch,
+                        (ctx, sample_rate, readback),
+                        offset,
+                        sidechain,
+                    );
                     chain.mix(index, scratch, sum, (compensated, latency), readback);
                 }
             }
@@ -1358,6 +1412,14 @@ impl AudioChild {
             // A removed Custom knob leaves a dormant automation slot.
             Self::Custom(_) => parameter < 64,
             Self::Effect(effect) => effect.automates_parameter(parameter),
+        }
+    }
+
+    pub(crate) fn cv_default(&self, parameter: u32) -> Option<f32> {
+        match self {
+            Self::Hosted(host) => host.cv_default(parameter),
+            Self::Custom(effect) => effect.normalized_parameter(parameter),
+            Self::Bypassed | Self::UnavailableHosted | Self::Effect(_) => None,
         }
     }
 

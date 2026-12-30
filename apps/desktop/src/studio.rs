@@ -16,7 +16,7 @@ pub(crate) use cv::{CvPort, CvPorts};
 mod launcher;
 pub(crate) use launcher::SessionMix;
 mod routing;
-pub(crate) use routing::{Activity, RoutingMeters};
+pub(crate) use routing::{Activity, RoutingMeters, modulate};
 
 const MAX_SCENES: usize = 65_536;
 

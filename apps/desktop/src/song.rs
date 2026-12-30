@@ -654,6 +654,8 @@ pub struct Assets {
     pub(crate) waveform_revision: u64,
     pub waveforms: HashMap<String, Result<Arc<Waveform>, String>>,
     pub validation: Option<Result<u64, String>>,
+    /// Devices that play only the readable part of their saved state.
+    pub(crate) damaged: DamagedDevices,
     pub(crate) export_rack_hosts: Option<Vec<ExportRackHost>>,
     incoming: mpsc::Receiver<AssetResult>,
     cancelled: Arc<AtomicBool>,
@@ -663,7 +665,37 @@ pub struct Assets {
 
 enum AssetResult {
     Waveform(String, Result<Arc<Waveform>, String>),
-    Validation(Result<u64, String>, Option<Vec<ExportRackHost>>),
+    Validation(Result<Checked, String>, Option<Vec<ExportRackHost>>),
+}
+
+struct Checked {
+    frames: u64,
+    damaged: Vec<String>,
+}
+
+/// The engine's sentences about damaged devices, and whether the window has shown them.
+#[derive(Default)]
+pub(crate) struct DamagedDevices {
+    pub notices: Vec<String>,
+    unread: bool,
+}
+
+impl DamagedDevices {
+    pub fn update(&mut self, notices: &[String]) {
+        if self.notices != notices {
+            self.notices = notices.to_vec();
+            self.unread = !notices.is_empty();
+        }
+    }
+
+    pub fn take_message(&mut self) -> Option<String> {
+        let first = std::mem::take(&mut self.unread).then(|| self.notices.first())??;
+        Some(match self.notices.len() - 1 {
+            0 => first.clone(),
+            1 => format!("{first} One more device is damaged."),
+            more => format!("{first} {more} more devices are damaged."),
+        })
+    }
 }
 
 impl Assets {
@@ -688,6 +720,7 @@ impl Assets {
             waveform_revision: 0,
             waveforms: HashMap::new(),
             validation: None,
+            damaged: DamagedDevices::default(),
             export_rack_hosts: None,
             incoming,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -806,7 +839,10 @@ impl Assets {
                     );
                     renderer.map_err(|error| error.to_string())
                 })
-                .map(|renderer| renderer.duration_frames());
+                .map(|renderer| Checked {
+                    frames: renderer.duration_frames(),
+                    damaged: renderer.damaged_devices().to_vec(),
+                });
             if !cancelled.load(Ordering::Relaxed)
                 && sender
                     .send(AssetResult::Validation(result, export_rack_hosts))
@@ -828,6 +864,10 @@ impl Assets {
                 }
                 AssetResult::Validation(result, export_rack_hosts) => {
                     self.mosaic = MosaicPreparation::default();
+                    let result = result.map(|checked| {
+                        self.damaged.update(&checked.damaged);
+                        checked.frames
+                    });
                     self.validation = Some(result);
                     self.export_rack_hosts = export_rack_hosts;
                 }

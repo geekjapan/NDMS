@@ -512,6 +512,18 @@ impl HostedEffect for RackPlugin {
         self.processor.set_mapped_parameter(index, value);
     }
 
+    fn cv_default(&self, index: u32) -> Option<f32> {
+        self.processor.cv_default(index)
+    }
+
+    fn bind_cv(&mut self, index: u32, base: f32) {
+        self.processor.bind_cv(index, base);
+    }
+
+    fn set_cv(&mut self, index: u32, value: f32) {
+        self.processor.set_cv(index, value);
+    }
+
     fn start_macro_parameter(&mut self, index: u32, value: f32) {
         if !self.direct.contains(&index) {
             self.processor.set_mapped_parameter(index, value);

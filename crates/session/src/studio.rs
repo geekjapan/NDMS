@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod cv_edit;
+mod modulators;
 pub(crate) use cv_edit::apply_cv_edit;
 pub use cv_edit::{CvEdit, CvInput, CvRouteRef, CvRouteSource};
+pub use modulators::ModulatorField;
 
 use crate::{
     DeviceId, DeviceKind, ProjectSession, SessionError, TrackId,
@@ -20,6 +22,16 @@ use crate::{
 pub enum CvOwner {
     Track { track: TrackId },
     Master,
+}
+
+impl From<TrackId> for CvOwner {
+    fn from(track: TrackId) -> Self {
+        if track == TrackId::MASTER {
+            Self::Master
+        } else {
+            Self::Track { track }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,11 +70,17 @@ pub struct CvParameterInfo {
     pub default: f32,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CvDevice {
-    Track { id: DeviceId },
-    Master { index: usize, kind_id: u32 },
+    Track {
+        id: DeviceId,
+    },
+    /// `kind_id` is -1 for a plug-in.
+    Master {
+        index: usize,
+        kind_id: i32,
+    },
 }
 
 impl CvOwner {
@@ -212,8 +230,8 @@ fn parameter(
         },
         None if kind == DeviceKind::Audio => CvDevice::Master {
             index,
-            kind_id: u32::try_from(
-                channel(manifest, None)?["devices"].get(index)?["builtinKind"].as_u64()?,
+            kind_id: i32::try_from(
+                channel(manifest, None)?["devices"].get(index)?["builtinKind"].as_i64()?,
             )
             .ok()?,
         },

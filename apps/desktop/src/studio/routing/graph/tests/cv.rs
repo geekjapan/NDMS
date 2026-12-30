@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Surface, egui, json, project};
-use ndms_session::{DeviceKind, ProjectSession};
+use ndms_session::{CvDevice, DeviceKind, ProjectSession};
 
 #[test]
 fn drag_to_labelled_cv_input_reconnect_and_remove_are_undoable() {
@@ -1031,7 +1031,10 @@ fn a_running_plugin_instrument_offers_its_own_control_names_and_current_values()
         port(2, "Tone", 0.125),
         port(3, "Tone", 0.75),
     ];
-    graph.devices.cv_ports.insert(device, ports.into());
+    graph
+        .devices
+        .cv_ports
+        .insert(CvDevice::Track { id: device }, ports.into());
     graph.frame(&session, vec![]);
     assert!(
         graph
@@ -1164,6 +1167,197 @@ fn shutter_map_offers_pattern_out_only_as_a_source_and_changes_the_synth_audio()
             .iter()
             .any(|(_, node)| node.label() == Some("Pattern Out"))
     );
+}
+
+#[test]
+fn a_running_plugin_effect_on_a_track_and_the_master_offers_names_and_values() {
+    use crate::studio::CvPort;
+
+    let document = project(json!([{
+        "type":0, "name":"Track", "modulators":[{"id":3,"kind":4}],
+        "devices":[{"builtinKind":-1,"pluginId":"vst3:4e444d53544553544e4f544556335431","pluginName":"Synthetic"}]
+    }]));
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["devices"] = json!([
+        {"builtinKind":-1,"pluginId":"vst3:4e444d53544553544e4f544556335431","pluginName":"Master Synth"}
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track_device = session
+        .device_id(session.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let master_device = CvDevice::Master {
+        index: 0,
+        kind_id: -1,
+    };
+    let mut graph = Surface::new(&session);
+    assert!(!graph.has("Synthetic · CV parameter input"), "not loaded");
+    assert!(
+        !graph.has("Master Synth · CV parameter input"),
+        "not loaded"
+    );
+
+    let port = |index, name: &str, value| CvPort {
+        index,
+        name: name.into(),
+        value,
+    };
+    let ports = [
+        port(0, "Level", 0.5),
+        port(2, "Tone", 0.125),
+        port(3, "Tone", 0.75),
+    ];
+    graph
+        .devices
+        .cv_ports
+        .insert(CvDevice::Track { id: track_device }, ports.into());
+    graph
+        .devices
+        .cv_ports
+        .insert(master_device, [port(0, "Drive", 0.25)].into());
+    graph.frame(&session, vec![]);
+
+    // Plug-in effects are targets only, never CV sources.
+    assert!(!graph.has("Synthetic · CV out"));
+    assert!(!graph.has("Master Synth · CV out"));
+
+    assert!(
+        graph
+            .patch(
+                &session,
+                "Macro 3 · CV out",
+                "Synthetic · CV parameter input"
+            )
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let add = graph.click(&session, "Tone (2)");
+    assert_eq!(add.commands.len(), 1);
+    session.apply(session.stamp(), &add.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([{"source":3,"targetTrack":-1,"device":0,"param":3,"base":0.75}])
+    );
+
+    graph.frame(&session, vec![]);
+    assert!(
+        graph
+            .patch(
+                &session,
+                "Macro 3 · CV out",
+                "Master Synth · CV parameter input"
+            )
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let add_master = graph.click(&session, "Drive");
+    assert_eq!(add_master.commands.len(), 1);
+    session
+        .apply(session.stamp(), &add_master.commands)
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"][1],
+        json!({"source":3,"targetTrack":-2,"device":0,"param":0,"base":0.25})
+    );
+
+    // The routing list shows the plug-in parameter names while loaded.
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    assert!(graph.has("Macro 3 → Track / Synthetic · Tone"));
+    assert!(graph.has("Macro 3 → Master / Master Synth · Drive"));
+
+    // An unloaded plug-in keeps its cables, falls back to Parameter N, and can be removed.
+    graph.devices.cv_ports.clear();
+    graph.frame(&session, vec![]);
+    assert!(graph.has("Macro 3 → Track / Synthetic · Parameter 4"));
+    assert!(graph.has("Macro 3 → Master / Master Synth · Parameter 1"));
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Synthetic · CV in");
+    graph.frame(&session, vec![]);
+    graph.node("CV depth · Macro 3 → Parameter 4");
+    let remove = graph.click(&session, "Remove CV");
+    session.apply(session.stamp(), &remove.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_custom_audio_and_midi_effect_offer_named_knobs_in_the_cv_picker() {
+    use ndms_session::Command;
+
+    let mut session = ProjectSession::new(project(json!([{
+        "type":1, "name":"Track", "instrument":{"kind":6}, "modulators":[{"id":3,"kind":4}]
+    }])));
+    let track = session.track_id(0).unwrap();
+    for (kind, source) in [
+        (
+            DeviceKind::Audio,
+            "export default device({name:'Trim',params:{gain:percent(50),level:number(1,0,4)},\
+             process(l,r){return [l*gain*level,r*gain*level];}});",
+        ),
+        (
+            DeviceKind::Midi,
+            "export default device({name:'Lift',kind:'midi',params:{shift:percent(50)},\
+             onNote(n){send({...n,pitch:n.pitch+shift*12});}});",
+        ),
+    ] {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertCustomDevice {
+                    track: Some(track),
+                    kind,
+                    index: 0,
+                    source: source.into(),
+                    samples: vec![],
+                }],
+            )
+            .unwrap();
+    }
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"][0]["devices"][0]["name"] = json!("Trim");
+    manifest["tracks"][0]["midiEffects"][0]["name"] = json!("Lift");
+    let mut session =
+        ProjectSession::new(session.document().clone().with_manifest(manifest).unwrap());
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    assert!(!graph.has("Trim · CV out"));
+    assert!(!graph.has("Lift · CV out"));
+
+    assert!(
+        graph
+            .patch(&session, "Macro 3 · CV out", "Trim · CV parameter input")
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let add_audio = graph.click(&session, "level");
+    assert_eq!(add_audio.commands.len(), 1);
+    session.apply(session.stamp(), &add_audio.commands).unwrap();
+    graph.frame(&session, vec![]);
+
+    assert!(
+        graph
+            .patch(&session, "Macro 3 · CV out", "Lift · CV parameter input")
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let add_midi = graph.click(&session, "shift");
+    assert_eq!(add_midi.commands.len(), 1);
+    session.apply(session.stamp(), &add_midi.commands).unwrap();
+
+    let links = &session.document().manifest()["tracks"][0]["cvLinks"];
+    assert_eq!(links[0]["base"], 0.25);
+    assert_eq!(links[1]["targetKind"], 2);
+    assert_eq!(links[1]["base"], 0.5);
+
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
 }
 
 #[test]

@@ -165,7 +165,11 @@ fn open(panel: &Panel<'_>, saved: Saved<'_>) -> Option<LoopFile<Box<dyn Input>>>
         Saved::Bundle(reference) => reference,
         Saved::Rack(bytes) => {
             let size = bytes.len() as u64;
-            return LoopFile::new(Box::new(Cursor::new(Arc::clone(bytes))), size);
+            return LoopFile::new(
+                Box::new(Cursor::new(Arc::clone(bytes))) as Box<dyn Input>,
+                size,
+            )
+            .or_else(|| readable(bytes));
         }
     };
     if !reference.replace('\\', "/").starts_with("plugin-states/") {
@@ -176,9 +180,20 @@ fn open(panel: &Panel<'_>, saved: Saved<'_>) -> Option<LoopFile<Box<dyn Input>>>
         .document()
         .resolve_bundle_file(reference)
         .ok()?;
-    let file = File::open(path).ok()?;
+    let file = File::open(&path).ok()?;
     let size = file.metadata().ok()?.len();
-    LoopFile::new(Box::new(BufReader::new(file)), size)
+    LoopFile::new(Box::new(BufReader::new(file)) as Box<dyn Input>, size).or_else(|| {
+        let limit = ndms_project::MAX_STATE_BYTES as u64;
+        let bytes = (size <= limit).then(|| std::fs::read(path).ok())??;
+        readable(&bytes)
+    })
+}
+
+/// A damaged loop shows the part that plays.
+fn readable(bytes: &[u8]) -> Option<LoopFile<Box<dyn Input>>> {
+    let readable = ndms_effects::recover_state(15, bytes)?;
+    let size = readable.len() as u64;
+    LoopFile::new(Box::new(Cursor::new(readable)), size)
 }
 
 struct LoopFile<R> {

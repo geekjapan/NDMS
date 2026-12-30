@@ -527,6 +527,13 @@ impl ProjectDocument {
         self.staged_states.get(reference)?.bytes()
     }
 
+    /// The song names this state file, and its folder no longer has it.
+    pub fn lacks_state_file(&self, reference: &str) -> bool {
+        self.bundle.is_some()
+            && !self.staged_states.contains_key(reference)
+            && matches!(self.state_on_disk(reference), Ok(None))
+    }
+
     /// Yields one result per reference, including failures to write a retained state.
     pub fn staged_plugin_states(
         &self,

@@ -86,7 +86,7 @@ fn land(source: &Source, target: Target, master: bool) -> Outcome {
     Ok((rows, plan.confirmation))
 }
 
-/// Every different result of dropping an equalizer somewhere on the chain, from top to bottom.
+/// Every different result of dropping an equalizer somewhere on the chain, from left to right.
 fn sweep(master: bool) -> Vec<Outcome> {
     let session = song();
     let track = owner(&session, master);
@@ -95,7 +95,7 @@ fn sweep(master: bool) -> Vec<Outcome> {
     let mut editor = DeviceEditor::default();
     let mut frame = |events: Vec<Event>| {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 1200.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2400., 400.))),
             events,
             ..Default::default()
         };
@@ -114,10 +114,10 @@ fn sweep(master: bool) -> Vec<Outcome> {
         modifiers: Modifiers::NONE,
     };
     // Outside the panel, so that the press touches no control.
-    let away = pos2(699., 1199.);
+    let away = pos2(2399., 399.);
     let mut outcomes: Vec<Outcome> = Vec::new();
-    for step in 0..75 {
-        let at = pos2(300., 8. + 16. * step as f32);
+    for step in 0..145 {
+        let at = pos2(8. + 16. * step as f32, 130.);
         frame(vec![Event::PointerMoved(away), button(away, true)]);
         let drag = Drag {
             stamp: session.stamp(),
@@ -156,8 +156,8 @@ fn an_effect_lands_between_or_replaces_master_cards_like_track_cards() {
         Some(vec![1, 3, 5, 2]),
         Some(vec![1, 5, 2]),
         Some(vec![3, 1, 5, 2]),
-        // A rack is not replaced by a drop.
-        None,
+        // DeviceInsertService.Place (506-519) replaces any card, including a rack.
+        Some(vec![3, 1, 2]),
         Some(vec![3, 5, 1, 2]),
         Some(vec![3, 5, 1]),
         Some(vec![3, 5, 2, 1]),

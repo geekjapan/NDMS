@@ -19,6 +19,7 @@ use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, exp_map,
     expression_coeff, pitch_ratio, rate, steps, velocity,
 };
+use crate::recovery::{Reader, checked, intact, recover_parameters};
 use crate::scope::{MOSAIC_SCOPE_VALUES, SynthScope};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
@@ -1469,6 +1470,45 @@ pub(crate) fn read_state(state: &[u8]) -> Result<(&[u8], &str), InstrumentError>
     }
     let text = std::str::from_utf8(text).map_err(|_| INVALID)?;
     Ok((parameters, text))
+}
+
+/// Reads what Mosaic::setState reads (Mosaic.cpp 190-215 and MosaicProgram.cpp 27-116).
+pub(crate) fn recover_state(bytes: &[u8]) -> Option<Vec<u8>> {
+    let is_readable = |bytes: &[u8]| {
+        read_state(bytes)
+            .is_ok_and(|(params, text)| intact(params, &PARAMETERS) && Program::is_readable(text))
+    };
+    let too_large =
+        |bytes: &[u8]| read_state(bytes).is_ok_and(|(_, text)| Program::exceeds_limits(text));
+    if is_readable(bytes) || too_large(bytes) {
+        return None;
+    }
+    let mut reader = Reader(bytes);
+    if reader.take(4) != Some(b"MOSC") || reader.u32().is_none() {
+        return Some(Vec::new());
+    }
+    let Some(count) = reader.u32() else {
+        return Some(Vec::new());
+    };
+    let stored = (count as usize).saturating_mul(4).min(reader.0.len());
+    let params = recover_parameters(reader.take(stored)?, &PARAMETERS);
+    let text = (stored == count as usize * 4)
+        .then(|| {
+            let size = reader.u32()? as usize;
+            reader.take(size)
+        })
+        .flatten()
+        .map(|text| Program::readable_text(&String::from_utf8_lossy(text)));
+    let state = |text: &str| {
+        let mut state = b"MOSC\x01\x00\x00\x00".to_vec();
+        state.extend((params.len() as u32 / 4).to_le_bytes());
+        state.extend_from_slice(&params);
+        state.extend((text.len() as u32).to_le_bytes());
+        state.extend_from_slice(text.as_bytes());
+        state
+    };
+    let candidates = text.iter().map(String::as_str).chain([""]).map(state);
+    Some(checked(candidates, is_readable))
 }
 
 fn next_random(state: &mut u32) -> u32 {

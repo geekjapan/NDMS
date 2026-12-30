@@ -1292,7 +1292,7 @@ impl Desktop {
                         self.studio.show_modular(
                             ui,
                             &workspace.session,
-                            workspace.selected_track(),
+                            workspace.modular_track(),
                             self.playback.cue_output().as_deref(),
                             language,
                             crate::studio::ModularCards {
@@ -4556,7 +4556,7 @@ fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool, langua
         }
         Some(Ok(_)) => {}
     }
-    for warning in &workspace.song.warnings {
+    for warning in (workspace.song.warnings.iter()).chain(&workspace.assets.damaged.notices) {
         ui.label(
             RichText::new(language.text(warning))
                 .size(12.0)

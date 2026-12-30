@@ -2666,7 +2666,7 @@ fn dragged_custom_presets_wait_for_approval_or_a_script() {
     assert_eq!(state.chains.last().unwrap().effects[0].kind, 28);
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(session(&app).document().manifest(), &before);
-    // A script needs its own review, so a chain and Master do not take it from a preset.
+    // Master does not take a script from a preset, and no chain takes an unreadable state.
     for target in [target, Target::Master] {
         let preset = std::sync::Arc::new(CustomPreset {
             state: vec![1],
@@ -2675,6 +2675,114 @@ fn dragged_custom_presets_wait_for_approval_or_a_script() {
         whole(preset).queue(&ctx, session(&app).stamp(), target);
         app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
         assert_eq!(session(&app).document().manifest(), &before);
+    }
+}
+
+/// Nota drops both on a chain (RackCard.Chains.cs:283-385).
+#[test]
+fn dragged_drum_rack_and_custom_presets_land_on_rack_chains() {
+    use base64::Engine;
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target, WholeDevice};
+    use ndms_racks::RackKind;
+    use ndms_session::preset::{CustomPreset, RackPreset};
+    use std::sync::Arc;
+    let ctx = context();
+    let mut author = ProjectSession::new(ProjectDocument::new());
+    let track = Command::CreateInstrumentTrack { kind: 0 };
+    author.apply(author.stamp(), &[track]).unwrap();
+    let insert = Command::InsertCustomDevice {
+        track: author.track_id(0),
+        kind: DeviceKind::Audio,
+        index: 0,
+        source: "export default device({process(l,r){return [0,0];}});".into(),
+        samples: vec![],
+    };
+    author.apply(author.stamp(), &[insert]).unwrap();
+    let track = author.track_id(0).unwrap();
+    let script = Arc::new(CustomPreset::capture(&author, track, DeviceKind::Audio, 0).unwrap());
+    let kit = |kind, builtin, rack, leaf| {
+        let state = base64::engine::general_purpose::STANDARD
+            .decode(portable_rack(rack, leaf))
+            .unwrap();
+        let read = |program: &str| Ok(program.to_owned());
+        let preset =
+            RackPreset::from_state(kind, builtin, &state, &Default::default(), &mut { read });
+        Source::Whole(WholeDevice::Rack {
+            kind,
+            builtin,
+            preset: Arc::new(preset.unwrap().0),
+        })
+    };
+    let drums = kit(DeviceKind::Instrument, 4, RackKind::Drum, 9);
+    let layers = kit(DeviceKind::Instrument, 3, RackKind::Instrument, 9);
+    let effects = kit(DeviceKind::Audio, 5, RackKind::Audio, 1);
+    let custom = Source::Whole(WholeDevice::Custom {
+        kind: DeviceKind::Audio,
+        preset: script.clone(),
+    });
+    for (builtin, kind) in [(3, RackKind::Instrument), (4, RackKind::Drum)] {
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"Notes","instrument":{"kind":builtin}}
+            ]}),
+            Tab::Presets,
+        );
+        let track = session(&app).track_id(0).unwrap();
+        let device = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let send = |app: &mut Desktop, source: &Source, placement| {
+            let rack = RackTarget {
+                device,
+                outer_chain: None,
+                kind,
+                placement,
+            };
+            let stamp = session(app).stamp();
+            source
+                .clone()
+                .queue(&ctx, stamp, Target::Rack { track, rack });
+            app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
+            if app.modal.is_some() {
+                let modal = desktop_draw(&ctx, app, Vec::new());
+                desktop_draw(&ctx, app, vec![click(&modal, "Replace")]);
+            }
+            session(app).rack_state(device).unwrap()
+        };
+        let free = RackPlacement::NewChain { pad: None };
+        let drum = kind == RackKind::Drum;
+        // A pad cannot hold a rack, and no chain holds the other racks.
+        let empty = send(&mut app, &layers, free);
+        assert!(empty.chains.is_empty());
+        assert!(send(&mut app, &effects, free).chains.is_empty());
+        let state = send(&mut app, &drums, free);
+        assert_eq!(state.chains.len(), usize::from(!drum));
+        let first = if drum {
+            let synth = Source::Builtin(DeviceKind::Instrument, 0);
+            send(&mut app, &synth, free)
+        } else {
+            let nested = state.chains[0].instrument.payload.rack().unwrap();
+            assert_eq!(nested.chains[0].instrument.kind, 9);
+            state
+        };
+        let before = session(&app).document().manifest().clone();
+        let state = send(&mut app, &custom, RackPlacement::Chain(0));
+        assert_eq!(state.chains[0].instrument, first.chains[0].instrument);
+        let child = &state.chains[0].effects[0];
+        assert_eq!(child.payload.bytes().unwrap(), script.state);
+        assert!(!app.playback.has_remembered_custom_approvals());
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        if !drum {
+            // The kit takes the place of a sound after a question.
+            let synth = Source::Builtin(DeviceKind::Instrument, 0);
+            send(&mut app, &synth, free);
+            let state = send(&mut app, &drums, RackPlacement::Chain(1));
+            assert_eq!(state.chains.len(), 2);
+            let nested = state.chains[1].instrument.payload.rack().unwrap();
+            assert_eq!(nested.chains[0].instrument.kind, 9);
+        }
     }
 }
 

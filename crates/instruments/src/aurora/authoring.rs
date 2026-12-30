@@ -237,7 +237,7 @@ pub fn store_track_state(
     Ok(())
 }
 
-fn encode(params: &[u8], slots: [StoredSlot<'_>; 2], force_trailer: bool) -> Vec<u8> {
+pub(super) fn encode(params: &[u8], slots: [StoredSlot<'_>; 2], force_trailer: bool) -> Vec<u8> {
     let mut bytes = params.to_vec();
     if !force_trailer
         && slots

@@ -15,6 +15,7 @@ use super::sequence::{
 };
 use crate::InstrumentError;
 use crate::dsp::steps;
+use crate::recovery::{Reader, checked};
 
 pub const KIND: i32 = REGISTRATION.kind;
 
@@ -204,6 +205,30 @@ impl PresetPatterns {
 pub struct TwinProgram {
     bytes: Vec<u8>,
     edited: bool,
+}
+
+/// Reads what Twin::setState reads (Twin.cpp 757-804 and TwinSeq.cpp 86-107).
+pub(crate) fn recover_state(bytes: &[u8]) -> Option<Vec<u8>> {
+    if read_state(Some(bytes)).is_ok() {
+        return None;
+    }
+    let mut reader = Reader(bytes);
+    if reader.take(4) != Some(b"TWN1") {
+        return Some(Vec::new());
+    }
+    let Some(count) = reader.u32().map(|count| count as usize) else {
+        return Some(Vec::new());
+    };
+    // Patterns follow the declared controls. Damaged ones leave the empty pattern set, so the
+    // state needs only the controls that are left (a valid pattern block is never damaged here).
+    let stored = count.min(reader.0.len() / 4);
+    let controls = reader.take(stored * 4)?;
+    let mut values = default_values();
+    apply_parameters(&mut values, controls, count == LEGACY_COUNT);
+    let mut state = b"TWN1".to_vec();
+    state.extend((COUNT as u32).to_le_bytes());
+    state.extend(values.into_iter().flat_map(f32::to_le_bytes));
+    Some(checked([state], |bytes| read_state(Some(bytes)).is_ok()))
 }
 
 impl TwinProgram {

@@ -9,6 +9,8 @@ pub(crate) mod midi_learn;
 mod sampler;
 pub(crate) use sampler::install_pad_sampler;
 
+use std::sync::Arc;
+
 use ndms_racks::{Child, Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
 
@@ -152,7 +154,7 @@ pub enum RackEdit {
     SetHostedEffectState {
         device: DeviceId,
         plugin_id: crate::PluginId,
-        expected_state: std::sync::Arc<[u8]>,
+        expected_state: Arc<[u8]>,
         bytes: Vec<u8>,
     },
     RemoveChild {
@@ -249,6 +251,18 @@ pub enum RackEdit {
         chain: usize,
         preset: crate::PreparedFactoryMosaicPreset,
     },
+    /// Replace the instrument of a chain with the Drum Rack of a preset.
+    #[serde(skip)]
+    LoadDrumRackPreset {
+        chain: usize,
+        preset: Arc<crate::preset::RackPreset>,
+    },
+    /// Add a Custom audio effect with its script to the end of a chain.
+    #[serde(skip)]
+    AddCustomPreset {
+        chain: usize,
+        preset: Arc<crate::preset::CustomPreset>,
+    },
     EditMosaic {
         chain: usize,
         edit: crate::MosaicEdit,
@@ -322,6 +336,16 @@ pub(crate) fn apply(
     outer_chain: Option<usize>,
     edit: &RackEdit,
 ) -> Result<(), SessionError> {
+    if let RackEdit::LoadDrumRackPreset { chain, .. } = *edit {
+        // The old instrument leaves with its links, samples and approvals, even for the same kit.
+        for instrument_kind in [-1, 4] {
+            let edit = RackEdit::SetChainInstrument {
+                chain,
+                instrument_kind,
+            };
+            apply(batch, id, outer_chain, &edit)?;
+        }
+    }
     let position = device::Location::resolve(&batch.ids, id)?;
     let mut root = rack_edit::read_at(&batch.document, position.node(&batch.manifest), position)?;
     let devices = rack_edit::children::before(edit, &root);
@@ -773,6 +797,20 @@ pub(crate) fn apply(
         }
         RackEdit::LoadMosaicPreset { chain, preset } => {
             reset_slots = preset.install_in_rack(batch, position.track()?, rack, *chain)?;
+            true
+        }
+        RackEdit::LoadDrumRackPreset { chain, preset } => {
+            let position = position.track()?;
+            crate::device::preset::fill_nested_drum(batch, position, rack, *chain, preset)?;
+            true
+        }
+        RackEdit::AddCustomPreset { chain, preset } => {
+            if rack.kind == RackKind::Midi {
+                return Err(SessionError::InvalidEdit("expected an audio effect chain"));
+            }
+            let child = crate::device::preset::rack_child(batch, preset)?;
+            let index = chain::at_mut(rack, *chain)?.effects.len();
+            rack.insert_child(*chain, false, index, child)?;
             true
         }
         RackEdit::EditMosaic { chain, edit } => {

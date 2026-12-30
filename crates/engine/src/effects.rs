@@ -426,7 +426,8 @@ impl Effects {
             tails: self.tails.iter().map(|_| Vec::new()).collect(),
             held_beat: None,
             held_from: 0,
-            segment_end: [0; 2],
+            segments: [HostCall::default(); 2],
+            segment_frame: u64::MAX,
             master_keyed: false,
             offline: false,
             sleep_inhibited: None,
@@ -687,11 +688,89 @@ impl Effects {
         strip.get(id.slot?)?.as_ref()
     }
 
-    pub(crate) fn custom_cv_value(&self, id: EffectId, parameter: u32) -> Option<f32> {
-        let Insert::Custom(custom) = self.insert(id)? else {
-            return None;
+    /// Visit the devices that play only the readable part of their saved state, with the chain
+    /// of one inside a rack.
+    pub(crate) fn damaged_devices(
+        &self,
+        node: NodeId,
+        found: &mut dyn FnMut(Option<&str>, ndms_racks::DamagedKind),
+    ) {
+        let strip = match node {
+            NodeId::Track(track) => self.tracks.get(track),
+            NodeId::Master => Some(&self.master),
         };
-        custom.normalized_parameter(parameter)
+        for insert in strip.into_iter().flatten() {
+            match insert {
+                Some(Insert::Leaf(effect)) => {
+                    if let Some(kind) = effect.damaged_kind() {
+                        found(None, ndms_racks::DamagedKind::Effect(kind));
+                    }
+                }
+                Some(Insert::Rack(rack)) => {
+                    for child in rack.damaged_devices() {
+                        found(Some(&child.chain), child.device);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn is_hosted(&self, id: EffectId, child: Option<(usize, usize)>) -> bool {
+        match (self.insert(id), child) {
+            (Some(Insert::Rack(rack)), Some((chain, slot))) => {
+                rack.is_hosted_chain_effect(chain, slot)
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Some(Insert::Hosted(_)), None) => true,
+            _ => false,
+        }
+    }
+
+    /// The value from 0 to 1 of a plug-in or Custom control. Built-in effects keep their own
+    /// ranges and return `None`.
+    pub(crate) fn cv_default(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        match (self.insert(id)?, child) {
+            (Insert::Rack(rack), Some((chain, slot))) => {
+                rack.chain_effect_cv_default(chain, slot, parameter)
+            }
+            (Insert::Custom(custom), None) => custom.normalized_parameter(parameter),
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Insert::Hosted(hosted), None) => hosted.cv_default(parameter),
+            _ => None,
+        }
+    }
+
+    /// Reserves a plug-in's control for a cable, with the value it has without the cable.
+    pub(crate) fn bind_cv(
+        &mut self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+        base: f32,
+    ) {
+        match (self.insert_mut(id), child) {
+            (Some(Insert::Rack(rack)), Some((chain, slot))) => {
+                rack.bind_chain_effect_cv(chain, slot, parameter, base);
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Some(Insert::Hosted(hosted)), None) => hosted.bind_cv(parameter, base),
+            _ => {}
+        }
     }
 
     fn leaf_effect(&self, id: EffectId) -> Option<&Effect> {
@@ -1145,14 +1224,6 @@ impl Effects {
                 .any(|write| write.effect.node == NodeId::Master)
     }
 
-    /// The segment on `node` and whether tempo changes divide it.
-    fn segment(&self, node: NodeId) -> (HostCall, bool) {
-        let rolling = self.held_beat.is_none();
-        match node {
-            NodeId::Track(_) => (self.segments[0], rolling),
-            NodeId::Master => (self.segments[1], rolling && self.master_segmented()),
-        }
-    }
     pub(crate) fn needs_stopped_idle_render(&self, tracks: &[crate::TrackSource]) -> bool {
         let settling = |tail: &Tail| matches!(tail, Tail::Settling(_));
         if self.tails.iter().flatten().any(settling) {
@@ -1518,7 +1589,7 @@ impl Effects {
             sleep_inhibited: self.sleep_inhibited.as_deref(),
             applied_rack_parameters: &self.applied_rack_parameters,
             cv_writes: &self.cv_writes,
-            segment_end: self.segment_end,
+            segments: self.segments,
             master_segmented,
         }
     }
@@ -1539,7 +1610,7 @@ pub(crate) struct EffectBlock<'a> {
     sleep_inhibited: Option<&'a AtomicBool>,
     applied_rack_parameters: &'a [AppliedRackParameter],
     cv_writes: &'a [AudioCvWrite],
-    segment_end: [u64; 2],
+    segments: [HostCall; 2],
     master_segmented: bool,
 }
 
@@ -1569,12 +1640,12 @@ impl EffectBlock<'_> {
         }
     }
 
-    /// The segment's end on `node` and whether tempo changes divide it.
-    fn segment(&self, node: NodeId) -> (u64, bool) {
+    /// The segment on `node` and whether tempo changes divide it.
+    fn segment(&self, node: NodeId) -> (HostCall, bool) {
         let rolling = self.held_beat.is_none();
         match node {
-            NodeId::Track(_) => (self.segment_end[0], rolling),
-            NodeId::Master => (self.segment_end[1], rolling && self.master_segmented),
+            NodeId::Track(_) => (self.segments[0], rolling),
+            NodeId::Master => (self.segments[1], rolling && self.master_segmented),
         }
     }
 
@@ -1676,6 +1747,13 @@ impl EffectBlock<'_> {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Insert::Hosted(hosted) = effect {
+            for write in self
+                .cv_writes
+                .iter()
+                .filter(|write| write.effect == id && write.child.is_none())
+            {
+                hosted.set_cv(write.parameter, write.value);
+            }
             // SAFETY: the caller guarantees a finished keying track.
             let key = unsafe { effect_sidechain(tracks, key, 0, frames.len()) };
             hosted.process_with_sidechain(frames, start, &[], key);
@@ -1758,7 +1836,7 @@ impl EffectBlock<'_> {
             for write in self.cv_writes.iter().filter(|write| write.effect == id) {
                 match (&mut *effect, write.child) {
                     (Insert::Rack(rack), Some((chain, slot))) => {
-                        rack.set_chain_parameter(chain, slot, write.parameter, write.value);
+                        rack.set_chain_effect_cv(chain, slot, write.parameter, write.value);
                     }
                     (effect, None) => {
                         effect.set_parameter(write.parameter, write.value);
@@ -2218,6 +2296,13 @@ fn prepare_insert(
         // Not opened at all, so a missing file does not matter either.
         _ if !ndms_effects::builtin_reads_state(kind) => None,
         None | Some(Value::Null) => None,
+        // Nota reads a missing file as no state (ProjectService.cs 1642-1646).
+        Some(Value::String(path))
+            if path.replace('\\', "/").starts_with("plugin-states/")
+                && doc.lacks_state_file(path) =>
+        {
+            Some(Vec::new())
+        }
         Some(Value::String(path)) if !path.is_empty() => {
             let limit = if kind == 15 {
                 ndms_project::MAX_STRATA_STATE_BYTES
@@ -2233,7 +2318,7 @@ fn prepare_insert(
             ));
         }
     };
-    Effect::prepare_with_state(device, bytes.as_deref(), sample_rate, MIX_FRAMES)
+    Effect::prepare_saved(device, bytes.as_deref(), sample_rate, MIX_FRAMES)
         .map(|effect| Some(Insert::Leaf(effect)))
         .map_err(|error| effect_error(location, error))
 }

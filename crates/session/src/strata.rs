@@ -318,7 +318,7 @@ fn read_state(
     document: &ndms_project::ProjectDocument,
     node: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    device::read_native_state_with_limit(document, node, MAX_STRATA_STATE_BYTES as u64)
+    device::read_effect_state(document, node, MAX_STRATA_STATE_BYTES as u64)
 }
 
 fn require_strata(node: &Value, kind: DeviceKind) -> Result<(), SessionError> {

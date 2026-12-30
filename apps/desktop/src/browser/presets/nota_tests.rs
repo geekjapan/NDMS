@@ -1009,7 +1009,13 @@ fn plug_in_presets_wait_for_the_plug_in_that_nota_named() {
             preset.link_plugins(&approved);
             assert_eq!(settled(&preset), None);
             assert!(preset.partial && preset.mcp_complete().is_none());
-            assert!(preset.document(&folder.root).unwrap().is_none());
+            // The file says again what it said, for Nota and for a later link.
+            let again = serde_json::to_value(preset.document(&folder.root).unwrap()).unwrap();
+            let members = |name: &str| (again[name].clone(), file[name].clone());
+            for name in ["Type", "PluginId", "StateBase64"] {
+                let (again, first) = members(name);
+                assert_eq!(again, first);
+            }
         }
         preset.link_plugins(std::slice::from_ref(&found));
         assert_eq!(settled(&reopen(&preset)), Some(found.id));
@@ -1139,4 +1145,207 @@ fn an_imported_plug_in_preset_is_offered_once_its_plug_in_is_approved() {
     assert_eq!(count(&reopened), 0);
     reopened.link_plugin_presets(approved);
     assert_eq!(count(&reopened), 1);
+}
+
+/// The state that the VST3 host saves for a plug-in: its identity and both parts of the state.
+fn vst3_state(component: &[u8], controller: &[u8]) -> Vec<u8> {
+    let field = |bytes: &[u8]| [&(bytes.len() as u64).to_le_bytes()[..], bytes].concat();
+    let ndms_plugins::PluginId::Vst3(class) = GAIN else {
+        unreachable!()
+    };
+    let class: String = class.iter().map(|byte| format!("{byte:02X}")).collect();
+    let mut identity = vec![1];
+    for text in [class.as_bytes(), b"Test-Gain", b"NDMS", b"1"] {
+        identity.extend(field(text));
+    }
+    let sections = [
+        (b"IDEN", identity.as_slice()),
+        (b"COMP", component),
+        (b"CONT", controller),
+    ];
+    let sections: Vec<u8> = sections
+        .iter()
+        .flat_map(|(tag, bytes)| [&tag[..], &field(bytes)].concat())
+        .collect();
+    [&b"PHST\x01\0\0\0"[..], &field(&sections)].concat()
+}
+
+/// JUCE's form of the same state, as Nota keeps it. The text holds the bytes 1 2 3 and 9.
+fn nota_state() -> Vec<u8> {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <VST3PluginState>\
+        <IComponent>3.AHv.</IComponent><IEditController>1.I.</IEditController></VST3PluginState>";
+    let size = (xml.len() as u32).to_le_bytes();
+    [b"VC2!", &size[..], xml.as_bytes(), &[0]].concat()
+}
+
+#[test]
+fn plug_in_presets_are_files_that_nota_reads() {
+    // PresetService.cs:33-39 and 106-109 write them, 505-525 and 858-864 apply them.
+    use ndms_plugins::{PluginId, PluginState};
+    let folder = Folder::new();
+    let settings = folder.root.join("settings/ui.json");
+    let mut browser = super::super::BrowserState::default();
+    browser.configure(settings.parent().map(Into::into));
+    let own = vst3_state(&[1, 2, 3], &[9]);
+    let vst2 = PluginId::Vst2(0x4e44_4732);
+    let large = [&b"NDP2\x01"[..], &[1; 40]].concat();
+    let saves = [
+        ("Loud", GAIN, "Test-Gain", own.clone()),
+        ("Echo", vst2, "Echo Box", b"NV2S".to_vec()),
+        ("Nameless", GAIN, "Plug-in", own.clone()),
+        ("Bank", vst2, "Echo Box", large),
+    ];
+    for (name, id, plugin, state) in saves {
+        let state = PluginState::from_bytes(id, state).unwrap();
+        browser
+            .save_plugin_preset(name, DeviceKind::Audio, plugin.into(), state)
+            .unwrap();
+    }
+    let presets = browser.settings_path().unwrap().with_file_name("presets");
+    let text = |name: &str| std::fs::read_to_string(presets.join(name)).unwrap();
+    // Nota cannot find a plug-in without its name, or read a bank that only NDMS keeps.
+    for name in ["Nameless.json", "Bank.json"] {
+        assert!(text(name).contains("stateBase64"));
+    }
+    let echo: Value = serde_json::from_str(&text("Echo.notapreset")).unwrap();
+    assert_eq!(echo["PluginId"], "VST2-Echo Box-0-4e444732");
+    assert_eq!(echo["StateBase64"], base64(b"NV2S"));
+    let file: Value = serde_json::from_str(&text("Loud.notapreset")).unwrap();
+    assert_eq!(
+        [&file["Type"], &file["PluginId"], &file["DeviceName"]],
+        ["plugin-effect", "VST3-Test-Gain-0-4dbb50c4", "Test-Gain"]
+    );
+    assert_eq!(file["BuiltinKind"], -1);
+    assert_eq!(file["StateBase64"], base64(&nota_state()));
+
+    // NDMS gets its own plug-in and state back, bit for bit, without a list of plug-ins.
+    let state = |preset: &Preset| {
+        let state = preset.plugin_state()?;
+        Some((state.plugin_id(), state.as_bytes().to_vec()))
+    };
+    let preset = folder.whole(&file);
+    assert_eq!(state(&preset), Some((GAIN, own)));
+    let again = serde_json::to_value(preset.document(&folder.root).unwrap()).unwrap();
+    assert_eq!(again, file);
+    // Nota's members win when they no longer say the same.
+    let changed = with(file.clone(), json!({"StateBase64": "AAf/"}));
+    assert_eq!(
+        state(&folder.whole(&changed)),
+        Some((GAIN, vec![0, 7, 255]))
+    );
+    let renamed = with(file.clone(), json!({"PluginId": "VST3-Other-0-1"}));
+    assert!(folder.whole(&renamed).plugin.unwrap().is_waiting());
+    for own in [json!(null), json!("text"), json!([{"Id": 1}])] {
+        let mut preset = folder.whole(&with(file.clone(), json!({"NdmsPlugins": own})));
+        assert!(preset.partial);
+        preset.link_plugins(&[plugin(GAIN, "Test-Gain", false)]);
+        assert_eq!(state(&preset), Some((GAIN, nota_state())));
+    }
+}
+
+#[test]
+fn rack_presets_name_their_plug_ins_for_nota() {
+    // RackState.cpp:84 and 110 write the names, 228-233 and 263-273 look them up.
+    let folder = Folder::new();
+    let own = vst3_state(&[1, 2, 3], &[9]);
+    let hosted = |id: &ndms_plugins::PluginId, state: &[u8]| Child {
+        plugin_id: id.to_string(),
+        payload: Payload::Bytes(state.to_vec()),
+        bypassed: true,
+        ..Child::default()
+    };
+    let unknown = ndms_plugins::PluginId::Vst3([7; 16]);
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains = vec![Chain {
+        effects: vec![
+            hosted(&GAIN, &own),
+            hosted(&unknown, &own),
+            hosted(&GAIN, b""),
+        ],
+        ..Chain::default()
+    }];
+    let bytes = state.encode().unwrap();
+    let scripts = Default::default();
+    let mut keep = |program: &str| Ok(program.to_owned());
+    let kind = DeviceKind::Audio;
+    let (rack, _) = RackPreset::from_state(kind, 5, &bytes, &scripts, &mut keep).unwrap();
+    let mut preset = Preset::new("Rack".into(), Family::Audio, 5);
+    preset.rack = Some(PortableRack(Arc::new(rack)));
+    preset.name_plugins(&[plugin(GAIN, "Test-Gain", false)]);
+    let file = serde_json::to_value(preset.document(&folder.root).unwrap()).unwrap();
+    let read = |file: &Value| {
+        let bytes = STANDARD
+            .decode(file["StateBase64"].as_str().unwrap())
+            .unwrap();
+        let state = RackState::decode(RackKind::Audio, &bytes).unwrap();
+        let effects = state.chains[0].effects.iter();
+        effects
+            .map(|child| {
+                (
+                    child.plugin_id.clone(),
+                    child.payload.bytes().unwrap().to_vec(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let nota = "VST3-Test-Gain-0-4dbb50c4";
+    assert_eq!(
+        read(&file),
+        [
+            (nota.to_owned(), nota_state()),
+            // Nobody approved this one here, so its name is not known.
+            (unknown.to_string(), own.clone()),
+            (nota.to_owned(), vec![]),
+        ]
+    );
+    let again = folder.whole(&file);
+    let state = |preset: &Preset| preset.rack.as_ref().unwrap().0.state.clone();
+    assert_eq!(state(&again), state(&preset));
+    let copy = serde_json::to_value(again.document(&folder.root).unwrap()).unwrap();
+    assert_eq!(copy, file);
+}
+
+#[test]
+fn a_preset_file_from_nota_stays_the_same_file_after_its_plug_ins_are_found() {
+    let folder = Folder::new();
+    let mut state = RackState::empty(RackKind::Audio);
+    let hosted = |id: &str| Child {
+        plugin_id: id.into(),
+        payload: Payload::Bytes(nota_state()),
+        ..Child::default()
+    };
+    state.chains = vec![Chain {
+        effects: vec![hosted(NOTA_GAIN), hosted("VST2-Echo Box-5f03-4e444732")],
+        ..Chain::default()
+    }];
+    let rack = json!({"Type": "builtin-effect", "BuiltinKind": 5,
+        "StateBase64": base64(&state.encode().unwrap())});
+    let single = json!({"Type": "plugin-effect", "PluginId": NOTA_GAIN,
+        "StateBase64": base64(&nota_state())});
+    let mut browser = super::super::BrowserState::default();
+    browser.configure(Some(folder.root.join("state")));
+    for (name, file) in [("Rack", rack), ("Single", single)] {
+        let path = folder.root.join(format!("{name}.notapreset"));
+        std::fs::write(&path, file.to_string()).unwrap();
+        browser.import_preset(&path).unwrap();
+    }
+    let settings = browser.settings_path().unwrap();
+    let check = |browser: &super::super::BrowserState| {
+        for preset in &browser.preferences.presets {
+            preset.checked_preset_file(&settings, false).unwrap();
+        }
+    };
+    check(&browser);
+    browser.link_plugin_presets(|| vec![plugin(GAIN, "Test-Gain", false)]);
+    assert!(
+        browser
+            .preferences
+            .presets
+            .iter()
+            .all(|preset| !preset.partial)
+    );
+    check(&browser);
+    let mut reopened = super::super::BrowserState::default();
+    reopened.configure(Some(folder.root.join("state")));
+    check(&reopened);
 }

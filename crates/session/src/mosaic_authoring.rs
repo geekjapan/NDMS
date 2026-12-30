@@ -27,7 +27,7 @@ pub use preset_load::{PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram};
 
 pub(crate) const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PROGRAM_FILES: usize = 4096;
+pub(crate) const MAX_PROGRAM_FILES: usize = 4096;
 
 /// One sample of a Mosaic import, decoded in memory or kept only as a private WAV file.
 #[derive(Clone, Debug)]
@@ -208,7 +208,7 @@ fn track_mosaic_state(
             "track needs a native Mosaic instrument",
         ));
     }
-    crate::device::read_native_state_with_limit(
+    crate::device::read_instrument_state(
         document,
         &node["instrument"],
         (MAX_PROGRAM_BYTES + 4096) as u64,
@@ -1120,7 +1120,7 @@ impl ProjectSession {
                 "track needs a native Mosaic instrument",
             ));
         }
-        let state = crate::device::read_native_state_with_limit(
+        let state = crate::device::read_instrument_state(
             self.document(),
             &track["instrument"],
             max_state_bytes,

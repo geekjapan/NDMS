@@ -613,7 +613,8 @@ fn f1880_palette_user_preset_uses_saved_values_and_rejects_stale_actions() {
                 kind: DeviceKind::Audio,
                 index: 0,
                 display_name: "Synthetic Quiet Trim".into(),
-            }
+            },
+            &[]
         ),
         Ok(true)
     );
@@ -1232,7 +1233,8 @@ fn f1880_palette_user_preset_usage_ranks_browser_hits_and_restores_recent() {
                     kind: DeviceKind::Audio,
                     index: 0,
                     display_name: name.into(),
-                }
+                },
+                &[]
             ),
             Ok(true)
         );

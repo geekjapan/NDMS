@@ -437,7 +437,8 @@ impl Reader<'_> {
     fn rack(&mut self, name: String, family: Family, builtin: i32) -> Result<Preset, String> {
         let kind = family.kind();
         let mut preset = Preset::new(name, family, builtin);
-        let state = self.state_or_empty();
+        let mut state = self.state_or_empty();
+        preset.nota_plugins = self.rack_plugins(kind, builtin, &mut state);
         let mut rack = None;
         if !state.is_empty() {
             let scripts = self.scripts();
@@ -488,6 +489,33 @@ impl Reader<'_> {
             .map_err(|error| error.to_string())?;
         preset.rack = Some(PortableRack(Arc::new(rack)));
         Ok(preset)
+    }
+
+    /// The names that Nota gave the plug-ins of a rack. NDMS puts back what it added for itself.
+    fn rack_plugins(
+        &self,
+        kind: DeviceKind,
+        builtin: i32,
+        state: &mut Vec<u8>,
+    ) -> BTreeMap<usize, String> {
+        let mut names = BTreeMap::new();
+        let mut index = 0;
+        let own = &self.document.own_plugins;
+        let read = RackPreset::map_plugins(kind, builtin, state, &mut |id, state, _| {
+            if ndms_session::NotaPlugin::parse(id).is_some() {
+                names.insert(index, id.clone());
+            }
+            if let Some(own) = own.iter().find(|own| own.index == index) {
+                own.restore(id, state);
+            }
+            index += 1;
+        });
+        if let Ok(read) = read
+            && !own.is_empty()
+        {
+            *state = read;
+        }
+        names
     }
 
     /// PresetService.cs:574-589. The last sample for a chain wins.
@@ -589,12 +617,21 @@ impl Reader<'_> {
 
     /// PresetService.cs:505-525. Placing it needs the plug-in and its usual approval.
     fn plugin(&mut self, name: String, kind: DeviceKind) -> Result<Preset, String> {
-        let state = self.state_or_empty();
-        let id = &self.document.plugin_id;
+        let mut state = self.state_or_empty();
+        let mut id = self.document.plugin_id.clone();
+        if let Some(own) = self.document.own_plugins.first() {
+            own.restore(&mut id, &mut state);
+        }
         let title = Some(self.document.device_name.trim()).filter(|name| !name.is_empty());
-        PortablePlugin::imported(title.unwrap_or("Plug-in").into(), id, state)?
+        let title = title.unwrap_or(plugin::UNNAMED);
+        let mut preset = PortablePlugin::imported(title.into(), &id, state)?
             .preset(name, kind)
-            .ok_or_else(|| UNAVAILABLE.into())
+            .ok_or(UNAVAILABLE)?;
+        if ndms_session::NotaPlugin::parse(&self.document.plugin_id).is_some() {
+            let name = std::mem::take(&mut self.document.plugin_id);
+            preset.nota_plugins.insert(0, name);
+        }
+        Ok(preset)
     }
 }
 

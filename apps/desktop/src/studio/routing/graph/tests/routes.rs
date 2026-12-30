@@ -85,7 +85,12 @@ impl Surface {
             .collect()
     }
 
-    fn choose(&mut self, session: &ProjectSession, caption: &str, choice: &str) -> Vec<Command> {
+    pub(super) fn choose(
+        &mut self,
+        session: &ProjectSession,
+        caption: &str,
+        choice: &str,
+    ) -> Vec<Command> {
         let offered = self.offered(session, caption);
         let Some(&(target, true)) = offered.get(choice) else {
             panic!("{caption} offers {offered:?}, not {choice}");
@@ -93,7 +98,12 @@ impl Surface {
         self.act(session, target, accesskit::Action::Click, None)
     }
 
-    fn enter(&mut self, session: &ProjectSession, name: &str, value: f64) -> Vec<Command> {
+    pub(super) fn enter(
+        &mut self,
+        session: &ProjectSession,
+        name: &str,
+        value: f64,
+    ) -> Vec<Command> {
         let target = self.node(name).0;
         let data = Some(accesskit::ActionData::NumericValue(value));
         self.act(session, target, accesskit::Action::SetValue, data)

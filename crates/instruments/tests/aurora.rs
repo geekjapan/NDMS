@@ -170,11 +170,17 @@ fn embedded_and_bundle_tables_render_the_same_note() {
 }
 
 #[test]
-fn malformed_state_fails_and_held_notes_stop() {
+fn malformed_state_is_reported_and_held_notes_stop() {
     let temp = tempfile::tempdir().unwrap();
     let truncated = &CUSTOM[..CUSTOM.len() - 3];
     let doc = open(temp.path(), truncated, Value::Null, 39);
-    assert!(Instrument::prepare(&doc, &doc.manifest()["tracks"][0], RATE).is_err());
+    let track = &doc.manifest()["tracks"][0];
+    // Nota plays the controls of a song's state whose tables are cut (WavetableParams.cpp 353-425).
+    let damaged = Instrument::prepare(&doc, track, RATE).unwrap();
+    assert!(damaged.state_was_damaged());
+    assert!(
+        Instrument::prepare_with_state(&doc, &track["instrument"], Some(truncated), RATE).is_err()
+    );
 
     let mut extremes = [1.0_f32; 162];
     extremes[63] = 0.0; // Polyphonic patch at maximum unison.
