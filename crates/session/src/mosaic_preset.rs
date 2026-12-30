@@ -230,10 +230,7 @@ impl PreparedFactoryMosaicPreset {
         let samples: Vec<_> = samples.into_iter().map(Into::into).collect();
         if slots.len() != layout.file_references.len()
             || !slots.iter().any(Option::is_some)
-            || slots
-                .iter()
-                .flatten()
-                .any(|&slot| slot >= samples.len())
+            || slots.iter().flatten().any(|&slot| slot >= samples.len())
         {
             return Err(SessionError::InvalidEdit("Invalid Mosaic folder relink"));
         }

@@ -123,9 +123,8 @@ impl Editor {
                     }),
                 }));
             }
-            ui.add(egui::Label::new(NAME).truncate()).on_hover_text(loc(
-                "Blends the loop's end into its start (forward loops)",
-            ));
+            ui.add(egui::Label::new(NAME).truncate())
+                .on_hover_text(loc("Blends the loop's end into its start (forward loops)"));
         });
         ui.horizontal_wrapped(|ui| {
             for (name, help, frames) in [

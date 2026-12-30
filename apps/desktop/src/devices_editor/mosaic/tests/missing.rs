@@ -230,7 +230,10 @@ fn f1273_missing_pack_opens_downloads_and_installs_from_mock_catalog() {
         }
         app.downloads.wait_for_worker_for_test();
     }
-    assert!(installed_audio.is_file(), "mock pack audio was not installed");
+    assert!(
+        installed_audio.is_file(),
+        "mock pack audio was not installed"
+    );
 }
 
 #[test]

@@ -78,7 +78,10 @@ mod tests {
         assert_eq!(layout.zones[1].named_root, None);
 
         let mapped = map_mosaic_files::<InstrumentError>(source, |file| {
-            Ok(Some(format!("{MOSAIC_SAMPLE_PREFIX}{}", usize::from(file.reference.contains("Pad")))))
+            Ok(Some(format!(
+                "{MOSAIC_SAMPLE_PREFIX}{}",
+                usize::from(file.reference.contains("Pad"))
+            )))
         })
         .unwrap();
         let layout = MosaicLayout::read(&mapped).unwrap();

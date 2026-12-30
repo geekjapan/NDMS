@@ -48,24 +48,25 @@ fn f1273_map_keyboard_auditions_inside_a_rack_and_detached_window() {
     let ctx = test_context();
     let mut editor = Editor::default();
     let mut commands = Vec::new();
-    let mut draw = |editor: &mut Editor, ctx: &Context, viewport: ViewportId, events: Vec<Event>| {
-        let mut audition = None;
-        let output = ctx.run(
-            egui::RawInput {
-                viewport_id: viewport,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    editor.show(ui, &session, target, &[], &mut commands, Live::default());
-                });
-                audition = take_audition(ctx, &session);
-            },
-        );
-        (output, audition)
-    };
+    let mut draw =
+        |editor: &mut Editor, ctx: &Context, viewport: ViewportId, events: Vec<Event>| {
+            let mut audition = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    viewport_id: viewport,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        editor.show(ui, &session, target, &[], &mut commands, Live::default());
+                    });
+                    audition = take_audition(ctx, &session);
+                },
+            );
+            (output, audition)
+        };
 
     // Find the keyboard area under the zone map plot.
     let (initial, _) = draw(&mut editor, &ctx, ViewportId::ROOT, vec![]);
@@ -167,11 +168,7 @@ fn f1273_mini_card_shows_zone_count_and_ram_usage() {
         .iter()
         .find(|r| r.kind == KIND)
         .unwrap();
-    let view_index = reg
-        .parameters
-        .iter()
-        .position(|p| p.id == "view")
-        .unwrap();
+    let view_index = reg.parameters.iter().position(|p| p.id == "view").unwrap();
     let mut values: Vec<f32> = reg.parameters.iter().map(|p| p.default).collect();
     values[view_index] = 1.0;
     let mut loaded = read_mosaic_program(
@@ -218,7 +215,12 @@ fn f1273_mini_card_shows_zone_count_and_ram_usage() {
             .iter()
             .any(|(_, node)| node.label().or(node.value()) == Some(text))
     };
-    let expected_layers = h.session.mosaic_layout(h.track).unwrap().summary.velocity_layers;
+    let expected_layers = h
+        .session
+        .mosaic_layout(h.track)
+        .unwrap()
+        .summary
+        .velocity_layers;
     assert_eq!(expected_layers, 2);
     assert!(has("4 zones · 2 layers"));
     assert!(has("2.5\u{2009}MB"));

@@ -53,8 +53,8 @@ pub use mosaic::{
     MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout,
     MosaicZoneSample, map_mosaic_files, mosaic_bundle_sample_index, mosaic_escape_field,
     mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
-    mosaic_program_with_named_roots, mosaic_program_with_samples, mosaic_zone_layout, read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample,
-    with_mosaic_program,
+    mosaic_program_with_named_roots, mosaic_program_with_samples, mosaic_zone_layout,
+    read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample, with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,

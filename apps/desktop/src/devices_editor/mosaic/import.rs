@@ -422,7 +422,10 @@ pub(super) fn show(
                 let summary = if info.ignored.is_empty() {
                     base
                 } else {
-                    tr.format("{0}; ignored: {1}", &[&base, &picker::ignored(&info.ignored)])
+                    tr.format(
+                        "{0}; ignored: {1}",
+                        &[&base, &picker::ignored(&info.ignored)],
+                    )
                 };
                 ui.add(egui::Label::new(egui::RichText::new(&summary).small()).truncate())
                     .on_hover_text(summary);

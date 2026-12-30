@@ -270,9 +270,7 @@ impl Downloads {
             catalog
                 .packages()
                 .iter()
-                .find(|package| {
-                    package.key.kind == Kind::SamplePack && package.key.id == pack_id
-                })
+                .find(|package| package.key.kind == Kind::SamplePack && package.key.id == pack_id)
                 .map(|package| package.key.clone())
         });
         if let Some(key) = matched {
