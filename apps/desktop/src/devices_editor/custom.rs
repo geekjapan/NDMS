@@ -1020,12 +1020,12 @@ fn edit_source(
             reverted = true;
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(
+                    RichText::new(loc(
                         "This device's saved source changed during editing. Keep editing against the current version, or discard the draft.",
-                    )
+                    ))
                     .color(WARNING),
                 );
-                if ui.button("Keep editing against current").clicked() {
+                if ui.button(loc("Keep editing against current")).clicked() {
                     draft.baseline_source = current_saved;
                     draft.stamp = selection.stamp;
                     reverted = false;
@@ -1105,9 +1105,9 @@ fn edit_source(
             let review = ui
                 .add_enabled(!reverted, egui::Button::new("Review and apply…"))
                 .on_hover_text(if kind == Kind::Midi {
-                    "Validate the draft, then review its source before approving it for this project. Shortcut: Ctrl+S."
+                    loc("Validate the draft, then review its source before approving it for this project. Shortcut: Ctrl+S.")
                 } else {
-                    "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved. Shortcut: Ctrl+S."
+                    loc("Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved. Shortcut: Ctrl+S.")
                 })
                 .clicked();
             (ui.button("Discard draft").clicked(), review || shortcut_apply)
@@ -1257,7 +1257,7 @@ fn source_text(
                 .collect();
             if !matches.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::secondary("Complete:"));
+                    ui.label(theme::secondary(loc("Complete:")));
                     for candidate in matches {
                         if ui.small_button(&candidate).clicked() {
                             let mut next =

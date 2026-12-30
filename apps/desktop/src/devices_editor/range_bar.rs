@@ -227,8 +227,7 @@ pub(super) fn bar(
         drag
     });
     let canceled = ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
-    let mut drag =
-        previous.filter(|d| d.stamp == stamp && frame.saturating_sub(d.frame) <= 1);
+    let mut drag = previous.filter(|d| d.stamp == stamp && frame.saturating_sub(d.frame) <= 1);
     if canceled {
         if let Some(active) = &mut drag {
             active.canceled = true;
@@ -284,7 +283,9 @@ pub(super) fn bar(
     let mut released = None;
     if let Some(mut drag) = drag {
         if drag.canceled {
-            if response.is_pointer_button_down_on() || response.dragged_by(egui::PointerButton::Primary) {
+            if response.is_pointer_button_down_on()
+                || response.dragged_by(egui::PointerButton::Primary)
+            {
                 drag.frame = frame;
                 ui.data_mut(|data| data.insert_temp(key, drag));
             }

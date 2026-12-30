@@ -825,7 +825,10 @@ fn f1014_tempo_point_drag_moves_to_pointer_value_and_shift_fine_tunes() {
         ],
         Modifiers::NONE,
     );
-    ui.frame(vec![Event::PointerMoved(grab + vec2(0.0, 10.0))], Modifiers::NONE);
+    ui.frame(
+        vec![Event::PointerMoved(grab + vec2(0.0, 10.0))],
+        Modifiers::NONE,
+    );
     ui.frame(vec![Event::PointerMoved(fine_target)], Modifiers::SHIFT);
     ui.frame(
         vec![pointer(

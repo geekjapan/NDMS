@@ -10,6 +10,7 @@ use ndms_session::{Command, ProjectSession};
 use serde_json::{Value, json};
 
 use crate::custom_devices::{Device, Review};
+use crate::settings::loc;
 use crate::{theme, workspace_ui::project_focus};
 
 mod inspector;
@@ -169,22 +170,22 @@ impl Editor {
             if self.editing {
                 let can_apply = dirty || ui.ctx().memory(|m| m.focused().is_some());
                 let apply = ui
-                    .add_enabled(can_apply, egui::Button::new("Apply card"))
-                    .on_hover_text("Save the edited card layout to the project.");
+                    .add_enabled(can_apply, egui::Button::new(loc("Apply card")))
+                    .on_hover_text(loc("Save the edited card layout to the project."));
                 if project_focus(ui, apply).clicked() {
                     apply_clicked = true;
                 }
                 if telemetry.is_some() {
                     let review = ui
-                        .add_enabled(can_apply, egui::Button::new("Review and apply card…"))
-                        .on_hover_text(
+                        .add_enabled(can_apply, egui::Button::new(loc("Review and apply card…")))
+                        .on_hover_text(loc(
                             "Review and approve the edited card layout without stopping playback.",
-                        );
+                        ));
                     if project_focus(ui, review).clicked() {
                         review_clicked = true;
                     }
                 }
-                let discard = ui.add_enabled(dirty, egui::Button::new("Discard card changes"));
+                let discard = ui.add_enabled(dirty, egui::Button::new(loc("Discard card changes")));
                 if project_focus(ui, discard).clicked() {
                     discard_clicked = true;
                 }
@@ -222,7 +223,9 @@ impl Editor {
                 && !parameters.is_empty()
                 && ui
                     .button("Arrange parameters")
-                    .on_hover_text("Replace the layout with parameter columns. Apply card to save.")
+                    .on_hover_text(loc(
+                        "Replace the layout with parameter columns. Apply card to save.",
+                    ))
                     .clicked();
             let inspection = inspected.and_then(|i| {
                 ui.push_id((device.id, draft_key, i), |ui| {

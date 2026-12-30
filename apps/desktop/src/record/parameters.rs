@@ -632,9 +632,7 @@ impl Desktop {
             .iter()
             .filter(|(stamp, ..)| stamp.generation == session.stamp().generation)
             .filter_map(|(.., held)| match held {
-                Held::Value { command, touch, .. }
-                    if session.playing_lane(command).is_some() =>
-                {
+                Held::Value { command, touch, .. } if session.playing_lane(command).is_some() => {
                     *touch
                 }
                 _ => None,
@@ -673,20 +671,19 @@ impl Desktop {
             let lane = session.playing_lane(command)?;
             ndms_engine::automation_value_at(lane, recorded.unwrap_or(self.playback.beat))
         };
-        let hosted_command = |focus: &crate::devices_editor::HostedFocus| {
-            Command::RecordHostedParameter {
+        let hosted_command =
+            |focus: &crate::devices_editor::HostedFocus| Command::RecordHostedParameter {
                 device: focus.device,
                 plugin: focus.plugin,
                 parameter: focus.parameter,
                 value: focus.normalized,
-            }
-        };
+            };
         // An armed take writes the lane instead of leaving it.
         if recorded.is_some() {
             match press {
                 Press::Value(mut command, _) => {
-                    if let Some(value) = heard(&command)
-                        .or_else(|| Some(session.saved_parameter(&command)? as f32))
+                    if let Some(value) =
+                        heard(&command).or_else(|| Some(session.saved_parameter(&command)? as f32))
                     {
                         set_value(&mut command, value);
                         self.parameter_recording.pressed = Some((stamp, *command));
@@ -792,9 +789,9 @@ impl Desktop {
         };
         if let Some(session) = self.workspace.as_ref().map(|w| &w.session) {
             let generation = session.stamp().generation;
-            self.parameter_recording
-                .held
-                .retain(|(stamp, _, held)| stamp.generation == generation && still_playing(session, held));
+            self.parameter_recording.held.retain(|(stamp, _, held)| {
+                stamp.generation == generation && still_playing(session, held)
+            });
         } else {
             self.parameter_recording.held.clear();
         }
