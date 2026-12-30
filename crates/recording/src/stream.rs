@@ -220,6 +220,61 @@ pub(crate) fn seal(
     Ok((wave, missing))
 }
 
+/// Copy a read-only snapshot of one audio lane's pass up to `frames` into a standalone WAV
+/// without touching the live writer's open file handle (used when one track is disarmed mid-take).
+pub(crate) fn snapshot_lane(
+    path: &Path,
+    pass: u64,
+    lane: usize,
+    frames: u64,
+    config: &RecordingConfig,
+) -> Result<(PathBuf, Vec<Range<u64>>), RecordingError> {
+    let wave = wave_path(path, pass, lane);
+    let width = u64::from(config.audio[lane].channels) * 4;
+    let byte_count = frames.checked_mul(width).ok_or(RecordingError::TakeSize)?;
+    let size = u32::try_from(byte_count).map_err(|_| RecordingError::TakeSize)?;
+    let dest = path.join(format!("disarmed-{lane}-{pass}.wav"));
+    let mut out = BufWriter::with_capacity(64 * 1024, new_file(&dest)?);
+    let header = wav_header(config.sample_rate, (width / 4) as u16, size);
+    at(&dest, out.write_all(&header))?;
+
+    let (present, mut missing) = match fs::symlink_metadata(&wave) {
+        Ok(_) => {
+            let mut source = existing_file(&wave)?;
+            let present = wave_frame_count(at(&wave, source.metadata())?, width)?.min(frames);
+            let gaps = gap_path(&wave);
+            let missing = read_missing(&gaps, present, true)?;
+            if present > 0 {
+                at(&wave, source.seek(SeekFrom::Start(HEADER_BYTES)))?;
+                let mut remaining = present * width;
+                let mut buf = [0u8; 16 * 1024];
+                while remaining > 0 {
+                    let want = (remaining as usize).min(buf.len());
+                    at(&wave, source.read_exact(&mut buf[..want]))?;
+                    at(&dest, out.write_all(&buf[..want]))?;
+                    remaining -= want as u64;
+                }
+            }
+            (present, missing)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (0, Vec::new()),
+        Err(source) => return Err(RecordingError::Io { path: wave, source }),
+    };
+    if present < frames {
+        push_gap(&mut missing, present..frames);
+        let mut remaining = (frames - present) * width;
+        let zeros = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let chunk = (remaining as usize).min(zeros.len());
+            at(&dest, out.write_all(&zeros[..chunk]))?;
+            remaining -= chunk as u64;
+        }
+    }
+    at(&dest, out.flush())?;
+    at(&dest, out.get_ref().sync_all())?;
+    Ok((dest, missing))
+}
+
 fn wave_frame_count(metadata: fs::Metadata, width: u64) -> Result<u64, RecordingError> {
     if !metadata.is_file() {
         return Err(RecordingError::Data(

@@ -56,6 +56,7 @@ struct Shared {
     session_loss: AtomicU64,
     invalid: AtomicU64,
     audio_end: Box<[AtomicU64]>,
+    audio_stop: Box<[AtomicU64]>,
 }
 
 impl Shared {
@@ -76,6 +77,9 @@ impl Shared {
             invalid: AtomicU64::new(0),
             audio_end: (0..config.audio.len())
                 .map(|_| AtomicU64::new(config.start_frame))
+                .collect(),
+            audio_stop: (0..config.audio.len())
+                .map(|_| AtomicU64::new(u64::MAX))
                 .collect(),
         }
     }
@@ -181,7 +185,8 @@ impl AudioInput {
             .max(self.next_frame)
             .max(bounds.start.saturating_add(self.delay));
         self.next_frame = self.next_frame.max(end);
-        let raw_end = end.min(bounds.end.saturating_add(self.delay));
+        let lane_stop = self.shared.audio_stop[self.route].load(Ordering::Acquire);
+        let raw_end = end.min(bounds.end.min(lane_stop).saturating_add(self.delay));
         let start = raw_begin
             .saturating_sub(start_frame)
             .min(frame_count as u64) as usize;
@@ -589,7 +594,32 @@ impl Recorder {
                 .shared
                 .audio_end
                 .iter()
-                .all(|end| end.load(Ordering::Acquire) >= stop)
+                .zip(&self.shared.audio_stop)
+                .all(|(end, cap)| {
+                    let target = stop.min(cap.load(Ordering::Acquire));
+                    target <= bounds.start || end.load(Ordering::Acquire) >= target
+                })
+    }
+
+    /// Stop accepting new audio frames on one lane at `stop_frame` (lock-free, no allocation).
+    pub fn stop_audio_lane(&self, lane: usize, stop_frame: u64) {
+        if let Some(cap) = self.shared.audio_stop.get(lane) {
+            cap.fetch_min(stop_frame, Ordering::AcqRel);
+        }
+    }
+
+    /// Stop one audio lane at `stop_frame`, flush its journal data, and snapshot it as a
+    /// standalone single-lane recording while the rest of the take continues.
+    pub fn finish_audio_lane(
+        &self,
+        lane: usize,
+        stop_frame: u64,
+    ) -> Result<Recording, RecordingError> {
+        self.stop_audio_lane(lane, stop_frame);
+        if !self.flush() {
+            return Err(RecordingError::Worker);
+        }
+        crate::spool::snapshot_audio_lane(&self.directory, lane, stop_frame, self.stats())
     }
 
     /// Wait on a control thread for completed pushes to reach the journal without

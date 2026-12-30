@@ -598,6 +598,31 @@ impl Recording {
         tracks
     }
 
+    /// Exclude audio lanes that were already landed when their tracks were disarmed mid-take.
+    pub fn drop_audio_lanes(&mut self, lanes: &[usize]) {
+        if lanes.is_empty() {
+            return;
+        }
+        let mut keep = vec![true; self.config.audio.len()];
+        for &lane in lanes {
+            if let Some(slot) = keep.get_mut(lane) {
+                *slot = false;
+            }
+        }
+        for take in &mut self.takes {
+            let mut flags = keep.iter();
+            take.audio
+                .retain(|_| *flags.next().expect("one lane per route"));
+        }
+        let mut flags = keep.iter();
+        self.config
+            .audio
+            .retain(|_| *flags.next().expect("one lane per route"));
+        if self.config.audio.is_empty() && self.config.midi.is_empty() && self.events.is_empty() {
+            self.takes.clear();
+        }
+    }
+
     /// Discards the most recent pass from this candidate, retaining recovery files.
     pub fn discard_latest_take(&mut self) -> bool {
         let removed = self.takes.pop().is_some();
@@ -1082,6 +1107,94 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         explicit_take: None,
         stats,
         interrupted: partial,
+        tracks: None,
+        internal_end: None,
+    })
+}
+
+/// Snapshot a single audio lane from an active journal up to `stop_frame` so it can land
+/// immediately when its track is disarmed while the rest of the take continues
+/// (Nota ea4778c2 recording/EngineRecordingAudio.cpp 126-170).
+pub(crate) fn snapshot_audio_lane(
+    directory: &Path,
+    lane: usize,
+    stop_frame: u64,
+    mut stats: CaptureStats,
+) -> Result<Recording, RecordingError> {
+    let JournalConfig {
+        capture: mut config,
+        manual_bpm,
+    } = read_json(&directory.join("config.json"))?;
+    config.validate()?;
+    validate_manual_bpm(manual_bpm)?;
+    let Some(route) = config.audio.get(lane).copied() else {
+        return Err(RecordingError::Data("disarmed audio lane out of range"));
+    };
+    let (mut events, _) = read_events(&directory.join("events.jsonl"), true, &mut stats)?;
+    events.retain(|event| {
+        matches!(event, Event::Tempo { .. } | Event::ProjectTempo(_)) && event.frame() <= stop_frame
+    });
+    if events
+        .iter()
+        .any(|event| matches!(event, Event::ProjectTempo(_)))
+    {
+        config.punch_out = None;
+    }
+    let begin = config.begin();
+    let end = config.end(stop_frame);
+    let audio_dir = stream::audio_dir(directory);
+    let mut single_config = config.clone();
+    single_config.audio = vec![route];
+    single_config.midi.clear();
+    single_config.session_slots = false;
+    if begin >= end {
+        return Ok(Recording {
+            config: single_config,
+            manual_bpm,
+            events,
+            parameters: None,
+            parameter_recovery_issue: None,
+            directory: directory.to_owned(),
+            assets: audio_dir,
+            takes: Vec::new(),
+            explicit_take: None,
+            stats,
+            interrupted: false,
+            tracks: None,
+            internal_end: None,
+        });
+    }
+    let clock = LoopClock::new(config.capture_passes(), config.sample_rate);
+    let laps = clock.laps(end)?;
+    let mut takes = Vec::with_capacity(laps.len());
+    for (range, index) in laps.into_iter().zip(0..) {
+        let capture_start = range.start;
+        let frame_count = range.end - range.start;
+        let (path, gaps) = stream::snapshot_lane(&audio_dir, index, lane, frame_count, &config)?;
+        takes.push(Take {
+            start_frame: clock.lap_position(index).ok_or(RecordingError::TakeSize)?,
+            frame_count,
+            audio: vec![AudioTake {
+                track: route.track,
+                path,
+                missing_frames: gaps.iter().map(|gap| gap.end - gap.start).sum(),
+                gaps,
+            }],
+            capture_start,
+        });
+    }
+    Ok(Recording {
+        config: single_config,
+        manual_bpm,
+        events,
+        parameters: None,
+        parameter_recovery_issue: None,
+        directory: directory.to_owned(),
+        assets: audio_dir,
+        takes,
+        explicit_take: None,
+        stats,
+        interrupted: false,
         tracks: None,
         internal_end: None,
     })

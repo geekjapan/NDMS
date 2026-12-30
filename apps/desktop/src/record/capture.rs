@@ -1188,7 +1188,8 @@ impl Capture {
             midi: midi_routes,
             session_slots: slot.is_none(),
         };
-        let armed_audio = config.audio.iter().map(|route| route.track).collect();
+        let armed_audio: Vec<usize> = config.audio.iter().map(|route| route.track).collect();
+        let audio_lanes = armed_audio.clone();
         let parameter_tempo = (slot.is_none() && !performance).then(|| tempo.clone());
         let mut placement = None;
         let (mut stream, recorder, mut rolling) = if let Some(plan) = rolling {
@@ -1369,7 +1370,7 @@ impl Capture {
                 session,
                 monitoring: false,
                 tempo: Default::default(),
-                edits: Default::default(),
+                edits: live_edit::LiveEdits::with_audio_lanes(audio_lanes),
                 placement,
             },
             output_monitor,
@@ -2238,14 +2239,7 @@ impl Capture {
             && let Some(midi) = &self.midi
             && midi.tracks().any(|id| id == _track)
         {
-            if self.bus.is_none()
-                && self.input.is_none()
-                && self
-                    .rolling
-                    .as_ref()
-                    .is_none_or(|r| r.bus_routes.is_empty())
-                && !midi.tracks().any(|id| id != _track)
-            {
+            if !self.edits.has_open_audio() && !midi.tracks().any(|id| id != _track) {
                 return true;
             }
             let status = self.input.as_ref().map(Input::status);
@@ -2268,6 +2262,71 @@ impl Capture {
             midi.close_track(_track, generation, frame);
         }
         false
+    }
+
+    /// Disarm one audio track during an Arrangement take: stops the take if it is the last open
+    /// lane, otherwise finalizes that lane here so it can land while the other lanes continue
+    /// (Nota ea4778c2 recording/EngineRecordingInputs.cpp 62-66, EngineRecordingAudio.cpp 126-170).
+    pub(super) fn disarm_audio(
+        &mut self,
+        track: ndms_session::TrackId,
+        can_land_now: bool,
+    ) -> DisarmAudio {
+        if !(self.arrangement_beat.is_some() || self.rolling()) {
+            return DisarmAudio::Ignored;
+        }
+        let Some(lane) =
+            self.edits
+                .audio_lanes
+                .iter()
+                .enumerate()
+                .find_map(|(lane, &track_index)| {
+                    (!self.edits.disarmed_audio.contains(&lane)
+                        && self.origin.tracks.get(track_index) == Some(&track))
+                    .then_some(lane)
+                })
+        else {
+            return DisarmAudio::Ignored;
+        };
+        let other_audio = (0..self.edits.audio_lanes.len())
+            .any(|other| other != lane && !self.edits.disarmed_audio.contains(&other));
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let other_midi = self
+            .midi
+            .as_ref()
+            .is_some_and(|midi| midi.tracks().next().is_some());
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let other_midi = false;
+        if !other_audio && !other_midi {
+            return DisarmAudio::StopTake;
+        }
+        let placed = !self.unplaced();
+        if let Some(bus) = &mut self.bus {
+            bus.pump(self.origin.stamp.generation, self.span.punch_in, placed);
+            self.now = bus.end_frame();
+        }
+        let frame = self.current_frame();
+        if !can_land_now || (self.rolling() && !self.recorder.rolling_ready()) {
+            self.recorder.stop_audio_lane(lane, frame);
+            return DisarmAudio::Ignored;
+        }
+        match self.recorder.finish_audio_lane(lane, frame) {
+            Ok(mut recording) => {
+                self.edits.disarmed_audio.push(lane);
+                self.origin.place_tracks(&mut recording);
+                if recording.takes().is_empty() {
+                    DisarmAudio::Ignored
+                } else {
+                    DisarmAudio::Land(Box::new(recording), self.origin.manual_bpm)
+                }
+            }
+            Err(error) => {
+                self.report
+                    .problem
+                    .get_or_insert_with(|| format!("Could not finalize disarmed track: {error}"));
+                DisarmAudio::Ignored
+            }
+        }
     }
 
     pub(super) fn virtual_midi(&mut self, _host_time: u64, _event: ndms_midi::MidiEvent) {
@@ -2638,7 +2697,10 @@ impl Capture {
     }
 
     pub(super) fn arrangement_output_stopped(&mut self, error: Option<&str>) {
-        if self.arrangement_beat.is_none() && self.count_in.is_none() && self.rolling.is_none() {
+        if (self.bus.is_none() || self.arrangement_beat.is_none())
+            && self.count_in.is_none()
+            && self.rolling.is_none()
+        {
             return;
         }
         if let Some(error) = error {
@@ -2878,9 +2940,16 @@ impl Capture {
             recorder: self.recorder,
             end,
             internal_end: self.bus.as_ref().and_then(BusInput::source_end),
+            disarmed_audio: self.edits.disarmed_audio,
             report: self.report,
         }
     }
+}
+
+pub(super) enum DisarmAudio {
+    Ignored,
+    StopTake,
+    Land(Box<ndms_recording::Recording>, Option<f64>),
 }
 
 pub(super) struct Finalize {
@@ -2889,6 +2958,7 @@ pub(super) struct Finalize {
     recorder: Recorder,
     end: u64,
     internal_end: Option<u64>,
+    disarmed_audio: Vec<usize>,
     report: CaptureReport,
 }
 
@@ -2916,6 +2986,9 @@ impl Finalize {
         if let Ok(take) = &mut recording {
             if let Some(end) = self.internal_end {
                 take.end_internal_audio(end);
+            }
+            if !self.disarmed_audio.is_empty() {
+                take.drop_audio_lanes(&self.disarmed_audio);
             }
             self.origin.place_tracks(take);
             let unheard = take.leave_out_unheard_audio();

@@ -13,6 +13,23 @@ pub(super) struct LiveEdits {
     published: Vec<(u64, Vec<usize>)>,
     /// The graph that Session events refer to now, once it is not the one the take started on.
     heard: Option<Vec<usize>>,
+    /// Initial track index in `origin.tracks` for each audio lane of this take.
+    pub(super) audio_lanes: Vec<usize>,
+    /// Audio lane indices already finalized and landed mid-take when their track was disarmed.
+    pub(super) disarmed_audio: Vec<usize>,
+}
+
+impl LiveEdits {
+    pub(super) fn with_audio_lanes(audio_lanes: Vec<usize>) -> Self {
+        Self {
+            audio_lanes,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn has_open_audio(&self) -> bool {
+        (0..self.audio_lanes.len()).any(|lane| !self.disarmed_audio.contains(&lane))
+    }
 }
 
 impl Capture {

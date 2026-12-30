@@ -70,38 +70,100 @@ impl Desktop {
             let Some(index) = session.track_index(track) else {
                 return false;
             };
-            if !matches!(rows[index]["type"].as_u64().unwrap_or(0), 0 | 1) {
+            let kind = rows[index]["type"].as_u64().unwrap_or(0);
+            if !matches!(kind, 0 | 1) {
                 return false;
             }
-            if !value && rows[index]["armed"] == true && rows[index]["type"] != 1 {
-                self.status("Stop the audio recording before disarming its input.");
-                return true;
-            }
-            updates.push((track, index, value));
+            updates.push((track, index, kind, value));
         }
-        let pending = self
-            .recording
-            .pending_arms
-            .get_or_insert_with(|| PendingArms {
-                generation: stamp.generation,
-                tracks: BTreeMap::new(),
-            });
+        let can_land_now = self.take_allows_edits();
+        let slot_take = self.recording.slot_take_in_progress();
         let mut stop = false;
-        for (track, index, value) in updates {
-            if !value && let Phase::Capturing(capture) = &mut self.recording.phase {
-                stop |= capture.disarm_midi(track);
+        let mut stop_slots = Vec::new();
+        let mut land_now = Vec::new();
+        {
+            let pending = self
+                .recording
+                .pending_arms
+                .get_or_insert_with(|| PendingArms {
+                    generation: stamp.generation,
+                    tracks: BTreeMap::new(),
+                });
+            for (track, index, kind, value) in updates {
+                if !value {
+                    if slot_take {
+                        if kind == 0 {
+                            stop_slots.push(track);
+                        }
+                    } else if let Phase::Capturing(capture) = &mut self.recording.phase {
+                        if kind == 1 {
+                            stop |= capture.disarm_midi(track);
+                        } else {
+                            match capture.disarm_audio(track, can_land_now) {
+                                super::capture::DisarmAudio::StopTake => stop = true,
+                                super::capture::DisarmAudio::Land(take, manual_bpm) => {
+                                    land_now.push((*take, manual_bpm));
+                                }
+                                super::capture::DisarmAudio::Ignored => {}
+                            }
+                        }
+                    }
+                }
+                if value == (rows[index]["armed"] == true) {
+                    pending.tracks.remove(&track);
+                } else {
+                    pending.tracks.insert(track, value);
+                }
             }
-            if value == (rows[index]["armed"] == true) {
-                pending.tracks.remove(&track);
-            } else {
-                pending.tracks.insert(track, value);
-            }
+        }
+        for track in stop_slots {
+            self.end_slot_captures(Some(track), false);
+        }
+        for (take, manual_bpm) in land_now {
+            self.land_disarmed_audio(ctx, take, manual_bpm);
         }
         if stop {
             self.recording_action(RecordingAction::Stop, ctx);
         }
         ctx.request_repaint();
         true
+    }
+
+    /// Land one disarmed audio lane immediately into the open project while the rest of the take
+    /// keeps recording (Nota ea4778c2 recording/EngineRecordingAudio.cpp 126-170).
+    fn land_disarmed_audio(
+        &mut self,
+        ctx: &Context,
+        recording: ndms_recording::Recording,
+        manual_bpm: Option<f64>,
+    ) {
+        let result = (|| -> Result<(), String> {
+            let workspace = self
+                .workspace
+                .as_mut()
+                .ok_or("The original project is no longer open.")?;
+            let mut origin = Origin::from_session(&workspace.session);
+            origin.manual_bpm = manual_bpm;
+            let (edit, _pass) = origin
+                .prepare_edit(&recording)
+                .map_err(|error| error.to_string())?;
+            origin
+                .parameter_snapshot
+                .commit_recording(&mut workspace.session, edit, None)
+                .map_err(|error| error.to_string())?;
+            workspace.assets.refresh(workspace.session.document(), ctx);
+            workspace.refresh();
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.revision_changed(ctx),
+            Err(error) => {
+                self.recording.message = Some(format!(
+                    "Disarmed track could not be applied. {error} Recovery journal: {}",
+                    recording.directory().display()
+                ));
+            }
+        }
     }
 
     pub(super) fn commit_recording_arms(&mut self, ctx: &Context, stopped: Option<&mut Origin>) {
