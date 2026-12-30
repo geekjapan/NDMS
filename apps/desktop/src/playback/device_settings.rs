@@ -302,7 +302,10 @@ impl Devices {
             live,
         );
         let before = OutputPairs::from(draft);
-        let editable = !playback.preparing && !capture_active && channels > 0;
+        let routes_live = device_id
+            .as_deref()
+            .is_some_and(|id| playback.routes_live(id));
+        let editable = !playback.preparing && channels > 0 && (!capture_active || routes_live);
         if page != Some(ConnectionPage::Audio) {
             ui.add_enabled_ui(editable, |ui| {
                 output_routing::pair_picker(

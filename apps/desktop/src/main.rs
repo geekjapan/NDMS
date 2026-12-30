@@ -4808,8 +4808,10 @@ impl Desktop {
                     self.error("Could not open the ASIO control panel", error);
                 }
             }
+            // The device that plays a take uses new pairs at its next callback. Any other
+            // device would need a new stream.
             Action::SetOutputPairs(device, pairs) => {
-                if self.recording.capturing() {
+                if self.recording.capturing() && !self.playback.routes_live(&device) {
                     self.status("Finish recording before changing the audio output.");
                 } else {
                     let asio = device.starts_with("asio:");
@@ -4823,7 +4825,7 @@ impl Desktop {
                 }
             }
             Action::SetClickOutput(device, click) => {
-                if self.recording.capturing() {
+                if self.recording.capturing() && !self.playback.routes_live(&device) {
                     self.status("Finish recording before changing the audio output.");
                 } else {
                     self.playback.set_click_output(device, click);
