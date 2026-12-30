@@ -496,6 +496,20 @@ impl Location {
         }
     }
 
+    pub(crate) fn node_mut(self, manifest: &mut Value) -> &mut Value {
+        match self {
+            Self::Master(index) => &mut manifest["master"]["devices"][index],
+            Self::Track(pos) => {
+                let track = &mut manifest["tracks"][pos.track];
+                if pos.kind == DeviceKind::Instrument {
+                    &mut track["instrument"]
+                } else {
+                    &mut track[field(pos.kind)][pos.index]
+                }
+            }
+        }
+    }
+
     pub(crate) fn resolve(
         ids: &crate::identity::Identities,
         device: DeviceId,

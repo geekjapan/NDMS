@@ -247,7 +247,6 @@ impl Monitor {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn invalidate_device_locations(&mut self, session: &ProjectSession) {
         self.controller
             .preferences

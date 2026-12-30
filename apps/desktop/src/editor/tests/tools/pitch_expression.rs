@@ -972,6 +972,7 @@ fn f0739_session_slot_shows_mpe_lane_toggle_and_edits_below_the_roll() {
     }]);
     roll.session = ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
     roll.editor = Editor::default();
+    roll.editor.controller_lanes.collapsed = true;
     let track = roll.session.track_id(0).unwrap();
 
     let frame = |roll: &mut Roll, events: Vec<Event>| {
@@ -1082,7 +1083,7 @@ fn f0739_manual_vibrato_to_cc_writes_lane_opens_controller_view_and_rejects_conf
 
     let commands = roll.control("Generate vibrato").1;
     assert_eq!(commands.len(), 1);
-    assert!(roll.editor.controller_lanes.roll_open);
+    assert!(!roll.editor.controller_lanes.collapsed);
     assert!(!roll.editor.lanes.roll_expression);
     roll.apply(&commands);
 

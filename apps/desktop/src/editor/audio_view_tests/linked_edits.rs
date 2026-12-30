@@ -221,7 +221,7 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
                 _ => None,
             })
             .expect("volume point");
-        let end = start + vec2(0., (area.height() - WAVE_TOP - 10.) * 0.4);
+        let end = start + vec2(0., (area.height() - WAVE_TOP - 12.) * 0.4);
         let heights = |screen: &FullOutput| {
             [true, false].map(|editor| waveform_height(screen, color, 0.5, editor))
         };
@@ -328,7 +328,26 @@ fn f0915_pick_adsr_with_a_tool_active_keep_handles_and_reset_all_in_one_step() {
         (output, _) = view.click(&session, 0, 0., &output, label);
     }
     assert!((attack(&output).x - end.x).abs() < 1.);
-    let (menu, _) = view.click(&session, 0, 0., &output, "Reset");
+    // The side panel has a "Reset" of its own, below the tools.
+    let reset = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == "Reset" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("the envelope menu");
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(reset), button(reset, true)],
+    );
+    view.draw(&session, 0, 0., vec![button(reset, false)]);
+    let (menu, _) = view.draw(&session, 0, 0., vec![]);
     let (_, edits) = view.click(&session, 0, 0., &menu, "Reset all envelopes");
     assert_eq!(edits.len(), 3);
     session.apply(session.stamp(), &edits).unwrap();
@@ -514,7 +533,7 @@ fn f0961_ctrl_after_press_moves_at_quarter_speed_and_escapes_the_grid() {
     let line = envelope_path(&out);
     let from = line[1];
     let rect = wave_rect(&out);
-    let to = from + vec2(rect.width() * 0.30, -(rect.height() - WAVE_TOP - 10.) * 0.4);
+    let to = from + vec2(rect.width() * 0.30, -(rect.height() - WAVE_TOP - 12.) * 0.4);
     view.draw(
         &session,
         0,

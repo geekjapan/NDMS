@@ -128,7 +128,7 @@ pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
 pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
-pub use rack_edit::parse_rack_midi_note;
+pub use rack_edit::{NOT_A_RACK, parse_rack_midi_note};
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
@@ -308,6 +308,7 @@ pub struct ProjectSession {
     preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
+    direct_parameters: Vec<rack_edit::direct::DirectParameter>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
@@ -627,6 +628,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            direct_parameters: Vec::new(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
@@ -652,6 +654,7 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: self.piano_folds.clone(),
             manual_automation,
+            direct_parameters: self.direct_parameters.clone(),
             last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
@@ -1562,6 +1565,7 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.redo.push(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -1579,6 +1583,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.undo.push_back(entry);
+        self.drop_reloaded_parameters();
         self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)

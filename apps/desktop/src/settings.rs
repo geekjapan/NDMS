@@ -1641,13 +1641,33 @@ impl Language {
             "Audio engine" => "オーディオエンジン",
             "Shortcuts" => "ショートカット",
             "Use three or six hexadecimal digits." => "16 進数 3 桁または 6 桁を入力してください。",
-            "Choose a colour with more saturation." => "彩度の高い色を選んでください。",
-            "This colour is too close to a record, mute, solo or meter colour." => {
-                "録音、ミュート、ソロ、メーターの色と似すぎています。"
+            "New look" => "新しい外観",
+            "Custom accent" => "カスタム",
+            "Drag in the spectrum or type a colour." => {
+                "色の一覧をドラッグするか、色を入力してください。"
             }
-            "This colour is too dark or too light to read in every theme." => {
-                "暗すぎるか明るすぎるため、一部のテーマで読みにくくなります。"
+            "Worn as is in every theme." => "どのテーマでもこの色のまま使います。",
+            "Lightness adjusted in {0} to stay readable." => {
+                "読みやすくするため、{0} で明るさを調整します。"
             }
+            "Lightness adjusted slightly in every theme so it stays readable." => {
+                "読みやすくするため、どのテーマでも明るさを少し調整します。"
+            }
+            "Pick a colour, not a grey — the accent has to read as a colour." => {
+                "灰色ではなく、色を選んでください。アクセントは色として見える必要があります。"
+            }
+            "Too close to {0} in {1} — pick another colour. The accent stays as it was." => {
+                "{1} の{0}と似すぎています。別の色を選んでください。アクセントは変わっていません。"
+            }
+            "No lightness keeps this readable in {0} — pick another colour. The accent stays as it was." => {
+                "{0} では、明るさを変えても読みやすくなりません。別の色を選んでください。アクセントは変わっていません。"
+            }
+            "the record red" => "録音の赤",
+            "mute" => "ミュートの色",
+            "solo" => "ソロの色",
+            "the meter green" => "メーターの緑",
+            "Play the whole sample at full level" => "サンプル全体を最大音量で再生",
+            "Resize Velocity" => "ベロシティの高さを変更",
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
@@ -2324,7 +2344,6 @@ impl Language {
             "Version history" => "版履歴",
             "Library" => "ライブラリ",
             "Record a version on save" => "保存時に版を記録する",
-            "Turning this off keeps existing versions." => "オフにしても既存の版は保持されます。",
             "Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy." => {
                 "削除を確認するまで既存の版は保持されます。保存済みの作業コピーでは、後から版履歴のオプションで削除できます。"
             }
@@ -2384,6 +2403,23 @@ impl Language {
                 "ここには別のプロジェクトがあります。元の内容は、新しいプロジェクトの隣にコピーとしてすべて残ります。"
             }
             "The replaced project is in" => "置き換えたプロジェクトの保存先:",
+            "A save did not finish" => "途中で止まった保存があります",
+            "The save is now finished." => "保存を最後まで終えました。",
+            "The save is now finished. The project as it was before that save is here:" => {
+                "保存を最後まで終えました。保存する前の内容は次の場所にあります。"
+            }
+            "The project is as it was before that save." => {
+                "プロジェクトを保存前の状態に戻しました。"
+            }
+            "The project is as it was before that save. What was being saved is here:" => {
+                "プロジェクトを保存前の状態に戻しました。保存しようとした内容は次の場所にあります。"
+            }
+            "NDMS could not tell which folder is right, so it changed nothing. Look at these:" => {
+                "どのフォルダーが正しいか判断できないため、何も変更していません。次の場所を確認してください。"
+            }
+            "Another program is saving this project. Open it again after that." => {
+                "ほかのプログラムがこのプロジェクトを保存しています。終わってから開き直してください。"
+            }
             "Switch version" => "切り替える",
             "Previous copy saved at" => "切り替え前のコピーの保存先",
             "Could not switch versions" => "版を切り替えられませんでした",
@@ -2830,6 +2866,19 @@ impl Default for MpeInputPreferences {
     }
 }
 
+/// What the Appearance page sets. It keeps each choice as it is made, like Nota
+/// (PreferencesWindow.cs:1008-1298). The other pages wait for Apply.
+#[derive(Clone, PartialEq)]
+pub(crate) struct AppearanceChoices {
+    classic: bool,
+    appearance: theme::Appearance,
+    user_dark_theme: Option<String>,
+    user_light_theme: Option<String>,
+    phrase_bars: crate::edit_grid::PhraseBars,
+    detail_tab_text: bool,
+    show_menu_bar: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -3000,6 +3049,37 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(crate) fn appearance_choices(&self) -> AppearanceChoices {
+        AppearanceChoices {
+            classic: self.classic,
+            appearance: self.appearance,
+            user_dark_theme: self.user_dark_theme.clone(),
+            user_light_theme: self.user_light_theme.clone(),
+            phrase_bars: self.phrase_bars,
+            detail_tab_text: self.detail_tab_text,
+            show_menu_bar: self.show_menu_bar,
+        }
+    }
+
+    fn keep_appearance(&mut self, choices: AppearanceChoices) {
+        let AppearanceChoices {
+            classic,
+            appearance,
+            user_dark_theme,
+            user_light_theme,
+            phrase_bars,
+            detail_tab_text,
+            show_menu_bar,
+        } = choices;
+        self.classic = classic;
+        self.appearance = appearance;
+        self.user_dark_theme = user_dark_theme;
+        self.user_light_theme = user_light_theme;
+        self.phrase_bars = phrase_bars;
+        self.detail_tab_text = detail_tab_text;
+        self.show_menu_bar = show_menu_bar;
+    }
+
     fn user_theme_id(&self, light: bool) -> Option<&str> {
         if light {
             self.user_light_theme.as_deref()
@@ -3777,10 +3857,7 @@ impl Page {
                     &mut draft.record_version_history,
                     tr("Record a version on save"),
                 );
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 ui.small(tr("Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy."));
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                ui.small(tr("Turning this off keeps existing versions."));
             }
             Page::Shortcuts => {
                 ui.strong(tr("Velocity wheel"));
@@ -4471,6 +4548,7 @@ impl Settings {
         }) {
             self.draft = None;
             self.appearance_editor.take_catalog();
+            theme::list_card_fonts(ctx, []);
             self.render_appearance(ctx);
         }
     }
@@ -4670,12 +4748,9 @@ impl Settings {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        let before = (
-            draft.classic,
-            draft.appearance,
-            draft.user_dark_theme.clone(),
-            draft.user_light_theme.clone(),
-        );
+        let before = draft.appearance_choices();
+        let picking = self.appearance_editor.picking();
+        let mut kept = false;
         let mut apply = false;
         let mut refresh_midi = false;
         let mut restart = None;
@@ -4847,6 +4922,10 @@ impl Settings {
                                     can_change_storage,
                                     &mut connection_panel,
                                 );
+                                // A custom colour is kept when its picker closes.
+                                kept = self.page == Page::Appearance
+                                    && !self.appearance_editor.picking()
+                                    && (picking || draft.appearance_choices() != before);
                                 if self.page == Page::Library {
                                     ui.separator();
                                     storage::show(
@@ -4924,10 +5003,13 @@ impl Settings {
                 }
             });
         });
-        let changed = before.0 != draft.classic
-            || before.1 != draft.appearance
-            || before.2 != draft.user_dark_theme
-            || before.3 != draft.user_light_theme;
+        let changed = before != draft.appearance_choices();
+        if kept {
+            self.current.keep_appearance(draft.appearance_choices());
+            if let Some(themes) = self.appearance_editor.catalog() {
+                self.themes = themes.clone();
+            }
+        }
         let refreshed = self.appearance_editor.take_refreshed();
         if self.appearance_editor.take_catalog_reload() {
             self.catalog_themes.refresh(ctx);
@@ -4955,6 +5037,9 @@ impl Settings {
         }
         if close || self.page != Page::Connections {
             self.connections.leave();
+        }
+        if close || self.page != Page::Appearance {
+            theme::list_card_fonts(ctx, []);
         }
         if close {
             self.translation_catalog.discard();

@@ -501,14 +501,14 @@ impl<'a> ClipSet<'a> {
         )
     }
 
-    pub(super) fn inline_lanes_aligned(&self) -> bool {
-        !self.multi()
-            || self.active.region.is_none_or(|region| {
-                let phase = region.offset.rem_euclid(region.end - region.begin);
-                let first = region.begin + phase;
-                first.abs() <= EPS
-                    && self.active.target.clip.end - self.active.target.clip.start
-                        <= region.end - first + EPS
+    /// The source beat at the left edge of the active clip. The lanes show the first pass of a
+    /// loop, under the notes of that pass.
+    pub(super) fn first_source_beat(&self) -> f64 {
+        self.active
+            .region
+            .filter(|_| self.multi())
+            .map_or(0.0, |region| {
+                region.begin + region.offset.rem_euclid(region.end - region.begin)
             })
     }
 
@@ -1045,6 +1045,13 @@ impl Editor {
             pos2(grid.canvas.left(), first_y),
             pos2(grid.canvas.right(), grid.canvas.top()),
         );
+        // The strip sits inside the already-allocated roll area, so keep the parent cursor below
+        // the roll for the lane divider and controller lanes.
+        let strip_area = Rect::from_min_max(
+            pos2(grid.canvas.left() - PIANO_GUTTER, first_y),
+            pos2(grid.canvas.right(), grid.canvas.top()),
+        );
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(strip_area));
         ui.painter().rect_filled(bounds, 0.0, themed(CONTROL));
         let tracks = clips.strip_tracks().collect::<Vec<_>>();
         for (row, &track) in tracks.iter().take(STRIP_ROWS).enumerate() {

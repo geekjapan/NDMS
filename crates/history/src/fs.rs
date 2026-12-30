@@ -151,7 +151,18 @@ pub(crate) fn sync_dir(path: &Path) -> Result<(), HistoryError> {
     File::open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(|e| io_at(path, e))?;
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        // NTFS writes its own log in order. Other disks may refuse to flush a folder.
+        let _ = OpenOptions::new()
+            .write(true)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(path)
+            .and_then(|dir| dir.sync_all());
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
 }
@@ -186,13 +197,47 @@ pub(crate) fn open_directory(path: &Path) -> Result<File, HistoryError> {
     .map_err(|e| io_at(path, e.into()))
 }
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-pub(crate) fn verify_opened(file: &File, path: &Path) -> Result<(), HistoryError> {
-    use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+pub(crate) fn open_directory(path: &Path) -> Result<File, HistoryError> {
+    let directory =
+        ndms_project::windows_files::open_attributes(path).map_err(|e| io_at(path, e))?;
+    if !directory.metadata().map_err(|e| io_at(path, e))?.is_dir() {
+        return Err(HistoryError::UnsafePath(path.to_owned()));
+    }
+    Ok(directory)
+}
 
-    let opened = file.metadata().map_err(|e| io_at(path, e))?;
-    match fs::symlink_metadata(path) {
-        Ok(current) if opened.dev() == current.dev() && opened.ino() == current.ino() => Ok(()),
+/// What tells an opened entry from every other one on its disk.
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+pub(crate) fn identity(file: &File, path: &Path) -> Result<(u64, u64), HistoryError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(|e| io_at(path, e))?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    ndms_project::windows_files::file_identity(file).map_err(|e| io_at(path, e))
+}
+
+/// The identity of the folder at `path` now.
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+pub(crate) fn directory_identity(path: &Path) -> Result<(u64, u64), HistoryError> {
+    identity(&open_directory(path)?, path)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+pub(crate) fn verify_opened(file: &File, path: &Path) -> Result<(), HistoryError> {
+    #[cfg(unix)]
+    let current = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    #[cfg(windows)]
+    let current = ndms_project::windows_files::open_attributes(path)
+        .and_then(|file| ndms_project::windows_files::file_identity(&file));
+    match current {
+        Ok(current) if current == identity(file, path)? => Ok(()),
         Ok(_) => Err(HistoryError::Changed(path.to_owned())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             Err(HistoryError::Changed(path.to_owned()))
@@ -201,11 +246,62 @@ pub(crate) fn verify_opened(file: &File, path: &Path) -> Result<(), HistoryError
     }
 }
 
+/// A folder that one operation works in. Windows cannot lock a folder, so there the record of a
+/// save and the lock of the version index keep two writers apart.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn lock_directory(path: &Path) -> Result<LockedFile, HistoryError> {
+pub(crate) type HeldDirectory = LockedFile;
+#[cfg(windows)]
+pub(crate) type HeldDirectory = File;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn lock_directory(path: &Path) -> Result<HeldDirectory, HistoryError> {
     let directory = try_lock(open_directory(path)?, path)?;
     verify_opened(&directory, path)?;
     Ok(directory)
+}
+
+#[cfg(windows)]
+pub(crate) fn lock_directory(path: &Path) -> Result<HeldDirectory, HistoryError> {
+    open_directory(path)
+}
+
+/// Move an entry to a name that nothing uses, on the same disk.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn move_new(from: &Path, to: &Path) -> Result<(), HistoryError> {
+    let split = |path: &'_ Path| -> Result<(File, PathBuf), HistoryError> {
+        let unsafe_path = || HistoryError::UnsafePath(path.to_owned());
+        let parent = path.parent().ok_or_else(unsafe_path)?;
+        let name = path.file_name().ok_or_else(unsafe_path)?;
+        Ok((open_directory(parent)?, name.into()))
+    };
+    let (from_dir, name) = split(from)?;
+    let (to_dir, new_name) = split(to)?;
+    ndms_storage::rename_new(&from_dir, &name, &to_dir, &new_name).map_err(|e| io_at(to, e))
+}
+
+/// Windows refuses to move a folder while any file in it is open. Virus scanners and the search
+/// index open files for a moment, so a refusal counts only after a while.
+#[cfg(windows)]
+pub(crate) fn move_new(from: &Path, to: &Path) -> Result<(), HistoryError> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let started = std::time::Instant::now();
+    loop {
+        match ndms_storage::publish_new_bundle_on_windows(from, to) {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(ACCESS_DENIED | SHARING_VIOLATION)
+                ) =>
+            {
+                if started.elapsed() > std::time::Duration::from_secs(3) {
+                    return Err(HistoryError::InUse(from.to_owned()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => return result.map_err(|e| io_at(to, e)),
+        }
+    }
 }
 
 pub(crate) fn try_lock_shared(file: File) -> Result<LockedFile, std::fs::TryLockError> {
@@ -371,7 +467,7 @@ pub(crate) fn publish_bundle(stage: &Path, target: &Destination) -> Result<(), H
     let destination = &target.path;
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
-        use rustix::fs::{RenameFlags, renameat, renameat_with};
+        use rustix::fs::renameat;
 
         let parent = destination.parent().expect("destination has parent");
         verify_opened(&target.parent, parent)?;
@@ -383,17 +479,11 @@ pub(crate) fn publish_bundle(stage: &Path, target: &Destination) -> Result<(), H
             check_writable(empty, destination)?;
             verify_opened(empty, destination)?;
             // A directory rename atomically rejects files, links and newly occupied folders.
-            renameat(&target.parent, stage, &target.parent, name)
+            renameat(&target.parent, stage, &target.parent, name).map_err(io::Error::from)
         } else {
-            renameat_with(
-                &target.parent,
-                stage,
-                &target.parent,
-                name,
-                RenameFlags::NOREPLACE,
-            )
+            ndms_storage::rename_new(&target.parent, stage, &target.parent, Path::new(name))
         }
-        .map_err(|e| io_at(destination, e.into()))?;
+        .map_err(|e| io_at(destination, e))?;
     }
     #[cfg(windows)]
     ndms_storage::publish_new_bundle_on_windows(stage, destination)
