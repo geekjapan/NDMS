@@ -769,7 +769,7 @@ fn f1933_track_header_menu_orders_actions_and_deletes_the_captioned_selection() 
         "Audio · 3",
         "Track height",
         "Rename track…",
-        "Record input · Ext",
+        "Record input · In 1/2",
         "Automation lane",
         "Live freeze",
         "Add track",
@@ -1216,6 +1216,9 @@ fn f1933_header_colors_store_shades_for_a_selection_and_undo_together() {
 
 #[path = "freeze_tests.rs"]
 mod freeze_tests;
+
+#[path = "track_input_menu_tests.rs"]
+mod track_input_menu;
 
 #[test]
 fn f1933_the_arrangement_master_menu_opens_with_its_name() {

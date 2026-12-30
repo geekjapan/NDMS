@@ -10,7 +10,7 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
-use crate::{mixer, theme};
+use crate::{control_automation, mixer, theme};
 
 use super::super::{Audition, Card, available_devices, device_name, sidechain};
 use super::ChainDetails;
@@ -423,6 +423,19 @@ impl<'a> RackEditor<'a> {
             vec![command],
             None,
         )
+    }
+
+    /// A press on a macro that a curve plays takes over from the curve, moved or not.
+    pub(super) fn press_macro(&self, ui: &Ui, response: &egui::Response, index: usize) {
+        let edit = self.command(RackEdit::SetMacro {
+            index,
+            value: Some(0.),
+            name: None,
+        });
+        let target = self.held(RackControl::Macro).target;
+        let target = target.map(|target| (target, index as u32));
+        let held = control_automation::Press::Value(edit.into(), target);
+        control_automation::press(ui, response, self.stamp, held);
     }
 
     pub(super) fn apply(&mut self, edit: RackEdit) {
@@ -1173,19 +1186,16 @@ pub(super) fn edit_name(
         let mut commit = false;
         ui.horizontal_wrapped(|ui| {
             let heading = ui.label(label);
-            let mut output = egui::TextEdit::singleline(&mut value)
-                .desired_width(140.0)
-                .char_limit(1024)
-                .show(ui);
-            let entry = output.response.labelled_by(heading.id);
+            let entry = ui
+                .add(
+                    egui::TextEdit::singleline(&mut value)
+                        .desired_width(140.0)
+                        .char_limit(1024),
+                )
+                .labelled_by(heading.id);
             if start {
                 entry.request_focus();
-                let all = egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(original.chars().count()),
-                );
-                output.state.cursor.set_char_range(Some(all));
-                output.state.store(ui.ctx(), entry.id);
+                mixer::select_all(ui, entry.id, &value);
             }
             if entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 value = original.to_owned();
@@ -1229,7 +1239,7 @@ fn indexed_scalar(
     range: RangeInclusive<f64>,
     (held, index): (Audition, usize),
     set: impl FnOnce(f64),
-) {
+) -> egui::Response {
     ui.horizontal_wrapped(|ui| {
         ui.label(theme::secondary(label));
         let (changed, response, touch) =
@@ -1239,7 +1249,9 @@ fn indexed_scalar(
         {
             set(value);
         }
-    });
+        response
+    })
+    .inner
 }
 
 fn integer(

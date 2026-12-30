@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{project_view::Track, wire::Edit};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MidiRoles {
     rows: Option<Vec<Value>>,

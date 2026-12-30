@@ -227,6 +227,8 @@ fn lens_requests_export_only_on_explicit_click_with_exact_mono_capture() {
 
 #[test]
 fn synced_scope_names_its_span_and_keeps_the_cursor_tools() {
+    // A later refresh of the same input can pick an earlier trigger (Lens.cpp:460,655).
+    let _clock = ndms_effects::HeldMeterClock::hold();
     let ctx = editor::test_context();
     let mut song = session(22);
     set(&mut song, 0, 0.5);

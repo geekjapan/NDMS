@@ -2659,6 +2659,13 @@ impl Arrangement {
                     );
                 }
                 if track.kind == "MIDI" {
+                    crate::midi_monitor::ports::menu::show(
+                        ui,
+                        session,
+                        track.id,
+                        route,
+                        &mut result.commands,
+                    );
                     midi_source_picker(ui, track, route, session, song, &mut result.commands);
                 }
             }

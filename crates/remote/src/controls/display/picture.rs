@@ -3,7 +3,9 @@
 // Device/page pictures follow DeviceDisplays at Nota ea4778c2.
 
 use super::{HEIGHT, WIDTH};
-use crate::controls::{ControlBinding, ControlDevice, DisplayDevice, DisplayReadback};
+use crate::controls::{
+    ControlBinding, ControlDevice, DisplayDevice, DisplayProfile, DisplayReadback,
+};
 
 mod dedicated;
 use dedicated::Dedicated;
@@ -113,10 +115,9 @@ pub(in crate::controls) enum Picture {
 
 impl Picture {
     pub(in crate::controls) fn for_device(
-        kind: DisplayDevice,
+        profile: &DisplayProfile,
         device: &ControlDevice,
         page: usize,
-        authored_pages: usize,
         readback: Option<&DisplayReadback>,
         track_level: f64,
     ) -> Option<Self> {
@@ -126,6 +127,7 @@ impl Picture {
                     .pages
                     .iter()
                     .flat_map(|page| &page.knobs)
+                    .chain(&profile.unpaged)
                     .find(|knob| {
                         knob.name.eq_ignore_ascii_case(name) && knob.normalized.is_finite()
                     })
@@ -145,7 +147,10 @@ impl Picture {
             Some(DisplayReadback::ForgeElapsed(elapsed)) => elapsed.as_secs_f64(),
             _ => 0.0,
         };
-        if page < authored_pages
+        let kind = profile.kind;
+        let drawn = profile.pictures.get(page).copied().flatten();
+        let page = drawn.unwrap_or(usize::MAX);
+        if drawn.is_some()
             && let Some(preview) = Dedicated::for_device(
                 kind,
                 page,
@@ -254,7 +259,7 @@ impl Picture {
                     raw(&format!("{band} Type"), 2.0),
                 ])
             })),
-            _ if page >= authored_pages => return None,
+            _ if drawn.is_none() => return None,
             (DisplayDevice::Audio("auto-filter"), 0) => Self::Filter {
                 cutoff: n(&["Freq"], 0.55),
                 resonance: n(&["Res"], 0.1),

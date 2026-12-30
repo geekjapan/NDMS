@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Plug-in pages follow DevicePageCatalog.PluginDefault at Nota ea4778c2.
 
-use ndms_remote::{ControlBinding, ControlKnob};
+use ndms_remote::{ControlBinding, ControlKnob, percent};
 use ndms_session::DeviceId;
 
 /// The plug-in whose approved editor is loaded, as its worker last reported it.
@@ -34,10 +34,8 @@ impl LoadedPlugin {
                 ControlKnob {
                     name: short(&parameter.name),
                     normalized,
-                    text: text.map_or_else(
-                        || format!("{:.0}%", normalized * 100.0),
-                        |text| short(&text),
-                    ),
+                    text: text.map_or_else(|| percent(normalized), |text| short(&text)),
+                    units: None,
                     automated: false,
                     binding: ControlBinding::HostedParameter {
                         device: self.device,
