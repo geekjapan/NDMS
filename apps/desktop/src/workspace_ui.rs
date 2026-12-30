@@ -345,6 +345,10 @@ impl Desktop {
                 .or_else(|| workspace.assets.mosaic.active());
             self.device_editor
                 .set_mosaic_progress(&workspace.session, progress);
+            if self.device_editor.lists_mosaic_sounds() {
+                self.device_editor
+                    .set_mosaic_packs(self.browser.pack_presets(ctx));
+            }
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());
@@ -476,7 +480,7 @@ impl Desktop {
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let surface_meters = false;
         self.playback
-            .show_mixer_meters(mixer_visible || surface_meters);
+            .show_mixer_meters(mixer_visible || surface_meters || self.view != View::Modular);
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -533,11 +537,15 @@ impl Desktop {
                     .is_some_and(|w| w.session.stamp() == source.stamp)
             {
                 self.browser.stop_sample_player();
-                self.mosaic_import
-                    .open_local(source.stamp, source.path, source.from_library);
+                let (stamp, path, library) = (source.stamp, source.path, source.from_library);
+                match source.target {
+                    Some(target) => self.mosaic_import.place_local(stamp, path, library, target),
+                    None => self.mosaic_import.open_local(stamp, path, library),
+                }
             }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()
+                && !self.multisample_window(ctx)
                 && !self.mosaic_import_window(ctx)
             {
                 self.mcp_reviews(ctx);
@@ -1207,6 +1215,16 @@ impl Desktop {
                                 orientation: self.settings.current.session_grid,
                                 inspector: self.settings.current.session_inspector,
                                 track_headers: self.settings.preview().dock_placement.track_headers,
+                                assets: Some(&workspace.assets),
+                                mix: Some(crate::studio::SessionMix {
+                                    song: &workspace.song,
+                                    levels: mixer::compact::Readout::of(
+                                        &self.playback,
+                                        &workspace.session,
+                                    ),
+                                    beat: self.playback.beat,
+                                    playing: self.playback.playing,
+                                }),
                             },
                             &mixer::CueOutput::read(&self.playback),
                         )
@@ -1455,6 +1473,7 @@ impl Desktop {
                         recording: &self.live_midi_takes,
                         session_recording: &session_recording,
                         pending_audio_track: Some(audio_imports),
+                        mixer: mixer::compact::Readout::of(&self.playback, &workspace.session),
                     },
                     track_menu,
                     &mixer::CueOutput::read(&self.playback),
@@ -3028,6 +3047,8 @@ impl Desktop {
                     } else if self.playback.preparing {
                         (tr("Preparing the audio graph…").into(), MUTED)
                     } else if let Some(message) = dropout {
+                        (message, WARNING)
+                    } else if let Some(message) = self.playback.silent_clips() {
                         (message, WARNING)
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {

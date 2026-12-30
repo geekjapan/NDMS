@@ -32,6 +32,7 @@ common.start	Start
 common.try_again	Try again
 common.type_value	Type value…
 common.velocity	Velocity
+common.sends	Sends
 about.remote	Remote
 accent.aqua	Aqua
 accent.lime	Lime
@@ -55,6 +56,7 @@ arrangement.lane_control.copy_to_scene	Copy to scene
 arrangement.lane_control.deactivate	Deactivate
 arrangement.lane_control.make_unique	Make unique
 arrangement.lane_control.midi_clip	MIDI clip
+arrangement.lane_control.make_repeat_unique	Make this repeat unique
 arrangement.link_tracks	Link tracks
 arrangement.loop_selection	Loop selection
 arrangement.meter.add	Add
@@ -70,6 +72,18 @@ arrangement.sections.move_later	Move later
 arrangement.sections.reset_to_default	Reset to default
 arrangement.sections.sections	Sections
 arrangement.ungroup	Ungroup
+arrangement.loop_edit_rejected	The loop does not fit before the next clip.
+arrangement.loop_from_range	Loop from time range
+arrangement.loop_invalid_values	Enter a start before the end and a whole number of repeats.
+arrangement.loop_keep_length	Keep length
+arrangement.loop_offset_beats	Offset (beats)
+arrangement.loop_repeat_count	Repeat count
+arrangement.loop_reset_offset	Reset loop offset
+arrangement.loop_settings	Loop settings…
+arrangement.loop_source_end	Source end (beats)
+arrangement.loop_source_start	Source start (beats)
+arrangement.make_linked_clips_unique	Make linked clips unique
+arrangement.select_linked_clips	Select linked clips
 articulations.action.none	None
 articulations.inspector.all_files	All files
 articulations.inspector.edit_maps	Edit maps…
@@ -725,6 +739,9 @@ session.grid.restore_follow_actions	Restore follow actions
 session.grid.scene	Scene
 session.grid.stop_all_clips	Stop all clips
 session.grid.stop_scene	Stop scene
+session.grid.arr	ARR
+session.grid.back_to_arrangement_for_this	Return this track to the Arrangement
+session.grid.queued_alt_click_to_cancel	Queued · Alt-click to cancel
 session.inspector.16_bars	16 bars
 session.inspector.2_bars	2 Bars
 session.inspector.4_bars	4 Bars
@@ -737,6 +754,9 @@ session.inspector.removed	Removed
 session.inspector.repeat	Repeat
 session.inspector.trigger	Trigger
 session.inspector.velocity	Velocity
+session.inspector.legato	Legato
+session.inspector.select_next_scene_on_launch	Select next scene on launch
+session.inspector.velocity_amount_how_far_the	How far the launch velocity sets the clip's level, in percent.
 session.landing.off	Off
 session.launch	Launch
 session.record_here	Record here
@@ -752,6 +772,10 @@ session.toolbar.hide_mixer	Hide mixer
 session.toolbar.more_session_controls	More Session controls
 session.toolbar.show_mixer	Show mixer
 session.toolbar.stop_all	Stop All
+session.toolbar.show_sends	Show sends
+session.bars	{0} bars	plural
+session.bars_n	{0}.{1} bars
+session.beats	{0} beats
 snap_chip.dotted	Dotted
 snap_chip.snap_to_grid	Snap to grid
 snap_chip.triplets	Triplets
@@ -931,3 +955,5 @@ patch.new_name	New name
 patch.type.text	Text
 patch.zoom_in	Zoom in
 patch.zoom_out	Zoom out
+session.mixer.monitor	Input monitoring
+session.one_beat	1 beat

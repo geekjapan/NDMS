@@ -858,6 +858,37 @@ impl Language {
             "Dock device editor" => "デバイスエディターをドックに戻す",
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
+            "Clip name" => "クリップの名前",
+            "Loop settings…" => "ループの設定…",
+            "Reset loop offset" => "ループの開始位置をリセット",
+            "Loop from time range" => "時間範囲からループを作成",
+            "Make this repeat unique" => "この繰り返しだけを独立させる",
+            "Select linked clips" => "リンクしたクリップをすべて選択",
+            "Make linked clips unique" => "リンクしたクリップをすべて独立させる",
+            "Make unique" => "リンクを解除して独立させる",
+            "Source start (beats)" => "ソースの開始(拍)",
+            "Source end (beats)" => "ソースの終了(拍)",
+            "Offset (beats)" => "開始位置(拍)",
+            "Repeat count" => "繰り返し回数",
+            "Queued" => "起動待ち",
+            "Active" => "再生中",
+            "Linked" => "リンク",
+            "Type value…" => "数値を入力…",
+            "Velocity amount" => "ベロシティの効き",
+            "Queued · Alt-click to cancel" => "起動待ち · Alt+クリックで取り消し",
+            "{0} bars" => "{0} 小節",
+            "{0} bar" => "{0} 小節",
+            "{0}.{1} bars" => "{0}.{1} 小節",
+            "{0} beats" => "{0} 拍",
+            "1 beat" => "1 拍",
+            "Loop clip" => "クリップをループ",
+            "Keep length" => "長さを保つ",
+            "Enter a start before the end and a whole number of repeats." => {
+                "開始は終了より前に、繰り返し回数は整数で入力してください。"
+            }
+            "The loop does not fit before the next clip." => {
+                "次のクリップまでにループが収まりません。"
+            }
             "{count} clips" => "{count} 個のクリップ",
             "Activate" => "有効にする",
             "Deactivate" => "無効にする",
@@ -2564,6 +2595,28 @@ impl Language {
             "Follow off" => "フォロー無効",
             "Record · open" => "録音 · 長さ未指定",
             "Return to Arrangement" => "アレンジに戻る",
+            "Legato" => "レガート",
+            "Select next scene on launch" => "起動時に次のシーンを選ぶ",
+            "Show I/O" => "I/O を表示",
+            "Show sends" => "センドを表示",
+            "Show mixer section" => "ミキサー欄を表示",
+            "There is no room for this section. Make the view larger." => {
+                "この欄を表示する余地がありません。表示を広げてください。"
+            }
+            "Sends" => "センド",
+            "Input" => "入力",
+            "Output" => "出力",
+            "Disconnected" => "未接続",
+            "Mute" => "ミュート",
+            "Solo" => "ソロ",
+            "Start at the position of the clip that was playing on this track." => {
+                "このトラックで再生中だったクリップの位置から始めます。"
+            }
+            "Velocity" => "ベロシティ",
+            "How far the launch velocity sets the clip's level, in percent." => {
+                "起動時のベロシティを音量に反映する割合です。"
+            }
+            "Return this track to the Arrangement" => "このトラックをアレンジに戻す",
             "Stop All" => "すべて停止",
             "Queue stops for all Session tracks." => "セッションの全トラックの停止を予約します。",
             "New scene" => "シーンを追加",

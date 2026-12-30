@@ -56,12 +56,13 @@ fn builtin_tracks_can_be_inspected_and_edited_in_the_run_that_creates_them() {
 
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     assert_eq!(tracks.len(), 20);
+    // A new track has no name of its own (InstrumentTools.cs:55).
     let staged_tracks: Vec<_> = (0..20)
         .map(|index| {
             json!([
                 session.track_id(index).unwrap(),
                 "instrument",
-                "Instrument",
+                "",
                 index,
                 false
             ])
@@ -76,14 +77,7 @@ fn builtin_tracks_can_be_inspected_and_edited_in_the_run_that_creates_them() {
     for (kind, track) in tracks.iter().enumerate() {
         assert_eq!(track["type"], 1);
         assert_eq!(track["instrument"]["kind"], kind);
-        assert_eq!(
-            track["name"],
-            if kind == 6 {
-                "Synthetic Volt"
-            } else {
-                "Instrument"
-            }
-        );
+        assert_eq!(track["name"], if kind == 6 { "Synthetic Volt" } else { "" });
     }
     assert_eq!(tracks[6]["sessionSlots"][0]["name"], "Synthetic slot");
     assert_eq!(tracks[6]["midiClips"][0]["notes"][0]["pitch"], 60);

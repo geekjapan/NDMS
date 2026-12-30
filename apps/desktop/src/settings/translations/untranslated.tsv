@@ -17,7 +17,6 @@ open	ASIO timing already includes the latencies reported by the driver. If you p
 open	Accept MCP JavaScript, tool patch and DSP drafts
 open	Act · Project edits
 open	Actions are sent in this order.
-open	Active
 open	Add MIDI action
 open	Add a Mosaic track to the current project.
 open	Add a Return track to route a send.
@@ -30,7 +29,6 @@ open	Add block
 open	Add controller lane
 open	Add samples and include files…
 open	Add unmapped rows
-open	Added
 open	After approval, new Mosaic presets are written outside project undo. Existing presets are kept.
 open	All MIDI channels
 open	All messages and tools to send
@@ -383,7 +381,6 @@ open	Location
 open	Lock
 open	Lock envelopes to keep automation in place when moving or copying clips
 open	Lookahead set to Auto · no buffered tracks in the current mix.
-open	Loop clip
 open	Loop source
 open	Loop takes
 open	Loopback only
@@ -541,7 +538,6 @@ open	Punch and loop
 open	Punch offsets are measured from the playhead.
 open	QR unavailable. Enter the pairing code on your phone.
 open	Queue these MIDI messages? Controller mappings can edit the project.
-open	Queued
 open	Rank selected samples by timbre. This operation runs locally without a model.
 open	Read and clear all feedback since the last read?
 open	Read parameters in isolated workers for plug-ins approved for processing
@@ -796,6 +792,7 @@ open	The script runs again on its original snapshot with each confirmed result. 
 open	The script used earlier results. Cancelling stops here and keeps completed operations.
 open	The selected address changed or is unavailable. Check it and confirm again.
 open	The server may still be loading the model. This can take a few minutes.
+open	The version history or a copy beside this project keeps its previous files.
 open	The voice will play through the active audio output.
 open	Theme preview
 open	This MIDI address is already assigned to another function.
@@ -833,7 +830,6 @@ open	Turn off Remote
 open	Turn on monitoring for an available audio input on a track.
 open	Unbind
 open	Undo will also revert earlier changes in this request.
-open	Updating this project keeps its previous files in a backup beside it.
 open	Use Up and Down to select a take, or Enter to open the list.
 open	Use a sample workspace by default. Requests may use the current Appearance look.
 open	Use control
@@ -867,8 +863,15 @@ open	Zoom out piano roll
 open	bar.beat
 open	chain
 open	device
+open	duplicate
+open	file
 open	http://127.0.0.1:PORT/index.json
+open	layer
 open	macro
+open	note
+open	preset
+open	root
+open	zone
 open	{0} line
 open	{0} tools are waiting.
 open	{:.0} dB
@@ -912,6 +915,8 @@ raw	Active ASIO inputs · {channels}
 raw	Adaptive fit
 raw	Add
 raw	Add a Volt track with the detected notes.
+raw	Add an audio effect
+raw	Add an audio effect: search the browser
 raw	Add box
 raw	Add chain
 raw	Add control
@@ -1050,7 +1055,6 @@ raw	Can delete project content. Destructive edits require confirmation.
 raw	Cancel
 raw	Cancel Learn
 raw	Cancel download
-raw	Cancel launch
 raw	Cancel rename
 raw	Cancel wiring
 raw	Capture {} · slice {:.0} ms
@@ -1153,6 +1157,8 @@ raw	Could not verify local addresses. Refresh to try again.
 raw	Count-in bars
 raw	Counting in
 raw	Create MIDI clip
+raw	Create multisample
+raw	Create multisample…
 raw	Crest {:.1} dB
 raw	Ctrl+S to save and review. Ctrl+Enter runs approved source.
 raw	Cue left
@@ -1314,6 +1320,7 @@ raw	Find a box to add
 raw	Find controls or parameters
 raw	Find patch nodes
 raw	Find similar samples
+raw	Finding notes in the samples… {done} / {total}
 raw	Finish reviewing the current preview first.
 raw	Finishing sandbox verification…
 raw	First
@@ -1327,7 +1334,6 @@ raw	Folder
 raw	Follow
 raw	Follow A
 raw	Follow B
-raw	Follow Scale
 raw	Follow after (beats)
 raw	Follow paused
 raw	Follow selector
@@ -1402,7 +1408,6 @@ raw	Inactive until approved
 raw	Include a picture of this plug-in window with its settings in the project and its history.
 raw	Include members
 raw	Incomplete chord discarded
-raw	Init
 raw	Input envelope {db:.1} dB · {:.0} onsets{held}
 raw	Input monitoring
 raw	Input muted
@@ -1560,6 +1565,7 @@ raw	Macros
 raw	Mallet
 raw	Map
 raw	Map selector to macro
+raw	Map the samples of this folder by their names
 raw	Mapping Macro {}
 raw	Mapping range
 raw	Mapping samples…
@@ -1685,6 +1691,7 @@ raw	Nota はグループとメンバーを交互にミュートするため、�
 raw	Note map
 raw	Note source · manual notes or MIDI from another instrument track
 raw	Note: {note}
+raw	Nothing to map.
 raw	Now ±{:.0} ¢ · {band} · {hiss}
 raw	Nyquist {nyquist:.0} Hz
 raw	Nyquist {nyquist:.0} Hz · filter above
@@ -1719,7 +1726,9 @@ raw	Oscillators
 raw	Out +
 raw	Out {}
 raw	Output
+raw	Output of {name} · {text}
 raw	Output stage
+raw	Output {label} on this device. Main plays on its first pair.
 raw	Output {port}
 raw	Output {}
 raw	Output · {output}
@@ -1769,6 +1778,7 @@ raw	Pickup · {}
 raw	Pickup: {pickup}
 raw	Pinned · {label}
 raw	Pinned · {profile} · {label} ({control})
+raw	Pitch
 raw	Pitch bend
 raw	Pitch bend · Returns to center
 raw	Pitch drift · {seconds:.1} s · ±{range:.0} ¢
@@ -1807,10 +1817,10 @@ raw	Preparing Rhythm preview…
 raw	Preparing recording…
 raw	Preparing the armed track…
 raw	Preparing the reviewed replacement for playback…
-raw	Preserve formants
 raw	Preset bank:program or name (optional)
 raw	Preset · {name}
 raw	Preset · {preset}
+raw	Presets will appear in Nota Mosaic → Packs → {}. {destination}
 raw	Press the button you want to assign.
 raw	Preview DSP code
 raw	Preview · {} clips
@@ -1857,6 +1867,8 @@ raw	Reading plug-in settings for project save…
 raw	Reading plug-in settings…
 raw	Reading saved rack…
 raw	Reading saved waveforms…
+raw	Reading the files…
+raw	Reading the files… {done}
 raw	Reading {} / {} files · {:.1} MiB
 raw	Reading…
 raw	Reads the project
@@ -1866,7 +1878,6 @@ raw	Record Session launches
 raw	Record a rest and advance
 raw	Record arms the selected track or the last recordable track.
 raw	Record opens the selected inputs.
-raw	Record · {} beats
 raw	Recorded tempo. Drag to adjust or click to enter BPM.
 raw	Recorder request completed.
 raw	Recorder request completed. {}
@@ -1897,6 +1908,7 @@ raw	Remove chain instrument
 raw	Remove command
 raw	Remove control
 raw	Remove cut {}
+raw	Remove device
 raw	Remove effect
 raw	Remove from approval
 raw	Remove mapping
@@ -1912,6 +1924,7 @@ raw	Remove this saved chat?
 raw	Remove warp marker {}
 raw	Remove {endpoint} {title}
 raw	Remove {label}
+raw	Remove {name}
 raw	Remove {title} and its wires
 raw	Remove {} · {}
 raw	Remove {} → {}
@@ -2034,6 +2047,7 @@ raw	Save to the project and keep editing. Subsequent graph edits save automatica
 raw	Saved target is read-only.
 raw	Saved waveforms unavailable
 raw	Saved {}
+raw	Saving the presets and loading the samples…
 raw	Scan Apple Lowpass
 raw	Scan required · {name}
 raw	Script completed without edits.
@@ -2098,7 +2112,6 @@ raw	Sidechain source
 raw	Signal
 raw	Signal history window
 raw	Skip
-raw	Skip sibilants
 raw	Skipped {} armed tracks unavailable on this device.
 raw	Skipped {} armed tracks with switched-off inputs.
 raw	Skipped {} invalid or duplicate entries.
@@ -2149,6 +2162,7 @@ raw	Strength %
 raw	Structure
 raw	Sub
 raw	Suggested file · {}.{}
+raw	Sum bus {label}
 raw	Sum {db:.1} dB
 raw	Sum −∞ dB
 raw	Sustain pedal
@@ -2177,6 +2191,7 @@ raw	The picture may show private names or paths. Applies to this editor session.
 raw	The preset with this name would move to Preset Trash.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
+raw	There are no audio files here. Use WAV, AIFF, FLAC or MP3 samples.
 raw	These samples could not be read, so their zones are silent.
 raw	This approval applies only to the open project.
 raw	This box is already on the board.
@@ -2426,6 +2441,7 @@ raw	{routes} active routes per voice
 raw	{routing} · {:.1} s IR
 raw	{scope} on {}
 raw	{selected} of {count} sources selected for approval
+raw	{sign}{pitch} st
 raw	{skipped} duplicate or unreadable candidates skipped.
 raw	{source} · {:.0} samples
 raw	{span} · {} BPM{pass}
@@ -2521,6 +2537,7 @@ raw	{}/{} {:.0} Hz
 raw	±{:.0}% · Phase {:.0}°
 raw	±{range} st
 raw	±{shown} st
+raw	±{} st
 raw	Δ {:+.1} dB
 raw	Δt {delta_ms:.3} ms · {hz:.1} Hz · ΔV {delta_v:+.3} · {}
 raw	→ cutoff · pitch

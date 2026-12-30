@@ -27,8 +27,10 @@ pub use rhythm_audition::RhythmAudition;
 mod multisample;
 pub use multisample::{
     GeneratedMultisamplePreset, MAX_MULTISAMPLE_SOURCES, MAX_SCRIPT_MULTISAMPLE_SOURCES,
-    MultisampleRequest, MultisampleSource, MultisampleWork, PreparedMultisample,
-    ScriptMultisampleCatalog, generated_preset_reference,
+    MultisampleOptions, MultisampleRequest, MultisampleSheet, MultisampleSource, MultisampleWork,
+    NoteOrigin, PreparedMultisample, ScriptMultisampleCatalog, SheetFile, SheetInstrument,
+    generated_preset_reference, multisample_note_name, multisample_pitch,
+    multisample_pitches_wanted, multisample_title,
 };
 mod factory_kit;
 pub use factory_kit::{FactoryKitLoad, FactoryKitRequest, PreparedFactoryKitLoad};

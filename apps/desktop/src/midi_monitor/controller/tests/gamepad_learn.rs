@@ -41,6 +41,12 @@ impl Input {
         controller.learn_since = self.now;
     }
 
+    /// Learning starts at the real time of `learn_target`, which passes this clock on a busy
+    /// machine. Input from before that start is not learned.
+    pub(super) fn follow_learning(&mut self, controller: &Controller) {
+        self.now = self.now.max(controller.learn_since);
+    }
+
     pub(super) fn sample(&mut self, elapsed_ms: u64, samples: &[Sample<'_>]) {
         self.now += elapsed_ms * self.ticks_per_ms;
         self.source.sample(samples, self.now);
@@ -78,6 +84,7 @@ impl Input {
         ms: u64,
         samples: &[Sample<'_>],
     ) -> GamepadActivity {
+        self.follow_learning(controller);
         self.sample(ms, samples);
         self.apply(controller, session, (true, true))
     }

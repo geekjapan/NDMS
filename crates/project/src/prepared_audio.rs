@@ -187,7 +187,8 @@ pub struct PreparedAudioInfo {
 }
 
 impl PreparedAudio {
-    /// Maximum source length that can be verified as a prepared asset.
+    /// The most audio in one bounce, analysis or preset. A sample that a person loads has no
+    /// such limit (AudioFile.cpp:28).
     pub const MAX_VERIFIED_FRAMES: usize = 16_000_000;
 
     /// Create a private backing WAV. Call this on the import worker before publishing completion.
@@ -392,14 +393,32 @@ impl ProjectDocument {
     pub fn prune_prepared_audio(
         &mut self,
         manifest: &serde_json::Value,
-        introduced: std::collections::BTreeSet<String>,
+        mut introduced: std::collections::BTreeSet<String>,
     ) {
-        for reference in introduced {
-            if !super::references(manifest, &reference) {
-                let path = Path::new(&reference);
-                self.prepared_audio.remove(path);
-                self.sample_files.retain(|entry| entry.path != path);
+        // One pass over the project, however many samples the edit introduced. Only values name a
+        // sample. A key does not.
+        fn keep_named(value: &serde_json::Value, unused: &mut std::collections::BTreeSet<String>) {
+            match value {
+                serde_json::Value::String(reference) => {
+                    unused.remove(reference);
+                }
+                serde_json::Value::Object(entries) => {
+                    entries.values().for_each(|value| keep_named(value, unused));
+                }
+                serde_json::Value::Array(entries) => {
+                    entries.iter().for_each(|value| keep_named(value, unused));
+                }
+                _ => {}
             }
+        }
+
+        keep_named(manifest, &mut introduced);
+        let unused: std::collections::BTreeSet<_> = introduced.iter().map(Path::new).collect();
+        if !unused.is_empty() {
+            self.prepared_audio
+                .retain(|path, _| !unused.contains(path.as_path()));
+            self.sample_files
+                .retain(|entry| !unused.contains(entry.path.as_path()));
         }
     }
 
@@ -501,21 +520,13 @@ impl ProjectDocument {
     }
 }
 
+/// Read in blocks, so that a sample of any length can be checked.
 fn read_info(path: &Path) -> Result<PreparedAudioInfo, ProjectError> {
     let file = File::open(path).map_err(|error| ProjectError::io(path, error))?;
-    let (audio, channels) = Audio::read_wav_file_with_decoded_limit(
-        &file,
-        Some(PreparedAudio::MAX_VERIFIED_FRAMES as u64 * 2 * 4),
-    )
-    .map_err(|error| {
+    let reader = WavReader::open(file).map_err(|error| {
         ProjectError::InvalidManifest(format!("could not verify prepared sample: {error}"))
     })?;
-    if audio.frames.is_empty() || audio.frames.len() > PreparedAudio::MAX_VERIFIED_FRAMES {
-        return Err(ProjectError::InvalidManifest(
-            "prepared sample exceeds frame bounds".into(),
-        ));
-    }
-    Ok(metadata(&audio, channels))
+    PreparedAudioInfo::from_disk(&DiskAudio::new(reader), None)
 }
 
 impl PreparedAudioInfo {

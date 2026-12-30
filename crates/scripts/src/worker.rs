@@ -1394,6 +1394,9 @@ fn stage_project_edit(
     state.project.check(&edit)?;
     let bpm = state.project.transport.bpm;
     let result = state.arrangement.stage(&edit, bpm)?;
+    if let crate::arrangement::EditResult::ClipMoved(moved) = &result {
+        state.project.automation.follow_clip(moved);
+    }
     let (changed, reply) = result.into_reply();
     if changed {
         state.project.stage(&edit);
