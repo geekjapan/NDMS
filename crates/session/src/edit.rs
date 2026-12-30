@@ -1231,6 +1231,11 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
             }
+            RecordHostedParameter { .. } => {
+                return Err(SessionError::InvalidEdit(
+                    "a recorded plug-in move needs an automation lane",
+                ));
+            }
             SetHostedPluginPreview {
                 device,
                 plugin,

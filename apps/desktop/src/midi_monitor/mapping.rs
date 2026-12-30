@@ -295,6 +295,15 @@ impl TrackLocation {
     }
 
     fn describe(session: &ProjectSession, track: TrackId) -> Option<Self> {
+        if track == TrackId::MASTER {
+            // MidiLearnService.LoadMappings drops Master targets, so this position never resolves.
+            return Some(Self {
+                project: project_path(session).unwrap_or_default().to_owned(),
+                index: usize::MAX,
+                name: "Master".into(),
+                kind: u64::MAX,
+            });
+        }
         let index = session.track_index(track)?;
         let node = tracks(session).get(index)?;
         Some(Self {
@@ -846,7 +855,7 @@ impl Preferences {
         control: Control,
         target: LearnTarget,
         session: &ProjectSession,
-        hosted: Option<&hosted::Surface<'_>>,
+        hosted: Option<&hosted::Surfaces<'_>>,
     ) -> Result<(), &'static str> {
         self.bind_source(Source::Midi(&source, control), target, session, hosted)
     }
@@ -856,7 +865,7 @@ impl Preferences {
         control: PadControl,
         target: LearnTarget,
         session: &ProjectSession,
-        hosted: Option<&hosted::Surface<'_>>,
+        hosted: Option<&hosted::Surfaces<'_>>,
     ) -> Result<(), &'static str> {
         self.bind_source(Source::Gamepad(control), target, session, hosted)
     }
@@ -866,7 +875,7 @@ impl Preferences {
         source: Source<'_>,
         target: LearnTarget,
         session: &ProjectSession,
-        hosted: Option<&hosted::Surface<'_>>,
+        hosted: Option<&hosted::Surfaces<'_>>,
     ) -> Result<(), &'static str> {
         let (parameter, scope) = match target {
             LearnTarget::Rack(_) => return Err("Select a mute or solo button in the rack."),
@@ -999,7 +1008,7 @@ impl Preferences {
         control: PadControl,
         selected: Option<TrackId>,
         session: &ProjectSession,
-        hosted: Option<&hosted::Surface<'_>>,
+        hosted: Option<&hosted::Surfaces<'_>>,
         song: &SongRoutes,
     ) -> impl Iterator<Item = &Binding> {
         self.active_bindings(Source::Gamepad(control), session, selected)
@@ -1074,7 +1083,7 @@ impl Preferences {
         session: &ProjectSession,
         selected: Option<TrackId>,
         auto_mixer: bool,
-        hosted: Option<&hosted::Surface<'a>>,
+        hosted: Option<&hosted::Surfaces<'a>>,
         song: Option<&SongRoutes>,
     ) -> impl Iterator<Item = (Destination<'a>, MappingRange)> {
         let mut bindings = self
@@ -1115,7 +1124,7 @@ impl Preferences {
         session: &ProjectSession,
         selected: Option<TrackId>,
         auto_mixer: bool,
-        hosted: Option<&hosted::Surface<'_>>,
+        hosted: Option<&hosted::Surfaces<'_>>,
         song: Option<&SongRoutes>,
     ) -> BTreeMap<Control, u16> {
         let mapped = self.bindings.iter().filter_map(|binding| {
@@ -1145,7 +1154,9 @@ impl Preferences {
                     Destination::Track(track, parameter) => current(session, track, parameter)?,
                     Destination::Master => super::surface::master(session),
                     Destination::CueLevel => cue_level(session),
-                    Destination::Hosted(_, parameter) => hosted?.normalized(parameter)?,
+                    Destination::Hosted(address, parameter) => {
+                        hosted?.normalized(address, parameter)?
+                    }
                     Destination::Device(target) => target.parameter(session)?.normalized(),
                     Destination::Tool(_) => return None,
                 };
@@ -1167,7 +1178,7 @@ impl Preferences {
         selected: Option<TrackId>,
         was_pressed: bool,
         auto_mixer: bool,
-        hosted: Option<&hosted::Surface<'_>>,
+        hosted: Option<&hosted::Surfaces<'_>>,
         song: Option<&SongRoutes>,
         edits: &mut Edits,
     ) -> Option<minilab::Movement> {
@@ -1200,7 +1211,7 @@ impl Preferences {
                 Destination::Hosted(address, parameter) => minilab::Movement::Hosted {
                     address,
                     name: parameter.name.clone(),
-                    before: hosted.and_then(|surface| surface.normalized(parameter)),
+                    before: hosted.and_then(|surface| surface.normalized(address, parameter)),
                     requested: edits
                         .hosted
                         .get(&(address.device.id, address.parameter))
@@ -1249,7 +1260,7 @@ impl Binding {
         &self,
         session: &ProjectSession,
         selected: Option<TrackId>,
-        hosted: Option<&hosted::Surface<'_>>,
+        hosted: Option<&hosted::Surfaces<'_>>,
         change: ValueChange,
         edits: &mut Edits,
     ) -> bool {
@@ -1274,7 +1285,7 @@ impl Binding {
         &'a self,
         session: &ProjectSession,
         selected: Option<TrackId>,
-        hosted: Option<&hosted::Surface<'a>>,
+        hosted: Option<&hosted::Surfaces<'a>>,
     ) -> Option<Destination<'a>> {
         match &self.scope {
             Scope::Device {

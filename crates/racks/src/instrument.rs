@@ -195,6 +195,8 @@ pub struct InstrumentRack {
     loading_pad_groups: [u128; 128],
     volume: Level,
     macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
+    /// Macros with a saved link, also while the linked plug-in still loads.
+    linked: [bool; 8],
     knobs: [Level; 8],
     rate: f64,
     track: usize,
@@ -843,6 +845,9 @@ impl InstrumentRack {
             loading_pad_groups,
             volume: Level::new(state.volume.clamp(0.0, 4.0)),
             macros,
+            linked: std::array::from_fn(|index| {
+                (state.mappings.iter()).any(|mapping| mapping.macro_index == index as i32)
+            }),
             knobs: state.macro_values.map(Level::new),
             rate: sample_rate,
             track: rack_location.map_or(0, |(track, _)| track),

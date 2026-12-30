@@ -29,6 +29,8 @@ mod editor;
 const MAX_INPUTS: i32 = 64;
 const MAX_PARAMETERS: i32 = 1024;
 const MAX_EVENTS: usize = 1024;
+const MAX_SHELL_PLUGINS: usize = 512;
+const SCAN_RATE: u32 = 48_000;
 const MAX_CHUNK: usize = PluginState::MAX_BYTES - NOTA_STATE_HEADER;
 const STATE_TAG: &[u8; 4] = b"NDP2";
 const NOTA_STATE_TAG: &[u8; 4] = b"NV2S";
@@ -123,7 +125,8 @@ extern "C" fn host_callback(
                 isize::from(
                     capability == c"sendVstTimeInfo"
                         || capability == c"sendVstEvents"
-                        || capability == c"sendVstMidiEvent",
+                        || capability == c"sendVstMidiEvent"
+                        || capability == c"shellCategory",
                 )
             }
             _ => 0,
@@ -209,13 +212,45 @@ impl Effect {
     }
 
     fn string(&self, op: OpCode, index: i32) -> String {
+        self.text(op, index).1
+    }
+
+    fn text(&self, op: OpCode, index: i32) -> (isize, String) {
         let mut bytes = [0u8; 256];
-        self.dispatch(op, index, 0, bytes.as_mut_ptr().cast(), 0.0);
+        let reply = self.dispatch(op, index, 0, bytes.as_mut_ptr().cast(), 0.0);
         let end = bytes
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+        let text = String::from_utf8_lossy(&bytes[..end]).trim().to_owned();
+        (reply, text)
+    }
+
+    /// The plug-ins that this shell names and its library can create.
+    fn shell_plugins(&self, path: &Path) -> Vec<PluginDescriptor> {
+        let mut found: Vec<PluginDescriptor> = Vec::new();
+        for _ in 0..MAX_SHELL_PLUGINS {
+            let (native_id, name) = self.text(OpCode::ShellGetNextPlugin, 0);
+            let native_id = native_id as u32;
+            if native_id == 0 && name.is_empty() {
+                break;
+            }
+            let id = PluginId::Vst2(native_id);
+            if found.iter().any(|known| known.id == id) {
+                continue;
+            }
+            // Opening refuses a plug-in that reports another ID, so such a plug-in is not offered.
+            if let Ok(mut descriptor) =
+                Self::load(path, Some(native_id), SCAN_RATE).and_then(|plugin| plugin.descriptor())
+                && descriptor.id == id
+            {
+                if !name.is_empty() {
+                    descriptor.name = name;
+                }
+                found.push(descriptor);
+            }
+        }
+        found
     }
 
     fn descriptor(&self) -> Result<PluginDescriptor, PluginError> {
@@ -309,7 +344,13 @@ impl Drop for Effect {
 }
 
 pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
-    let plugin = Effect::load(path, None, 48_000)?;
+    let plugin = Effect::load(path, None, SCAN_RATE)?;
+    if plugin.category() == Some("Shell") {
+        let found = plugin.shell_plugins(path);
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
     Ok(vec![plugin.descriptor()?])
 }
 

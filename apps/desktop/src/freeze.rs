@@ -550,6 +550,7 @@ impl Desktop {
             || self.modal.is_some()
             || self.pending_project_save.is_some()
             || self.consolidation.is_some()
+            || self.device_editor.has_live_moves()
             || self.exit_approved
         {
             Some("Another operation is in progress.")

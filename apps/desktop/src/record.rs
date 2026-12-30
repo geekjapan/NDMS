@@ -242,6 +242,14 @@ impl RecordingState {
         }
     }
 
+    /// An armed gamepad input starts a MIDI take without a hardware port.
+    #[cfg(test)]
+    pub(crate) fn with_test_gamepad(root: &Path) -> Self {
+        let mut state = Self::with_recovery_root(Some(root));
+        state.settings.gamepad = true;
+        state
+    }
+
     pub(crate) fn reveal(&mut self) {
         self.open = true;
     }
