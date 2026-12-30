@@ -132,6 +132,8 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
     };
     let midi_scaled = match (stage, kind) {
         (DeviceKind::Midi, 0) => Some(("Gate", 3, 0.0, 200.0, 100.0)),
+        // The six voice sliders also switch their voice on: ChordMidiBody.cs:517.
+        (DeviceKind::Midi, 1) => Some(("Strum", 6, 0.0, 100.0, 1.0)),
         (DeviceKind::Midi, 3) => Some(("Gate", 1, 0.0, 200.0, 100.0)),
         (DeviceKind::Midi, 4) => Some(("Out high", 5, 1.0, 127.0, 127.0)),
         (DeviceKind::Midi, 5) => Some(("Roll", 0, 0.0, 100.0, 100.0)),

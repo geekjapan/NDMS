@@ -161,6 +161,22 @@ fn exercise(warmup: usize, samples: usize) -> [Vec<Duration>; 5] {
     assert_mixer_send(&session, MIXER_SEND, 0.1);
     // NotaNum.cs 52 writes no sign at 0 dB.
     assert_number(&session, MIXER_GAIN, 1.0, "0.0 dB");
+    // The rows keep 58 points above the mixer, so the last one is scrolled to
+    // (SessionView.cs:40, SessionView.Axis.cs:99, 111).
+    let row = control(&session, "Launch Scene 1").1.bounds().unwrap();
+    ui.frame(Some(Event::PointerMoved(egui::pos2(
+        row.x0.midpoint(row.x1) as f32,
+        row.y0.midpoint(row.y1) as f32,
+    ))));
+    ui.frame(Some(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0., -2000.),
+        modifiers: egui::Modifiers::NONE,
+    }));
+    for _ in 0..20 {
+        ui.frame(None);
+    }
+    (session, _) = ui.frame(Some(Event::PointerGone));
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN);
     let inspector = screen.with_min_x(SCREEN.x - 254.0);
     let mut timings = std::array::from_fn(|_| Vec::with_capacity(samples));

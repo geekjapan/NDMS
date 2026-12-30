@@ -1322,6 +1322,93 @@ fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
 }
 
 #[test]
+fn f0317_modular_headers_take_browser_effects_on_tracks_returns_and_master() {
+    // Modular shows the Arrangement's own column, which takes drops on the tracks, on the
+    // footer and below the tracks (ArrangementView.cs:426-429, 473-476).
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Shown"},
+            {"type":0,"name":"Other"},
+            {"type":2,"name":"Room","returnIndex":0}
+        ]}),
+        Tab::AudioEffects,
+    );
+    app.view = crate::View::Modular;
+    let shown = session(&app).track_id(0).unwrap();
+    app.dispatch(Action::SelectTrack(shown), &ctx);
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let diagram = text_position(&frame, "Track diagram").unwrap();
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, true));
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, false));
+    app.browser.tab = Tab::AudioEffects;
+    let frame = search(&ctx, &mut app, "Master Til");
+    let effect = text_position(&frame, "Master Tilt").unwrap();
+    for (name, path) in [
+        ("Other", "/tracks/1/devices/0/preset/id"),
+        ("Room", "/tracks/2/devices/0/preset/id"),
+        ("Master", "/master/devices/0/preset/id"),
+    ] {
+        let before = session(&app).stamp();
+        let frame = desktop_draw(&ctx, &mut app, Vec::new());
+        let header = bounds(&frame, &format!("Arrangement volume {name}")).center();
+        drop(&ctx, &mut app, effect, header);
+        let manifest = session(&app).document().manifest();
+        assert_eq!(
+            manifest.pointer(path).and_then(|id| id.as_str()),
+            Some("eq/Master Tilt"),
+            "{name}"
+        );
+        assert_eq!(session(&app).stamp().revision, before.revision + 1);
+    }
+    assert!(
+        session(&app).document().manifest()["tracks"][0]["devices"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the shown track keeps its own devices"
+    );
+}
+
+#[test]
+fn f0317_modular_headers_refuse_instruments_on_returns_and_add_tracks_below() {
+    // An instrument has no home on a Return, while dropping below the tracks starts a new one
+    // (ArrangementView.cs:426-429, 1644-1645).
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Shown"},
+            {"type":2,"name":"Room","returnIndex":0}
+        ]}),
+        Tab::Instruments,
+    );
+    app.view = crate::View::Modular;
+    let shown = session(&app).track_id(0).unwrap();
+    app.dispatch(Action::SelectTrack(shown), &ctx);
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let diagram = text_position(&frame, "Track diagram").unwrap();
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, true));
+    desktop_draw(&ctx, &mut app, pointer(diagram, PRIMARY, false));
+    app.browser.tab = Tab::Instruments;
+    let frame = search(&ctx, &mut app, "Vol");
+    let volt = text_position(&frame, "Volt").unwrap();
+    let before = session(&app).document().manifest().clone();
+    let room = bounds(&frame, "Arrangement volume Room").center();
+    drop(&ctx, &mut app, volt, room);
+    assert_eq!(session(&app).document().manifest(), &before);
+
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    let shown = bounds(&frame, "Arrangement volume Shown");
+    let room = bounds(&frame, "Arrangement volume Room");
+    let below = egui::pos2(shown.center().x, shown.bottom().midpoint(room.top()));
+    drop(&ctx, &mut app, volt, below);
+    let after = session(&app).document().manifest();
+    assert_eq!(after["tracks"].as_array().unwrap().len(), 3);
+    assert_eq!(after["tracks"][2]["instrument"]["kind"], 6);
+}
+
+#[test]
 fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_inspector() {
     let ctx = context();
     let mut app = desktop(
@@ -1669,6 +1756,45 @@ fn f1613_external_instrument_drag_layers_over_empty_and_populated_racks_without_
         app.dispatch(Action::Redo, &ctx);
         assert_eq!(session(&app).rack_state(rack).unwrap(), after);
     }
+}
+
+/// PresetService.cs:191-200 loads the notes and motion of a sequence in a chain too.
+#[test]
+fn a_twin_sequence_dropped_on_a_rack_brings_its_notes() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":1,"name":"Layers","instrument":{"kind":3}}]}),
+        Tab::Instruments,
+    );
+    app.view = View::Session;
+    let track = session(&app).track_id(0).unwrap();
+    let rack = session(&app)
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let before = session(&app).document().manifest().clone();
+    search(&ctx, &mut app, "Morph Seq");
+    let output = desktop_draw(&ctx, &mut app, Vec::new());
+    let source = text_position(&output, "Morph Sequence").unwrap();
+    let slot = bounds(&output, "Edit slot on Layers in scene 1").center();
+    drop(&ctx, &mut app, source, slot);
+    let state = session(&app).rack_state(rack).unwrap();
+    let chain = &state.chains.last().unwrap().instrument;
+    assert_eq!(chain.kind, 18);
+    let program = TwinProgram::read(chain.payload.bytes()).unwrap();
+    let preset = ndms_session::preset::factory_catalog()
+        .iter()
+        .find(|preset| preset.id == "twin/Morph Sequence")
+        .unwrap();
+    assert_eq!(
+        Some(&program.preset_patterns().unwrap()),
+        preset.patch(true).unwrap().twin_patterns()
+    );
+    let pattern = program.pattern(0).unwrap();
+    assert!(pattern.sequencer_on && !pattern.motion.is_empty());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
 }
 
 #[test]

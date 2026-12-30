@@ -1568,8 +1568,8 @@ impl Language {
             "GitHub’s public_repo permission allows writes to public repositories. NDMS uses it only for theme submissions you approve." => {
                 "GitHub の public_repo は公開リポジトリへの書き込みを許可します。NDMS は承認したテーマの投稿にだけ使います。"
             }
-            "NDMS saves the connection in the system password store. Restore checks the saved account with GitHub." => {
-                "接続は OS のパスワード保管庫に保存します。復元時は GitHub にアカウントを照会します。"
+            "NDMS saves the connection in the system password store. Opening this page checks the saved account with GitHub." => {
+                "接続は OS のパスワード保管庫に保存します。このページを開くと、保存したアカウントを GitHub に照会します。"
             }
             "No system password store. The connection lasts for this session only." => {
                 "OS の保管庫がないため、接続は今回の起動中だけ有効です。"
@@ -1582,6 +1582,9 @@ impl Language {
             "Saving the connection…" => "接続を保存しています…",
             "Removing the saved connection…" => "保存した接続を削除しています…",
             "No saved connection was found." => "保存した接続が見つかりません。",
+            "Could not read the saved connection from the system password store." => {
+                "OS のパスワード保管庫から保存した接続を読み取れませんでした。"
+            }
             "Could not remove the saved connection. It may still be available after restart." => {
                 "保存した接続を削除できませんでした。再起動後も残っている可能性があります。"
             }
@@ -2222,6 +2225,26 @@ impl Language {
                 "スキャン前に各バイナリーを確認してください。"
             }
             "Review binary" => "バイナリーを確認",
+            "Audio Units on this Mac" => "この Mac の Audio Unit",
+            "The Audio Units on this Mac could not be listed." => {
+                "この Mac の Audio Unit を一覧にできませんでした。"
+            }
+            "No Audio Units found." => "Audio Unit が見つかりませんでした。",
+            "Find an Audio Unit" => "Audio Unit を検索",
+            "Review Audio Unit" => "Audio Unit を確認",
+            "macOS supplies this Audio Unit." => "macOS に付属する Audio Unit です。",
+            "An installed app supplies this Audio Unit. macOS runs it in a separate process." => {
+                "インストール済みのアプリに含まれる Audio Unit です。macOS が別のプロセスで動かします。"
+            }
+            "This Audio Unit comes from a bundle that needs a review." => {
+                "この Audio Unit を使うには、バンドルの確認が必要です。"
+            }
+            "NDMS could not find the bundle of this Audio Unit. Add its folder to the scan folders." => {
+                "この Audio Unit のバンドルが見つかりません。保存先のフォルダーをスキャン対象に追加してください。"
+            }
+            "Approve this Audio Unit before loading its code." => {
+                "この Audio Unit は、承認すると読み込めるようになります。"
+            }
             "Open a project or wait for the current binary scan to finish." => {
                 "プロジェクトを開くか、実行中のバイナリーのスキャンが完了するまでお待ちください。"
             }
@@ -2651,11 +2674,10 @@ impl Language {
             "Show I/O" => "I/O を表示",
             "Show sends" => "センドを表示",
             "Show mixer section" => "ミキサー欄を表示",
-            "There is no room for this section. Make the view larger." => {
-                "この欄を表示する余地がありません。表示を広げてください。"
-            }
             "Sends" => "センド",
             "Input" => "入力",
+            "In {0}" => "入力 {0}",
+            "In {0}/{1}" => "入力 {0}/{1}",
             "Output" => "出力",
             "Disconnected" => "未接続",
             "Mute" => "ミュート",
@@ -4751,8 +4773,15 @@ impl Settings {
                                     self.plugin_scan_root.as_deref(),
                                 );
                                 if let Some((editor, session)) = plugin_target.as_mut() {
-                                    if let Some((format, path)) = selected {
-                                        editor.select_discovered_plugin(session, format, path);
+                                    if let Some(selected) = selected {
+                                        match selected {
+                                            plugin_scan::Candidate::File(format, path) => {
+                                                editor.select_discovered_plugin(session, format, path)
+                                            }
+                                            plugin_scan::Candidate::Unit(unit) => {
+                                                editor.select_registered_unit(session, unit)
+                                            }
+                                        }
                                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                                     }
                                     if let Some(roots) = editor.review_discovered_plugins(

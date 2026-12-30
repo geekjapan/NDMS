@@ -9,7 +9,7 @@ use super::{RecordingAction, RecordingState};
 use crate::Action;
 use crate::playback::AsioInput;
 use crate::settings::input_setup::{InputSetup, channels_enabled};
-use crate::settings::{Language, Preferences, settings_switch};
+use crate::settings::{Language, Preferences, Translation, settings_switch};
 use crate::theme::{quiet_button, secondary};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,17 +60,6 @@ impl<'a> InputLayout<'a> {
         }
     }
 
-    /// The user's name for the input, else "In 3" or "In 3/4".
-    pub(crate) fn short_label(self, first: u16, width: u8) -> String {
-        let named = self.setup.and_then(|setup| setup.name(first, width));
-        let first = u32::from(first) + 1;
-        match (named, width) {
-            (Some(name), _) => name.to_owned(),
-            (None, 2) => format!("In {first}/{}", first + 1),
-            (None, _) => format!("In {first}"),
-        }
-    }
-
     pub(crate) fn track_caption(self, first: u16, width: u8, lang: Language) -> String {
         let label = self.label(first, width);
         let status = if !self.device_allows(first, width) {
@@ -90,19 +79,46 @@ impl<'a> InputLayout<'a> {
         (width == 1 || first.is_multiple_of(2)) && self.allows(first, width)
     }
 
+    /// Each input alone, then the pairs that start on an odd one.
+    fn inputs(self) -> impl Iterator<Item = (u16, u8)> {
+        (0..self.channels).map(|first| (first, 1)).chain(
+            (0..self.channels.saturating_sub(1))
+                .step_by(2)
+                .map(|first| (first, 2)),
+        )
+    }
+
     pub(crate) fn choices(self) -> impl Iterator<Item = (u16, u8)> {
-        (0..self.channels)
-            .map(|first| (first, 1))
-            .chain(
-                (0..self.channels.saturating_sub(1))
-                    .step_by(2)
-                    .map(|first| (first, 2)),
-            )
+        self.inputs()
             .filter(move |&(first, width)| self.allows(first, width))
+    }
+
+    /// The choices and the track's own input, which a picker lists even where it is off or
+    /// missing (InputPickList.cs:32-51).
+    pub(crate) fn choices_with(self, own: Option<(u16, u8)>) -> Vec<(u16, u8)> {
+        let mut choices: Vec<_> = self
+            .inputs()
+            .filter(|&input| Some(input) == own || self.allows(input.0, input.1))
+            .collect();
+        choices.extend(own.filter(|own| !choices.contains(own)));
+        choices
+    }
+
+    /// The user's name, else "In 3" or "In 3/4" (InputPickList.cs:83-86).
+    pub(crate) fn short_label(self, first: u16, width: u8, words: &Translation) -> String {
+        if let Some(name) = self.setup.and_then(|setup| setup.name(first, width)) {
+            return name.to_owned();
+        }
+        let number = |offset: u32| (u32::from(first) + offset).to_string();
+        if width == 2 {
+            words.format("In {0}/{1}", &[&number(1), &number(2)])
+        } else {
+            words.format("In {0}", &[&number(1)])
+        }
     }
 }
 
-/// The chosen device's inputs, for menus that are drawn away from the recording state.
+/// The chosen device's inputs, for menus and headers drawn away from the recording state.
 #[derive(Clone)]
 pub(crate) struct SharedInputs {
     channels: u16,

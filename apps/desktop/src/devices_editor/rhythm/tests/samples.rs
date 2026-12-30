@@ -667,13 +667,12 @@ fn pad_audition_on_the_live_master_follows_replacement_undo_and_redo() {
     let negative = dir.path().join("negative.wav");
     signal(&positive, 0.5);
     signal(&negative, -0.5);
-    app.playback
-        .prepare_test_output(ctx, &app.workspace.as_ref().unwrap().session, Some(0.))
-        .unwrap();
-    let ready = |app: &mut Desktop| {
-        let until = Instant::now() + Duration::from_secs(5);
-        let workspace = app.workspace.as_mut().unwrap();
-        while !app.playback.studio_ready(&workspace.session) || !app.playback.playing {
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut app);
+    app.playback.play_recording_test_clock();
+    let ready = |app: &mut Desktop, clock: &mut crate::record::stepped::SteppedClock| {
+        for _ in 0..200 {
+            app.playback.wait_for_prepared_graph();
+            let workspace = app.workspace.as_mut().unwrap();
             app.playback.tick(
                 ctx,
                 &mut workspace.session,
@@ -683,17 +682,19 @@ fn pad_audition_on_the_live_master_follows_replacement_undo_and_redo() {
                 |_| {},
             );
             assert_eq!(app.playback.error, None);
-            assert!(
-                Instant::now() < until,
-                "waiting for graph {:?}",
-                workspace.session.stamp()
-            );
-            std::thread::sleep(Duration::from_millis(2));
+            if app.playback.studio_ready(&workspace.session) && app.playback.playing {
+                return;
+            }
+            clock.step();
         }
+        panic!(
+            "waiting for graph {:?}",
+            app.workspace.as_ref().unwrap().session.stamp()
+        );
     };
-    ready(&mut app);
-    let audition = |app: &mut Desktop| {
-        ready(app);
+    ready(&mut app, &mut clock);
+    let audition = |app: &mut Desktop, clock: &mut crate::record::stepped::SteppedClock| {
+        ready(app, clock);
         let project = &app.workspace.as_ref().unwrap().session;
         let track = project.track_id(0).unwrap();
         let mut editor = crate::devices_editor::DeviceEditor {
@@ -710,16 +711,18 @@ fn pad_audition_on_the_live_master_follows_replacement_undo_and_redo() {
         let mut capture = app.playback.capture_test_master(project);
         click("Sample 1");
         let mut frames = [[0.; 2]; 8192];
-        let until = Instant::now() + Duration::from_secs(5);
-        while capture.available_frames() < frames.len() {
+        for _ in 0..200 {
+            if capture.available_frames() >= frames.len() {
+                break;
+            }
             assert_eq!(capture.fault(), None);
-            assert!(
-                Instant::now() < until,
-                "only {} frames rendered",
-                capture.available_frames()
-            );
-            std::thread::sleep(Duration::from_millis(1));
+            clock.step();
         }
+        assert!(
+            capture.available_frames() >= frames.len(),
+            "only {} frames rendered",
+            capture.available_frames()
+        );
         capture.seal();
         assert_eq!(capture.read(&mut frames), frames.len());
         assert_eq!(capture.fault(), None);
@@ -730,12 +733,12 @@ fn pad_audition_on_the_live_master_follows_replacement_undo_and_redo() {
     };
     drop_files(&panel, &app, "Kick", &[positive]);
     finish(&mut app, ctx, false);
-    assert!(audition(&mut app) > 0.);
+    assert!(audition(&mut app, &mut clock) > 0.);
     drop_files(&panel, &app, "Sample 1", &[negative]);
     finish(&mut app, ctx, false);
-    assert!(audition(&mut app) < 0.);
+    assert!(audition(&mut app, &mut clock) < 0.);
     app.dispatch(crate::Action::Undo, ctx);
-    assert!(audition(&mut app) > 0.);
+    assert!(audition(&mut app, &mut clock) > 0.);
     app.dispatch(crate::Action::Redo, ctx);
-    assert!(audition(&mut app) < 0.);
+    assert!(audition(&mut app, &mut clock) < 0.);
 }

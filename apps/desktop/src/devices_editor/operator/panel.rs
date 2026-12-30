@@ -611,14 +611,14 @@ impl Panel<'_> {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(56.);
-                let response = wheel::show(
+                wheel::bend(
                     ui,
-                    self.chain.session,
+                    (self.card, self.chain),
                     route,
                     self.range,
-                    wheel::Pitch::Stored(bend),
+                    (43, bend, self.params[43].value()),
+                    self.commands,
                 );
-                instrument_control(ui, &response, self.card, self.chain, 43);
             });
             ui.vertical(|ui| {
                 ui.set_width(54.);

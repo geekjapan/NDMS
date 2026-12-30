@@ -1888,8 +1888,10 @@ fn short_dock_keeps_files_instruments_and_record_input_above_the_mixer() {
     }
 }
 
+/// The rows keep 58 points above the mixer and scroll as far as the last scene
+/// (SessionView.cs:40, SessionView.Axis.cs:99, 111).
 #[test]
-fn short_dock_leaves_the_eighth_scene_editable_without_scrolling() {
+fn short_dock_scrolls_to_the_eighth_scene_and_leaves_it_editable() {
     use crate::studio::SessionSelection;
     for size in [vec2(1280., 810.), vec2(1366., 900.), vec2(1440., 1000.)] {
         let mut view = Harness::new(Preferences::default());
@@ -1898,9 +1900,25 @@ fn short_dock_leaves_the_eighth_scene_editable_without_scrolling() {
         view.app.view = View::Session;
         let frame = view.frame(vec![]);
         let edge = rect(&frame, MIXER).unwrap();
+        let row = rect(&frame, "Edit slot on Keys in scene 1").unwrap();
         for scene in 1..=8 {
+            let frame = view.frame(vec![]);
             assert!(painted_text(&frame, &format!("Scene {scene}")).bottom() < edge.top());
+            view.frame(vec![
+                Event::PointerMoved(row.center()),
+                Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -61.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..15 {
+                view.frame(vec![]);
+            }
         }
+        // The tooltip of the resting pointer closes, as it does while a pointer moves on.
+        view.frame(vec![Event::PointerGone]);
+        let frame = view.frame(vec![]);
         let edit = rect(&frame, "Edit slot on Keys in scene 8").unwrap();
         assert!(edit.bottom() <= edge.top(), "{size:?} {edit:?} {edge:?}");
         if size.y == 1000. {

@@ -102,7 +102,7 @@ pub use tools::twin::{
 };
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,
-    SessionSlotView, Toolsets,
+    SessionSlotView, Toolsets, is_tool_name,
 };
 pub use tools::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
 pub use tools::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
@@ -119,5 +119,5 @@ pub use ndms_session::TransportCommand;
 /// Actions that must run on the project owner thread.
 pub enum ProjectOwnerCommand {
     Transport(TransportCommand),
-    DeviceParameters(DeviceParameterEdit),
+    DeviceParameters(Box<DeviceParameterEdit>),
 }

@@ -497,8 +497,12 @@ impl Desktop {
         let surface_meters = self.midi_monitor.hardware_surface_meters();
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let surface_meters = false;
-        self.playback
-            .show_mixer_meters(mixer_visible || surface_meters || self.view != View::Modular);
+        self.playback.show_mixer_meters(
+            mixer_visible
+                || surface_meters
+                || self.view != View::Modular
+                || self.studio.shows_track_headers(),
+        );
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -1258,21 +1262,6 @@ impl Desktop {
                             }
                         }
                         runtime.connectable &= session_can_start;
-                        if self.show_mixer
-                            && !self.detached
-                            && self.settings.current.session_grid == SessionGridOrientation::Down
-                        {
-                            let rows = crate::studio::scene_count(&workspace.session)
-                                .min(INITIAL_SCENE_ROWS)
-                                as f32;
-                            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-                            let gaps = rows + 4.;
-                            let shortfall = (gaps + 2.) * row - ui.available_height();
-                            if shortfall > 0. {
-                                ui.spacing_mut().item_spacing.y =
-                                    (ui.spacing().item_spacing.y - shortfall / gaps).max(1.);
-                            }
-                        }
                         self.studio.show_session_with_layout(
                             ui,
                             &workspace.session,
@@ -1318,6 +1307,11 @@ impl Desktop {
                                         .browser
                                         .arrangement_audio_imports(&workspace.session)
                                         .processing_tracks,
+                                    mixer: mixer::compact::Readout::of(
+                                        &self.playback,
+                                        &workspace.session,
+                                    ),
+                                    playing: self.playback.playing,
                                 }),
                                 shortcuts: modular_shortcuts.then_some(&self.settings.current),
                                 activity: self.playback.routing_activity(&workspace.session),

@@ -417,7 +417,7 @@ fn is_midi_insert(kind: DeviceKind) -> Result<bool, SessionError> {
     }
 }
 
-fn child_at(
+pub(crate) fn child_at(
     state: &mut RackState,
     chain: usize,
     kind: DeviceKind,
@@ -436,7 +436,7 @@ fn child_at(
     .ok_or(SessionError::InvalidEdit("unknown rack child"))
 }
 
-fn set_parameter(
+pub(crate) fn set_parameter(
     child: &mut Child,
     kind: DeviceKind,
     index: usize,

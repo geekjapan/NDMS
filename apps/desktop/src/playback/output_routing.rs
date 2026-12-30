@@ -19,8 +19,8 @@ pub(super) fn device_output_channels(
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ClickOutput {
-    destination: ClickDestination,
-    db: i8,
+    pub(crate) destination: ClickDestination,
+    pub(crate) db: i8,
 }
 
 impl ClickOutput {
@@ -88,8 +88,8 @@ impl ClickOutput {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct OutputPairs {
-    pub(super) main: ChannelPair,
-    pub(super) cue: Option<ChannelPair>,
+    pub(crate) main: ChannelPair,
+    pub(crate) cue: Option<ChannelPair>,
 }
 
 impl OutputPairs {
@@ -199,6 +199,14 @@ impl Playback {
     pub(crate) fn save_output_pairs(&self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, STORAGE_KEY, &self.output_pairs);
         eframe::set_value(storage, CLICK_STORAGE_KEY, &self.output_click);
+    }
+
+    /// Whether Main, Cue and Click of this device reach the running stream at its next
+    /// callback. Nota does the same during a take (AudioSessionManager.cpp lines 438 to 444).
+    pub(crate) fn routes_live(&self, device: &str) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|output| output.is_available() && output.config().device_id == device)
     }
 
     pub(crate) fn set_output_pairs(&mut self, device: String, pairs: OutputPairs) -> bool {
@@ -651,6 +659,7 @@ mod tests {
         devices: Devices,
         midi: crate::midi_monitor::Monitor,
         session: ProjectSession,
+        capture_active: bool,
     }
 
     impl DevicePanel {
@@ -686,6 +695,7 @@ mod tests {
                 device,
                 midi: Default::default(),
                 session: ProjectSession::new(ProjectDocument::new()),
+                capture_active: false,
             }
         }
 
@@ -716,7 +726,7 @@ mod tests {
                     Some(&self.session),
                     None,
                     &mut self.midi,
-                    false,
+                    self.capture_active,
                 );
             });
             let mut connected = None;
@@ -986,6 +996,69 @@ mod tests {
                 assert_eq!(playback.output_pairs[id], OutputPairs { cue: None, ..wide });
             }
         }
+    }
+
+    /// Nota keeps Main, Cue and Click usable at any time and never reopens the device for
+    /// them (PreferencesWindow.Outputs.cs lines 84 to 91, 123 to 130 and 142 to 147).
+    #[test]
+    fn f0031_only_the_connected_devices_outputs_stay_editable_during_a_take() {
+        let id = "test:six";
+        let mut panel = DevicePanel::new(id, 6);
+        panel.capture_active = true;
+        let mut playback = Playback::default();
+        let disabled = |nodes: &[(NodeId, Node)], labels: &[&str]| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.label().is_some_and(|label| labels.contains(&label)))
+                .unwrap_or_else(|| panic!("missing {labels:?}"))
+                .1
+                .is_disabled()
+        };
+        let connect = ["Connect output", "Apply output", "Reconnect output"];
+
+        // Another device plays the take. Using this one would need a new stream.
+        let _other = playback.connect_stepped_test_device(&panel.session, "test:other", 6);
+        panel.frame(&mut playback, None);
+        let (nodes, _) = panel.frame(&mut playback, None);
+        assert!(disabled(&nodes, &["Separate Cue output"]));
+        for caption in ["Main", "Click"] {
+            let picker = captioned_combo(&nodes, caption).unwrap();
+            let node = nodes.iter().find(|(node, _)| *node == picker).unwrap();
+            assert!(node.1.is_disabled(), "{caption}");
+        }
+
+        let _clock = playback.connect_stepped_test_device(&panel.session, id, 6);
+        let live = |playback: &Playback| {
+            let config = playback.output.as_ref().unwrap().config();
+            (config.pair, config.cue_pair)
+        };
+        let pair = |left| ChannelPair {
+            left,
+            right: left + 1,
+        };
+        let (nodes, _) = panel.frame(&mut playback, None);
+        panel.frame(&mut playback, Some(button(&nodes, "Separate Cue output")));
+        assert_eq!(live(&playback), (pair(0), Some(pair(2))));
+        for (caption, choice, main, cue) in
+            [("Main", "Output 5/6", 4, 2), ("Cue", "Output 1/2", 4, 0)]
+        {
+            let (nodes, _) = panel.frame(&mut playback, None);
+            panel.frame(&mut playback, captioned_combo(&nodes, caption));
+            let (choices, _) = panel.frame(&mut playback, None);
+            panel.frame(&mut playback, Some(button(&choices, choice)));
+            assert_eq!(live(&playback), (pair(main), Some(pair(cue))));
+            egui::Popup::close_all(&panel.ctx);
+        }
+        let (nodes, _) = panel.frame(&mut playback, None);
+        panel.frame(&mut playback, captioned_combo(&nodes, "Click"));
+        let (choices, _) = panel.frame(&mut playback, None);
+        panel.frame(&mut playback, Some(button(&choices, "Both")));
+        assert_eq!(
+            playback.output_click[id].destination,
+            ClickDestination::Both
+        );
+        let (nodes, _) = panel.frame(&mut playback, None);
+        assert!(disabled(&nodes, &connect));
     }
 
     #[test]

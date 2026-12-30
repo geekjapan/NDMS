@@ -1383,6 +1383,12 @@ fn script_device_commands_are_staged_for_a_single_reviewed_builtin() {
             "change",
             "device:{track,chain:'audio',index:5},id:1",
             "",
+            true,
+        ),
+        (
+            "change",
+            "device:{track,chain:'audio',index:5},id:2",
+            "",
             false,
         ),
         (

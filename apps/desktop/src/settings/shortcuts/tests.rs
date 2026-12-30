@@ -494,11 +494,23 @@ fn tool_keyboard_shortcuts_persist_by_id_and_ask_before_taking_a_key() {
     assert!(pane.node("Your tools").is_some());
     pane.click("Synthetic timing · Primary shortcut · —");
 
+    // Nota.App/PreferencesWindow.Shortcuts.cs 465-483 & ShortcutConfirmation.cs 14:
+    // a tool may replace another non-fixed binding via Replace, while Enter does not auto-replace.
     pane.press(Key::S, Modifiers::COMMAND);
     // A tool's row offers Replace like any other (PreferencesWindow.Shortcuts.cs:483).
     assert!(pane.node("Confirm").is_none());
     assert!(!pane.node("Replace").unwrap().1.is_disabled());
+    pane.press(Key::Enter, Modifiers::NONE);
     assert!(pane.matches(Save, command(Key::S)));
+    pane.click("Replace");
+    pane.frame(vec![]);
+    assert!(pane.matches(UserTool([1; 16]), command(Key::S)));
+    assert!(!pane.matches(Save, command(Key::S)));
+    let replaced = format!(
+        "Synthetic timing · Primary shortcut · {}",
+        pane.ctx.format_shortcut(&command(Key::S))
+    );
+    pane.click(&replaced);
     pane.press(Key::K, Modifiers::COMMAND);
     pane.press(Key::Enter, Modifiers::NONE);
     pane.click("Apply");

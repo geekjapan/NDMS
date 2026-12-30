@@ -558,7 +558,8 @@ impl Devices {
                 let before = pairs;
                 let mut click = playback.output_click.get(&id).copied().unwrap_or_default();
                 let before_click = click;
-                ui.add_enabled_ui(!capture_active && !playback.preparing, |ui| {
+                // The driver keeps running for these edits, so a take does not lock them.
+                ui.add_enabled_ui(!playback.preparing, |ui| {
                     output_routing::asio_output_pairs(
                         ui,
                         &channels.output_channels,

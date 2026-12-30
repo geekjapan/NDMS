@@ -1469,6 +1469,7 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
+        self.keep_played_parameters(ctx);
         let kept = self.keep_script_drafts(ctx);
         if !self.can_leave_script_text(&kept, next) {
             return false;
@@ -1840,6 +1841,7 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
+        self.keep_played_parameters(ctx);
         let kept = self.keep_script_drafts(ctx);
         if !self.can_leave_script_text(&kept, next) {
             return false;
@@ -2545,7 +2547,18 @@ impl Desktop {
         self.browser
             .poll_import_graph(ctx, &workspace.session, &self.playback);
         self.notice = None;
-        if workspace.session.is_dirty() {
+        self.follow_unsaved_changes(ctx);
+        if removed_write {
+            self.error(
+                "Could not keep automation recording",
+                "The control is no longer available.",
+            );
+        }
+    }
+
+    /// Start or clear the unsaved state that the crash recovery copy follows.
+    fn follow_unsaved_changes(&mut self, ctx: &Context) {
+        if (self.workspace.as_ref()).is_some_and(|workspace| workspace.session.is_dirty()) {
             let now = Instant::now();
             self.dirty_since.get_or_insert(now);
             self.autosave_at.get_or_insert(now + RECOVERY_INTERVAL);
@@ -2554,12 +2567,6 @@ impl Desktop {
             self.dirty_since = None;
             self.autosave_at = None;
             self.clear_snapshot();
-        }
-        if removed_write {
-            self.error(
-                "Could not keep automation recording",
-                "The control is no longer available.",
-            );
         }
     }
 
@@ -2860,6 +2867,14 @@ impl Desktop {
             let view = TransportView {
                 playing: playback.playing,
                 position_beats: playback.beat,
+            };
+            scripts.session_runtime = if self.mcp.host.shares_session() {
+                playback.session_view(&workspace.session).map(|mut view| {
+                    self.recording.share_slot_capture(&mut view);
+                    view
+                })
+            } else {
+                None
             };
             let owner = |session: &mut ProjectSession, transport: &mut TransportView, command| {
                 let command = match command {
@@ -4405,6 +4420,13 @@ impl Desktop {
                         .then(|| RoutingEdit::before(&workspace.session));
                     self.scripts.record_version_history =
                         self.settings.current.record_version_history;
+                    self.scripts.session_runtime = self
+                        .playback
+                        .session_view(&workspace.session)
+                        .map(|mut view| {
+                            self.recording.share_slot_capture(&mut view);
+                            view
+                        });
                     if self.scripts.dispatch_local(
                         action,
                         &mut workspace.session,
@@ -5099,8 +5121,10 @@ impl Desktop {
                     self.error("Could not open the ASIO control panel", error);
                 }
             }
+            // The device that plays a take uses new pairs at its next callback. Any other
+            // device would need a new stream.
             Action::SetOutputPairs(device, pairs) => {
-                if self.recording.capturing() {
+                if self.recording.capturing() && !self.playback.routes_live(&device) {
                     self.status("Finish recording before changing the audio output.");
                 } else {
                     let asio = device.starts_with("asio:");
@@ -5114,7 +5138,7 @@ impl Desktop {
                 }
             }
             Action::SetClickOutput(device, click) => {
-                if self.recording.capturing() {
+                if self.recording.capturing() && !self.playback.routes_live(&device) {
                     self.status("Finish recording before changing the audio output.");
                 } else {
                     self.playback.set_click_output(device, click);
@@ -5265,6 +5289,13 @@ impl Desktop {
             return;
         };
         self.scripts.selection_changed(ctx, workspace);
+        self.scripts.session_runtime =
+            self.playback
+                .session_view(&workspace.session)
+                .map(|mut view| {
+                    self.recording.share_slot_capture(&mut view);
+                    view
+                });
         let playback = scripting::ListenerPlayback {
             scene: self.playback.listener_session_clock(),
             cv: self
@@ -5814,6 +5845,7 @@ impl Desktop {
         }
         self.keep_scene_clock(ctx);
         self.log_changes();
+        self.keep_played_parameters(ctx);
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }
@@ -5877,6 +5909,7 @@ impl Desktop {
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
         self.tick_strata(ctx);
+        self.tick_auto_shift(ctx);
         self.tick_card_job(ctx);
         if let Some(workspace) = &self.workspace
             && (workspace.session.is_dirty() || self.scripts.unsaved_drafts())
@@ -5921,6 +5954,8 @@ impl Desktop {
             let recording_slots = self.controller_recording_slots();
             let allowed = self.controller_launch_available();
             let editing = allowed && !self.recording.busy();
+            self.midi_monitor
+                .set_tools_enabled(self.midi_tool_available());
             if !self.script_controller_idle() {
                 self.midi_monitor.sync_script_learn(None);
             }

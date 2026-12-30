@@ -383,6 +383,8 @@ impl Playback {
             super::stamp(session),
             crate::studio::RoutingMeters::observe(&mut renderer, session),
         ));
+        self.device_meters =
+            super::DeviceMeters::observe(&mut renderer, super::stamp(session)).unwrap();
         self.unpublished_non_routing_edit = None;
         renderer
     }
@@ -394,13 +396,29 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = self.test_clock_renderer(session, 48_000);
+        let mut renderer = self.test_clock_renderer(session, 48_000);
+        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
         self.graph_target = Some(stamp);
         clock
     }
 
+    /// The same clock as a connected device whose outputs Main and Cue can use.
+    #[cfg(test)]
+    pub(crate) fn connect_stepped_test_device(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        id: &str,
+        channels: u16,
+    ) -> ndms_io::StepClock {
+        let stamp = super::stamp(session);
+        let renderer = self.test_clock_renderer(session, 48_000);
+        let (output, clock) = ndms_io::Output::open_stepped_device(id, channels, renderer, stamp);
+        self.output = Some(output);
+        self.graph_target = Some(stamp);
+        clock
+    }
     /// Block until the graph being prepared is ready, and leave it for the next tick.
     #[cfg(test)]
     pub(crate) fn wait_for_prepared_graph(&mut self) {

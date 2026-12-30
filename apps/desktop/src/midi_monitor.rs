@@ -638,6 +638,12 @@ impl Monitor {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn set_tools_enabled(&mut self, enabled: bool) {
+        self.controller.tools_enabled = enabled;
+        self.companion.tools_enabled = enabled;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn poll_hosted(
         &mut self,
         ctx: &Context,
