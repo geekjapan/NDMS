@@ -5,8 +5,6 @@
 use ndms_effects::{DeviceAction, LevelMeasurement};
 use ndms_session::{Command as Edit, DeviceKind, ProjectSession};
 
-pub(super) mod level;
-
 use super::{DeviceRef, Value, builtin_kind, json};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,7 +126,7 @@ impl DeviceActionRequest {
             (
                 Command::MatchLevel | Command::Numbered(DeviceAction { id: 1, .. }),
                 DeviceKind::Audio,
-                track,
+                _,
                 18,
             ) => DeviceActionTarget::MatchLevel { track, slot },
             (Command::Numbered(action), DeviceKind::Audio, _, _)
@@ -148,6 +146,28 @@ impl DeviceActionRequest {
 
     pub fn target(self, session: &ProjectSession) -> Result<DeviceActionTarget, String> {
         self.resolve(session).map(|(target, _)| target)
+    }
+
+    /// The device's state after the action, with the meters of its insert.
+    fn read_back(
+        self,
+        session: &ProjectSession,
+        live: bool,
+        request: &crate::HostRequest,
+    ) -> Result<Value, String> {
+        let host = request
+            .publications
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .clone();
+        let transport = crate::TransportView {
+            playing: live,
+            ..Default::default()
+        };
+        super::resolve(self.device, session)?
+            .observe_midi(session, host.midi_effects.as_ref())
+            .state(false, transport, &[], None, session, &host)
     }
 
     fn finish(
@@ -187,13 +207,13 @@ impl DeviceActionRequest {
                         )
                         .map_err(super::session_error)?;
                 }
-                self.state(session, live, request)
+                self.read_back(session, live, request)
             }
             (
                 DeviceActionTarget::MatchLevel { slot, .. },
                 DeviceActionReadback::Level { live, measurement },
             ) => {
-                let (mut params, scope) = measurement.values();
+                let (params, scope) = measurement.values();
                 if !params.iter().chain(&scope).all(|value| value.is_finite())
                     || !params.iter().all(|value| (0.0..=1.0).contains(value))
                     || scope[18] < 0.5
@@ -209,12 +229,9 @@ impl DeviceActionRequest {
                 } else {
                     gain
                 };
-                params[9] = (0.5 + gain / 48.0) as f32;
-                params[2] = 0.0;
                 let id = session
                     .device_id(self.device.track, DeviceKind::Audio, slot)
                     .ok_or("The measured Nota Level is no longer present")?;
-                let mut result = level::readout(&params, scope, node, session);
                 session
                     .apply(
                         session.stamp(),
@@ -222,7 +239,7 @@ impl DeviceActionRequest {
                             Edit::SetDeviceParameter {
                                 device: id,
                                 index: 9,
-                                value: f64::from(params[9]),
+                                value: f64::from((0.5 + gain / 48.0) as f32),
                             },
                             Edit::SetDeviceParameter {
                                 device: id,
@@ -232,14 +249,19 @@ impl DeviceActionRequest {
                         ],
                     )
                     .map_err(super::session_error)?;
-                let mut device = self.state(session, live, request)?;
-                result["summary"] = device["summary"].clone();
-                if named {
-                    return Ok(result);
-                }
-                device["reading"] = result["live"].clone();
-                device["readouts"] = result;
-                Ok(device)
+                let measured = (48_000., measurement.observer());
+                let mut device = super::resolve(self.device, session)?.read_audio(
+                    session.document(),
+                    session,
+                    live,
+                    &[],
+                    Some(&measured),
+                )?;
+                Ok(if named {
+                    device["readouts"].take()
+                } else {
+                    device
+                })
             }
             (
                 DeviceActionTarget::Audio {
@@ -282,7 +304,7 @@ impl DeviceActionRequest {
                         .apply(session.stamp(), &edits)
                         .map_err(super::session_error)?;
                 }
-                self.state(session, live, request)
+                self.read_back(session, live, request)
             }
             (
                 DeviceActionTarget::Audio {
@@ -308,30 +330,8 @@ impl DeviceActionRequest {
             | (_, DeviceActionReadback::Level { .. }) => {
                 Err("The owner did not return the requested device action receipt".into())
             }
-            (_, DeviceActionReadback::State { live }) => self.state(session, live, request),
+            (_, DeviceActionReadback::State { live }) => self.read_back(session, live, request),
         }
-    }
-
-    /// The device as get_device_state reports it.
-    fn state(
-        self,
-        session: &ProjectSession,
-        live: bool,
-        request: &crate::HostRequest,
-    ) -> Result<Value, String> {
-        let host = request
-            .publications
-            .lock()
-            .expect("MCP catalog lock")
-            .host
-            .clone();
-        let transport = crate::TransportView {
-            playing: live,
-            ..Default::default()
-        };
-        super::resolve(self.device, session)?
-            .observe_midi(session, host.midi_effects.as_ref())
-            .state(false, transport, &[], None, session, &host)
     }
 }
 
@@ -375,6 +375,14 @@ fn integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
         .ok_or_else(|| format!("{key} must be a signed 32-bit integer"))
 }
 
+/// The actions that an audio effect takes by name.
+pub(super) fn named(kind: i32) -> Value {
+    match kind {
+        18 => json!([{"name":"match","description":
+            "Switch to Manual with the gain set to the difference between the measured input and the target. Requires measured audio."}]),
+        _ => json!([]),
+    }
+}
 pub(super) fn numbered(kind: i32) -> Vec<Value> {
     u32::try_from(kind)
         .ok()

@@ -544,7 +544,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Choose an audio track and a valid position." => {
             "オーディオトラックと正しい位置を選択してください。"
         }
-        "An audio file is already being prepared." => "別のオーディオファイルを準備中です。",
         "Cannot open {0}. Choose an existing local folder or a supported file." => {
             "存在するフォルダーか、対応するファイルを指定してください。"
         }
@@ -631,6 +630,14 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "The device changed before saving the preset." => {
             "プリセットを保存する前に機器が変わりました。"
         }
+        "Replace the saved preset?" => "保存したプリセットを置き換えますか？",
+        "A preset with this name exists. It moves to Preset Trash, and you can restore it from there." => {
+            "同じ名前のプリセットがあります。プリセットのごみ箱へ移動し、そこから元に戻せます。"
+        }
+        "Replace preset" => "プリセットを置き換え",
+        "Preset replaced. The previous one is in Preset Trash." => {
+            "プリセットを置き換えました。前のプリセットはプリセットのごみ箱にあります。"
+        }
         "Saved preset restored." => "プリセットを元に戻しました。",
         "Saved preset moved to Preset Trash." => "プリセットをプリセットのごみ箱へ移動しました。",
         "The saved preset changed. Select it again." => {
@@ -676,6 +683,11 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Up one octave" => "1 オクターブ上げる",
         "{0} notes · {1} oct · cycle {2} steps" => "{0} 音 · {1} オクターブ · 周期 {2} ステップ",
         "{0} · Lock {1}" => "{0} · ロック {1}",
+        "Open in its own window" => "別ウィンドウで表示中",
+        "The editor is open in its own window. Click to bring it forward; close the window to bring the editor back to the card." => {
+            "エディターは別ウィンドウにあります。クリックで前面に出し、ウィンドウを閉じるとカードに戻ります。"
+        }
+        "This device is no longer in the rack." => "このデバイスはラックにありません。",
         _ => return None,
     })
 }

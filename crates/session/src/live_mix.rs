@@ -150,7 +150,7 @@ impl LiveMix {
 
     /// A control the original keeps on the transport or the live track, outside its undo
     /// history (EngineTransport.cpp:191-208, TrackLifecycle.cpp:48-53 and 96-115,
-    /// EngineSession.cpp:183-184, EngineRecordingInputs.cpp:95-124 and 231).
+    /// EngineSession.cpp:183-184, EngineRecordingInputs.cpp:36-41, 95-124 and 231).
     fn outside_history(command: &Command) -> Option<Self> {
         match *command {
             Command::SetMute { .. }
@@ -485,6 +485,24 @@ impl ProjectSession {
         self.commit_live_mix(preview, &controls)
     }
 
+    /// Keep control values that a device found by itself, such as the key that Auto Shift follows
+    /// (AutoShift.cpp:757-770). Nobody edited them, so there is no Undo step and Redo stays.
+    /// A device that refuses the edit keeps its saved values.
+    pub fn keep_found_values(
+        &mut self,
+        expected: Stamp,
+        mut commands: Vec<Command>,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        commands.retain(|command| {
+            self.preview(expected, std::slice::from_ref(command))
+                .is_ok()
+        });
+        let mut preview = self.preview(expected, &commands)?;
+        preview.record_history = false;
+        self.commit_preview(preview)
+    }
+
     fn commit_live_mix(
         &mut self,
         mut preview: EditPreview,
@@ -576,8 +594,8 @@ impl ProjectSession {
         Ok(Some(step))
     }
 
-    /// Apply one control that is not an undo step in the original: a send, mute, solo, the
-    /// loop, the metronome or a record input. Undo then takes back the edit before it, and
+    /// Apply one control that is not an undo step in the original: a send, mute, solo, arm,
+    /// the loop, the metronome or a record input. Undo then takes back the edit before it, and
     /// keeps this value. Any other command is an ordinary edit.
     pub fn apply_outside_history(
         &mut self,

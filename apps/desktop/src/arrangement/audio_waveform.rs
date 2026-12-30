@@ -116,20 +116,14 @@ impl<'a> AudioWaveform<'a> {
             window: [low, high],
         } = &self.source
         {
-            let saved = &authored["warpSourceWindow"];
-            let (first, last) = if saved.is_null() {
-                (0., mapping.beats)
-            } else {
-                (saved["playStart"].as_f64()?, saved["playEnd"].as_f64()?)
-            };
-            if first < 0. || first > *low || *high > last || last > mapping.beats {
+            if *low < 0. || *high > mapping.beats {
                 return None;
             }
             // Beats of material before the clip's start, and from its start to the far end.
             let (before, ahead) = if self.reverse {
-                (last - high, high - first)
+                (mapping.beats - high, *high)
             } else {
-                (low - first, last - low)
+                (*low, mapping.beats - low)
             };
             (
                 (self.start - before).max(0.),

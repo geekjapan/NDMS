@@ -696,7 +696,7 @@ fn deleting_a_marker_preserves_the_other_identical_marker_with_its_own_metadata(
 }
 
 #[test]
-fn frozen_audio_rejects_content_edits_without_shifting_earlier_rows() {
+fn sections_move_with_their_content_beside_a_frozen_track() {
     let mut session = fixture(
         ProjectDocument::new(),
         project(),
@@ -706,21 +706,29 @@ fn frozen_audio_rejects_content_edits_without_shifting_earlier_rows() {
         ]),
     );
     let before = manifest(&session).clone();
-    let stamp = session.stamp();
-    for edit in [
-        Command::DuplicateEmptySection { index: 0 },
-        Command::DuplicateSectionWithContent { index: 0 },
-        Command::MoveSectionWithContent {
-            index: 0,
-            to_boundary: 2,
-        },
-        Command::DeleteSectionWithContent { index: 0 },
+    // A frozen track keeps its audio as it is (ClipSectionOps.cpp:190).
+    for (edit, starts) in [
+        (Command::DuplicateEmptySection { index: 0 }, vec![9.]),
+        (Command::DuplicateSectionWithContent { index: 0 }, vec![9.]),
+        (
+            Command::MoveSectionWithContent {
+                index: 0,
+                to_boundary: 2,
+            },
+            vec![1.],
+        ),
+        (Command::DeleteSectionWithContent { index: 0 }, vec![1.]),
     ] {
-        assert!(matches!(
-            session.apply(stamp, &[edit]),
-            Err(ndms_session::SessionError::InvalidEdit(_))
-        ));
+        session.apply(session.stamp(), &[edit]).unwrap();
+        let tracks = &manifest(&session)["tracks"];
+        let clips = tracks[0]["midiClips"].as_array().unwrap();
+        let moved: Vec<_> = clips
+            .iter()
+            .map(|clip| clip["startBeat"].as_f64().unwrap())
+            .collect();
+        assert_eq!(moved, starts);
+        assert_eq!(tracks[1], before["tracks"][1]);
+        session.undo(session.stamp()).unwrap();
         assert_eq!(manifest(&session), &before);
-        assert!(!session.can_undo());
     }
 }

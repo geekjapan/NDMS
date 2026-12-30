@@ -434,7 +434,7 @@ fn master_read_and_internal_record_inputs_share_the_route_pool() {
 }
 
 #[test]
-fn shutter_midi_trigger_and_audio_part_routing_are_mutually_exclusive() {
+fn shutter_takes_midi_trigger_after_a_part_but_no_part_after_midi_trigger() {
     let host = host();
     let cancel = Cancellation::default();
     let mut session = session(json!([
@@ -454,16 +454,20 @@ fn shutter_midi_trigger_and_audio_part_routing_are_mutually_exclusive() {
     "#
         )
     };
-    for steps in [
-        "trigger(); nota.set_device_sidechain({...key,sourcePart:0});",
-        "nota.set_device_sidechain({...key,sourcePart:0}); trigger();",
-    ] {
-        assert!(matches!(
-            stage(&host, &session, &source(steps), &cancel),
-            Err(ScriptError::Rejected(reason)) if reason.contains("MIDI sidechain keys require a whole track")
-        ));
-        assert!(!session.can_undo());
-    }
+    // EngineDeviceSidechain.cpp:168 refuses the part. Turning the trigger on is never refused.
+    assert!(matches!(
+        stage(&host, &session, &source("trigger(); nota.set_device_sidechain({...key,sourcePart:0});"), &cancel),
+        Err(ScriptError::Rejected(reason)) if reason.contains("MIDI sidechain keys require a whole track")
+    ));
+    assert!(!session.can_undo());
+    let staged = stage(&host, &session, &source(
+        "nota.set_device_sidechain({...key,sourcePart:0}); trigger(); return nota.get_device_sidechain({trackId,deviceIndex:0});"
+    ), &cancel).unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result["sourcePart"],
+        0
+    );
+    session.undo(session.stamp()).unwrap();
     let staged = stage(&host, &session, &source(
         "trigger(); nota.set_device_sidechain(key); return nota.get_device_sidechain({trackId,deviceIndex:0});"
     ), &cancel).unwrap();

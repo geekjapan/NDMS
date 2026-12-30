@@ -201,7 +201,7 @@ fn f1613_f1621_pads_sound_while_held_in_nested_racks_and_separate_windows() {
 
         if detached {
             assert_eq!(test.audition(true, press()), Some((0, 36)), "{place}");
-            test.ui.app.device_editor.close_window();
+            test.ui.app.device_editor.close_windows();
             assert_eq!(test.audition(true, vec![]), None, "{place}");
         }
     }

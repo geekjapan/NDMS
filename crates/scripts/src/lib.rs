@@ -1814,10 +1814,7 @@ impl ScriptHost {
                         }
                     }
                     wire::Edit::SetDeviceParams { device, raw } => {
-                        project
-                            .sidechains
-                            .device_parameters(*device, raw)
-                            .map_err(ScriptError::Input)?;
+                        project.sidechains.device_parameters(*device, raw);
                         project
                             .stage_rhythm_raw_parameters(*device, raw)
                             .map_err(ScriptError::Input)?;

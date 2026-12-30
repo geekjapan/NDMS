@@ -6,8 +6,8 @@ use crate::settings::loc;
 use eframe::egui::{self, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_session::{
-    Command, DeviceKind, FactoryKitDestination, RhythmEdit, RhythmRow, RhythmState, RhythmStep,
-    Stamp,
+    Command, DeviceKind, FactoryKitDestination, RackRhythm, RhythmEdit, RhythmFx,
+    RhythmMacroEditor, RhythmRow, RhythmState, RhythmStep, SessionError, Stamp,
 };
 
 use super::{
@@ -88,6 +88,62 @@ pub(super) struct Live<'a> {
     pub actions: Option<&'a ndms_effects::ActionSender>,
 }
 
+/// Where the machine of a card is: in the instrument slot of its track, or in a rack chain.
+pub(super) enum Host<'a> {
+    Track(Option<DockControls>),
+    Rack(&'a RackRhythm, Audition),
+}
+
+/// The machine that a card shows, with the track that plays it.
+#[derive(Clone, Copy)]
+struct Machine<'a> {
+    chain: Chain<'a>,
+    rack: Option<(&'a RackRhythm, Audition)>,
+}
+
+impl<'a> std::ops::Deref for Machine<'a> {
+    type Target = Chain<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.chain
+    }
+}
+
+impl Machine<'_> {
+    fn state(self) -> Result<RhythmState, SessionError> {
+        match self.rack {
+            Some((rhythm, _)) => rhythm.state(),
+            None => self.session.rhythm_state(self.track),
+        }
+    }
+
+    fn voice_fx(self, voice: u8) -> Result<Vec<RhythmFx>, SessionError> {
+        match self.rack {
+            Some((rhythm, _)) => rhythm.voice_fx(voice),
+            None => self.session.rhythm_voice_fx(self.track, voice),
+        }
+    }
+
+    fn macro_editor(self) -> Result<RhythmMacroEditor, SessionError> {
+        match self.rack {
+            Some((rhythm, _)) => rhythm.macro_editor(),
+            None => self.session.rhythm_macro_editor(self.track),
+        }
+    }
+
+    /// The song keeps voice files for the machine of a track only.
+    fn takes_samples(self) -> bool {
+        self.rack.is_none()
+    }
+
+    fn can_audition(self) -> bool {
+        match self.rack {
+            Some(_) => self.node["instrument"]["bypassed"] != true,
+            None => ndms_session::can_audition_rhythm(self.node),
+        }
+    }
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
@@ -95,9 +151,14 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Live<'_>,
-    dock: Option<DockControls>,
+    host: Host<'_>,
 ) -> Option<ChildAddress> {
-    let state = match chain.session.rhythm_state(chain.track) {
+    let (rack, dock) = match host {
+        Host::Track(dock) => (None, dock),
+        Host::Rack(rhythm, audition) => (Some((rhythm, audition)), None),
+    };
+    let chain = Machine { chain, rack };
+    let state = match chain.state() {
         Ok(state) => state,
         Err(error) => {
             ui.label(theme::secondary(error.to_string()));
@@ -120,9 +181,7 @@ pub(super) fn show(
         })
     };
     let scope = (live.scope.len() == 21).then_some(live.scope);
-    let audition = live
-        .actions
-        .filter(|_| ndms_session::can_audition_rhythm(chain.node));
+    let audition = live.actions.filter(|_| chain.can_audition());
     let head = scope
         .and_then(|s| scope_index(s[0], STEPS))
         .zip(scope.and_then(|s| scope_index(s[1], BANK_NAMES.len())));
@@ -131,18 +190,20 @@ pub(super) fn show(
     let mut open = None;
     ui.push_id(("rhythm", card.id, stamp.generation), |ui| {
         ui.set_width(ui.available_width().min(700.0));
-        factory_kits::picker(
-            ui,
-            stamp,
-            Target::TopLevel(FactoryKitDestination::Existing(chain.track)),
-            state.factory_kit_id.as_deref(),
-        );
+        if chain.takes_samples() {
+            factory_kits::picker(
+                ui,
+                stamp,
+                Target::TopLevel(FactoryKitDestination::Existing(chain.track)),
+                state.factory_kit_id.as_deref(),
+            );
+        }
         let samples: [_; VOICES.len()] =
             std::array::from_fn(|i| voice_sample(ui, chain, card, i as u8));
         let sampled = std::array::from_fn(|i| {
             state.sample_sources[i] && samples[i].is_some_and(|file| !file.missing)
         });
-        let macros = chain.session.rhythm_macro_editor(chain.track);
+        let macros = chain.macro_editor();
         let effects = |voice: usize| {
             macros
                 .as_ref()
@@ -176,7 +237,10 @@ pub(super) fn show(
                 super::factory_kits::KitDrop::swallow(ui, response.rect);
                 response.context_menu(|ui| {
                     let voice = pad;
-                    if ui.button(loc("Load sample…")).clicked() {
+                    if ui
+                        .add_enabled(chain.takes_samples(), egui::Button::new(loc("Load sample…")))
+                        .clicked()
+                    {
                         choose_sample(ui, chain, voice);
                         ui.close();
                     }
@@ -211,11 +275,18 @@ pub(super) fn show(
                         edit(RhythmEdit::SelectVoice { voice: pad });
                     }
                 }
-                let mut tip = format!(
-                    "{label} · {} · MIDI {} · Click to select and play · Drop audio or right-click to load",
-                    if playing { "Sample" } else { "Synth" },
-                    crate::editor::note_name(NOTES[index])
-                );
+                let mut tip = if chain.takes_samples() {
+                    format!(
+                        "{label} · {} · MIDI {} · Click to select and play · Drop audio or right-click to load",
+                        if playing { "Sample" } else { "Synth" },
+                        crate::editor::note_name(NOTES[index])
+                    )
+                } else {
+                    format!(
+                        "{label} · Synth · MIDI {} · Click to select and play",
+                        crate::editor::note_name(NOTES[index])
+                    )
+                };
                 if !effects.is_empty() {
                     tip += &format!("\nEffects: {}", effects.join(" → "));
                 }
@@ -283,14 +354,21 @@ pub(super) fn show(
                     if let Some((index, value)) = parameter(id) {
                         let (changed, response, touch) =
                             number_with_touch(ui, stamp, label, value, Scale::Normalized);
-                        super::parameters::instrument_control(ui, &response, card, chain, index);
-                        super::parameters::record_touch(
-                            ui,
-                            card,
-                            chain,
-                            index,
-                            touch.map(|(value, released)| (f64::from(value as f32), released)),
-                        );
+                        if chain.rack.is_none() {
+                            super::parameters::instrument_control(
+                                ui, &response, card, *chain, index,
+                            );
+                        }
+                        if let Some((value, released)) = touch {
+                            record_drag(
+                                ui,
+                                chain,
+                                RhythmEdit::SetParameters {
+                                    values: vec![(index, value as f32)],
+                                },
+                                released,
+                            );
+                        }
                         if let Some(value) = changed {
                             edit(RhythmEdit::SetParameters {
                                 values: vec![(index, value as f32)],
@@ -378,7 +456,20 @@ fn scope_index(index: f32, count: usize) -> Option<usize> {
     ((0.0..count as f32).contains(&index) && index.fract() == 0.0).then_some(index as usize)
 }
 
-fn record_drag(ui: &Ui, chain: Chain<'_>, edit: RhythmEdit, released: bool) {
+fn record_drag(ui: &Ui, chain: Machine<'_>, edit: RhythmEdit, released: bool) {
+    if let Some((_, audition)) = chain.rack {
+        let touch = match edit {
+            RhythmEdit::SetParameters { values } => values.first().copied(),
+            RhythmEdit::SetMacro { index, value, .. } => {
+                value.map(|value| (macros::PARAMETER + usize::from(index), value))
+            }
+            _ => None,
+        };
+        if let Some((index, value)) = touch {
+            audition.number_touch(ui.ctx(), index, f64::from(value), released);
+        }
+        return;
+    }
     crate::record::parameters::touch(
         ui.ctx(),
         chain.session.stamp(),
@@ -392,7 +483,7 @@ fn record_drag(ui: &Ui, chain: Chain<'_>, edit: RhythmEdit, released: bool) {
 
 fn normalized_number(
     ui: &mut Ui,
-    owner: (Card<'_>, Chain<'_>),
+    owner: (Card<'_>, Machine<'_>),
     parameter: (usize, &str),
     value: f64,
     change: impl Fn(f32) -> RhythmEdit,
@@ -409,7 +500,7 @@ enum Scale {
 
 fn number(
     ui: &mut Ui,
-    (card, chain): (Card<'_>, Chain<'_>),
+    (card, chain): (Card<'_>, Machine<'_>),
     (index, label): (usize, &str),
     value: f64,
     scale: Scale,
@@ -417,7 +508,9 @@ fn number(
 ) -> Option<RhythmEdit> {
     let (changed, response, touch) =
         number_with_touch(ui, chain.session.stamp(), label, value, scale);
-    super::parameters::instrument_control(ui, &response, card, chain, index);
+    if chain.rack.is_none() {
+        super::parameters::instrument_control(ui, &response, card, *chain, index);
+    }
     if let Some((value, released)) = touch {
         record_drag(ui, chain, change(value as f32), released);
     }
@@ -466,7 +559,10 @@ fn number_with_touch(
     .inner
 }
 
-fn choose_sample(ui: &Ui, chain: Chain<'_>, voice: u8) {
+fn choose_sample(ui: &Ui, chain: Machine<'_>, voice: u8) {
+    if !chain.takes_samples() {
+        return;
+    }
     SampleSource::Choose(VOICES[usize::from(voice)]).enqueue(
         ui.ctx(),
         chain.session.stamp(),
@@ -475,7 +571,7 @@ fn choose_sample(ui: &Ui, chain: Chain<'_>, voice: u8) {
     );
 }
 
-fn sample_resolves(chain: Chain<'_>, path: &str) -> bool {
+fn sample_resolves(chain: Machine<'_>, path: &str) -> bool {
     let document = chain.session.document();
     document
         .resident_sample(std::path::Path::new(path))
@@ -485,7 +581,7 @@ fn sample_resolves(chain: Chain<'_>, path: &str) -> bool {
 
 fn play_sample(
     ui: &Ui,
-    chain: Chain<'_>,
+    chain: Machine<'_>,
     voice: u8,
     asset: Option<VoiceSample<'_>>,
     edit: &mut impl FnMut(RhythmEdit),
@@ -500,8 +596,8 @@ fn play_sample(
     }
 }
 
-fn sample_drop(ui: &Ui, response: &Response, chain: Chain<'_>, voice: u8) {
-    if !ui.is_enabled() {
+fn sample_drop(ui: &Ui, response: &Response, chain: Machine<'_>, voice: u8) {
+    if !ui.is_enabled() || !chain.takes_samples() {
         return;
     }
     let track = chain.track;
@@ -572,7 +668,7 @@ struct VoiceSample<'a> {
     missing: bool,
 }
 
-fn sample_missing(ui: &Ui, chain: Chain<'_>, path: &str) -> bool {
+fn sample_missing(ui: &Ui, chain: Machine<'_>, path: &str) -> bool {
     if chain.session.document().warnings().is_empty() {
         return false;
     }
@@ -590,7 +686,7 @@ fn sample_missing(ui: &Ui, chain: Chain<'_>, path: &str) -> bool {
 
 fn voice_sample<'a>(
     ui: &Ui,
-    chain: Chain<'_>,
+    chain: Machine<'_>,
     card: Card<'a>,
     voice: u8,
 ) -> Option<VoiceSample<'a>> {
@@ -625,7 +721,7 @@ fn voice_sample<'a>(
 
 fn sound(
     ui: &mut Ui,
-    (card, chain): (Card<'_>, Chain<'_>),
+    (card, chain): (Card<'_>, Machine<'_>),
     asset: Option<VoiceSample<'_>>,
     state: &RhythmState,
     live: Live<'_>,
@@ -643,6 +739,9 @@ fn sound(
                 voice,
                 sample: false,
             });
+        }
+        if !chain.takes_samples() {
+            return;
         }
         if ui.selectable_label(sample, loc("Sample")).clicked() {
             play_sample(ui, chain, voice, asset, edit);
@@ -665,7 +764,9 @@ fn sound(
         if sample && let Some((index, value)) = lookup("reverse") {
             let mut reverse = value >= 0.5;
             let response = ui.checkbox(&mut reverse, "Reverse");
-            super::parameters::instrument_control(ui, &response, card, chain, index);
+            if chain.rack.is_none() {
+                super::parameters::instrument_control(ui, &response, card, *chain, index);
+            }
             if response.changed() {
                 edit(RhythmEdit::SetParameters {
                     values: vec![(index, if reverse { 1.0 } else { 0.0 })],
@@ -770,7 +871,7 @@ fn sound_graph(
     sample: bool,
     waveform: Option<&source::Sample>,
     [flash, position]: [Option<f32>; 2],
-    (chain, voice): (Chain<'_>, u8),
+    (chain, voice): (Machine<'_>, u8),
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
 ) -> Option<Response> {
@@ -1109,12 +1210,12 @@ fn contour(
 
 fn voice_fx(
     ui: &mut Ui,
-    chain: Chain<'_>,
+    chain: Machine<'_>,
     voice: u8,
     edit: &mut impl FnMut(RhythmEdit),
     dock: Option<DockControls>,
 ) -> Option<ChildAddress> {
-    let effects = match chain.session.rhythm_voice_fx(chain.track, voice) {
+    let effects = match chain.voice_fx(voice) {
         Ok(effects) => effects,
         Err(error) => {
             ui.label(theme::secondary(error.to_string()));
@@ -1147,7 +1248,9 @@ fn voice_fx(
         ui.push_id(index, |ui| {
             ui.collapsing(&name, |ui| {
                 let target = ChildAddress::Rhythm { voice, index };
-                if ndms_effects::builtin_is_supported(fx.kind)
+                // The effects of a chain's machine are edited here only.
+                if chain.rack.is_none()
+                    && ndms_effects::builtin_is_supported(fx.kind)
                     && super::window::child_pop_out(ui, &name, target, dock)
                 {
                     open = Some(target);
@@ -1169,7 +1272,10 @@ fn voice_fx(
                         edit(RhythmEdit::RemoveVoiceFx { voice, index });
                     }
                 });
-                let audition = Audition::rhythm_voice(chain.session, chain.track, voice, index);
+                let audition = match chain.rack {
+                    Some(_) => Audition::silent(chain.session),
+                    None => Audition::rhythm_voice(chain.session, chain.track, voice, index),
+                };
                 let metadata = ndms_effects::builtin_parameters(fx.kind).unwrap_or_default();
                 for (parameter, info) in metadata.iter().enumerate().filter(|(_, info)| {
                     info.minimum < info.maximum

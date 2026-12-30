@@ -572,6 +572,8 @@ pub(crate) fn assign_named(
                 PreparedSampleTarget::RackSamplerPopup { outer_chain, .. } => (outer_chain, target),
                 _ => (None, target),
             };
+            let devices = rack_edit::children::Shape::of(&state);
+            let mut added = None;
             let destination = match outer {
                 Some(index) => crate::rack_transactions::nested_drum(&mut state, index)?,
                 None => &mut state,
@@ -609,6 +611,13 @@ pub(crate) fn assign_named(
                         .iter()
                         .position(|chain| trigger >= 0 && chain.trigger == trigger)
                     {
+                        let instrument = &destination.chains[index].instrument;
+                        if instrument.kind != 1 || !instrument.plugin_id.is_empty() {
+                            added = Some(crate::RackEdit::SetChainInstrument {
+                                chain: index,
+                                instrument_kind: 1,
+                            });
+                        }
                         crate::rack_transactions::install_pad_sampler(
                             candidate,
                             pos,
@@ -623,6 +632,9 @@ pub(crate) fn assign_named(
                         if destination.kind == RackKind::Drum && index >= 64 {
                             return Err(SessionError::InvalidEdit("drum rack is full"));
                         }
+                        added = Some(crate::RackEdit::AddChain {
+                            instrument_kind: Some(1),
+                        });
                         destination.chains.push(Chain {
                             name,
                             trigger,
@@ -689,6 +701,10 @@ pub(crate) fn assign_named(
                     .collect(),
             });
             rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
+            if let Some(edit) = added {
+                let after = rack_edit::children::Shape::of(&state);
+                rack_edit::children::follow(candidate, rack, &devices, outer, &edit, &after);
+            }
             Ok(candidate.ids.0[pos.track].id)
         }
     }

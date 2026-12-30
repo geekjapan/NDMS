@@ -132,6 +132,7 @@ impl Scope {
         levels.fill([-120.0; 6]);
         let mut header = [0.0; HEADER];
         header[3] = rate as f32;
+        header[4] = 1.0; // correlation
         header[5..14].fill(-120.0);
         header[16..20].fill(-120.0);
         header[34..36].fill(-120.0);
@@ -153,7 +154,7 @@ impl Scope {
             peak_filter: StereoTruePeak::new(),
             block_stereo: [0.0; 3],
             stereo: [0.0; 4],
-            correlation: 0.0,
+            correlation: 1.0,
             block_peak: 0.0,
             block_limit: 1.0,
             hold_limit: 1.0,
@@ -167,7 +168,7 @@ impl Scope {
         self.true_peak.fill(0.0);
         self.peak_filter.reset();
         self.stereo = [0.0; 4];
-        self.correlation = 0.0;
+        self.correlation = 1.0;
         self.block_peak = 0.0;
         self.block_limit = 1.0;
         self.hold_limit = 1.0;
@@ -179,9 +180,10 @@ impl Scope {
         for index in (5..14).chain(16..20).chain(34..36) {
             self.view.header[index].store((-120.0_f32).to_bits(), Ordering::Relaxed);
         }
-        for index in [0, 1, 4, 14, 15, 20, 21] {
+        for index in [0, 1, 14, 15, 20, 21] {
             self.view.header[index].store(0, Ordering::Relaxed);
         }
+        self.view.header[4].store(1.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     pub(super) fn set_parameter(&self, index: usize, value: f32) {

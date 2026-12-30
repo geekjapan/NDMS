@@ -338,6 +338,11 @@ fn click(panel: &mut PresetState, session: &ProjectSession, settings: &Preferenc
     let ctx = egui::Context::default();
     theme::install_offscreen(&ctx, false);
     ctx.enable_accesskit();
+    if !label.is_ascii() {
+        let mut preferences = crate::settings::Preferences::default();
+        preferences.language = crate::settings::Language::Japanese;
+        preferences.translation().share(&ctx);
+    }
     let mut draw = |events| {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -410,6 +415,10 @@ fn a_used_name_is_replaced_only_after_the_question() {
     ask(&mut panel, &mut session, &mut settings);
     click(&mut panel, &session, &settings, "Cancel");
     assert!(panel.dialog.is_none() && panel.take_storage_action().is_none());
+    // The question is in the chosen language.
+    ask(&mut panel, &mut session, &mut settings);
+    click(&mut panel, &session, &settings, "プリセットを置き換え");
+    assert!(panel.dialog.is_none() && panel.take_storage_action().is_some());
     assert_eq!(std::fs::read_to_string(&first).unwrap(), old_text);
     assert_eq!(settings.presets[0].kind, 3);
 

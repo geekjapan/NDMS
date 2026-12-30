@@ -32,7 +32,10 @@ use super::{
 };
 use crate::custom_devices::SOURCE_LIMIT;
 use crate::settings::Translation;
-use crate::theme;
+use crate::theme::{
+    self,
+    menu::{self, Glyph},
+};
 use crate::workspace_ui::project_focus;
 
 mod document;
@@ -1223,26 +1226,15 @@ impl PresetState {
                 }
                 let row = project_focus(ui, row);
                 row.context_menu(|ui| {
-                    if ui
-                        .add_enabled(
-                            storage_available,
-                            egui::Button::new(reveal_label(tr, false)),
-                        )
-                        .clicked()
-                    {
+                    results::menu_header(ui, &preset.name, "Preset");
+                    let reveal = reveal_label(tr, false);
+                    if menu::item(ui, Glyph::Folder, &reveal, storage_available, "") {
                         self.storage_action =
                             Some(StorageAction::RevealPreset(preset.identity.clone()));
-                        ui.close();
                     }
-                    if ui
-                        .add_enabled(
-                            storage_available,
-                            egui::Button::new(tr.text("Delete preset…")),
-                        )
-                        .clicked()
-                    {
+                    ui.separator();
+                    if menu::danger(ui, tr.text("Delete preset…"), storage_available) {
                         self.confirm_trash(preset);
-                        ui.close();
                     }
                 });
                 if row.clicked() {
@@ -1527,12 +1519,12 @@ impl PresetState {
             Some(PresetDialog::ConfirmReplace { preset, .. }) => {
                 let modal = egui::Modal::new("confirm-preset-replacement".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Replace the saved preset?");
+                    ui.heading(tr.text("Replace the saved preset?"));
                     ui.label(&preset.name);
-                    ui.label("A preset with this name exists. It moves to Preset Trash, and you can restore it from there.");
+                    ui.label(tr.text("A preset with this name exists. It moves to Preset Trash, and you can restore it from there."));
                     ui.horizontal_wrapped(|ui| {
-                        let cancel = ui.button("Cancel");
-                        let confirm = ui.button("Replace preset");
+                        let cancel = ui.button(tr.text("Cancel"));
+                        let confirm = ui.button(tr.text("Replace preset"));
                         (
                             project_focus(ui, cancel).clicked(),
                             project_focus(ui, confirm).clicked(),

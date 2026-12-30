@@ -1147,6 +1147,43 @@ fn f0463_master_rack_layout_retains_the_unselected_header_identity_for_transfer(
 }
 
 #[test]
+fn inserting_between_master_cards_keeps_their_routes_and_undoes_in_one_step() {
+    let mut session = fixture(
+        json!([{"type":0,"cvLinks":[{"sourceKind":0,"targetTrack":-2,"device":1}]}]),
+        json!({"devices":[{"builtinKind":4},{"builtinKind":3}],
+            "automation":[{"target":2,"deviceIndex":0,"paramIndex":2,"points":[]},
+                          {"target":3,"deviceIndex":1,"paramIndex":0,"points":[]}]}),
+    );
+    let before = session.document().manifest().clone();
+    let last = session.master_audio_device_id(1).unwrap();
+    let insert = |kind, builtin_kind, index| Command::InsertDevice {
+        track: TrackId::MASTER,
+        kind,
+        builtin_kind,
+        index,
+    };
+    for refused in [
+        insert(DeviceKind::Audio, 1, 3),
+        insert(DeviceKind::Audio, 28, 1),
+        insert(DeviceKind::Midi, 0, 0),
+    ] {
+        assert!(session.apply(session.stamp(), &[refused]).is_err());
+        assert_eq!(session.document().manifest(), &before);
+    }
+    session
+        .apply(session.stamp(), &[insert(DeviceKind::Audio, 1, 1)])
+        .unwrap();
+    let after = session.document().manifest().clone();
+    assert_eq!(after["master"]["devices"][1]["builtinKind"], 1);
+    assert_eq!(session.master_audio_device_id(2), Some(last));
+    assert_eq!(after["master"]["automation"][0]["deviceIndex"], 0);
+    assert_eq!(after["master"]["automation"][1]["deviceIndex"], 2);
+    assert_eq!(after["tracks"][0]["cvLinks"][0]["device"], 2);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn f0463_reordering_master_cards_keeps_local_and_remote_routes_on_their_devices() {
     let mut session = fixture(
         json!([{"type":0,"cvLinks":[{"sourceKind":0,"targetTrack":-2,"device":2}]}]),

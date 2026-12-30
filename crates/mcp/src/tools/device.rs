@@ -21,6 +21,8 @@ use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
 mod adapter;
+mod dynamic_eq;
+mod effects;
 mod eq3;
 mod eq8;
 mod eq_meters;
@@ -33,7 +35,6 @@ pub use hosted::{PluginParameterHost, PluginParameterRequest, PreparedPluginPara
 mod mosaic;
 mod pendulum;
 mod physical;
-mod profiles;
 mod raw;
 mod sampler;
 mod text;
@@ -330,9 +331,14 @@ impl Resolved<'_> {
         } else if eq8::supports(self) {
             identity["profile"] = json!(eq8::SLUG);
             identity["profileVersion"] = json!(1);
+        } else if dynamic_eq::supports(self) {
+            identity["profile"] = json!(dynamic_eq::SLUG);
+            identity["profileVersion"] = json!(1);
         } else if forge::supports(self) {
             identity["profile"] = json!(forge::SLUG);
             identity["profileVersion"] = json!(1);
+        } else if let Some(profile) = effects::profile(self) {
+            profile.identify(&mut identity);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
         } else if let Some(profile) = self.instrument_profile() {
@@ -344,8 +350,6 @@ impl Resolved<'_> {
             identity["profile"] = json!(mosaic::SLUG);
             identity["profileVersion"] = json!(1);
         } else if let Some(profile) = midi::profile(self) {
-            profile.identify(&mut identity);
-        } else if let Some(profile) = profiles::of(self) {
             profile.identify(&mut identity);
         }
         identity
@@ -402,49 +406,32 @@ impl Resolved<'_> {
         host: &HostPublications,
     ) -> Result<Value, String> {
         let document = preview.unwrap_or_else(|| session.document());
-        let profiled = self.has_eq3_profile()
-            || eq8::supports(self)
-            || forge::supports(self)
-            || sampler::supports(self)
-            || self.instrument_profile().is_some()
-            || profiles::of(self).is_some();
+        let profiled = sampler::supports(self) || self.instrument_profile().is_some();
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
-        let mut view = state(self.identity(), None, transport.playing);
+        // Meters keep their last values after a stop, as the device cards show them.
+        let observed = host
+            .effect_readings
+            .as_ref()
+            .filter(|readings| preview.is_none() && readings.stamp == session.stamp())
+            .and_then(|readings| readings.effects.get(&self.id));
+        let mut view = if self.address.chain == DeviceKind::Audio {
+            self.read_audio(document, session, transport.playing, text_ids, observed)?
+        } else {
+            state(self.identity(), None, transport.playing)
+        };
         if let Some(profile) = midi::profile(self) {
             view["readouts"] = profile.readouts(self, session, transport)?;
         }
-        let observed =
-            profiles::observer(host, self, session, transport).filter(|_| preview.is_none());
-        let mut effect = None;
-        if self.address.chain == DeviceKind::Audio {
-            effect = text::read(&mut view, self, document, session, text_ids, observed);
-        }
         if let Some(parameters) = &parameters {
-            if self.has_eq3_profile() {
-                eq3::state(&mut view, parameters);
-            } else if eq8::supports(self) {
-                eq8::state(&mut view, parameters, self.node, document, session)?;
-            } else if forge::supports(self) {
-                forge::state(&mut view, parameters, self.node, document, observed);
-            } else if sampler::supports(self) {
+            if sampler::supports(self) {
                 sampler::state(
                     &mut view,
                     self,
                     parameters,
                     sampler::sample(self, session, host),
                 );
-            } else if let Some(profile) = profiles::of(self) {
-                let context = profiles::Context {
-                    device: self,
-                    document,
-                    session,
-                    observed,
-                    effect,
-                };
-                view["readouts"] =
-                    profile.readouts(parameters, &view["summary"], &view["reading"], context)?;
             } else if let Some(profile) = self.instrument_profile() {
                 view["readouts"] = match profile {
                     Profile::Keys => {
@@ -477,13 +464,49 @@ impl Resolved<'_> {
                     }
                 };
             }
-            if let Some((_, observer)) = observed {
-                eq_meters::read(&mut view["readouts"], self.kind, observer);
-            }
         }
         if raw {
             view["parameters"] = json!(parameters);
         }
+        Ok(view)
+    }
+
+    /// The identity, texts and readouts of an audio effect. Without `observed` its meters rest.
+    fn read_audio(
+        &self,
+        document: &ProjectDocument,
+        session: &ProjectSession,
+        live: bool,
+        text_ids: &[i32],
+        observed: Option<&(f64, ndms_effects::EffectObserver)>,
+    ) -> Result<Value, String> {
+        let mut view = state(self.identity(), None, live);
+        let reader = text::Reader::new(self, document, session, observed);
+        text::read(&mut view, &reader, text_ids);
+        if self.address.rack.is_some() {
+            return Ok(view);
+        }
+        let parameters = self.parameters(document)?;
+        if self.has_eq3_profile() {
+            eq3::state(&mut view, &parameters);
+        } else if eq8::supports(self) {
+            eq8::state(&mut view, &parameters, self.node, document, session)?;
+        } else if dynamic_eq::supports(self) {
+            dynamic_eq::state(
+                &mut view,
+                &parameters,
+                self.node,
+                document,
+                session,
+                &reader,
+            )?;
+        } else if forge::supports(self) {
+            forge::state(&mut view, &parameters, self.node, document, observed);
+        } else if effects::profile(self).is_some() {
+            view["readouts"] =
+                effects::readouts(self.kind, &parameters, self.node, session, &reader);
+        }
+        eq_meters::read(&mut view["readouts"], self.kind, &reader);
         Ok(view)
     }
 }
@@ -519,7 +542,7 @@ pub struct ScriptDeviceParameters {
     parameters: Vec<Value>,
     profiled: bool,
     /// The setters in units. A snapshot has no meters, so its state stays raw.
-    units: Option<&'static profiles::Profile>,
+    units: Option<&'static effects::Profile>,
 }
 
 impl ScriptDeviceParameters {
@@ -540,7 +563,7 @@ impl ScriptDeviceParameters {
         if profiled {
             eq3::identify(&mut identity);
         }
-        let units = profiles::find(kind, code);
+        let units = effects::find(kind, code);
         if let Some(profile) = units {
             profile.identify(&mut identity);
         }
@@ -590,12 +613,7 @@ impl ScriptDeviceParameters {
 
     pub fn parse(&self, values: &Value, raw: &Value) -> Result<Vec<(usize, f64)>, String> {
         if let Some(profile) = self.units.filter(|_| !values.is_null()) {
-            let name = self.identity["name"].as_str().unwrap_or_default();
-            return profile.parameter_changes(
-                name,
-                &self.parameters,
-                &json!({"values":values,"raw":raw}),
-            );
+            return profile.parameter_changes(&self.parameters, values, raw);
         }
         parameter_changes(self.profiled, &self.parameters, values, raw)
     }
@@ -742,7 +760,10 @@ fn rack_parameters(child: &Child, address: RackRef) -> Result<Vec<Value>, String
     })
 }
 
-fn rack_target(session: &ProjectSession, args: &Value) -> Result<Target, String> {
+fn find_rack(
+    session: &ProjectSession,
+    args: &Value,
+) -> Result<Option<(Target, RackState)>, String> {
     let track = super::track_id(args)?;
     let kind = if args.get("deviceIndex").is_some() {
         DeviceKind::Audio
@@ -751,7 +772,7 @@ fn rack_target(session: &ProjectSession, args: &Value) -> Result<Target, String>
     } else {
         DeviceKind::Instrument
     };
-    Target::resolve(session, track, kind, args)?.ok_or_else(|| "Unknown rack device".into())
+    Target::find(session, track, kind, args)
 }
 
 fn curve_name(curve: i32) -> &'static str {
@@ -763,10 +784,17 @@ fn curve_name(curve: i32) -> &'static str {
 }
 
 fn rack_controls(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let target = rack_target(session, args)?;
-    let root = session.rack_state(target.root).map_err(session_error)?;
-    let rack = target.select(&root)?;
-    if name.starts_with("list_") {
+    let list = name.starts_with("list_");
+    let Some((_, rack)) = find_rack(session, args)? else {
+        return Ok(if list {
+            json!([])
+        } else {
+            (0..8)
+                .map(|index| json!({"index":index,"name":"","value":0.,"curve":"none","targets":0}))
+                .collect()
+        });
+    };
+    if list {
         let midi = name == "list_midi_rack_mappings";
         return Ok(json!(rack.mappings.iter().enumerate().map(|(index, item)| {
             let mut dto = json!({"index":index,"macro":item.macro_index,"chain":item.chain,"curve":curve_name(item.curve)});
@@ -803,50 +831,22 @@ fn rack_controls(name: &str, args: &Value, session: &ProjectSession) -> Result<V
     ))
 }
 
-fn rack_edit(
-    name: &str,
-    args: &Value,
-    session: &mut ProjectSession,
-    stamp: Stamp,
-) -> Result<Value, String> {
-    let rack = rack_target(session, args)?;
-    let chain = index(args, "chain")?;
-    let (edit, result) = if name.starts_with("duplicate_") {
-        let next = chain.checked_add(1).ok_or("Invalid chain index")?;
-        (RackEdit::DuplicateChain { chain, index: next }, json!(next))
-    } else {
-        (
-            RackEdit::MoveChild {
-                chain,
-                kind: DeviceKind::Midi,
-                slot: index(args, "from")?,
-                index: index(args, "to")?,
-            },
-            json!(true),
-        )
-    };
-    session
-        .apply(stamp, &[rack.command(edit)])
-        .map_err(session_error)?;
-    Ok(result)
-}
-
 fn rack_queries(
     name: &str,
     args: &Value,
     session: &ProjectSession,
     host: &HostPublications,
 ) -> Result<Value, String> {
-    let target = rack_target(session, args)?;
-    let root = session.rack_state(target.root).map_err(session_error)?;
-    let rack = target.select(&root)?;
-    let mut layout = RackLayout::from(rack);
-    layout.hide_local_names(session.document().manifest());
     let view = match name {
         "get_effect_rack" => RackLayoutView::Effect,
         "get_midi_rack" => RackLayoutView::Midi,
         _ => RackLayoutView::Instrument,
     };
+    let Some((_, rack)) = find_rack(session, args)? else {
+        return Ok(view.format(None));
+    };
+    let mut layout = RackLayout::from(&rack);
+    layout.hide_local_names(session.document().manifest());
     let mut result = view.format(Some(&layout));
     if matches!(view, RackLayoutView::Instrument)
         && let Some(catalog) = host.plugin_catalog(session)
@@ -987,13 +987,13 @@ pub(super) fn query(
         | "list_midi_rack_mappings"
         | "list_macro_mappings" => rack_controls(name, args, session),
         "list_rack_chain_midi_fx" => {
-            let rack = session
-                .rack_state(rack_target(session, args)?.root)
-                .map_err(session_error)?;
-            let chain = rack
-                .chains
-                .get(index(args, "chain")?)
-                .ok_or("Unknown rack chain")?;
+            let rack = find_rack(session, args)?;
+            let chain = usize::try_from(super::integer(args, "chain")?)
+                .ok()
+                .and_then(|chain| rack.as_ref()?.1.chains.get(chain));
+            let Some(chain) = chain else {
+                return Ok(json!([]));
+            };
             Ok(json!(chain.midi.iter().enumerate().map(|(index, child)| json!({
                 "index":index,"kind":child.kind,"name":name_for(DeviceKind::Midi,child.kind).unwrap_or_default(),
                 "bypassed":child.bypassed
@@ -1059,8 +1059,12 @@ pub(super) fn query(
                     eq3::profile()
                 } else if eq8::supports(&resolved) {
                     eq8::profile()
+                } else if dynamic_eq::supports(&resolved) {
+                    dynamic_eq::profile()
                 } else if forge::supports(&resolved) {
                     forge::profile()
+                } else if let Some(profile) = effects::profile(&resolved) {
+                    profile.describe()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
                 } else if let Some(profile) = resolved.instrument_profile() {
@@ -1070,7 +1074,7 @@ pub(super) fn query(
                 } else if let Some(profile) = midi::profile(&resolved) {
                     profile.describe()
                 } else {
-                    profiles::of(&resolved).map_or(Value::Null, profiles::Profile::describe)
+                    Value::Null
                 };
                 if resolved.address.chain == DeviceKind::Audio {
                     numbered = actions::numbered(resolved.kind);
@@ -1272,9 +1276,9 @@ pub(crate) fn edit_parameters(
         .observe_midi(session, host.midi_effects.as_ref())
         .observe_instrument(session, transport, host);
     if !eq8::supports(&target)
+        && !dynamic_eq::supports(&target)
         && !forge::supports(&target)
         && midi::profile(&target).is_none()
-        && profiles::of(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
     {
         return Err("This device interface requires raw parameter edits".into());
@@ -1294,24 +1298,31 @@ pub(crate) fn edit_parameters(
     let sample = sampler::sample(&target, session, host);
     let mut restart = None;
     // Raw edits stop the call before any unit value is read (DeviceInterfaceTools.cs:126,226-288
-    // at ea4778c2). Mosaic and profiled audio effects check part and raw together in Plan.
-    if !args["raw"].is_null() && !mosaic::supports(&target) && profiles::of(&target).is_none() {
+    // at ea4778c2). Mosaic lists the errors of both.
+    if !args["raw"].is_null() && !mosaic::supports(&target) {
         raw::parse(&args["raw"], &parameters)?;
     }
     let commands = if let Some(profile) = midi::profile(&target) {
         profile.changes(&target, &parameters, args, transport)?
-    } else if eq8::supports(&target) {
+    } else if eq8::supports(&target) || dynamic_eq::supports(&target) {
         eq8::changes(&target, &parameters, args)?
     } else if forge::supports(&target) {
         forge::changes(&target, &parameters, args)?
+    } else if let Some(profile) = effects::profile(&target)
+        .filter(|profile| profile.sets_units() && !args["values"].is_null())
+    {
+        // A Level takes over the gain that its playing insert applies.
+        let observed = host
+            .effect_readings
+            .as_ref()
+            .filter(|readings| readings.stamp == session.stamp())
+            .and_then(|readings| readings.effects.get(&target.id));
+        let reader = text::Reader::new(&target, session.document(), session, observed);
+        profile.changes(&target, &parameters, args, &reader)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else if mosaic::supports(&target) {
         mosaic::changes(&target, &parameters, args)?
-    } else if let Some(profile) = profiles::of(&target) {
-        let observed = profiles::observer(host, &target, session, transport);
-        let correction = profiles::level_correction(&target, observed, transport.playing);
-        profile.changes(&target, &parameters, args, correction)?
     } else {
         let profile = target.instrument_profile();
         let values = &args["values"];
@@ -1320,11 +1331,6 @@ pub(crate) fn edit_parameters(
             Some(Profile::Keys) if !values.is_null() => keys::changes(&parameters, values, raw)?,
             Some(Profile::Pendulum) if !values.is_null() => {
                 pendulum::changes(&parameters, values, raw)?
-            }
-            _ if !values.is_null() && !target.has_eq3_profile() => {
-                let identity = target.identity();
-                let name = identity["name"].as_str().unwrap_or_default();
-                return Err(format!("Nothing changed. {}", profiles::no_values(name)));
             }
             _ => parameter_changes(target.has_eq3_profile(), &parameters, values, raw)?,
         };
@@ -1390,12 +1396,14 @@ pub(crate) fn edit_parameters(
     };
     let raw = !staged.has_eq3_profile()
         && (!mosaic::supports(&staged) || args["values"].is_null())
-        && (!(eq8::supports(&staged) || forge::supports(&staged)) || args["values"].is_null())
+        && (!(eq8::supports(&staged)
+            || dynamic_eq::supports(&staged)
+            || forge::supports(&staged)
+            || effects::profile(&staged).is_some())
+            || args["values"].is_null())
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
-        && (profiles::of(&staged).is_none()
-            || (args["values"].is_null() && args["part"].is_null()))
         && (staged.instrument_profile().is_none() || args["values"].is_null());
     let state = if mosaic::supports(&staged) {
         staged.mosaic_state(session, document, raw, transport.playing, false)?
@@ -1428,16 +1436,6 @@ pub(super) fn edit(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    if matches!(
-        name,
-        "duplicate_effect_rack_chain"
-            | "duplicate_midi_rack_chain"
-            | "duplicate_rack_chain"
-            | "move_midi_rack_chain_device"
-            | "move_rack_chain_midi_fx"
-    ) {
-        return rack_edit(name, args, session, stamp);
-    }
     if name == "set_device_sidechain" {
         return sidechain_edit(args, session, stamp, None);
     }

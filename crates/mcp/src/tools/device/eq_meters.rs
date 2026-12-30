@@ -2,7 +2,7 @@
 // Based on DeviceTools.Eq3Read, Eq8Read and AnalyzerBands at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_effects::EffectObserver;
+use super::text::Reader;
 use serde_json::{Value, json};
 
 const HEADER: usize = 16;
@@ -23,21 +23,22 @@ fn spectrum(points: &[f32]) -> Value {
     Value::Array(bands.collect())
 }
 
-pub(super) fn read(values: &mut Value, kind: i32, observer: &EffectObserver) {
+/// Levels read -120 while the EQ hears nothing.
+pub(super) fn read(values: &mut Value, kind: i32, reader: &Reader) {
     let (length, valid, rate) = match kind {
         16 => (HEADER + POINTS, 7, 5),
         0 => (HEADER + 3 * POINTS, 5, 3),
         _ => return,
     };
     let mut scope = [0.; HEADER + 3 * POINTS];
-    let count = observer.read_scope(&mut scope[..length]);
+    let count = reader.scope(&mut scope[..length]);
     if count < HEADER {
         return;
     }
     let value = |index: usize| f64::from(scope[index]);
     values["inputPeakDb"] = json!(tenth(value(0)));
     values["outputPeakDb"] = json!(tenth(value(1)));
-    values["sampleRate"] = json!(value(rate));
+    values["sampleRate"] = json!(if reader.plays() { value(rate) } else { 0. });
     if kind == 16 {
         for band in 0..3 {
             let gain = 20. * value(11 + band).max(1e-6).log10();

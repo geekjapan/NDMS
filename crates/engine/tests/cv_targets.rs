@@ -2,6 +2,7 @@
 
 //! EngineCvTopology.cpp 70-85 (ea4778c2): every instrument parameter except the one with
 //! the ID "view", and every MIDI effect parameter except the one named "View", is a CV input.
+//! An effect plays a cable to every parameter but a latency setting (Device.h:112).
 
 use ndms_engine::Renderer;
 use ndms_instruments::REGISTRATIONS;
@@ -260,6 +261,102 @@ fn rack_macros_carry_cv_to_their_midi_children_and_instruments() {
     }
 }
 
+/// A lane moves each of the eight macros of every rack (EngineAutomation.cpp:122-139). A cable
+/// does so too, except for an effect rack: its macros are plug-in parameters, and it has none of
+/// the parameters that a cable can address (RackDevice.h:79, Device.h:106,
+/// RenderRoutingPlan.cpp:202-209).
+#[test]
+fn every_rack_macro_takes_a_lane_and_all_but_an_effect_rack_a_cable() {
+    for kind in [
+        RackKind::Audio,
+        RackKind::Midi,
+        RackKind::Instrument,
+        RackKind::Drum,
+    ] {
+        for index in 0..8 {
+            let mut rack = RackState::empty(kind);
+            rack.thru = false;
+            // The gain of the first chain, or the rate of an Arp.
+            let (device, parameter, [min, max]) = match kind {
+                RackKind::Midi => (-1000, 3, [0.1, 1.5]),
+                _ => (-2, 0, [0.0, 1.0]),
+            };
+            rack.mappings.push(MacroMapping {
+                macro_index: index,
+                chain: 0,
+                device,
+                parameter,
+                min,
+                max,
+                curve: 0,
+            });
+            let mut chain = Chain::default();
+            match kind {
+                RackKind::Midi => chain.midi.push(Child::default()),
+                RackKind::Instrument | RackKind::Drum => chain.instrument.kind = 0,
+                RackKind::Audio => {}
+            }
+            for trigger in [57, 64] {
+                chain.trigger = trigger;
+                rack.chains.push(chain.clone());
+                if kind != RackKind::Drum {
+                    break;
+                }
+            }
+            if let Some(arp) = rack.chains[0].midi.first_mut() {
+                arp.kind = 0;
+            }
+            let (doc, state) = ProjectDocument::new()
+                .with_plugin_state(&rack.encode().unwrap())
+                .unwrap();
+            let id = format!("macro{}", index + 1);
+            let synth = json!({"kind":0});
+            let row = |kind: i32| json!({"kind":kind,"state":state});
+            let (mut dry, mut link, lane) = match kind {
+                RackKind::Midi => (
+                    song(synth, json!([row(6)])),
+                    json!({"targetKind":2,"device":0}),
+                    json!({"target":4,"deviceIndex":0,"paramIndex":index}),
+                ),
+                RackKind::Audio => (
+                    song(synth, json!([])),
+                    json!({"targetKind":0,"device":0}),
+                    json!({"target":3,"deviceIndex":0,"paramIndex":-1,"pluginParamId":id}),
+                ),
+                _ => (
+                    song(row(if kind == RackKind::Drum { 4 } else { 3 }), json!([])),
+                    json!({"targetKind":1,"device":-1}),
+                    json!({"target":3,"deviceIndex":-1,"paramIndex":-1,"pluginParamId":id}),
+                ),
+            };
+            if kind == RackKind::Audio {
+                dry["tracks"][0]["devices"] = json!([{"builtinKind":5,"state":state}]);
+            }
+            link["param"] = json!(index);
+            link["mode"] = json!(2);
+            let mut cable = dry.clone();
+            square(&mut cable, link);
+            let mut automated = dry.clone();
+            automated["tracks"][0]["automation"] = json!([steps(lane, [0.0, 1.0])]);
+            let play = |row: Value| {
+                let doc = doc.with_manifest(row).unwrap();
+                let renderer = Renderer::prepare(&doc, RATE).unwrap();
+                (render(&doc, 128), renderer.skipped_controls().len())
+            };
+            let still = play(dry);
+            let automated = play(automated);
+            assert_eq!([still.1, automated.1], [0; 2], "{kind:?} {id}");
+            assert!(automated.0 != still.0, "{kind:?} {id}: lane");
+            let expected = if kind == RackKind::Audio {
+                (still.0, 1)
+            } else {
+                automated
+            };
+            assert!(play(cable) == expected, "{kind:?} {id}: cable");
+        }
+    }
+}
+
 /// The automatic length must cover the longest release a cable can select.
 #[test]
 fn cv_reserves_the_tail_of_a_lane_over_the_same_range() {
@@ -287,5 +384,75 @@ fn cv_reserves_the_tail_of_a_lane_over_the_same_range() {
                 parameter.id
             );
         }
+    }
+}
+
+/// Device.h:112 and its overrides: these change the latency, so no cable moves them.
+const LATENCY: [(u32, &[usize]); 5] = [
+    (0, &[64, 65]),
+    (4, &[15]),
+    (13, &[135]),
+    (27, &[22, 28, 31]),
+    (29, &[4, 5]),
+];
+
+fn effect(kind: u32, links: &Value) -> ProjectDocument {
+    let mut manifest = song(json!({"kind":0}), json!([]));
+    let track = &mut manifest["tracks"][0];
+    track["devices"] = json!([{"builtinKind":kind}]);
+    track["modulators"] = json!([
+        {"id":5,"kind":0,"waveform":3,"tempoSync":true,"rateSyncBeats":2.0 * HALF as f64 / BEAT}
+    ]);
+    track["cvLinks"] = links.clone();
+    open(manifest)
+}
+
+#[test]
+fn every_effect_control_but_a_latency_setting_takes_a_cable() {
+    for kind in (0..=30).filter(|&kind| kind != 5 && ndms_effects::builtin_is_supported(kind)) {
+        let fixed = LATENCY
+            .iter()
+            .find(|row| row.0 == kind)
+            .map_or(&[][..], |row| row.1);
+        let controls = ndms_effects::builtin_parameters(kind).unwrap();
+        // Pattern Out carries a signal out of Shutter.
+        let links: Vec<_> = (0..controls.len())
+            .filter(|&index| (kind, index) != (19, 27))
+            .map(|index| json!({"source":5,"device":0,"param":index,"mode":2}))
+            .collect();
+        let doc = effect(kind, &json!(links));
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let expected: Vec<_> = fixed
+            .iter()
+            .map(|&index| {
+                format!(
+                    "Track 1, insert 1: {} does not move during playback. Its CV cable was skipped.",
+                    controls[index].name
+                )
+            })
+            .collect();
+        assert_eq!(renderer.skipped_controls(), expected, "kind {kind}");
+        for _ in 0..64 {
+            renderer.process(&mut [[0.0; 2]; 128]);
+        }
+        assert!(!renderer.faulted(), "kind {kind}");
+    }
+}
+
+#[test]
+fn cables_move_the_controls_that_change_a_look_ahead_or_a_display() {
+    for (kind, index) in [(0, 57), (1, 7), (14, 5), (14, 7), (18, 7), (21, 6)] {
+        let link = json!([{"source":5,"device":0,"param":index,"mode":2}]);
+        let info = ndms_effects::builtin_parameters(kind).unwrap()[index];
+        let cable = effect(kind, &link);
+        let mut lane = effect(kind, &json!([])).manifest().clone();
+        lane["tracks"][0]["automation"] = json!([steps(
+            json!({"target":2,"deviceIndex":0,"paramIndex":index}),
+            [info.minimum, info.maximum],
+        )]);
+        let still = render(&effect(kind, &json!([])), 64);
+        let played = render(&cable, 64);
+        assert!(played != still, "{kind}/{} is inert", info.name);
+        assert!(played == render(&open(lane), 64), "{kind}/{}", info.name);
     }
 }

@@ -681,6 +681,10 @@ impl Call {
                             },
                         )
                     }
+                    Some(stamp) if stamp == session.stamp() && tool.name == "set_tempo" => {
+                        let tempo = ProjectOwnerCommand::Tempo(tools::tempo(&self.arguments));
+                        owner(session, transport, tempo).map(|()| Value::Null)
+                    }
                     Some(stamp)
                         if stamp == session.stamp()
                             && matches!(
@@ -1006,7 +1010,7 @@ mod tests {
                         recording.then_some(transport.position_beats),
                         |target| owned == Some(target),
                     ),
-                    ProjectOwnerCommand::Transport(_) => unreachable!(),
+                    _ => unreachable!(),
                 },
             )
         };
@@ -1557,9 +1561,10 @@ mod tests {
             json!({"kind":1,"sampler":{"sample":"","rootNote":60,"loop":false,"params":[]}});
         assert_eq!(session.document().manifest(), &expected);
         let replaced = session.stamp();
-        let protected = run(&mut session, replace(args(custom, 1)), Some(replaced));
-        assert_eq!(protected["result"]["isError"], true, "{protected}");
-        assert_eq!(session.stamp(), replaced);
+        // Nota replaces a custom instrument too (EngineDevices.cpp:768).
+        let reply = run(&mut session, replace(args(custom, 1)), Some(replaced));
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        session.undo(session.stamp()).unwrap();
         let stale = run(&mut session, replace(args(track, 19)), Some(stamp));
         assert_eq!(stale["result"]["isError"], true, "{stale}");
         assert_eq!(session.document().manifest(), &expected);

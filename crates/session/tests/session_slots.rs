@@ -2,7 +2,9 @@
 
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
-use ndms_session::{ClipKind, Command, ProjectSession, SessionNote};
+use ndms_session::{
+    AudioImportOptions, AudioImportTarget, ClipKind, Command, ProjectSession, SessionNote,
+};
 use serde_json::{Value, json};
 
 fn fixture(tracks: Value) -> ProjectSession {
@@ -1129,4 +1131,57 @@ fn lilt_bend_output_avoids_channel_and_automation_conflicts() {
         session.note_bend_route(note),
         BendRoute::new(0, 12, Some(11))
     );
+}
+
+// EngineSession.cpp:74-103 replaces the sound and its length, and nothing else.
+#[test]
+fn f0897_f0903_a_sample_replaces_the_sound_of_a_filled_audio_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let file = root.join("New.wav");
+    let audio = Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 48_000],
+    };
+    audio.write_wav(&file).unwrap();
+    let mut session = fixture(json!([{"type":0,"sessionSlots":[{
+        "scene": 1, "name": "Verse loop", "colorIndex": 4, "lengthBeats": 16.0,
+        "launchMode": 2, "followAction": 3, "future": "keep",
+        "audio": {"sample":"samples/old.wav","gain":0.5,"warpEnabled":1,"warpBeats":16.0}
+    }]}]));
+    let track = session.track_id(0).unwrap();
+    let old = session.session_clip_id(track, 1).unwrap();
+    let before = manifest(&session).clone();
+    let target = AudioImportTarget::Session {
+        track,
+        scene: 1,
+        beat: 0.,
+    };
+    let options = AudioImportOptions {
+        name: Some("New"),
+        warp_bpm: None,
+        transpose: 0,
+    };
+    session
+        .import_local_audio(session.stamp(), target, &root, &file, None, options)
+        .unwrap();
+    let slot = &manifest(&session)["tracks"][0]["sessionSlots"][0];
+    let mut expected = before["tracks"][0]["sessionSlots"][0].clone();
+    expected["lengthBeats"] = json!(2.0);
+    expected["audio"] = slot["audio"].clone();
+    assert_eq!(slot, &expected);
+    assert_eq!(slot["audio"]["lengthFrames"], 48_000);
+    assert!(
+        slot["audio"]["gain"]
+            .as_f64()
+            .is_none_or(|gain| gain == 1.0)
+    );
+    assert!(
+        slot["audio"]["warpEnabled"]
+            .as_f64()
+            .is_none_or(|warp| warp == 0.0)
+    );
+    assert_ne!(session.session_clip_id(track, 1).unwrap(), old);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
 }

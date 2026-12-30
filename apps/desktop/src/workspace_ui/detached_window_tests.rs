@@ -13,6 +13,7 @@ mod clip_scope;
 mod controller_focus;
 mod controller_pages;
 mod device_chain;
+mod devices;
 mod grid;
 mod modular;
 mod pads;
@@ -2395,7 +2396,7 @@ fn f1880_empty_device_palette_suggests_chain_effects_after_recent_items() {
     assert_eq!(recent.len(), 5);
     assert_eq!(&recent[..2], ["EQ-8", "Compressor"]);
     // Closing a child from the workspace must not leave an unreachable palette.
-    ui.app.device_editor.close_window();
+    ui.app.device_editor.close_windows();
     ui.idle(ROOT);
     assert!(ui.app.palette.is_none());
     assert!(ui.app.palette_return_focus.is_none());

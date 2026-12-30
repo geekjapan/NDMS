@@ -9,19 +9,37 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 const RELEASE: &str = "https://github.com/example/fixture/releases/download/v2.0/plugin.zip";
 const REDIRECT: &str = "https://release-assets.githubusercontent.com/fixture?temporary=1";
 type Response = ureq::http::Response<ureq::Body>;
+/// An address and its response. Without a response, there is no connection.
+type Answer = (&'static str, Option<Response>);
 
 thread_local! {
-    pub(super) static RESPONSES: RefCell<Option<VecDeque<(&'static str, Response)>>> = const { RefCell::new(None) };
+    pub(super) static RESPONSES: RefCell<Option<VecDeque<Answer>>> = const { RefCell::new(None) };
+}
+
+/// Prepares the next answer: a status and a body, or no connection.
+pub(crate) fn answer(url: &'static str, answer: Result<(u16, Vec<u8>), ()>) {
+    let response = answer.ok().map(|(status, bytes)| {
+        let mut response = data(bytes);
+        *response.status_mut() = status.try_into().unwrap();
+        response
+    });
+    RESPONSES.with_borrow_mut(|q| q.get_or_insert_default().push_back((url, response)));
+}
+
+pub(crate) fn answers_left() -> usize {
+    RESPONSES.with_borrow(|q| q.as_ref().map_or(0, VecDeque::len))
 }
 
 pub(super) fn respond(address: &str) -> Result<Response, Error> {
     let (url, response) = RESPONSES.with_borrow_mut(|q| q.as_mut().unwrap().pop_front().unwrap());
     assert_eq!(address, url);
-    Ok(response)
+    response.ok_or(Error::Invalid(
+        "Could not reach the public catalog or archive",
+    ))
 }
 
 fn serve(url: &'static str, response: Response) {
-    RESPONSES.with_borrow_mut(|q| q.get_or_insert_default().push_back((url, response)));
+    RESPONSES.with_borrow_mut(|q| q.get_or_insert_default().push_back((url, Some(response))));
 }
 
 fn data(bytes: Vec<u8>) -> Response {

@@ -39,8 +39,15 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             builtin_kind,
             index,
         } => {
-            let track = edit.track_index(*track)?;
-            insert(edit, track, *kind, *builtin_kind, *index)?;
+            if *track == TrackId::MASTER {
+                if *kind != DeviceKind::Audio {
+                    return Err(SessionError::InvalidEdit("Master takes audio effects only"));
+                }
+                insert_master(edit, *index, master_row(*builtin_kind)?)?;
+            } else {
+                let track = edit.track_index(*track)?;
+                insert(edit, track, *kind, *builtin_kind, *index)?;
+            }
         }
         AppendMasterBuiltinEffect { kind, preset } => {
             let target = preset::PresetTarget::Append(TrackId::MASTER);
@@ -492,16 +499,9 @@ pub(crate) fn append_master(
     edit: &mut Candidate<'_>,
     row: Value,
 ) -> Result<Location, SessionError> {
-    let master = object(&mut edit.manifest, "project")?
-        .entry("master")
-        .or_insert_with(|| json!({}));
-    if master.is_null() {
-        *master = json!({});
-    }
-    list(master, "devices")?.push(row);
-    let devices = edit.ids.master_audio_devices_mut();
-    devices.push(DeviceId::new());
-    Ok(Location::Master(devices.len() - 1))
+    let index = edit.ids.master_audio_devices_mut().len();
+    insert_master(edit, index, row)?;
+    Ok(Location::Master(index))
 }
 /// Master inserts have stable identities but no row in the track array.
 #[derive(Clone, Copy)]
@@ -708,15 +708,14 @@ fn replace_builtin_instrument(
     let node = &edit.manifest["tracks"][track];
     if let Some(plugin) = crate::hosted::id(&node["instrument"])? {
         if node["type"] != 1
-            || !node["frozenState"].is_null() && node["frozenState"] != ""
             || !crate::hosted::supports(&node["instrument"], DeviceKind::Instrument, plugin)
         {
             return Err(SessionError::InvalidEdit(
                 "cannot replace hosted instrument",
             ));
         }
-    } else {
-        validate_builtin_instrument_replacement(edit, track)?;
+    } else if !has_known_instrument(node, true) {
+        return Err(NOT_REPLACEABLE);
     }
     if edit.has_controller_rows() {
         edit.sync_track_sidecars()?;
@@ -736,26 +735,36 @@ fn replace_builtin_instrument(
     Ok(())
 }
 
+const NOT_REPLACEABLE: SessionError =
+    SessionError::InvalidEdit("track has no replaceable built-in instrument");
+
+/// Whether an instrument track holds a device of this app, or none.
+fn has_known_instrument(track: &Value, custom: bool) -> bool {
+    let current = &track["instrument"];
+    track["type"].as_u64() == Some(1)
+        && (current.is_object() || current.is_null())
+        && current["pluginId"].is_null()
+        && current["kind"]
+            .as_i64()
+            .map_or(current["kind"].is_null(), |code| {
+                code == -2
+                    || custom && code == 20
+                    || u32::try_from(code).is_ok_and(DeviceKind::supports_builtin_instrument)
+            })
+}
+
 fn validate_builtin_instrument_replacement(
     edit: &Candidate<'_>,
     track: usize,
 ) -> Result<(), SessionError> {
     let node = &edit.manifest["tracks"][track];
     let current = &node["instrument"];
-    let current_kind = current["kind"].as_i64();
-    if node["type"].as_u64() != Some(1)
-        || !node["frozenState"].is_null() && node["frozenState"] != ""
-        || !(current.is_object() || current.is_null())
-        || !current["pluginId"].is_null()
-        || !current_kind.map_or(current["kind"].is_null(), |code| {
-            code == -2 || u32::try_from(code).is_ok_and(DeviceKind::supports_builtin_instrument)
-        })
+    if !node["frozenState"].is_null() && node["frozenState"] != ""
+        || !has_known_instrument(node, false)
     {
-        return Err(SessionError::InvalidEdit(
-            "track has no replaceable built-in instrument",
-        ));
+        return Err(NOT_REPLACEABLE);
     }
-    if matches!(current_kind, Some(3 | 4)) {
+    if matches!(current["kind"].as_i64(), Some(3 | 4)) {
         let position = DevicePosition {
             track,
             kind: DeviceKind::Instrument,
@@ -1282,21 +1291,6 @@ pub(crate) fn write_parameter(
     let code = code(node, kind)?;
     let (min, max) = parameter_range(node, kind, index)?;
     validate_number(value, min, max, "device parameter is outside its range")?;
-    if kind == DeviceKind::Audio
-        && code == 19
-        && node["sidechainPart"].as_u64().is_some()
-        && !DeviceKind::builtin_sidechain_part(code, |control| {
-            if control == index {
-                Some(value as f32)
-            } else {
-                node["params"][control].as_f64().map(|value| value as f32)
-            }
-        })
-    {
-        return Err(SessionError::InvalidEdit(
-            "MIDI sidechain keys require a whole track",
-        ));
-    }
     if kind == DeviceKind::Audio {
         return write_audio_parameter(location.get_mut(edit)?, code, index, value);
     }

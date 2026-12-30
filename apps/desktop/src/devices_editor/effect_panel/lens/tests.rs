@@ -234,9 +234,12 @@ fn synced_scope_names_its_span_and_keeps_the_cursor_tools() {
     set(&mut song, 25, 1.0);
     set(&mut song, 37, 1.0);
     set(&mut song, 38, 0.0);
+    // With a holdoff, each refresh of the same audio skips the trigger before (Lens.cpp:655-657).
+    set(&mut song, 20, 0.0);
     let mut lens = effect();
     lens.set_parameter(37, 1.0);
     lens.set_parameter(38, 0.0);
+    lens.set_parameter(20, 0.0);
     let observer = lens.enable_observation().unwrap();
     let live = Some((RATE, &observer));
 
