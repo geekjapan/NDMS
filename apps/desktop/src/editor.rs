@@ -1053,7 +1053,6 @@ impl Editor {
                     self.lanes.cancel_gestures();
                 }
                 if midi
-                    && !session_slot
                     && self.page == Page::Clip
                     && self.controller_lanes.roll_open
                     && ui

@@ -954,3 +954,98 @@ fn output_changed_while_lilt_is_bypassed_follows_the_remaining_manual_bend() {
     assert_eq!(roll.notes(0)[0]["mpe"]["bendRoute"], route);
     assert_eq!(bend_events(&roll, 60), original);
 }
+
+/// Nota PianoRollView.Expression.cs:158 offers Vel/Bend/Pres/Slide/CC tabs for any clip,
+/// including Session slots.
+#[test]
+fn f0739_session_slot_shows_mpe_lane_toggle_and_edits_below_the_roll() {
+    let mut roll = Roll::new();
+    let mut manifest = roll.session.document().manifest().clone();
+    let notes = manifest["tracks"][0]["midiClips"][0]["notes"].clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["tracks"][0]["sessionSlots"] = json!([{
+        "scene": 0,
+        "name": "Loop",
+        "lengthBeats": 4,
+        "loop": true,
+        "notes": notes,
+    }]);
+    roll.session = ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
+    roll.editor = Editor::default();
+    let track = roll.session.track_id(0).unwrap();
+
+    let frame = |roll: &mut Roll, events: Vec<Event>| {
+        roll.tick += 1;
+        let row = &roll.session.document().manifest()["tracks"][0]["sessionSlots"][0];
+        let clip = Clip::session_slot(row);
+        let song = Song::read(&roll.session, &roll.assets);
+        let mut edits = Vec::new();
+        let output = roll.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 460.))),
+                time: Some(f64::from(roll.tick) / 60.),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    edits = roll.editor.show_session_slot(
+                        ui,
+                        &roll.session,
+                        &song,
+                        &roll.assets,
+                        (track, 0, &clip, row),
+                        None,
+                    );
+                });
+            },
+        );
+        (output, edits)
+    };
+
+    let click_button = |roll: &mut Roll, label: &str| {
+        let output = frame(roll, vec![]).0;
+        let target = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some(label)
+                    && node.supports_action(egui::accesskit::Action::Click))
+                .then_some(*id)
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        frame(
+            roll,
+            vec![Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    target,
+                    action: egui::accesskit::Action::Click,
+                    data: None,
+                },
+            )],
+        )
+    };
+
+    click_button(&mut roll, "Lanes");
+    click_button(&mut roll, "MPE");
+    assert!(roll.editor.lanes.roll_expression);
+    // Switching to Pressure inside the inline MPE lane works for Session slots too.
+    click_button(&mut roll, "Pressure");
+    let output = frame(&mut roll, vec![]).0;
+    let labels: Vec<_> = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect();
+    assert!(labels.contains(&"Bend"));
+    assert!(labels.contains(&"Pressure"));
+    assert!(labels.contains(&"Slide"));
+}
